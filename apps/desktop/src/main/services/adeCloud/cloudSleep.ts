@@ -27,6 +27,8 @@ import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudL
 import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
 import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { wakeThroughTransition } from "./cloudInstanceOps";
+import { providerWakeScope, withPendingWake } from "./cloudPendingWakes";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { cloudSleepPolicyOf } from "../../../shared/cloudMachineOfInstance";
 import { cloudComputerComingUp } from "../../../shared/wokenMachine";
 
@@ -148,6 +150,7 @@ export async function wakeCloudMachineForUse(
   client: CloudProvider,
   machine: { machineKey: string; hostname?: string | null },
   options: {
+    beforeWake?: (id: string) => void;
     logger?: CloudLogger;
     now?: () => number;
     reason?: CloudWakeReason;
@@ -164,6 +167,21 @@ export async function wakeCloudMachineForUse(
     /** Optional coalesced list reader (e.g. `cloudMachines.readInstances`) that also records the read. */
     listInstances?: () => Promise<CloudInstance[] | null>;
   } = {},
+): Promise<CloudWakeForUseResult> {
+  try {
+    return await withPendingWake(providerWakeScope(client), (check) => wakeForUse(client, machine, options, (id) => {
+      check(id);
+      options.beforeWake?.(id);
+    }));
+  } catch (error) {
+    if (error instanceof AdeExpectedError) return { state: "refused", message: error.message };
+    throw error;
+  }
+}
+
+async function wakeForUse(
+  client: CloudProvider, machine: Parameters<typeof wakeCloudMachineForUse>[1],
+  options: NonNullable<Parameters<typeof wakeCloudMachineForUse>[2]>, check: (id: string) => void,
 ): Promise<CloudWakeForUseResult> {
   const now = options.now ?? (() => Date.now());
   // Bounded: this sits in front of a connect, which must not wait on a slow provider.
@@ -188,6 +206,7 @@ export async function wakeCloudMachineForUse(
   }
   const instance = cloudInstanceForMachine(instances, machine.machineKey, machine.hostname);
   if (!instance) return { state: "not_cloud" };
+  check(instance.id);
   // The idle cleanup's own short wake makes a computer read running. A use
   // then still calls the start: the server records the use and calls the
   // delete off, or refuses with `computer_deleting`.
@@ -214,8 +233,11 @@ export async function wakeCloudMachineForUse(
   }
   const reason: CloudWakeReason = options.reason ?? (options.adProof ? "user_message" : options.cause === "machine_call" ? "agent_work" : "user_command");
   try {
-    await wakeThroughTransition(client, instance.id, now, { adProof: options.adProof ?? undefined, cause: options.cause });
+    await wakeThroughTransition(client, instance.id, now, { adProof: options.adProof ?? undefined, cause: options.cause, beforeSend: () => check(instance.id) });
+    check(instance.id);
   } catch (error) {
+    if (error instanceof AdeExpectedError) throw error;
+    check(instance.id);
     // Hours, disk, a block, too many awake, a delete under way: every refusal
     // carries the server's code and sentence, and the caller shows the sentence.
     if (error instanceof CloudProviderError && isCloudRefusalCode(error.code)) {
@@ -224,6 +246,7 @@ export async function wakeCloudMachineForUse(
     // The start's answer can be lost (a timeout, "busy changing state") while
     // the computer comes up all the same: then it is waited for, not failed.
     const after = instance.status === "running" ? null : await client.getInstance(instance.id).catch(() => null);
+    check(instance.id);
     if (after?.status !== "starting" && after?.status !== "waking" && after?.status !== "updating" && after?.status !== "running") throw error;
     options.logger?.info?.("cloud.wake_answer_lost_but_starting", { instanceId: instance.id, status: after.status, error: getErrorMessage(error) });
     return { state: "woken", instanceId: instance.id, wakeMs: now() - started };

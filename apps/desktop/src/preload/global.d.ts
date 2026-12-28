@@ -361,7 +361,9 @@ import type {
   ResolveLaneBranchDriftResult,
   ArchiveAndReclaimLaneArgs,
   ArchiveAndReclaimLaneResult,
-  DeleteLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteGithubBranchResult,
+  DeleteLaneRequest,
   DevToolsCheckResult,
   DiffChanges,
   DockLayout,
@@ -2883,7 +2885,7 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<ArchiveAndReclaimLaneResult>;
         unarchive: (args: ArchiveLaneArgs, pin: OpenProjectBinding) => Promise<RestoreLaneResult>;
-        delete: (args: DeleteLaneArgs, pin: OpenProjectBinding) => Promise<void>;
+        delete: (args: DeleteLaneRequest, pin: OpenProjectBinding, beforeRetry?: () => Promise<void>) => Promise<DeleteLaneResult>;
         revealWorktree: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<void>;
         /** `rootPath` names a project on this machine; `pin` a project on another one. */
         revealLeftoverWorktree: (
@@ -2908,6 +2910,8 @@ declare global {
         listDeleted: (pin: OpenProjectBinding) => Promise<DeletedLaneSnapshot[]>;
         /** Brings a deleted lane back as a new lane, with its uncommitted files. */
         restoreDeleted: (args: RestoreDeletedLaneArgs, pin: OpenProjectBinding) => Promise<RestoreDeletedLaneResult>;
+        /** A deleted cloud lane's branch on GitHub, by any copy of the project. An older DAEX refuses it. */
+        deleteGithubBranch: (args: DeleteGithubBranchArgs, pin: OpenProjectBinding) => Promise<DeleteGithubBranchResult>;
         /** Drops a deleted lane's saved work for good. */
         removeDeleted: (args: RemoveDeletedLaneArgs, pin: OpenProjectBinding) => Promise<{ removed: boolean }>;
         /** "Push this branch?" before an ADE Cloud launch: is the start branch on GitHub? Runs on the pin's machine. */
@@ -3897,6 +3901,8 @@ declare global {
         getOwnerSnapshot: (
           args: ComputerUseOwnerSnapshotArgs,
           pin: OpenProjectBinding,
+          /** `fresh`: skip the short read cache, for a check before a change. */
+          options?: { fresh?: boolean },
         ) => Promise<ComputerUseOwnerSnapshot>;
         deleteArtifacts: (
           args: ComputerUseArtifactDeleteArgs,
@@ -6133,18 +6139,18 @@ declare global {
         setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
         /** Propagates `where` onto every vaulted credential for `server`. */
-        syncWhere?: (args: { server: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
+        syncWhere?: (args: { server: string; connectionId?: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */
-        pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
+        pruneSecrets: (args: { server: string; connectionId?: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
         scan: (args: { projectRoot: string | null }) => Promise<McpRegistryScan>;
-        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }) => Promise<McpRegistryImportResult>;
+        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string }) => Promise<McpRegistryImportResult>;
         /**
          * Browser sign-in, run on this computer; the token goes to the account
          * vault. Resolves when the browser comes back, or on cancel / timeout.
          */
         signIn: (args: { server: McpRegistryServer }) => Promise<McpRegistrySignInResult>;
         cancelSignIn: (args: { server: string }) => Promise<boolean>;
-        signOut: (args: { server: string }) => Promise<McpRegistryResult<null>>;
+        signOut: (args: { server: string; connectionId?: string }) => Promise<McpRegistryResult<null>>;
         /**
          * Registry servers a chat's running agent did not start with, read on
          * the chat's machine: `pin`, else the tab's runtime.

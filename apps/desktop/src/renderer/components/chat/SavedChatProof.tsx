@@ -3,13 +3,18 @@ import { useEffect, useRef, useState } from "react";
 import { MediaLightbox } from "../ui/MediaLightbox";
 import type { CloudSavedChatProofResult } from "../../../shared/cloudSavedChats";
 import { savedChatLocation, savedChatLocationForSession } from "../../state/cloudSavedChats";
-import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { readHelperSavedProof } from "../../state/savedChatHelpers";
 import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatMachineReach, useChatMachineWake } from "./useChatMachineWake";
+import {
+  proofImageDimensionsKey,
+  rememberChatImageDimensions,
+  reservedProofImageStyle,
+} from "./chatImageDimensions";
 
 /**
  * Proof an ADE Cloud computer saved with a chat's copy (`cloudProofSave.ts`,
@@ -118,21 +123,24 @@ function useAccountProof(
   read: () => Promise<CloudSavedChatProofResult | null>,
   askAgainMs: readonly number[] = NEVER_ASKED_AGAIN,
 ): SavedChatProofState {
-  const [answer, setAnswer] = useState<{ key: string; tag: ReachTag; proof: CloudSavedChatProofResult | null } | null>(null);
+  const accountEpoch = useAccountOwnedDropEpoch(key != null);
+  const [answer, setAnswer] = useState<{ epoch: number; key: string; tag: ReachTag; proof: CloudSavedChatProofResult | null } | null>(null);
   // `key` names everything the read asks for, so the effect follows it alone.
   const readRef = useRef(read);
   readRef.current = read;
-  const [again, setAgain] = useState({ key, count: 0 });
-  const count = again.key === key ? again.count : 0;
+  const [again, setAgain] = useState({ epoch: accountEpoch, key, count: 0 });
+  const count = again.epoch === accountEpoch && again.key === key ? again.count : 0;
 
   useEffect(() => {
     if (!key) return;
+    const stamp = accountReadStamp();
     let cancelled = false;
     let timer: number | undefined;
     const show = (proof: CloudSavedChatProofResult | null) => {
-      setAnswer({ key, tag, proof });
+      if (!isAccountReadCurrent(stamp)) return;
+      setAnswer({ epoch: accountEpoch, key, tag, proof });
       const wait = askAgainMs[count];
-      if (!proof && wait != null) timer = window.setTimeout(() => setAgain({ key, count: count + 1 }), wait);
+      if (!proof && wait != null) timer = window.setTimeout(() => setAgain({ epoch: accountEpoch, key, count: count + 1 }), wait);
     };
     const stop = () => {
       cancelled = true;
@@ -147,7 +155,6 @@ function useAccountProof(
     if (!request) {
       // Only an answer is remembered ("none saved" included); a failed read shows
       // nothing now and is asked again the next time the citation shows.
-      const stamp = accountReadStamp();
       request = readRef.current()
         .then((proof) => {
           // Another account signed in meanwhile: this picture is not theirs.
@@ -167,10 +174,12 @@ function useAccountProof(
       if (!cancelled) show(proof);
     });
     return stop;
-  }, [askAgainMs, count, key, tag]);
+  }, [accountEpoch, askAgainMs, count, key, tag]);
 
   if (!key) return { status: "off" };
-  const known = answer?.key === key && (answer.proof || answer.tag === tag) ? answer : cached(key, tag);
+  const known = answer?.epoch === accountEpoch && answer.key === key && (answer.proof || answer.tag === tag)
+    ? answer
+    : cached(key, tag);
   if (!known) return { status: "loading" };
   return known.proof ? { status: "ready", proof: known.proof } : { status: "none" };
 }
@@ -181,7 +190,8 @@ function useAccountProof(
  * from the computer. A picture opens full size on a click. Spans only: it
  * sits inside a paragraph.
  */
-export function SavedProofPicture({ proof, label, compact = false, fromHelper = false, onWake }: {
+export function SavedProofPicture({ artifactId, proof, label, compact = false, fromHelper = false, onWake }: {
+  artifactId: string;
   proof: CloudSavedChatProofResult;
   label: string;
   compact?: boolean;
@@ -196,6 +206,8 @@ export function SavedProofPicture({ proof, label, compact = false, fromHelper = 
   const [open, setOpen] = useState(false);
   const video = proof.source === "video";
   const mediaHeight = compact ? "max-h-[300px]" : "max-h-[440px]";
+  const dimsKey = proofImageDimensionsKey(artifactId);
+  const reservedStyle = reservedProofImageStyle(artifactId, compact);
   // An awake computer's picture shown from the account copy needs no note: it is the same picture.
   const note = fromHelper
     ? video ? "A still from the video. The video is on the computer of the chat that made it." : null
@@ -208,7 +220,15 @@ export function SavedProofPicture({ proof, label, compact = false, fromHelper = 
         : reach != null
           ? `Saved copy, shown while ${scope.machineName} rests.`
           : null;
-  const picture = <img src={proof.dataUrl} alt={label} className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)} />;
+  const picture = (
+    <img
+      src={proof.dataUrl}
+      alt={label}
+      style={reservedStyle}
+      onLoad={(event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
+      className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)}
+    />
+  );
   return (
     <span data-saved-proof="" className="block min-w-0">
       <span className="relative block w-fit max-w-full overflow-hidden rounded-xl border border-fg/[0.07] bg-black/25">

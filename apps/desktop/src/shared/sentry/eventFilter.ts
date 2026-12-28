@@ -12,6 +12,7 @@ import { SENTRY_TRACES_SAMPLE_RATE } from "./config";
 import { applySentryDiagnostics, type DiagnosticEvent, type DiagnosticHint } from "./diagnostics";
 import { createEventLimiter, eventBudgetKey, FATAL_SENTRY_BUDGET, isIgnoredEvent, type SentryBudget } from "./guardrails";
 import { forwardLogToSentry } from "./logBridge";
+import { isolatedFailureEvent } from "./isolatedFailures";
 import {
   scrubBreadcrumb,
   scrubEvent,
@@ -171,6 +172,13 @@ export function createSentryEventHooks(budget?: SentryBudget) {
         ? fatalLimiter.admit(budgetKey)
         : limiter.admit(budgetKey);
       if (!admitted) return null;
+      const isolated = isolatedFailureEvent(candidate);
+      if (isolated) {
+        // Attachments travel outside the event. The analytics mirror would
+        // independently associate this capture with a person and machine.
+        if (hint?.attachments) hint.attachments = [];
+        return scrubEvent(isolated) as unknown as T;
+      }
       const userId = resolveSentryUserId();
       if (userId) candidate.user = { ...(candidate.user ?? {}), id: userId };
       const machineId = resolveSentryMachineId();

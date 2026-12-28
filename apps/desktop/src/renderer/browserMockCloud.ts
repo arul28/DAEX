@@ -33,7 +33,7 @@
  * Every account answers in credits (one balance the iPhone draws from too);
  * `&mockPhone=on` gives a Free account the ADE Cloud iPhone; and
  * `&mockPhoneProvider=auto|nomac|revyl` makes the account a tester with that pick.
- * `&mockFreeGithubGate=open` starts free computers without GitHub.
+ * `&mockFreeGithubGate=on` simulates the older GitHub requirement.
  * `&mockMac=1` offers the DAEX Cloud Mac (`catalog.mac`) and adds a Mac lane in
  * each state (waiting, starting, on, stopping, stopped, a failed start, a lost
  * drive); `&mockMac=offer` offers it with no Mac lane yet; `&mockMac=broke` offers it at zero credits.
@@ -71,7 +71,7 @@ import {
   type CloudSponsoredConsent,
 } from "../shared/adeCloud";
 import { ADE_FREE_MODELS, adeFreeNextReset } from "../shared/adeFreeModels";
-import { cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot } from "../shared/cloudLaneLife";
+import { CLOUD_LINUX_AT_REST_WORK_MESSAGE, cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot, type CloudLaneWorkState } from "../shared/cloudLaneLife";
 import { cloudAllSizes, cloudShapeOfSizeId, cloudTierKindOf, cloudTierOfMachine } from "../shared/cloudTiers";
 import { githubRepoOf, type CloudLaneMachine, type CloudLaneWithoutComputer } from "../shared/cloudLaneLaunch";
 import {
@@ -106,6 +106,7 @@ import {
   type CloudAdsState,
   type CloudComputerPrice,
   type CloudFullPriceReason,
+  type CloudDeletedLane,
   type CloudLaneBackup,
   type CloudLaneBackupFacts,
   type CloudPricingState,
@@ -132,12 +133,58 @@ function mockBackup(facts: Pick<CloudLaneBackupFacts, "branchRef" | "laneName" |
 }
 import { MOCK_LEAD_LANES, mockLeadChats, mockLeadProjects } from "./browserMockCloudLeads";
 import { CLOUD_PLAN_SEEN_STORAGE_KEY } from "./components/settings/cloudDashboard/cloudPlanMoment";
+import { openSponsoredWhyModal, type SponsoredWhyContext } from "./components/chat/sponsored/SponsoredWhyModal";
+import { setSponsoredAdBlockerPreview } from "./state/sponsoredAdBlocker";
 
 /** The launch codes, in thousandths. */
 export const MOCK_PROMO_MILLI: Record<string, number | undefined> = { SHIPIOS: 30_000, CLOUDMAC: 30_000, FREECLOUD: 10_000, ALLFREE: 10_000 };
 
-type Scenario = "free" | "empty" | "plus" | "pro" | "max" | "downgrade" | "over" | "full" | "blocked" | "idle" | "idlepaid" | "idleheld" | "pastdue" | "limit" | "upgraded" | "emptyplus" | "leads";
-const SCENARIOS: readonly Scenario[] = ["free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked", "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus", "leads"];
+type FreeModelsPreviewScenario =
+  | "free-models-picker"
+  | "free-models-zero"
+  | "free-models-send-ad"
+  | "free-models-adblock"
+  | "free-models-why";
+
+type Scenario =
+  | "free"
+  | "empty"
+  | "plus"
+  | "pro"
+  | "max"
+  | "downgrade"
+  | "over"
+  | "full"
+  | "blocked"
+  | "idle"
+  | "idlepaid"
+  | "idleheld"
+  | "pastdue"
+  | "limit"
+  | "upgraded"
+  | "emptyplus"
+  | "leads"
+  | FreeModelsPreviewScenario;
+
+const FREE_MODELS_PREVIEW_SCENARIOS: readonly FreeModelsPreviewScenario[] = [
+  "free-models-picker",
+  "free-models-zero",
+  "free-models-send-ad",
+  "free-models-adblock",
+  "free-models-why",
+];
+
+const SCENARIOS: readonly Scenario[] = [
+  "free", "empty", "plus", "pro", "max", "downgrade", "over", "full", "blocked",
+  "idle", "idlepaid", "idleheld", "pastdue", "limit", "upgraded", "emptyplus", "leads",
+  ...FREE_MODELS_PREVIEW_SCENARIOS,
+];
+
+const MOCK_NO_BAR_MODEL_IDS = ADE_FREE_MODELS
+  .filter((model) => model.alias === "glm-5.3-flash" || model.alias === "deepseek-v4.1-flash-1214" || model.alias === "deepseek-v4.1-flash")
+  .map((model) => model.id);
+const MOCK_FREE_PLAN_MODEL_IDS = ADE_FREE_MODELS.filter((model) => !model.paidOnly).map((model) => model.id);
+const MOCK_UPGRADE_MODEL_IDS = ADE_FREE_MODELS.filter((model) => model.paidOnly).map((model) => model.id);
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -642,7 +689,7 @@ function mockFreeModelsLock(kind: string | null, now: number): CloudFreeModelsLo
     return { reason: "too_new", oldEnoughAt: at, githubLogin: "octo-new", canUnlockWithCard: true, sentence: `Your GitHub account is new, so ${BRAND.NAME} Free Models unlock on ${formatCloudFreeGithubDay(at)}. Add a card (no charge) to unlock them now.` };
   }
   if (kind === "locked-no-github") {
-    return { reason: "no_github", oldEnoughAt: null, githubLogin: null, canUnlockWithCard: true, sentence: `${BRAND.NAME} Free Models need a GitHub account at least 30 days old, or a payment card. Connect GitHub, or add a card (no charge) to unlock them.` };
+    return { reason: "no_github", oldEnoughAt: null, githubLogin: null, canUnlockWithCard: true, sentence: "To unlock these models, connect a GitHub account at least 30 days old or add a card (no charge)." };
   }
   if (kind === "locked-used") {
     return { reason: "used", oldEnoughAt: null, githubLogin: "octo-shared", canUnlockWithCard: true, sentence: `This GitHub account already unlocked ${BRAND.NAME} Free Models on another ${BRAND.NAME} account. Add a card (no charge) to unlock them here.` };
@@ -673,20 +720,25 @@ export function markBrowserMockGithubConnected(): void {
 
 function account(fix: Fixture, machines: CloudLaneMachine[], now: number): CloudAccountState {
   const plan = CATALOG.plans[fix.planId]!;
-  // `?cloudGithub=none|new|used|checking`: the free plan's GitHub rules holding its hours.
-  const github = fix.planId === "free" && !fix.blocked && !mockGithubConnected ? mockGithub(param("cloudGithub"), now) : null;
-  const includedMilli = fix.blocked || github ? 0 : plan.includedMilli;
+  // `?cloudGithub=none|new|used|checking`: only a real hold removes the included credits.
+  const free = fix.planId === "free" && !fix.blocked && !mockGithubConnected;
+  const gate = param("mockFreeGithubGate") === "on" ? "on" : "open";
+  const github = free ? mockGithub(param("cloudGithub"), now) : null;
+  const held = github && !(gate === "open" && (github.state === "no_github" || github.state === "too_new"));
+  const includedMilli = fix.blocked || held ? 0 : plan.includedMilli;
   const used = Math.min(fix.usedMilli, includedMilli);
   const left = Math.max(0, includedMilli - used);
   const percent = includedMilli > 0 ? Math.round((used / includedMilli) * 100) : 100;
   const period = fix.freshPeriod ? { start: now - HOUR, end: now - HOUR + 30 * DAY } : periodBounds(now);
-  const diskUsed = machines.reduce((total, box) => total + (box.resources?.diskGb ?? 0), 0);
+  const diskUsed = machines.reduce((total, box) => total + (box.os === "mac" ? 0 : box.resources?.diskGb ?? 0), 0);
   const extra: Record<string, unknown> = {};
   if (fix.earnedMilli != null) extra.earnedHours = { leftMilli: fix.earnedMilli, usedThisPeriodMilli: 0, grantedMilli: fix.earnedMilli };
   extra.freePlan = fix.blocked
     ? { state: "refused", sentence: cloudFreePlanRefusedSentence(CATALOG.plans.plus!.includedMilli) }
     : { state: fix.planId === "free" ? "claimed" : "unclaimed", sentence: null };
-  if (github) (extra.freePlan as Record<string, unknown>).github = github;
+  extra.freeGithubGate = gate;
+  if (free) (extra.freePlan as Record<string, unknown>).github = held ? github
+    : { state: "ok", oldEnoughAt: null, canUnlockWithCard: true, githubLogin: github?.githubLogin ?? null, sentence: null };
   const friends = fix.earnedMilli ? Math.round(fix.earnedMilli / 20_000) : 0;
   extra.referral = {
     code: "K7Q2-M9",
@@ -782,6 +834,20 @@ function mockCleanup(machines: CloudLaneMachine[], planId: "free" | "plus" | "pr
   const computers = choices.slice(0, Math.max(0, choices.length - computerLimit));
   const facts = { planId, usedGb, limitGb: usedGb, computerCount: choices.length, computerLimit };
   return { ...facts, computers, choices, startsAt, freeing: null, sentence: planCleanupSentence(facts) };
+}
+
+/** As the real check answers: a lane marked `unpushed` has work, one that sleeps with neither mark can't be read. */
+function mockWorkState(spec: LaneSpec | undefined): CloudLaneWorkState {
+  if (spec?.unpushed) {
+    const laneName = spec.lane ?? "";
+    return {
+      unpushed: true,
+      unpushedLanes: [{ laneId: mockLaneIdOf(spec), laneName, branchRef: `ade/${laneName}`, primary: false, dirty: true, files: 3, ahead: 2, state: "unpushed" }],
+      message: null,
+    };
+  }
+  if (spec?.state === "asleep" && !spec.clean) return { unpushed: null, unpushedLanes: [], message: CLOUD_LINUX_AT_REST_WORK_MESSAGE, canWakeToCheck: true };
+  return { unpushed: false, unpushedLanes: [], message: null };
 }
 
 /** Saved chats whose computer ADE deleted, for the `idle` preview: fake ids and text only. */
@@ -1105,16 +1171,53 @@ export function applyBrowserMockCloud(ade: any): void {
   // `locked-too-new|locked-no-github|locked-used|checking`: the GitHub rule locks them (not yet asked);
   // "Add a card" unlocks them 6 s later, as a card saved in the browser would. `slowed|paused`: on,
   // with the no-cards throttle (`locked-on` is locked after an earlier yes).
+  const freeModelsPreview = (FREE_MODELS_PREVIEW_SCENARIOS as readonly string[]).includes(scenario)
+    ? scenario as FreeModelsPreviewScenario
+    : null;
   const freeModelsParam = param("mockFreeModels");
   const freeLock = mockFreeModelsLock(freeModelsParam, now);
   const freeThrottle = freeModelsParam === "slowed" || freeModelsParam === "paused" ? freeModelsParam : null;
-  if (freeModelsParam === "ask" || freeModelsParam === "on" || freeModelsParam === "declined" || freeModelsParam === "abroad" || freeLock || freeThrottle) {
+  if (freeModelsPreview) {
+    const leftPercent = freeModelsPreview === "free-models-zero"
+      ? 0
+      : Number(param("mockFreeLeft") ?? 78);
+    state = {
+      ...state,
+      freeModels: {
+        modelIds: [...MOCK_FREE_PLAN_MODEL_IDS],
+        noBarModelIds: [...MOCK_NO_BAR_MODEL_IDS],
+        upgradeModelIds: [...MOCK_UPGRADE_MODEL_IDS],
+        available: true,
+        consent: "granted",
+        format: "above_prompt",
+        test: true,
+        usage: { leftPercent, resetsAt: adeFreeNextReset(now) },
+      },
+    };
+    if (freeModelsPreview === "free-models-adblock") {
+      setSponsoredAdBlockerPreview(true);
+    }
+    if (freeModelsPreview === "free-models-why") {
+      const whyKind = param("mockWhyKind");
+      const whyContext: SponsoredWhyContext = whyKind === "routed"
+        ? { kind: "routed", chatId: "mock-session-codex-1", laneName: "pricing-page", proved: true }
+        : whyKind === "sidebar"
+          ? {
+            kind: "sidebar",
+            sidebar: { kind: "computer", instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-session-codex-1", count: 2 },
+            proved: true,
+          }
+          : { kind: "free_models", chatId: "mock-session-claude-1", chatTitle: "Add rate-limit headers to API" };
+      window.setTimeout(() => openSponsoredWhyModal(whyContext), 700);
+    }
+  } else if (freeModelsParam === "ask" || freeModelsParam === "on" || freeModelsParam === "declined" || freeModelsParam === "abroad" || freeLock || freeThrottle) {
     const granted = freeModelsParam === "on" || freeModelsParam === "locked-on" || freeThrottle != null;
     state = {
       ...state,
       freeModels: {
-        // Muse Ember 1.1 has no host on the server yet, so no account is offered it.
-        modelIds: ADE_FREE_MODELS.filter((model) => model.alias !== "muse-ember-1.1").map((model) => model.id),
+        modelIds: state.plan === "free" ? [...MOCK_FREE_PLAN_MODEL_IDS] : ADE_FREE_MODELS.map((model) => model.id),
+        noBarModelIds: [...MOCK_NO_BAR_MODEL_IDS],
+        ...(state.plan === "free" ? { upgradeModelIds: [...MOCK_UPGRADE_MODEL_IDS] } : {}),
         available: freeModelsParam !== "abroad",
         ...(freeModelsParam === "abroad" ? { reason: "country" as const } : {}),
         consent: granted ? "granted" : freeModelsParam === "declined" ? "declined" : null,
@@ -1141,8 +1244,6 @@ export function applyBrowserMockCloud(ade: any): void {
       // Storage off: the preview shows Plus without the confirmation.
     }
   }
-  const freeGithubGate = param("mockFreeGithubGate");
-  if (freeGithubGate === "on" || freeGithubGate === "open") state = { ...state, freeGithubGate };
   const without: CloudLaneWithoutComputer[] = fix.without.map((lane, index) => ({
     laneId: `lane-without-${index}`,
     laneName: lane.name,
@@ -1163,6 +1264,18 @@ export function applyBrowserMockCloud(ade: any): void {
     mockBackup({ laneId: "lane-without-0", laneName: "onboarding-copy", branchRef: "ade/onboarding-copy", projectKey: "github.com/acme-labs/browser-preview", commits: 2, files: 3, savedAt: now - 3 * DAY }),
     mockBackup({ laneId: "lane-docs-search", laneName: "docs-search", branchRef: "ade/docs-search", projectKey: "github.com/acme/docs", commits: 4, files: 0, savedAt: now - 5 * DAY }),
   ] : [];
+  // Recently deleted: the work of a cloud lane the person deleted.
+  let deletedLanes: CloudDeletedLane[] = [{
+    laneId: "lane-deleted-0",
+    laneName: "billing-retry",
+    projectOrigin: "github.com/acme-labs/browser-preview",
+    branchRef: "ade/billing-retry",
+    deletedAt: now - 2 * DAY,
+    expiresAt: now + 28 * DAY,
+    commits: 1,
+    files: 4,
+    bytes: 18_400,
+  }];
   const statusListeners = new Set<() => void>();
   // `&mockCloudUnread=1`: the web app's computer list failed (`computersUnread`), the plan still read.
   const unread = param("mockCloudUnread") === "1";
@@ -1244,44 +1357,61 @@ export function applyBrowserMockCloud(ade: any): void {
     sponsoredHide: async () => undefined,
     sponsoredFeedback: async () => undefined,
     sponsoredViewed: async () => true,
-    sponsoredAd: async (input?: { instanceId: string | null; phase?: string; messages?: Array<{ role: string; content: string }> }) => {
-      await new Promise((resolve) => window.setTimeout(resolve, input?.phase === "prefetch" ? 80 : 300));
-      const routed = input?.phase === "routed";
-      const sidebar = input?.phase === "sidebar";
-      if (routed && !state.sponsoredCards?.routed) return { ad: null, reason: "off" as const };
-      if (sidebar && !state.sponsoredCards?.sidebar) return { ad: null, reason: "off" as const };
-      if (input?.phase === "timed" && !state.sponsoredCards?.timed) return { ad: null, reason: "off" as const };
-      const consented = routed || sidebar || (input?.instanceId === null ? state.freeModels?.consent === "granted" : state.sponsored?.consent === "granted");
-      if (!consented) return { ad: null, reason: "consent" as const };
-      if (sidebar && (!input?.messages || input.messages.length === 0)) {
+    sponsoredAd: (() => {
+      let adBlockRecheckAttempts = 0;
+      return async (input?: { instanceId: string | null; turnId?: string; phase?: string; displayNow?: boolean; messages?: Array<{ role: string; content: string }> }) => {
+        if (input?.turnId === "probe:adblock") {
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+          if (freeModelsPreview === "free-models-adblock") {
+            adBlockRecheckAttempts += 1;
+            // First click demonstrates the "Still blocked" hint unless `&mockAdBlockPass=1`; second click succeeds.
+            if (adBlockRecheckAttempts === 1 && param("mockAdBlockPass") !== "1") {
+              return { ad: null, reason: "unavailable" as const };
+            }
+          }
+          // Matches the backend's zero-side-effect `probe:adblock` answer (`200 { ad: null, reason: "no_fill" }`).
+          return { ad: null, reason: "no_fill" as const };
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, input?.phase === "prefetch" ? 80 : freeModelsPreview === "free-models-send-ad" ? 120 : 300));
+        const routed = input?.phase === "routed";
+        const sidebar = input?.phase === "sidebar";
+        if (routed && !state.sponsoredCards?.routed) return { ad: null, reason: "off" as const };
+        if (sidebar && !state.sponsoredCards?.sidebar) return { ad: null, reason: "off" as const };
+        if (input?.phase === "timed" && !state.sponsoredCards?.timed) return { ad: null, reason: "off" as const };
+        const consented = routed || sidebar || (input?.instanceId === null ? state.freeModels?.consent === "granted" : state.sponsored?.consent === "granted");
+        if (!consented) return { ad: null, reason: "consent" as const };
+        if (sidebar && (!input?.messages || input.messages.length === 0)) {
+          return {
+            ad: null,
+            reason: "needs_text" as const,
+            sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 },
+          };
+        }
+        let key: string | undefined;
+        if (sidebar) key = `sidebar:${Date.now()}`;
+        else if (routed) key = `routed:${Date.now()}`;
+        else if (input?.phase === "timed") key = `timed:${Date.now()}`;
+        // For `free-models-send-ad`, omit `gravity` so the polished native `SponsoredDockCard` renders directly above the composer.
+        const includeGravity = freeModelsPreview !== "free-models-send-ad" && freeModelsPreview !== "free-models-why";
         return {
-          ad: null,
-          reason: "needs_text" as const,
-          sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 },
+          ...(key ? { key } : {}),
+          ...(routed ? { routed: { chatId: "mock-lane-chat", instanceId: "i9d1l2e3", laneName: "pricing-page" }, proved: true } : {}),
+          ...(sidebar ? { sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 }, proved: true } : {}),
+          ad: {
+            id: freeModelsPreview === "free-models-send-ad" || freeModelsPreview === "free-models-why" ? "mock-send-ad-1" : "mock-ad-1",
+            brand: "Northwind Postgres",
+            title: "Managed Postgres with branching",
+            text: "Spin up a database branch for every pull request, then merge the schema when it lands.",
+            cta: "Learn more",
+            clickUrl: "https://trygravity.ai/",
+            impUrl: null,
+            favicon: null,
+            test: true,
+            ...(includeGravity ? { gravity: MOCK_GRAVITY_AD } : {}),
+          },
         };
-      }
-      let key: string | undefined;
-      if (sidebar) key = `sidebar:${Date.now()}`;
-      else if (routed) key = `routed:${Date.now()}`;
-      else if (input?.phase === "timed") key = `timed:${Date.now()}`;
-      return {
-        ...(key ? { key } : {}),
-        ...(routed ? { routed: { chatId: "mock-lane-chat", instanceId: "i9d1l2e3", laneName: "pricing-page" }, proved: true } : {}),
-        ...(sidebar ? { sidebar: { kind: "computer" as const, instanceId: "i9d1l2e3", laneName: "pricing-page", chatId: "mock-lane-chat", count: 2 }, proved: true } : {}),
-        ad: {
-          id: "mock-ad-1",
-          brand: "Northwind Postgres",
-          title: "Managed Postgres with branching",
-          text: "Spin up a database branch for every pull request, then merge the schema when it lands.",
-          cta: "Learn more",
-          clickUrl: "https://trygravity.ai/",
-          impUrl: null,
-          favicon: null,
-          test: true,
-          gravity: MOCK_GRAVITY_AD,
-        },
       };
-    },
+    })(),
     // A running Mac's screen link (the server's `embed=1` page, watch only unless `control`); a stopped one is refused like the server.
     macView: async (instanceId: string, input?: { control?: boolean }) => {
       await new Promise((resolve) => window.setTimeout(resolve, 250));
@@ -1467,11 +1597,11 @@ export function applyBrowserMockCloud(ade: any): void {
           state = { ...state, freeModels };
         }
         const freePlan = state.freePlan;
-        if (freePlan?.github && freePlan.github.state !== "ok" && freePlan.github.canUnlockWithCard) {
+        if (freePlan?.github?.canUnlockWithCard) {
           state = {
             ...state,
             freePlan: { ...freePlan, github: { state: "ok", oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null } },
-            hours: { ...state.hours, includedMilli: CATALOG.plans.free!.includedMilli, leftMilli: CATALOG.plans.free!.includedMilli, percentUsed: 0, state: "none" },
+            hours: freePlan.github.state === "ok" ? state.hours : { ...state.hours, includedMilli: CATALOG.plans.free!.includedMilli, leftMilli: CATALOG.plans.free!.includedMilli, percentUsed: 0, state: "none" },
           };
         }
         for (const listener of statusListeners) listener();
@@ -1490,8 +1620,14 @@ export function applyBrowserMockCloud(ade: any): void {
     } : {}),
     laneLife: async ({ method, args }: { method: string; args?: unknown }) => {
       if (method === "lanesWithoutComputer") return without;
+      if (method === "deletedLanes") return deletedLanes;
+      if (method === "archiveLane") return { answer: "ok" };
+      if (method === "restoreDeletedLane" || method === "removeDeletedLane") {
+        deletedLanes = deletedLanes.filter((lane) => lane.laneId !== (args as { laneId: string }).laneId);
+        return { ok: true };
+      }
       if (method === "listJobs") return [];
-      if (method === "workState") return { unpushed: false, checked: true };
+      if (method === "workState") return mockWorkState(fix.lanes.find((spec) => spec.id === (args as { instanceId: string }).instanceId));
       console.info(`[browser mock] cloud.laneLife ${method}`);
       if (method === "changeTier") return mockTierJob(machines, args as CloudLaneChangeTierArgs);
       if (method === "retryJob" || method === "promoteJobNow" || method === "cancelJob" || method === "dismissJob") return null;
@@ -1553,6 +1689,87 @@ export function applyBrowserMockCloud(ade: any): void {
     read: async () => ({ enabled: accessOn, signInEnd: null }),
     onChanged: () => () => undefined,
   };
+  if (freeModelsPreview && ade.agentChat) {
+    const previewModelId = freeModelsPreview === "free-models-zero" || freeModelsPreview === "free-models-picker"
+      ? "opencode/ade-free/gpt-6-luna"
+      : "opencode/ade-free/deepseek-v4.1-flash-1214";
+    const previewModelAlias = previewModelId.replace(/^opencode\//, "");
+    const targetSessionIds = new Set(["mock-session-claude-1", "mock-session-codex-1"]);
+    const patchSummary = (row: any) => {
+      if (!row || !targetSessionIds.has(String(row.sessionId ?? row.id ?? ""))) return row;
+      return {
+        ...row,
+        provider: "opencode",
+        modelId: previewModelId,
+        model: previewModelAlias,
+        status: freeModelsPreview === "free-models-send-ad" || freeModelsPreview === "free-models-why" ? "active" : "idle",
+        title: freeModelsPreview === "free-models-zero"
+          ? "Refactor token middleware"
+          : freeModelsPreview === "free-models-send-ad" || freeModelsPreview === "free-models-why"
+            ? "Add rate-limit headers to API"
+            : freeModelsPreview === "free-models-adblock"
+              ? "Debug checkout webhook"
+              : "Compare free models",
+      };
+    };
+    const buildPreviewEvents = (sessionId: string) => {
+      const t0 = new Date(now - 90_000).toISOString();
+      const t1 = new Date(now - 45_000).toISOString();
+      const t2 = new Date(now - 10_000).toISOString();
+      if (freeModelsPreview === "free-models-zero") {
+        return [
+          { sessionId, timestamp: t0, event: { type: "user_message", turnId: "turn-fm-zero", text: "Refactor the OAuth token refresh middleware to avoid duplicate refreshes." } },
+          { sessionId, timestamp: t1, event: { type: "status", turnId: "turn-fm-zero", turnStatus: "started", modelId: previewModelId, model: previewModelAlias } },
+          {
+            sessionId,
+            timestamp: t2,
+            event: {
+              type: "error",
+              turnId: "turn-fm-zero",
+              message: "You've used today's allowance for this model. It resets at midnight UTC. DeepSeek V4.1 Flash and GLM 5.3 Flash are still available right now.",
+              detail: "free_models_limit",
+              errorInfo: { code: "free_models_limit", model: previewModelId },
+            },
+          },
+          { sessionId, timestamp: t2, event: { type: "done", turnId: "turn-fm-zero", status: "error", modelId: previewModelId, model: previewModelAlias } },
+        ];
+      }
+      if (freeModelsPreview === "free-models-send-ad" || freeModelsPreview === "free-models-why") {
+        return [
+          { sessionId, timestamp: t1, event: { type: "user_message", turnId: "turn-fm-send-1", text: "Add standard RateLimit-* headers to our Express API endpoints and update the tests." } },
+          { sessionId, timestamp: t2, event: { type: "status", turnId: "turn-fm-send-1", turnStatus: "started", modelId: previewModelId, model: previewModelAlias } },
+          { sessionId, timestamp: t2, event: { type: "text", turnId: "turn-fm-send-1", text: "Scanning the API middleware to locate the existing rate-limiter configuration..." } },
+        ];
+      }
+      return [
+        { sessionId, timestamp: t0, event: { type: "user_message", turnId: "turn-fm-1", text: "Check why the webhook signature verifier rejects replayed timestamps." } },
+        { sessionId, timestamp: t1, event: { type: "status", turnId: "turn-fm-1", turnStatus: "started", modelId: previewModelId, model: previewModelAlias } },
+        { sessionId, timestamp: t2, event: { type: "text", turnId: "turn-fm-1", text: "The verifier compares `Date.now()` (milliseconds) against the header's Unix seconds. Multiplying the header value by `1000` fixes the skew check." } },
+        { sessionId, timestamp: t2, event: { type: "done", turnId: "turn-fm-1", status: "completed", modelId: previewModelId, model: previewModelAlias } },
+      ];
+    };
+    const origList = ade.agentChat.list?.bind(ade.agentChat);
+    const origGetSummary = ade.agentChat.getSummary?.bind(ade.agentChat);
+    const origGetEventHistory = ade.agentChat.getEventHistory?.bind(ade.agentChat);
+    if (origList) {
+      ade.agentChat.list = async (args: unknown) => {
+        const rows = await origList(args);
+        return Array.isArray(rows) ? rows.map(patchSummary) : rows;
+      };
+    }
+    if (origGetSummary) {
+      ade.agentChat.getSummary = async (args: unknown) => patchSummary(await origGetSummary(args));
+    }
+    if (origGetEventHistory) {
+      ade.agentChat.getEventHistory = async (arg: { sessionId: string; maxEvents?: number }) => {
+        if (targetSessionIds.has(String(arg?.sessionId ?? ""))) {
+          const events = buildPreviewEvents(arg.sessionId);
+          return { sessionId: arg.sessionId, events, truncated: false, hasOlderHistory: false, tailStartOffset: null };
+        }
+        return await origGetEventHistory(arg);
+      };
+    }
+  }
   if (param("mockCloudChatLane") === "asleep") {
     const adeCloudBridge = ade.adeCloud ?? {};
     const previousCall = adeCloudBridge.accountCall;

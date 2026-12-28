@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { CloudApiError } from "../../../shared/cloudApiClient";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 import type { BrowserAccountClient } from "../account/client";
 import { createAccountSettingsNamespace } from "./accountSettings";
@@ -264,5 +265,169 @@ describe("webclient accountSettings adapter", () => {
     await ns.list({ scope: ACCOUNT_SCOPE_ALL });
     expect(fetchMock).toHaveBeenCalledTimes(3);
     off?.();
+  });
+
+  it("refuses machine.checks-allowed.* writes targeting Cloud computers, wrong scope, or unverified hosts (H5)", async () => {
+    const client = makeAccountClient(1);
+    const ns = createAccountSettingsNamespace(undefined, client);
+    // 1. Wrong scope rejected before touching push-relay.
+    const wrongScope = await ns.set({ scope: "project:p1", key: "machine.checks-allowed.studio", value: { allowed: true } });
+    expect(wrongScope.ok).toBe(false);
+    // 2. Unverifiable Cloud API fails closed without writing to push-relay.
+    const unverified = await ns.set({ scope: ACCOUNT_SCOPE_ALL, key: "machine.checks-allowed.studio", value: { allowed: true } });
+    expect(unverified.ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 3. Verified Cloud computer is rejected; verified non-Cloud local computer succeeds.
+    const verifiedClient = {
+      ...client,
+      loadMachines: vi.fn(async () => ({
+        machines: [
+          { machineKey: "local-studio", name: "Mac Studio", cloud: null },
+          { machineKey: "cloud-box", name: "Cloud Mac", cloud: { state: "running" } },
+        ],
+      })),
+      cloudApi: () => ({
+        listComputers: vi.fn(async () => [{ machineKey: "cloud-box" }]),
+      }),
+    } as unknown as BrowserAccountClient;
+    const verifiedNs = createAccountSettingsNamespace(undefined, verifiedClient);
+    const cloudRefusal = await verifiedNs.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "machine.checks-allowed.cloud-box",
+      value: { allowed: true, updatedAt: "2026-12-26T00:00:00Z" },
+    });
+    expect(cloudRefusal.ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { ok: true, updatedAt: "2026-12-26T00:00:00Z" }),
+    );
+    const localOk = await verifiedNs.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "machine.checks-allowed.local-studio",
+      value: { allowed: false, updatedAt: "2026-12-26T00:00:00Z" },
+    });
+    expect(localOk.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 4. H4: 403/404 on `/cloud/instances` must verify via `/cloud/bootstrap?instances=0`,
+    // failing closed when bootstrap is null/404 and rejecting machines marked cloud in bootstrap.
+    const bootstrap404Client = {
+      ...client,
+      loadMachines: vi.fn(async () => ({
+        machines: [{ machineKey: "local-studio", name: "Mac Studio", cloud: null }],
+      })),
+      cloudApi: () => ({
+        listComputers: vi.fn(async () => { throw new CloudApiError("forbidden", "no_access", 403); }),
+        bootstrap: vi.fn(async () => null),
+      }),
+    } as unknown as BrowserAccountClient;
+    const ns404 = createAccountSettingsNamespace(undefined, bootstrap404Client);
+    const closedOnNullBootstrap = await ns404.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "machine.checks-allowed.local-studio",
+      value: { allowed: true, updatedAt: "2026-12-26T00:00:00Z" },
+    });
+    expect(closedOnNullBootstrap.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const bootstrapCloudClient = {
+      ...client,
+      loadMachines: vi.fn(async () => ({
+        machines: [
+          { machineKey: "local-studio", name: "Mac Studio", cloud: null },
+          { machineKey: "blocked-cloud", name: "Blocked Box", cloud: null },
+        ],
+      })),
+      cloudApi: () => ({
+        listComputers: vi.fn(async () => { throw new CloudApiError("forbidden", "no_access", 403); }),
+        bootstrap: vi.fn(async () => ({
+          machines: {
+            machines: [
+              { machineKey: "local-studio", cloud: null },
+              { machineKey: "blocked-cloud", cloud: { state: "stopped" } },
+            ],
+          },
+        })),
+      }),
+    } as unknown as BrowserAccountClient;
+    const nsBoot = createAccountSettingsNamespace(undefined, bootstrapCloudClient);
+    const refusedCloudInBoot = await nsBoot.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "machine.checks-allowed.blocked-cloud",
+      value: { allowed: true, updatedAt: "2026-12-26T00:00:00Z" },
+    });
+    expect(refusedCloudInBoot.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { ok: true, updatedAt: "2026-12-26T00:00:00Z" }),
+    );
+    const allowedLocalInBoot = await nsBoot.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "machine.checks-allowed.local-studio",
+      value: { allowed: true, updatedAt: "2026-12-26T00:00:00Z" },
+      expectedAccountUserId: "user_1",
+    });
+    expect(allowedLocalInBoot.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 5. M4: Mismatched expectedAccountUserId or mid-batch account switch is rejected without writing to push-relay.
+    const mismatchedOwner = await nsBoot.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "machine.checks-allowed.local-studio",
+      value: { allowed: false, updatedAt: "2026-12-26T00:00:00Z" },
+      expectedAccountUserId: "user_other",
+    });
+    expect(mismatchedOwner.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const switchClient = makeAccountClient(1);
+    const switchNs = createAccountSettingsNamespace(undefined, switchClient);
+    const pendingSwitchWrite = switchNs.set({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "appearance.theme",
+      value: "dark",
+      expectedAccountUserId: "user_1",
+    });
+    // Switch account before the microtask batch flushes.
+    switchClient.advanceLease();
+    const switchedResult = await pendingSwitchWrite;
+    expect(switchedResult.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 6. M4 (late DELETE): Account A's delayed DELETE response arriving after Account B signs in
+    // must NOT delete Account B's cached explicit OFF setting or notify Account B listeners.
+    const lateClient = makeAccountClient(1);
+    const nsA = createAccountSettingsNamespace(undefined, lateClient);
+    const nsB = createAccountSettingsNamespace(undefined, lateClient);
+    const onChangedB = vi.fn();
+    const offB = nsB.onChanged?.(onChangedB);
+    let resolveDeleteA!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveDeleteA = resolve; }));
+    const deleteA = nsA.remove!({
+      scope: ACCOUNT_SCOPE_ALL,
+      key: "appearance.theme",
+      expectedAccountUserId: "user_1",
+    });
+    // Wait until Account A's DELETE fetch has been dispatched, then switch to Account B and populate B's cache.
+    await vi.waitFor(() => expect(resolveDeleteA).toBeTypeOf("function"));
+    lateClient.advanceLease();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, {
+        ok: true,
+        settings: [{ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme", value: "light", updatedAt: "2026-12-26T00:00:00Z" }],
+      }),
+    );
+    const beforeLateDelete = await nsB.get({ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme" });
+    expect(beforeLateDelete).toEqual({ ok: true, value: "light" });
+    // Now Account A's delayed 200 DELETE resolves: must return rejected and leave Account B's cached row intact.
+    resolveDeleteA(jsonResponse(200, { ok: true }));
+    expect((await deleteA).ok).toBe(false);
+    expect(onChangedB).not.toHaveBeenCalled();
+    const afterLateDelete = await nsB.get({ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme" });
+    expect(afterLateDelete).toEqual({ ok: true, value: "light" });
+    offB?.();
   });
 });

@@ -42,6 +42,7 @@ import {
 } from "./lib/legacyBundledSkillsCleanup";
 export { cleanupLegacyBundledAdeSkillsForCli, inferAgentSkillsRootForCliEntry };
 import { isSourceCheckoutRuntimeModule } from "./runtimePackaging";
+import { noteLoggedBrainFailure, reportBrainFailure } from "./sentry/brainFailures";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { machineTelemetryIdReader } from "../../desktop/src/main/services/analytics/machineTelemetryId";
 import { spawnTakeoverMark } from "../../desktop/src/shared/sessionSpawnNesting";
@@ -426,6 +427,7 @@ import { captureProblem } from "../../desktop/src/shared/sentry/capture";
 import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
 import { redactedSessionLead } from "../../desktop/src/shared/lead";
+import { leadRestLine, leadWaitsForLine } from "../../desktop/src/shared/leadRestLine";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader, noteCloudChatPublishedProof } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -1474,6 +1476,7 @@ export async function createAdeRuntime(args: {
       codedError(failure.message, code),
       { dbPath: paths.dbPath, projectRoot, detail, ...(sqliteClass ? { sqliteClass } : {}) },
     );
+    noteLoggedBrainFailure(coded);
     throw environmentFailure ? markExpected(coded, "environment") : coded;
   }
   clearLastFailure({ kind: "project", projectRoot });
@@ -2695,6 +2698,19 @@ export async function createAdeRuntime(args: {
     // The CTO acting on the account's other machines, for this project's
     // repository there. Built when the CTO's tools are, and reads nothing from
     // the account until one of them reaches another machine.
+    let ctoCloudBrainAccess: Promise<import("../../desktop/src/main/services/adeCloud/cloudBrainAccess").CloudBrainAccess> | null = null;
+    const getCtoCloudBrainAccess = () => {
+      ctoCloudBrainAccess ??= Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudBrainAccess"),
+        import("../../desktop/src/main/services/adeCloud/cloudAccess"),
+      ]).then(([{ createCloudBrainAccess }, { cloudAccessDepsFor }]) => createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => accountAuthService,
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+        runningVersion: () => ctoAppVersion,
+        logger,
+      })));
+      return ctoCloudBrainAccess;
+    };
     let ctoCrossMachine: ReturnType<typeof createCtoCrossMachineBridge> | null = null;
     const getCtoCrossMachine = () => {
       ctoCrossMachine ??= createCtoCrossMachineBridge({
@@ -2705,6 +2721,72 @@ export async function createAdeRuntime(args: {
         getAccess: () => ctoStateService.getCrossMachineAccess(),
         getLinkedRemoteChats: () => ctoMemoryService.listLinkedRemoteChats(),
         accountProjects: () => accountProjectsOnThisComputer(accountAuthService.getStatus().userId ?? null),
+        checkRemoteWorkTarget: async (machine, callerChatSessionId) =>
+          (await getCtoCloudBrainAccess()).checkRemoteWorkTarget(machine, callerChatSessionId),
+        authorizeDeviceWork: async (target) => {
+          const runtime = runtimeForCtoActions;
+          const chatSessionId = target.callerChatSessionId?.trim() || null;
+          if (!runtime || !chatSessionId) {
+            throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
+          }
+          const [
+            { deviceWorkFor, readRegisteredPeerHealth },
+            { devicePickKindOfAction, devicePickReasonOfAction },
+            { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, DEVICE_PLACE_HERE, machinePlace },
+            { isAdeCloudComputer },
+            { evaluatePeerAutoChecks, isAutoAllowedChecksDomain, readHydratedMachineChecksSetting },
+          ] = await Promise.all([
+            import("../../desktop/src/main/services/adeActions/registry"),
+            import("../../desktop/src/main/services/devicePicks/devicePickActions"),
+            import("../../desktop/src/shared/devicePicks"),
+            import("../../desktop/src/main/services/adeCloud/cloudComputerRules"),
+            import("../../desktop/src/shared/machineChecksTrust"),
+          ]);
+          const kind = devicePickKindOfAction(target.domain, target.action, target.onMac);
+          if (!kind) return;
+          if (target.isThisMachine) {
+            await deviceWorkFor(runtime).picks.authorize({
+              kind,
+              chatSessionId,
+              laneId: null,
+              target: DEVICE_PLACE_HERE,
+            });
+            return;
+          }
+          const eligibleForAutoChecks = !target.ownRunner
+            && !target.isCloud
+            && !isAdeCloudComputer()
+            && isAutoAllowedChecksDomain(target.domain, kind);
+          const autoAllowChecks = async () => {
+            const [setting, health] = await Promise.all([
+              readHydratedMachineChecksSetting(runtime.accountSettingsStore, target.machineKey, { logger }),
+              readRegisteredPeerHealth(target.machineKey, 2_500),
+            ]);
+            return evaluatePeerAutoChecks({
+              verifiedOwn: target.verifiedOwn,
+              isCloud: target.isCloud,
+              ownRunner: target.ownRunner,
+              hostIsCloud: isAdeCloudComputer(),
+              domain: target.domain,
+              kind,
+              machineName: target.machineName,
+              setting,
+              health,
+            });
+          };
+          await deviceWorkFor(runtime).picks.authorize({
+            kind,
+            chatSessionId,
+            laneId: null,
+            target: target.ownRunner
+              ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX)
+              : machinePlace(target.machineKey),
+            targetLabel: target.ownRunner ? undefined : target.machineName,
+            why: devicePickReasonOfAction(target.action),
+            approved: target.ownRunner,
+            alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
+          });
+        },
         // Another project open on this machine, reached through the brain.
         callInProject: scoutsArgs
           ? (project, call) => {
@@ -3926,6 +4008,8 @@ export async function createAdeRuntime(args: {
     /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */
     const settleFromAccount = async (sessionId: string, settledAt: string): Promise<boolean> => {
       const { settled, abortedBy } = await sessionService.settleSessionReportingAbort(sessionId, { settledAt, source: "user" });
+      // A Lead never settles, so asking again changes nothing.
+      if (abortedBy === "lead") return false;
       if (abortedBy) throw new Error(`settle_${abortedBy}`);
       return settled;
     };
@@ -3953,6 +4037,22 @@ export async function createAdeRuntime(args: {
             });
             const projectKey = normalizeGitRemoteIdentity(readGitOriginUrl(projectRoot));
             const liveStatus = summary?.status ?? row.status ?? null;
+            const stoppedForRest = liveStatus !== "active" && cloudChatStoppedForRest(sessionId);
+            // An ask (`daex chat ask`) waits on the person as a question card does.
+            const needsPerson = summary?.awaitingInput === true || Boolean(row.lead && row.attentionRequestedAt);
+            // Read while this computer sleeps: it says what is true then. Beside the Lead's own note, never in its place.
+            const restLine = row.lead && liveStatus !== "active"
+              ? leadRestLine({
+                hasNote: Boolean(row.statusNote),
+                needsPerson,
+                crewAtWork: agentChatService?.countLeadCrewAtWork?.(sessionId) ?? 0,
+                waitsFor: leadWaitsForLine(summary ?? {}) ?? await agentChatService?.leadCrewWaitsFor?.(sessionId).catch((error: unknown) => {
+                  logger.warn("cloud.lead_crew_waits_read_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+                  return null;
+                }) ?? null,
+                stopped: stoppedForRest || Boolean(row.lastTurnFailedAt),
+              })
+              : null;
             // The lane's color, so a client shows this lane in it while the computer rests (the list is cached).
             // Undefined when the list can't be read: unknown, so the uploader keeps the color the copy has.
             const shownLane = cloudLaneOfMainCheckout(laneService, row.laneId);
@@ -3970,9 +4070,9 @@ export async function createAdeRuntime(args: {
               // error reads "failed". So while the computer rests the saved
               // row says Stopped or Failed, not Done. One that waits on the
               // person says Needs you.
-              status: liveStatus !== "active" && cloudChatStoppedForRest(sessionId)
+              status: stoppedForRest
                 ? SAVED_CHAT_STOPPED_STATUS
-                : summary?.awaitingInput
+                : needsPerson
                   ? SAVED_CHAT_WAITING_STATUS
                   : liveStatus !== "active" && row.lastTurnFailedAt
                     ? "failed"
@@ -4005,6 +4105,7 @@ export async function createAdeRuntime(args: {
               lead: redactedSessionLead(row.lead, redactSecrets),
               startedAt: row.startedAt || null,
               statusNote: row.statusNote ? redactSecrets(row.statusNote) : null,
+              ...(row.lead ? { restLine } : {}),
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
@@ -4037,7 +4138,7 @@ export async function createAdeRuntime(args: {
             if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
             if (edit.workGroup !== undefined) sessionService.setWorkGroup(sessionId, edit.workGroup);
             if (edit.snoozedUntil) {
-              if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
+              if (Date.parse(edit.snoozedUntil) > Date.now() && !row.lead) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
               // It ended while the computer slept, and so does the longer snooze it took the place of.
               else sessionService.wakeSession(sessionId, "timer");
             } else if (edit.snoozedUntil === null) {
@@ -6387,6 +6488,7 @@ export async function createAdeRuntime(args: {
         try {
           await currentSyncService.initialize();
         } catch (error) {
+          reportBrainFailure("sync_initialize", error);
           logger.warn("sync.runtime_initialize_failed", {
             error: error instanceof Error ? error.message : String(error),
           });

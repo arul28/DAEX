@@ -3,7 +3,7 @@
  * brain's `cloud_phone.release`): the uploaded source archived for a device,
  * signed by Xcode's automatic signing through the account's App Store Connect
  * key, and sent to App Store Connect. A release is the account's one build
- * at a time (`claimBuild` in `phoneRevylBuild.ts`), counted in the paid
+ * at a time (`claimBuild` in `phoneRevylBuild.ts`), counted in the
  * plan's Revyl limit like any build; it starts no phone and spends no credits.
  */
 
@@ -12,6 +12,7 @@ import { readVaultItem, type RelayEnv } from "./accountVault";
 import { ACCOUNT_SCOPE_ALL } from "../../../desktop/src/shared/accountSettingsScope";
 import { fail, json } from "./http";
 import {
+  RELEASE_EXIT,
   SCRIPT_START,
   buildCaches,
   buildRunning,
@@ -29,7 +30,7 @@ import {
   type RevylBuildInput,
 } from "./phoneRevylBuild";
 import { UUID, callParts, stringArg, workspaceJson, type WorkspaceRow } from "./phoneRevylWorkspace";
-import { logCloud, type CloudEnv } from "./store";
+import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /** What one release is, on top of a build's choices: chosen by the brain's arguments only, never a command it sends. */
 export type RevylReleaseInput = Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "expo" | "image" | "cacheKey" | "lockfiles"> & {
@@ -91,7 +92,9 @@ const REVYL_STEP_COMMAND_MAX = 8192;
  *   first writes the same signed app to `build/App.ipa`: Revyl refuses a
  *   build that names no artifact.
  * Every failure Apple's tools name (a build number used before, a key
- * without the rights to sign) ends with one line that says what to do.
+ * without the rights to sign, a team with no iPhone) ends with one line that
+ * says what to do, and with its own exit code (`RELEASE_EXIT`), which is how
+ * the server knows it from the project's own errors.
  */
 function releaseCommand(input: RevylReleaseInput): string {
   return [
@@ -133,15 +136,17 @@ function releaseCommand(input: RevylReleaseInput): string {
     "CODE_FILE=\"$OUT/code\"",
     `CLEAN=${input.clean ? "clean" : ""}`,
     `ade_xcodebuild() { if ade_auth "$@" -scheme "$SCHEME" -configuration ${input.configuration} -destination generic/platform=iOS -archivePath "$OUT/App.xcarchive" -derivedDataPath "$ROOT/build" CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY='Apple Development' PROVISIONING_PROFILE_SPECIFIER= DEVELOPMENT_TEAM="$TEAM" CURRENT_PROJECT_VERSION="$BN" $CLEAN archive; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
-    ...xcodebuildWithMetalSteps("archiving"),
+    // Automatic signing makes a development profile for the archive, and Apple makes none for a team with no device.
+    `ade_unsigned() { if grep -q 'has no devices' "$LOG"; then echo 'error: This Apple team has no registered iPhone, and Apple needs one to sign. Add its UDID at developer.apple.com/account/resources/devices, then run the release again.' >&2; exit ${RELEASE_EXIT.no_device}; elif ! grep -Eq ':[0-9]+:[0-9]+: error:' "$LOG" && grep -Eq 'No profiles for|requires a provisioning profile|No signing certificate|No Account for Team|Program License Agreement' "$LOG"; then exit ${RELEASE_EXIT.signing}; fi; }`,
+    ...xcodebuildWithMetalSteps("archiving", "ade_unsigned; "),
     "ade_export() {",
     `  printf '${RELEASE_EXPORT_OPTIONS}\\n' "$1" "$TEAM" > "$OUT/$1.plist"`,
     "  if ade_auth -exportArchive -archivePath \"$OUT/App.xcarchive\" -exportOptionsPlist \"$OUT/$1.plist\" -exportPath \"$OUT/$1\" > \"$OUT/export.log\" 2>&1; then CODE=0; else CODE=$?; fi",
     "  cat \"$OUT/export.log\"",
     "  if [ \"$CODE\" = 0 ]; then return 0; fi",
-    "  if grep -Eqi 'bundle version must be higher|already been uploaded|DUPLICATE|Redundant Binary' \"$OUT/export.log\"; then echo \"error: App Store Connect already has build $BN of this version. Run the release again with a higher --build-number.\" >&2;",
-    "  elif grep -Eqi 'cloud signing|cloud-managed|not been given access|permission|FORBIDDEN' \"$OUT/export.log\"; then echo 'error: The App Store Connect key cannot sign for the App Store: connect an Admin key (daex integrations connect appstore).' >&2; fi",
-    "  exit \"$CODE\"",
+    `  if grep -Eqi 'bundle version must be higher|already been uploaded|Redundant Binary|INVALID.DUPLICATE|value that has already been used' "$OUT/export.log"; then echo "error: App Store Connect already has build $BN of this version. Run the release again with a higher --build-number." >&2; exit ${RELEASE_EXIT.duplicate};`,
+    `  elif grep -Eqi 'cloud signing|cloud-managed|not been given access|FORBIDDEN' "$OUT/export.log"; then echo 'error: The App Store Connect key cannot sign for the App Store: connect an Admin key (daex integrations connect appstore).' >&2; exit ${RELEASE_EXIT.key_rights}; fi`,
+    `  exit ${RELEASE_EXIT.upload}`,
     "}",
     "echo \"DAEX: signing build $BN.\"",
     "ade_export export",
@@ -260,10 +265,10 @@ function resultIdOf(body: Record<string, unknown> | null): string | null {
 
 /**
  * `build.release`: one signed release of the uploaded source, as the
- * account's one build. `refusal`: why a release may not run here (`phones.ts`:
- * the pause, a paid plan, the plan's Revyl limit); the key is read only after
- * it, and before any claim, so an account with no key spends nothing. The key
- * goes to Revyl only as a build secret named for this claim
+ * account's one build. The caller checked the shared build allowance and
+ * supplied its time limit. The key is read before any claim, so an account
+ * with no key spends nothing. The key goes to Revyl only as a build
+ * secret named for this claim
  * (`releaseSecretName`), made once the claim is held. It is deleted when the
  * build ends (`endBuild`), at once when Revyl refuses the start, and at the
  * account's next build otherwise (`dropEndedReleaseSecrets`: a refused start
@@ -278,11 +283,9 @@ export async function routeRevylRelease(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { refusal, authorization, onEnded }: { refusal: () => Promise<Response | null>; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
+  { timeoutSeconds, authorization, onEnded }: { timeoutSeconds: number; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
 ): Promise<Response> {
   const { args } = callParts(body);
-  const refused = await refusal();
-  if (refused) return refused;
   const place = await revylBuildWorkspace(env, userId, now);
   if (place instanceof Response) return place;
   const { workspace, app } = place;
@@ -299,7 +302,7 @@ export async function routeRevylRelease(
   if (key instanceof Response) return key;
   const value = releaseSecretValue(key);
   if (!value) return fail("appstore_key_invalid", "The App Store Connect key on this account can't be read as one. Connect it again with daex integrations connect appstore.", 409);
-  const claim = await claimBuild(env, workspace, null, now, onEnded);
+  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
   if (!claim) return buildRunning();
   await sweepReleaseSecrets(env, workspace);
   const secret = releaseSecretName(claim);
@@ -309,13 +312,13 @@ export async function routeRevylRelease(
   const secretId = made.status < 300 ? resultIdOf(made.body) : null;
   if (!secretId) {
     // A secret Revyl made but whose answer was lost: swept now, while this claim still holds the account's build.
-    logCloud("cloud.phone_release_secret_failed", { userId, status: made.status });
+    reportCloudFailure("cloud.phone_release_secret_failed", { userId, code: `http_${made.status}` }, "cloud-builds");
     await sweepReleaseSecrets(env, workspace);
     await unclaimBuild(env, claim);
     return fail("phone_unavailable", "The release couldn't start right now. Try again in a moment.", 502);
   }
   await env.DB.prepare("update cloud_phone_builds set secret_ref = ? where id = ?").bind(secretId, claim).run();
-  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey);
+  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey, { timeoutSeconds });
   const { answer } = started;
   if (started.refused) {
     // Nothing runs, so the key leaves at once with the claim. A delete that failed ends the claim instead, so the

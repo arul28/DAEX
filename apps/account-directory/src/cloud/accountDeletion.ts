@@ -11,12 +11,12 @@ import { CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./
 import { deletedAccountKey } from "./deletedAccount";
 import { deleteScoutTexts } from "./scoutTexts";
 import {
-  deleteComputer,
   isPendingId,
   listComputers,
   type AccountRow,
   type CloudEnv,
 } from "./store";
+import { deleteThroughGate } from "./deleteGate";
 
 /**
  * Everything ADE Cloud holds for an account being deleted (Clerk `user.deleted`):
@@ -44,7 +44,8 @@ export async function deleteCloudAccount(
     const provider = createComputerProvider(env as CloudEnv);
     if (!provider) throw new Error("no_provider_key");
     for (const computer of real) {
-      await deleteComputer(env, provider, computer, { who: "system", reason: "account_deleted" }, now);
+      const gone = await deleteThroughGate(env as CloudEnv, provider, computer, { who: "system", reason: "account_deleted" }, { ask: { at: now, save: "none" } });
+      if (!gone.ok) throw new Error(gone.code);
     }
   }
   // Any Mac drive still kept under the account's label (a Mac closed earlier whose drive delete failed).
@@ -98,6 +99,7 @@ export async function deleteCloudAccount(
   ]);
   // Lane names, repository origins and branches of lanes whose computer is gone.
   await env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ?").bind(userId).run();
+  await env.DB.batch(["cloud_lane_archives", "cloud_computer_saves", "cloud_delete_asks"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)));
   // Saved chats, their queued messages, CLI and shell copies, Git summaries and fork capsules, then the key.
   await deleteAllAccountChats(env, userId);
   // The account lane index: every machine's lane names, branches and PR numbers.

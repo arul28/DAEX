@@ -13,6 +13,8 @@ import { adeCloudAccountBlock, type AdeCloudTrayAction } from "../chat/useAdeClo
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { Banner, NoticePopover, type NoticeAction } from "../ui/notice";
 import { cloudAdsViewOf, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
+import { openCloudComputerLimitCard } from "./CloudComputerLimitCard";
+import { CONTINUE_ON_OWN_COMPUTER_LABEL, openContinueOnOwnComputer } from "../laneMove/ContinueOnOwnComputer";
 import { cloudLaneRestartOs, cloudLaneRestartProblem, cloudLaneRestartTier, useStartLaneOnNewComputer } from "./CloudLaneWithoutComputer";
 import { CLOUD_MAC_NAME, cloudMacOfferOf } from "../../../shared/cloudMac";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
@@ -261,9 +263,15 @@ export function CloudLaneComputerDeletedBanner({
   // In Lanes, a lane with no kept record is only its saved chats: say so, so its Delete reads plainly.
   const onlyChats = where === "lane" && !facts.kept && row && row.sessions.length > 0 ? onlyChatsLeftSentence(row.sessions.length) : null;
   if (facts.blocked) {
+    const { kept } = facts;
     const fixes: NoticeAction[] = onOpenSettings
-      ? facts.blocked.actions.map((action) => ({ label: TRAY_ACTION_LABEL[action], onClick: () => onOpenSettings(action) }))
+      ? facts.blocked.actions.map((action) => ({
+        label: TRAY_ACTION_LABEL[action],
+        // The limit card knows this lane, so it can also move it to the person's own computer.
+        onClick: () => (action === "computer-limit" ? openCloudComputerLimitCard(null, facts.laneId) : onOpenSettings(action)),
+      }))
       : [];
+    if (kept) fixes.push({ label: CONTINUE_ON_OWN_COMPUTER_LABEL, ...(fixes.length ? { variant: "secondary" as const } : {}), onClick: () => openContinueOnOwnComputer(kept) });
     return (
       <Banner
         layout="inline"

@@ -306,7 +306,7 @@ describe("a lane delete and the lane's branch name", () => {
     return { db, repo, root, service, lane, commit, name, recorded, branches };
   };
 
-  it("waits for a rename that is between git and the lane's record", async () => {
+  it.each([false, true])("waits for a rename between git and the lane record (branch bound: %s)", async (bound) => {
     const { db, repo, service, lane, commit, name, recorded, branches } = await start();
     try {
       commit();
@@ -318,13 +318,21 @@ describe("a lane delete and the lane's branch name", () => {
       vi.spyOn(db, "run").mockImplementation((sql, params) => {
         if (!deletes.length && sql === "begin" && fs.existsSync(renamedRef)) {
           recordedAtStart = recorded();
-          deletes.push(service.delete({ laneId: lane.id, force: true }));
+          const request = service.delete({ laneId: lane.id, force: true, ...(bound ? { expectedBranchRef: lane.branchRef } : {}) });
+          void request.catch(() => undefined);
+          deletes.push(request);
         }
         save(sql, params);
       });
       await name();
-      const deleted = await deletes[0]!;
       expect(recordedAtStart).toBe("daex/1a2b3c4d");
+      if (bound) {
+        await expect(deletes[0]!).rejects.toThrow(/branch changed/);
+        expect(recorded()).toBe("daex/one-word-reply");
+        expect(branches()).toEqual(["daex/one-word-reply", "main"]);
+        return;
+      }
+      const deleted = await deletes[0]!;
       expect(branches()).toEqual(["main"]);
       // The commit only that branch held is in the saved copy.
       expect(deleted.savedWork).toBeTruthy();
@@ -339,7 +347,12 @@ describe("a lane delete and the lane's branch name", () => {
       fs.writeFileSync(path.join(lane.worktreePath, "unsaved.txt"), "unsaved");
       let naming: ReturnType<typeof name> | null = null;
       onStart = () => { naming = name(); };
-      const deleted = await service.delete({ laneId: lane.id, force }).then(() => true, () => false);
+      const deleting = service.delete({ laneId: lane.id, force }).then(() => true, () => false);
+      for (const change of [{ keepChats: true }, { deleteRemoteBranch: true }, { expectedBranchRef: "other" }]) {
+        await expect(service.delete({ laneId: lane.id, force, background: true, ...change }))
+          .rejects.toThrow(/different choices/);
+      }
+      const deleted = await deleting;
       await naming;
       expect(deleted).toBe(force);
       expect(branches()).toEqual(left);
@@ -357,7 +370,17 @@ describe("a lane delete and the lane's branch name", () => {
       git(repo, "remote", "add", "origin", remote);
       git(repo, "branch", "develop");
       git(repo, "push", "-q", "origin", "main", "develop");
+      const confirmed = { laneId: lane.id, force: true, deleteRemoteBranch: true, keepChats: true, expectedBranchRef: lane.branchRef };
+      await service.ensurePrimaryLane();
+      expect((await service.getDeleteRisk(lane.id)).canKeepChats).toBe(false);
+      await expect(service.delete(confirmed)).rejects.toThrow(/can't move the chats/);
+      service.setOnDeletedLaneRestored(async () => ({ reopened: [], failed: 0 }));
+      expect(await service.getDeleteRisk(lane.id)).toMatchObject({ canBindBranch: true, canKeepChats: true });
+      // Even a ref shortening to the same GitHub branch is a different local choice.
+      await expect(service.delete({ ...confirmed, expectedBranchRef: "origin/" + lane.branchRef })).rejects.toThrow(/branch changed/);
       git(lane.worktreePath, "switch", "-q", "develop");
+      await expect(service.delete(confirmed)).rejects.toThrow(/checked-out branch/);
+      expect(service.listDeleteProgress()).toHaveLength(0);
       git(repo, "branch", "-D", "daex/1a2b3c4d");
       onStart = () => service.updateBranchRef(lane.id, "develop");
       await service.delete({ laneId: lane.id, force: true, deleteRemoteBranch: true });

@@ -1,3 +1,4 @@
+import { decodeDeleteLaneRequest } from "../../../shared/laneDeleteFollow";
 import { createProjectCopyService } from "../projects/projectCopyService";
 import { COPY_ACTIONS, hostedCreateInput, projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
@@ -247,6 +248,7 @@ import type { ProductAnalyticsService } from "../analytics/productAnalyticsServi
 import { createAccountSignInAnalytics } from "../analytics/accountSignInAnalytics";
 import { NO_NOTE_FEEDBACK_MESSAGE, sendSentryUserFeedback } from "../../sentry/userFeedback";
 import { IpcHandlerTimeoutError } from "../../sentry/ipcHandlerTimeout";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { armDeadline } from "../../../shared/deadlineTimer";
 import { noteRendererMemory } from "../../rendererMemoryLedger";
 import {
@@ -374,7 +376,8 @@ import type {
   RestoreLaneResult,
   ResolveLaneBranchDriftArgs,
   ResolveLaneBranchDriftResult,
-  DeleteLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteLaneRequest,
   RestoreDeletedLaneArgs,
   DockLayout,
   FileChangeEvent,
@@ -1063,7 +1066,7 @@ import { registerCloudPhoneViewIpc } from "../adeCloud/registerCloudPhoneViewIpc
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { startStartupLoopStallWatch, takeStartupLoopStalls } from "../logging/startupLoopStalls";
 import { registerCloudSavedChatsIpc } from "../cloudChats/registerCloudSavedChatsIpc";
-import { createMcpRegistryService } from "../mcp/mcpRegistryService";
+import { createMcpRegistryService, mcpSettingsDecision } from "../mcp/mcpRegistryService";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import { clearComposioActiveCache, writeComposioActiveCache } from "../composio/composioAppsCache";
 import { createMacAppsService } from "../macApps/macAppsService";
@@ -1114,7 +1117,7 @@ import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMa
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureFeatureUsedAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -8571,11 +8574,16 @@ export function registerIpc({
     }
   });
 
-  handle(IPC.lanesDelete, async (_event, arg: DeleteLaneArgs): Promise<void> => {
+  handle(IPC.lanesDelete, async (_event, request: DeleteLaneRequest) => {
+    const arg = decodeDeleteLaneRequest(request);
     const ctx = ensureLaneContext();
-    const teardownEnv = await buildLaneEnvTeardown(ctx, arg.laneId, { includeArchived: true });
-    await ctx.laneService.delete(arg, { teardownEnv });
+    const teardownEnv = await buildLaneEnvTeardown(ctx, arg.laneId, {
+      includeArchived: true,
+      skipReconciliation: arg.expectedSessionIds !== undefined,
+    });
+    const result = await ctx.laneService.delete(arg, { teardownEnv });
     releaseLaneRuntimeResources(ctx, arg.laneId);
+    return result;
   });
 
   handle(IPC.lanesDeleteCancel, async (_event, arg: { laneId: string }) => {
@@ -8597,6 +8605,9 @@ export function registerIpc({
 
   handle(IPC.lanesRestoreDeleted, async (_event, arg: RestoreDeletedLaneArgs) =>
     ensureLaneContext().laneService.restoreDeletedLane(arg));
+
+  handle(IPC.lanesDeleteGithubBranch, async (_event, arg: DeleteGithubBranchArgs) =>
+    ensureLaneContext().laneService.deleteGithubBranch(arg));
 
   handle(IPC.lanesRemoveDeleted, async (_event, arg: { id: string }) =>
     ensureLaneContext().laneService.removeDeletedLane(arg));
@@ -11453,6 +11464,7 @@ export function registerIpc({
         }
       } catch (error) {
         logSceneFailure("scene.attach_proof_failed", error);
+        reportDesktopFailure("scene_save", "attach_proof", error, { outcome: "unknown" });
         return false;
       }
     },
@@ -11570,10 +11582,12 @@ export function registerIpc({
           }
         } catch (error) {
           logSceneNote("scene.still_not_filed", { path: artifactPath, error: String(error) });
+          reportDesktopFailure("scene_save", "file_still", error, { outcome: "unknown" });
         }
         return record;
       } catch (error) {
         logSceneFailure("scene.store_still_failed", error);
+        reportDesktopFailure("scene_save", "store_still", error, { outcome: "not_filed" });
         return null;
       }
     },
@@ -13870,8 +13884,14 @@ export function registerIpc({
         args.scope,
         args.key,
         args.value,
-        { expectedAccountUserId: args.expectedAccountUserId },
+        { expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue },
       );
+      if (result.ok && args.key.startsWith("mcp.")) {
+        const action = mcpSettingsDecision(args.key, args.expectedValue, args.value);
+        if (action) captureFeatureUsedAnalytics({
+          analytics: productAnalyticsService, surface: "desktop", feature: "mcp_servers", action, outcome: "completed",
+        });
+      }
       // The chat service reads the same cache file on its next action; this is
       // the immediate pass so a live chat does not send one more Fast turn.
       if (result.ok && args.scope === FAST_MODE_SETTING_SCOPE && args.key === FAST_MODE_SETTING_KEY) {
@@ -13889,7 +13909,9 @@ export function registerIpc({
       _event,
       args: { scope: string; key: string } & AccountSettingsWriteOptions,
     ): Promise<AccountSettingsResult<null>> =>
-      await accountSettingsSyncService.remove(args.scope, args.key, { expectedAccountUserId: args.expectedAccountUserId }),
+      await accountSettingsSyncService.remove(args.scope, args.key, {
+        expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue,
+      }),
   );
 
   handle(
@@ -14402,13 +14424,13 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySyncWhere,
-    async (_event, args: { server: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null),
+    async (_event, args: { server: string; connectionId?: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryPruneSecrets,
-    async (_event, args: { server: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null),
+    async (_event, args: { server: string; connectionId?: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryScan,
@@ -14419,12 +14441,12 @@ export function registerIpc({
     IPC.mcpRegistryImport,
     async (
       _event,
-      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null },
+      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string },
     ): Promise<McpRegistryImportResult> =>
       await mcpRegistryService.importServer(
         String(args?.name ?? ""),
         args?.projectRoot ?? null,
-        { where: args?.where, projects: args?.projects },
+        { where: args?.where, projects: args?.projects, expected: args?.expected, provider: args?.provider },
       ),
   );
   // The sign-in opens a browser and listens for its redirect on this
@@ -14448,8 +14470,8 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySignOut,
-    async (_event, args: { server?: string }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.signOut(String(args?.server ?? "")),
+    async (_event, args: { server?: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.signOut(String(args?.server ?? ""), args?.connectionId),
   );
 
   // All 7 "This Mac" native apps (Messages delegated to MessagesIntegrationService + Contacts, Notes, Reminders, Calendar, Mail, Location).

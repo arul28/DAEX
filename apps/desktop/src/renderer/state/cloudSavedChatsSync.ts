@@ -5,6 +5,7 @@
  */
 
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
+import { reportPersistenceFailure } from "../lib/reportPersistenceFailure";
 import { findMachineProject, remoteProjectBindingKey } from "../../shared/projectIdentity";
 import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
 import type { CloudLaneOverview, CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
@@ -894,11 +895,14 @@ export function dropWaitingCloudSavedChatsRead(): void {
  * window: a few tries follow by themselves. After them the wait counts again,
  * so a part that always fails is not read at every focus.
  */
-function readFailed(context: SavedChatsContext): void {
+function readFailed(context: SavedChatsContext, applyingRows = false): void {
   if (!stillWanted(context)) return;
   failedReads += 1;
   cancelRetry();
-  if (failedReads > MAX_FAILED_READ_RETRIES) return;
+  if (failedReads > MAX_FAILED_READ_RETRIES) {
+    if (applyingRows && !queuedContext) reportPersistenceFailure("saved_chats_sync", "apply_failed");
+    return;
+  }
   lastReadAtMs = Date.now() - (MIN_REFRESH_INTERVAL_MS - FAILED_READ_PAUSE_MS);
   retryTimer = setTimeout(() => {
     retryTimer = null;
@@ -925,17 +929,23 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   lastReadProjectKey = scopeKey;
   // Deletes confirmed after this tick are newer than this read's answer.
   const startTick = deleteTick;
+  let applyingRows = false;
   try {
     // Read the project's DAEX Cloud overview first when keyed by repository: it
     // already includes the first page of saved chats alongside lanes, sessions,
     // and Git summaries. For a repo-less resting cloud folder, list by machineKey.
     let overviewFailed = false;
-    const overview = await readProjectOverview(context.projectKey).catch((error: unknown) => {
+    const answer = await readProjectOverview(context.projectKey).catch((error: unknown) => {
       console.warn("[cloud] the project overview read failed", error instanceof Error ? error.message : String(error));
       overviewFailed = true;
       return null;
     });
     if (!stillWanted(context)) return;
+    // An archived lane and its chats are in Settings › Deleted & Archived, and in no list here.
+    const archivedLaneIds = new Set((answer?.lanes ?? []).flatMap((lane) => (lane.archivedAt != null ? [lane.laneId] : [])));
+    const overview = answer && archivedLaneIds.size
+      ? { ...answer, lanes: answer.lanes.filter((lane) => !archivedLaneIds.has(lane.laneId)), sessions: answer.sessions?.filter((row) => !row.laneId || !archivedLaneIds.has(row.laneId)) }
+      : answer;
     let list: Awaited<ReturnType<typeof paginateSavedChats>> | null;
     if (overview && Array.isArray(overview.chats)) {
       // Overview carries a smaller first page (50 rows vs 500), so allow a full
@@ -955,6 +965,8 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // is read on the scout's own page, so it lists nowhere here.
     const scoutChats = list.chats.length || hydratedSavedChatRows.size ? await scoutsByChatId() : new Map<string, string>();
     if (!stillWanted(context)) return;
+    // All bridge reads have settled. Only the renderer applies the rows.
+    applyingRows = true;
     const store = rootAppStoreApi.getState();
     // Live here: connected, not named asleep by the account, and its rows not
     // dimmed. A connection can stay up after its computer stopped answering
@@ -976,6 +988,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         : (context.projectId != null && row.projectId === context.projectId))
       && !scoutChats.has(row.chatId)
       && !isNativeSubagentCopy(row)
+      && !(row.laneId && archivedLaneIds.has(row.laneId))
       && !deletedAfter(startTick, row.laneId, row.chatId),
     ).map((row) => withLaterPatches(startTick, row.chatId, row));
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {
@@ -1032,7 +1045,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         || (told?.state === "deleted" && box == null)
         || (told?.state !== "exists" && (cloudBoxes != null ? !existsInCloud : !told && !connection && cloudLaneIndexFresh() && !existsInCloud));
       const knownState = box?.state ?? laneComputer?.state ?? cloudComputerState ?? null;
-      const resting = gone || (knownState != null && knownState !== "running");
+      const resting = gone || knownState === "asleep" || knownState === "stopped" || knownState === "stopping";
       // A lane's own computer reads as ADE Cloud, asleep or awake, as the live
       // list names it; its connection keeps the lane name it was made with.
       machineFacts.set(lowerKey, { connection, gone, resting, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });
@@ -1243,7 +1256,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const machineKey = computer.machineKey;
       // A machine whose every saved chat now shows from another computer
       // still gets its lane row here.
-      if (!machineKey || showsSavedChats.has(machineKey) || goneMachineKeys.has(machineKey.toLowerCase())) continue;
+      if (!machineKey || archivedLaneIds.has(computer.laneId) || showsSavedChats.has(machineKey) || goneMachineKeys.has(machineKey.toLowerCase())) continue;
       if (!computer.projectOrigin || !sameRepositoryNow(computer.projectOrigin, context.projectKey)) continue;
       const connection = connectionFor(context.connections, machineKey, computer.instanceId);
       if (liveHere(connection)) continue;
@@ -1793,7 +1806,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   } catch (error) {
     // Keep what the list last showed.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
-    readFailed(context);
+    readFailed(context, applyingRows);
   } finally {
     inFlight = false;
     const next = queuedContext;

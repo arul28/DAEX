@@ -293,7 +293,7 @@ async function alertCostStep(env: CloudEnv, micros: number, limitUsd: number | n
     : `Your free-use cap is $${limitUsd}; it counts free use only and has its own alerts.`;
   const topLines = top.map((row) => `${row.user_id}: ${usd(row.cost)}`);
   const result = await sendCloudEmail(env, {
-    owner: true,
+    owner: true, retryOnFailure: true,
     subject: `DAEX Cloud passed $${step} this month`,
     text: [
       `This month's estimated cost passed $${step}. It is ${usd(micros)} now.`,

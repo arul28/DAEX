@@ -555,6 +555,7 @@ export function createClaudeSubprocessReaper(args: {
     const ownerAliveUntilMs = ownerAliveUntil(record);
     if (Date.now() - goneSinceMs >= WINDOWS_GONE_RECORD_KEEP_MS) return null;
     if (ownerAliveUntilMs == null && record.pid === process.pid) return null;
+    if (record.goneSinceMs === goneSinceMs && record.ownerAliveUntilMs === ownerAliveUntilMs) return record;
     return { ...record, goneSinceMs, ...(ownerAliveUntilMs != null ? { ownerAliveUntilMs } : {}) };
   };
 
@@ -736,7 +737,13 @@ export function createClaudeSubprocessReaper(args: {
       if (isWindows) survivors.push(record);
       terminatePid(record, reason);
     }
-    writeRegistry(survivors.filter((record) => !live.has(record.pid)));
+    // Every project opens a reaper on the same registry. Avoid replacing
+    // another process's file on a clean startup. A new Windows gone marker
+    // replaces its record even when the number of records stays the same.
+    const next = survivors.filter((record) => !live.has(record.pid));
+    if (next.length !== records.length || next.some((record, i) => record !== records[i])) {
+      writeRegistry(next);
+    }
   };
 
   reapStaleRegistry("startup");

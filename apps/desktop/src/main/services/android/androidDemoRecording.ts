@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { DemoArtifactMetadata, DemoEngine, DemoRect, DemoTrack, DemoTrackEvent } from "../../../shared/demoVideo/demoContract";
 import type { AndroidRecordingSegment } from "../../../shared/types/androidEmulator";
 import { readDemoMp4 } from "../demoVideo/demoMp4Source";
-import { DemoRecordingUnusableError, demoLengths, produceDemoVideo } from "../demoVideo/demoRenderService";
+import { DemoRawOversizeError, DemoRecordingUnusableError, demoLengths, produceDemoVideo } from "../demoVideo/demoRenderService";
 import { isStuckMediaProcessError } from "../demoVideo/demoChildStop";
 import { ensureFfmpegTools, ffmpegDownloadable, resolveFfmpegTools, runFfmpeg } from "../demoVideo/ffmpegDemoEngine";
 import { planPlainDemo } from "../../../shared/demoVideo/demoPlanner";
@@ -360,11 +360,6 @@ export async function produceAndroidRecordingVideo(args: {
   const frames = segments.reduce((sum, segment) => sum + segment.frames, 0);
   const signal = AbortSignal.timeout(args.budgetMs ?? ANDROID_DEMO_BUDGET_MS);
   const rawPath = outputPath.replace(/\.mp4$/u, ".raw.mp4");
-  const keepParts = (reason: string, driveStuck = false): AndroidRecordingVideo => {
-    logger.warn("android.recording_join_failed", { parts: segments.length, reason });
-    return { ...androidRawVideoFallback(segments, wallMs, reason), ...(driveStuck ? { driveStuck: true } : {}) };
-  };
-
   let rawSize: Size = segments[0]!;
   let track = args.track;
   if (segments.length === 1) {
@@ -374,11 +369,12 @@ export async function produceAndroidRecordingVideo(args: {
       rawSize = await joinSegments({ segments, rawPath, engines: args.engines, signal, logger });
       track = remapAndroidTrackToCanvas(args.track, segments, rawSize);
     } catch (error) {
-      const reason = `the parts of the turned screen could not be joined (${getErrorMessage(error)}), so each part is kept`;
+      const reason = "the parts of the turned screen could not be joined, so each part is kept";
+      const driveStuck = isStuckMediaProcessError(error);
       // Stuck on the drive: removing the half-joined file would freeze this process.
-      if (isStuckMediaProcessError(error)) return keepParts(reason, true);
-      fs.rmSync(rawPath, { force: true });
-      return keepParts(reason);
+      if (!driveStuck) fs.rmSync(rawPath, { force: true });
+      logger.warn("android.recording_join_failed", { parts: segments.length, reason, error: getErrorMessage(error) });
+      return { ...androidRawVideoFallback(segments, wallMs, reason), ...(driveStuck ? { driveStuck: true } : {}) };
     }
     for (const segment of segments) fs.rmSync(segment.path, { force: true });
   }
@@ -410,14 +406,17 @@ export async function produceAndroidRecordingVideo(args: {
     // No demo (no engine, a download that failed or took too long, a render
     // error, a raw file over 10 MB with no engine): the video is still kept
     // and filed as it was recorded, at any size.
+    const driveStuck = isStuckMediaProcessError(error);
     const reason = signal.aborted
       ? `the demo took longer than ${Math.round((args.budgetMs ?? ANDROID_DEMO_BUDGET_MS) / 1000)} s`
-      : getErrorMessage(error).replace(/^The demo video could not be made: /u, "");
-    logger.warn("android.recording_demo_fallback", { reason });
+      : error instanceof DemoRawOversizeError ? error.fallbackReason
+      : driveStuck ? "the recording's drive stopped answering while making the demo"
+      : "the demo video could not be made";
+    logger.warn("android.recording_demo_fallback", { reason, ...(!signal.aborted ? { error: getErrorMessage(error) } : {}) });
     // The recording's drive stopped answering mid-render: no synchronous call
     // may touch it again, or this whole process freezes with it. The raw file
     // is filed where it is, size unknown.
-    if (isStuckMediaProcessError(error)) {
+    if (driveStuck) {
       const segment: AndroidRecordingSegment = { path: rawPath, width: rawSize.width, height: rawSize.height, durationMs: wallMs, bytes: 0, frames };
       return { ...androidRawVideoFallback([segment], wallMs, reason), driveStuck: true };
     }

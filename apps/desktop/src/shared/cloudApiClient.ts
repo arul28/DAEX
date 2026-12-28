@@ -67,7 +67,8 @@ import {
   type CloudComputerStatus,
   type CloudBackupKind,
   type CloudBackupReport,
-  type CloudBackupReportState,
+  type CloudBackupReportAnswer,
+  type CloudRestoreResult,
   type CloudBackupUploadCommit,
   type CloudBackupUploadStart,
   type CloudBackupUploadStarted,
@@ -132,9 +133,10 @@ import type {
   CloudUpstreamGithub, CloudUpstreamGithubDisconnected, CloudUpstreamGithubSignIn, CloudUpstreamGithubStart, CloudUpstreamGithubStarted,
   CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamJoin, CloudUpstreamJoinAnswer, CloudUpstreamStart, CloudUpstreamTask,
 } from "../../../account-directory/src/cloud/contract";
-import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
+import type { CloudComputerSignInAnswer, CloudDeletedLane, CloudLaneArchiveAsks, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
-import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
+import { CLOUD_SAVE_FIRST_TIMEOUT_MS, cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
+import type { CloudLaneArchiveAnswer } from "./cloudLaneLife";
 import type { CloudMentionModelsAnswer } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
 import type { CloudResizeResources, CloudSignInAsk } from "./cloudMachineActions";
@@ -266,6 +268,8 @@ export const CLOUD_LAUNCH_START_TIMEOUT_MS = 6 * 60_000;
 
 type RequestOptions = {
   body?: unknown;
+  /** Recheck cancellation after authentication, including a token refresh, before sending. */
+  beforeSend?: () => void;
   raw?: { bytes: BodyInit; contentType: string };
   /** No bearer: the computer's join. */
   anonymous?: boolean;
@@ -383,6 +387,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         return markExpected(new CloudApiError(timedOut ? `${BRAND.CLOUD_NAME} did not answer in time. Try again.` : `${BRAND.CLOUD_NAME} can't be reached. Check your connection.`, timedOut ? "timeout" : "network", 0), "network");
       };
       let response: Response;
+      init.beforeSend?.();
       try {
         response = await fetcher(requestUrl, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
       } catch (error) {
@@ -627,8 +632,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * message, Small). A scout's own computer is `CloudBotLaunchRequest`
      * (`kind: "bot"`).
      */
-    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest) =>
-      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
+    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest, beforeSend?: () => void) =>
+      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, beforeSend, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
     activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1"), { conditional: true }),
@@ -645,12 +650,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * `deleteComputer`: the person saw that someone used its computer (`computerInUse`) and chose to delete
      * that work too. Without it, a used computer is kept (`keptComputerId` on the answer).
      */
-    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean; /** The computer that yes is for. */ computerId?: string | null } = {}) =>
+    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean; /** The computer that yes is for. */ computerId?: string | null; beforeSend?: () => void } = {}) =>
       request<CloudLaunchRecord>("DELETE", launchUrl(
         launchPath(launchId),
         ...(options.deleteComputer ? [CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER] : []),
         ...(options.deleteComputer && options.computerId ? [`${CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY}=${encodeURIComponent(options.computerId)}`] : []),
-      )),
+      ), { beforeSend: options.beforeSend }),
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
     launchFreeModel: (launchId: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: {} }),
     /** A chat waiting in its sign-in step switches to ANY chosen provider/model on the same cloud computer. */
@@ -696,9 +701,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     deleteComputer: (
       instanceId: string,
-      args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number } = {},
+      args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number; withoutCopy?: boolean } = {},
     ) =>
-      request<{ deleted: true }>("DELETE", instancePath(instanceId), { body: args }),
+      // The server saves what is on a computer before every delete. `saveFirst` says that this app asks the person when it can't.
+      request<{ deleted: true }>("DELETE", instancePath(instanceId), !args.withoutCopy
+        ? { body: { ...args, saveFirst: true }, timeoutMs: CLOUD_SAVE_FIRST_TIMEOUT_MS }
+        : { body: args }),
     /** Runs a shell command on the computer; set `onlyIfRunning` to fail with 409 `computer_asleep` instead of waking a resting box. */
     exec: (instanceId: string, command: string, timeoutMs: number, options?: { onlyIfRunning?: boolean }) =>
       request<{ exitCode: number; stdout: string; stderr: string }>("POST", `${instancePath(instanceId)}/exec`, {
@@ -758,9 +766,31 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       (await orNullOn404(() => request<{ lanes?: CloudLaneWithoutComputer[] }>("GET", CLOUD_PATHS.lanesWithoutComputer)))?.lanes ?? [],
     forgetLaneWithoutComputer: (laneId: string) =>
       request<{ forgotten?: boolean }>("DELETE", `${CLOUD_PATHS.lanesWithoutComputer}/${encodeURIComponent(laneId)}`),
+    /** Archives or unarchives a cloud lane with nothing awake (`laneArchive.ts`). */
+    archiveLane: async (laneId: string, archived: boolean): Promise<CloudLaneArchiveAnswer> => {
+      try {
+        const answer = await orNullOn404(() => request<{ ok?: boolean }>("POST", `${CLOUD_PATHS.laneArchive}/${encodeURIComponent(laneId)}`, { body: { archived } }));
+        return answer ? "ok" : "unsupported";
+      } catch (error) {
+        if (error instanceof CloudApiError && error.code === "computer_awake") return "awake";
+        throw error;
+      }
+    },
+    /** From a cloud computer: what the person did to its lane while it slept. None from an older server. */
+    laneArchiveAsks: async (instanceId: string): Promise<CloudLaneArchiveAsks["asks"]> =>
+      (await orNullOn404(() => request<CloudLaneArchiveAsks>("GET", CLOUD_PATHS.laneArchive, { headers: { [CLOUD_INSTANCE_HEADER]: instanceId } })))?.asks ?? [],
+    laneArchiveDone: (instanceId: string, ask: CloudLaneArchiveAsks["asks"][number]) =>
+      request<{ ok?: boolean }>("POST", CLOUD_PATHS.laneArchive, { body: { instanceId, ...ask } }),
+    /** The cloud lanes deleted in the last 30 days, with saved work. Null from an older server, which keeps none. */
+    deletedLanes: async (): Promise<CloudDeletedLane[] | null> => {
+      const answer = await orNullOn404(() => request<{ lanes?: CloudDeletedLane[] }>("GET", CLOUD_PATHS.deletedLanes));
+      return answer ? answer.lanes ?? [] : null;
+    },
+    restoreDeletedLane: (laneId: string) => request<{ ok?: boolean }>("POST", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}/restore`, { body: {} }),
+    removeDeletedLane: (laneId: string) => request<{ ok?: boolean }>("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`),
     /**
-     * The kept lane came back on this machine (`toMachineKey`): its record goes, and its
-     * data under every other key; what moved here stays. An older server answers 404 and deletes nothing.
+     * Finish a local move. Keep the destination's chats and any Git work the app
+     * couldn't verify. Only an exact receipt permits removal of a Git copy.
      */
     forgetMovedLaneWithoutComputer: (laneId: string, moved: CloudLaneMovedRequest) =>
       request<{ forgotten?: boolean }>("POST", `${CLOUD_PATHS.lanesWithoutComputer}/${encodeURIComponent(laneId)}/moved`, { body: moved }),
@@ -1048,10 +1078,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       orNullOn404(() => request<{ deleted: boolean }>("DELETE", cloudCapsulePath(machineKey, chatId))),
     /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
     /** The account's newest lane backups (of one lane with `laneId`; with `machineKey` all that one computer made or restored), newest first; empty from an older server. */
-    laneBackups: async (laneId?: string | null, machineKey?: string | null): Promise<CloudLaneBackup[]> => {
+    laneBackups: async (laneId?: string | null, machineKey?: string | null, includeIgnored = false): Promise<CloudLaneBackup[]> => {
       const query = new URLSearchParams();
       if (laneId) query.set("laneId", laneId);
       if (machineKey) query.set("machineKey", machineKey);
+      if (includeIgnored) query.set("includeIgnored", "1");
       const all = new Map<string, CloudLaneBackup>();
       // `next` gets smaller with each page, so this ends; an older server names none and gives its first 200.
       for (let before = Infinity; ;) {
@@ -1087,12 +1118,14 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** From a cloud computer: it applied this backup (the one with `fingerprint`) to its own lane. */
     markLaneBackupRestored: (machineKey: string, laneId: string, instanceId: string, fingerprint: string) =>
       request<{ ok: true }>("POST", cloudBackupPath(machineKey, laneId, "restored"), { body: { instanceId, fingerprint } }),
+    reportCloudRestore: (instanceId: string, result: CloudRestoreResult) =>
+      request<{ ok: true }>("POST", `${CLOUD_PATHS.backups}/restore-result`, { body: { instanceId, result }, timeoutMs: 3_000 }),
     /** From the person: deletes one lane's saved work for good. */
     forgetLaneBackup: (machineKey: string, laneId: string) =>
       request<{ deleted: number }>("POST", cloudBackupPath(machineKey, laneId, "forget"), { body: {} }),
     /** From a cloud computer: the state of every lane after a save. Null from an older server. */
     reportLaneBackups: (report: CloudBackupReport) =>
-      orNullOn404(() => request<{ state: CloudBackupReportState }>("POST", `${CLOUD_PATHS.backups}/report`, { body: report })),
+      orNullOn404(() => request<CloudBackupReportAnswer>("POST", `${CLOUD_PATHS.backups}/report`, { body: report })),
     /** Moves a restored chat's saved copy to this computer's machine key, with its full history. */
     moveSavedChat: (fromMachineKey: string, chatId: string, move: CloudChatMoveRequest) =>
       request<CloudChatMoveResult>("POST", cloudChatMovePath(fromMachineKey, chatId), { body: move }),

@@ -68,6 +68,8 @@ struct SettingsMachinePage: View {
 
         SettingsMachinePageContent(
           machine: machine,
+          isCloud: isCloud,
+          syncService: service,
           busy: controller.busyMachineIds.contains(machine.id),
           error: controller.errors[machine.id],
           updateOrigin: updateOrigin,
@@ -396,6 +398,8 @@ func settingsMachineCanManageAccounts(_ machine: SettingsMachine, fleet: Machine
 /// management menu. Shared by live pages and DEBUG previews.
 struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
+  var isCloud = false
+  var syncService: SyncService? = nil
   var busy = false
   var error: SettingsMachineError?
   /// Where "Update & restart" asks from; nil leaves the updates card off.
@@ -448,6 +452,14 @@ struct SettingsMachinePageContent<Screens: View>: View {
         if let memoryFleetKey, machine.isLive {
           SettingsMachineMemorySection(fleetKey: memoryFleetKey, machineName: machine.title)
         }
+
+        SettingsMachineChecksSection(
+          accountMachineKey: machine.account?.machineKey,
+          fleetKey: machine.machineKey,
+          machineName: machine.title,
+          isCloud: isCloud,
+          syncService: syncService
+        )
 
         if let inventory = machine.account?.inventory {
           VStack(alignment: .leading, spacing: 0) {
@@ -949,5 +961,303 @@ struct SettingsCloudMachineRow: View {
     guard count > 0 else { return "No cloud lanes yet" }
     let lanes = count == 1 ? "1 lane computer" : "\(count) lane computers"
     return "\(lanes), \(awake) awake. A computer wakes when you send it work."
+  }
+}
+
+// MARK: - Per-computer automatic checks trust (`machine.checks-allowed.<machineKey>`)
+
+/// Native iOS parity for Settings › Your computers › `<computer>` ›
+/// "Let agents run checks here without asking". Reads and writes strictly to
+/// the signed-in account (`/attention/account/settings`, scope `all`), verifies
+/// non-Cloud status fail-closed before saving, and stays visible & dimmed with
+/// reason for DAEX Cloud computers, signed-out accounts, or load failures.
+/// Pure key resolution & validation for per-computer automatic checks trust
+/// (`machine.checks-allowed.<accountMachineKey>`). Fleet keys (`machine:<deviceId>`)
+/// contain a colon rejected by push-relay's `parseSettingKey`; callers must resolve
+/// the real account machine key first.
+enum SettingsMachineChecksKey {
+  private static let allowedChars = CharacterSet(
+    charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+  )
+
+  static func validate(_ rawKey: String?) -> String? {
+    guard let key = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+    guard key.unicodeScalars.allSatisfy({ allowedChars.contains($0) }) else { return nil }
+    return key
+  }
+
+  static func resolve(
+    accountMachineKey: String?,
+    fleetKey: String?,
+    mapFleetKey: (String) -> String?
+  ) -> String? {
+    if let direct = validate(accountMachineKey) { return direct }
+    if let fleetKey, let mapped = mapFleetKey(fleetKey), let valid = validate(mapped) { return valid }
+    return nil
+  }
+
+  /// Whether a `/cloud/instances` failure should fall back to `/cloud/bootstrap?instances=0`
+  /// for authoritative Cloud-key verification (matching Desktop & hosted web).
+  static func shouldTryBootstrapFallback(after error: Error) -> Bool {
+    guard let cloudError = error as? CloudServerClient.Failure else { return false }
+    switch cloudError {
+    case .noAccess:
+      return true
+    case .refused(let code, _, _):
+      return code == "account_blocked"
+    default:
+      return false
+    }
+  }
+}
+
+private struct SettingsMachineChecksSection: View {
+  let accountMachineKey: String?
+  let fleetKey: String?
+  let machineName: String
+  let isCloud: Bool
+  let syncService: SyncService?
+
+  @ObservedObject private var account = AccountService.shared
+  @State private var loaded = false
+  @State private var loadError: String? = nil
+  @State private var allowed = true
+  @State private var saving = false
+  @State private var saveError: String? = nil
+
+  private static let keyPrefix = "machine.checks-allowed."
+  private static let isoFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+  }()
+
+  private var validKey: String? {
+    SettingsMachineChecksKey.resolve(
+      accountMachineKey: accountMachineKey,
+      fleetKey: fleetKey,
+      mapFleetKey: { account.accountMachineKey(forFleetKey: $0) }
+    )
+  }
+
+  private var signedIn: Bool { account.phase == .signedIn }
+
+  private var disabled: Bool {
+    isCloud || validKey == nil || !signedIn || !loaded || loadError != nil || saving
+  }
+
+  private var effectiveChecked: Bool {
+    !isCloud && validKey != nil && signedIn && loaded && loadError == nil && allowed
+  }
+
+  private var hint: String {
+    if isCloud {
+      return "\(Brand.cloudName) computers use credits, so agents always ask before running checks there."
+    }
+    if validKey == nil {
+      if account.machinesState == .loaded && fleetKey != nil {
+        return "Sign this computer into your \(Brand.name) account to sync automatic checks."
+      }
+      return "Still identifying this computer…"
+    }
+    if !signedIn {
+      return "Sign in to \(Brand.name) to sync this across your computers."
+    }
+    if !loaded {
+      return "Checking your account setting…"
+    }
+    if let loadError {
+      return loadError
+    }
+    if effectiveChecked {
+      return "iPhone simulators and Android emulators from your other computers run here automatically while this computer has room. Still asks if it’s busy or low on memory."
+    }
+    return "Always asks you with a card before agents on your other computers run simulators or emulators here."
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ADEFlatSectionHeader("Agent checks")
+      Toggle(isOn: Binding(
+        get: { effectiveChecked },
+        set: { next in
+          guard !disabled, let key = validKey else { return }
+          Task { await save(machineKey: key, next: next) }
+        }
+      )) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Let agents run checks here without asking")
+            .font(.body)
+            .foregroundStyle(disabled ? ADEColor.textSecondary : ADEColor.textPrimary)
+          Text(hint)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .disabled(disabled)
+      .opacity(disabled ? 0.65 : 1)
+      .padding(.vertical, 6)
+
+      if let saveError {
+        Text(saveError)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.danger)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .task(id: "\(validKey ?? ""):\(account.phase == .signedIn):\(isCloud)") {
+      await load()
+    }
+  }
+
+  @MainActor
+  private func load() async {
+    saveError = nil
+    guard !isCloud, signedIn, let key = validKey else {
+      loaded = true
+      loadError = nil
+      allowed = !isCloud
+      return
+    }
+    loaded = false
+    loadError = nil
+    do {
+      let raw = try await AccountSettingsClient().read(scope: "all", key: Self.keyPrefix + key)
+      guard !Task.isCancelled else { return }
+      allowed = Self.parseAllowed(raw)
+      loaded = true
+    } catch {
+      guard !Task.isCancelled else { return }
+      if !Self.isExpectedError(error) {
+        CrashReporting.capture(error, context: ["area": "settings_machine_checks", "op": "load"])
+      }
+      loaded = true
+      loadError = "Couldn't load your account setting. Try again in a moment."
+    }
+  }
+
+  @MainActor
+  private func save(machineKey key: String, next: Bool) async {
+    saving = true
+    saveError = nil
+    defer { saving = false }
+    let expectedOwnerId = account.identity?.userId
+    guard signedIn, expectedOwnerId != nil else {
+      saveError = "Sign in to \(Brand.name) to change automatic checks for your computers."
+      return
+    }
+    guard let syncService else {
+      saveError = "Couldn't verify whether that computer is a \(Brand.cloudName) computer right now. Try again in a moment."
+      return
+    }
+    // Authoritative fail-closed directory + Cloud verification matching desktop & hosted web.
+    async let machinesRefresh: Void = account.loadMachines()
+    async let verifiedCloudKeysTask: Set<String>? = Self.fetchVerifiedCloudKeys(syncService: syncService)
+    _ = await machinesRefresh
+    let verifiedCloudKeys = await verifiedCloudKeysTask
+    guard !Task.isCancelled else { return }
+    guard account.phase == .signedIn, account.identity?.userId == expectedOwnerId else {
+      saveError = "Your signed-in \(Brand.name) account changed. Try again."
+      return
+    }
+    guard account.machinesState == .loaded else {
+      saveError = "Couldn't refresh your computers right now. Try again in a moment."
+      return
+    }
+    guard let verifiedCloudKeys else {
+      saveError = "Couldn't verify whether that computer is a \(Brand.cloudName) computer right now. Try again in a moment."
+      return
+    }
+    let lowerKey = key.lowercased()
+    let match = account.machines.first { $0.machineKey.caseInsensitiveCompare(key) == .orderedSame }
+    if isCloud
+      || verifiedCloudKeys.contains(lowerKey)
+      || match?.cloud != nil
+      || (match.map { settingsMachineIsCloud($0, syncService: syncService) } == true) {
+      saveError = "\(Brand.cloudName) computers use credits, so agents always ask before running checks there."
+      return
+    }
+    if next && match == nil {
+      saveError = "Couldn't verify that computer on your \(Brand.name) account right now. Try again in a moment."
+      return
+    }
+    let payload: [String: Any] = [
+      "allowed": next,
+      "updatedAt": Self.isoFormatter.string(from: Date()),
+    ]
+    do {
+      try await AccountSettingsClient().write(scope: "all", key: Self.keyPrefix + key, value: payload)
+      guard !Task.isCancelled, account.phase == .signedIn, account.identity?.userId == expectedOwnerId else { return }
+      allowed = next
+    } catch {
+      guard !Task.isCancelled else { return }
+      if !Self.isExpectedError(error) {
+        CrashReporting.capture(error, context: ["area": "settings_machine_checks", "op": "save"])
+      }
+      saveError = error.localizedDescription
+    }
+  }
+
+  private static func fetchVerifiedCloudKeys(syncService: SyncService) async -> Set<String>? {
+    guard let client = await syncService.cloudServerClient() else { return nil }
+    do {
+      let instances = try await client.instances()
+      return Set(
+        instances
+          .compactMap { $0.machineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+          .filter { !$0.isEmpty }
+      )
+    } catch {
+      if SettingsMachineChecksKey.shouldTryBootstrapFallback(after: error) {
+        // Match desktop (`cloudBrainAccess.ts`) and hosted web (`accountSettings.ts`):
+        // HTTP 404 (`.noAccess`) or HTTP 403 `account_blocked` (`.refused(code: "account_blocked")`)
+        // on `/cloud/instances` does not alone prove zero Cloud computers. Verify through
+        // `/cloud/bootstrap?instances=0` and fail closed if absent/unreachable.
+        do {
+          guard let bootstrap = try await client.bootstrap(includeInstances: false) else { return nil }
+          return Set(
+            bootstrap.machines.machines
+              .filter { $0.cloud != nil }
+              .map { $0.machineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+              .filter { !$0.isEmpty }
+          )
+        } catch {
+          if !isExpectedError(error) {
+            CrashReporting.capture(error, context: ["area": "settings_machine_checks", "op": "verify_cloud_bootstrap"])
+          }
+          return nil
+        }
+      }
+      if !isExpectedError(error) {
+        CrashReporting.capture(error, context: ["area": "settings_machine_checks", "op": "verify_cloud_instances"])
+      }
+      return nil
+    }
+  }
+
+  private static func isExpectedError(_ error: Error) -> Bool {
+    if error is CancellationError || error is URLError { return true }
+    if let clientError = error as? AccountSettingsClient.ClientError {
+      switch clientError {
+      case .signedOut, .unsupported, .refused, .transport:
+        return true
+      }
+    }
+    if let cloudError = error as? CloudServerClient.Failure {
+      switch cloudError {
+      case .noAccess, .unauthorized, .refused:
+        return true
+      default:
+        return false
+      }
+    }
+    return false
+  }
+
+  private static func parseAllowed(_ raw: Any?) -> Bool {
+    if let flag = raw as? Bool { return flag }
+    if let dict = raw as? [String: Any], let flag = dict["allowed"] as? Bool { return flag }
+    return true
   }
 }

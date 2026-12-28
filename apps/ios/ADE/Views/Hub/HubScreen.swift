@@ -191,11 +191,12 @@ struct HubRootView: View, Equatable {
     for _ in 0..<7 where AccountCloudStore.shared.account == nil && !syncService.cloudServerReadFinished {
       try? await Task.sleep(for: .seconds(1))
     }
+    // Only a page still to come is worth a call to the server.
+    if WhatsNewSeen.hasChance(WhatsNewPage.textYourScoutId) { await WhatsNewOffers.shared.read() }
     guard !Task.isCancelled, whatsNewCanOpen else { return }
     let due = WhatsNewSeen.due()
     guard !due.isEmpty else { return }
-    WhatsNewSeen.markOpened()
-    whatsNew = WhatsNewShowing(pages: due)
+    whatsNew = WhatsNewShowing(pages: due, undecided: WhatsNewSeen.undecided())
   }
 
   // MARK: - Body
@@ -268,7 +269,7 @@ struct HubRootView: View, Equatable {
       .fullScreenCover(isPresented: machinesPresentation(when: machinesAsCover)) {
         HubMachinesSheet(syncService: syncService)
       }
-      .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
+      .fullScreenCover(item: $whatsNew) { WhatsNewLiveSheet(showing: $0) }
       .activeSceneTask(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
       .hubAccountProjectSheets(location: $locationTarget, publish: $publishTarget)
       .sheet(item: $removalTarget) { target in
@@ -1228,9 +1229,10 @@ struct HubRootView: View, Equatable {
       .repoOriginUrl
     let identity = gitHubIdentityByCard[project.id]
       ?? workRepoIdentity(owner: project.repoOwner, name: project.repoName)
+      ?? hostedRepoIdentity(originUrl: ownerOrigin)
       ?? workRepoIdentity(originUrl: ownerOrigin)
     if let identity,
-       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectGitHubIdentities($0).contains(identity) }) {
+       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectIdentities($0).contains(identity) }) {
       syncService.openAccountProjectScope(matched.id)
       return
     }

@@ -32,6 +32,7 @@ import { writeFileAtomic } from "../state/durableFile";
 import { hasTable, openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { captureError } from "../../../shared/sentry/capture";
+import { failureReason } from "../../sentry/desktopFailure";
 import {
   CLOUD_COMPUTER_LANE_CHECK_BUSY_MESSAGE,
   CloudComputerLaneLimitError,
@@ -132,7 +133,10 @@ function readJson(filePath: string): unknown {
   } catch (error) {
     // No file yet is the usual answer; an unreadable one is worth a report.
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      captureError(error, { level: "warning", tags: { area: "cloud_lane_hold" }, extra: { file: path.basename(filePath) }, fingerprint: ["cloud_lane_hold", "read_failed"] });
+      captureError(error, {
+        level: "warning", tags: { area: "cloud_lane_hold", step: "read", reason: failureReason(error), outcome: "fallback_empty" },
+        extra: { file: path.basename(filePath) }, fingerprint: ["cloud_lane_hold", "read_failed"],
+      });
     }
     return null;
   }
@@ -278,6 +282,9 @@ export function releaseCloudComputerLaneClaim(projectRoot: string, laneId: strin
     }, { waitMs: 2_000, label: `the ${BRAND.CLOUD_NAME} lane lock` });
   } catch (error) {
     // The claim stops counting on its own after two minutes.
-    captureError(error, { level: "warning", tags: { area: "cloud_lane_hold" }, fingerprint: ["cloud_lane_hold", "release_failed"] });
+    captureError(error, {
+      level: "warning", tags: { area: "cloud_lane_hold", step: "release", reason: failureReason(error), outcome: "hold_unreleased" },
+      fingerprint: ["cloud_lane_hold", "release_failed"],
+    });
   }
 }

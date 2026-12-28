@@ -599,6 +599,10 @@ func shortModelLabel(_ model: String?) -> String {
 
 func providerIcon(_ provider: String) -> String {
   switch providerFamilyKey(provider) {
+  case "minimax":
+    return "waveform"
+  case "particle":
+    return "atom"
   case "codex", "openai":
     return "sparkle"
   case "opencode":
@@ -643,6 +647,8 @@ let workOpenAIMakerLogoKey = "maker-openai"
 func providerAssetName(_ provider: String?) -> String? {
   guard let provider, !provider.isEmpty else { return nil }
   switch providerFamilyKey(provider) {
+  case "maker-anthropic":
+    return "ProviderAnthropic"
   case workOpenAIMakerLogoKey:
     return "ProviderOpenAI"
   case "zai":
@@ -1380,7 +1386,7 @@ func noticeTitle(for kind: String) -> String {
   case "hook": return "Hook notice"
   case "file_persist": return "File persistence"
   case "provider_health": return "Provider health"
-  case "thread_error": return "Thread notice"
+  case "thread_error": return "Chat notice"
   case "warning": return "Warning"
   case "error": return "Error"
   case "config": return "Configuration notice"

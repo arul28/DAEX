@@ -209,6 +209,11 @@ export function watchedCloudMachines(): CloudMachinesResult | null {
   return listeners.size > 0 ? snapshot.result : null;
 }
 
+/** The last read error while a surface watches the list; null when the last read succeeded or nothing watches. */
+export function watchedCloudMachinesError(): string | null {
+  return listeners.size > 0 ? snapshot.loadError : null;
+}
+
 /**
  * Reads the list again now, after an action taken where no surface watches it
  * (a cloud lane's chat header). With a surface open this is its own read;

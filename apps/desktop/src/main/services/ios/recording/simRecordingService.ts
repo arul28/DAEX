@@ -9,7 +9,7 @@ import { demoProofSentence, recordingStopSentence } from "../../../../shared/dem
 import { formatProofDuration, proofIdleCutLabel } from "../../../../shared/proofProvenance";
 import { createDemoEngineSet, type DemoEngineSet } from "../../demoVideo/demoEngines";
 import { finalPathForRaw, rawPathFor, recordingCapMsFor, watchDemoRecording } from "../../demoVideo/demoRecordingGuard";
-import { DemoRecordingUnusableError, demoLengths, produceDemoVideo } from "../../demoVideo/demoRenderService";
+import { DemoRawOversizeError, DemoRecordingUnusableError, demoLengths, produceDemoVideo } from "../../demoVideo/demoRenderService";
 import { isStuckMediaProcessError } from "../../demoVideo/demoChildStop";
 import { demoRecordingKey, demoTrackRegistry } from "../../demoVideo/demoTrackRegistry";
 import { demoTypingPace } from "../../demoVideo/demoPacing";
@@ -538,6 +538,14 @@ export function notifySimRecordingTurnEnded(chatSessionId: string | null | undef
 
 type RecordingLengths = Pick<SimRecording, "durationMs" | "wallDurationMs" | "idleCutMs">;
 
+function oversizeRawFallbackDemo(error: DemoRawOversizeError, fallbackDurationMs: number | null): DemoArtifactMetadata {
+  const seconds = error.durationSeconds ?? (fallbackDurationMs ?? 0) / 1000;
+  return {
+    plain: true, engine: null, sourceSeconds: seconds, outputSeconds: seconds,
+    cutSeconds: 0, spedUpSourceSeconds: 0, steps: [], fallbackReason: error.fallbackReason,
+  };
+}
+
 /**
  * The three lengths from a `record-stop` reply.
  *
@@ -1040,6 +1048,11 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
             return dropped;
           }
           filedPath = entry.rawPath;
+          if (error instanceof DemoRawOversizeError) {
+            demo = oversizeRawFallbackDemo(error, lengths.wallDurationMs ?? lengths.durationMs);
+            bytes = error.bytes;
+            lengths = demoLengths(demo);
+          }
           driveStuck = isStuckMediaProcessError(error);
         }
       }
@@ -1327,6 +1340,10 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           return dropped;
         }
         record = { ...record, path: moviePathFromHelper };
+        if (error instanceof DemoRawOversizeError) {
+          const demo = oversizeRawFallbackDemo(error, lengths.wallDurationMs ?? lengths.durationMs);
+          record = { ...record, demo, bytes: error.bytes, ...demoLengths(demo) };
+        }
         if (isStuckMediaProcessError(error)) {
           // The drive stopped answering: filing writes to it and would freeze
           // this process. The raw recording stays where it is.

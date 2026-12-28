@@ -4,13 +4,13 @@ DAEX publishes Windows through the same GitHub Release pipeline as macOS and the
 standalone runtime. Windows builds fresh on every beta and stable tag, signed and
 validated in CI. Nobody builds or uploads the Windows installer by hand.
 
-A normal release:
+For each stable release, follow the release skill.
 
-1. `beta.yml` builds, signs and publishes a beta (`vX.Y.Z-beta.N`) from a green
-   `main` commit, Windows included.
-2. A maintainer picks the newest beta that passes the Sentry gate
-   (`bash scripts/release-tools/betas.sh`) and pushes the stable tag at that
-   beta's commit.
+1. Normally, select the newest eligible published beta from `beta.yml`.
+   For an owner-requested immediate cut, select the eligible green commit
+   on `origin/main` directly.
+2. Pin that commit, merge the release notes and push the stable tag at the
+   pinned commit.
 3. GitHub Actions builds, signs and validates every platform from that tag and
    creates one unpublished GitHub Release.
 4. A maintainer checks it and makes it public.
@@ -157,23 +157,24 @@ Run the same check on `%LOCALAPPDATA%\Programs\ADE\ADE.exe`; both must report
 
 ### 1. Approve the commit and version
 
-The commit is the commit of the beta you promote:
+Follow step 1b of the [release skill](../../.agents/skills/release/SKILL.md)
+to pin `RELEASE_SHA` from an eligible published beta or, for an immediate
+release requested by the owner, directly from green `origin/main`. Both
+paths require new desktop changes since the previous stable release.
+Sentry diagnostics are optional. An immediate cut requires no beta build.
 
-```bash
-bash scripts/release-tools/betas.sh                          # the recommended: line names the beta
-node scripts/release-tools/beta-gate.mjs v<VERSION>-beta.<N>  # exit 0 is PASS
-RELEASE_SHA=$(git rev-list -n 1 v<VERSION>-beta.<N>)
-```
-
-Do not promote a beta that the gate failed (exit 1) or could not check (exit 2).
 Confirm the commit is on `main` with a successful `ci-pass`, the tag does not
 exist, `ADE_WINDOWS_PUBLIC_RELEASE_ENABLED` is `1`
 (`gh variable list --repo arul28/DAEX | grep ADE_WINDOWS_`), and the
 `ade-signing-ci` client secret has not expired.
 
-The beta already built, signed and validated Windows from this commit, so a dry
-run (`prepare-release.yml` without `windows_proof`) is optional; run it when the
-signing setup changed since that beta, and do not tag until it passes.
+For a promoted beta, confirm the signed Windows build passed on that
+commit. Run `prepare-release.yml` if the signing setup changed since then.
+For an immediate cut, do not assume a prior Windows beta build. Run
+`prepare-release.yml` on the pinned commit if Windows installation, service
+or signing paths changed. Use `windows_proof=true` for clean-host evidence.
+Wait for any required dry run to pass before tagging. Both paths still
+require the signed Windows build and validation in the release workflow.
 
 ### 2. Tag the approved commit
 
@@ -239,12 +240,13 @@ computer.
 - Publish fails with `Reference update failed (HTTP 422)`: the run tried to
   create the stable tag. Push `v<VERSION>` at the run's commit, then
   `gh run rerun <RUN_ID> --failed`.
-- A source fix reaches stable only through a new beta: merge it, let `beta.yml`
-  publish the next beta, and promote that one.
+- Merge a source fix to `main` and promote the next eligible published beta.
+  For an owner-requested immediate cut, pin the fixed green main commit
+  directly. Use a higher version for a published release. Never move a
+  published tag.
 - If `build-win-release` or either `smoke-win-release` check fails while
-  the gate is on, no draft is created. Fix the
-  source, choose a higher version, tag again. Never turn the gate off to force a
-  draft out.
+  the gate is on, no draft is created. Fix the source, choose a higher
+  version and tag again. Never turn the gate off to force a draft out.
 - Gate on but the draft has no Windows assets, or gate off but it has some: the
   draft did not come from a complete run. Leave it unpublished, delete it, rerun.
 - A problem after publication: set `ADE_WINDOWS_PUBLIC_RELEASE_ENABLED=0`, fix

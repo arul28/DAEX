@@ -10,6 +10,7 @@
  * failure here never touches the chat. No chat text reaches the logs.
  */
 
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import fs from "node:fs";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -80,10 +81,10 @@ function leadKey(row: Pick<CloudSavedChatRowInput, "lead">): string {
   return row.lead ? JSON.stringify(row.lead) : "";
 }
 
-/** The start, the status note and a peer's takeover in a row as one comparable string; "" when it has none. */
-function shownKey(row: Pick<CloudSavedChatRowInput, "startedAt" | "statusNote" | "reportingTakenOver">): string {
-  return row.startedAt || row.statusNote || row.reportingTakenOver !== undefined
-    ? JSON.stringify([row.startedAt ?? null, row.statusNote ?? null, row.reportingTakenOver ?? null])
+/** The start, the status note, a Lead's rest line and a peer's takeover in a row as one comparable string; "" when it has none. */
+function shownKey(row: Pick<CloudSavedChatRowInput, "startedAt" | "statusNote" | "restLine" | "reportingTakenOver">): string {
+  return row.startedAt || row.statusNote || row.restLine || row.reportingTakenOver !== undefined
+    ? JSON.stringify([row.startedAt ?? null, row.statusNote ?? null, row.reportingTakenOver ?? null, ...(row.restLine ? [row.restLine] : [])])
     : "";
 }
 
@@ -829,6 +830,10 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       }
       if (!response.ok) {
         const code = await response.json().then((body: { error?: { code?: string } }) => body?.error?.code ?? null).catch(() => null);
+        // Only malformed parts fail deterministically. Quota, conflict and network failures can clear.
+        if ((response.status === 400 && code === "bad_request") || (response.status === 413 && code === "part_too_large")) {
+          reportBrainServiceProblem("cloud_save", response.status === 400 ? "chat_bad_request" : "chat_part_too_large");
+        }
         // The account cap gets its own line so it's easy to spot. Either way the next turn tries again.
         log?.warn(code === "account_full" ? "cloud.chat_upload_account_full" : "cloud.chat_upload_failed", { sessionId, seq, status: response.status, code });
         stillStale();
@@ -1352,6 +1357,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         // The parent's role and note, not the subagent's.
         lead: null,
         statusNote: null,
+        restLine: null,
       };
       try {
         const response = await fetcher(cloudSavedChatPartUrl(base, machineKey, copy.chatId, 1), {

@@ -1,3 +1,4 @@
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
 import type { CloudWaitUntil } from "./analytics";
 import {
@@ -46,7 +47,10 @@ const DEFAULT_LIST_LIMIT = 100;
 const MAX_LIST_LIMIT = 200;
 
 const notFound = () => fail("not_found", "DAEX Cloud has no copy of that session.", 404);
-const unavailable = () => fail("unavailable", "Saved sessions aren't available right now. Try again soon.", 503);
+const unavailable = () => {
+  storageAccessFailed("session", "unavailable");
+  return fail("unavailable", "Saved sessions aren't available right now. Try again soon.", 503);
+};
 const unreadable = () => fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
 
 /** A JSON body of at most `maxBytes`. */
@@ -478,17 +482,17 @@ export async function listSessionRows(
 }
 
 async function handleGet(env: CloudEnv, bucket: R2Bucket, userId: string, machineKey: string, sessionId: string, now: number): Promise<Response> {
-  const [row, keys] = await Promise.all([
-    env.DB.prepare("select * from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
-      .bind(userId, machineKey, sessionId).first<SessionRow>(),
-    userKeys(env, userId, now),
-  ]);
+  const read = () => env.DB.prepare("select * from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+    .bind(userId, machineKey, sessionId).first<SessionRow>();
+  const [row, keys] = await Promise.all([read(), userKeys(env, userId, now)]);
   if (!row || await sessionDeleted(env, userId, sessionId)) return notFound();
   if (!keys) return unavailable();
   const object = await bucket.get(row.r2_key);
   const opened = object ? await openBytes(keys.aes, copyAad(userId, machineKey, sessionId), new Uint8Array(await object.arrayBuffer())) : null;
   if (!opened) {
     logCloud("cloud.session_copy_unreadable", { userId, machineKey, sessionId });
+    if (object) storageAccessFailed("session", "unreadable");
+    else await checkMissingObject("session", async () => (await read())?.r2_key === row.r2_key && !await sessionDeleted(env, userId, sessionId));
     return fail("copy_unreadable", "This session copy can't be read right now.", 503);
   }
   const value = JSON.parse(decoder.decode(opened)) as { format?: string; text?: string };
@@ -630,6 +634,7 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
       // A newer save replaced the copy (and its object) since the read: read it again.
       if ((await rowAt(machineKey))?.r2_key !== source.r2_key) continue;
       logCloud("cloud.session_copy_unreadable", { userId, machineKey, sessionId });
+      storageAccessFailed("session", object ? "unreadable" : "missing");
       return fail("copy_unreadable", "This session copy can't be read right now.", 503);
     }
     // This move's own object: no other move, and no save of the new computer's own copy, writes it.

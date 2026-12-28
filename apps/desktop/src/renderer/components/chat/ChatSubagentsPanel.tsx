@@ -66,6 +66,7 @@ import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
 import { useChatEventWaitRows } from "./useChatEventWaitRows";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { awayRunningWorkLabel, useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 import { useChatSubagentRows } from "./chatSubagentRoster";
 import { ManagedChildRow } from "../leads/ManagedChildRow";
 import { ChatShellsSection, ChatTerminalsReadNotice } from "./ChatShellsSection";
@@ -682,6 +683,7 @@ const STATUS_LABEL: Record<SubagentDisplayStatus, string> = {
   running: "running",
   standby: "standing by",
   paused: "paused",
+  last_seen_running: "last seen running",
   completed: "done",
   failed: "failed",
   stopped: "stopped",
@@ -786,10 +788,22 @@ function ScheduledWorkRow({
   onCancel?: () => void;
   onStop?: () => void;
 }) {
-  const isPaused = schedulesPaused || snapshot.status === "paused";
-  const isActive = snapshot.status === "running" || snapshot.status === "fired";
+  const availability = useChatActionsAvailabilityContext();
+  const computerAway = availability.away;
+  const rawActive = snapshot.status === "running" || snapshot.status === "fired";
+  const awayStatusLabel = rawActive && computerAway ? awayRunningWorkLabel(availability.reachState) : null;
+  const isPausedBySleep = rawActive && availability.asleep;
+  const isPaused = schedulesPaused || snapshot.status === "paused" || isPausedBySleep;
+  const isActive = rawActive && !computerAway;
   const isProblem = snapshot.status === "failed" || snapshot.status === "missed";
   const isMuted = snapshot.status === "completed" || snapshot.status === "cancelled" || snapshot.status === "stopped";
+  const waking = availability.isItemWaking("schedule", snapshot.id)
+    || availability.isItemWaking("schedule", "toggle-pause");
+  const pending = waking
+    || availability.isItemPending("schedule", snapshot.id)
+    || availability.isItemPending("schedule", "toggle-pause");
+  const blockedReason = availability.blockedReason;
+  const blockedTitle = blockedReason ? (availability.blockedTitle ?? blockedReason) : null;
   const detail = scheduledDetail(snapshot);
   const prompt = snapshot.prompt?.trim();
   // Relative next-fire label for cron/wakeup rows (e.g. "next in 3h · 9:00 AM").
@@ -853,17 +867,22 @@ function ScheduledWorkRow({
         >
           {/* "scheduled" is every row's resting state under a Schedule
               head; say only what differs from it. */}
-          {isPaused ? "paused" : snapshot.status === "scheduled" ? (
+          {waking ? availability.wakingLabel : awayStatusLabel ?? (isPaused ? "paused" : snapshot.status === "scheduled" ? (
             <span className="sr-only">scheduled</span>
-          ) : SCHEDULE_STATUS_LABEL[snapshot.status]}
+          ) : SCHEDULE_STATUS_LABEL[snapshot.status])}
         </span>
         {onCancel && snapshot.cancellable === true && !isMuted ? (
           <button
             type="button"
+            disabled={pending || Boolean(blockedReason)}
             onClick={onCancel}
             aria-label={`Cancel ${snapshot.title}`}
-            title={snapshot.kind === "cron" ? "Cancel through Claude CronDelete" : "Cancel scheduled work"}
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-fg/25 opacity-0 transition-all hover:bg-fg/[0.06] hover:text-rose-200/80 group-hover:opacity-100 focus-visible:opacity-100"
+            title={blockedReason
+              ? (blockedTitle ?? blockedReason)
+              : snapshot.kind === "cron"
+                ? "Cancel through Claude CronDelete"
+                : "Cancel scheduled work"}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-fg/25 opacity-0 transition-all hover:bg-fg/[0.06] hover:text-rose-200/80 group-hover:opacity-100 focus-visible:opacity-100 disabled:cursor-default disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-fg/25"
           >
             <X aria-hidden size={11} weight="bold" />
           </button>
@@ -940,22 +959,23 @@ function BackgroundCommandRow({
   snapshot: ChatScheduledWorkSnapshot;
   onStop?: (snapshot: ChatScheduledWorkSnapshot) => void;
 }) {
-  const { machineRests } = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
+  const computerAway = availability.away;
   const [expanded, setExpanded] = useState(false);
   // Masked before the label cuts it: a background command can carry a key.
   const rawCommand = redactCommandLine((snapshot.title || snapshot.prompt || snapshot.summary || "").trim());
   const label = backgroundCommandLabel(rawCommand) || rawCommand || "Background command";
   const cwd = backgroundCommandCwd(rawCommand);
   const rawRunning = snapshot.status === "running" || snapshot.status === "fired";
-  const isPausedBySleep = rawRunning && machineRests;
-  const isRunning = rawRunning && !machineRests;
+  const awayStatusLabel = rawRunning && computerAway ? awayRunningWorkLabel(availability.reachState) : null;
+  const isRunning = rawRunning && !computerAway;
   const nowMs = usePaneClock(isRunning);
   const duration = backgroundDurationLabel(
-    isPausedBySleep ? { ...snapshot, status: "paused" } : snapshot,
+    awayStatusLabel ? { ...snapshot, status: "paused" } : snapshot,
     isRunning ? nowMs : undefined,
   );
   const isProblem = snapshot.status === "failed" || snapshot.status === "missed";
-  const isMuted = snapshot.status === "completed" || snapshot.status === "cancelled" || snapshot.status === "stopped" || isPausedBySleep;
+  const isMuted = snapshot.status === "completed" || snapshot.status === "cancelled" || snapshot.status === "stopped" || Boolean(awayStatusLabel);
 
   return (
     <div className="rounded-md transition-colors duration-150 hover:bg-fg/[0.035]">
@@ -984,7 +1004,7 @@ function BackgroundCommandRow({
               !isRunning && !isProblem && !isMuted && "text-fg/45",
             )}
           >
-            {isPausedBySleep ? "paused" : SCHEDULE_STATUS_LABEL[snapshot.status]}
+            {awayStatusLabel ?? SCHEDULE_STATUS_LABEL[snapshot.status]}
           </span>
           <span className="min-w-[38px] whitespace-nowrap text-right font-mono text-[10px] text-fg/35">{duration ?? ""}</span>
         </span>
@@ -1069,6 +1089,9 @@ function SubagentRow({
   onToggleCollapsedSubtree,
   spawnedChatTitle = null,
   childProvider = null,
+  childMachineRests,
+  childMachineDisconnected,
+  childComputerGone,
   needsYou = false,
   sessionModelLabel = null,
   sessionProvider = null,
@@ -1095,6 +1118,12 @@ function SubagentRow({
   spawnedChatTitle?: string | null;
   /** Provider resolved from the spawned child's own session record, when known. */
   childProvider?: string | null;
+  /** Whether a cross-machine child's own computer is confirmed asleep. */
+  childMachineRests?: boolean;
+  /** Whether a cross-machine child's own computer is disconnected (state unknown). */
+  childMachineDisconnected?: boolean;
+  /** Whether a cross-machine child's own computer was deleted. */
+  childComputerGone?: boolean;
   /** The spawned chat behind this row is waiting on the user. */
   needsYou?: boolean;
   /** Parent session model label used only when the envelope has no model. */
@@ -1145,18 +1174,25 @@ function SubagentRow({
     : null;
   const color = chatSubagentColor(snapshot.agentId ?? snapshot.taskId);
   const [filesOpen, setFilesOpen] = useState(false);
-  const { pin, sessionId: scopeSessionId, machineRests, computerGone, runtimeAlive: scopeRuntimeAlive } = useChatRuntimeScope();
+  const { pin, sessionId: scopeSessionId, runtimeAlive: scopeRuntimeAlive } = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   const displayStatus = resolveSubagentDisplayStatus({
     status: snapshot.status,
     standby: snapshot.standby,
     childSessionId: snapshot.childSessionId,
     childMachineName: snapshot.childMachineName,
+    childMachineRests,
+    childMachineDisconnected,
+    childComputerGone,
     runtimeAlive: scopeRuntimeAlive,
-    machineRests,
-    computerGone,
+    machineRests: availability.asleep,
+    machineDisconnected: availability.disconnected,
+    computerGone: availability.gone,
   });
   const isRunning = displayStatus === "running";
-  const isPassive = displayStatus === "standby" || displayStatus === "paused";
+  const isPaused = displayStatus === "paused";
+  const isLastSeenRunning = displayStatus === "last_seen_running";
+  const isPassive = displayStatus === "standby" || isPaused || isLastSeenRunning;
   const isCompleted = displayStatus === "completed";
   const isStopped = displayStatus === "stopped";
   const isFailed = displayStatus === "failed";
@@ -1314,9 +1350,16 @@ function SubagentRow({
           />
         ) : null}
         <span
-          data-subagent-status={needsYou ? "needs_you" : snapshot.status}
-          title={time ? `${statusLabel} · ${time}` : statusLabel}
-          className="relative grid w-[46px] shrink-0 items-center justify-items-end font-sans text-[10.5px] tabular-nums"
+          data-subagent-status={needsYou ? "needs_you" : displayStatus}
+          title={isPaused
+            ? "Paused while computer is asleep"
+            : isLastSeenRunning
+              ? "Last seen running before computer disconnected"
+              : (time ? `${statusLabel} · ${time}` : statusLabel)}
+          className={cn(
+            "relative grid shrink-0 items-center justify-items-end font-sans text-[10.5px] tabular-nums",
+            isLastSeenRunning && !needsYou ? "min-w-[46px]" : "w-[46px]",
+          )}
         >
           <span
             className={cn(
@@ -1325,16 +1368,28 @@ function SubagentRow({
                 ? "text-amber-300/85"
                 : isFailed
                   ? "text-rose-300/80"
-                  : isStopped
-                    ? "text-amber-300/60"
-                    : isRunning
-                      ? (category === "background" ? "text-cyan-300/70" : "text-[color:var(--color-accent,#A78BFA)]/80")
-                      : "text-fg/35",
+                  : isPaused
+                    ? "text-amber-300/75"
+                    : isLastSeenRunning
+                      ? "text-fg/50"
+                      : isStopped
+                        ? "text-amber-300/60"
+                        : isRunning
+                          ? (category === "background" ? "text-cyan-300/70" : "text-[color:var(--color-accent,#A78BFA)]/80")
+                          : "text-fg/35",
               isSpawnedChat && "transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0",
             )}
           >
-            <span className="sr-only">{statusLabel} </span>
-            {time ?? ""}
+            {isPaused && !needsYou ? (
+              "paused"
+            ) : isLastSeenRunning && !needsYou ? (
+              "last seen running"
+            ) : (
+              <>
+                <span className="sr-only">{statusLabel} </span>
+                {time ?? ""}
+              </>
+            )}
           </span>
           {isSpawnedChat ? (
             <span
@@ -1777,7 +1832,12 @@ export function ChatSubagentsPanel({
   // The chat's filed subagents (the Work list leaves them out) and the child
   // chats its rows name, from the sessions of the machine it runs on.
   const scope = useChatRuntimeScope();
-  const waitRows = useChatEventWaitRows(scope.machineRests ? null : sessionId, scope.pin);
+  const availability = useChatActionsAvailabilityContext();
+  const computerAsleep = availability.asleep;
+  const computerDisconnected = availability.disconnected;
+  const computerGone = availability.gone;
+  const computerAway = availability.away;
+  const waitRows = useChatEventWaitRows(computerAway ? null : sessionId, scope.pin);
   // Self-healed first, so every count, cap, grouping and label below reads the
   // truthful status rather than a "running" the event stream never closed.
   const { rows: healedSnapshots, childById, managedChildIds } = useChatSubagentRows(
@@ -1795,13 +1855,20 @@ export function ChatSubagentsPanel({
       status: snap.status,
       standby: snap.standby,
       childSessionId: paneRowChildSessionId(snap),
-      machineRests: scope.machineRests,
+      machineRests: computerAsleep,
+      machineDisconnected: computerDisconnected,
+      computerGone,
     }) === "running").length,
-    [healedSnapshots, scope.machineRests],
+    [computerAsleep, computerDisconnected, computerGone, healedSnapshots],
   );
   const healedBackgroundItems = useMemo(
-    () => selfHealBackgroundSnapshots(backgroundItems, { runtimeAlive, computerGone: scope.computerGone }),
-    [backgroundItems, runtimeAlive, scope.computerGone],
+    () => selfHealBackgroundSnapshots(backgroundItems, {
+      runtimeAlive,
+      machineRests: computerAsleep,
+      machineDisconnected: computerDisconnected,
+      computerGone,
+    }),
+    [backgroundItems, computerAsleep, computerDisconnected, computerGone, runtimeAlive],
   );
 
   const { subagents, managed, runningCount, completedCount, bgRunningCount } = useMemo(() => {
@@ -1827,14 +1894,20 @@ export function ChatSubagentsPanel({
       // `paneRowChildSessionId` also reads a `chat:<id>` row that names the
       // child without setting `childSessionId`, the same id the roster filed.
       const managedChildId = paneRowChildSessionId(snap);
+      const childEntry = managedChildId != null ? childById.get(managedChildId) : undefined;
       if (managedChildId != null && managedChildIds.has(managedChildId)) managedList.push(snap);
       else list.push(snap);
       const displayStatus = resolveSubagentDisplayStatus({
         status: snap.status,
         standby: snap.standby,
         childSessionId: managedChildId,
-        childMachineName: snap.childMachineName,
-        machineRests: scope.machineRests,
+        childMachineName: childEntry?.machineName ?? snap.childMachineName,
+        childMachineRests: childEntry?.machineRests,
+        childMachineDisconnected: childEntry?.machineDisconnected,
+        childComputerGone: childEntry?.computerGone,
+        machineRests: computerAsleep,
+        machineDisconnected: computerDisconnected,
+        computerGone,
       });
       if (displayStatus === "running") {
         running += 1;
@@ -1852,7 +1925,7 @@ export function ChatSubagentsPanel({
       completedCount: completed,
       bgRunningCount: bgRunning,
     };
-  }, [healedSnapshots, managedChildIds, scope.machineRests, workflowTaskIds]);
+  }, [childById, computerAsleep, computerDisconnected, computerGone, healedSnapshots, managedChildIds, workflowTaskIds]);
 
   const [expandedFinishedIds, setExpandedFinishedIds] = useState<Set<string>>(() => new Set());
   const annotatedSubagents = useMemo(() => annotateSubagentTree(subagents), [subagents]);
@@ -2101,7 +2174,7 @@ export function ChatSubagentsPanel({
       return;
     }
 
-    if (immediateForRunning && snap.status === "running") {
+    if (immediateForRunning && subagentDisplayOf(snap) === "running") {
       takeover(snap);
       return;
     }
@@ -2109,7 +2182,7 @@ export function ChatSubagentsPanel({
     // Decide takeover-vs-drawer by asking the SAME fetch the takeover uses, so
     // we never replace the chat with an empty "No transcript" page. Running
     // agents re-probe every click (their transcript can appear later).
-    const cached = snap.status === "running" ? undefined : probeResults[snap.taskId];
+    const cached = subagentDisplayOf(snap) === "running" ? undefined : probeResults[snap.taskId];
     if (cached === true) {
       takeover(snap);
       return;
@@ -2145,38 +2218,51 @@ export function ChatSubagentsPanel({
     (snap.childSessionId != null && childById.get(snap.childSessionId)?.phase === "needs_you")
     || (waitingSubagentKeys?.has(subagentAgentKey(snap) ?? snap.taskId) ?? false);
   const subagentNeedsYouCount = subagentGroups.active.filter(subagentNeedsYou).length;
-  const subagentDisplayOf = (item: ChatSubagentSnapshot) => resolveSubagentDisplayStatus({
-    status: item.status,
-    standby: item.standby,
-    childSessionId: item.childSessionId,
-    childMachineName: item.childMachineName,
-    runtimeAlive,
-    machineRests: scope.machineRests,
-    computerGone: scope.computerGone,
-  });
+  const subagentDisplayOf = (item: ChatSubagentSnapshot) => {
+    const childId = paneRowChildSessionId(item);
+    const childEntry = childId != null ? childById.get(childId) : undefined;
+    return resolveSubagentDisplayStatus({
+      status: item.status,
+      standby: item.standby,
+      childSessionId: childId,
+      childMachineName: childEntry?.machineName ?? item.childMachineName,
+      childMachineRests: childEntry?.machineRests,
+      childMachineDisconnected: childEntry?.machineDisconnected,
+      childComputerGone: childEntry?.computerGone,
+      runtimeAlive,
+      machineRests: computerAsleep,
+      machineDisconnected: computerDisconnected,
+      computerGone,
+    });
+  };
   const subagentRunningCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "running" && !subagentNeedsYou(item)).length;
   const subagentStandbyCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "standby" && !subagentNeedsYou(item)).length;
   const subagentPausedCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "paused" && !subagentNeedsYou(item)).length;
+  const subagentLastSeenCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "last_seen_running" && !subagentNeedsYou(item)).length;
   const subagentFailedCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "failed").length;
   const subagentHintParts = compactPaneHint([
     { count: subagentRunningCount, text: "running" },
     { count: subagentNeedsYouCount, text: subagentNeedsYouCount === 1 ? "needs you" : "need you" },
     { count: subagentStandbyCount, text: "standing by" },
     { count: subagentPausedCount, text: "paused" },
+    { count: subagentLastSeenCount, text: "last seen running" },
     { count: subagentFailedCount, text: "failed" },
   ]);
   const managedNeedsYouCount = managedGroups.active.filter(subagentNeedsYou).length;
+  const managedRunningCount = managedGroups.active.filter((item) => subagentDisplayOf(item) === "running" && !subagentNeedsYou(item)).length;
+  const managedClockMs = usePaneClock(managedRunningCount > 0);
   const managedHintParts = compactPaneHint([
-    { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "running" && !subagentNeedsYou(item)).length, text: "running" },
+    { count: managedRunningCount, text: "running" },
     { count: managedNeedsYouCount, text: managedNeedsYouCount === 1 ? "needs you" : "need you" },
     { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "standby" && !subagentNeedsYou(item)).length, text: "standing by" },
     { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "paused" && !subagentNeedsYou(item)).length, text: "paused" },
+    { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "last_seen_running" && !subagentNeedsYou(item)).length, text: "last seen running" },
     { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "failed").length, text: "failed" },
   ]);
-  const backgroundRunningCount = scope.machineRests ? 0 : backgroundGroups.active.filter((item) => item.status === "running").length;
+  const backgroundRunningCount = computerAway ? 0 : backgroundGroups.active.filter((item) => item.status === "running").length;
   const backgroundFailedCount = backgroundGroups.active.filter((item) => item.status === "failed").length;
-  const scheduleRunningCount = scope.machineRests ? 0 : scheduleGroups.active.filter((item) => item.status === "running").length;
-  const shellRunningCount = scope.machineRests ? 0 : shells.filter((shell) => shell.status === "running").length;
+  const scheduleRunningCount = computerAway ? 0 : scheduleGroups.active.filter((item) => item.status === "running").length;
+  const shellRunningCount = computerAway ? 0 : shells.filter((shell) => shell.status === "running").length;
   const scheduleFailedCount = scheduleGroups.active.filter((item) => item.status === "failed").length;
 
   const stickyHeaders = variant === "pane";
@@ -2228,6 +2314,21 @@ export function ChatSubagentsPanel({
           ? chatToolProvider(childById.get(snap.childSessionId)?.session.toolType) ?? null
           : null
       }
+      childMachineRests={
+        snap.childSessionId != null
+          ? childById.get(snap.childSessionId)?.machineRests
+          : undefined
+      }
+      childMachineDisconnected={
+        snap.childSessionId != null
+          ? childById.get(snap.childSessionId)?.machineDisconnected
+          : undefined
+      }
+      childComputerGone={
+        snap.childSessionId != null
+          ? childById.get(snap.childSessionId)?.computerGone
+          : undefined
+      }
       needsYou={subagentNeedsYou(snap)}
       sessionModelLabel={sessionModelLabel}
       sessionProvider={sessionProvider}
@@ -2251,7 +2352,7 @@ export function ChatSubagentsPanel({
           selected={selectedTaskId === snap.taskId
             || (selectedChildSessionId != null && snap.childSessionId === selectedChildSessionId)}
           needsYou={subagentNeedsYou(snap)}
-          elapsed={elapsedText(snap, displayStatus)}
+          elapsed={elapsedText(snap, displayStatus, displayStatus === "running" ? managedClockMs : undefined)}
           spawnedChatTitle={
             snap.childSessionId != null
               ? resolveSpawnedChatTitle?.(snap.childSessionId) ?? null
@@ -2318,7 +2419,7 @@ export function ChatSubagentsPanel({
           onToggleCollapsed={() => toggleSection("subagents")} onToggleEarlier={() => toggleEarlier("subagents")}
           onClear={(ids) => clearEarlier("subagents", ids)} onRestore={() => restoreCleared("subagents")}
           onShowAll={() => setShowAll((current) => ({ ...current, subagents: true }))} showAll={showAll.subagents === true}
-          hasPrecedingSection={Boolean(hasGoal || hasTasks)} showAllLabel={`${cappedSubagents.hiddenCount} running`}
+          hasPrecedingSection={Boolean(hasGoal || hasTasks)} showAllLabel={`${cappedSubagents.hiddenCount} more`}
           animateEarlierRows subagentTaskIdOf={(snap) => snap.taskId}
           failedFold={failedSubagentFold.items.length > 0 ? {
             items: failedSubagentFold.items,
@@ -2415,15 +2516,22 @@ export function ChatSubagentsPanel({
       {hasScheduled ? (
         <PaneScalableSection
           sectionKey="schedule" label="Schedule" tone="scheduled" cap={SCHEDULE_ACTIVE_CAP}
-          hint={paneSectionHint({ activeCount: scheduleGroups.active.length, runningCount: scheduleRunningCount, failedCount: scheduleFailedCount })}
+          hint={availability.isRowWaking("schedule")
+            ? availability.wakingLabel
+            : paneSectionHint({ activeCount: scheduleGroups.active.length, runningCount: scheduleRunningCount, failedCount: scheduleFailedCount })}
           groups={scheduleGroups} capped={cappedSchedule} paneUi={paneUi} sticky={stickyHeaders}
           extraHeaderAction={<>{onToggleSchedulesPaused ? (
             <button
               type="button"
+              disabled={availability.isItemPending("schedule", "toggle-pause") || Boolean(availability.blockedReason)}
               onClick={onToggleSchedulesPaused}
               aria-label={schedulesPaused ? "Resume scheduled work for this chat" : "Pause scheduled work for this chat"}
-              title={schedulesPaused ? "Resume scheduled work for this chat" : "Pause scheduled work for this chat"}
-              className="flex h-5 w-5 items-center justify-center rounded-sm text-fg/35 transition-colors hover:bg-fg/[0.05] hover:text-fg/65"
+              title={availability.blockedReason
+                ? (availability.blockedTitle ?? availability.blockedReason)
+                : schedulesPaused
+                  ? "Resume scheduled work for this chat"
+                  : "Pause scheduled work for this chat"}
+              className="flex h-5 w-5 items-center justify-center rounded-sm text-fg/35 transition-colors hover:bg-fg/[0.05] hover:text-fg/65 disabled:cursor-default disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-fg/35"
             >
               {schedulesPaused ? <Play aria-hidden size={11} weight="fill" /> : <Pause aria-hidden size={11} weight="fill" />}
             </button>

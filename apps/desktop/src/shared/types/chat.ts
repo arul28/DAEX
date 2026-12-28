@@ -28,7 +28,7 @@ import type { ClaudePromptCache } from "../claudePromptCache";
 import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
-import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
+import type { PrWatchArmedBy, PrWatchChange, PrWatchMode, PrWatchState, PrWatchStopReason, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
@@ -616,8 +616,10 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
  * detail — one shape both producer and every renderer consumer narrow off.
  */
 export type AgentChatSpawnCompletion = {
-  /** A child explicitly left routine progress in a chat parent's transcript. */
+  /** A child left routine progress in a chat parent's transcript without waking it. */
   quietProgress?: true;
+  /** Set only when `quietProgress` was chosen automatically for an `on_milestone` Lead (never for explicit `--quiet-report`, Stop, or `peer`). Receivers re-evaluate against the parent's current Lead mode. */
+  milestoneQuiet?: true;
   /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
   alertParent?: boolean;
   childSessionId: string;
@@ -626,6 +628,8 @@ export type AgentChatSpawnCompletion = {
   /** Child turn whose completion produced this delivery. Enables durable dedupe. */
   childTurnId?: string;
   status: "completed" | "failed" | "stopped";
+  /** A restart cut the turn off. Such stops come in a wave, so a Lead gets them as one wake. */
+  restartCut?: true;
   summary?: string;
   /**
    * Closed failure kind when `status === "failed"` (e.g. `"usage_limit"`,
@@ -864,7 +868,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_follow: "News from chats it follows",
   cto_reaction_action: "Acted on your reaction",
   cto_reaction_wake: "Noted your reaction",
-  continuity_recovery: `Rebuilt this chat's thread from ${BRAND.NAME} history`,
+  continuity_recovery: `Rebuilt this chat from ${BRAND.NAME} history`,
   plan_followup: "Sent your plan decision",
   background_work_ended: "A background job it was waiting on finished",
   background_work_lost: "Background work it was waiting on was lost",
@@ -1867,7 +1871,15 @@ export type AgentChatPrWatchWakeMetadata = {
   watchId: string;
   prId: string;
   githubPrNumber: number;
+  repoOwner?: string;
+  repoName?: string;
   mode: "watch" | "ship";
+  /** Set by PR Watch only when this wake delivers a `checks_passed` change. */
+  checksPassed?: true;
+  /** Structured change kinds delivered in this wake (e.g. `["remarks"]`, `["checks_passed"]`). */
+  changeKinds?: PrWatchChange["kind"][];
+  /** Set by PR Watch when this wake stops the watch (e.g. `"exhausted"`, `"merged"`, `"closed"`, `"unreadable"`). */
+  stopReason?: PrWatchStopReason;
   card: AdeCardPayload;
 };
 
@@ -1962,20 +1974,23 @@ export type AgentChatWorkflowProgress = {
  *
  * - `queued`: staged, or put back on the queue.
  * - Codex: `accepted` = the server took it into the live turn, then
- *   `processed` (the model read it) or `unprocessed` (the turn ended first).
+ *   `processed` (the model read it) or `unprocessed` (interrupted before receipt).
+ *   `unconfirmed` means the turn ended without a read receipt. Never auto-replay it.
  * - Cursor local, OpenCode, Pi: `accepted` = offered to the running turn
  *   ("Steering…"), then `inline` (the turn took it), `queued` (refused and
  *   staged), `delivered` (sent as its own turn), or `failed` (went nowhere).
  * - Claude: `inline` only.
  *
- * `queued` and `accepted` are the only unsettled states; see
+ * `queued`, `submitted` and `accepted` are the only unsettled states; see
  * `isSettledSteerDeliveryState` in `shared/chatTranscript.ts`.
  */
 export type AgentChatUserMessageDeliveryState =
   | "queued"
+  | "submitted" // Request sent, RPC acceptance unknown.
   | "accepted"
   | "processed"
   | "unprocessed"
+  | "unconfirmed"
   | "delivered"
   | "inline"
   | "failed";
@@ -2009,6 +2024,8 @@ export type AgentChatEvent =
       turnId?: string;
       steerId?: string;
       deliveryState?: AgentChatUserMessageDeliveryState;
+      /** Host receipt: this queued message opened its own Codex turn. */
+      codexQueuedOpening?: true;
       processed?: boolean;
       runtime?: AgentChatRuntime;
       /**
@@ -2322,6 +2339,8 @@ export type AgentChatEvent =
       errorInfo?: string | {
         category: "auth" | "rate_limit" | "budget" | "network" | "busy" | "unknown" | "agent_cli_missing" | "agent_cli_auth";
         code?: AdeRecoveryErrorCode;
+        /** The routine owns the retry. Never replay this as a user message. */
+        scheduledRoutineId?: string;
         provider?: string;
         model?: string;
         presentation?: ChatErrorPresentation;
@@ -7791,9 +7810,14 @@ export type AgentChatArmUpdateResumeResult = {
   settled?: Array<{ sessionId: string; reason: AgentChatUpdateResumeSettledReason }>;
 };
 
+/** What tells one schedule from another that has the same id. */
+export type AgentChatScheduledWorkIdentity = Pick<AgentChatScheduledWorkItem, "kind" | "createdAt" | "cron" | "nextRunAt">;
+
 export type AgentChatCancelScheduledWorkArgs = {
   sessionId: string;
   scheduleId: string;
+  /** The schedule as the person saw it: the cancel is refused when the current one is another. Older hosts ignore it. */
+  ifUnchanged?: AgentChatScheduledWorkIdentity;
 };
 
 export type AgentChatResumeUsageLimitNowArgs = {

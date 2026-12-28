@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { CaretLeft, UsersThree } from "@phosphor-icons/react";
+import { UsersThree } from "@phosphor-icons/react";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
-import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
-import { useOwnWebComputers } from "../../state/ownComputers";
 import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
 import { SettingsSection } from "./primitives/SettingsRows";
 import { isSettingsProviderId } from "./providers/providerLabels";
@@ -24,7 +22,7 @@ import { WebSettingsSection } from "./WebScopePill";
 import type { IntegrationsPageId } from "./integrations/IntegrationsHome";
 import { useComposioConnections } from "./integrations/useComposioConnections";
 import { useAllMacApps } from "./integrations/useAllMacApps";
-import { useIntegrationScopes } from "./integrations/useIntegrationScopes";
+import { mcpIntegrationScopes, useIntegrationScopes } from "./integrations/useIntegrationScopes";
 import { MAC_APP_IDS, type MacAppId } from "../../../shared/types/macAppsIntegration";
 import { isIntegrationId } from "./integrations/integrationBrand";
 
@@ -61,6 +59,7 @@ const DeletedArchivedPage = React.lazy(() => import("./lanes/DeletedArchivedPage
 const LanesPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesPage })));
 const LanesAccountPage = React.lazy(() => import("./lanes/LanesPage").then((m) => ({ default: m.LanesAccountPage })));
 const DiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DiskSpacePage })));
+const DesktopDiskSpacePage = React.lazy(() => import("./storage/DiskSpacePage").then((m) => ({ default: m.DesktopDiskSpacePage })));
 const LocationPage = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationPage })));
 const LocationAccountRows = React.lazy(() => import("./location/LocationPage").then((m) => ({ default: m.LocationAccountRows })));
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
@@ -85,8 +84,8 @@ import {
 } from "./settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
+import { useAccountProvidersInSettings, useOwnComputerOnline } from "./useAccountProviders";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
-import { BRAND } from "../../../shared/brand";
 import "./integrations/integrationStyles";
 
 /**
@@ -121,35 +120,27 @@ export function providerIdFromHash(hash: string): string | null {
 }
 
 /**
- * ADE Web with no computer of the person's own connected (none, or all
- * offline): the providers' ADE Cloud sign-ins live in Settings, read from the
- * account. An offline computer can't answer for them.
- */
-function useAccountProvidersInSettings(): boolean {
-  const ownOn = useOwnWebComputers().some((machine) => machine.status === "live");
-  const computed = !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
-  const hasActiveSignIn = useHasActiveSignIn();
-  const lockedValueRef = useRef(computed);
-  // While a sign-in sheet is actively running in Hosted Web, hold the current
-  // panel branch so a brief `machine.status` reconnect flicker does not swap
-  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
-  if (!hasActiveSignIn) {
-    lockedValueRef.current = computed;
-  }
-  return hasActiveSignIn ? lockedValueRef.current : computed;
-}
-
-/**
  * Settings › ADE Cloud. In ADE Web with no computer of the person's own, the
  * providers' ADE Cloud sign-ins and saved keys show here too: that person has
  * no machine whose Providers page could hold them.
  */
 function AdeCloudSettingsPage() {
-  const accountProviders = useAccountProvidersInSettings();
+  const ownOnline = useOwnComputerOnline();
+  const computed = useAccountProvidersInSettings() && !ownOnline;
+  const hasActiveSignIn = useHasActiveSignIn();
+  const lockedRef = useRef(computed);
+  // Hold the account providers panel while a sign-in sheet is actively running so a brief own-computer reconnect cannot unmount it.
+  if (!hasActiveSignIn) lockedRef.current = computed;
+  const accountProviders = hasActiveSignIn ? lockedRef.current : computed;
   return (
     <SettingsColumn wide>
       <CloudSection />
-      {accountProviders ? <div className="mt-8"><AccountCloudProvidersPanel /></div> : null}
+      {accountProviders ? (
+        <div className="mt-8">
+          <h2 className="m-0 mb-1 text-[15px] font-semibold">Providers on {ADE_CLOUD_NAME}</h2>
+          <AccountCloudProvidersPanel />
+        </div>
+      ) : null}
       {accountProviders ? (
         <div className="mt-8 adecd-pair">
           <WebSignInSharingCard />
@@ -262,15 +253,10 @@ function isCustomMcpPageId(value: string | null | undefined): value is `custom-$
   return Boolean(value && value.startsWith(CUSTOM_PAGE_PREFIX) && value.length > CUSTOM_PAGE_PREFIX.length);
 }
 
-function IntegrationRoute({ onBack, children }: { onBack: () => void; children: React.ReactNode }) {
+function IntegrationRoute({ children }: { children: React.ReactNode }) {
   return (
     <SettingsColumn wide>
-      <div className="ade-ig-route">
-        <button type="button" className="ade-ig-back" onClick={onBack}>
-          <CaretLeft size={12} weight="bold" /> Connect apps
-        </button>
-        {children}
-      </div>
+      <div className="ade-ig-route">{children}</div>
     </SettingsColumn>
   );
 }
@@ -293,8 +279,12 @@ function isIntegrationsPageId(value: string | null | undefined): value is Integr
  */
 export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(anchorOrHash);
-  if (isIntegrationsPageId(decoded)) return decoded;
-  const head = decoded.split("-")[0] ?? "";
+  if (/^custom-.+/i.test(decoded)) {
+    return `${CUSTOM_PAGE_PREFIX}${decoded.slice(CUSTOM_PAGE_PREFIX.length)}`;
+  }
+  const lower = decoded.toLowerCase();
+  if (isIntegrationsPageId(lower)) return lower;
+  const head = lower.split("-")[0] ?? "";
   return isIntegrationsPageId(head) ? head : null;
 }
 
@@ -302,14 +292,21 @@ export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPage
  * The Integrations page the URL has open, or null for the home grid. A hash
  * wins: a settings search result keeps the query string, so a stale
  * `integration=` from the page open before it must not override its target.
+ *
+ * The MCP servers page is empty on the web, so its old links open the home
+ * there, and `useSettingsLinkNotice` says where to change the servers.
  */
 export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
+  const page = namedIntegration(searchParams, hash);
+  return page === "mcp" && !sectionHasAvailableEntries(["mcp.servers"]) ? null : page;
+}
+
+function namedIntegration(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(hash);
-  const catalogueId = mcpCatalogueIdFromAnchor(decoded);
+  if (decoded.toLowerCase() === "connect-apps") return null;
+  const catalogueId = mcpCatalogueIdFromAnchor(decoded)?.toLowerCase() ?? null;
   if (catalogueId) {
-    const entry = MCP_CATALOGUE_SETTINGS_INDEX.find(([id]) => id === catalogueId);
-    if (entry) return `vendor-${entry[0]}`;
-    return null;
+    return VENDOR_MCP_IDS.has(catalogueId) ? `${VENDOR_PAGE_PREFIX}${catalogueId}` : null;
   }
   const fromHash = integrationPageForAnchor(hash);
   if (fromHash) return fromHash;
@@ -319,6 +316,16 @@ export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: stri
   }
   const param = rawParam.toLowerCase();
   return isIntegrationsPageId(param) ? param : null;
+}
+
+/** Load each set of connections on the first page that uses it. Keeping the
+ * state while navigating back avoids restarting catalog sync and Mac probes. */
+function useVisitedIntegrationPage(active: boolean) {
+  const [visited, setVisited] = React.useState(active);
+  useEffect(() => {
+    if (active) setVisited(true);
+  }, [active]);
+  return active || visited;
 }
 
 /**
@@ -334,14 +341,21 @@ function IntegrationsTabContent({
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
-  const accountPage = useAccountProjectPage(!standalone);
-  const connectionsPage = copy.page ?? accountPage;
-  const composio = useComposioConnections();
-  const scopes = useIntegrationScopes();
-  const macApps = useAllMacApps(scopes.machines);
-  const registry = useMcpRegistry();
   const requested = openIntegrationFromUrl(searchParams, location.hash);
+  const home = requested == null;
+  const mcpPage = home || requested === "mcp" || isVendorMcpPageId(requested) || isCustomMcpPageId(requested);
+  const needsApps = useVisitedIntegrationPage(home || isComposioAppPageId(requested));
+  const needsMacs = useVisitedIntegrationPage(home || isMacAppPageId(requested));
+  const copy = useProjectCopyPage(settingsCopyScope("integrations"), home && !standalone);
+  const accountPage = useAccountProjectPage(home && !standalone && !copy.page);
+  const connectionsPage = copy.page ?? accountPage;
+  const composio = useComposioConnections(needsApps);
+  const directory = useIntegrationScopes({ enabled: mcpPage || needsApps || needsMacs });
+  const macApps = useAllMacApps(directory.machines, needsMacs);
+  const registry = useMcpRegistry(requested, directory.currentProjectKeys, mcpPage);
+  const scopes = React.useMemo(() => mcpPage
+    ? mcpIntegrationScopes(directory, registry.context.projectKeys ?? [])
+    : directory, [directory, mcpPage, registry.context.projectKeys]);
 
   const open = useCallback((next: IntegrationsPageId | null, server?: string) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -356,7 +370,7 @@ function IntegrationsTabContent({
 
   if (requested && isComposioAppPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <ComposioAppPage slug={requested.slice(COMPOSIO_PAGE_PREFIX.length)} state={composio} scopes={scopes} />
       </IntegrationRoute>
     );
@@ -364,29 +378,30 @@ function IntegrationsTabContent({
 
   if (requested && isVendorMcpPageId(requested)) {
     const entryId = requested.slice(VENDOR_PAGE_PREFIX.length);
-    if (MCP_CATALOGUE_SETTINGS_INDEX.some(([id]) => id === entryId)) {
-      return (
-        <IntegrationRoute onBack={onBack}>
-          <VendorMcpAppPageById
-            entryId={entryId}
-            registry={registry}
-            scopes={scopes}
-            onOpenAdvanced={() => open("mcp")}
-          />
-        </IntegrationRoute>
-      );
-    }
+    return (
+      <IntegrationRoute>
+        <VendorMcpAppPageById
+          key={entryId}
+          entryId={entryId}
+          registry={registry}
+          scopes={scopes}
+          onOpenAdvanced={() => open("mcp")}
+        />
+      </IntegrationRoute>
+    );
   }
 
   if (requested && isCustomMcpPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <CustomMcpAppPage
+          key={requested}
           serverName={requested.slice(CUSTOM_PAGE_PREFIX.length)}
           registry={registry}
           scopes={scopes}
           onRemoved={onBack}
           onOpenAllMcp={() => open("mcp")}
+          onOpenAccount={(name) => open(`custom-${name}`)}
         />
       </IntegrationRoute>
     );
@@ -394,7 +409,7 @@ function IntegrationsTabContent({
 
   if (requested && isMacAppPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <MacAppDetailPage id={requested.slice(MAC_PAGE_PREFIX.length) as MacAppId} state={macApps} />
       </IntegrationRoute>
     );
@@ -408,11 +423,11 @@ function IntegrationsTabContent({
       ? settingsEntryIdsForTab("integrations")
       : builtInSection.entryIds;
     return (
-      <IntegrationRoute onBack={onBack}>
-        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
+      <IntegrationRoute>
+        <WebSettingsSection entryIds={builtInSection.noWebScope || standalone ? [] : entryIds}>
           {builtInSection.render({
             standalone,
-            mcp: { registry, scopes, onOpenServer: open },
+            mcp: requested === "mcp" ? { registry, scopes, onOpenServer: open } : undefined,
           })}
         </WebSettingsSection>
       </IntegrationRoute>
@@ -471,7 +486,7 @@ type TabSection = {
     mcp?: {
       registry: ReturnType<typeof useMcpRegistry>;
       scopes: ReturnType<typeof useIntegrationScopes>;
-      onOpenServer: (page: IntegrationsPageId) => void;
+      onOpenServer: (page: IntegrationsPageId, server?: string) => void;
     };
   }) => React.ReactNode;
   /** For pages under Machines: how the section reaches its machine. */
@@ -588,7 +603,7 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // whichever machine the project tab is bound to.
   passwords: [{ entryIds: "tab", render: () => <SettingsColumn wide><PasswordsSection /></SettingsColumn>, machine: "local", title: "Passwords & Secrets" }],
   stats: [
-    { entryIds: ["stats.usage"], render: () => <AdeUsageSection />, title: "Usage" },
+    { entryIds: ["stats.usage"], noWebScope: true, render: () => <AdeUsageSection />, title: "Usage" },
     // The spend cap follows the account per repository (every computer, the
     // web and the phone); a folder with no GitHub repository keeps its
     // computer's cap.
@@ -648,6 +663,10 @@ export function TabContent({
   /** Standalone Settings (no project) also drops sections with nothing to show. */
   standalone?: boolean;
 }) {
+  // Disk space can also show this computer when it has no project copy.
+  if (tab === "storage" && !isWebClientMode()) {
+    return <SettingsColumn wide><DesktopDiskSpacePage /></SettingsColumn>;
+  }
   // Deleted & Archived reads every online copy itself: no picker, no one copy.
   if (!standalone && isEveryCopySettingsTab(tab)) return <MachineTabContent tab={tab} machine={null} standalone={false} />;
   // A project page reads one copy of the project, picked on the page.

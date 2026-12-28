@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { AdeSyncClient } from "./client";
+import { SyncConnection, type SyncConnectionEvents } from "./connection";
 import {
   IndexedDbStorage,
   MemoryStorage,
@@ -166,6 +168,69 @@ describe("web-client trust reset migration", () => {
       ]),
     });
     await expect(store.listEnvironments()).resolves.toHaveLength(2);
+  });
+});
+
+describe("automatic browser pairing removal", () => {
+  it.each([
+    { hostDeviceId: "new-host" },
+    { pairedDeviceId: "new-browser" },
+    { accountOwnerUserId: "new-owner" },
+  ])("preserves a different pairing and selection saved by another tab (%o)", async (change) => {
+    const storage = new MemoryStorage();
+    const first = new WebClientEnvStore(storage);
+    const second = new WebClientEnvStore(storage);
+    const original = legacyEnvironment("shared");
+    await first.saveEnvironment(original);
+    const replacement = { ...original, ...change };
+    await second.saveEnvironment(replacement);
+    await second.setSelectedEnvId(original.envId);
+    await expect(first.removeEnvironmentIfMatching(original.envId, original)).resolves.toBe("changed");
+    expect(await second.getEnvironment(original.envId)).toEqual(replacement);
+    expect(await second.getSelectedEnvId()).toBe(original.envId);
+    await first.removeEnvironment(original.envId);
+    expect(await second.getEnvironment(original.envId)).toBeNull();
+    expect(await second.getSelectedEnvId()).toBeNull();
+  });
+
+  it.each(["rejected", "other"])("removes only the rejected pairing with %s selected", async (selected) => {
+    const store = new WebClientEnvStore(new MemoryStorage());
+    const original = legacyEnvironment("rejected");
+    await store.saveEnvironment({ ...original, machineName: "Renamed", accountOwnerUserId: null });
+    await store.saveEnvironment(legacyEnvironment("other"));
+    await store.setSelectedEnvId(selected);
+    await expect(store.removeEnvironmentIfMatching(original.envId, original)).resolves.toBe("removed");
+    await expect(store.removeEnvironmentIfMatching(original.envId, original)).resolves.toBe("absent");
+    expect(await store.getEnvironment(original.envId)).toBeNull();
+    expect(await store.getSelectedEnvId()).toBe(selected === "other" ? selected : null);
+  });
+
+  it("ignores an old transport rejection but clears the current browser pairing", async () => {
+    const storage = new MemoryStorage();
+    const store = new WebClientEnvStore(storage);
+    const saved = legacyEnvironment("shared");
+    await store.saveEnvironment(saved);
+    await store.setSelectedEnvId(saved.envId);
+    const connection = new SyncConnection({ document: null });
+    const on = vi.spyOn(connection, "on");
+    const client = new AdeSyncClient({ connection, storage });
+    try {
+      const reject = on.mock.calls.find(([event]) => event === "pairingRejected")![1] as
+        (event: SyncConnectionEvents["pairingRejected"]) => void;
+      const remove = vi.spyOn(client, "removeEnvironmentIfMatching");
+      const event = { envId: saved.envId, hostDeviceId: saved.hostDeviceId, accountOwnerUserId: null };
+      reject({ ...event, pairedDeviceId: "old-browser" });
+      await expect(remove.mock.results[0].value).resolves.toBe("changed");
+      expect(await store.getSelectedEnvId()).toBe(saved.envId);
+      expect(await client.listEnvironments()).toEqual([saved]);
+      reject({ ...event, pairedDeviceId: saved.pairedDeviceId });
+      await expect(remove.mock.results[1].value).resolves.toBe("removed");
+      expect(await store.getSelectedEnvId()).toBeNull();
+      expect(await client.listEnvironments()).toEqual([]);
+    } finally {
+      client.dispose();
+      vi.restoreAllMocks();
+    }
   });
 });
 

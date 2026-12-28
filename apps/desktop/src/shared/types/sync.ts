@@ -1,4 +1,6 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { SessionActivePrWatch } from "../prWatch";
+import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
@@ -13,6 +15,7 @@ import type {
   AgentChatMusePermissionMode,
   AgentChatPermissionMode,
   AgentChatSpawnKind,
+  AgentChatUsageLimitResume,
 } from "./chat";
 import type { FileTextDecoding, FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
@@ -1461,6 +1464,12 @@ export type SyncRosterChat = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   /**
+   * A peer only: whether a person took it out from its parent (`spawnTakeoverMark`),
+   * so a client keeps a Lead's crew under the Lead. Optional: older hosts omit it,
+   * and such a peer stays a row of its own.
+   */
+  reportingTakenOver?: boolean;
+  /**
    * Identity-session marker used to reject stale/legacy roster rows on clients.
    * Current hosts omit identity sessions from the normal roster entirely.
    */
@@ -1551,6 +1560,13 @@ export type SyncRosterChat = {
    * Absent when not in a live turn or on older hosts.
    */
   turnOpenWorkCount?: number | null;
+  /** A chat kept running by a watch between turns. Never sent during a live turn. */
+  restingPrWatch?: SessionActivePrWatch;
+  /** A parked watch cannot wake. Never include account details or provider text in the roster. */
+  usageLimitResume?: Pick<AgentChatUsageLimitResume, "state" | "provider" | "fireAt" | "resetAt" | "attempts" | "updatedAt">;
+  /** Work beside that watch. Jobs take priority over the watch, passive monitors do not. */
+  backgroundWork?: SessionBackgroundWork;
+  backgroundWorkSince?: string;
 };
 
 export type SyncRosterLane = {
@@ -3554,6 +3570,7 @@ export type SyncRemoteCommandAction =
   | "lanes.deleteIfUnused"
   | "lanes.listDeleted"
   | "lanes.restoreDeleted"
+  | "lanes.deleteGithubBranch"
   | "lanes.removeDeleted"
   | "lanes.cancelDelete"
   | "lanes.cancelGitWrite"

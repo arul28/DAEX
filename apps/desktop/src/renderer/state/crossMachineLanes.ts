@@ -135,6 +135,8 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { BindingKeyMap, localPathKey, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
 import { resetThisComputerCatalogForTest, useLiveThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { isWebClientMode } from "../lib/webClientMode";
+import { classifyFirstLoadError } from "../lib/firstLoadRetry";
+import { isWebRuntimePinUnroutableError } from "../webclient/adapter/runtimePinGuard";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
 import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
 import { claimSessionsLiveFirst, machineIsCloudResting, rowShowsConnected } from "./cloudRestingRows";
@@ -2805,9 +2807,11 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
   );
 }
 
+class MachineReadTimeout extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    const timer = setTimeout(() => reject(new MachineReadTimeout(`${label} timed out after ${ms}ms`)), ms);
     promise.then(
       (value) => {
         clearTimeout(timer);
@@ -2999,6 +3003,7 @@ async function readMachine(
   if (machineCallsInFlight.has(machineId)) return;
   const lightReadTimeoutMs = machineReadTimeoutMs(targetId, "light");
   const heavyReadTimeoutMs = machineReadTimeoutMs(targetId, "heavy");
+  const read = machineReadProgress();
   const track = <T,>(promise: Promise<T>): Promise<T> => trackMachineCall(machineId, promise);
   const readLanes = (includeStatus: boolean) =>
     withTimeout(
@@ -3069,8 +3074,8 @@ async function readMachine(
       return { result: await readSessionList(), full: true };
     };
     const [laneResult, sessionsAnswer, duePrs] = await Promise.all([
-      lanesDue ? readLanes(statusDue) : null,
-      readSessions(),
+      lanesDue ? read.watch(statusDue ? "lanes_status" : "lanes_list", () => readLanes(statusDue)) : null,
+      read.watch("sessions_list", readSessions),
       lanesDue ? readPrs() : null,
     ]);
     // Cancellation: a scope change or a newer snapshot bumped the generation
@@ -3089,7 +3094,7 @@ async function readMachine(
       laneResult ? decodeLanes(laneResult, statusDue) : null,
       sessions,
       generation,
-      async () => decodeLanes(await readLanes(false), false),
+      async () => decodeLanes(await read.watch("lanes_catchup", () => readLanes(false)), false),
       statusDue,
     );
     if (generation !== runtime.generation) return;
@@ -3165,7 +3170,7 @@ async function readMachine(
       ...(isMachineEligibleNow(machineId) ? { online: true } : {}),
       error: message,
     });
-    reportPersistentMachineReadFailure(machineId, message);
+    reportPersistentMachineReadFailure(machineId, error, read.operation, "remote", sessionRead);
   }
 }
 
@@ -3195,12 +3200,57 @@ function reportMissingMachineReadBridge(
   forwardSignalToSentry("work.machine_read_bridge_missing", { error: message });
 }
 
+type MachineReadOperation = "lanes_status" | "lanes_list" | "sessions_list" | "lanes_catchup";
+
+/** Observe the first rejecting branch without changing Promise.all or the error it returns. */
+function machineReadProgress() {
+  let failed: MachineReadOperation | undefined;
+  return {
+    watch<T>(operation: MachineReadOperation, start: () => Promise<T>): Promise<T> {
+      try {
+        const promise = start();
+        void promise.catch(() => { failed ??= operation; });
+        return promise;
+      } catch (error) {
+        failed = operation;
+        throw error;
+      }
+    },
+    get operation(): MachineReadOperation | "apply_rows" { return failed ?? "apply_rows"; },
+  };
+}
+
+function machineReadReason(error: unknown) {
+  if (error instanceof MachineReadTimeout) return "renderer_timeout";
+  if (isWebRuntimePinUnroutableError(error)) return "stale_pin";
+  switch (isRecord(error) ? error.code : null) {
+    case "project_changed": return "project_changed";
+    case "missing_project":
+    case "project_not_open": return "project_not_open";
+    case "unsupported_action": return "unsupported";
+    case "host_unavailable": return "host_unavailable";
+    case "timeout": return "transport_timeout";
+    case "connection_lost_outcome_unknown":
+    case "not_connected":
+    case "disconnected": return "disconnected";
+    default: return classifyFirstLoadError(error);
+  }
+}
+
 /** Sends a machine's read failure to Sentry once, when Work starts showing it. */
-function reportPersistentMachineReadFailure(machineId: string, message: string): void {
+function reportPersistentMachineReadFailure(
+  machineId: string, error: unknown, operation: MachineReadOperation | "apply_rows",
+  scope: "remote" | "local", cadence: SessionReadKind,
+): void {
   const entry = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId];
   if (entry?.failedReads !== MACHINE_READ_FAILURE_NOTICE_THRESHOLD) return;
+  const reason = machineReadReason(error);
+  const stale = reason === "stale_pin" || reason === "project_changed";
   forwardSignalToSentry("work.machine_read_failed", {
-    error: message,
+    stage: operation === "lanes_catchup" ? "catch_up" : operation === "apply_rows" ? "apply" : "list",
+    operation, reason, scope, cadence,
+    outcome: stale ? "stale" : !entry.online ? "offline" : reason === "unsupported" ? "unsupported" : "sustained",
+    retry: !entry.online ? "await_connection" : machineCallsInFlight.has(machineId) ? "pending_call" : "next_refresh",
     failedReads: entry.failedReads,
     online: entry.online,
     hasRetainedSessions: entry.sessions.length > 0,
@@ -3214,6 +3264,7 @@ async function readThisMachine(
   slotId: string = THIS_MACHINE_ID,
 ): Promise<void> {
   const store = rootAppStoreApi.getState();
+  const read = machineReadProgress();
   const readLanes = async (includeStatus: boolean) => {
     const lanes = await withTimeout(
       window.ade.lanes.list(
@@ -3247,15 +3298,15 @@ async function readThisMachine(
     const statusDue = shouldReadLaneStatus(slotId, depth);
     const lanesDue = statusDue || shouldReadLanes(slotId);
     const [laneResult, sessions, duePrs] = await Promise.all([
-      lanesDue ? readLanes(statusDue) : null,
-      withTimeout(
+      lanesDue ? read.watch(statusDue ? "lanes_status" : "lanes_list", () => readLanes(statusDue)) : null,
+      read.watch("sessions_list", () => withTimeout(
         window.ade.sessions.list(
           foreignSessionListArgs(slotId),
           binding,
         ),
         MACHINE_READ_TIMEOUT_MS,
         "session.list on This computer",
-      ),
+      )),
       lanesDue ? readPrs() : null,
     ]);
     if (generation !== runtime.generation) return;
@@ -3265,7 +3316,7 @@ async function readThisMachine(
       laneResult,
       sessions,
       generation,
-      () => readLanes(false),
+      () => read.watch("lanes_catchup", () => readLanes(false)),
       statusDue,
     );
     if (generation !== runtime.generation) return;
@@ -3308,7 +3359,7 @@ async function readThisMachine(
       online: true,
       error: message,
     });
-    reportPersistentMachineReadFailure(slotId, message);
+    reportPersistentMachineReadFailure(slotId, error, read.operation, "local", "full");
   }
 }
 

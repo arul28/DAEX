@@ -1,3 +1,5 @@
+import * as Sentry from "@sentry/cloudflare";
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_CHAT_MAX_ACCOUNT_BYTES,
@@ -25,6 +27,7 @@ import {
   cloudSessionLeadOf,
   cloudWorkGroupOf,
 } from "./contract";
+import { LEAD_STAYS_OPEN_MESSAGE } from "../../../desktop/src/shared/lead";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
@@ -35,7 +38,7 @@ import type { CloudProvider } from "./provider";
 import { rewardAfterCloudChat } from "./referrals";
 import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
-import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, type CloudEnv } from "./store";
+import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, workedSinceMoveSql, type CloudEnv } from "./store";
 import { digestFor, openBytes, openText, sealBytes, sealText, userKeys, type UserKeys } from "./seal";
 import { deleteCapsule, deleteCapsulesForLane, deleteCapsulesForMachine } from "./forkCapsules";
 import { deleteGitSummariesForMachineStatement, deleteGitSummaryForLaneStatement } from "./gitSummaries";
@@ -85,7 +88,10 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const notFound = () => fail("not_found", "That saved chat doesn't exist.", 404);
-const unavailable = () => fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+export const unavailable = () => {
+  storageAccessFailed("chat", "unavailable");
+  return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+};
 
 const partAad = (userId: string, machineKey: string, chatId: string, seq: number): string =>
   `ade.cloud.chat.part.v1\0${userId}\0${machineKey}\0${chatId}\0${seq}`;
@@ -158,7 +164,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "startedAt" | "statusNote" | "reportingTakenOver" | "parentKnown">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "startedAt" | "statusNote" | "restLine" | "reportingTakenOver" | "parentKnown">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -236,8 +242,62 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     lead: cloudSessionLeadOf(record.lead),
     startedAt: isoTimeOf(record.startedAt),
     statusNote: statusNoteOf(record.statusNote),
+    restLine: statusNoteOf(record.restLine),
     ...(typeof record.reportingTakenOver === "boolean" ? { reportingTakenOver: record.reportingTakenOver } : {}),
   };
+}
+
+const PART_WRITE = "chat_part_put";
+
+// The SDK finishes R2 spans before put() rejects, and ends the HTTP span before it
+// captures the throw. Redact at the source, including the head() on a replay.
+function protectPartTrace(request: Request): (() => void) | undefined {
+  try {
+    const scope = Sentry.getIsolationScope();
+    const client = scope.getClient();
+    if (!client || scope.getScopeData().sdkProcessingMetadata.normalizedRequest?.url !== request.url) return;
+    scope.setSDKProcessingMetadata({ normalizedRequest: { url: "/cloud/chats/:machine/:chat/parts/:seq" } });
+    const active = Sentry.getActiveSpan();
+    if (!active) return;
+    const root = Sentry.getRootSpan(active);
+    Sentry.updateSpanName(root, PART_WRITE);
+    root.setAttributes({ "url.full": undefined, "url.path": undefined, "url.query": undefined, "url.fragment": undefined });
+    if (!root.isRecording()) return;
+    return client.on("spanStart", span => {
+      try {
+        if (Sentry.getRootSpan(span) === root) {
+          // A conflicting create can also list this chat's prefix to clean up its unpublished parts.
+          span.setAttributes({ "cloudflare.r2.request.key": undefined, "cloudflare.r2.request.prefix": undefined });
+        }
+      } catch { /* Tracing must never change an R2 call. */ }
+    });
+  } catch {
+    // A broken SDK must not prevent a write.
+    return;
+  }
+}
+
+// Only the SDK's original unhandled exception should report this failure.
+function partWriteFailed(error: unknown, stage: "create" | "append" | "replace"): void {
+  try {
+    const scope = Sentry.getIsolationScope();
+    if (!scope.getClient() || error == null) return;
+    const code = error instanceof Error && error.message.endsWith("(10043)") ? "service_unavailable" : "unknown";
+    const active = Sentry.getActiveSpan();
+    const spanId = active && Sentry.getRootSpan(active).spanContext().spanId;
+    scope.addEventProcessor((event, hint) => {
+      const transaction = event.type === "transaction" && spanId && event.contexts?.trace?.span_id === spanId;
+      if (!transaction && hint.originalException !== error) return event;
+      hint.attachments = [];
+      delete event.request;
+      delete event.breadcrumbs;
+      if (event.transaction) event.transaction = PART_WRITE;
+      if (!transaction) event.tags = { ...event.tags, component: "r2", operation: PART_WRITE, stage, failure_code: code };
+      return event;
+    });
+  } catch {
+    // Never mask the storage error.
+  }
 }
 
 /**
@@ -328,7 +388,14 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // clears the record: a save that dies in between leaves parts the tick finds.
   const newPrefix = existing ? null : { key: prefix, exact: false };
   if (newPrefix) await sweepStatement(env, userId, newPrefix, now).run();
-  if (sealed) await bucket.put(key, sealed, { customMetadata: { digest } });
+  if (sealed) {
+    try {
+      await bucket.put(key, sealed, { customMetadata: { digest } });
+    } catch (error) {
+      partWriteFailed(error, !existing ? "create" : seq === lastSeq ? "replace" : "append");
+      throw error;
+    }
+  }
 
   const row: CloudChatRow = {
     machineKey,
@@ -374,6 +441,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     model: row.model,
     projectId: row.projectId,
     projectRoot: row.projectRoot,
+    // When its computer saved it. Only here: a client's edit of the row (`patchChatSummary`, `settled_at`) keeps it.
+    savedAt: now,
     // Sealed with the rest: they say how the person works, like the title.
     ...(row.settings ? { settings: row.settings } : {}),
     ...(row.laneColor ? { laneColor: row.laneColor } : {}),
@@ -383,6 +452,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(lead !== undefined ? { lead } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(statusNote ? { statusNote } : {}),
+    ...(rowInput.restLine ? { restLine: rowInput.restLine } : {}),
     ...(takenOver !== undefined ? { reportingTakenOver: takenOver } : {}),
     ...edited,
   })));
@@ -591,6 +661,7 @@ async function handleGetProof(env: CloudEnv, userId: string, machineKey: string,
   const kind = opened ? cloudChatProofKindOf(opened) : null;
   if (!opened || !kind) {
     logCloud("cloud.chat_proof_unreadable", { userId, machineKey, chatId });
+    storageAccessFailed("proof", "unreadable");
     return fail("chat_unreadable", "This saved proof can't be read right now.", 503);
   }
   const source: CloudChatProofSource = object.customMetadata?.source === "video" ? "video" : "image";
@@ -638,6 +709,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
   const lead = cloudSessionLeadOf(summary?.lead);
   const startedAt = isoTimeOf(summary?.startedAt);
   const statusNote = statusNoteOf(summary?.statusNote);
+  const restLine = statusNoteOf(summary?.restLine);
   const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   return {
     machineKey: row.machine_key,
@@ -656,13 +728,15 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     settings: cloudChatRowSettingsOf(summary?.settings),
     laneColor: cloudLaneColorOf(summary?.laneColor),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
-    settledAt: row.settled_at != null ? new Date(row.settled_at).toISOString() : null,
+    // A Lead stays open: a mark an older app left on it is not told to anyone.
+    settledAt: row.settled_at != null && !lead ? new Date(row.settled_at).toISOString() : null,
     pinned: summary?.pinned === true,
-    snoozedUntil: isoTimeOf(summary?.snoozedUntil),
+    snoozedUntil: lead ? null : isoTimeOf(summary?.snoozedUntil),
     ...(workGroup !== undefined ? { workGroup } : {}),
     ...(lead !== undefined ? { lead } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(statusNote ? { statusNote } : {}),
+    ...(restLine ? { restLine } : {}),
     ...(typeof summary?.reportingTakenOver === "boolean" ? { reportingTakenOver: summary.reportingTakenOver } : {}),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
@@ -682,6 +756,52 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
   }
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
+
+/**
+ * The Leads among these chats, as the copy says that the computer `machineKey` saved. A chat that moved has several copies.
+ * Without one of that computer, the one speaks of the computer it took the place of last (`cloud_computer_moves`), and only
+ * without any of those another one. Of two alike, the one whose computer saved it last (`savedAt`): `updated_at` moves with
+ * a client's edit too, and an edit decides nothing here. A chat that the old computer worked on after the move did not go
+ * along, and one made a Lead there after it (`promotedAt`) was none when it moved: neither says anything of the new one. A
+ * Lead missed here loses nothing, as its own computer takes no settle for it.
+ * Null when that can't be read now.
+ */
+export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: readonly string[], machineKey: string, now: number): Promise<Set<string> | null> {
+  const rows = (await env.DB.prepare(`
+    with recursive source(instance_id, moves, moved_at) as (
+      select instance_id, 0, null from cloud_computers where user_id = ?1 and lower(machine_key) = lower(?3)
+      union
+      select m.source_instance_id, source.moves + 1, m.created_at from source
+      join cloud_computer_moves m on m.target_instance_id = source.instance_id and m.user_id = ?1
+      where source.moves < 100
+    ), nearest(instance_id, moves, moved_at) as (select instance_id, min(moves), moved_at from source group by instance_id)
+    select k.*, nearest.moved_at, case when lower(k.machine_key) = lower(?3) then -1 else nearest.moves end as moves_away
+    from cloud_chat_copies k left join nearest on nearest.instance_id = k.instance_id
+    where k.user_id = ?1 and k.chat_id in (select value from json_each(?2))
+      and (nearest.moved_at is null or not coalesce(${workedSinceMoveSql("nearest.moved_at")}, 0))
+  `).bind(userId, JSON.stringify(chatIds), machineKey).all<CopyRow & { moved_at: number | null; moves_away: number | null }>()).results ?? [];
+  if (!rows.some((row) => row.summary_sealed)) return new Set();
+  const keys = await userKeys(env, userId, now);
+  if (!keys) return null;
+  const copies = await Promise.all(rows.map(async (row) => {
+    const summary = await openSummary(keys, row);
+    const lead = cloudSessionLeadOf(summary?.lead);
+    return {
+      chatId: row.chat_id,
+      movesAway: row.moves_away ?? Infinity,
+      // One saved before this was kept has its last work, which only its computer writes too.
+      savedAt: typeof summary?.savedAt === "number" ? summary.savedAt : row.last_activity_at ?? 0,
+      isLead: Boolean(lead && (row.moved_at == null || Date.parse(lead.promotedAt) <= row.moved_at)),
+    };
+  }));
+  // The last copy of a chat wins.
+  copies.sort((a, b) => (a.movesAway === b.movesAway ? a.savedAt - b.savedAt : a.movesAway > b.movesAway ? -1 : 1));
+  const isLead = new Map(copies.map((copy) => [copy.chatId, copy.isLead] as const));
+  return new Set([...isLead].flatMap(([chatId, lead]) => (lead ? [chatId] : [])));
+}
+
+/** 403: every app version shows the sentence of one as it is. */
+export const leadStaysOpen = () => fail("lead_stays_open", LEAD_STAYS_OPEN_MESSAGE, 403);
 
 /** The title of a chat or CLI session as its newest saved copy has it; null when none is saved, or it can't be read. */
 export async function savedChatTitle(env: CloudEnv, userId: string, chatId: string, now: number): Promise<string | null> {
@@ -1023,10 +1143,15 @@ async function handleGetChat(url: URL, env: CloudEnv, userId: string, machineKey
       if (item.status === "missing") {
         // A part R2 no longer has: the copy is damaged. Say so instead of hiding the gap.
         logCloud("cloud.chat_part_missing", { userId, machineKey, chatId, seq: item.partSeq });
+        await checkMissingObject("chat", async () => {
+          const live = await copyRow(env, userId, row.machine_key, row.chat_id);
+          return live?.r2_key === row.r2_key && live.last_seq >= item.partSeq && !await sessionDeleted(env, userId, row.chat_id);
+        });
         return fail("chat_unreadable", "This saved chat can't be read right now.", 503);
       }
       if (item.status === "unreadable") {
         logCloud("cloud.chat_part_unreadable", { userId, machineKey, chatId, seq: item.partSeq });
+        storageAccessFailed("chat", "unreadable");
         return fail("chat_unreadable", "This saved chat can't be read right now.", 503);
       }
       // An empty part only carried a row (a title, settings or lane color changed with no new text):
@@ -1350,6 +1475,7 @@ export async function deleteAllAccountChats(env: Pick<CloudEnv, "DB" | "CLOUD_CH
     env.DB.prepare("delete from cloud_mention_snapshots where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_fork_capsules where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_lane_backups where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_deleted_lanes where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_user_keys where user_id = ?").bind(userId),
     // Their objects went with the account's prefixes above.
     env.DB.prepare("delete from cloud_storage_sweeps where user_id = ?").bind(userId),
@@ -1373,9 +1499,16 @@ async function handleSettleChats(
   if (!rawIds || settled === null) {
     return fail("bad_request", "Expected { chatIds, settled }.", 400);
   }
-  const chatIds: string[] = [...new Set(rawIds.filter((id: unknown): id is string => typeof id === "string" && ROW_ID.test(id)))].slice(0, 200);
+  let chatIds: string[] = [...new Set(rawIds.filter((id: unknown): id is string => typeof id === "string" && ROW_ID.test(id)))].slice(0, 200);
   if (chatIds.length === 0) {
     return json({ ok: true, chatIds: [], settledAt: settled ? new Date(now).toISOString() : null } satisfies CloudChatSettleResponse);
+  }
+  if (settled) {
+    // The others of the request still settle; a Lead is left out of the answer.
+    const leads = await savedLeadIds(env, userId, chatIds, machineKey, now);
+    if (!leads) return unavailable();
+    chatIds = chatIds.filter((id) => !leads.has(id));
+    if (chatIds.length === 0) return leadStaysOpen();
   }
   const nextSettledAt = settled ? now : null;
   const results = await env.DB.batch([
@@ -1433,7 +1566,12 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
-    return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);
+    const release = protectPartTrace(request);
+    try {
+      return await handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);
+    } finally {
+      try { release?.(); } catch { /* Preserve the response or original error. */ }
+    }
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "proof" && fourth && CLOUD_CHAT_PROOF_ID.test(fourth)) {
     if (request.method === "PUT") return handlePutProof(request, env, userId, machineKey, second, fourth, now);

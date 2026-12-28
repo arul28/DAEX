@@ -16,8 +16,8 @@ import {
   type SubscriptionFacts,
 } from "./billing";
 import type { CloudWaitUntil } from "./analytics";
-import { freeModelsHoldOf } from "./freePlanGithub";
-import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { canUnlockFreeWithCard } from "./freePlanGithub";
+import { hasAccountTest, logCloud, reportCloudFailure, unverifiedSql, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The Stripe backstop: once an hour, an account whose Stripe event never
@@ -44,8 +44,8 @@ import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type Clo
  *   (a duplicate whose cancel failed) keeps the Checkout watched from then,
  *   so it is looked at until one succeeds.
  * - `card`: the free plan's card page (`createFreeUnlockUrl`) opened in the
- *   last three days (`card_checkout_at`), and the GitHub rule still holds the
- *   account with no card on file. Its card Checkouts of those days are read,
+ *   last three days (`card_checkout_at`), and the account can still verify
+ *   with a card. Its card Checkouts of those days are read,
  *   newest first, until one unlocks (`onFreeUnlockCompleted`, the webhook's
  *   own code: the card's one-account claim and its refusal hold here as well).
  *   One left with no card saved is logged with Stripe's reason. These wait
@@ -170,12 +170,12 @@ export async function runStripeBackstop(env: CloudEnv, now: number, waitUntil: C
        and max(coalesce(b.checkout_at, 0), a.period_start) <= ? and coalesce(b.next_check_at, 0) <= ?
      order by since limit ?
   `).bind(now - STRIPE_BACKSTOP_FIRST_LOOK_MS, now, BACKSTOP_PER_RUN).all<Candidate>()).results ?? [];
-  // A card on file, or a GitHub rule that let go, leaves the card page nothing to find.
+  // Keep verified accounts out of the limited batch even if they verified after opening Checkout.
   const cards = (await env.DB.prepare(`
     select a.user_id, 'card' as kind, b.next_check_at, b.failures, b.card_checkout_at as since, a.stripe_customer_id as customer, null as subscription, a.period_start, b.card_checkout_at
-      from cloud_stripe_backstop b join cloud_accounts a on a.user_id = b.user_id
-     where b.card_checkout_at >= ? and coalesce(b.next_check_at, 0) <= ? and a.free_card_unlocked_at is null and a.free_github_hold is not null
-       and a.deleted_at is null and a.stripe_customer_id is not null and ${notTesting}
+      from cloud_stripe_backstop b join (select * from cloud_accounts where ${unverifiedSql()}) a on a.user_id = b.user_id
+     where b.card_checkout_at >= ? and coalesce(b.next_check_at, 0) <= ?
+       and a.free_github_hold is not 'github_checking' and a.stripe_customer_id is not null and ${notTesting}
      order by b.card_checkout_at limit ?
   `).bind(now - CHECKOUT_WATCH_MS, now, BACKSTOP_PER_RUN).all<Candidate>()).results ?? [];
   // Oldest first across the kinds that were paid, then the card pages, one look per account a run.
@@ -239,7 +239,7 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
     : await stripeRequest(env, "GET", `/subscriptions/${encodeURIComponent(row.subscription!)}?expand[]=latest_invoice`);
   const checkouts = row.kind === "checkout" ? await checkoutSubscriptionsOf(env, read!, row.user_id) : { apply: [], unpaid: [] };
   const cardSince = now - CHECKOUT_WATCH_MS;
-  const cardSessions = row.customer && (row.card_checkout_at ?? 0) >= cardSince && freeModelsHoldOf(found)
+  const cardSessions = row.customer && (row.card_checkout_at ?? 0) >= cardSince && await canUnlockFreeWithCard(env, found)
     ? await freeUnlockSessionsOf(env, row.customer, row.user_id, cardSince) : [];
   // The paid invoice of Stripe's current period, which fresh hours need: a renewal's, or a pending Checkout's first.
   const facts = row.kind === "checkout" || !read ? null : subscriptionFactsOf(env, row.subscription!, read);

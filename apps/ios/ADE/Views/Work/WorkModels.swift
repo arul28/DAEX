@@ -272,6 +272,11 @@ struct WorkLocalEchoMessage: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
 }
 
+struct WorkSingleUseApproval: Hashable {
+  let fingerprint: Data
+  let timeLimit: WorkAgentCardTimeLimit?
+}
+
 struct WorkPendingApprovalModel: Identifiable, Equatable {
   let id: String
   let description: String
@@ -284,6 +289,7 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   /// tool, command or file approval, or an MCP sign-in link, drawn on the
   /// agent card frame. Nil on an older host: the strip above.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// The agent card descriptor (`providerMetadata.agentCard`, v1), the shape
@@ -430,6 +436,16 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var placeholder: String? = nil
 
   var id: String { questionId }
+  var acceptsText: Bool { allowsFreeform || options.isEmpty }
+
+  func validSelections(_ selected: Set<String>) -> Set<String> {
+    guard !selected.isEmpty else { return [] }
+    let valid = selected.intersection(options.map(\.value)).filter {
+      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    // A multi-select draft may reopen as single-select. Never pick a winner.
+    return multiSelect || valid.count <= 1 ? valid : []
+  }
 }
 
 /// One secondary always-allow option on a DAEX Cloud lane-start approval card.
@@ -455,9 +471,19 @@ struct WorkCloudLaneApprovalCardModel: Hashable {
   var isIphone: Bool { os == "iphone" }
 }
 
+/// What a connect card says beside its questions.
+struct WorkConnectCardModel: Hashable {
+  /// The agent's one line on why it needs the integration.
+  let reason: String?
+  /// Linear, and the host takes Linear's own sign-in.
+  let offersLinearSignIn: Bool
+  /// The connection will stay on the chat's computer (`savedNote`).
+  let staysOnComputer: Bool
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
-  let questions: [WorkPendingQuestion]
+  var questions: [WorkPendingQuestion]
   var title: String? = nil
   /// What the agent card says it asks (agentCard's `answer` headline), and
   /// the MCP server that asks, for the frame's header. Nil from an older host.
@@ -485,6 +511,8 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
   var scoutTextingCard: WorkScoutTextingCardModel? = nil
+  /// An integration's connect card (`providerMetadata.integrationConnectRequest`), when present.
+  var connectCard: WorkConnectCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }
@@ -527,12 +555,12 @@ enum WorkQuestionAnswerBuilder {
     var answers: [String: AgentChatInputAnswerValue] = [:]
     var answeredIds: [String] = []
     for question in questions {
-      let selected = selections[question.questionId] ?? []
+      let selected = question.validSelections(selections[question.questionId] ?? [])
       let ordered = question.options.map(\.value).filter { selected.contains($0) }
       var values = ordered
       let note = (freeformByQuestion[question.questionId] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      if !note.isEmpty { values.append(note) }
+      if question.acceptsText, !note.isEmpty { values.append(note) }
       guard !values.isEmpty else { continue }
       answers[question.questionId] = values.count == 1 ? .string(values[0]) : .strings(values)
       answeredIds.append(question.questionId)
@@ -540,14 +568,15 @@ enum WorkQuestionAnswerBuilder {
 
     let shared = sharedFreeform.trimmingCharacters(in: .whitespacesAndNewlines)
     if isPaged {
-      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId {
+      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId,
+         questions.first(where: { $0.questionId == targetId })?.acceptsText == true {
         appendSharedNote(shared, to: targetId, in: &answers)
       }
       return WorkQuestionAnswerPayload(answers: answers, sharedFreeform: nil)
     }
     return WorkQuestionAnswerPayload(
       answers: answers,
-      sharedFreeform: shared.isEmpty ? nil : shared
+      sharedFreeform: !shared.isEmpty && questions.first?.acceptsText == true ? shared : nil
     )
   }
 
@@ -702,6 +731,7 @@ struct WorkPendingPermissionModel: Identifiable, Hashable {
   /// sent one: the permission draws on the agent card frame. Nil on an older
   /// host, which keeps `WorkPermissionCard`.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// Plan-approval pending input. The agent has emitted an `approval_request`
@@ -2179,8 +2209,14 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// from the child's own Work row, not the parent's transcript, so the row
   /// says "Needs you" even after the spawn result landed.
   var needsInput: Bool = false
+  /// What that chat asks, in its agent's words (`workChildAskWords`).
+  var childAsk: String? = nil
+  /// The ask has its card open in this chat: no other line has to say it.
+  var hasOpenCard: Bool = false
   /// The child chat's own status line, from its Work row.
   var childStatusNote: String? = nil
+  /// What the row's child chat waits for while it does not work; nil else.
+  var childWaitsLine: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
@@ -2588,8 +2624,8 @@ struct WorkEventCardModel: Identifiable, Hashable {
   var offersModelSwitch = false
   /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
   var offersGitHubConnect = false
-  /// Every DAEX Free Model stopped, not only this chat's: the card wears their gift, not the model's mark.
-  var stopsEveryFreeModel = false
+  /// Keep the refusal separate from the localized text so the card can offer the right recovery.
+  var freeModelRefusal: WorkAdeFreeHeldRefusal? = nil
   /// `kind == "error"`: how often this same failure came in a row, this one
   /// included (desktop `repeatCount`).
   var failureCount = 1
@@ -2969,6 +3005,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var textPhase: String? = nil
   /// True for a user message that ADE wrote for the user, not the reader.
   var userMessageWrittenByAde = false
+  /// True for a user message that DAEX or another agent put in the chat.
+  var userMessageIsAutomatic = false
   /// True for a user message a side chat sent to this chat (`metadata.sideChat`).
   var userMessageFromSideChat = false
   /// Why ADE wrote this user message (`metadata.hostContinuation.reason`); nil

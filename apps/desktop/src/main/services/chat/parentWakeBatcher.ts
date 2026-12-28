@@ -13,11 +13,17 @@ export const LEAD_WAKE_BATCH_HOLD_MS = 12_000;
  * saying so, or a runtime still busy at that moment.
  */
 export const PARENT_BUSY_RECHECK_MS = 1_000;
+/** The longest a batch waits for more of a wave (`gatherMsFor`), however many keep coming. */
+const PARENT_WAKE_GATHER_MAX_MS = 60_000;
 
-type PendingEntry = {
+/** One child's report in a wake. */
+export type ParentWakeReport = {
   childSessionId: string;
   wakeText: string;
   spawnCompletion: AgentChatSpawnCompletion;
+};
+
+type PendingEntry = ParentWakeReport & {
   resolve: (delivered: boolean) => void;
   reject: (error: unknown) => void;
 };
@@ -28,6 +34,8 @@ type PendingBatch = {
   startedAt: number;
   /** When the batch may go without the siblings still running. */
   dueAt: number;
+  /** The batch stays open until then for more of the same wave. */
+  gatherUntil: number;
   /** The person stopped the parent's turn: nothing here restarts it until a turn ends or a new result lands. */
   stopped: boolean;
 };
@@ -52,8 +60,13 @@ export function createParentWakeBatcher(deps: {
   holdsWhileBusy?: (parentSessionId: string) => boolean;
   /** True while another subagent of the parent is still running. */
   hasRunningSibling: (parentSessionId: string, exceptChildId: string) => boolean;
-  /** Send one wake carrying `text`, anchored on the lead child's completion. */
-  deliverWake: (parentSessionId: string, text: string, lead: AgentChatSpawnCompletion) => Promise<void>;
+  /** Send one wake carrying `text`, anchored on the lead child's completion. `reports`: what it joins. */
+  deliverWake: (
+    parentSessionId: string,
+    text: string,
+    lead: AgentChatSpawnCompletion,
+    reports: readonly ParentWakeReport[],
+  ) => Promise<void>;
   /** Write a batched (non-lead) child's own completion row after its wake landed. */
   recordBatchedCompletion: (parentSessionId: string, completion: AgentChatSpawnCompletion) => void;
   onDelivered: (event: { parentSessionId: string; completions: number; heldMs: number; joinedLiveTurn: boolean }) => void;
@@ -62,6 +75,8 @@ export function createParentWakeBatcher(deps: {
   holdMs?: number;
   /** Optional per-parent/completion burst debounce override (0 flushes immediately). */
   holdMsForParent?: (parentSessionId: string, spawnCompletion: AgentChatSpawnCompletion) => number;
+  /** How long an idle parent's batch stays open after this result, for results that come in a wave. */
+  gatherMsFor?: (parentSessionId: string, spawnCompletion: AgentChatSpawnCompletion) => number;
 }) {
   const holdMs = deps.holdMs ?? PARENT_WAKE_BATCH_HOLD_MS;
   const pending = new Map<string, PendingBatch>();
@@ -80,7 +95,7 @@ export function createParentWakeBatcher(deps: {
       const text = rest.length
         ? [`${batch.entries.length} of your subagents finished:`, ...batch.entries.map((entry) => entry.wakeText)].join("\n\n")
         : lead.wakeText;
-      await deps.deliverWake(parentSessionId, text, lead.spawnCompletion);
+      await deps.deliverWake(parentSessionId, text, lead.spawnCompletion, batch.entries);
       // Written only once the wake landed: each row is also that child's
       // delivery dedupe anchor, so a failed wake must leave them undelivered.
       for (const entry of rest) {
@@ -119,7 +134,7 @@ export function createParentWakeBatcher(deps: {
     if (batch.stopped) return;
     const busy = deps.isParentBusy(parentSessionId);
     const held = (busy || delivering.has(parentSessionId)) && deps.holdsWhileBusy?.(parentSessionId) === true;
-    const waitMs = held ? PARENT_BUSY_RECHECK_MS : busy ? 0 : batch.dueAt - Date.now();
+    const waitMs = held ? PARENT_BUSY_RECHECK_MS : busy ? 0 : Math.max(batch.dueAt, batch.gatherUntil) - Date.now();
     if (waitMs <= 0) {
       void flush(parentSessionId);
       return;
@@ -143,7 +158,7 @@ export function createParentWakeBatcher(deps: {
     ): Promise<boolean> {
       const existing = pending.get(parentSessionId);
       if (!existing && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
-        return deps.deliverWake(parentSessionId, wakeText, spawnCompletion).then(() => {
+        return deps.deliverWake(parentSessionId, wakeText, spawnCompletion, [{ childSessionId, wakeText, spawnCompletion }]).then(() => {
           try {
             deps.onDelivered({ parentSessionId, completions: 1, heldMs: 0, joinedLiveTurn: true });
           } catch {
@@ -155,7 +170,7 @@ export function createParentWakeBatcher(deps: {
       return new Promise<boolean>((resolve, reject) => {
         const now = Date.now();
         const batch: PendingBatch = existing
-          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, stopped: false };
+          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, gatherUntil: 0, stopped: false };
         batch.entries.push({ childSessionId, wakeText, spawnCompletion, resolve, reject });
         batch.stopped = false;
         pending.set(parentSessionId, batch);
@@ -165,6 +180,8 @@ export function createParentWakeBatcher(deps: {
           ? deps.holdMsForParent?.(parentSessionId, spawnCompletion) ?? holdMs
           : 0;
         batch.dueAt = Math.min(batch.dueAt, now + entryHoldMs);
+        const gatherMs = deps.gatherMsFor?.(parentSessionId, spawnCompletion) ?? 0;
+        if (gatherMs > 0) batch.gatherUntil = Math.min(now + gatherMs, batch.startedAt + PARENT_WAKE_GATHER_MAX_MS);
         pump(parentSessionId);
         if (pending.get(parentSessionId) === batch) options?.onHeld?.();
       });

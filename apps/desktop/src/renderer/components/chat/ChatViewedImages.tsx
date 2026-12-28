@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ImageSquare } from "@phosphor-icons/react";
 import { imageViewLocalPath, imageViewName, isDataUri } from "../../../shared/chatImageUrls";
-import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { MediaLightbox } from "../ui/MediaLightbox";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatImageReader } from "./agentChatApi";
@@ -32,9 +32,21 @@ function useViewedImageSrc(view: CodexImageViewRenderEvent): ViewedImageRead {
   readerRef.current = reader;
   const inline = isDataUri(view.url) ? view.url!.trim() : null;
   const path = inline ? null : imageViewLocalPath(view);
-  const [read, setRead] = useState<ViewedImageRead & { path: string } | null>(null);
+  const cachedDataUrl = path
+    ? peekAttachmentImageDataUrl(path, pin, { version: view.itemId, reader })
+    : null;
+  const [read, setRead] = useState<(ViewedImageRead & { path: string }) | null>(() => (
+    path && cachedDataUrl && isDataUri(cachedDataUrl)
+      ? { path, src: cachedDataUrl, failed: false }
+      : null
+  ));
   useEffect(() => {
     if (!path) return undefined;
+    const hit = peekAttachmentImageDataUrl(path, pinRef.current, { version: view.itemId, reader: readerRef.current });
+    if (hit && isDataUri(hit)) {
+      setRead({ path, src: hit, failed: false });
+      return undefined;
+    }
     let cancelled = false;
     // An agent can rewrite the file it viewed at the same path, so each view
     // reads its own copy; a remount of the same view reuses it.

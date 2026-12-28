@@ -37,6 +37,8 @@
  */
 
 import type { AfterDeleteOptions } from "./computerDeleteAfter";
+import { forgetAskStatement } from "./deleteAskRows";
+import type { DeletePass } from "./deleteGate";
 import { runWithConcurrency } from "./concurrency";
 import {
   CLOUD_COMPUTER_UNAVAILABLE_SENTENCE,
@@ -88,7 +90,7 @@ import {
   waitTimeoutMs,
   type MacSession,
 } from "./macNomac";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
@@ -690,8 +692,10 @@ export async function deleteMac(env: CloudEnv, row: ComputerRow, now: number): P
 export type MacDeleteAfterSave = {
   who: string | null;
   reason: string;
+  /** Reporting only. Deleting the lane can clear its keep mark before the computer closes. */
+  wasFree?: true;
   /** `laneId`, `machineKey`: the row's, as at the delete (its close clears the lane). */
-  after?: { personDeletedLane: boolean; laneId: string | null; machineKey: string | null } & AfterDeleteOptions;
+  after?: { personDeletedLane: boolean; laneId: string | null; machineKey: string | null; laneName?: string | null; laneOrigin?: string | null; laneBranch?: string | null } & AfterDeleteOptions;
 };
 
 /**
@@ -700,15 +704,16 @@ export type MacDeleteAfterSave = {
  * the lists, can't start), and the launch sweep deletes it and its drive once
  * NoMac lets it go (`deleteOwedComputers`).
  */
-export async function markMacDeleteAfterSave(env: CloudEnv, row: Pick<ComputerRow, "instance_id" | "user_id">, why: MacDeleteAfterSave, now: number): Promise<void> {
+export async function markMacDeleteAfterSave(env: CloudEnv, pass: DeletePass, why: MacDeleteAfterSave, now: number): Promise<void> {
+  const row = pass.computer;
   // A second mark (a launch's delete and a person's, both waiting at once) keeps the first's time, its who and
   // reason, and the sweep's retry facts, and adds what runs after the delete (`after`) when the first had none:
   // `json_patch(new, first)` lets the first win every key it has.
-  await env.DB.prepare(`
+  await env.DB.batch([env.DB.prepare(`
     update cloud_computers set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?1),
       mac_delete_after_save_json = case when json_valid(mac_delete_after_save_json) then json_patch(?2, mac_delete_after_save_json) else ?2 end
     where instance_id = ?3 and user_id = ?4 and deleted_at is null
-  `).bind(now, JSON.stringify(why), row.instance_id, row.user_id).run();
+  `).bind(now, JSON.stringify(why), row.instance_id, row.user_id), forgetAskStatement(env, row.instance_id)]);
 }
 
 /* ---- The boot job ---- */

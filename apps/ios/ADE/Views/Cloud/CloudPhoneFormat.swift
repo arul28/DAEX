@@ -347,6 +347,10 @@ func cloudPhoneWords(_ message: String?) -> String? {
   // Preserve the non-billing GitHub remedy when a server refusal offers
   // "Connect GitHub or add a card …" before stripping purchase sentences.
   let rewritten = message.replacingOccurrences(
+    of: #"^Cloud iOS builds need a GitHub account[^.]*\. Connect GitHub or add a card in Settings\.$"#,
+    with: "Cloud builds aren’t available here right now. Try again later or build on a Mac.",
+    options: .regularExpression
+  ).replacingOccurrences(
     of: #"connect github or add a card"#,
     with: "Connect GitHub",
     options: [.regularExpression, .caseInsensitive]
@@ -832,16 +836,6 @@ private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
   if macCount == borrowed.count { return "the \(macCount) \(CloudMacWords.name)s" }
   if macCount == 1, borrowed.count == 2 { return "the \(Brand.cloudName) computer and \(CloudMacWords.name)" }
   return "the \(borrowed.count) \(Brand.cloudName) computers"
-}
-
-/// What a Lead's delete question says of borrowed computers: its own go either
-/// way, its threads' only with the threads.
-func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
-  let sentences = [
-    cloudBorrowedDeleteSentence(lead, subject: .chat),
-    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
-  ].compactMap { $0 }
-  return sentences.isEmpty ? nil : sentences.joined(separator: " ")
 }
 
 /// Prepends `cloudBorrowedDeleteSentence` before `base` when `borrowed` is non-empty,

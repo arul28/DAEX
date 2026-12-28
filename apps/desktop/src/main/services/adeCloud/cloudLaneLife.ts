@@ -1,4 +1,5 @@
 import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -416,7 +417,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     now,
     sleep,
   });
-  const { readInstance, workState, agentWork, forgetConnections, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer } = account;
+  const { readInstance, workState, agentWork, forgetConnections, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, archiveLane, deletedLanes, restoreDeletedLane, removeDeletedLane } = account;
 
   // ---------------------------------------------------------------------------
   // Tier change
@@ -686,13 +687,14 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         ? { ok: true }
         : record.serverMove
           ? { ok: false }
-          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null });
+          // The new computer has the lane's work: the copy is done.
+          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null, moved: true });
       if (result.ok) {
         sourceGone(record);
         tellMoved(record);
       }
       setStage(record, "remove", result.ok ? "done" : "warning", {
-        detail: result.ok ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
+        detail: result.ok ? null : `The old computer is still there. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
       });
     }
     await nameMovedComputer(record, null);
@@ -835,7 +837,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     tellMoved(record);
     if (stageOf(record, "start")?.status !== "done") setStage(record, "start", "done");
     setStage(record, "remove", result.sourceDeleted ? "done" : "warning", {
-      detail: result.sourceDeleted ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
+      detail: result.sourceDeleted ? null : `The old computer is still there. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
     });
     await nameMovedComputer(record, result.name);
     deps.changed();
@@ -987,6 +989,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (!instance) throw new Error(`${BRAND.CLOUD_NAME} has no such computer.`);
     const refusal = cloudResizeRefusal(instance);
     if (refusal) throw new Error(refusal);
+    markCloudLanePhase("read_catalog");
     const catalog = cloudCatalogOf(await deps.machines.account().catch((error: unknown) => {
       logger.warn?.("cloud.lane_job_account_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
@@ -1125,6 +1128,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (!cancelSettles.has(jobId)) {
       const answered = new Promise<boolean>((resolve) => cancelSettles.set(jobId, resolve));
       moveCancels.get(jobId)?.abort();
+      markCloudLanePhase("cancel_move_wait");
       const cancelled = await Promise.race([answered, sleep(MOVE_CANCEL_WAIT_MS).then(() => null)]);
       if (cancelled === false) throw new Error(record.job.undoing ? MOVE_STOPPED_MESSAGE : `The copy already started, so the move can't be cancelled now. ${BRAND.NAME} finishes it.`);
     }
@@ -1233,7 +1237,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     running.clear();
   };
 
-  return { workState, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, changeTier, retryJob, promoteJobNow, cancelJob, dismissJob, listJobs, load, dispose };
+  return { workState, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, archiveLane, deletedLanes, restoreDeletedLane, removeDeletedLane, changeTier, retryJob, promoteJobNow, cancelJob, dismissJob, listJobs, load, dispose };
 }
 
 export type CloudLaneLife = ReturnType<typeof createCloudLaneLife>;

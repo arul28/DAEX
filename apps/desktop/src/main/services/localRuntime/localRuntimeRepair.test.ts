@@ -1,9 +1,13 @@
+import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { appFallbackReason } from "./appFallbackPolicy";
-import { LocalRuntimeConnectionPool } from "./localRuntimeConnectionPool";
+import { computeLocalRuntimeBuildHash, LocalRuntimeConnectionPool } from "./localRuntimeConnectionPool";
 
 type RepairPoolInternals = {
   tryRepairServiceConnection: (
@@ -33,9 +37,122 @@ describe("LocalRuntimeConnectionPool Windows repair diagnostics & bounded state"
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     if (originalAdeHome === undefined) delete process.env.ADE_HOME;
     else process.env.ADE_HOME = originalAdeHome;
     fs.rmSync(adeHome, { recursive: true, force: true });
+  });
+
+  it("keeps callers on one repair when the disconnected fallback exits during install", async () => {
+    for (const key of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) vi.stubEnv(key, adeHome);
+    for (const key of [
+      "ADE_RUNTIME_SOCKET_PATH", "DAEX_RUNTIME_SOCKET_PATH", "ADE_RUNTIME_SERVICE_NAME",
+      "ADE_PACKAGE_CHANNEL", "APPIMAGE", "NODE_OPTIONS",
+    ]) {
+      vi.stubEnv(key, "");
+    }
+    const { adeDir, sockDir, socketPath } = resolveMachineAdeLayout();
+    expect(adeDir).toBe(path.resolve(adeHome));
+    fs.mkdirSync(sockDir, { recursive: true });
+    const cli = path.join(adeHome, "cli.cjs");
+    vi.stubEnv("ADE_CLI_JS", cli);
+    fs.writeFileSync(cli, String.raw`
+      const net = require("node:net");
+      const { createInterface } = require("node:readline");
+      const endpoint = process.argv[process.argv.indexOf("--socket") + 1];
+      if (endpoint !== ${JSON.stringify(socketPath)}) throw new Error("unexpected endpoint");
+      let dropped = false;
+      net.createServer(socket => {
+        if (dropped) return socket.destroy(); // Stay alive until the installer stops this fallback.
+        createInterface({ input: socket }).on("line", line => {
+          const { method, id } = JSON.parse(line);
+          const runtimeInfo = {
+            version: "1.2.63", pid: process.pid, defaultRole: "cto", buildHash: process.env.ADE_RUNTIME_BUILD_HASH,
+          };
+          socket.write(JSON.stringify({ jsonrpc: "2.0", id, result: { runtimeInfo } }) + "\n");
+          if (method === "ping") { dropped = true; socket.end(); }
+        });
+      }).listen(endpoint);
+    `);
+
+    const disconnected = Promise.withResolvers<void>();
+    const installing = Promise.withResolvers<void>();
+    const installed = Promise.withResolvers<void>();
+    const probing = Promise.withResolvers<void>();
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    let first: Promise<unknown> | undefined;
+    const pool = new LocalRuntimeConnectionPool("1.2.63", logger as never, {
+      preferServiceRepair: true,
+      onRuntimeStatusChange(status) {
+        if (status.appFallback && status.connectionState === "idle") disconnected.resolve();
+      },
+      queryServiceStatusAsync: async () => {
+        if (first) {
+          probing.resolve();
+          await first;
+        }
+        return {
+          ok: true, serviceName: "test", action: "status",
+          installed: !!first, running: !!first, path: "", message: "",
+        };
+      },
+    });
+    const internal = pool as unknown as RepairPoolInternals;
+    // Seed an unregistered service. Subsequent calls exercise real repair and backoff.
+    const repair = vi.spyOn(internal, "tryRepairServiceConnection").mockResolvedValueOnce(null);
+    internal.runServiceManagerCommand = async () => {
+      installing.resolve();
+      await installed.promise;
+      return { code: 0, stdout: "", stderr: "", parsed: null, timedOut: false };
+    };
+
+    const runtimeInfo = {
+      version: "1.2.63", pid: process.pid, defaultRole: "cto", buildHash: computeLocalRuntimeBuildHash(),
+    };
+    let handshakes = 0;
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      let session = 0;
+      createInterface({ input: socket }).on("line", (line) => {
+        const { id, method } = JSON.parse(line);
+        if (method === "ade/initialize") session = ++handshakes;
+        const result = method === "ping" ? session : { runtimeInfo };
+        socket.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+      });
+    });
+    try {
+      await pool.callSync("ping");
+      await disconnected.promise;
+      repair.mockRestore();
+      first = pool.callSync("ping");
+      await installing.promise; // The real fallback exit listener has run.
+      const lostRepair = pool.diagnosticSnapshot().connectionState === "idle";
+      const second = pool.callSync("ping");
+      // Only a competing caller probes. Hold its stale answer until the first caller connects.
+      if (lostRepair) await probing.promise;
+      // Let the exit listener's Unix socket cleanup finish before rebinding.
+      if (process.platform !== "win32") {
+        await vi.waitFor(() => {
+          expect(fs.existsSync(socketPath)).toBe(false);
+        });
+      }
+      await once(server.listen(socketPath), "listening");
+      installed.resolve();
+      expect(await Promise.all([first, second])).toEqual([1, 1]);
+      expect(pool.getStatus()).toMatchObject({
+        connectionState: "connected", runtimeMode: "primary", appFallback: null, pid: process.pid,
+      });
+      expect(await pool.callSync("ping")).toBe(1);
+      expect(handshakes).toBe(1);
+      expect(logger.info).not.toHaveBeenCalledWith("local_runtime.service_repair_throttled", expect.anything());
+    } finally {
+      installed.resolve();
+      pool.dispose();
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("maps timed-out service-status probes to unknown instead of unsupported", async () => {

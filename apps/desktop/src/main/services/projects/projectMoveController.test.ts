@@ -6,6 +6,7 @@ import type { ProjectMoveRecord } from "../../../shared/types/projectMove";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { currentBootMinute, readMoveRecord, writeMoveRecord, writeMovedMarker } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { createProjectMoveController } from "./projectMoveController";
+import * as sentry from "../../../shared/sentry/capture";
 
 const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never;
 let tmp: string;
@@ -19,6 +20,35 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+it("reports an interrupted move once as it settles, with no journal identifiers or paths", async () => {
+  const source = path.join(tmp, "private-project");
+  fs.mkdirSync(source);
+  writeMoveRecord({
+    moveId: "private-move", projectName: "private-project", sourceRoot: source, destinationRoot: path.join(tmp, "private-dest"),
+    originalParkedAt: null, originalBytes: 0, destinationVolumeUuid: null, destinationVolumeName: null, destinationInternal: false,
+    startedAt: Date.now(), finishedAt: null, state: "running", pid: 0, bootMinute: currentBootMinute(),
+    cleanup: { choice: "pending" }, followUps: [], problems: [],
+    resume: { sourceSpellings: [source], knownPaths: [source], moveAgentHistory: false, outsideLanes: [] },
+  });
+  const controller = createProjectMoveController({
+    logger, getActivity: async () => ({ runningChats: [], openTerminals: [] }), releaseProject: async () => {},
+    afterMove: async () => {}, afterFailedMove: async () => {}, emitProgress: () => {},
+  });
+  const active = vi.spyOn(sentry, "isSentryActive").mockReturnValue(true);
+  const capture = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+  try {
+    expect(await controller.recover()).toMatchObject([{ state: "failed" }]);
+    expect(fs.existsSync(source)).toBe(true);
+    expect(await controller.recover()).toEqual([]);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls[0]?.[1]?.fingerprint).toEqual(["desktop", "project_move", "recover_record"]);
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("private-");
+  } finally {
+    active.mockRestore();
+    capture.mockRestore();
+  }
 });
 
 describe("ProjectMoveController.cleanup", () => {

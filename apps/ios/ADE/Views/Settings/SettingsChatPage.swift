@@ -485,7 +485,7 @@ struct SettingsChatPage: View {
 
 /// The project's chat settings, one per section. The page without a project
 /// lists the same ones, dimmed, so the two never drift apart.
-private enum SettingsChatTopic: CaseIterable {
+enum SettingsChatTopic: CaseIterable {
   case composer, nextPrompt, smartDecisions, agents, claudeMods, scheduledWork
 
   var title: String {

@@ -7,7 +7,8 @@ changing an analytics event, adding a failure path, or reviewing a feature with
 
 Three paths, kept apart:
 
-- **Operational logs** stay on the machine and diagnose one installation.
+- **Operational logs** diagnose one installation. Selected lines and scrubbed
+  log tails can reach Sentry.
 - **Error tracking** sends crashes, errors and warnings to Sentry so failures
   are seen without anyone pressing a button.
 - **Product analytics** is a narrow PostHog path that answers how installations
@@ -83,9 +84,11 @@ Rules:
 - **Logs never feed analytics.** Product analytics must not inherit fields from
   a log record, exception, IPC payload, database row or component props. Keep
   log calls and analytics calls separate.
-- Warn and error lines are mirrored to Sentry where a Sentry client runs
-  (`shared/sentry/logBridge.ts`); info and debug lines never leave the machine
-  except in a diagnostic report's log tail.
+- `shared/sentry/logBridge.ts` forwards eligible warnings, errors and selected
+  release-health info lines to Sentry Logs (20 per name, 400 total per hour
+  per process). Other info and debug lines can appear in diagnostic log tails.
+  Explicit signals (`forwardSignalToSentry`) have separate limits per process.
+  Each signal allows 2/hour and 6/day per key, 10/hour and 30/day total.
 
 The brain's clean idle exit (`brainCleanIdleExit.ts`) writes
 `brain.clean_idle_exit` to `brain.jsonl` and flushes before it exits 0, and
@@ -108,8 +111,7 @@ tries again.
 
 ## Error tracking (Sentry)
 
-Sentry runs on every surface, with no setting and no notice. Organization
-`ade-app` (US region), one project per surface:
+DAEX reports to the `ade-app` organization (US region), one project per surface.
 
 | Project | Surface | Started in |
 |---|---|---|
@@ -119,19 +121,33 @@ Sentry runs on every surface, with no setting and no notice. Organization
 | `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker's `src/sentry.ts`, on the shared `apps/worker-common/src/sentry.ts` |
 | `ade-ios` | the iOS app (not widgets or the App Clip) | `apps/ios/ADE/Services/CrashReporting.swift` |
 
-**When it runs.** Packaged builds only. Workers report only where their deployed
-config sets `SENTRY_ENVIRONMENT` to `production` and the deploy passes
-`SENTRY_RELEASE`. `ADE_SENTRY_DISABLED` turns it off.
+**When it runs.** Desktop and brain release builds, production web and iOS
+device releases report by default. Development requires `ADE_SENTRY_DEV=1`
+(web uses `?ade_sentry_dev=1`). Desktop, brain and iOS honor `DO_NOT_TRACK`
+and `ADE_SENTRY_DISABLED`. Web checks browser Do Not Track and WebDriver.
+Prior analytics opt-outs also apply to release clients.
 
-**What is sent.** Error messages, stack traces, file paths, ids (lane, chat
-session, project, account hash), counts, durations, OS and hardware facts, the
-package channel, and breadcrumbs (slow or failed IPC, brain connects and
-disconnects, project-list removals, memory steps). A report from main or the
-brain also carries (`shared/sentry/diagnostics.ts`) process and connection
-contexts and gzipped log tails: the last 1,000 lines this process logged, the
-newest part of `brain.jsonl` (desktop), and the service's own logs. Log tails go
-as written, secrets removed (`scrubDiagnosticText`), because a report must show
-what the process did.
+**Release and tags.** Desktop, brain and web use `ade@<version>`. Desktop and
+brain report the running version, with `shell_version` and `layer_applied` to
+distinguish a fast layer. iOS uses `bundleId@shortVersion+build`. Ordinary
+client events carry `surface`, `client`, `release_channel` and, where available,
+`machine_id` (`shared/sentry/config.ts`, `CrashReporting.start`).
+
+Workers require a nonempty `SENTRY_RELEASE` and a `SENTRY_ENVIRONMENT` other
+than the default `development`. All four production uploads use
+`scripts/ci/worker-upload.mjs`. It prefers Wrangler's `--var SENTRY_RELEASE:…`,
+then the environment variable, then `git describe --tags --match 'v[0-9]*'`
+with `ade@` replacing the leading `v`. Without a matching tag it uses the
+desktop package version and short commit (`ade@<version>-g<sha>`).
+
+**What is sent.** Ordinary events can include error messages, stack traces,
+file paths, ids (lane, chat session, project, account hash), counts, durations,
+OS and hardware facts, package channel and breadcrumbs. Main and the brain
+add process and connection contexts. Diagnostic attachments can include up to
+1,000 recent log lines, the tail of `brain.jsonl` (desktop) and service logs,
+scrubbed for secrets (`scrubDiagnosticText`) and gzipped. Daily attachment
+limits per process are one event per issue, 15 events and 1 MB total
+(`shared/sentry/diagnostics.ts`).
 
 **What is never sent** in the event itself: prompt and transcript text, model
 output, file contents and diffs, terminal output, clipboard, secrets.
@@ -139,9 +155,9 @@ output, file contents and diffs, terminal output, clipboard, secrets.
 **Replay with an iOS error.** The iOS app attaches Sentry's masked on-error replay
 in 5% of launches (`LaunchRecorder.sentryOnErrorFraction`): to have the seconds
 before an error, the SDK must draw the screen on the main thread for the entire
-launch. In the other launches both replay rates are 0. Crashes, hangs and errors
-are reported in every launch, and the tag `launch_recorder` (`none`, `sentry`,
-`posthog`) says which recorder ran, so hang rates can be compared. A developer run
+launch. In the other launches both replay rates are 0. Crash, hang and error
+reporting runs independently of replay. The `launch_recorder` tag (`none`,
+`sentry`, `posthog`) lets us compare hang rates. A developer run
 picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 `ADE_POSTHOG_REPLAY_DEV=1`.
 
@@ -149,16 +165,29 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 
 - Uncaught exceptions and unhandled rejections, error-boundary crashes, native
   crashes.
-- Every failed `ipcMain.handle` call, once per channel and error code
-  (`main/sentry/ipcCapture.ts`); runtime-action channels rebuild the brain's
-  error from its reply.
+- Unexpected `ipcMain.handle` failures (`main/sentry/ipcCapture.ts`). Runtime
+  actions rebuild the brain's error from its reply. `cloudLaneLifeCall` and
+  `cloudLaneLaunchCall` keep channel grouping and add an allowlisted `ipc.method`
+  when known, the last `ipc.phase` and `ipc.outcome` (timeout, expected or error)
+  to failure diagnostics. For known `cloudLaneLifeCall` methods, issues also
+  carry `operation` and a closed `reason`. The tags exclude call arguments.
 - Every failed brain action that is a defect (`reportFailedAction` in
   `adeRpcServer.ts`, tagged `runtime.action`).
-- Every `logger.error` line (`shared/sentry/logBridge.ts`).
+- Unexpected `logger.error` lines. The bridge skips separately reported
+  process crashes and keeps `window.console` as a warning log.
+- The brain's `sync_tunnel.relay_outage` warning after five continuous minutes
+  down following a successful connection. Sleep, offline and no-route time
+  are excluded. A stable sample of one in four non-Cloud machines reports
+  once per outage, at most hourly per run. Search `relay.phase`, `relay.failure`,
+  `relay.retry`, `relay.recovery`, `relay.transport` and `relay.host` (`custom`
+  for other hosts).
 - Named warnings for conditions that need a person: a brain that keeps
   restarting (`brainRestartLoop.ts`), a brain freeze with a named cause
   (`brainStallProfiler.ts`), the first `runtime-failed` health transition per
-  provider and kind (`providerRuntimeHealth.ts`), DAEX Cloud server failures
+  provider and kind (`providerRuntimeHealth.ts`), a missing Claude conversation
+  during a resume warmup (one session warning per process, fingerprint
+  `["chat", "claude", "prewarm", "session-missing"]`, with no chat id or SDK
+  text in the warning or its repeated logs), DAEX Cloud server failures
   (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`; an outage
   that ends by itself is only a log line until it lasts: three failed cron
   ticks in a row (`readForTick`), or five failures close together, then one
@@ -189,17 +218,118 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   `["ade_cli", "terminal_windows_launcher_fallback", reason_code]` with tags
   `area: ade_cli`, `platform: win32`, `reason_code`, when the Windows Terminal
   install falls back to `.cmd` wrappers because `ade-cli-launcher.exe` is
-  missing or failed to copy). A refused Resend send (new-device, welcome and
-  lifecycle emails) carries Resend's error name and message as extra data
-  (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
-  address in the message replaced by `<address>`. A used-up Resend quota is one
-  warning a UTC day for every sender together, `cloud.email_quota_spent`
-  (`cloud/resendBudget.ts`). `directory.grant_revoke_misconfigured`, at most once
-  a day, means `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
+  missing or failed to copy). New-device and welcome email refusal reports
+  can include Resend's error name and message with addresses replaced by
+  `<address>` (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`).
+  Quota exhaustion triggers one `cloud.email_quota_spent` warning per UTC
+  day across all senders (`cloud/resendBudget.ts`).
+  `directory.grant_revoke_misconfigured`, at most once a day, means
+  `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
   app is unknown to Clerk or not the one whose client id is
   `CLERK_OAUTH_CLIENT_ID` (`failure_code` says which).
 
-**What is a Sentry Log, not an issue.** Things the user is shown or can fix:
+**Isolated failure reports.** For selected handled failures on desktop, brain
+and web, search by `daex_isolated` and fingerprint `[area, stage, failure_kind]`.
+The fixed `AdeProblem` title is `DAEX operation failed` or
+`DAEX child process exited unexpectedly`. These producers send `error` except
+for `serve` startup failures (`fatal`).
+
+After budget admission, `beforeSend` rebuilds matching events from event id,
+timestamp, release, dist, environment, platform, level, fingerprint, fixed
+exception and allowlisted tags. It clears attachments, skips the PostHog
+`$exception` mirror and omits `user`, `machine_id`, `client`, paths, stacks,
+breadcrumbs, extras, contexts and log tails. The marker survives renderer IPC
+so main repeats the check. Separate logs and ordinary captures keep their own
+rules.
+
+Except for the Cloud power guards, each producer also caps each fingerprint
+at one event per hour. These limits apply before the shared process budget.
+
+| Marker | What to look for | Producer limit |
+|---|---|---|
+| `brain_failure` | Full `serve` startup (up to 2 seconds to flush), sync initialization, paired RPC, commands, file requests and host/peer apply. Optional `detail_code`. | 12/hour |
+| `brain_failure` | Chat persistence, dispatch and launch, account publishing, settings/vault/password sync, Cloud save/restore, lane share moves, provider registry, proxy and wipe. | 8/hour, 20/day and 3/day per fingerprint |
+| `brain_failure` | `cloud_memory_guard` after 2 confirmed chat process kills in 10 minutes or `cloud_idle_sleep` after 3 qualifying failures in 30 minutes. | 1 per guard per 24 hours |
+| `child_failure` | The parent reports stage `child_exit` in area `brain` for capture, transcription, simulator, PTY and idle Cursor, Droid or Pi workers. Embedded hosts skip this path. | 9/hour |
+| `desktop_failure` | `crsqlite` and `crr` degradation on supported packaged hosts, autosave and sync, project moves and publishing, account settings/vault, scenes and Cloud operations. Depending on stage, inspect `reason`, `outcome`, `trigger`, `retry`, `route` or `operation`. | 12/hour |
+| `desktop_failure` | Managed Copilot model discovery defects recurring across the 15-minute backoff. A protocol mismatch qualifies immediately. | 4/hour and 1/day per fingerprint |
+| `update_failure`, `desktop_failure` | Update download, verification, install, handoff, recovery and ownership (`last_step`, `retry`), login and background service failures (`install_step` for service installation). | 8/hour shared |
+| `renderer_failure` | Web diff/file saves, settings writes, project creation/publishing, checkout and machine removal, transcript and scene caches and saved chat sync. | 16/hour |
+
+The brain service helper skips Electron unless running as Node. Sync stalls
+require 3 completed attempts with the same fault over at least 5 minutes.
+
+The shared process budget (`shared/sentry/guardrails.ts`) allows 5/hour
+and 15/day per fingerprint, 60/hour and 150/day total. Fatal events have
+a separate 10/hour and 30/day per fingerprint, 30/hour and 100/day total.
+Renderer events also pass main's budget. In-memory limits reset with the
+process or Worker isolate, so Sentry counts cannot measure total failures.
+
+**Worker warnings.** `apps/worker-common/src/sentryScrub.ts` admits up to 5
+events per failure and 60 total per hour per isolate. The following helpers
+also limit warnings to one per key per hour per isolate.
+
+- Account directory's `operationalFailures.ts` covers device authorization,
+  GitHub grants, launch tickets, self-deletion,
+  sign-in mirroring, music signing, registry refresh, storage access, chat
+  wakes, email and scheduled tasks. Transient cron failures need 3 affected
+  minutes in a five-minute window for the same kind, excluding deploy resets.
+- Tunnel reports MCP membership failures and warns on `guest_unconfigured`
+  after 3 occurrences in 10 minutes. Webhook reports purge, wake and delivery
+  failures. Calls marked sustained need 3 failures in 10 minutes (90 for
+  `held` or `next_tick`).
+
+These helpers rebuild warnings with deployment metadata, a fixed message
+and fingerprint and closed tags such as `operation`, `stage`, `outcome` and
+`retry`. They clear attachments, drop request and scope data and alternate
+SDK input on repeats to avoid deduplication while keeping the title stable.
+
+`sendCloudEmail` uses the caller's `email.failure` event when supplied.
+Otherwise `cloud.email_delivery_failed` warns by target and code after 3
+failures in 3 hours for caller-managed retries or immediately for other
+delivery failures. Quota exhaustion has its own warning. A keyed 409 for
+`idle_warning` or `idle_follow_up` logs `keyed_conflict` and returns `failed`
+without either delivery issue, leaving cleanup pending for retry.
+
+Push relay limits warnings by code, daily (UTC) for `daily_budget_exceeded`
+and hourly otherwise. Storage, verifier and APNs outages require 5 distinct
+30-second buckets in 10 minutes per code and operation.
+
+Push relay and account directory use `worker-common/src/isolatedWarning.ts`
+to rebuild each warning without request data, breadcrumbs, ambient scope
+fields or attachments. Ordinary captures keep their own scope and attachments.
+Account directory's `reportProviderFailure` adds explicit provider details
+such as HTTP status and failure counts. It covers unreadable Agent37 2xx
+responses, missing Stripe webhook configuration, signature mismatches across
+5 distinct fresh delivery seconds and Revyl install, upload and proxy failures
+(5 upstream 5xx responses per step in 10 minutes or a terminal failure).
+
+A saved chat part R2 write failure takes a separate path. `cloud/chats.ts`
+rethrows the original exception for unhandled SDK capture. Tags include
+`component: r2`, `operation: chat_part_put`, `stage` (create, append or
+replace) and `failure_code` (`service_unavailable` or `unknown`). The trace
+hook masks the matching request URL and removes root URL attributes and
+child R2 keys and prefixes for that request. The failure processor clears
+request, breadcrumbs and attachments on the matching exception and root
+transaction.
+
+**iOS diagnostics.** `CrashReporting.reportSyncFailure` records the first
+occurrence of each of 23 replica, outbox, intent, sync and chat log categories
+per process. It buffers until Sentry starts, then captures off the main and
+database queues with static fields and `withText: false`. Replica open/reset
+reports require protected data to be available. The normal iOS scrubber and
+hourly cap (5 per fingerprint, 60 total) still apply.
+
+For `area: attention.relay`, the `ade` context distinguishes transport from
+response parsing with `status: no_http_response`, operation, method, code,
+retry and conditional request state. With `withText: false`, the capture omits
+the failing URL and original text from the error. Hang context (`ade_hang`)
+uses history at the hang timestamp for `last_stage`, `stage_age_seconds`,
+`seconds_since_foreground` and `background_gap`, plus `report_delay_seconds`.
+A backward clock step or drift over 500 ms resets stage and publish history.
+Affected reports show `publishes_status: clock_changed`.
+
+**What goes to Sentry Logs.**
 
 - An error its throw site marked as an answer:
   `new AdeExpectedError(message, kind)` or `markExpected(error, kind)` from
@@ -208,13 +338,37 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 - Every error toast (`toast.<start of title>`) and every failure notice shown
   (`notice.shown`, `ui/notice/NoticeReport.tsx`).
 - Connection failures to another machine (`remote.connect_failed`,
-  `remoteRuntime/remoteDialTelemetry.ts`), a provider going `auth-failed`, a
-  resource-pressure episode (`machine.resource_pressure`,
-  `resourcePressureMonitor.ts`), a slow project open (`project.open_slow`), and
+  `remoteRuntime/remoteDialTelemetry.ts`), a provider going `auth-failed`,
+  a slow project open (`project.open_slow`), and
   local hot-spare pool fallbacks/rejections (`lane.hot_spare.claim_fallback`,
   `cow_clone_rejected_strict`, `cow_clone_failed_fallback`, `recycle_rejected`,
   `warm_skipped_ineligible` via `forwardSignalToSentry`, carrying closed
   `reason` and `platform` only).
+- When a lane deletion stops because the checkout cannot be verified,
+  `lane.delete.checkout_mismatch` records the check stage and a fixed reason
+  code. It omits branch names, paths and lane IDs. The existing repeated
+  refusal warning still applies.
+- At episode start `resourcePressureMonitor.ts` logs `machine.resource_pressure`
+  with `pressureSeverity` and `pressureSignal` (including Linux `psi`). After
+  saving a closed episode with critical readings, it sends the info signal
+  `machine.resource_pressure_ended` with `criticalRunBucket` (longest observed
+  run) and `observationIncomplete`. A quiet interval alone cannot establish
+  recovery.
+- Three consecutive critical memory readings 4–6 minutes apart also trigger
+  an isolated warning, `Repeated critical memory pressure`. The brain persists
+  the limit of one per episode and per 24 hours across restarts. This exact
+  handled warning needs no marker. Its fingerprint is
+  `[machine, resource_pressure, platform]` and its only tags are
+  `pressure.signal` and `pressure.ram_gb`. Other events sharing the prefix
+  follow the ordinary path.
+- OpenCode form reply warnings use `operation`, `reason` and optional
+  `fieldKind` and `inputState`. The delivery warning marks the form retryable.
+  Both omit ids, answers and provider text.
+- Cloud lane backup warnings classify refusals by reason and, when known,
+  `remoteHeads` and `rootPatch`. Worktree reconciliation adds `stage`,
+  `failureKind` and `streak` (capped at `3+`).
+- `work.machine_read_failed` and `web.sync_own_project_reassert_failed`
+  describe operation, stage, reason, outcome and retry.
 - A DAEX Cloud computer that one busy reason kept awake for 3 hours
   (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
   and one with `ended: true` when the reason stops, with `reason`, `since`,
@@ -230,12 +384,24 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   (`runtime_action.agent.<action>`), an IPC timeout that spanned a sleep, and
   repeated timeouts of one stall after the first.
 
+**Server log lines.** The account server (DAEX Cloud, billing, sign-in) sends
+each structured console line to Sentry Logs as its event name, for example
+`cloud.phone_release_failed.signing`. `safeWorkerLog`
+(`apps/worker-common/src/sentryLogs.ts`) keeps only counts, yes/no values and
+the closed-code fields it lists: never an account, computer or repository, an
+email, or error text. The full line stays in Cloudflare. One line per request
+(`request_completed`) goes to PostHog Logs instead. PostHog says which route
+failed and how often; Sentry says what the server was doing, next to the error,
+since both carry the same trace id.
+
+**When Sentry is full.** The Team plan takes 50,000 errors a month and then drops
+the rest, with no charge. Sentry emails the organization's owners at 80% and at
+100% (Settings › Subscription › Manage Spend Notifications). The account server
+also emails the owner, once a week while it lasts, when Sentry refuses one of its
+own errors for that reason (`cloud/sentryFull.ts`).
+
 **Release-health lines.** A few info lines (for example `app.started`) go to
 Sentry Logs so a release shows that it ran and updated cleanly.
-
-**Tags on every event.** `sentryCommonTags` in `shared/sentry/config.ts` (Swift:
-`CrashReporting.start`): `surface`, `client`, `release_channel`, `machine_id`
-and more. Releases are named `ade@<version>` from the `v*` tag.
 
 **Readable stack traces.** Release builds set `ADE_BUILD_SOURCEMAPS=1`, inject
 debug ids, upload the maps (Sentry, then PostHog) and delete them before
@@ -248,23 +414,26 @@ person confirms. A sent report makes one Sentry User Feedback entry
 (`main/sentry/userFeedback.ts`; the hosted web client sends to `ade-web` from
 the browser, `renderer/webclient/adapter/diagnostics.ts`).
 
-**Instrumenting new code.** Use `captureError(error, context)` and
-`captureProblem(message, context)` from
-`apps/desktop/src/shared/sentry/capture.ts` (Swift: `CrashReporting.capture`).
+**Instrumenting new code.** For a terminal or swallowed failure that needs
+isolation, extend `ISOLATED_FAILURES` and the typed producer together. Pass
+only closed values and avoid duplicating an existing capture. For ordinary
+errors use `captureError(error, context)` and `captureProblem(message, context)`
+from `apps/desktop/src/shared/sentry/capture.ts` (Swift: `CrashReporting.capture`).
 They are no-ops where Sentry does not run, so never guard them. Give a
 condition that should group together a stable `fingerprint`. Mark an expected
 failure at its throw site instead of filtering its text later.
 
 **Triage.** `sentry issue list ade-app/<project> --query "is:unresolved" --period 24h`,
 `sentry issue view <ID>`, `sentry issue events <ID>`,
-`sentry log list ade-app/<project> -q "severity:error"`. An event's log tails
-are under its Attachments tab. `daex triage` follows
+`sentry log list ade-app/<project> -q "severity:error"`. When present, log tails
+are under the event's Attachments tab. `daex triage` follows
 [triage/PLAYBOOK.md](./triage/PLAYBOOK.md).
 
-**Account-side settings** (Sentry and PostHog, not code): PostHog project
-510983 has `anonymize_ips: true`. Sentry's inbound release filters on
-`ade-desktop` and `ade-brain` drop events from stable bands that aged out of
-support; add the next band when it ages out.
+**Account-side settings.** PostHog project 510983 has `anonymize_ips: true`.
+Builds blocked by the minimum version gate drop their own error events.
+`scripts/release-tools/client-minimum.mjs` also tries to update inbound Sentry
+release filters for `ade-desktop`, `ade-brain` and `ade-ios` where the plan
+supports them.
 
 ## Product analytics (PostHog)
 
@@ -375,6 +544,18 @@ backstop), action clicks (`banner_clicked`, `mode: "manual"`), and dismissals
 closed `banner_id`, `banner_action`, and `banner_tone` enums (dynamic suffixes
 collapse to family slugs or `"other"`). Never copy, paths, repos, or URLs.
 
+**What's new pages.** Each page of the "What's new" window is one
+`ade_feature_used` with `feature: "whats_new"` and `action:
+"whats_new_page_viewed"`, sent once a window, when the person first leaves it
+after a second or more (`components/announcements/whatsNewAnalytics.ts`): the closed `page_id`,
+what opened the window (`trigger`), `duration_ms`, and how it ended
+(`completed` is its button, `moved_on`, `dismissed`, `abandoned`). The catalogue
+takes only ids from `WHATS_NEW_CATALOGUE_PAGE_IDS`, so a new page cannot ship
+uncounted. The iPhone sends the same action as `ade_mobile_feature_used` for
+the pages of a window that opened by itself, and one `whats_new_opened` for a
+visit from Settings: a phone may send 7 feature events a day (20 events in
+all), and flipping through every page would use them up.
+
 **Linear display changes.** A change in the Linear issue window's Display menu
 is `ade_feature_used` with `feature: "issues"`, `action:
 "issue_display_changed"` and the control that changed as `outcome`
@@ -480,6 +661,16 @@ SDK. One event per outcome per installation per UTC day, under the existing
 `outcome: "started"` when the person takes over a simulator, an emulator or the
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
+
+**Direct MCP settings.** After a successful desktop settings write,
+`ade_feature_used` records `mcp_servers` with `account_created` for a new
+connection or `run_on_changed` for an access change and outcome `completed`.
+Reservations, reads and previews generate neither action. One per action
+per hour gives at most 48 per day within the existing feature budget.
+A successful settings write on iPhone records `ade_mobile_feature_used` with
+`mcp_servers` and `completed` once per foreground, within the shared seven
+feature events a day. Neither path sends service, project, computer or
+account details, server configuration or credentials.
 
 **Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
 "device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or
@@ -597,6 +788,28 @@ in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cos
 `phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
 on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
 (`cloud_account_days`) and the owner's daily report.
+
+**Cloud saves and restores.** Filter `ade_cloud_work` by `action`, `outcome`,
+`platform` (Linux, Mac or unknown) and optional `reason`. Only closed values
+leave the server. A save reports `current` for files and `completed` after
+chats are confirmed. Count them separately. `save_before_delete` checks an
+awake computer. A `delete` or `free` can be held for safety or pending provider
+confirmation. Free can also stop during `free_check`, `free_push` or
+`free_recheck`. Successful deferred cleanup reports `after_retry`.
+Five backup refusals on one platform in ten minutes trigger
+`cloud.backup_refusals_spike` in Sentry, at most once per platform per 30 minutes.
+`failure_code` and `failure_step` describe the triggering refusal. The D1
+window can include other reasons and operations.
+
+`restore_listing` means a lane is listed again. At startup the updated Cloud
+computer reports `restore_files` for Git work and `restore_extras` for ignored
+files and extra branches separately when present. Use the reason to distinguish
+them. A conflicting extra branch reports `kept_extra_branch` and stays saved.
+Sentry receives `cloud.restore_failed` or `cloud.restore_incomplete` for errors
+and partial restores. Missing reports are inconclusive when a computer
+never starts or cannot reach the server. The Stable publication workflow
+reports missing Linux promotion or Mac build confirmation to Sentry as
+`cloud.stable_image_update_failed`, with the release tag and run link.
 
 **Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
 events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
@@ -877,11 +1090,12 @@ output or tool.
 
 ### PostHog error tracking
 
-Every error event Sentry admits in desktop main (which carries renderer errors)
-and the brain is mirrored to PostHog as `$exception`, after Sentry's filter,
+With analytics enabled, desktop main (including renderer errors) and the
+brain mirror eligible errors to PostHog as `$exception` after Sentry's filter,
 budget and scrub (`setSentryEventMirror` in `shared/sentry/eventFilter.ts`,
-`main/services/analytics/exceptionProductAnalytics.ts`). PostHog never sees more
-than Sentry did. Release builds upload source maps with
+`main/services/analytics/exceptionProductAnalytics.ts`). Isolated reports
+skip the mirror. iOS builds its own report from the scrubbed event in
+`CrashReporting.swift`. Release builds upload source maps with
 `scripts/posthog/upload-sourcemaps.mjs`.
 
 ### Session replay
@@ -1018,7 +1232,7 @@ persisted in D1.
 
 **Zero-GitHub onboarding, Publish to GitHub, and project copy.** Desktop and
 hosted web emit closed `ade_feature_used` events under `home`
-(`home_landing_seen`, `home_prompt_attempted`, `home_prompt_blocked`,
+(`home_landing_seen`, `home_sample_prompt_used`, `home_prompt_attempted`, `home_prompt_blocked`,
 `home_prompt_sent`, `instant_project_created`, `cloud_chat_auto_opened`),
 `projects` (`publish_started`, `publish_completed`, `publish_failed`,
 `project_copy`), and `artifacts` (`auto_save_skipped_file`,
@@ -1116,7 +1330,15 @@ Desktop and brain:
 - `apps/desktop/src/renderer/components/analytics/ProductAnalyticsLifecycle.tsx`:
   renderer lifecycle producers behind the preload boundary.
 - `apps/desktop/src/shared/sentry/`: Sentry config, capture helpers, filters,
-  scrub, log bridge, diagnostics.
+  scrub, log bridge, diagnostics and the `isolatedFailures.ts` allowlist.
+- Under `apps/desktop/src/`, see `main/sentry/desktopFailure.ts`, `childExit.ts`,
+  `workerFailures.ts`, `ipcCapture.ts` and `ipcCallScope.ts`, plus
+  `shared/desktopOperationFailure.ts` and `renderer/lib/reportPersistenceFailure.ts`.
+- `apps/ade-cli/src/sentry/brainFailures.ts`, `brainServiceProblem.ts`,
+  `apps/ade-cli/src/services/power/cloudPowerFailures.ts` and
+  `apps/ade-cli/src/services/sync/relayOutageReport.ts`.
+- `apps/desktop/src/main/services/shared/brainServiceProblem.ts` sets the
+  service limits shared with `main/services/chat/chatServiceProblem.ts`.
 
 Clients:
 
@@ -1134,6 +1356,11 @@ Servers and operations:
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
   `src/cloud/analytics.ts`, `src/cloud/adoptedActionAnalytics.ts`;
   `apps/worker-common/src/posthogLogs.ts` for the Workers.
+- `apps/account-directory/src/operationalFailures.ts`, `cloud/chats.ts` and
+  `cloud/provider.ts`. See also `apps/worker-common/src/isolatedWarning.ts`,
+  `apps/tunnel-relay/src/sentry.ts`,
+  `apps/push-relay/src/sentry.ts`, `apps/webhook-relay/src/deliveryIssues.ts`
+  and `scripts/ci/worker-upload.mjs`.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

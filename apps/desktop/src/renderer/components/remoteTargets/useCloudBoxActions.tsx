@@ -20,7 +20,7 @@ import {
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
 } from "../../../shared/accountDirectory";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, wasReportedToSentry } from "../../../shared/sentry/capture";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import { scoutsLivingOnDeviceWarning } from "../../state/botsStore";
 import type { AttentionItem } from "../../../shared/types/attention";
@@ -281,7 +281,9 @@ export function useCloudBoxActions(args: {
         }
         showToast({ tone: "success", title: accountMachineRemovedToast(input.name), replayMask: { title: true } });
       } catch (error) {
-        captureError(error, { fingerprint: ["cloud", "remove_from_ade"], handled: true });
+        if (!wasReportedToSentry(error)) {
+          captureError(error, { fingerprint: ["cloud", "remove_from_ade"], handled: true });
+        }
         input.onError(machineErrorText(error));
       } finally {
         onAccountChanged?.();

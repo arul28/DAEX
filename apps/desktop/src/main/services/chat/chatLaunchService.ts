@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { reportLaunchFailure } from "./chatServiceProblem";
 import type {
   AgentChatCreateArgs,
   AgentChatEventEnvelope,
@@ -1613,6 +1614,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     } catch (error) {
       if (error instanceof LaunchCancelledError || record.snapshot.phase === "cancelled") return;
       const message = getErrorMessage(error);
+      if (!disposed) reportLaunchFailure(error, activeStage, record.snapshot.kind);
       logger.warn("chat_launch.stage_failed", { launchId, stage: activeStage, error: message });
       failLaunch(record, activeStage, message);
     }

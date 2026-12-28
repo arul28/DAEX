@@ -35,8 +35,10 @@ import type { ChatScheduledWorkSnapshot, ChatSubagentSnapshot } from "./chatExec
 export type ChatPaneLivenessContext = {
   /** `false` = the host holds no runtime for this chat. `undefined` = unknown. */
   runtimeAlive?: boolean;
-  /** True when the chat's cloud computer is asleep/resting (no live processes are running). */
+  /** True ONLY when the chat's cloud computer is confirmed asleep/stopped. */
   machineRests?: boolean;
+  /** True when the chat's computer only lost its connection (execution state unknown). */
+  machineDisconnected?: boolean;
   /** True when the chat's cloud computer is gone/deleted. */
   computerGone?: boolean;
   /** Session status by spawned-chat session id, for rows that map to ADE chats. */
@@ -46,9 +48,9 @@ export type ChatPaneLivenessContext = {
 /**
  * Display status shared by inline transcript cards, the Subagents rail, and the
  * toolbar badge so all three agree on what is actually running vs standing by,
- * paused on a sleeping computer, or settled.
+ * paused on a sleeping computer, last seen running while disconnected, or settled.
  */
-export type SubagentDisplayStatus = "running" | "standby" | "paused" | "completed" | "failed" | "stopped";
+export type SubagentDisplayStatus = "running" | "standby" | "paused" | "last_seen_running" | "completed" | "failed" | "stopped";
 
 export function resolveSubagentDisplayStatus(args: {
   status: "running" | "completed" | "failed" | "stopped";
@@ -57,22 +59,37 @@ export function resolveSubagentDisplayStatus(args: {
   childStatus?: "running" | "completed" | "failed" | "stopped" | null;
   /** Set for a helper on another machine: what happens to this chat's machine does not touch it. */
   childMachineName?: string | null;
+  /** Whether a cross-machine helper's own computer is confirmed asleep/stopped. */
+  childMachineRests?: boolean;
+  /** Whether a cross-machine helper's own computer is disconnected (state unknown). */
+  childMachineDisconnected?: boolean;
+  /** Whether a cross-machine helper's own computer was deleted. */
+  childComputerGone?: boolean;
   runtimeAlive?: boolean;
   machineRests?: boolean;
+  machineDisconnected?: boolean;
   computerGone?: boolean;
 }): SubagentDisplayStatus {
   const base = args.childStatus ?? args.status;
   if (base !== "running") return base;
-  if (args.childMachineName) return "running";
+  if (args.childMachineName) {
+    if (args.childComputerGone === true) return args.standby ? "completed" : "stopped";
+    if (args.standby) return "standby";
+    if (args.childMachineRests === true) return "paused";
+    if (args.childMachineDisconnected === true) return "last_seen_running";
+    return "running";
+  }
   const hasChildChat = Boolean(args.childSessionId?.trim());
+  const cannotVerify = args.machineRests === true || args.machineDisconnected === true;
   if (
-    (!hasChildChat && args.runtimeAlive === false)
+    (!hasChildChat && args.runtimeAlive === false && !cannotVerify)
     || (args.computerGone === true && (!hasChildChat || args.childStatus == null))
   ) {
     return args.standby ? "completed" : "stopped";
   }
   if (args.standby) return "standby";
   if (args.machineRests) return "paused";
+  if (args.machineDisconnected) return "last_seen_running";
   return "running";
 }
 
@@ -127,7 +144,8 @@ export function selfHealSubagentSnapshots(
   snapshots: ChatSubagentSnapshot[],
   context: ChatPaneLivenessContext,
 ): ChatSubagentSnapshot[] {
-  const runtimeGone = context.runtimeAlive === false || context.computerGone === true;
+  const cannotVerify = context.machineRests === true || context.machineDisconnected === true;
+  const runtimeGone = (context.runtimeAlive === false && !cannotVerify) || context.computerGone === true;
   const statuses = context.childChatStatuses;
   if (!runtimeGone && !statuses?.size) return snapshots;
 
@@ -187,7 +205,7 @@ export function selfHealBackgroundSnapshots(
   items: ChatScheduledWorkSnapshot[],
   context: ChatPaneLivenessContext,
 ): ChatScheduledWorkSnapshot[] {
-  if (context.runtimeAlive !== false && context.computerGone !== true) return items;
+  if ((context.runtimeAlive !== false || context.machineRests || context.machineDisconnected) && context.computerGone !== true) return items;
   let changed = false;
   const healed = items.map((item) => {
     if (item.status !== "running" && item.status !== "fired" && item.status !== "scheduled") return item;

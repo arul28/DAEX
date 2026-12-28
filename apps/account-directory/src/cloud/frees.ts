@@ -11,13 +11,15 @@ import {
 } from "./computerCommands";
 import { notMarkerSql } from "./adPrice";
 import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
+import { captureCloudWork } from "./analytics";
+import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
-import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, claimComputerDelete, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, unclaimComputerDelete, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
+import { laneFactsOf, laneFactsOfRow, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
-import { isMacRow, markMacDeleteAfterSave } from "./macProvider";
+import { isMacRow } from "./macProvider";
 import { CloudProviderError } from "./provider";
-import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
+import { logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * "Free the computer, keep the lane", run by the server (a `cloud_jobs` kind,
@@ -30,11 +32,12 @@ import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChan
  *   push    `ade cloud push-work` on the computer: every lane's work is
  *           committed and pushed to its branch;
  *   recheck `ade cloud work-state`: anything new or unknown keeps the computer;
- *   delete  marks the lane kept (`lanesWithoutComputer.ts`) on the branch the
- *           push named, then deletes the computer. The next message on that
+ *   delete  saves what no push holds (the chats, the files git ignores), marks
+ *           the lane kept (`lanesWithoutComputer.ts`) on the branch the push
+ *           named, then deletes the computer (`deleteGate.ts`). The next message on that
  *           lane makes a new computer on the same branch.
  *
- * Nothing is deleted until the work has been pushed. A failure or a cancel
+ * Nothing is deleted until the work has been pushed and saved. A failure or a cancel
  * before the delete leaves the computer as it was: a lane mark is taken back,
  * and a computer this free woke goes back to rest (`putBackToRest`), so a
  * failed free never leaves it on, using credits.
@@ -155,7 +158,7 @@ async function computerOf(env: CloudEnv, job: JobRow): Promise<ComputerRow | nul
   return job.source_instance_id ? await ownedComputer(env, job.user_id, job.source_instance_id) : null;
 }
 
-const GONE: StepResult = { kind: "fail", error: "DAEX Cloud has no such computer." };
+const GONE: StepResult = { kind: "fail", code: "computer_gone", error: "DAEX Cloud has no such computer." };
 
 async function tryExec(ctx: JobContext, instanceId: string, command: string, timeoutMs: number): Promise<{ exitCode: number; stdout: string; stderr?: string } | null> {
   try {
@@ -174,14 +177,14 @@ async function awake(env: CloudEnv, job: JobRow, ctx: JobContext, computer: Comp
     if (statements.length) await env.DB.batch(statements);
   }
   if (instance.status === "running") return null;
-  if (instance.status === "failed") return { kind: "fail", error: "The computer didn't wake up, so DAEX couldn't push its work. Nothing was deleted." };
+  if (instance.status === "failed") return { kind: "fail", code: "wake_failed", error: "The computer didn't wake up, so DAEX couldn't push its work. Nothing was deleted." };
   const facts = factsOf(job);
   const asked = facts.wakeAskedAt ?? null;
-  if (asked != null && ctx.now - asked > WAKE_WAIT_MAX_MS) return { kind: "fail", error: "The computer didn't wake up in time, so DAEX couldn't push its work. Nothing was deleted." };
+  if (asked != null && ctx.now - asked > WAKE_WAIT_MAX_MS) return { kind: "fail", code: "wake_timeout", error: "The computer didn't wake up in time, so DAEX couldn't push its work. Nothing was deleted." };
   const waking = instance.status === "starting" || instance.status === "waking" || instance.status === "creating";
   if (!waking && asked == null) {
     // A delete holds it (a move from its saved copy, the idle cleanup): a wake now would put work after the save.
-    if (!await takeFromDeletes(env, computer.instance_id, ctx.now)) return { kind: "fail", error: "DAEX Cloud is deleting this computer already, so DAEX couldn't push its work." };
+    if (!await takeFromDeletes(env, computer.instance_id, ctx.now)) return { kind: "fail", code: "computer_deleting", error: "DAEX Cloud is deleting this computer already, so DAEX couldn't push its work." };
     // Noted first: a tick that dies after the ask doesn't ask twice, and a failure after it puts the computer back.
     const woke = withFacts(job, { wakeAskedAt: ctx.now, wokeFrom: instance.status });
     await ctx.save({ facts_json: woke });
@@ -216,7 +219,7 @@ async function check(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepR
   if (work === "setup" || work === "busy") await ctx.save({ facts_json: withFacts(job, { workRunning: true }) });
   if (work === "setup") return { kind: "fail", error: "This lane is still being set up. Finish signing in, or cancel the setup, then free the computer.", refused: true };
   if (work === "busy") return { kind: "fail", error: "The agent is still working. Stop it or wait, then free the computer.", refused: true };
-  if (work === "unknown") return { kind: "fail", error: "DAEX couldn't tell whether the agent is still working, so the computer stays. Try again in a moment." };
+  if (work === "unknown") return { kind: "fail", code: "work_state_unknown", error: "DAEX couldn't tell whether the agent is still working, so the computer stays. Try again in a moment." };
   return { kind: "next", step: "push", patch: { state: "pushing", message: `Pushing ${nameOf(job)}'s work...` } };
 }
 
@@ -250,19 +253,19 @@ async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepRe
     // good (a lane folder that's no longer a Git worktree): name the lanes and
     // say what to do in both cases.
     // An older ADE names no lanes: say so plainly, as work that didn't push.
-    if (left.length === 0) return { kind: "fail", error: "DAEX couldn't push all work on this computer, so it stays. Open the lane to see why, then try again." };
-    if (lanes.length === 0) return { kind: "fail", error: branchesWithoutLaneError(left) };
+    if (left.length === 0) return { kind: "fail", code: "push_incomplete", error: "DAEX couldn't push all work on this computer, so it stays. Open the lane to see why, then try again." };
+    if (lanes.length === 0) return { kind: "fail", code: "branch_without_lane", error: branchesWithoutLaneError(left) };
     if (unpushed.length === 0) {
-      return { kind: "fail", error: `DAEX couldn't read the work in${laneNamesOf(lanes)}, so nothing was deleted. Try again in a minute; if it fails again, open that lane to see why.` };
+      return { kind: "fail", code: "lane_unreadable", error: `DAEX couldn't read the work in${laneNamesOf(lanes)}, so nothing was deleted. Try again in a minute; if it fails again, open that lane to see why.` };
     }
-    return { kind: "fail", error: `DAEX couldn't push the work in${laneNamesOf(unpushed)}, so the computer stays. Open it, push or discard that work, then try again.` };
+    return { kind: "fail", code: "lane_push_failed", error: `DAEX couldn't push the work in${laneNamesOf(unpushed)}, so the computer stays. Open it, push or discard that work, then try again.` };
   }
   const facts = factsOf(job);
   const own = tally.lanes?.find((lane) => lane.laneId === facts.laneId) ?? tally.lanes?.find((lane) => !lane.primary) ?? null;
   const branchRef = own?.branchRef?.trim() || facts.branchRef || null;
   if (!branchRef) {
     if (tally.lanes && !own) return { kind: "fail", error: LANE_NOT_ON_COMPUTER_MESSAGE, refused: true };
-    return { kind: "fail", error: "DAEX couldn't tell which branch this lane is on, so the computer stays." };
+    return { kind: "fail", code: "branch_unknown", error: "DAEX couldn't tell which branch this lane is on, so the computer stays." };
   }
   return { kind: "next", step: "recheck", patch: { facts_json: withFacts(job, { branchRef }), message: "Checking that all changes were pushed..." } };
 }
@@ -275,15 +278,15 @@ async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Ste
   // Read once more after the push: anything new or unknown keeps the computer.
   const ran = await tryExec(ctx, computer.instance_id, pushWorkCommand(true, { afterPush: true }), CHECK_EXEC_MS);
   const tally = ran && ran.exitCode === 0 ? readPushWorkTally(ran.stdout) : null;
-  if (!tally || !tally.lanes) return { kind: "fail", error: "DAEX couldn't confirm all work was pushed, so the computer stays. Try again." };
+  if (!tally || !tally.lanes) return { kind: "fail", code: "recheck_unreadable", error: "DAEX couldn't confirm all work was pushed, so the computer stays. Try again." };
   const github = githubFailure(tally.lanes);
   if (github) return github;
-  if (tally.failed > 0) return { kind: "fail", error: "DAEX couldn't read every project on this computer, so it stays. Try again." };
+  if (tally.failed > 0) return { kind: "fail", code: "project_unreadable", error: "DAEX couldn't read every project on this computer, so it stays. Try again." };
   // The computer saved these stashes with the push, so they don't keep it. A newer one has another id.
   const left = tally.lanes.filter((lane) => (lane.state === "unpushed" || lane.state === "failed") && lane.laneId !== SAVED_STASHES_LINE_ID);
   const lanes = left.filter((lane) => !isBranchWithoutLane(lane));
-  if (left.length > 0 && lanes.length === 0) return { kind: "fail", error: branchesWithoutLaneError(left) };
-  if (left.length > 0) return { kind: "fail", error: `Work changed on this computer while DAEX pushed it${laneNamesOf(lanes)}, so it stays. Try again.` };
+  if (left.length > 0 && lanes.length === 0) return { kind: "fail", code: "branch_without_lane", error: branchesWithoutLaneError(left) };
+  if (left.length > 0) return { kind: "fail", code: "work_changed", error: `Work changed on this computer while DAEX pushed it${laneNamesOf(lanes)}, so it stays. Try again.` };
   return { kind: "next", step: "delete", patch: { state: "deleting", message: `Removing ${nameOf(job)}…` } };
 }
 
@@ -294,22 +297,15 @@ async function remove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Step
   if (!computer) return { kind: "next", step: "confirm_delete" };
   // One whose delete is owed is gone too: the sweep closes its row.
   if (computer.mac_delete_after_save_at != null) return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1 } };
-  const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf((await ctx.provider.getInstance(computer.instance_id).catch(() => null))?.metadata));
-  if (facts.branchRef) lane.branch = facts.branchRef;
-  if (!namesLane(lane)) return { kind: "fail", error: "DAEX Cloud doesn't know a lane on this computer, so there is no lane to keep. Nothing was deleted." };
-  // As every delete: nothing starts on it from here on. One on its way already ends by itself, or lets go.
-  const held = await claimComputerDelete(env, computer.instance_id, ctx.now, { ownJob: job.job_id });
-  if (held) return held.code === "computer_deleting" ? { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS } : { kind: "fail", error: `${held.message} Nothing was deleted.`, refused: true };
-  try {
-    await ctx.save({ facts_json: withFacts(job, { laneMarked: true }) });
-    await markKeepLaneStatement(env, computer, lane, "freed").run();
-    await deleteComputer(env, ctx.provider, computer, { who: "free", reason: "freed" }, ctx.now);
-  } catch (error) {
-    // The step runs again, with a claim of its own. Deleted with only its row still open: held until the tick closes it.
-    // A Mac is listed from that row, so no tick finds it gone: the sweep closes it, and this job waits for that.
-    if (!(error instanceof ComputerCloseError)) await unclaimComputerDelete(env, computer.instance_id, ctx.now);
-    if (!(error instanceof ComputerCloseError) || !isMacRow(computer)) throw error;
-    await markMacDeleteAfterSave(env, computer, { who: "free", reason: "freed" }, ctx.now);
+  await ctx.save({ facts_json: withFacts(job, { laneMarked: true }) });
+  // The push holds the commits only: the chats and the files git ignores are in the save that the gate makes.
+  const gone = await deleteThroughGate(env, ctx.provider, computer, { who: "free", reason: "freed" }, {
+    ask: { at: Date.now(), ownJob: job.job_id, save: "make" }, keepLane: { reason: "freed", branch: facts.branchRef ?? null, required: true },
+  });
+  if (!gone.ok) {
+    // A delete on its way already ends by itself, or lets go.
+    if (gone.code === "computer_deleting") return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
+    return gone.code === NO_LANE_CODE ? { kind: "fail", code: NO_LANE_CODE, error: gone.reason } : { kind: "fail", error: `${gone.reason} Nothing was deleted.`, refused: true };
   }
   return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1, facts_json: withFacts(job, { laneMarked: true }) } };
 }
@@ -324,17 +320,17 @@ async function confirmDelete(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
     gone = true;
   }
   const started = job.step_started_at ?? ctx.now;
+  // Only the gate asks for a delete: a computer whose row closed because the provider had lost it may hold work.
   if (!gone && ctx.now - started <= DELETE_CONFIRM_MAX_MS) {
-    await ctx.provider.deleteInstance(job.source_instance_id!).catch(() => undefined);
     return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
   }
   const facts = factsOf(job);
   const kept = facts.laneId
-    // A lane whose computer the sweep still has to close is kept at that close.
+    // A lane whose computer is deleted with its row still open is kept at that close.
     ? await env.DB.prepare(`
         select 1 as kept from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
         union all select 1 from cloud_computers where user_id = ?1 and lane_id = ?2 and instance_id = ?3
-          and deleted_at is null and mac_delete_after_save_at is not null and lane_keep_reason is not null
+          and deleted_at is null and lane_keep_reason is not null
         limit 1
       `).bind(job.user_id, facts.laneId, job.source_instance_id).first<{ kept: number }>()
     : null;
@@ -418,17 +414,26 @@ async function putBackToRest(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
 
 async function runFreeStep(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
   switch (job.step) {
-    case "check": return await check(env, job, ctx);
-    case "push": return await push(env, job, ctx);
-    case "recheck": return await recheck(env, job, ctx);
+    case "check":
+    case "push":
+    case "recheck": {
+      const step = job.step;
+      const result = await ({ check, push, recheck })[step](env, job, ctx);
+      if (result.kind === "fail") {
+        const computer = await computerOf(env, job).catch(() => null);
+        if (computer) captureCloudWork(env, computer, "free", result.refused ? "held" : "failed", `free_${step}`, Date.now());
+      }
+      return result;
+    }
     case "delete": return await remove(env, job, ctx);
     case "confirm_delete": return await confirmDelete(env, job, ctx);
-    default: return { kind: "fail", error: "DAEX Cloud lost track of this job." };
+    default: return { kind: "fail", code: "unknown_step", error: "DAEX Cloud lost track of this job." };
   }
 }
 
 registerJobKind(FREE_JOB_KIND, {
   run: runFreeStep,
+  stepExceptionCode: "step_exception",
   failed: (_job, error) => ({ state: "failed", message: error, error }),
   // Only what a delete that didn't happen leaves: the lane mark, and the wake this free asked for.
   undo: async (env, job, ctx) => {

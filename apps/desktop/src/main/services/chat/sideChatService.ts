@@ -163,7 +163,7 @@ export type SideChatServiceDeps<
 
 /** Keyed by the failure's provider union, so a new provider needs its message here. */
 const SIDE_CHAT_NO_FORK_ID: Record<Extract<ChatProviderForkFailure, { kind: "no_fork_id" }>["provider"], string> = {
-  codex: "Codex did not return a thread for the side chat.",
+  codex: "Codex did not return a session for the side chat.",
   opencode: "OpenCode did not return a session for the side chat.",
   droid: "Droid did not return a session for the side chat.",
   muse: "Muse did not return a session for the side chat.",

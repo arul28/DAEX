@@ -25,7 +25,8 @@
  *    approves the permission there.
  *  - `?mockOpenLink=<ade:// link>`: the app opens this link a few seconds after
  *    the load, as a link in a chat does.
- *  - `?mockWeb=1`: the app as DAEX Web lays it out.
+ *  - `?mockWeb=1`: the app as DAEX Web lays it out. With `&mockNoProjects=1`,
+ *    the account's own provider list answers (Settings › Providers).
  */
 import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
 import type { PublishProjectInput } from "../shared/types";
@@ -33,6 +34,8 @@ import {
   PROJECT_PUBLISH_METADATA_KEY,
   type PublishToGithubRequestCard,
 } from "../shared/publishToGithubRequest";
+import { listModelDescriptorsForProvider, type ModelProviderGroup } from "../shared/modelRegistry";
+import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 
 const SLOW_COPY_MS = 60_000;
 
@@ -241,6 +244,53 @@ function mockPublishCard(deps: { sessions: any[]; emitChatEvent: (sessionId: str
   }, 3_000);
 }
 
+/** `window.ade.cloudLaunches` for a new account: every provider, and no key saved. `?mockCloudSignIn=wait|fail|asleep` holds or fails a sign-in, or puts every computer to sleep on a size that uses credits. */
+function mockCloudLaunches() {
+  const catalog: CloudModelCatalog = {
+    version: "preview",
+    providers: CLOUD_REMOTE_SIGN_IN.map((row) => {
+      const models = listModelDescriptorsForProvider(row.provider as ModelProviderGroup).filter((model) => !model.deprecated).map((model) => ({
+        id: model.id,
+        displayName: model.displayName,
+        reasoningTiers: model.reasoningTiers ?? [],
+        defaultReasoningEffort: model.defaultReasoningEffort ?? null,
+        fast: false,
+      }));
+      return { provider: row.provider, label: row.label, remoteSignIn: row.remoteSignIn, defaultModelId: models[0]?.id ?? null, models };
+    }),
+  };
+  const key = (id: "cursor" | "openrouter" | "qwen", label: string, providers: string[], keyName: string): CloudAccountSignIns["signIns"][number] =>
+    ({ id, label, providers, method: "key", keyName, keyUrl: null, saved: false, savedAt: null });
+  const signIns: CloudAccountSignIns = {
+    signIns: [key("cursor", "Cursor", ["cursor"], "Cursor API key"), key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), key("qwen", "Qwen Code", ["qwen"], "DashScope API key")],
+    claudePasses: 0,
+    unknown: false,
+  };
+  // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude and Devin, and done a few reads later.
+  let reads = 0;
+  const jobOf = (provider: string) => {
+    const paste = provider === "claude" || provider === "devin";
+    return { jobId: `preview-${provider}`, url: `https://example.com/${provider}/device`, userCode: paste ? null : "WXYZ-1234", needsPastedCode: paste };
+  };
+  return {
+    signIns: async () => signIns,
+    saveSignIn: async () => signIns,
+    removeSignIn: async () => signIns,
+    models: async () => catalog,
+    startSignIn: async (_instanceId: string, provider: string) => {
+      reads = 0;
+      await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+      if (params.get("mockCloudSignIn") === "fail") throw new Error("DAEX on the computer didn't answer the sign-in. Try again in a moment.");
+      return jobOf(provider);
+    },
+    signInStatus: async (_instanceId: string, jobId: string) => {
+      reads += 1;
+      const done = reads > 5 && params.get("mockCloudSignIn") !== "wait";
+      return { ...jobOf(jobId.replace("preview-", "")), state: done ? "done" as const : "pending" as const, reason: null };
+    },
+  };
+}
+
 export function applyBrowserMockProjectFlows(
   ade: any,
   deps: {
@@ -250,6 +300,22 @@ export function applyBrowserMockProjectFlows(
     emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void;
   },
 ): void {
+  if (params.has("mockWeb") && params.has("mockNoProjects")) {
+    ade.cloudLaunches = mockCloudLaunches();
+    if (ade.cloud && !ade.cloud.sendLaunchSignInCode) {
+      ade.cloud.sendLaunchSignInCode = async ({ jobId }: { instanceId: string; jobId: string; code: string }) => {
+        const provider = jobId.replace("preview-", "");
+        return { jobId, url: `https://example.com/${provider}/device`, userCode: null, needsPastedCode: true, state: "pending" as const, reason: null, verdict: "accepted" as const };
+      };
+    }
+  }
+  if (params.get("mockCloudSignIn") === "asleep" && ade.cloud?.listMachines) {
+    const list = ade.cloud.listMachines;
+    ade.cloud.listMachines = async () => {
+      const result = await list();
+      return { ...result, machines: result.machines.map((machine: object) => ({ ...machine, state: "asleep", status: "sleeping", hoursRate: 1 })) };
+    };
+  }
   if (params.has("mockNoProjects")) {
     ade.project.accountList = async () => ({ state: "ready", projects: [] });
     // The first prompt creates a project, and Work opens on that one.
@@ -261,7 +327,7 @@ export function applyBrowserMockProjectFlows(
     const readStats = ade.usage.getAdeStats;
     ade.usage.getAdeStats = async (args: any) => {
       const stats = await readStats(args);
-      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0 } };
+      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0, totalTokens: 0 } };
     };
   }
   if (params.get("mockAccountProjects") === "here") mockAccountProjectsHere(ade, deps.recents);

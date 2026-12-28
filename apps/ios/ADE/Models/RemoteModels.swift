@@ -1957,6 +1957,8 @@ struct SessionActivePrWatch: Codable, Equatable, Hashable {
   var startedAt: String
   var githubPrNumber: Int? = nil
   var count: Int
+  /// Older hosts report only the total. Only an explicit ship count enables the Ship icon.
+  var shipCount: Int? = nil
 }
 
 struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
@@ -2123,6 +2125,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var activeBackgroundTaskCount: Int? = nil
   /// The same work split into real jobs and monitors. Older hosts omit it.
   var backgroundWork: SessionBackgroundWork? = nil
+  var backgroundWorkSince: String? = nil
   /// The chat's live PR watches, from the machine running them. Older hosts omit it.
   var activePrWatch: SessionActivePrWatch? = nil
   /// Settings the user changed that the host holds until this chat's background
@@ -2145,6 +2148,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var spawnKind: AgentChatSpawnKind? = nil
   /// When the takeover banner was dismissed or Take over was chosen. Absent means not shown yet.
   var subagentTakeoverPromptShownAt: String? = nil
+  /// A peer only: whether the person took it out from its parent. An older
+  /// computer does not say.
+  var reportingTakenOver: Bool? = nil
   /// Set on a side chat (`/side`): the main chat it was opened from. A side
   /// chat lives inside its main chat and is never listed on its own.
   var sideChatParentSessionId: String? = nil
@@ -2256,6 +2262,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.usageLimitResumeWasCleared == rhs.usageLimitResumeWasCleared,
       lhs.activeBackgroundTaskCount == rhs.activeBackgroundTaskCount,
       lhs.backgroundWork == rhs.backgroundWork,
+      lhs.backgroundWorkSince == rhs.backgroundWorkSince,
       lhs.activePrWatch == rhs.activePrWatch,
       lhs.pendingSettingsAfterBackground == rhs.pendingSettingsAfterBackground,
       lhs.reasoningEffortChange == rhs.reasoningEffortChange,
@@ -2266,6 +2273,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
       lhs.subagentTakeoverPromptShownAt == rhs.subagentTakeoverPromptShownAt,
+      lhs.reportingTakenOver == rhs.reportingTakenOver,
       lhs.sideChatParentSessionId == rhs.sideChatParentSessionId,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
       lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
@@ -3565,6 +3573,12 @@ struct AgentChatRunScheduledWorkNowResult: Codable, Hashable {
 /// Mirrors desktop `LinearConnectionStatus` (as returned by
 /// `cto.getLinearConnectionStatus`).
 struct LinearConnectionStatus: Codable, Hashable {
+  /// `IntegrationCredentialStorage` on the desktop.
+  struct CredentialStorage: Codable, Hashable {
+    /// `account`: all the person's computers. `device`: only the one that answered.
+    var storage: String?
+  }
+
   var tokenStored: Bool?
   var connected: Bool
   var viewerId: String?
@@ -3580,6 +3594,11 @@ struct LinearConnectionStatus: Codable, Hashable {
   var authMode: String?
   var oauthAvailable: Bool?
   var tokenExpiresAt: String?
+  /// Where the computer keeps the connection. Nil from an older one.
+  var credentialStorage: CredentialStorage?
+  /// Set on this phone when nobody answered, so `connected: false` is not an
+  /// answer. A computer never sends it.
+  var checkFailed: Bool?
 
   /// Convenience for the connection strip header.
   var lastSyncAt: String? { checkedAt }
@@ -5041,6 +5060,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// so `AgentChatEvent.userMessage` does not grow. A scene reads it: only a
   /// message the reader wrote answers a scene.
   var userMessageWrittenByAde: Bool = false
+  /// True for a `user_message` that DAEX or another agent put in the chat: its
+  /// queued form is not the person's (`derivePendingWorkSteers`).
+  var userMessageIsAutomatic: Bool = false
   /// True for a `user_message` a side chat sent to this chat because the user
   /// asked it to (`metadata.sideChat`). The bubble wears a "From side chat" label.
   var userMessageFromSideChat: Bool = false
@@ -5193,6 +5215,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var failReason: String?
     var summary: String?
     var metadataMarksAdeAuthor = false
+    var metadataMarksAutomatic = false
     var metadataMarksSideChat = false
     var metadataHostContinuationReason: String?
     var metadataHostContinuationLabel: String?
@@ -5247,6 +5270,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       var scheduleId: String?
       var kind: String?
       var reason: String?
+    }
+
+    private struct BoardMove: Decodable {
+      var to: String?
     }
 
     private struct HostContinuation: Decodable {
@@ -5324,6 +5351,12 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       turnId = (try? container.decodeIfPresent(String.self, forKey: .turnId)).flatMap { $0 }
       if let metadata = try? container.nestedContainer(keyedBy: MetadataKey.self, forKey: .metadata) {
         metadataMarksAdeAuthor = agentChatAdeAuthoredMetadataKeys.contains { name in
+          let key = MetadataKey(name)
+          return metadata.contains(key) && (try? metadata.decodeNil(forKey: key)) == false
+        }
+        metadataMarksAutomatic = agentChatMessageIsAutomatic(
+          boardMoveTo: (try? metadata.decodeIfPresent(BoardMove.self, forKey: MetadataKey("boardMove")))?.to
+        ) { name in
           let key = MetadataKey(name)
           return metadata.contains(key) && (try? metadata.decodeNil(forKey: key)) == false
         }
@@ -5439,6 +5472,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     stopSource = rawEvent?.stopSource
     stopReason = rawEvent?.stopReason
     userMessageWrittenByAde = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAdeAuthor == true
+    userMessageIsAutomatic = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAutomatic == true
     userMessageFromSideChat = rawEvent?.type == "user_message" && rawEvent?.metadataMarksSideChat == true
     userMessageAdeReason = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationReason : nil
     userMessageAdeReasonLabel = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationLabel : nil
@@ -6191,6 +6225,20 @@ let agentChatAdeAuthoredMetadataKeys = [
   "boardMove", "prWatchWake", "terminalWatchWake", "scheduledWake", "spawnCompletion",
   "agentRelay", "hostContinuation", "usageLimitResume", "automationRun",
 ]
+
+/// Metadata of a message that the person did not write. A board move is the
+/// person's act, except one into Needs you. Mirrors desktop
+/// `isPersonAuthoredUserMessage` (`chatMessageAuthorship.ts`).
+private let agentChatNotPersonMetadataKeys = [
+  "usageLimitResume", "spawnDispatch", "orchestrationOrigin", "sentBy", "scheduledWake", "queuedWake",
+  "spawnCompletion", "hostContinuation", "agentRelay", "prWatchWake", "automationRun", "terminalWatchWake",
+]
+
+func agentChatMessageIsAutomatic(boardMoveTo: String?, hasKey: (String) -> Bool) -> Bool {
+  if ["usageLimitResume", "spawnDispatch", "orchestrationOrigin", "sentBy"].contains(where: hasKey) { return true }
+  if hasKey("boardMove") { return boardMoveTo == "needs_you" }
+  return agentChatNotPersonMetadataKeys.contains(where: hasKey)
+}
 
 private struct AgentChatSpawnCompletionContainer: Decodable {
   var spawnCompletion: AgentChatSpawnCompletionPayload?
@@ -9161,6 +9209,9 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Passive attribution only: it does not nest the row under the launcher.
   var launchedBySessionId: String? = nil
   var spawnKind: AgentChatSpawnKind? = nil
+  /// A peer only: whether the person took it out from its parent. False keeps
+  /// it in its Lead's crew (`WorkSessionParents.staysWithSpawner`). Older hosts omit it.
+  var reportingTakenOver: Bool? = nil
   /// Host-computed count of settled same-lane nested subagents when a compact
   /// `work.listSessions` page omits them (`excludeSettledSubagents: true`).
   /// Absent on older hosts or when 0.
@@ -9221,6 +9272,9 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// `RosterChatLiveMetaStore` without waiting for a roster publish. Never on
   /// the wire — not in `CodingKeys`.
   var isRosterProjected: Bool = false
+  /// Client-only: the whole status line of a saved Lead, ready to show
+  /// (`workLeadLineAtRest`). Never on the wire.
+  var savedLeadLine: String? = nil
   /// Client-only: the project of the copy this row came from, when that is not
   /// the open project. Two copies can have chats with the same ids. Never on
   /// the wire — not in `CodingKeys`.
@@ -9295,6 +9349,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.orchestrationParentSessionId == rhs.orchestrationParentSessionId,
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
+      lhs.reportingTakenOver == rhs.reportingTakenOver,
       lhs.settledSubagentCount == rhs.settledSubagentCount,
       lhs.rescuedSubagentParent == rhs.rescuedSubagentParent,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
@@ -9314,6 +9369,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.turnOpenWorkCount == rhs.turnOpenWorkCount,
       lhs.launchRail == rhs.launchRail,
       lhs.isRosterProjected == rhs.isRosterProjected,
+      lhs.savedLeadLine == rhs.savedLeadLine,
       lhs.checkoutProjectId == rhs.checkoutProjectId
     else { return false }
     return true
@@ -9374,6 +9430,7 @@ extension TerminalSessionSummary {
     case orchestrationParentSessionId
     case launchedBySessionId
     case spawnKind
+    case reportingTakenOver
     case settledSubagentCount
     case rescuedSubagentParent
     case sideChatSessionId
@@ -9448,6 +9505,7 @@ extension TerminalSessionSummary {
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
     launchedBySessionId = try container.decodeIfPresent(String.self, forKey: .launchedBySessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
+    reportingTakenOver = try? container.decodeIfPresent(Bool.self, forKey: .reportingTakenOver)
     settledSubagentCount = try? container.decodeIfPresent(Int.self, forKey: .settledSubagentCount)
     rescuedSubagentParent = try? container.decodeIfPresent(Bool.self, forKey: .rescuedSubagentParent)
     sideChatSessionId = try? container.decodeIfPresent(String.self, forKey: .sideChatSessionId)

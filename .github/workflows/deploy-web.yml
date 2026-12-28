@@ -53,6 +53,7 @@ on:
       - "apps/password-key-service/**"
       # Code the Workers share.
       - "apps/worker-common/**"
+      - "scripts/ci/worker-upload.mjs"
       # The Workers' one workspace lockfile (root package.json "workspaces").
       - "package-lock.json"
       - ".github/workflows/deploy-web.yml"
@@ -157,6 +158,7 @@ jobs:
               - "apps/desktop/src/shared/leadAvatarCatalog.ts"
               - "apps/desktop/src/shared/planCards/**"
               - "apps/desktop/src/shared/promoReward.ts"
+              - "apps/desktop/src/shared/settingsLinkParams.ts"
               - "apps/desktop/src/shared/updateTrack.ts"
               - "apps/desktop/src/shared/updateVersions.ts"
               - "apps/desktop/src/shared/upstreamJoin/**"
@@ -186,6 +188,7 @@ jobs:
             account-directory:
               - "apps/account-directory/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "apps/desktop/src/shared/**"
               - "apps/desktop/src/main/services/analytics/surveyAnalyticsPolicy.ts"
               - "apps/desktop/src/main/services/cto/linearAppClient.ts"
@@ -196,6 +199,7 @@ jobs:
             webhook-relay:
               - "apps/webhook-relay/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "apps/desktop/src/shared/automationWebhooks.ts"
               - "apps/desktop/src/shared/brand.ts"
               - "apps/desktop/src/shared/chatEventWait.ts"
@@ -207,10 +211,12 @@ jobs:
             tunnel-relay:
               - "apps/tunnel-relay/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "package-lock.json"
             push-relay:
               - "apps/push-relay/**"
               - "apps/worker-common/**"
+              - "scripts/ci/worker-upload.mjs"
               - "apps/account-directory/src/whereScope.ts"
               - "package-lock.json"
             password-key-service:
@@ -378,7 +384,8 @@ jobs:
         run: cd apps/account-directory && ../../scripts/ci/retry-cloudflare.sh npm run deploy:production:upload -- --var "SENTRY_RELEASE:$SENTRY_RELEASE" --var "POSTHOG_LOGS_TOKEN:${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}" --upload-source-maps
       - name: Upload source maps to Sentry
         # Never fails the deploy: a missing token or a Sentry outage only means
-        # stack traces stay minified.
+        # stack traces stay minified. A Worker's frames read `/index.js` or, from
+        # some Cloudflare runtimes, `/bundle/index.js`, so the map goes under both.
         continue-on-error: true
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -389,6 +396,7 @@ jobs:
           fi
           cd apps/account-directory
           npx wrangler deploy --dry-run --env production --outdir "$RUNNER_TEMP/sentry-maps"
+          mkdir "$RUNNER_TEMP/sentry-maps/bundle" && cp "$RUNNER_TEMP"/sentry-maps/index.js* "$RUNNER_TEMP/sentry-maps/bundle/"
           npx --yes @sentry/cli@3.8.0 sourcemaps upload --org ade-app --project ade-workers --release "$SENTRY_RELEASE" --dist worker-ade-account-directory --url-prefix "~/" "$RUNNER_TEMP/sentry-maps"
       - name: Verify health
         run: curl -fsS https://ade-account-directory-production.arulsharma1028.workers.dev/health | grep -q '"ok":true'
@@ -426,7 +434,8 @@ jobs:
         run: cd apps/webhook-relay && ../../scripts/ci/retry-cloudflare.sh npm run deploy:upload -- --var "SENTRY_RELEASE:$SENTRY_RELEASE" --var "POSTHOG_LOGS_TOKEN:${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}" --upload-source-maps
       - name: Upload source maps to Sentry
         # Never fails the deploy: a missing token or a Sentry outage only means
-        # stack traces stay minified.
+        # stack traces stay minified. A Worker's frames read `/index.js` or, from
+        # some Cloudflare runtimes, `/bundle/index.js`, so the map goes under both.
         continue-on-error: true
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -437,6 +446,7 @@ jobs:
           fi
           cd apps/webhook-relay
           npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/sentry-maps"
+          mkdir "$RUNNER_TEMP/sentry-maps/bundle" && cp "$RUNNER_TEMP"/sentry-maps/index.js* "$RUNNER_TEMP/sentry-maps/bundle/"
           npx --yes @sentry/cli@3.8.0 sourcemaps upload --org ade-app --project ade-workers --release "$SENTRY_RELEASE" --dist worker-ade-github-webhook-relay --url-prefix "~/" "$RUNNER_TEMP/sentry-maps"
 
   tunnel-relay:
@@ -469,7 +479,8 @@ jobs:
         run: cd apps/tunnel-relay && ../../scripts/ci/retry-cloudflare.sh npm run deploy -- --tag "$GITHUB_SHA" --message "main $GITHUB_SHA" --var "SENTRY_RELEASE:$SENTRY_RELEASE" --var "POSTHOG_LOGS_TOKEN:${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}" --upload-source-maps
       - name: Upload source maps to Sentry
         # Never fails the deploy: a missing token or a Sentry outage only means
-        # stack traces stay minified.
+        # stack traces stay minified. A Worker's frames read `/index.js` or, from
+        # some Cloudflare runtimes, `/bundle/index.js`, so the map goes under both.
         continue-on-error: true
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -480,6 +491,7 @@ jobs:
           fi
           cd apps/tunnel-relay
           npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/sentry-maps"
+          mkdir "$RUNNER_TEMP/sentry-maps/bundle" && cp "$RUNNER_TEMP"/sentry-maps/index.js* "$RUNNER_TEMP/sentry-maps/bundle/"
           npx --yes @sentry/cli@3.8.0 sourcemaps upload --org ade-app --project ade-workers --release "$SENTRY_RELEASE" --dist worker-ade-tunnel-relay --url-prefix "~/" "$RUNNER_TEMP/sentry-maps"
       - name: Verify deployed protocol and Worker version
         run: |
@@ -580,7 +592,8 @@ jobs:
         run: cd apps/push-relay && npm run deploy:ci
       - name: Upload source maps to Sentry
         # Never fails the deploy: a missing token or a Sentry outage only means
-        # stack traces stay minified.
+        # stack traces stay minified. A Worker's frames read `/index.js` or, from
+        # some Cloudflare runtimes, `/bundle/index.js`, so the map goes under both.
         continue-on-error: true
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -591,6 +604,7 @@ jobs:
           fi
           cd apps/push-relay
           npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/sentry-maps"
+          mkdir "$RUNNER_TEMP/sentry-maps/bundle" && cp "$RUNNER_TEMP"/sentry-maps/index.js* "$RUNNER_TEMP/sentry-maps/bundle/"
           npx --yes @sentry/cli@3.8.0 sourcemaps upload --org ade-app --project ade-workers --release "$SENTRY_RELEASE" --dist worker-ade-push-relay --url-prefix "~/" "$RUNNER_TEMP/sentry-maps"
 
   # "Web deploy abc1234 (webclient, push-relay)" on PostHog's charts, naming

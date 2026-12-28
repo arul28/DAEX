@@ -35,25 +35,33 @@ function makeCloudStatus(rulesId: "free" | "paid" | null, creditsLeft = 100): Cl
 }
 
 describe("cloudPhoneEligibility (H7 / H10 / H11 contracts)", () => {
-  it("allows Free-plan ordinary SwiftUI builds and XCTest while blocking Expo compile, Expo XCTest, and signed release", () => {
-    const facts = computeCloudPhoneEligibility(makePhoneStatus(), makeCloudStatus("free", 30));
+  it("allows Free-plan ordinary SwiftUI builds and XCTest and releases while blocking Expo compile and Expo XCTest on the phone", () => {
+    const facts = computeCloudPhoneEligibility(makePhoneStatus({ freeSignedRelease: true }), makeCloudStatus("free", 30));
 
     expect(facts.capabilities.nativeCompile).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.xcTest).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.expoGoPreview).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.unsignedIpa).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.expoCompile).toEqual({ eligible: false, reason: "plan_required" });
-    expect(facts.capabilities.signedRelease).toEqual({ eligible: false, reason: "plan_required" });
+    expect(facts.capabilities.signedRelease).toEqual({ eligible: true, reason: "ok" });
 
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "preview", appStack: "swiftui-xcode" })).toEqual({ eligible: true, reason: "ok" });
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "test", appStack: "swiftui-xcode" })).toEqual({ eligible: true, reason: "ok" });
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "test", appStack: "expo-go-compatible" })).toEqual({ eligible: false, reason: "unsupported_stack" });
     expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "preview", appStack: "native-expo" })).toEqual({ eligible: false, reason: "plan_required" });
-    expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "ship", appStack: "swiftui-xcode" })).toEqual({ eligible: false, reason: "plan_required" });
+    expect(evaluateCloudPhoneOperationEligibility(facts, { intent: "ship", appStack: "native-expo" })).toEqual({ eligible: true, reason: "ok" });
   });
 
-  it("fails closed on unknown subscription status for paid-only operations instead of assuming paid", () => {
-    const facts = computeCloudPhoneEligibility(makePhoneStatus(), makeCloudStatus(null, 30));
+  it("requires explicit server support for Free releases, independent of phone credits", () => {
+    const release = (plan: "free" | "paid", status = makePhoneStatus()) =>
+      computeCloudPhoneEligibility(status, makeCloudStatus(plan, 0)).capabilities.signedRelease;
+    expect(release("free")).toEqual({ eligible: false, reason: "unavailable" });
+    expect(release("paid").eligible).toBe(true);
+    expect(release("free", makePhoneStatus({ freeSignedRelease: true })).eligible).toBe(true);
+  });
+
+  it("fails closed on unknown subscription status even with Free release support", () => {
+    const facts = computeCloudPhoneEligibility(makePhoneStatus({ freeSignedRelease: true }), makeCloudStatus(null, 30));
 
     expect(facts.capabilities.nativeCompile).toEqual({ eligible: true, reason: "ok" });
     expect(facts.capabilities.expoCompile).toEqual({ eligible: false, reason: "unknown_plan" });

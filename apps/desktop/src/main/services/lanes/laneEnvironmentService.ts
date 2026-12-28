@@ -21,6 +21,7 @@ import type {
 import { laneSetupScriptIsConfigured } from "../../../shared/types";
 import { diskFullLine, LANE_SETUP_DISK_FULL_ERROR, laneSetupDiskFullError, laneSetupOutOfMemoryError } from "../../../shared/types/storage";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { forgetRestoredFiles, recordSetupFiles, restoredFilesAtSetupStart } from "../git/setupFiles";
 import {
   canSkipJsInstallForWarmSnapshot,
   computeRepoLockfileFingerprint,
@@ -29,6 +30,9 @@ import {
   seedWorktreeNodeModulesFromSnapshot,
   wasWorktreeSeededFromSnapshot,
 } from "../projects/cloudPartialClone";
+
+/** A setup that starts this soon after its lane was made is the lane's first. */
+const NEW_LANE_SETUP_MS = 10 * 60_000;
 
 /** What a command's output keeps past its 10 MB start: the end, where a tool says why it stopped. */
 const OUTPUT_TAIL_CHARS = 64 * 1024;
@@ -1419,6 +1423,7 @@ export function createLaneEnvironmentService({
       };
 
       if (planned.length === 0) {
+        forgetRestoredFiles(lane.worktreePath);
         const progress: LaneEnvInitProgress = {
           laneId: lane.id,
           steps: [],
@@ -1501,8 +1506,21 @@ export function createLaneEnvironmentService({
         return "ok";
       };
 
+      const restoredFilesFailed = (error: unknown): void =>
+        logger.warn("lane_env_init.restored_files_not_put_back", { laneId: lane.id, code: (error as NodeJS.ErrnoException).code ?? "unknown" });
+      let putBackRestored: ReturnType<typeof restoredFilesAtSetupStart> | null = null;
+      try {
+        putBackRestored = restoredFilesAtSetupStart(lane.worktreePath);
+      } catch (error) {
+        restoredFilesFailed(error);
+      }
       const blockingOutcome = await runPhase(blocking, "blocking");
       if (blockingOutcome === "cancelled") return progress;
+      try {
+        putBackRestored?.(blockingOutcome);
+      } catch (error) {
+        restoredFilesFailed(error);
+      }
       if (blockingOutcome === "failed") {
         // The background steps never started: nothing runs behind the lane.
         delete progress.backgroundStatus;
@@ -1511,6 +1529,12 @@ export function createLaneEnvironmentService({
       }
 
       progress.blockingDoneAt = new Date().toISOString();
+      // Only a new lane's: a setup run again on an older one can overlap with someone's edits.
+      if (Date.parse(progress.startedAt) - Date.parse(lane.createdAt) < NEW_LANE_SETUP_MS) {
+        void recordSetupFiles(lane.worktreePath, Date.parse(progress.startedAt), Date.parse(progress.blockingDoneAt)).catch((error: unknown) => {
+          logger.warn("lane_env_init.setup_files_unrecorded", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
+        });
+      }
       if (background.length > 0) {
         progress.backgroundStatus = "running";
         publishProgress(progress);

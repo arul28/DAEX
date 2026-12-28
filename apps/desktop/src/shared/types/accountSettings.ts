@@ -35,4 +35,7 @@ export type AccountSettingsResult<T> = AccountStoreResult<T>;
 export type AccountSettingsPullState = "ready" | "unavailable" | "failed" | null;
 
 /** Owner fence accepted by settings mutations crossing the desktop/runtime boundary. */
-export type AccountSettingsWriteOptions = AccountStoreWriteOptions;
+export type AccountSettingsWriteOptions = AccountStoreWriteOptions & {
+  /** Refuse to replace a row changed since the caller read it. Null matches an absent row. */
+  expectedValue?: unknown;
+};

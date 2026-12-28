@@ -161,7 +161,7 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(snapshot[0]?.lanes).toEqual([]);
   });
 
-  it("emits startedAt, launchedBySessionId, awaitingOwnWorkAt, and turnOpenWorkCount (including 0) on SyncRosterChat", async () => {
+  it("emits startedAt, launchedBySessionId, awaitingOwnWorkAt, turnOpenWorkCount (including 0) and a peer's reportingTakenOver on SyncRosterChat", async () => {
     const project = createUnbootedProject("w51-wire");
     const { DatabaseSync } = loadNodeSqlite();
     const db = new DatabaseSync(project.dbPath);
@@ -173,6 +173,7 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
           ('chat-coord', 'lane-1', 'claude-chat', 'Coordinator', 'running', '2026-12-09T09:05:00.000Z', '2026-12-09T11:56:00.000Z'),
           ('chat-awaiting', 'lane-1', 'claude-chat', 'Awaiting', 'running', '2026-12-09T09:10:00.000Z', '2026-12-09T11:57:00.000Z'),
           ('chat-sidecar', 'lane-1', 'codex-chat', 'Sidecar Child', 'running', '2026-12-09T09:15:00.000Z', '2026-12-09T11:58:00.000Z'),
+          ('chat-watch', 'lane-1', 'codex-chat', 'Watching', 'running', '2026-12-09T09:16:00.000Z', '2026-12-09T11:58:00.000Z'),
           ('cli-child', 'lane-1', 'claude', 'CLI Child', 'running', '2026-12-09T09:20:00.000Z', '2026-12-09T11:59:00.000Z');
         update terminal_sessions
         set resume_metadata_json = '{"launchedBySessionId":"chat-coord"}'
@@ -185,10 +186,19 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     fs.mkdirSync(chatSessionsDir, { recursive: true });
     fs.writeFileSync(
       path.join(chatSessionsDir, "chat-sidecar.json"),
-      JSON.stringify({ provider: "codex", launchedBySessionId: "chat-coord" }),
+      JSON.stringify({
+        provider: "codex", launchedBySessionId: "chat-coord",
+        spawnKind: "peer", orchestrationParentSessionId: "chat-coord", reportingTakenOver: true,
+      }),
       "utf8",
     );
 
+    const activePrWatch = { startedAt: "2026-12-09T11:55:00.000Z", githubPrNumber: 88, count: 3, shipCount: 1 };
+    const limit = {
+      provider: "codex", state: "armed", fireAt: "2026-12-09T12:15:00.000Z", resetAt: null, attempts: 1,
+      updatedAt: "2026-12-09T11:58:00.000Z",
+    } as const;
+    const usageLimitResume = { ...limit, providerDetail: "Limit message", alternateAccount: { label: "Other" } };
     const bootedScopeRegistry: RosterScopeRegistry = {
       isOpenBlocked: () => false,
       getIfBooted: (projectId) => projectId !== project.record.projectId ? null : Promise.resolve({
@@ -199,11 +209,15 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
               {
                 sessionId: "chat-running",
                 status: "active",
+                activePrWatch,
                 startedAt: "2026-12-09T09:00:00.000Z",
                 currentTurnStartedAt: "2026-12-09T11:54:00.000Z",
                 turnOpenWorkCount: 0,
                 awaitingOwnWorkAt: "2026-12-09T11:50:00.000Z", // suppressed while running
                 launchedBySessionId: "chat-coord",
+                spawnKind: "peer",
+                orchestrationParentSessionId: "chat-coord",
+                reportingTakenOver: false,
                 sidecarResolved: true,
               },
               {
@@ -217,10 +231,15 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
               {
                 sessionId: "chat-awaiting",
                 status: "active",
+                activePrWatch,
                 awaitingInput: true,
                 currentTurnStartedAt: "2026-12-09T11:57:00.000Z",
                 turnOpenWorkCount: 0, // suppressed while awaiting input
                 sidecarResolved: true,
+              },
+              {
+                sessionId: "chat-watch", status: "idle", activePrWatch, usageLimitResume, sidecarResolved: true,
+                activeBackgroundTaskCount: 1, backgroundWork: { workingCount: 0, monitoringCount: 1 },
               },
             ],
           },
@@ -246,9 +265,20 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
 
     expect(byId.get("chat-awaiting")?.status).toBe("awaiting");
     expect(byId.get("chat-awaiting")?.turnOpenWorkCount).toBeUndefined();
+    expect(byId.get("chat-awaiting")?.restingPrWatch).toBeUndefined();
+    expect(byId.get("chat-running")?.restingPrWatch).toBeUndefined();
+    expect(byId.get("chat-watch")?.usageLimitResume).toEqual(limit);
+    expect(byId.get("chat-watch")).toMatchObject({
+      status: "running", restingPrWatch: activePrWatch, backgroundWork: { workingCount: 0, monitoringCount: 1 },
+    });
 
     expect(byId.get("chat-sidecar")?.startedAt).toBe("2026-12-09T09:15:00.000Z");
     expect(byId.get("chat-sidecar")?.launchedBySessionId).toBe("chat-coord");
+
+    // Without the mark, the phone takes a Lead's peer out of its crew.
+    expect(byId.get("chat-running")?.reportingTakenOver).toBe(false);
+    expect(byId.get("chat-sidecar")?.reportingTakenOver).toBe(true);
+    expect(byId.get("chat-coord")).not.toHaveProperty("reportingTakenOver");
 
     expect(byId.get("cli-child")?.startedAt).toBe("2026-12-09T09:20:00.000Z");
     expect(byId.get("cli-child")?.launchedBySessionId).toBe("chat-coord");

@@ -2,19 +2,17 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { captureError } from "../../../../shared/sentry/capture";
 import { usePrRuntimePin } from "../state/prMachines";
 
-import type { DeleteLaneArgs, LaneSummary } from "../../../../shared/types";
-import {
-  ManageLaneDialog,
-  EMPTY_LANE_DELETE_SELECTION,
-  type LaneActionError,
-  type LaneDeleteSelection,
-} from "../../lanes/ManageLaneDialog";
+import type { LaneSummary } from "../../../../shared/types";
+import { useLaneDeleteRun } from "../../lanes/laneDelete/LaneDeleteDialog";
+import type { LaneDeletePick } from "../../lanes/laneDelete/laneDeletePlan";
+import { useLaneDeleteTargets } from "../../lanes/laneDelete/laneDeleteTargets";
+import { ManageLaneDialog, type LaneActionError } from "../../lanes/ManageLaneDialog";
 import { extractError } from "../../../lib/format";
 import { useAppStore } from "../../../state/appStore";
 import { requestCrossMachineLanesForMachine, unionSlotIdForBinding, useLanesForPin } from "../../../state/crossMachineLanes";
+import { archiveLane } from "../../cloudLane/archiveLane";
 import { useCloudLaneDelete } from "../../cloudLane/deleteCloudLane";
 import { requirePin } from "../../../state/repositoryScope";
-import type { CloudLaneDeleteOptions } from "../../../../shared/cloudLaneLife";
 
 export type PrManageLaneDialogHostProps = {
   open: boolean;
@@ -44,20 +42,15 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
     });
   }, [refreshLanes, runtimePin]);
 
-  const [deleteSelection, setDeleteSelection] = useState<LaneDeleteSelection>(EMPTY_LANE_DELETE_SELECTION);
-  const [deleteForce, setDeleteForce] = useState(false);
   const [laneActionBusy, setLaneActionBusy] = useState(false);
   const [laneActionStatus, setLaneActionStatus] = useState<string | null>(null);
   const [laneActionError, setLaneActionError] = useState<LaneActionError | null>(null);
-  const [laneActionKind, setLaneActionKind] = useState<"delete" | "archive" | null>(null);
 
   const runLaneAction = useCallback(async (
     fn: () => Promise<void>,
     status: string,
-    kind: "delete" | "archive",
   ): Promise<boolean> => {
     setLaneActionBusy(true);
-    setLaneActionKind(kind);
     setLaneActionStatus(status);
     setLaneActionError(null);
     try {
@@ -73,44 +66,24 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
     } finally {
       setLaneActionBusy(false);
       setLaneActionStatus(null);
-      setLaneActionKind(null);
     }
   }, [onOpenChange, refreshLanes, runtimePin]);
 
   const handleArchive = useCallback(async () => {
     if (!lane || lane.laneType === "primary") return false;
     return await runLaneAction(async () => {
-      await window.ade.lanes.archive({ laneId: lane.id }, requirePin(runtimePin));
-    }, "Archiving lane…", "archive");
+      await archiveLane(lane.id, requirePin(runtimePin));
+    }, "Archiving lane…");
   }, [lane, runLaneAction, runtimePin]);
 
-  // A lane on its own ADE Cloud computer gets the cloud delete.
   const cloud = useCloudLaneDelete();
-  const handleDelete = useCallback(async (options?: CloudLaneDeleteOptions) => {
-    if (!lane || lane.laneType === "primary") return;
+  const deleteTargets = useLaneDeleteTargets(lane, runtimePin);
+  const runDelete = useLaneDeleteRun();
+  const handleDelete = useCallback((picks: LaneDeletePick[]) => {
+    onOpenChange(false);
+    void runDelete(picks);
+  }, [onOpenChange, runDelete]);
 
-    // An ADE Cloud lane goes with its computer: one account-level delete, warned only when work isn't on GitHub.
-    if (cloud.deleteIfCloudLane({ pin: runtimePin, laneId: lane.id, laneName: lane.name, machineId: null, keepChats: options?.keepChats, onDeleted: refreshOwnerLanes })) {
-      setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
-      onOpenChange(false);
-      return;
-    }
-    // A local lane deletes only what was picked.
-    if (!deleteSelection.worktree && !deleteSelection.localBranch && !deleteSelection.remoteBranch) return;
-    const args: DeleteLaneArgs = { laneId: lane.id, force: deleteForce };
-    args.deleteBranch = deleteSelection.localBranch;
-    if (deleteSelection.remoteBranch) {
-      args.deleteRemoteBranch = true;
-      args.remoteName = "origin";
-    }
-
-    await runLaneAction(async () => {
-      await window.ade.lanes.delete(args, requirePin(runtimePin));
-    }, "Deleting lane…", "delete");
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
-  }, [cloud, deleteForce, deleteSelection, lane, onOpenChange, refreshOwnerLanes, runLaneAction, runtimePin]);
-
-  // A lane on its own ADE Cloud computer gets the cloud delete: nothing to pick, no Force gate.
   const cloudLaneIds = useMemo(
     () => (lane && cloud.isCloudLane(runtimePin, lane.id) ? new Set([lane.id]) : null),
     [cloud, lane, runtimePin],
@@ -126,16 +99,12 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
       allLanes={dialogLanes}
       runtimePin={runtimePin}
       cloudLaneIds={cloudLaneIds}
-      deleteSelection={deleteSelection}
-      setDeleteSelection={setDeleteSelection}
-      deleteForce={deleteForce}
-      setDeleteForce={setDeleteForce}
+      deleteTargets={deleteTargets}
       laneActionBusy={laneActionBusy}
       laneActionStatus={laneActionStatus}
       laneActionError={laneActionError}
-      laneActionKind={laneActionKind}
       onArchive={handleArchive}
-      onDelete={(options) => { void handleDelete(options); }}
+      onDelete={handleDelete}
       onAppearanceChanged={refreshOwnerLanes}
     />
   );

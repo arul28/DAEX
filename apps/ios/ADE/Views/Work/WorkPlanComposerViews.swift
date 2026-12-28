@@ -171,6 +171,7 @@ struct WorkPlanApprovalActionRow: View {
 
 struct WorkPlanComposerStrip: View {
   let plan: WorkPendingPlanApprovalModel
+  var draft: WorkPendingDrafts.Draft? = nil
   let busy: Bool
   var fallbackProvider: String? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision, String?) async -> Void
@@ -225,6 +226,13 @@ struct WorkPlanComposerStrip: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
+    .onAppear {
+      if let feedback = draft?.feedback {
+        feedbackText = feedback
+        rejectFlowVisible = true
+      }
+    }
+    .onDisappear { draft?.feedback = rejectFlowVisible ? feedbackText : nil }
     .animation(reduceMotion ? nil : .snappy, value: rejectFlowVisible)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(workCardAskerName(scout, provider: resolvedProvider)) plan ready")
@@ -603,12 +611,6 @@ struct WorkPlanFullScreenView: View {
 /// the buttons name what the answer does. A tap shows at once: the tapped
 /// button spins and says "Sending…", the others disable. The desktop twin is
 /// `AgentCardComposer.tsx`.
-/// A Deny's typed reason per card, kept outside `WorkAgentCardStrip`.
-@MainActor
-enum WorkAgentCardNoteDrafts {
-  static var notes: [String: String] = [:]
-}
-
 struct WorkAgentCardStrip: View {
   /// What a card whose agent stopped waiting still offers.
   struct TimedOutActions {
@@ -618,6 +620,7 @@ struct WorkAgentCardStrip: View {
 
   /// The card's item id: a new card starts fresh.
   let itemId: String
+  var draft: WorkPendingDrafts.Draft? = nil
   /// The chat, for its computer's clock (`WorkHostClock`).
   var sessionId = ""
   let card: WorkAgentCardModel
@@ -733,24 +736,14 @@ struct WorkAgentCardStrip: View {
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(card.headline)
-    .onChange(of: itemId) { _, newId in
+    .onChange(of: itemId, initial: true) { _, _ in
       opened = false
       tapped = nil
       status = nil
-      note = WorkAgentCardNoteDrafts.notes[newId] ?? ""
-      noteOpen = !note.isEmpty
+      note = draft?.denyNote ?? ""
+      noteOpen = draft?.denyNote != nil
     }
-    // The strip is hidden while its answer is sent and shown again if that
-    // fails: the typed reason lives outside it, so the retry keeps it.
-    .onAppear {
-      if let saved = WorkAgentCardNoteDrafts.notes[itemId], !saved.isEmpty {
-        note = saved
-        noteOpen = true
-      }
-    }
-    .onChange(of: note) { _, value in
-      WorkAgentCardNoteDrafts.notes[itemId] = value.isEmpty ? nil : value
-    }
+    .onDisappear { draft?.denyNote = noteOpen && card.denyNote ? note : nil }
   }
 
   /// The typed reason, when Deny takes one and something was typed.

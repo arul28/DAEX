@@ -86,11 +86,14 @@ export async function readStoredProof(
  * own computer (`readStoredProof`).
  */
 export function useProofFileSource(artifact: ComputerUseArtifactView): ProofFileSource | null {
-  const { pin } = useChatRuntimeScope();
+  const { pin, online, machineRests, computerGone } = useChatRuntimeScope();
   const paneScope = useChatPaneScope();
   const ownProof = paneScope?.kind === "bot" ? paneScope.proof ?? null : undefined;
   if (
-    !canCopyFile()
+    computerGone
+    || machineRests
+    || !online
+    || !canCopyFile()
     || !artifact.uri
     || externalArtifactUrl(artifact.uri)
     || isBrokenArtifact(artifact)

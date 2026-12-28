@@ -511,11 +511,15 @@ function CloudLaneStatusMenu({
     onDeletingRunnerChange(true);
     const hold = holdCloudLanePendingPower(computer.instanceId, "stopping");
     try {
-      const result = await callCloudMachineAction({
-        instanceId: computer.instanceId,
-        action: "delete",
-        machineKey: box?.machineKey ?? computer.machineKey,
-      });
+      const ask = { instanceId: computer.instanceId, action: "delete" as const, machineKey: box?.machineKey ?? computer.machineKey };
+      let result = await callCloudMachineAction(ask);
+      if (result && !result.ok && result.notSaved && await confirmDialog({
+        title: `${BRAND.NAME} couldn't save a copy of ${targetPhrase}`,
+        message: `${result.message} If you delete it now, work that isn't on GitHub is gone.`,
+        confirmLabel: "Delete without a copy",
+        destructive: true,
+        size: "sm",
+      })) result = await callCloudMachineAction({ ...ask, withoutCopy: true });
       if (result?.ok) {
         hold?.answered();
         forgetCloudLaneComputer(computer.instanceId, box?.machineKey ?? computer.machineKey);

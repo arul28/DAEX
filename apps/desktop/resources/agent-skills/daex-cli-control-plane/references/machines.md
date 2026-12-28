@@ -9,8 +9,7 @@ your uncommitted changes applied. Nothing is installed for you; install deps
 there yourself when a command needs them, and they stay for the next run.
 
 ```bash
-git push                                          # your commit must be on origin
-daex shell start --machine "Windows PC" --wait -- npm test   # streams output, exits with its code
+daex shell start --machine "Windows PC" --wait -- npm test   # unpushed commits + dirty diff sync automatically (<= 16 MiB)
 daex terminal list --machine "Windows PC" --text   # this chat's shells there
 daex shell clean --machine "Windows PC"            # delete your code there when done
 daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat you started left there
@@ -53,8 +52,11 @@ daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat 
   a file as base64 or `echo` inside shell commands: that takes several shells
   per file. A pushed file that git does not track stays through the next sync;
   one that overwrites a tracked file counts as an edit made there.
-- Uncommitted changes over 16 MiB do not sync. Commit and push them, or carry
-  them over by hand, each command there with `--code as-is`: check that the copy
+- Unpushed commits and uncommitted changes share a 16 MiB raw cap when syncing
+  to another of your own computers (push first if over 16 MiB, in a shallow clone,
+  with submodules/LFS, or when targeting `--machine cloud`). Over 16 MiB of
+  uncommitted changes do not sync: commit and push them, or carry them over by hand,
+  each command there with `--code as-is`: check that the copy
   is on your commit (`git rev-parse HEAD`; `git checkout <sha>` if not, after
   saving work done there), tar the changed files here, `daex files push` the
   bundle, unpack it (`tar -xzf <bundle>`), and delete there what

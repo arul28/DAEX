@@ -1,4 +1,7 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { readDeleteLaneTarget } from "../../../../desktop/src/shared/laneDeleteFollow";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
 import { spawnTakeoverMark, unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
@@ -232,7 +235,7 @@ import type {
   CreatePrFromLaneArgs,
   CreateGitHubPrStackArgs,
   DeleteLaneArgs,
-  DeletedLaneSnapshot,
+  DeleteLaneResult,
   DeletePrArgs,
   GetDiffChangesArgs,
   GetFileDiffArgs,
@@ -695,6 +698,7 @@ export function commandErrorResult(commandId: string, error: unknown): SyncComma
   if (error instanceof SyncRemoteCommandResultTooLargeError) {
     return { commandId, ok: false, error: error.details };
   }
+  reportBrainFailure("command", error);
   const rawCode = error instanceof Error ? (error as { code?: unknown }).code : null;
   const directCode = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : null;
   return {
@@ -2433,11 +2437,13 @@ function parseArchiveLaneArgs(value: Record<string, unknown>, action: string): A
 
 function parseDeleteLaneArgs(value: Record<string, unknown>): DeleteLaneArgs {
   return {
-    laneId: requireString(value.laneId, "lanes.delete requires laneId."),
+    ...readDeleteLaneTarget(value),
     deleteBranch: asOptionalBoolean(value.deleteBranch),
     deleteRemoteBranch: asOptionalBoolean(value.deleteRemoteBranch),
     ...(asTrimmedString(value.remoteName) ? { remoteName: asTrimmedString(value.remoteName)! } : {}),
     force: asOptionalBoolean(value.force),
+    ...(value.keepChats === true ? { keepChats: true } : {}),
+    ...(value.onlyIfArchived === true ? { onlyIfArchived: true } : {}),
   };
 }
 
@@ -2853,6 +2859,14 @@ function projectChatLineage(
 ) {
   return {
     ...session,
+    // A watch survives a restart. A job or usage limit can outlast the watch.
+    ...(session.status === "running" || session.status === "detached" ? {
+      ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
+      ...(chat.activeBackgroundTaskCount ? { activeBackgroundTaskCount: chat.activeBackgroundTaskCount } : {}),
+      ...(chat.backgroundWork ? { backgroundWork: chat.backgroundWork } : {}),
+      ...(chat.backgroundWorkSince ? { backgroundWorkSince: chat.backgroundWorkSince } : {}),
+      ...(chat.usageLimitResume ? { usageLimitResume: chat.usageLimitResume } : {}),
+    } : {}),
     ...(chat.orchestrationParentSessionId
       ? { orchestrationParentSessionId: chat.orchestrationParentSessionId }
       : {}),
@@ -4284,7 +4298,7 @@ function resolveLaneWorktreePathForSync(args: SyncRemoteCommandServiceArgs, lane
 async function deleteLaneWithRuntimeCleanup(
   args: SyncRemoteCommandServiceArgs,
   payload: Record<string, unknown>,
-): Promise<{ ok: true; savedWork: DeletedLaneSnapshot | null }> {
+): Promise<{ ok: true } & DeleteLaneResult> {
   const deleteArgs = parseDeleteLaneArgs(payload);
   const teardownEnv = await buildLaneEnvTeardown(
     {
@@ -4295,13 +4309,13 @@ async function deleteLaneWithRuntimeCleanup(
       logger: args.logger,
     },
     deleteArgs.laneId,
-    { includeArchived: true },
+    { includeArchived: true, skipReconciliation: deleteArgs.expectedSessionIds !== undefined },
   );
 
   const result = await args.laneService.delete(deleteArgs, { teardownEnv });
   args.portAllocationService?.release(deleteArgs.laneId);
   // The phone offers to restore what the delete kept.
-  return { ok: true, savedWork: result.savedWork ?? null };
+  return { ok: true, ...result, savedWork: result.savedWork ?? null };
 }
 
 /**
@@ -4861,6 +4875,8 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("lanes.listDeleted", { viewerAllowed: true }, async () => args.laneService.listDeletedLanes());
   register("lanes.restoreDeleted", { viewerAllowed: true }, async (payload) =>
     args.laneService.restoreDeletedLane({ id: requireString(payload.id, "lanes.restoreDeleted requires id.") }));
+  register("lanes.deleteGithubBranch", { viewerAllowed: true }, async (payload) =>
+    args.laneService.deleteGithubBranch({ branchRef: requireString(payload.branchRef, "lanes.deleteGithubBranch requires branchRef.") }));
   register("lanes.removeDeleted", { viewerAllowed: true }, async (payload) =>
     args.laneService.removeDeletedLane({ id: requireString(payload.id, "lanes.removeDeleted requires id.") }));
   // A stop is only worth anything now, so neither is queued.
@@ -5428,6 +5444,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       : await resolveTrackedCliUserMcp({
         provider,
         cwd: resolveLaneWorktreePathForSync(args, parsed.laneId),
+        projectRoot: args.projectRoot,
+        primaryRoot: () => args.laneService?.getPrimaryLane?.()?.worktreePath,
         instance: resolvedInstance,
         presetEnv: remotePreset?.env ?? null,
       });
@@ -6083,6 +6101,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
       laneService: args.laneService,
       ptyService: args.ptyService,
+      projectRoot: args.projectRoot ?? null,
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService
@@ -6111,14 +6130,20 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.listSessions", { viewerAllowed: true }, async (payload) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const parsed = parseAgentChatListArgs(payload);
-    return agentChatService.listSessions(parsed.laneId, {
+    const summaries = await agentChatService.listSessions(parsed.laneId, {
       includeAutomation: parsed.includeAutomation,
       includeArchived: parsed.includeArchived,
       includeIdentity: parsed.includeIdentity,
     });
+    return summaries.map((summary) => ({ ...summary, ...spawnTakeoverMark(summary) }));
   });
-  register("chat.getSummary", { viewerAllowed: true }, async (payload) =>
-    requireService(args.agentChatService, "Agent chat service not available.").getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId));
+  // A peer says whether a person took it out (`spawnTakeoverMark`): a phone
+  // leaves the peer of a computer that does not say a row of its own.
+  register("chat.getSummary", { viewerAllowed: true }, async (payload) => {
+    const summary = await requireService(args.agentChatService, "Agent chat service not available.")
+      .getSessionSummary(parseAgentChatGetSummaryArgs(payload).sessionId);
+    return summary && { ...summary, ...spawnTakeoverMark(summary) };
+  });
   register("chat.createEventWait", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const chat = requireService(args.agentChatService, "Agent chat service not available.");
     return chat.createEventWait(createEventWaitSchema.parse(payload));
@@ -6189,6 +6214,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").cancelScheduledWork({
       sessionId: requireString(payload.sessionId, "chat.cancelScheduledWork requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.cancelScheduledWork requires scheduleId."),
+      ifUnchanged: readScheduledWorkIdentity(payload.ifUnchanged),
     }));
   // Owner-only: unlike cancelling a row, resuming now spends a provider turn.
   register("chat.resumeUsageLimitNow", { viewerAllowed: false, queueable: false }, async (payload) =>

@@ -2791,22 +2791,25 @@ describe("local runtime connection pool", () => {
   // A stand-in for a brain on the runtime endpoint. It answers `runtime/info`
   // with its own pid, as the real brain does, and prints one line per request,
   // so a test waits on what the pool actually sent. `mode` decides what it does
-  // with `shutdown`; a `version` (and `role`) makes it answer the
-  // `ade/initialize` handshake as a brain of that version.
+  // with `shutdown`; every connection must initialize, even without a version.
   const BRAIN_STUB_SOURCE = String.raw`
 const net = require("node:net");
 const [endpoint, mode, version, role] = process.argv.slice(2);
 const reply = (socket, id, result) => socket.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
 net.createServer((socket) => {
   let pending = "";
+  let initialized = false;
   socket.on("data", (chunk) => {
     pending += chunk.toString("utf8");
     for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
       const message = JSON.parse(pending.slice(0, end));
       pending = pending.slice(end + 1);
-      if (message.method === "ade/initialize" && version) {
+      if (message.method === "ade/initialize") {
+        initialized = true;
         process.stdout.write("initialize\n");
         reply(socket, message.id, { runtimeInfo: { version, pid: process.pid, defaultRole: role ?? "cto", buildHash: null } });
+      } else if (!initialized) {
+        socket.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32600, message: "Initialize first" } }) + "\n");
       } else if (message.method === "runtime/info") {
         process.stdout.write("runtime-info\n");
         reply(socket, message.id, { pid: process.pid });

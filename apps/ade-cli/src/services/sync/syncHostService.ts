@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
 import type { ChatThreadComment } from "../../../../desktop/src/shared/threadComments";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
@@ -1392,9 +1393,12 @@ export function copyCommandDescriptors() {
   }));
 }
 
+/** Internal only. Client catalogs and broadcasts always include icons. */
+export type SyncProjectCatalogListOptions = { includeIcons?: boolean };
+
 export type SyncProjectCatalogProvider = {
   copyCommand?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
-  listProjects: () => Promise<SyncProjectCatalogPayload>;
+  listProjects: (options?: SyncProjectCatalogListOptions) => Promise<SyncProjectCatalogPayload>;
   prepareProjectConnection: (args: SyncProjectSwitchRequestPayload) => Promise<SyncProjectSwitchResultPayload>;
   completeProjectConnection?: (
     args: SyncProjectSwitchRequestPayload,
@@ -5257,7 +5261,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   const refreshLanDiscoveryProjects = (port: number, projectCatalog?: SyncProjectCatalogPayload): void => {
     if ((!args.projectCatalogProvider && !projectCatalog) || bonjourProjectRefreshInFlight) return;
     bonjourProjectRefreshInFlight = true;
-    void Promise.resolve(projectCatalog ?? buildProjectCatalogPayload())
+    // Bonjour publishes IDs, names and count. Never scan icon directories for TXT records.
+    void Promise.resolve(projectCatalog ?? buildProjectCatalogPayload({ includeIcons: false }))
       .then((catalog) => {
         const projectIds = uniqueStrings(catalog.projects
           .map((project) => project.id)
@@ -6344,11 +6349,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     });
   }
 
-  async function buildProjectCatalogPayload(): Promise<SyncProjectCatalogPayload> {
+  async function buildProjectCatalogPayload(options?: SyncProjectCatalogListOptions): Promise<SyncProjectCatalogPayload> {
     if (!args.projectCatalogProvider) {
       return { projects: [] };
     }
     try {
+      if (options) return await args.projectCatalogProvider.listProjects(options);
       return await args.projectCatalogProvider.listProjects();
     } catch (error) {
       args.logger.warn("sync_host.project_catalog_failed", {
@@ -8216,6 +8222,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         result,
       });
     } catch (error) {
+      reportBrainFailure("file_request", error);
       respond({
         ok: false,
         action: payload.action,
@@ -8248,6 +8255,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       if (isSyncFileWriteRequest(payload)) args.onRemoteFileWrite?.();
       respond({ ok: true, action: payload.action, result: result as SyncFileResponsePayload["result"] });
     } catch (error) {
+      reportBrainFailure("file_request", error);
       respond({
         ok: false,
         action: payload.action,
@@ -10155,8 +10163,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         try {
           let appliedCount = 0;
           if (filtered.length > 0) {
-            const applyResult = args.db.sync.applyChanges(filtered);
-            appliedCount = applyResult.appliedCount;
+            try {
+              appliedCount = args.db.sync.applyChanges(filtered).appliedCount;
+            } catch (error) {
+              reportBrainFailure("host_apply", error);
+              throw error;
+            }
             peer.lastAppliedAt = nowIso();
             lastBroadcastAt = nowIso();
             args.onStateChanged?.();

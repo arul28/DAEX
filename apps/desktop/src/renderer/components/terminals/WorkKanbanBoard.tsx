@@ -35,6 +35,7 @@ import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { lanePrStateColor, lanePrStateLabel } from "../../lib/lanePrBadge";
 import { LaneIcon } from "../ui/vcsIcons";
 import { ToolLogo } from "./ToolLogos";
+import { isEffectiveLeadSession } from "../leads/leadApi";
 import { GRID_SESSION_DND_MIME } from "../../lib/workGrid";
 import {
   WORK_GROUP_SESSION_DND_MIME,
@@ -218,7 +219,7 @@ export function WorkKanbanBoard({
 
   const cleanMergedSessions = useMemo(() => {
     return allBoardSessions.filter((session) => {
-      if (session.settledAt) return false;
+      if (session.settledAt || isEffectiveLeadSession(session)) return false;
       return cardDataBySessionId.get(session.id)?.brief.followUp.kind === "clean_done";
     });
   }, [allBoardSessions, cardDataBySessionId]);
@@ -670,7 +671,7 @@ export function WorkKanbanBoard({
                 <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-2">
                   {col.sessions.length === 0 ? (
                     <p className="px-1.5 py-2 text-[11.5px] text-muted-fg/45">
-                      Drop a thread here
+                      Drop a chat here
                     </p>
                   ) : (
                     <div className="flex flex-col gap-2">
@@ -800,7 +801,7 @@ function BoardSessionCard({
   }, [brief, title]);
 
   const followUpKind = !session.settledAt ? brief?.followUp.kind ?? "none" : "none";
-  const canQuickSettle = Boolean(onQuickSettle && followUpKind === "clean_done");
+  const canQuickSettle = Boolean(onQuickSettle && followUpKind === "clean_done" && !isEffectiveLeadSession(session));
 
   const statusMeta = useMemo(() => {
     if (!showStatusInCard) return null;

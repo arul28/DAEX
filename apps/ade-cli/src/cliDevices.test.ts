@@ -3,7 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { parseCliArgs, runCli } from "./cli";
+import { formatAccountMachines, parseCliArgs, runCli } from "./cli";
 import { CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, cloudIphoneCommandRefusal, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
 import { localTestSocketPath } from "./test/localSocket";
 
@@ -481,5 +481,50 @@ describe("cross-machine read-only desktop capability discovery", () => {
 
     // `machines list --capabilities` rejects a machine selector like `machines list`.
     await expect(runCli(["--socket", brain.socketPath, "--project-root", dir, "machines", "list", "--capabilities", "Windows PC"])).rejects.toThrow(/does not accept a machine selector/i);
+
+    // M7 + M5: Human `daex machines list` renders `load` and `checks` columns when enriched, preserves
+    // `isThisMachine` ("here") and directory-object `cloud` ("ask (cloud)"), and keeps 5 columns otherwise.
+    const enrichedHuman = formatAccountMachines({
+      state: "ok",
+      machines: [
+        {
+          machineKey: "self-1",
+          name: "This Mac",
+          online: true,
+          isThisMachine: true,
+          loadStatus: "healthy",
+          loadSummary: "CPU 8%, 32 GB free",
+          checksAllowed: true,
+        },
+        {
+          machineKey: "studio-1",
+          name: "Mac Studio",
+          online: true,
+          loadStatus: "healthy",
+          loadSummary: "CPU 12%, 24 GB free",
+          checksAllowed: true,
+        },
+        {
+          machineKey: "cloud-1",
+          name: "Cloud Box",
+          online: true,
+          cloud: { state: "running", stateAt: Date.now() },
+          checksAllowed: false,
+        },
+      ],
+    });
+    expect(enrichedHuman).toContain("load");
+    expect(enrichedHuman).toContain("checks");
+    expect(enrichedHuman).toContain("healthy (CPU 12%, 24 GB free)");
+    expect(enrichedHuman).toContain("here");
+    expect(enrichedHuman).toContain("auto");
+    expect(enrichedHuman).toContain("ask (cloud)");
+    expect(enrichedHuman).not.toContain("ask (setting off)");
+
+    const legacyHuman = formatAccountMachines({
+      state: "ok",
+      machines: [{ machineKey: "studio-1", name: "Mac Studio", online: true }],
+    });
+    expect(legacyHuman).not.toContain("checks");
   });
 });

@@ -535,7 +535,7 @@ export function useTypeAheadRoundTripMs(targetId: string | null): number | null 
 }
 
 /** This computer's sync identity, read once per activation through the shared reader. */
-function useThisMachineIdentity(active: boolean): {
+export function useThisMachineIdentity(active: boolean): {
   deviceId: string | null;
   name: string | null;
   loaded: boolean;

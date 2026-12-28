@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Alarm, CheckCircle, CircleDashed, Plus, XCircle } from "@phosphor-icons/react";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import { leadLineAtRest } from "../../../shared/leadRestLine";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
@@ -27,11 +28,12 @@ function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
     return item.activeCrewCount > 0 ? `Needs you · ${item.activeCrewCount} still working` : "Needs you";
   }
   if (item.isLeadRunning) {
-    return item.activeCrewCount > 0 ? `Coordinating… · ${item.activeCrewCount} active` : "Coordinating…";
+    const activity = item.session.activityStatus?.value === "compacting" ? "Compacting…" : "Coordinating…";
+    return item.activeCrewCount > 0 ? `${activity} · ${item.activeCrewCount} active` : activity;
   }
   if (item.activeCrewCount > 0) return `Monitoring · ${item.activeCrewCount} active${prs}`;
   if (item.hasFailed) return "Attention needed · Failed";
-  if (item.isWaiting) return "Waiting";
+  if (item.isWaiting) return item.waitsFor ?? "Waiting";
   if (item.isDone) return `Done${prs}`;
   if (item.totalCrewCount > 0) {
     return `${item.totalCrewCount} ${item.totalCrewCount === 1 ? "thread" : "threads"} managed`;
@@ -138,8 +140,9 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
   const statusLine = item.machineName
     ? `${leadPreviewStatusLine(item)} · on ${item.machineName}`
     : leadPreviewStatusLine(item);
-  const note = item.session.statusNote?.trim() || null;
-  const description = note ? `${statusLine} — ${note}` : statusLine;
+  // A saved copy's line is one to show already (`savedChatSession`).
+  const note = item.isLeadRunning || item.session.cloudSavedCopy ? item.session.statusNote?.trim() || null : leadLineAtRest(item.session);
+  const description = note && !statusLine.startsWith(note) ? `${statusLine} — ${note}` : statusLine;
 
   return (
     <SmartTooltip

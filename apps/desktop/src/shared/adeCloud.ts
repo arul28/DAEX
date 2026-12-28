@@ -120,6 +120,7 @@ export type {
   CloudFreeModelsSeenRequest,
   CloudFreeModelsState,
   CloudFreeModelsThrottle,
+  CloudFreeModelsThrottleReason,
   CloudFreeModelsUsage,
 } from "../../../account-directory/src/cloud/contract";
 export { CLOUD_SPONSORED_MESSAGE_MAX_CHARS, CLOUD_SPONSORED_NEED_MAX_CHARS, isGravityUrl } from "../../../account-directory/src/cloud/contract";
@@ -251,7 +252,11 @@ export function isMachineLocalCloudSelfApprovedAction(domain: string, action: st
  * The sign-ins for cloud machines live in cloudSignIns.ts.
  */
 
-/** The own-provider card in Settings: layout only until a provider is wired to it. */
+/**
+ * The own-provider card in Settings: layout only until a provider is wired to
+ * it. Settings search and links leave it out: with this on, add its entry
+ * (`ade-cloud.own-provider`) to `settingsManifest.ts`.
+ */
 export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 
 /** What the person picks: a sandboxed box, or a full VM. */
@@ -517,7 +522,7 @@ export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: Cloud
  */
 export function cloudAndroidNeedsVmMessage(boxShape: CloudShape | null): string {
   return `${cloudAndroidNeedsVmCost(boxShape)} `
-    + `${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
+    + `One of your own computers may run it too. If none can, ${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
     + "This computer stays, and you can delete it later.";
 }
 
@@ -644,6 +649,11 @@ export function cloudStatusAwake(status: string): boolean {
 /** Whether it uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops. */
 export function cloudStatusCharged(status: string): boolean {
   return status === "running" || status === "restarting" || status === "updating";
+}
+
+/** A refused Sleep can return HTTP 200 with the computer's previous status. */
+export function cloudSleepAccepted(status: string): boolean {
+  return status === "sleeping" || status === "stopping" || status === "stopped";
 }
 
 /**
@@ -1241,7 +1251,7 @@ const FREE_GITHUB_STATES = new Set<string>(["ok", "no_github", "too_new", "used"
 export function cloudFreePlanGithubOf(value: unknown): CloudFreePlanGithub {
   const raw = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const state = typeof raw?.state === "string" && FREE_GITHUB_STATES.has(raw.state) ? raw.state as CloudFreePlanGithubState : "ok";
-  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null };
+  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: raw?.canUnlockWithCard === true, githubLogin: null, sentence: null };
   return {
     state,
     oldEnoughAt: typeof raw?.oldEnoughAt === "number" && Number.isFinite(raw.oldEnoughAt) ? raw.oldEnoughAt : null,
@@ -1536,6 +1546,10 @@ export type CloudMachineActionArgs = {
   keepChats?: boolean;
   /** For `delete`: go only while the computer still rests from this rest (`CloudLaneDeleteOptions.onlyIfRestedAt`). */
   onlyIfRestedAt?: number;
+  /** For `delete`: with no new copy of the lane's work (`CloudLaneDeleteOptions.withoutCopy`). */
+  withoutCopy?: boolean;
+  /** For `delete`: the end of a size change this app ran. The new computer has everything; the server checks that it is there. */
+  moved?: boolean;
 };
 
 export type CloudMachineActionResult = {
@@ -1550,6 +1564,8 @@ export type CloudMachineActionResult = {
   blocker: "rate_limited" | "out_of_hours" | "computer_limit" | "over_plan_limits" | null;
   /** With `computer_limit`: what the limit card shows (the server's `CloudComputerLimitDetail`). */
   computerLimit?: CloudComputerLimitDetail | null;
+  /** For `delete`: nothing was deleted, because the lane's work couldn't be saved. */
+  notSaved?: boolean;
   /** For `delete`: the box is gone but its account row could not be removed. */
   accountRowLeft?: boolean;
   /**

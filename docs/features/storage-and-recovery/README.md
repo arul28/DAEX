@@ -77,7 +77,11 @@ Brain resilience (`apps/ade-cli/src/services/runtime/`):
 
 Storage (`apps/desktop/src/main/services/storage/`):
 
-- `diskPressure.ts`, `volume.ts` — pressure monitor and volume reads.
+- `diskPressure.ts`, `volume.ts` — pressure monitor and volume reads. The
+  monitor grades each drive separately. The most severe reading supplies
+  the folder, free bytes and percentage, with the fewest bytes free breaking
+  ties. With multiple drives, Disk space identifies the affected folder and
+  separates its warning from computer-wide cleanup options.
 - `storageErrnoClassifier.ts`, `cloudPlaceholder.ts` — "this computer cannot
   read its own bytes".
 - `storageInsightsService.ts` — snapshots, cleanup plans, the storage doctor.
@@ -445,11 +449,21 @@ remote branches never deleted), `cleanBuildOutputAfterDays` (7).
 `coerceLaneCleanupConfig` maps old hour keys.
 
 The daemon scans about hourly while a rule needs it (`laneCleanupChecksOn`). It
-archives only a clean, finished, idle managed worktree lane with nothing running
+archives only a clean, finished, idle managed worktree lane with nothing running and no open Lead in it
 (`getAutoArchiveFacts`: nothing unpushed, and merged per PR record or an
 ancestor of its base with its own commits). Delete and free-up get the same
 checks; an open PR keeps a lane; the primary lane is never touched. Each lane's
 last result shows as "Last run".
+
+The lane service itself makes the open-Lead check of every automatic archive,
+free-up and delete, also an automation's `delete-lane` or `ade-action`
+(`automatic: true`, `lanes/openLeadGuard.ts`): with no await before the teardown
+starts, and again before each thing it removes. A Lead is open until it is
+archived, also when it ended. A person's own archive, free-up or delete skips it.
+A delete looks one last time inside the transaction that removes the rows. There,
+and before, a delete of an archived lane (a person's too) also stops when the lane
+or a Lead in it was restored since it started: the lane, its chats and its local
+branch stay.
 
 ### Archive & Reclaim removal
 

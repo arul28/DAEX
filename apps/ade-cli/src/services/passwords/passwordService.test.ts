@@ -1,9 +1,11 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CredentialStore } from "../credentials/credentialStore";
+import { PushRelayUnreachableError } from "../push/pushRelayClient";
 import type { PasswordRelayItem, PasswordRelayWrite } from "../push/pushRelayClient";
 import { createPasswordService, type PasswordsRelay } from "./passwordService";
 import { generateSitePassword } from "../../../../desktop/src/main/services/shared/generateSitePassword";
@@ -74,6 +76,27 @@ async function machine(relay: PasswordsRelay, deviceId: string) {
 }
 
 describe("password service", () => {
+  it("ignores offline retries and reports a sustained malformed background pull once, preserving foreground errors", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const { relay } = fakeRelay();
+        const service = await machine(relay, "device");
+        const pull = vi.spyOn(relay, "getPasswordItems").mockRejectedValue(new PushRelayUnreachableError("timeout"));
+        service.startPeriodicSync();
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
+        pull.mockRejectedValue(new PushRelayUnreachableError("invalid_response"));
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(issues).toEqual([]);
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+        expect(issues).toEqual([["brain", "passwords_sync", "pull_stalled_invalid_response"]]);
+        await expect(service.sync()).rejects.toMatchObject({ code: "invalid_response" });
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets a second machine use what the first saved, and never shows a value in a summary or on the relay", async () => {
     const { relay, rows } = fakeRelay();
     const mac = await machine(relay, "mac");

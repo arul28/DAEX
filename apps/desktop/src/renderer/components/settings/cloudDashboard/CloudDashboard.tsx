@@ -48,19 +48,18 @@ import { CloudAlwaysAllowCard } from "../CloudAlwaysAllowCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, decodeSettingsHash } from "../settingsHash";
 import { CloudLookInside } from "./CloudLookInside";
-import { CloudSky, useStillWhenHidden } from "./CloudSky";
+import { publicAssetUrl } from "../../../lib/publicAssetUrl";
 import { cloudPlanMomentWords, dismissCloudPlanMoment, useCloudPlanMomentState } from "./cloudPlanMoment";
 import { CloudFreeUpSpace } from "./CloudFreeUpSpace";
 import { CLOUD_EXTRA_ANCHOR, CloudPlans } from "./CloudPlans";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
 import { CloudIdleCleanupNotices } from "./CloudIdleCleanupNotice";
-import { CloudUseTable, revealCloudRow, type RowStatus } from "./CloudUseTable";
+import { CloudUseTable, DiskAllocation, revealCloudRow, type RowStatus } from "./CloudUseTable";
 import { laneGrowsDisk, laneMenuActions } from "./cloudRowActions";
 import { openCloudUse } from "./openCloudUse";
 import { useCloudUseGroups } from "./useCloudUsers";
 import { CloudSizes } from "./CloudSizes";
 import { CloudAdsBand } from "./CloudAdsBand";
-import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudSignIns } from "./CloudSignIns";
 import { AccountCode, CloudInviteCard } from "./CloudInvite";
 import { usePromoInView } from "../../../lib/promoInView";
@@ -325,6 +324,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   // The free plan's GitHub hold: the hero's line and the plan card's notice say it, with what to do.
   const accountBanner = cloudAccountBanner(account);
   const banner = accountBanner?.id === CLOUD_FREE_GITHUB_BANNER_ID || accountBanner?.id === CLOUD_FREE_REFUSED_BANNER_ID ? null : accountBanner;
+  const hidden = list.length - lanes.filter((lane) => lane.instanceId).length;
   const referral = cloudReferralOf(account);
   const unitWords = cloudUnitWords(account);
   // "You're on Plus", while this session shows it (cloudPlanMoment.ts).
@@ -340,6 +340,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   return (
     <div id={CLOUD_DASHBOARD_ID} className="adecd" aria-label={`${ADE_CLOUD_NAME} dashboard`}>
       <CloudHero
+        hidden={hidden}
         account={account}
         now={now}
         celebrating={moment != null}
@@ -360,14 +361,16 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
         </div>
       ) : null}
 
-      <section id="cloud-lanes" className="kit-card adecd-card" aria-label="Lanes and computers">
-        <header className="kit-card-head">
-          <Desktop size={14} />
-          Lanes and computers
-          {lanes.length > 0 ? (
-            <button type="button" className="ade-modern-btn" data-size="sm" style={{ marginLeft: "auto" }} onClick={() => setFreeing(true)}>Free up space</button>
-          ) : null}
-        </header>
+      <section id="cloud-lanes" className="kit-card adecd-card" aria-label={inside ? laneDisplayName(inside) : "Your cloud computers"}>
+        {!inside ? (
+          <header className="kit-card-head">
+            <Desktop size={14} />
+            Your cloud computers
+            {lanes.length > 0 ? (
+              <button type="button" className="ade-modern-btn" data-size="sm" style={{ marginLeft: "auto" }} onClick={() => setFreeing(true)}>Free up space</button>
+            ) : null}
+          </header>
+        ) : null}
         <div className="kit-card-body" data-flush="true">
           {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}
           {inside ? (
@@ -375,7 +378,10 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
               lane={inside}
               now={now}
               busy={busyKey === inside.key}
-              onBack={() => setInsideKey(null)}
+              onBack={() => {
+                setInsideKey(null);
+                requestAnimationFrame(() => revealCloudRow(inside.key));
+              }}
               onClear={() => void clearCaches(inside)}
               onGrowDisk={laneGrowsDisk(inside, laneJobRunning(inside)) ? () => setSizing({ lane: inside, mode: "disk" }) : null}
             />
@@ -385,7 +391,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
               groups={groups}
               now={now}
               computersUnread={computersUnread}
-              hidden={list.length - lanes.filter((lane) => lane.instanceId).length}
+              hidden={hidden}
               rowStatus={rowStatus}
               isBusy={(key) => busyKey === key}
               onOpen={(target) => void openCloudUse(target)}
@@ -422,8 +428,6 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
               }}
             />
           )}
-          {/* How a Mac works, once, under the table (until Got it). */}
-          {!inside ? <CloudMacExplainer account={account} hasMacLane={lanes.some((lane) => lane.isMac)} /> : null}
         </div>
       </section>
 
@@ -479,6 +483,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
  * only the account already in hand: no read, timer or call of its own.
  */
 function CloudHero({
+  hidden,
   account,
   now,
   celebrating,
@@ -486,6 +491,7 @@ function CloudHero({
   status,
   onUpdateCard,
 }: {
+  hidden: number;
   account: CloudAccountState;
   now: number;
   /** A plan just landed: the plan's name glows once. */
@@ -497,8 +503,6 @@ function CloudHero({
   /** Opens the billing portal, for a failed payment; null where there is none. */
   onUpdateCard: (() => void) | null;
 }) {
-  const heroRef = useRef<HTMLElement | null>(null);
-  useStillWhenHidden(heroRef);
   // A connect still opening GitHub: the link waits, so a second press can't race it.
   const githubStarting = useSyncExternalStore(subscribeGithubAccountApp, () => githubConnectInProgress()?.kind === "starting");
   const words = cloudUnitWords(account);
@@ -519,6 +523,7 @@ function CloudHero({
   const worth = heroCreditsWorth(account, words);
   const parts = heroBalanceParts(account);
   const computers = cloudAccountComputers(account);
+  const count = Math.max(0, computers.total - hidden);
   // The free plan refused (another account used a computer's free credits): the server's sentence, in a browser its own words.
   // On the free plan's rules only (`rules`, not the stored `plan`: a past-due paid plan is on them until it pays):
   // under paid rules the refusal no longer applies, and its sentence offers a smaller plan.
@@ -567,8 +572,8 @@ function CloudHero({
     ? `When credits run out, cloud computers pause until the plan renews on ${formatCloudDate(account.billing.periodEnd)}.`
     : `When credits run out, bigger computers pause until the plan renews on ${formatCloudDate(account.billing.periodEnd)}. Small keeps working.`;
   return (
-    <section ref={heroRef} className="adecd-citycard adecd-hero" aria-label={`${ADE_CLOUD_NAME}, ${planName(account)}`}>
-      <CloudSky />
+    <section className="adecd-citycard adecd-hero" aria-label={`${ADE_CLOUD_NAME}, ${planName(account)}`}>
+      <img className="adecd-wallpaper" src={publicAssetUrl("scenes/1920/twilight-sky.webp")} alt="" draggable={false} />
       <header className="adecd-hero-head">
         <CloudLogo size={22} glow />
         <span className="adecd-hero-brand">{ADE_CLOUD_NAME}</span>
@@ -584,8 +589,6 @@ function CloudHero({
             <b className="kit-num" data-face="ui">{words.num(noGithub ? waitingForGithub.leftMilli : hours.leftMilli)}</b>
             {/* Free hours held (GitHub rules, or another account used them here): the plan's own number, on hold, never "of 0". */}
             <span>{noGithub ? `free ${words.noun} with GitHub` : held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
-            {/* The plan's lit windows, as art: the computers' count lives in the card under it. */}
-            <ComputerWindows total={computers.total} limit={computers.limit} awake={account.computers.awake} />
           </div>
           {/* No GitHub yet: the free credits aren't on, so no bar or legend under them; the number above is what connecting turns on. */}
           {noGithub ? null : (
@@ -623,7 +626,23 @@ function CloudHero({
               ) : null}
             </li>
           </ul>
-          {freeModelsUsage ? <FreeModelsDayBar usage={freeModelsUsage} title={`${BRAND.NAME} Free Models`} /> : null}
+          {freeModelsUsage ? (
+            <FreeModelsDayBar
+              usage={freeModelsUsage}
+              title={`${BRAND.NAME} Free Models`}
+              hasNoBarModels={(account.freeModels?.noBarModelIds?.length ?? 0) > 0}
+            />
+          ) : null}
+        </div>
+        <div className="adecd-hero-part adecd-capacity">
+          <div>
+            <span className="adecd-label">Cloud computers in use</span>
+            <div className="adecu-count">
+              <b>{computers.limit > 0 ? `${count} of ${computers.limit}` : count}</b>
+              <ComputerWindows total={count} limit={computers.limit} awake={Math.min(count, account.computers.awake)} />
+            </div>
+          </div>
+          <DiskAllocation account={account} />
         </div>
       </div>
       <CloudAdsBand account={account} />

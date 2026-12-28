@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../shared/desktopOperationFailure";
 import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
@@ -1658,6 +1659,34 @@ export function createAutoUpdateService({
       && (kind === "insufficient_space" || kind === "disk_full" || kind === "quota" || kind === "permission" || kind === "installer");
   }
 
+  // Only classify failures for reporting. The updater still owns recovery and UI state.
+  function expectedUpdateExit(message: string): boolean {
+    return /cancel|abort|declin|user denied|not authori[sz]ed|offline|network|net::err_|fetch failed|econn|enotfound|etimedout|enospc|edquot|disk full|no space left/i.test(message);
+  }
+
+  function updateProgress() {
+    return {
+      last_step: snapshot.status === "installing" ? "prepared"
+        : snapshot.status === "ready" ? "downloaded"
+        : snapshot.status === "downloading" ? "available" : "unknown",
+      retry: staleHandoffRecoveryInProgress || (snapshot.status === "installing" && staleHandoffRecoveriesThisInstall > 0)
+        ? "stale_archive_retry" : "initial",
+    } as const;
+  }
+
+  function reportUpdateError(message: string, kind: AutoUpdateErrorKind, phase: AutoUpdatePhase): void {
+    if (expectedUpdateExit(message) || backgroundInstallInProgress) return;
+    // The UI classifier also matches "sha" inside unrelated words like "shared".
+    if (kind === "verification" && !/\bsha(?:256|512)?\b|checksum|verif|corrupt/i.test(message)) return;
+    if (kind === "signature" || kind === "verification") {
+      reportDesktopFailure(["verification", kind], updateProgress());
+    } else if (kind === "permission" && phase === "download") {
+      reportDesktopFailure(["download", "permission"], updateProgress());
+    } else if (kind === "installer") {
+      reportDesktopFailure(["install", "installer"], updateProgress());
+    }
+  }
+
   function setErrorSnapshot(args: {
     error: unknown;
     fallbackPhase: AutoUpdatePhase;
@@ -1676,6 +1705,7 @@ export function createAutoUpdateService({
       ? { kind: args.kind, phase: args.fallbackPhase }
       : classifyUpdateError(args.error, args.fallbackPhase);
     const message = args.message ?? formatErrorMessage(args.error);
+    reportUpdateError(message, classified.kind, classified.phase);
     const preservesDownload = args.preservesDownload
       ?? shouldPreserveDownloadedUpdate(classified.kind, classified.phase);
     let capacity = args.capacity;
@@ -2038,10 +2068,8 @@ export function createAutoUpdateService({
       return;
     }
     const classified = classifyUpdateError(err, currentPhase);
-    logger.warn("autoUpdate.error", {
-      message,
-      kind: classified.kind,
-      phase: classified.phase,
+    const logFailure = (outcome: string) => logger.warn("autoUpdate.error", {
+      message, kind: classified.kind, phase: classified.phase, operation: currentPhase, outcome, ...updateProgress(),
     });
     // Restore's downloadUpdate() catch / update-downloaded is the source of
     // truth. A leftover native error is often not stale-shaped (checksum,
@@ -2050,6 +2078,7 @@ export function createAutoUpdateService({
     // downloadUpdate can emit before restorePromise is assigned, because the
     // async IIFE runs until its first await.
     if (archiveRestoreInProgress) {
+      logFailure("ignored_restore");
       logger.warn("autoUpdate.error_ignored_during_archive_restore", {
         message,
         kind: classified.kind,
@@ -2059,40 +2088,46 @@ export function createAutoUpdateService({
     }
     ignoredDownloadVersion = null;
     if (trackFeed.isMissingFeed(err, currentPhase)) {
+      logFailure("missing_feed");
       logger.info("autoUpdate.beta_feed_missing", { message });
       if (snapshot.status === "checking") patchSnapshot(preservedOrIdlePatch("idle"));
       return;
     }
-    if (staleHandoffRecoveryInProgress && isStaleHandoffError(err)) return;
+    if (staleHandoffRecoveryInProgress && isStaleHandoffError(err)) return logFailure("retry_pending");
     // A Chromium net failure of the feed request belongs to runUpdateCheck: it
     // may still recover and retry, so nothing is surfaced from here. Its catch
     // applies the same ordering as below if the check really failed.
-    if (currentPhase === "check" && isChromiumNetError(err)) return;
+    if (currentPhase === "check" && isChromiumNetError(err)) return logFailure("check_pending");
     // The pre-install refresh is tested first. It can piggyback on a periodic
     // check that is already in flight, which leaves `readyCheckInProgress` set
     // too. Recording the failure is what aborts the install; swallowing it here
     // would let the install proceed on an unverified staged version.
     if (readyRefreshInProgress) {
+      logFailure("refresh_failed");
       readyRefreshFailure.current = {
         error: err,
         phase: snapshot.status === "downloading" ? "download" : "verification",
       };
       return;
     }
-    if (preserveStagedUpdateOnCheckFailure(err)) return;
+    if (preserveStagedUpdateOnCheckFailure(err)) return logFailure("preserved_ready");
     if (snapshot.status === "installing") {
       if (
         isStaleHandoffError(err)
         && staleHandoffRecoveriesThisInstall < 1
       ) {
+        logFailure("retry_stale_archive");
         staleHandoffRecoveriesThisInstall += 1;
         staleHandoffRecoveryInProgress = true;
         void recoverStaleInstallHandoff();
         return;
       }
+      logFailure("handoff_aborted");
+      reportUpdateError(message, classified.kind, classified.phase);
       void abortInstall("handoff_failed", installReadySnapshot ?? snapshot);
       return;
     }
+    logFailure("terminal_error");
     const preservedUpdate = preservedUpdateForRetryError(err);
     setErrorSnapshot({
       error: err,
@@ -2845,6 +2880,11 @@ export function createAutoUpdateService({
     const refreshFailure = readReadyRefreshFailure();
     if (refreshFailure) {
       const failureMessage = formatErrorMessage(refreshFailure.error);
+      // A revoked or paused rollout is a policy decision, even if its reason names a bad signature.
+      if (!classifyTrafficCopFeedError(refreshFailure.error)) {
+        const classified = classifyUpdateError(refreshFailure.error, refreshFailure.phase);
+        reportUpdateError(failureMessage, classified.kind, classified.phase);
+      }
       logger.warn("autoUpdate.refresh_ready_before_install_failed", {
         version: readyVersion,
         message: failureMessage,
@@ -4229,6 +4269,7 @@ export function createAutoUpdateService({
           prepareWatchdogMs,
         );
         if (!prepareResult.completed) {
+          reportDesktopFailure(["handoff", "prepare_failed"], updateProgress());
           return await abortInstall("prepare_timeout", installReadySnapshot);
         }
         resumedChats = Array.isArray(prepareResult.value) ? prepareResult.value : [];
@@ -4247,6 +4288,7 @@ export function createAutoUpdateService({
           return false;
         }
         const message = formatErrorMessage(error);
+        if (!expectedUpdateExit(message)) reportDesktopFailure(["handoff", "prepare_failed"], updateProgress());
         logger.warn("autoUpdate.prepare_quit_and_install_failed", {
           version: installVersion,
           message,
@@ -4408,6 +4450,10 @@ export function createAutoUpdateService({
         return true;
       } catch (error) {
         const message = formatErrorMessage(error);
+        // A .deb failure can be a refused polkit prompt.
+        if (!updater.installDebInBackground && !expectedUpdateExit(message)) {
+          reportDesktopFailure(["handoff", "handoff_failed"], updateProgress());
+        }
         logger.warn("autoUpdate.quit_and_install_failed", {
           version: snapshot.version ?? installVersion,
           message,

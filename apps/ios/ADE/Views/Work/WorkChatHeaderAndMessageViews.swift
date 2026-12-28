@@ -54,6 +54,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   var sideChatStatus: String? = nil
   /// The chat is a Lead: its items say so.
   var isLead: Bool = false
+  /// Where the chat is: what Delete is about, so the menu follows a change of it.
+  var place: SyncPlace? = nil
   /// The chat's computer takes voice calls, and calls are on for this account.
   var offersCall: Bool = false
 }
@@ -1109,9 +1111,9 @@ struct WorkChatMessageBubble: View, Equatable {
 func workChipNavigationURL(_ chip: WorkChip) -> URL? {
   switch chip.origin {
   case .link(let link):
-    // A setting or a desktop page is changed in ADE on a computer; the pill
-    // names where, and a tap here would have nowhere to land.
-    if link.kind == .setting || link.kind == .place { return nil }
+    // A desktop page the phone has no page for: the pill names where. A
+    // setting opens Settings, which says so when the phone does not have it.
+    if link.kind == .place { return nil }
     return URL(string: link.url)
   case .model, .permission:
     // A model or permission chip names a setting, not a place.
@@ -3413,7 +3415,7 @@ func workAdeMessageReasonLabel(_ reason: String) -> String {
   switch reason {
   case "interrupted_turn_recovery": return "Resuming your last request after a restart"
   case "stall_nudge": return "Asked for a status check"
-  case "continuity_recovery": return "Rebuilt this chat's thread from \(Brand.name) history"
+  case "continuity_recovery": return "Rebuilt this chat from \(Brand.name) history"
   case "plan_followup": return "Sent your plan decision"
   case "background_work_ended": return "A background job it was waiting on finished"
   case "background_work_lost": return "Background work it was waiting on was lost"
@@ -3647,14 +3649,15 @@ func workLeadStatusLine(
   guard isLeadRunning || !crew.isEmpty else { return nil }
   let step = isLeadRunning ? step : nil
   if let step, !workLeadVagueSteps.contains(step) { return step }
-  if let note = workLeadUsableNote(statusNote) { return note }
-  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  // The Lead's note tells of its own turn: while only the crew works, it is from before.
+  if isLeadRunning, let note = workLeadUsableNote(statusNote) { return note }
+  if crew.count > 1 { return "Working on \(crew.count) chats" }
   if let only = crew.first {
     if let note = workLeadUsableNote(only.childStatusNote) { return note }
     let title = workSubagentMeaningfulName(only)
       .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
     let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
-    if name.isEmpty { return "Working on 1 thread" }
+    if name.isEmpty { return "Working on 1 chat" }
     // A subagent's name says what it does; a thread's title only names it.
     return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
   }
@@ -3671,6 +3674,10 @@ struct WorkLeadWorkingFooter: View {
   let status: String
   /// How many threads need the person; `status` names the first.
   let waitingCount: Int
+  /// What that first thread asks, in its agent's words.
+  var asks: String? = nil
+  /// Neither the Lead nor its crew works: `status` says what it waits for.
+  var atRest = false
   let hint: String
   var onOpen: (() -> Void)? = nil
 
@@ -3684,8 +3691,8 @@ struct WorkLeadWorkingFooter: View {
 
   private var line: String { needsYou ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
-  private var spoken: String { needsYou ? "\(status) \(ask)" : line }
+  private var ask: String { waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you" }
+  private var spoken: String { needsYou ? "\(status) \(ask)\(asks.map { ": \($0)" } ?? "")" : line }
   /// Large text puts what asks the person on its own line, so it always fits.
   private var textLayout: AnyLayout {
     dynamicTypeSize.isAccessibilitySize
@@ -3701,21 +3708,29 @@ struct WorkLeadWorkingFooter: View {
         LeadAvatarView(
           lead: lead,
           seed: seed,
-          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : atRest ? LeadAvatarAppearance(state: .waiting) : .working,
           size: 30
         )
-        textLayout {
-          Text(line)
-            .truncationMode(.tail)
-            .contentTransition(.opacity)
-            // The phone has no tooltip, so large text gets a second line.
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-            .multilineTextAlignment(.leading)
-          if needsYou {
-            // Never clipped: it is what asks the person to act.
-            Text(ask)
-              .foregroundStyle(ADEColor.activityText(for: .amber))
-              .fixedSize()
+        VStack(alignment: .leading, spacing: 1) {
+          textLayout {
+            Text(line)
+              .truncationMode(.tail)
+              .contentTransition(.opacity)
+              // The phone has no tooltip, so large text gets a second line.
+              .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+              .multilineTextAlignment(.leading)
+            if needsYou {
+              // Never clipped: it is what asks the person to act.
+              Text(ask)
+                .foregroundStyle(ADEColor.activityText(for: .amber))
+                .fixedSize()
+            }
+          }
+          if needsYou, let asks {
+            Text(asks)
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
           }
         }
         .font(.footnote.weight(.medium))
@@ -3724,7 +3739,7 @@ struct WorkLeadWorkingFooter: View {
       .padding(.leading, 4)
       .padding(.trailing, 14)
       .padding(.vertical, 3)
-      .workChatGlass(in: Capsule(style: .continuous))
+      .workChatGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
       .frame(minHeight: 44)
       .contentShape(Rectangle())

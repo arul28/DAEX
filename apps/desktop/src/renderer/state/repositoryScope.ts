@@ -104,15 +104,22 @@ function useBindingMachineKey(binding: OpenProjectBinding | null): string | null
   return binding?.kind === "local" ? thisMachineKey : targetKey;
 }
 
+/**
+ * The address of a binding's repository. The origin memory fills from the
+ * recents after the tab opens; a local binding has no origin of its own, so
+ * this follows the memory. Only a change to this binding's origin renders the
+ * caller again.
+ */
+export function useBindingOriginUrl(binding: OpenProjectBinding | null): string | null {
+  const readOrigin = useCallback(() => originUrlForBinding(binding), [binding]);
+  return useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
+}
+
 /** The repository the window shows, held by identity so effects keyed on it do not restart. */
 export function useActiveRepositoryTab(): RepositoryTab | null {
   const binding = useAppStore((state) => state.projectBinding);
   const list = useAccountProjectList();
-  // The origin memory fills from the recents after the tab opens; a local
-  // binding has no origin of its own, so the tab follows the memory. Only a
-  // change to this binding's origin renders the caller again.
-  const readOrigin = useCallback(() => originUrlForBinding(binding), [binding]);
-  const originUrl = useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
+  const originUrl = useBindingOriginUrl(binding);
   const machineKey = useBindingMachineKey(binding);
   const tab = useMemo(
     () => repositoryTabForBinding(binding, list, originUrl, machineKey),

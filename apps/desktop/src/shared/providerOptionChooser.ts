@@ -10,8 +10,8 @@
  * - An explicit pick of an offered option wins, but a decline never selects an
  *   allow, and a reject pick sent beside an accept stays a reject: a
  *   contradictory answer fails closed.
- * - Otherwise `accept_for_session` prefers an "always" allow, `accept` a
- *   "once" allow, and `decline` a "once" reject.
+ * - Otherwise `accept_for_session` prefers an "always" allow, `accept` requires
+ *   a "once" allow, and `decline` prefers a "once" reject.
  * - With nothing that fits, the answer is null: the caller cancels or denies.
  *   Never a silent approve.
  *
@@ -68,17 +68,18 @@ export function decisionForOptionKind(kind: ProviderOptionKind): AgentChatApprov
 }
 
 /**
- * Every value an answer could be naming an option with, in reading order: the
- * typed text (a CLI `--option`), then each answer value. A typed note that is
- * not an option id is simply not a pick.
+ * Approval chips and CLI `--option` travel in the original answers. A note
+ * cannot grant permission, even when it names an offered option. Keep a
+ * typed refusal from older clients that send it only in responseText.
+ * Pass the offered options when reading a response that includes text.
  */
 export function pickedOptionCandidates(response: {
   answers?: Readonly<Record<string, string | readonly string[]>> | null;
   responseText?: string | null;
-}): string[] {
+}, options: readonly ProviderOption[] = []): string[] {
   const out: string[] = [];
   const text = typeof response.responseText === "string" ? response.responseText.trim() : "";
-  if (text) out.push(text);
+  if (text && options.some((option) => option.id === text && !isAllowOptionKind(option.kind))) out.push(text);
   for (const value of Object.values(response.answers ?? {})) {
     for (const entry of Array.isArray(value) ? value : [value]) {
       if (typeof entry === "string" && entry.trim()) out.push(entry.trim());
@@ -112,12 +113,19 @@ export function chooseProviderOption<T extends ProviderOption>(
   // chip is a refusal, never an allow.
   const pickedReject = pickedOptions.find((option) => !isAllowOptionKind(option.kind));
   if (pickedReject) return pickedReject;
-  if (allowing && pickedOptions.length) return pickedOptions[0]!;
+  if (allowing && pickedOptions.length) {
+    // A one-use pick wins in either order. Two different remembered scopes
+    // (for example, Copilot's exact site and its parent) need a fresh choice.
+    const once = pickedOptions.find((option) => option.kind === "allow_once");
+    if (once) return once;
+    const first = pickedOptions[0]!;
+    return pickedOptions.every((option) => option.id === first.id) ? first : null;
+  }
   if (resolved === "accept_for_session") {
     return firstOfKind(options, "allow_always") ?? firstOfKind(options, "allow_once") ?? null;
   }
   if (resolved === "accept") {
-    return firstOfKind(options, "allow_once") ?? firstOfKind(options, "allow_always") ?? null;
+    return firstOfKind(options, "allow_once") ?? null;
   }
   return firstOfKind(options, "reject_once") ?? firstOfKind(options, "reject_always") ?? null;
 }

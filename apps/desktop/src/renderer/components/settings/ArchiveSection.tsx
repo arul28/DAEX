@@ -21,11 +21,17 @@ import "./primitives/settingsModern.css";
 import "./machineSettings.css";
 import { groupByMachine } from "../../state/repositoryScope";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useWithCloudCopy } from "../../state/cloudCopyRead";
 import { useEveryCopyRead } from "../../state/everyCopyRead";
+import { archivedCloudLaneTarget, readArchivedCloudLanes, restoreArchivedCloudLanes } from "./cloudLaneLists";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
 import { NoProjectCopyNotice } from "./ProjectComputersNotice";
 import { borrowedLead } from "../cloudLane/borrowedLead";
+import { originUrlForBinding } from "../lanes/laneMachines";
+import { openLaneDelete } from "../lanes/laneDelete/LaneDeleteDialog";
+import type { LaneDeleteTarget } from "../lanes/laneDelete/laneDeletePlan";
 import { borrowedRunnersWarningForLanesAndChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 
 /**
@@ -167,7 +173,8 @@ function ArchiveRow({
   busy: boolean;
   onToggle: () => void;
   onRestore: () => void;
-  onFreeUp: () => void;
+  /** Null for a DAEX Cloud lane: DAEX frees its space by itself. */
+  onFreeUp: (() => void) | null;
   onDelete: () => void;
 }) {
   const { bytes: storageBytes } = useStorageBytes();
@@ -202,7 +209,7 @@ function ArchiveRow({
           <IconAction label="Restore" onClick={onRestore} disabled={busy}>
             <ArrowCounterClockwise size={14} />
           </IconAction>
-          {item.kind === "lane" && !freed ? (
+          {item.kind === "lane" && !freed && onFreeUp ? (
             <IconAction label="Free up space" onClick={onFreeUp} disabled={busy}>
               <Broom size={14} />
             </IconAction>
@@ -233,31 +240,6 @@ function GroupHeader({ title, items, action }: { title: string; items: ArchivedI
 }
 
 
-/**
- * A lane delete can take a couple of minutes (worktree removal, services
- * teardown) and one request has a 15-minute budget, so lanes go at most
- * `LANES_PER_DELETE` to a request. Chats and shells are quick and go together.
- */
-const LANES_PER_DELETE = 5;
-
-async function deleteInBatches(
-  refs: ArchiveItemRef[],
-  pin: OpenProjectBinding,
-  force = false,
-): Promise<ArchiveActionResult> {
-  const lanes = refs.filter((ref) => ref.kind === "lane");
-  const batches = [refs.filter((ref) => ref.kind !== "lane")];
-  for (let i = 0; i < lanes.length; i += LANES_PER_DELETE) batches.push(lanes.slice(i, i + LANES_PER_DELETE));
-  const total: ArchiveActionResult = { done: [], failed: [] };
-  for (const items of batches) {
-    if (items.length === 0) continue;
-    const result = await window.ade.archive.delete({ items, ...(force ? { force: true } : {}) }, pin);
-    total.done.push(...result.done);
-    total.failed.push(...result.failed);
-  }
-  return total;
-}
-
 /** One archived thing, and the machine it is archived on. */
 type Row = {
   key: string;
@@ -275,8 +257,23 @@ async function readArchive(pin: OpenProjectBinding, timed: <R>(call: Promise<R>)
   return { items: result.items, staleAfterDays: result.staleAfterDays ?? null };
 }
 
+const readCloudArchive = async (origin: string): Promise<MachineArchive> => ({ items: await readArchivedCloudLanes(origin), staleAfterDays: null });
+
 function rowKey(pin: OpenProjectBinding, ref: ArchiveItemRef): string {
   return `${pin.key}\n${refKey(ref)}`;
+}
+
+function archivedLaneTarget({ key, pin, machineName, item }: Row): LaneDeleteTarget {
+  if (isAdeCloudBinding(pin)) return archivedCloudLaneTarget(item, key, originUrlForBinding(pin));
+  return {
+    key,
+    laneId: item.id,
+    laneName: item.title,
+    branchRef: item.branchRef ?? null,
+    place: { kind: "local", pin, archived: true },
+    machineName,
+    usedBy: null,
+  };
 }
 
 /** An archive action's answer from several machines: each item keeps the machine (`pinKey`) it is on. */
@@ -284,11 +281,6 @@ type MachinesResult = {
   done: Array<ArchiveItemRef & { pinKey: string }>;
   failed: Array<ArchiveActionResult["failed"][number] & { pinKey: string }>;
 };
-
-/** The key of an item on its machine: two machines can hold the same id. */
-function pinnedKey(item: ArchiveItemRef & { pinKey: string }): string {
-  return `${item.pinKey}\n${refKey(item)}`;
-}
 
 /** Runs one archive action on each machine its rows are on, and adds the answers up. */
 async function onEachMachine(
@@ -325,7 +317,9 @@ async function onEachMachine(
  * space and Delete go there, and a selection that spans machines is split.
  */
 export function ArchiveSection() {
-  const { machines, noCopy, reload } = useEveryCopyRead(readArchive, ARCHIVE_READ_TIMEOUT_MS);
+  const copies = useEveryCopyRead(readArchive, ARCHIVE_READ_TIMEOUT_MS);
+  const { machines, cloud, reload } = useWithCloudCopy(copies, readCloudArchive);
+  const noCopy = copies.noCopy && !cloud?.value?.items.length;
   const [filter, setFilter] = React.useState<KindFilter>("all");
   const [query, setQuery] = React.useState("");
   const [selected, setSelected] = React.useState<Set<string>>(() => new Set());
@@ -420,7 +414,7 @@ export function ArchiveSection() {
     if (targets.length === 0) return;
     setBusy(true);
     try {
-      report("Restored", await onEachMachine(targets, (pin, refs) => window.ade.archive.restore({ items: refs }, pin)));
+      report("Restored", await onEachMachine(targets, (pin, refs) => (isAdeCloudBinding(pin) ? restoreArchivedCloudLanes(refs) : window.ade.archive.restore({ items: refs }, pin))));
     } finally {
       setBusy(false);
       reloadRows(targets);
@@ -429,13 +423,10 @@ export function ArchiveSection() {
 
   const remove = React.useCallback(async (targets: Row[]) => {
     if (targets.length === 0) return;
-    const refs = targets.map((row) => toRef(row.item));
-    const hasLane = refs.some((ref) => ref.kind === "lane");
-    const laneIds = targets.filter((row) => row.item.kind === "lane").map((row) => row.item.id);
-    const laneIdSet = new Set(laneIds);
-    const chatIds = targets
-      .filter((row) => row.item.kind !== "lane" && (!row.item.laneId || !laneIdSet.has(row.item.laneId)))
-      .map((row) => row.item.id);
+    const laneRows = targets.filter((row) => row.item.kind === "lane");
+    const others = targets.filter((row) => row.item.kind !== "lane");
+    const laneIds = new Set(laneRows.map((row) => row.item.id));
+    const chatIds = others.filter((row) => !row.item.laneId || !laneIds.has(row.item.laneId)).map((row) => row.item.id);
     const extraSessions = rows
       .filter((row) => row.item.kind !== "lane")
       .map(({ item }) => ({
@@ -443,51 +434,29 @@ export function ArchiveSection() {
         laneId: item.laneId,
         ...(item.parentChatId ? { orchestrationParentSessionId: item.parentChatId, spawnKind: "subagent" as const } : {}),
       }));
-    if (!(await readBorrowersOnce(...targets.map((row) => row.pin)))) return;
-    const runnerWarning = borrowedRunnersWarningForLanesAndChats(laneIds, chatIds, extraSessions);
-    const baseMessage = hasLane
-      ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
-      : "Gone for good — transcripts too. Any subagents are deleted too.";
-    const ok = await confirmDialog({
-      title: `Delete ${describeRefs(refs)}?`,
-      message: borrowedLead(runnerWarning, baseMessage),
-      confirmLabel: "Delete",
-      destructive: true,
-    });
-    if (!ok) return;
+    if (!(await readBorrowersOnce(...targets.map((row) => row.pin).filter((pin) => !isAdeCloudBinding(pin))))) return;
+    const borrowedWarning = borrowedRunnersWarningForLanesAndChats([...laneIds], chatIds, extraSessions);
+    const otherRefs = others.map((row) => toRef(row.item));
     setBusy(true);
     try {
-      let result = await onEachMachine(targets, (pin, items) => deleteInBatches(items, pin));
-      // A lane with unsaved work (uncommitted files, or submodule commits no
-      // remote has) is refused unless forced. Ask once, by name, instead of
-      // silently discarding someone's unfinished work. Match the refusal's
-      // own advice, not "could not verify whether…", which `force` would not
-      // get past either.
-      const dirtyLanes = result.failed.filter(
-        (item) => item.kind === "lane" && /enable force delete/i.test(item.error),
-      );
-      const dirtyKeys = new Set(dirtyLanes.map(pinnedKey));
-      const dirtyRows = targets.filter((row) => dirtyKeys.has(pinnedKey({ ...toRef(row.item), pinKey: row.pin.key })));
-      if (dirtyRows.length > 0) {
-        const names = dirtyRows.map((row) => row.item.title).join(", ");
-        const force = await confirmDialog({
-          title: `${names} has unsaved work`,
-          // A submodule commit lives in the lane's folder, not on the branch.
-          message: dirtyLanes.every((item) => /^Lane has uncommitted changes\./i.test(item.error))
-            ? "Deleting loses it. Commits on the lane's branch stay."
-            : "Deleting also removes files and commits that exist only in this lane's folders.",
-          confirmLabel: "Delete anyway",
-          destructive: true,
+      let goneWithLanes: ReadonlySet<string> = new Set();
+      if (laneRows.length) {
+        // Lanes get the same window as anywhere else; it reports them itself.
+        const outcomes = await openLaneDelete({
+          targets: laneRows.map(archivedLaneTarget),
+          borrowedWarning,
+          ...(otherRefs.length ? { note: `Also deletes ${describeRefs(otherRefs)} for good, with their subagents.` } : {}),
         });
-        if (force) {
-          const retry = await onEachMachine(dirtyRows, (pin, items) => deleteInBatches(items, pin, true));
-          result = {
-            done: [...result.done, ...retry.done],
-            failed: [...result.failed.filter((item) => !dirtyKeys.has(pinnedKey(item))), ...retry.failed],
-          };
-        }
-      }
-      report("Deleted", result);
+        if (!outcomes) return;
+        goneWithLanes = new Set(outcomes.flatMap((outcome) => (outcome.deleted ? [outcome.pick.target.laneId] : [])));
+      } else if (!await confirmDialog({
+        title: `Delete ${describeRefs(otherRefs)}?`,
+        message: borrowedLead(borrowedWarning, "Gone for good — transcripts too. Any subagents are deleted too."),
+        confirmLabel: "Delete",
+        destructive: true,
+      })) return;
+      const left = others.filter((row) => !row.item.laneId || !goneWithLanes.has(row.item.laneId));
+      if (left.length) report("Deleted", await onEachMachine(left, (pin, items) => window.ade.archive.delete({ items }, pin)));
     } finally {
       setBusy(false);
       reloadRows(targets);
@@ -518,7 +487,7 @@ export function ArchiveSection() {
         busy={busy}
         onToggle={() => toggle(row.key)}
         onRestore={() => void restore([row])}
-        onFreeUp={() => void reclaim.open(row.item.id, row.pin)}
+        onFreeUp={isAdeCloudBinding(row.pin) ? null : () => void reclaim.open(row.item.id, row.pin)}
         onDelete={() => void remove([row])}
       />
     ));

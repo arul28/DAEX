@@ -5,8 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
 import {
   configureExternalChatStore,
+  rememberChildWakeToken,
+  rememberExternalChat,
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
+import { mirroredChildCardItemId } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { ChatMoveInFlightError, MovedAwayChatError } from "../../../../desktop/src/shared/crossMachineMoveLock";
@@ -27,6 +30,7 @@ function fakeRuntime(ids: string[], deliver: (w: { parentSessionId: string }) =>
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
     noteForwardUndelivered: vi.fn(),
+    startupReportStands: vi.fn((_child: { childSessionId: string }) => true),
     receiveExternalChildPendingInput: vi.fn(),
     respondToInput: vi.fn(async () => undefined),
   };
@@ -118,6 +122,7 @@ function createBrain(options: {
   isOpenBlocked?: (projectId: string) => boolean;
   scopeGet?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }>;
   scopeGetIfBooted?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }> | null;
+  deliverRemoteCard?: CrossScopeChatsDeps["deliverRemoteCard"];
   logger?: CrossScopeChatsDeps["logger"];
   now?: () => number;
 }) {
@@ -135,7 +140,7 @@ function createBrain(options: {
     personalChatScope: options.personalChatScope ?? null,
     botsScope: null,
     deliverRemote: null,
-    deliverRemoteCard: null,
+    deliverRemoteCard: options.deliverRemoteCard ?? null,
     callRemote: null,
     cancelCloudLaunch: null,
     ...(options.logger ? { logger: options.logger } : {}),
@@ -572,5 +577,100 @@ describe("a terminal watch on another machine", () => {
     fs.rmSync(lock);
     service.stop();
     expect(watching({ stateDir }).watches("scout-1")).toBe(1);
+  });
+});
+
+describe("a card passed on by a chat whose project closed since", () => {
+  const passedId = mirroredChildCardItemId("child-local", "item-1");
+  const ended = { kind: "resolved" as const, parentSessionId: "middle", childSessionId: "child-local", childItemId: "item-1", resolution: "accepted" as const };
+  const passedOn = (lead: string) => ({ ...localCard(lead, passedId), childSessionId: "middle" });
+
+  it("closes with the question at a Lead in another project, and only there", async () => {
+    const lead = fakeRuntime(["lead"]);
+    const { service } = createBrain({
+      projects: [{ projectId: "proj-a", rootPath: "/projects/a" }, { projectId: "proj-b", rootPath: "/projects/b" }],
+      scopeGetIfBooted: (projectId) => (projectId === "proj-a" ? Promise.resolve({ runtime: lead.runtime }) : null),
+    });
+    for (const [id, projectId] of [["lead", "proj-a"], ["middle", "proj-b"]] as const) {
+      rememberExternalChat(id, { scope: { kind: "project", projectId }, machineKey: null, machineName: null, permissionLevel: null });
+    }
+    const { router } = service;
+    router.mirrorChildPendingInput?.(localCard("middle", "item-1"));
+    router.mirrorChildPendingInput?.(passedOn("lead"));
+    router.mirrorChildPendingInput?.(localCard("lead", "item-own"));
+    router.mirrorChildPendingInput?.(ended);
+    expect(router.externalChildCardParentIds?.()).toEqual(["lead"]);
+    expect(router.collectExternalChildPendingInputs?.("lead").map((card) => card.childItemId)).toEqual(["item-own"]);
+    await vi.waitFor(() => expect(lead.chats.receiveExternalChildPendingInput).toHaveBeenCalledWith(
+      { ...ended, parentSessionId: "lead", childSessionId: "middle", childItemId: passedId },
+    ));
+    service.stop();
+  });
+
+  it("closes with the question at a Lead on another computer", async () => {
+    const deliverRemoteCard = vi.fn(async () => "delivered" as const);
+    const { service } = createBrain({
+      projects: [{ projectId: "proj-b", rootPath: "/projects/b" }],
+      deliverRemoteCard,
+    });
+    rememberExternalChat("middle", { scope: { kind: "project", projectId: "proj-b" }, machineKey: null, machineName: null, permissionLevel: null });
+    rememberExternalChat("remote:device-a:lead", { scope: null, machineKey: "mk-lead", machineName: "Mac", permissionLevel: null });
+    rememberChildWakeToken("middle", "tok-middle");
+    service.router.mirrorChildPendingInput?.(localCard("middle", "item-1"));
+    service.router.mirrorChildPendingInput?.(passedOn("remote:device-a:lead"));
+    service.router.mirrorChildPendingInput?.(ended);
+    await vi.waitFor(() => expect(deliverRemoteCard).toHaveBeenLastCalledWith("mk-lead", expect.objectContaining({
+      parentChatSessionId: "lead",
+      card: expect.objectContaining({ kind: "resolved", childSessionId: "middle", childItemId: passedId, resolution: "accepted" }),
+    })));
+    service.stop();
+  });
+
+  it("keeps a startup stop for a parent elsewhere until it lands, and wakes for it only while the child's stop stands", async () => {
+    const stop = (childSessionId: string): ExternalParentWake => {
+      const base = localWake("lead", "turn-1");
+      return {
+        ...base, childSessionId, resultStatus: "stopped", routeQuietly: true, startupReport: true,
+        spawnCompletion: { ...base.spawnCompletion, childSessionId, status: "stopped", restartCut: true },
+      };
+    };
+    let answer = "pending";
+    const sent: ExternalParentWake[] = [];
+    const lead = fakeRuntime(["lead"], async (got) => { sent.push(got as ExternalParentWake); return answer; });
+    const project = fakeRuntime(["cut", "at-work"]);
+    const boot = vi.fn(async () => ({ runtime: project.runtime }));
+    const brain = (projectOpen: boolean, stateDir?: string) => createBrain({
+      stateDir,
+      projects: [{ projectId: "project-b", rootPath: "/projects/b" }],
+      personalChatScope: { runtimeForDelivery: async () => lead.runtime, peekRuntime: () => Promise.resolve(lead.runtime) } as never,
+      scopeGet: boot,
+      scopeGetIfBooted: () => (projectOpen ? Promise.resolve({ runtime: project.runtime }) : null),
+    });
+    const first = brain(true);
+    rememberExternalChat("lead", { scope: { kind: "personal" }, machineKey: null, machineName: null, permissionLevel: null });
+    for (const child of ["cut", "at-work", "deleted"]) first.service.router.route(stop(child));
+    await first.service.pump();
+    expect(sent.length).toBeGreaterThan(0);
+
+    // The brain restarts and the child's project is not open: nobody can say, so nothing is sent.
+    sent.length = 0;
+    const closed = brain(false, first.stateDir);
+    closed.advance(31_000);
+    await closed.service.pump();
+    expect(sent).toEqual([]);
+    expect(boot).not.toHaveBeenCalled();
+
+    // Open again: one child worked meanwhile, and one is deleted. Only their cards close.
+    answer = "delivered";
+    project.chats.startupReportStands.mockImplementation(({ childSessionId }) => childSessionId === "cut");
+    const open = brain(true, first.stateDir);
+    open.advance(10 * 60_000);
+    await open.service.pump();
+    expect(Object.fromEntries(sent.map((got) => [got.childSessionId, [got.startupReport, got.routeQuietly, got.spawnCompletion.restartCut]]))).toEqual({
+      cut: [true, true, true], "at-work": [undefined, true, true], deleted: [undefined, true, true],
+    });
+    open.advance(60 * 60_000);
+    await open.service.pump();
+    expect(sent).toHaveLength(3);
   });
 });

@@ -1,4 +1,5 @@
 import { currentRepositoryAddressHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
@@ -127,6 +128,7 @@ export function registerCloudLaneLaunchIpc(args: {
   // else the tab's stamped origin, this computer's copy (the file, then git
   // itself), or the machine that holds the copy (`resolveProjectRepoOrigin`).
   const readOrigin = async (request: Partial<CloudLaneLaunchCallRequest>): Promise<ProjectRepoOrigin> => {
+    markCloudLanePhase("resolve_origin");
     const source = isRecord(request.source) ? request.source : null;
     const carried = isRecord(request.args) && isRecord(request.args.cloud) && typeof request.args.cloud.originUrl === "string"
       ? request.args.cloud.originUrl.trim() || null
@@ -154,6 +156,7 @@ export function registerCloudLaneLaunchIpc(args: {
     launchId: string,
     attachments: AgentChatFileRef[] | undefined,
   ): Promise<Record<string, string>> => {
+    markCloudLanePhase("copy_files");
     const source = isRecord(request.source) && isRecord(request.source.remote) ? request.source.remote : null;
     const targetId = typeof source?.targetId === "string" ? source.targetId : null;
     const projectId = typeof source?.projectId === "string" ? source.projectId : null;
@@ -253,7 +256,10 @@ export function registerCloudLaneLaunchIpc(args: {
         const launchId = requireLaunchId(launchArgs?.launchId);
         // A second Send while the first still copies: one start, one set of copies.
         const already = starting.get(launchId);
-        if (already) return await already;
+        if (already) {
+          markCloudLanePhase("pending_start");
+          return await already;
+        }
         const run = startLaunch(request, launchArgs, launchId);
         starting.set(launchId, run);
         try {
@@ -280,9 +286,13 @@ export function registerCloudLaneLaunchIpc(args: {
         const launchId = launchIdOf(request.args);
         // A start still copying its files: a Cancel pressed meanwhile waits for it, then cancels the launch it made.
         const pending = launchId && !service.owns(launchId) ? starting.get(launchId.trim().toLowerCase()) : undefined;
-        if (pending) await pending.catch(() => undefined);
+        if (pending) {
+          markCloudLanePhase("pending_start");
+          await pending.catch(() => undefined);
+        }
         const host = !launchId ? null : service.owns(launchId) ? service : found.owns(launchId) ? found : null;
         if (!launchId || !host) return { owned: false };
+        markCloudLanePhase(host === found ? "found_launch" : "dispatch");
         const idArgs = request.args as ChatLaunchIdArgs;
         switch (request.method) {
           case "get":
@@ -298,6 +308,7 @@ export function registerCloudLaneLaunchIpc(args: {
             const normalizedLaunchId = requireLaunchId(launchId);
             const localCopies = await copyFilesFromSource(request, normalizedLaunchId, queued.attachments);
             try {
+              markCloudLanePhase(host === found ? "found_launch" : "dispatch");
               return { owned: true, result: await host.queueMessage(queued, localCopies) };
             } catch (error) {
               await Promise.all(Object.values(localCopies).map((copyPath) =>

@@ -6,6 +6,12 @@ icon: "comments"
 
 A chat is a conversation with one coding agent. You describe a task, and the agent reads your code, edits files and runs commands. Every step shows in the chat, so you can check it before you trust it.
 
+## Coordinate work with a Lead
+
+Choose **Lead** when you start a chat in Work. Give the Lead a goal, such as reviewing a change on two computers. It can assign tasks to helpers and bring their questions back to you. Open **Managing** in Chat Actions to see who is working on what.
+
+A Lead stays in the **Leads** section between tasks. Archive it to put it away. If you choose **Delete Lead**, review the listed lanes and chats first. A lane can also contain chats that belong to someone else's task. Check which ones will go before you confirm.
+
 ## Start a chat
 
 1. Open a project and go to **Work**, or use the prompt box on Home.
@@ -19,6 +25,8 @@ Above the prompt box in **Work**, the switch offers **Chat** and **CLI**. **CLI*
 ## Choose the agent and model
 
 The model name under the prompt box opens the picker. Pick a model for the task: a fast one for a small fix, a stronger one for a hard change. The control next to it sets how much the model thinks. You can switch models in the middle of a chat. See [Pick an agent](/agents/pick-an-agent).
+
+If the computer running your chat rejects a setting in DAEX Web, the picker returns to its previous value and your draft stays in the prompt box. Check the setting before sending again.
 
 ## Decide what the agent can do alone
 
@@ -40,7 +48,7 @@ A shell command in a reply has a **Run** button. DAEX first shows the exact comm
 
 ## Keep a long chat on track
 
-Once a chat has started, the ring by the send button shows how much of the model's memory the chat uses. Select it to see the numbers. **Compact now** shrinks older messages into a summary, and the chat keeps going. Your visible chat does not change. If an agent loses the thread, start a new chat in the same lane and paste a short summary.
+Once a chat has started, the ring by the send button shows how much of the model's memory the chat uses. Select it to see the numbers. **Compact now** shrinks older messages into a summary, and the chat keeps going. Your visible chat does not change. If an agent loses track, start a new chat in the same lane and paste a short summary.
 
 ## Hand work to other agents
 

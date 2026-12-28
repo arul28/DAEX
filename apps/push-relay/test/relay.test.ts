@@ -1,6 +1,10 @@
+import * as Sentry from "@sentry/cloudflare";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { reportRelayFailure, sentryOptions } from "../src/sentry";
+import { handleAccountVaultRoute } from "../src/accountVault";
 import { handleRequest, resetSpendGuardsForTests, signPushRelayRequest, type PushRelayEnv } from "../src/relay";
-import { resetApnsJwtCache } from "../src/apns";
+import { resetApnsJwtCache, sendApnsPush } from "../src/apns";
+import { deliverAccountLiveActivity } from "../src/liveActivity";
 import { sqliteD1 } from "./sqliteD1";
 
 type MachineRow = { machine_key: string; secret: string; created_at: string; last_seen_at: string };
@@ -51,6 +55,47 @@ class RelayD1 {
   get rateCounters(): ReadonlyMap<string, RateCounter> {
     return new Map(this.data.stored<RateCounter & { bucket: string }>("rate_counters").map(({ bucket, ...counter }) => [bucket, counter]));
   }
+}
+
+// A real Worker SDK client with an in-memory transport. Both the request and the
+// outbound breadcrumb carry synthetic markers that must never reach an issue.
+async function relayEvents(work: () => Promise<void>, environment = "production") {
+  const events: Sentry.Event[] = [];
+  let attachments = 0;
+  const pending: Promise<unknown>[] = [];
+  const options: Sentry.CloudflareOptions = {
+    ...sentryOptions({ SENTRY_ENVIRONMENT: environment, SENTRY_RELEASE: "fixture", SENTRY_DSN: "https://test@ingest.invalid/1" }),
+    cacheClient: false,
+    transport: () => ({
+      send: async ([, items]) => {
+        for (const [header, body] of items) {
+          if (header.type === "event") events.push(body as Sentry.Event);
+          if (header.type === "attachment") attachments++;
+        }
+        return { statusCode: 200 };
+      },
+      flush: async () => true,
+    }),
+  };
+  const worker = Sentry.withSentry(() => options, {
+    async fetch(_request: Request, _env: unknown, _ctx: ExecutionContext) {
+      const scope = Sentry.getCurrentScope();
+      scope.setUser({ id: "private-user" });
+      scope.setTag("worker", "private-worker");
+      scope.setExtra("detail", "private-extra");
+      scope.setContext("fixture", { source: "private-context" });
+      scope.addAttachment({ filename: "private-file", data: "private-bytes" });
+      Sentry.addBreadcrumb({ category: "fetch", data: { url: "https://example.test/private-device" } });
+      await work();
+      return new Response("ok");
+    },
+  });
+  const ctx = { waitUntil: (promise: Promise<unknown>) => void pending.push(promise), passThroughOnException() {}, props: {} };
+  await (await worker.fetch(new Request("https://relay.test/directory/accounts/private-account"), {}, ctx as ExecutionContext)).text();
+  for (const task of pending) await task;
+  expect(attachments).toBe(0);
+  expect(JSON.stringify(events)).not.toMatch(/:repeat|private-|user_fixture|abababababababab/);
+  return events;
 }
 
 const MACHINE_KEY = "a".repeat(32);
@@ -242,6 +287,7 @@ describe("push relay", () => {
     ["PUT", "/attention/account/devices/abc", 403],
     ["POST", "/attention/account/notify", 403],
     ["DELETE", "/attention/account/settings", 403],
+    ["PUT", "/attention/account/settings/mcp", 403],
     ["OPTIONS:GET", "/attention/account/vault", 403],
     ["OPTIONS:POST", "/attention/account/passwords/key", 403],
     ["OPTIONS:PUT", "/attention/account/snapshot", 405],
@@ -280,6 +326,129 @@ describe("push relay", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("reports the daily latch once across concurrent requests, excluding passive probes and local throttles", async () => {
+    const env = { ...makeEnv(db, undefined), DAILY_REQUEST_BUDGET: "2", IP_RATE_LIMIT_PER_MIN: "1" };
+    const events = await relayEvents(async () => {
+      const ping = () => handleRequest(new Request("https://push.example/unknown"), env);
+      expect((await handleRequest(new Request("https://push.example/health"), env)).status).toBe(200);
+      expect((await ping()).status).toBe(404);
+      expect((await ping()).headers.get("retry-after")).toBe("60");
+      // Another isolate has already reserved past the cap before this one latches.
+      await db.prepare("update rate_counters set count = 100 where bucket like 'budget:%'").run();
+      resetSpendGuardsForTests();
+      const blocked = await Promise.all([ping(), ping(), ping()]);
+      expect(blocked.map((r) => [r.status, r.headers.get("retry-after")])).toEqual(Array(3).fill([429, "3600"]));
+    });
+    expect(events).toMatchObject([{ fingerprint: ["push-relay", "daily_budget_exceeded"], tags: { outcome: "http_429", retry: "next_utc_day" } }]);
+  });
+
+  it("reports provider rejection behind HTTP 200 without reporting invalid devices, transient responses or each push", async () => {
+    const env = makeEnv(db, apnsKey);
+    await claimMachine(db, env);
+    const register = () => signedRequest({ method: "PUT", path: `/machines/${MACHINE_KEY}/devices/phone-1`,
+      body: { apnsToken: "ab".repeat(32), bundleId: "private-bundle", apsEnvironment: "production" } }).then((r) => handleRequest(r, env));
+    const publish = () => signedRequest({ method: "POST", path: `/machines/${MACHINE_KEY}/publish`,
+      body: { notifications: [{ title: "private-title" }] } }).then((r) => handleRequest(r, env));
+    const events = await relayEvents(async () => {
+      await register();
+      for (const [status, reason] of [[410, "Unregistered"], [500, "private-error"], [429, "TooManyRequests"], [403, "InvalidProviderToken"], [403, "InvalidProviderToken"]] as const) {
+        vi.stubGlobal("fetch", async () => Response.json({ reason }, { status }));
+        const response = await publish();
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ failed: 1 });
+        if (status === 410) await register();
+      }
+    });
+    expect(events).toMatchObject([{ fingerprint: ["push-relay", "apns_provider_rejected"],
+      tags: { operation: "legacy_publish", reason: "InvalidProviderToken", stage: "apns" } }]);
+  });
+
+  it("identifies silent Live Activity configuration loss and preserves the attention signing error", async () => {
+    const events = await relayEvents(async () => {
+      expect(await deliverAccountLiveActivity(makeEnv(db, undefined), "user_fixture")).toEqual({});
+      await expect(sendApnsPush({ keyPem: "private-invalid", teamId: "fixture", keyId: "fixture" }, {
+        operation: "attention_alert", environment: "production", pushType: "alert", topic: "private-topic",
+        priority: 10, deviceToken: "private-device", expiration: 0, payload: {},
+      })).rejects.toThrow();
+    });
+    expect(events.map((event) => [event.fingerprint?.[1], event.tags?.operation])).toEqual([
+      ["apns_not_configured", "live_activity"], ["apns_signing_failed", "attention_alert"],
+    ]);
+  });
+
+  it("keeps 503 and unreadable vault outcomes intact, including disabled or throwing telemetry", async () => {
+    const env = { ...makeEnv(db, undefined), VAULT_ENCRYPTION_KEY: "" };
+    const url = new URL("https://relay.test/attention/account/vault");
+    const vault = (method = "GET", body?: unknown) => handleAccountVaultRoute(
+      new Request(url, { method, body: JSON.stringify(body) }), env, url, "user_fixture", ["vault"]);
+    expect(await relayEvents(async () => { expect((await vault())?.status).toBe(503); }, "development")).toEqual([]);
+    const events = await relayEvents(async () => {
+      expect((await vault())?.status).toBe(503);
+      env.VAULT_ENCRYPTION_KEY = btoa("a".repeat(32));
+      expect((await vault("PUT", { items: [{ scope: "all", kind: "provider_key", key: "anthropic", value: "private-value" }], deviceId: "private-device" }))?.status).toBe(200);
+      env.VAULT_ENCRYPTION_KEY = btoa("b".repeat(32));
+      expect(await (await vault())?.json()).toMatchObject({ items: [{ value: null }] });
+      const denied = await handleRequest(new Request("https://relay.test/directory/accounts/private-account", { method: "DELETE" }), env);
+      expect(denied.status).toBe(503);
+      const capture = vi.spyOn(Sentry.getClient()!, "captureMessage").mockImplementationOnce(() => { throw new Error("fixture"); });
+      expect((await handleRequest(new Request(url), env)).status).toBe(503);
+      expect(capture).toHaveBeenCalledOnce();
+    });
+    expect(events.map((event) => event.fingerprint?.[1])).toEqual(["vault_not_configured", "vault_unreadable", "directory_auth_not_configured"]);
+  });
+
+  it("keeps consecutive admitted warnings across UTC days and hours on one SDK client", async () => {
+    const events = await relayEvents(async () => {
+      const hour = 3_600_000;
+      const day = 24 * hour;
+      const midnight = (Math.floor(Date.now() / day) + 3) * day;
+      const clock = vi.spyOn(Date, "now");
+      try {
+        for (const offset of [-2, -1, 0, 1, day]) {
+          clock.mockReturnValue(midnight + offset);
+          reportRelayFailure("daily_budget_exceeded", "daily_budget");
+        }
+        for (const offset of [0, hour - 1, hour, 2 * hour]) {
+          clock.mockReturnValue(midnight + day + offset);
+          reportRelayFailure("vault_not_configured", "vault_access");
+        }
+        expect(Sentry.getCurrentScope().getScopeData().attachments).toHaveLength(1);
+      } finally { clock.mockRestore(); }
+    });
+    const daily = "daily_budget_exceeded";
+    const hourly = "vault_not_configured";
+    expect(events.map(event => event.fingerprint?.[1])).toEqual([daily, daily, daily, hourly, hourly, hourly]);
+    for (const event of events) {
+      const code = event.fingerprint![1];
+      expect(event).toMatchObject({
+        message: `push_relay.${code}`, level: "warning", platform: "javascript", fingerprint: ["push-relay", code],
+        tags: { worker: "ade-push-relay", reason: code, retry: code === daily ? "next_utc_day" : "after_configuration" },
+      });
+    }
+  });
+
+  it("reports only sustained storage failures on a publish endpoint and preserves retry instructions", async () => {
+    const env = makeEnv(db, apnsKey);
+    const events = await relayEvents(async () => {
+      const start = Date.now();
+      const capture = vi.spyOn(Sentry.getClient()!, "captureMessage");
+      const clock = vi.spyOn(Date, "now");
+      db.prepare = () => { throw new Error("generating too much load on D1 private-detail"); };
+      try {
+        for (const offset of [0, 0, 0, 0, 0, 1, 2, 3, 4, 5]) {
+          clock.mockReturnValue(start + offset * 30_000);
+          const response = await handleRequest(new Request(`https://push.example/machines/${MACHINE_KEY}/attention`, { method: "POST" }), env);
+          expect(response.status).toBe(503);
+          expect(response.headers.has("retry-after")).toBe(true);
+          if (offset < 4) expect(capture).not.toHaveBeenCalled();
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    });
+    expect(events).toMatchObject([{ tags: { operation: "attention_publish", reason: "d1-account-overloaded", retry: "retry_after" } }]);
   });
 
   it("matches the cross-app golden signature vector (must equal ade-cli's)", async () => {

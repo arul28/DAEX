@@ -409,7 +409,8 @@ chats, and provider accounts omit individual cloud computers.
   (`POST /cloud/launches/:launch/messages`) and swaps to the chat once it runs.
 - **Saved chats** read from the account (`CloudServerClient.savedChats`, pages of
   200) and page older parts with `before`. A saved proof shows the picture the
-  computer saved (`savedChatProof`).
+  computer saved (`savedChatProof`). Those of a deleted cloud computer find their
+  project by address, on GitHub or DAEX-hosted (`accountProjectIdentities`).
 - **The queue.** A send with no live link goes to
   `POST /cloud/chats/:machine/:chat/messages` with `clientSendId` as the message
   id. A live send to a cloud chat waits 10 s for an answer, then the same id goes
@@ -425,7 +426,12 @@ chats, and provider accounts omit individual cloud computers.
   never a destination.
 - **CTO, Linear, Settings.** The CTO account copy (`GET /cloud/cto`); Linear via
   `POST /cloud/integrations/linear/query` (2 pages per load, more only to read
-  a longer list again; writes need a computer); Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
+  a longer list again; writes need a computer); Settings › Integrations shows the
+  open project's Linear and Jira the same way (`accountJiraStatus`), read-only.
+  With a computer online, `SettingsJiraConnectionPage` connects Jira through it
+  (`jira.connect`, `jira.disconnect`: live only, `controllerAllowed`). The Jira
+  projects of a repository are chosen on a computer;
+  Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
   `/cloud/limits` and `/cloud/sign-ins` (status only); Settings › Machines shows
   one DAEX Cloud row.
 - **Linear issue list** (`Views/Linear/LinearIssueListScreen.swift`,
@@ -780,8 +786,14 @@ tabs or a tab gets new content.
   `.ade`), also when one has it archived (`workKnownLaneIds`), is refused,
   unless the caller names the project or the id names it. A named copy is never
   changed for another one. Chat ids repeat in such a folder too: a Lead's
-  delete takes only the threads of its own copy (`workLeadThreads`), and a chat
-  asked for in one copy is there or nowhere (`fleetChatLocation`). A lane or
+  delete takes only the chats of its own copy (`workLeadThreads`), and a chat
+  asked for in one copy is there or nowhere (`fleetChatLocation`). Each menu,
+  sheet and question for a delete, an archive or a Lead change takes a
+  `SyncPlace` (computer and project) when it opens. `commandTarget(…, at:)`
+  compares it at each send: when the id leads somewhere else by then, nothing
+  is sent and the person reads why. The phone's own archive marks
+  (`WorkArchiveMark`) name the place too; a mark of an older version is the id
+  alone and counts for each copy. A lane or
   file that a launch reopens under the focused computer's name keeps that id
   until the computer says which copies it has (`ownLaneId`).
   Lists that show both copies (Lanes, Files, the PR links and lane picker) add
@@ -943,6 +955,48 @@ drift).
   (`Database.updateSessionSnoozeOverlay`), never a phase.
 - **Add each new `terminal_sessions` column to both** `DatabaseBootstrap.sql`
   and the `ensureColumn` migrations.
+- **A Lead never settles or snoozes.** The phone offers neither action for it
+  and ignores a settle or snooze that an older host sent (`snoozeState`,
+  `workIsActiveEffectiveLead`): only the archive takes a Lead off its shelf. At
+  rest its line follows `shared/leadRestLine.ts` (`workLeadLineAtRest`). A
+  settle or snooze that waits in the queue goes out only after the computer's
+  first list on that connection, and is dropped when the chat is a Lead by then.
+  It waits only for a computer that has a list to send (`features.roster`), and
+  for a minute at most.
+- **A Lead keeps its crew** at any depth, in any lane and on any computer
+  (`WorkSessionParents.crewLeadId`, the copy of `crewLeadIdOf`). A peer leaves
+  when the host says `reportingTakenOver: true`. A host that does not send the
+  field leaves its peers as rows of their own.
+- **One parent rule** (`WorkSessionParents`) for the Work list and Chat Info: a
+  parent is one chat of one project on one computer. When the listed chat with
+  that id is another copy's, or two projects on the named computer have the id,
+  the child keeps a row of its own. A Lead's delete plan follows the same rule
+  (`workLeadThreads`, `remoteParentIs`): a chat whose parent names a computer that the phone
+  does not know is never in it.
+- **Delete Lead is a sheet** (`WorkLeadDeleteSheet.swift`, state and commands in
+  `WorkLeadDeleteModel.swift`), the phone's `DeleteLeadDialog`: the groups
+  "Lead’s lane" and "Its agents’ lanes", one row for each lane with its icon,
+  its computer and every chat that goes, by name, and the lane choices of Manage
+  lane (`LaneDeleteChecklist`). The crew is every subagent at each depth; a
+  chat that the person took over, and what it started, is "Not from this Lead".
+  When the sheet opens it reads each copy of the repository on a computer that is
+  on, once, so settled and archived chats show too. The red button reads the
+  lanes that go once more: when a chat that would go was not on screen, or a
+  computer does not answer, nothing goes and the sheet says why. An earlier lane
+  can take minutes, so each lane's owner is asked again directly before that lane
+  goes (`leadOwnerAnswer`): a new chat, no answer or another computer keeps that
+  lane and the Lead. For a cloud lane the account answers first. One that sleeps
+  goes only as the same computer in the same rest, with no wake. Force goes only
+  to a lane whose check showed work that would be lost. A lane on a computer
+  that is off never goes, and one that comes back is not ticked. A press fixes
+  the ticks before anything is read again, so this try and a later one add
+  nothing. The one tick of a group changes only its lanes that can still go,
+  never a chat on the main checkout; its remote branch choice changes only the
+  ticked lanes whose computer found that branch. A computer that sleeps is not
+  woken for the list: the sheet shows the known chats. When the account says that
+  a selected lane's computer sleeps, the lane says that its delete also takes any
+  chats missing from the list. A computer that only gave no answer gets "Couldn’t
+  check for other chats".
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows
@@ -1111,7 +1165,8 @@ Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 List rows have render signatures. Detail is full-screen with collapsible
 sections and a full Git pane (`LaneDetailGitActionsPane`: commit, pull, push,
 stash, history, rebase/merge continue and abort). `LaneManageSheet` mirrors the
-desktop dialog. Archived also lists each live machine's recently deleted lanes
+desktop dialog. The lane menus of Lanes and Work share their questions and
+commands (`Views/Work/WorkMenuQuestions.swift`: emoji, branch name, copy, web). Archived also lists each live machine's recently deleted lanes
 (`LaneRecentlyDeleted.swift`). The lane snapshot must keep sending
 `adoptableAttached` (shipped builds decode it as a required `Bool`; see
 [Lanes › Gotchas](../lanes/README.md#gotchas-and-fragile-areas)). Lane detail
@@ -1205,6 +1260,9 @@ dropped in `WorkTimelineHelpers.swift`).
   it, `List` builds every element on every update to count its rows (1,000 chats
   to show 13). `ListCell` (`Views/Components/ListCell.swift`) is always one row.
   `LazyVStack` does not need it.
+- **One `adeContextMenu` for each `List` row.** A row with several targets (the
+  Leads shelf, the open-lane chips) opens the first menu in it, whichever target
+  the person pressed: give each target an `ADEMenu(content:label:primaryAction:)`.
 - **Every menu is an `ADEMenu`.** A screen also re-renders for its other stores
   (the machine fleet, the cloud stores), and each re-render rebuilt an open
   menu: it flickered and a scrolled one snapped to its top. `ADEMenu`,

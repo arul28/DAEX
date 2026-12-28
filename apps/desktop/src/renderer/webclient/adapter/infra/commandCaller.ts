@@ -1,4 +1,5 @@
 import type { SyncRemoteCommandDescriptor } from "../../../../shared/types/sync";
+import { reportPersistenceFailure } from "../../../lib/reportPersistenceFailure";
 import type { AdeSyncClient } from "../../sync";
 import { noteProjectHostUnavailable } from "../../sync/projectHostRecoveryStore";
 import { noteBootCriticalRead, waitForBootPriority } from "./bootPriority";
@@ -249,6 +250,11 @@ export class CommandCaller {
       // dispatch; this is the case where nothing is dispatched at all.)
       // An authoritative read does not degrade either: its fallback is not the host's answer.
       if (options.idempotent === false || options.authoritative) {
+        // The diff editor never retries. A populated catalog missing the
+        // action is ordinary version skew. An absent catalog lost the save.
+        if (options.idempotent === false && action === "files.writeTextAtomic" && !this.descriptorIndex.size) {
+          reportPersistenceFailure("web_diff_save", "missing_descriptor");
+        }
         throw new UnsupportedRemoteCommandError(action);
       }
       return await resolveOfflineAnswer();
@@ -260,6 +266,9 @@ export class CommandCaller {
       // Same rule as above: nothing was dispatched, so a mutation must reject
       // rather than resolve an answer the host never gave.
       if (options.authoritative || options.idempotent === false) {
+        if (options.idempotent === false && action === "files.writeTextAtomic") {
+          reportPersistenceFailure("web_diff_save", "missing_project");
+        }
         throw new Error(`Action '${action}' needs a project open on the connected ${BRAND.NAME} host.`);
       }
       return await resolveOfflineAnswer();

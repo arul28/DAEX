@@ -36,7 +36,16 @@ export const RELAY_OUTAGE_SAMPLE_ONE_IN = 4;
 /** Text the relay wrote: a close reason or an upgrade response body follows it. */
 const RELAY_WRITTEN_FAILURE = /^Relay control (closed|upgrade failed)\b/;
 
+export type RelayFailurePhase = "claim" | "create" | "dial" | "upgrade" | "socket" | "liveness" | "close";
+type DownFacts = {
+  phase?: RelayFailurePhase;
+  closeCode: number | null;
+  failure: string | null;
+  relayUrl: string | null;
+};
+
 export type RelayOutageReport = {
+  phase: RelayFailurePhase;
   outageMs: number;
   /** The last control close code, or null when the dial itself failed. */
   closeCode: number | null;
@@ -48,7 +57,7 @@ export type RelayOutageReport = {
 
 export type RelayOutageReporter = {
   /** A failure while the control link is down and this machine wants it up. */
-  noteDown(facts: { closeCode: number | null; failure: string | null; relayUrl: string | null }): void;
+  noteDown(facts: DownFacts): void;
   /** The control link opened: the outage is over and the next one may report. */
   noteUp(): void;
   /** Asleep, just woke, relay off, signed out, quitting: this time does not count. */
@@ -57,19 +66,22 @@ export type RelayOutageReporter = {
   check(): void;
 };
 
-function failureKindOf(closeCode: number | null, failure: string | null): string {
+// Never forward arbitrary uppercase tokens, server bodies or close reasons.
+const NETWORK_CODE = /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\b/;
+
+export function relayFailureKind(closeCode: number | null, failure: string | null): string {
   const text = failure ?? "";
-  // "Relay control upgrade failed with HTTP 503: …", or ws's own "Unexpected server response: 503".
-  const http = text.match(/\bHTTP (\d{3})\b/) ?? text.match(/\bUnexpected server response: (\d{3})\b/);
+  const http = text.match(/^(?:Relay control upgrade failed with HTTP |Unexpected server response: |claim failed \()([1-5]\d\d)\b/);
   if (http) return `http_${http[1]}`;
-  // A code is read only from this machine's own error text (`connect ECONNREFUSED …`), never
-  // from words the relay wrote (a close reason, a response body).
   if (!RELAY_WRITTEN_FAILURE.test(text)) {
-    const code = text.match(/\b(E[A-Z]{3,}|UND_ERR_[A-Z_]+)\b/);
+    const code = text.match(NETWORK_CODE);
     if (code) return code[1]!;
+    if (/timed out|timeout/i.test(text)) return "timeout";
+    if (/TLS|certificate|CERT_|SELF_SIGNED/i.test(text)) return "tls";
+    if (/^relay (?:control (?:socket missed pong|unreachable)|end-to-end self-probe)/i.test(text)) return "liveness";
+    if (text === "fetch failed") return "fetch";
   }
-  if (closeCode != null) return "closed";
-  return "other";
+  return closeCode != null ? "closed" : "other";
 }
 
 function hostOf(relayUrl: string | null): string | null {
@@ -111,7 +123,7 @@ export function createRelayOutageReporter(deps: {
   let reportedThisOutage = false;
   let lastReportAtMs: number | null = null;
   let lastCheckAtMs: number | null = null;
-  let facts: { closeCode: number | null; failure: string | null; relayUrl: string | null } = {
+  let facts: DownFacts = {
     closeCode: null,
     failure: null,
     relayUrl: null,
@@ -156,9 +168,10 @@ export function createRelayOutageReporter(deps: {
       reportedThisOutage = true;
       lastReportAtMs = at;
       deps.report({
+        phase: facts.phase ?? (facts.closeCode == null ? "dial" : "close"),
         outageMs: at - downSinceMs,
         closeCode: facts.closeCode,
-        failureKind: failureKindOf(facts.closeCode, facts.failure),
+        failureKind: relayFailureKind(facts.closeCode, facts.failure),
         relayHost: hostOf(facts.relayUrl),
       });
     },

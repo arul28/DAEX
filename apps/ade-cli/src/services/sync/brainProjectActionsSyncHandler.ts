@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { COPY_ACTIONS } from "../../../../desktop/src/shared/projectCopyPlan";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import fs from "node:fs";
@@ -1465,6 +1466,7 @@ export function createBrainProjectActionsSyncHandler(
           }, envelope.requestId);
         };
         const failCommand = (error: unknown): void => {
+          reportBrainFailure("command", error);
           send(peer.ws, "command_result", {
             commandId,
             ok: false,

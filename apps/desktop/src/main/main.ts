@@ -617,6 +617,7 @@ import { createDesktopAppSettings } from "./services/settings/desktopAppSettings
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
 import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
+import type { SyncProjectCatalogListOptions } from "./services/sync/syncHostService";
 import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
@@ -4067,7 +4068,12 @@ app.whenReady().then(async () => {
 
   const pendingProjectRootsForWindow = (windowId: number | null): string[] => {
     if (windowId == null) return [];
-    return Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const pending = Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const awaited = windowAwaitedProjectRoot.get(windowId);
+    if (awaited && !pending.some((root) => pathsEqual(root, awaited))) {
+      pending.push(awaited);
+    }
+    return pending;
   };
 
   const authorizePendingWindowProjectRoot = (
@@ -4517,6 +4523,7 @@ app.whenReady().then(async () => {
   ): void => {
     if (bindQuickPromptPopup(windowId, { remote: binding })) return;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, null);
       windowProjectBindings.set(windowId, binding);
     }
@@ -10391,6 +10398,7 @@ app.whenReady().then(async () => {
     ctx: AppContext,
     recent?: RecentProjectInspection | null,
     gitOriginUrl?: string | null,
+    options?: SyncProjectCatalogListOptions,
   ): Promise<SyncMobileProjectSummary> {
     let laneCount = recent?.summary.laneCount ?? 0;
     if (!recent?.summary.laneCount && ctx.laneService) {
@@ -10404,7 +10412,8 @@ app.whenReady().then(async () => {
       ctx.project.rootPath,
       gitOriginUrl ?? recent?.summary.gitOriginUrl ?? readGitOriginUrl(ctx.project.rootPath),
     );
-    if (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName) {
+    // Discovery skips the runtime's icon-bearing catalog. Don't trigger a remote lookup in its place.
+    if (options?.includeIcons !== false && (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName)) {
       try {
         const remote = await ctx.githubService.getRemoteStatus();
         if (remote.repo) {
@@ -10425,7 +10434,7 @@ app.whenReady().then(async () => {
       ...repositoryIdentity,
       defaultBaseRef: ctx.project.baseRef,
       lastOpenedAt: recent?.summary.lastOpenedAt ?? null,
-      ...mobileProjectMetadata(ctx.project.rootPath),
+      ...mobileProjectMetadata(ctx.project.rootPath, options),
       laneCount,
       isAvailable: fs.existsSync(ctx.project.rootPath),
       isCached: false,
@@ -10436,6 +10445,7 @@ app.whenReady().then(async () => {
   function mobileProjectSummaryForRecent(
     recent: RecentProjectInspection,
     gitOriginUrl?: string | null,
+    options?: SyncProjectCatalogListOptions,
   ): SyncMobileProjectSummary {
     const normalizedRoot = normalizeProjectRoot(recent.summary.rootPath);
     return {
@@ -10445,7 +10455,7 @@ app.whenReady().then(async () => {
       ...checkoutRepositoryIdentity(recent.summary.rootPath, gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
-      ...mobileProjectMetadata(recent.summary.rootPath),
+      ...mobileProjectMetadata(recent.summary.rootPath, options),
       laneCount: recent.summary.laneCount ?? 0,
       isAvailable: recent.summary.exists,
       isCached: false,
@@ -10453,11 +10463,13 @@ app.whenReady().then(async () => {
     };
   }
 
-  function mobileProjectMetadata(root: string) {
+  function mobileProjectMetadata(root: string, { includeIcons = true }: SyncProjectCatalogListOptions = {}) {
     const row = mobileAccountRow(root);
-    if (!row) return { iconDataUrl: mobileProjectIconDataUrl(root) };
-    const iconDataUrl = row.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
-    mobileMetadata.detect(row, iconDataUrl);
+    const iconDataUrl = !includeIcons
+      ? null
+      : row?.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
+    if (!row) return { iconDataUrl };
+    if (includeIcons) mobileMetadata.detect(row, iconDataUrl);
     return { accountProjectId: row.id, displayName: row.displayName ?? row.name, iconDataUrl };
   }
 
@@ -10469,7 +10481,7 @@ app.whenReady().then(async () => {
     }
   }
 
-  async function listMobileSyncProjects(): Promise<{ projects: SyncMobileProjectSummary[] }> {
+  async function listMobileSyncProjects(options?: SyncProjectCatalogListOptions): Promise<{ projects: SyncMobileProjectSummary[] }> {
     // Remote recents belong to another machine; the paired phone pairs to this
     // host's local catalog, so skip them (and avoid disk-inspecting remote paths).
     const recentProjects = readLocalRecentProjects()
@@ -10481,7 +10493,8 @@ app.whenReady().then(async () => {
     // fallback catalog. When it is already connected, its registry is the
     // canonical and cheap source of git origins; otherwise each project's own
     // Git config names it.
-    const runtimeProjects = localRuntimePool.getStatus().connectionState === "connected"
+    // The runtime's projects.list also resolves icons. Discovery needs neither those nor remote origins.
+    const runtimeProjects = options?.includeIcons !== false && localRuntimePool.getStatus().connectionState === "connected"
       ? await localRuntimePool.projects().catch(() => [])
       : [];
     const runtimeProjectByRoot = new Map(
@@ -10493,7 +10506,7 @@ app.whenReady().then(async () => {
       const root = normalizeProjectRoot(recent.summary.rootPath);
       byRoot.set(
         root,
-        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl),
+        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl, options),
       );
     }
     const contextSummaries = await Promise.all(
@@ -10506,6 +10519,7 @@ app.whenReady().then(async () => {
               ctx,
               recentByRoot.get(root) ?? null,
               runtimeProjectByRoot.get(root)?.gitOriginUrl,
+              options,
             ),
           ] as const
         ),
@@ -11051,16 +11065,13 @@ app.whenReady().then(async () => {
     "user",
   );
 
-  const switchProjectFromDialog = async (
+  const openResolvedProjectFromDialog = async (
+    windowId: number | null,
     selectedPath: string,
+    startedAt: number,
     options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
   ): Promise<ProjectInfo> => {
-    const startedAt = Date.now();
-    const windowId = currentIpcWindowId();
-    const renamedRoot = await followRenamedFolder(selectedPath);
-    if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) return await switchProjectFromDialog(renamedRoot, options);
     let repoRoot: string | null = null;
-    const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
     let pendingRepoRootCleanup: (() => void) | null = null;
     const logOpenStep = (
       step: string,
@@ -11336,6 +11347,26 @@ app.whenReady().then(async () => {
       throw error;
     } finally {
       pendingRepoRootCleanup?.();
+    }
+  };
+
+  const switchProjectFromDialog = async (
+    selectedPath: string,
+    options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
+  ): Promise<ProjectInfo> => {
+    const startedAt = Date.now();
+    const windowId = currentIpcWindowId();
+    // Authorize the requested root synchronously before any await (including
+    // `followRenamedFolder`) so local runtime calls triggered by the tab switch
+    // cannot race ahead of pending-root authorization and fail with a refusal.
+    const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
+    try {
+      const renamedRoot = await followRenamedFolder(selectedPath);
+      if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) {
+        return await switchProjectFromDialog(renamedRoot, options);
+      }
+      return await openResolvedProjectFromDialog(windowId, selectedPath, startedAt, options);
+    } finally {
       pendingSelectedRootCleanup();
     }
   };
@@ -11343,6 +11374,9 @@ app.whenReady().then(async () => {
   const closeProjectByPath = async (projectRoot: string): Promise<void> => {
     const normalizedRoot = normalizeProjectRoot(projectRoot);
     const wasActive = activeProjectRoot === normalizedRoot;
+    for (const [windowId, awaited] of windowAwaitedProjectRoot) {
+      if (pathsEqual(awaited, normalizedRoot)) windowAwaitedProjectRoot.delete(windowId);
+    }
     for (const [windowId, root] of windowProjectRoots) {
       const tabRoots = windowProjectTabRoots.get(windowId);
       tabRoots?.delete(normalizedRoot);

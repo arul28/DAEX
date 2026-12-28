@@ -282,6 +282,27 @@ test("the GraphQL fallback verifies the head, Actions app and CI suite across ev
   assert.throws(() => read(gate, sha, [{ message: "incomplete" }]), /verify the commit/);
 });
 
+test("only active optional reviews hold shipping, and a newer quota notice retires an old start", () => {
+  const bot = { name: "CodeRabbit", state: "PENDING", bucket: "pending", updatedAt: "2026-10-05T17:31:00Z" };
+  const active = { ...bot, description: "Review in progress" };
+  const limited = { user: { login: "coderabbitai[bot]" }, created_at: "2026-10-05T17:32:00Z", body: "Review limit reached" };
+  const run = (check, extra = {}) => poll({ checks: [CI_PASS, check], requiredChecks: [CI_PASS], ...extra });
+  for (const check of [
+    bot, { ...bot, state: "QUEUED" }, { ...bot, state: "STALE" },
+    { ...bot, description: "Review rate limited" }, { ...bot, state: "IN_PROGRESS", description: "Review skipped" },
+  ]) {
+    assert.equal(run(check).next, "merge");
+    assert.equal(run(check, { requiredChecks: [CI_PASS, check] }).next, "wait");
+  }
+  assert.equal(run(active).next, "wait");
+  assert.equal(run(active, { issueComments: [limited] }).next, "merge");
+  assert.equal(run(active, { issueComments: [limited], requiredChecks: null }).next, "wait");
+  assert.equal(run(active, { issueComments: [{ ...limited, body: "0 remain after this review." }] }).next, "wait");
+  assert.equal(run(active, { issueComments: [limited], threads: [thread(51)] }).next, "fix");
+  assert.equal(run({ ...active, updatedAt: "2026-10-05T17:33:00Z" }, { issueComments: [limited] }).next, "wait");
+  assert.equal(run({ ...bot, description: "Review paused" }).currentHeadBotNotices.length, 1);
+});
+
 test("Greptile start notices wait, and only a verified optional review can supersede a lagging check", () => {
   const user = { login: "greptile-apps[bot]" };
   const start = { user, created_at: "2026-10-05T17:31:00Z", body: "Greptile is reviewing this PR" };
@@ -300,6 +321,9 @@ test("Greptile start notices wait, and only a verified optional review can super
   assert.equal(poll({ issueComments: [start], reviews: [review] }).next, "merge");
   assert.equal(poll({ issueComments: [start], reviews: [{ ...review, body: start.body }] }).next, "wait");
   assert.equal(poll({ issueComments: [start, { ...start, body: "Review limit reached", created_at: review.submitted_at }] }).next, "merge");
+  assert.equal(poll({ issueComments: [start], requiredChecks: [CI_PASS], checks: [
+    CI_PASS, { name: "Greptile Review", state: "PENDING", description: "Review paused", updatedAt: review.submitted_at },
+  ] }).next, "merge");
   assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }] }).next, "wait");
   assert.equal(poll({ checks: [CI_PASS, { name: "Greptile Review", state: "FAILURE", bucket: "fail" }], requiredChecks: [] }).next, "wait");
   const skipped = { name: "Greptile Review", state: "SKIPPED", bucket: "skipping" };

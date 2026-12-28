@@ -12,7 +12,9 @@ func buildWorkChatTimelineSnapshot(
   /// frame carried no 429.
   usageLimitTurnId: String? = nil,
   /// A Lead's thread leaves its crew's traffic out (`workLeadTimelineEntries`).
-  isLead: Bool = false
+  isLead: Bool = false,
+  /// True while older transcript pages exist above `transcript` (partial tail window).
+  hasOlderHistory: Bool = false
 ) -> WorkChatTimelineSnapshot {
   // Failures ADE fixed by itself draw nothing (a no-op pass for most chats).
   let transcript = workFoldSelfHealedFailures(transcript).transcript
@@ -22,7 +24,8 @@ func buildWorkChatTimelineSnapshot(
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
   // Raw derivation. `pendingInputs` is the transcript-only view of it and is
   // what suppresses the originating approval/tool envelopes below; the full
@@ -74,7 +77,8 @@ func buildWorkChatTimelineSnapshot(
     usageLimitTurnId: usageLimitTurnId,
     scheduledWorkSnapshots: scheduledWorkSnapshots,
     sourceCountsByTurn: sourceList.countsByTurn,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
   return makeWorkChatTimelineSnapshot(
     signature: signature,
@@ -161,7 +165,8 @@ private func workChatTimelineSnapshotSignature(
   /// resume row would compare equal to the stale snapshot and the turn footer
   /// would never flip between "Failed" and the quiet pause.
   usageLimitTurnId: String?,
-  isLead: Bool
+  isLead: Bool,
+  hasOlderHistory: Bool = false
 ) -> Int {
   var fold = WorkTimelineSignatureFold()
   for envelope in transcript {
@@ -172,7 +177,8 @@ private func workChatTimelineSnapshotSignature(
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
-    isLead: isLead
+    isLead: isLead,
+    hasOlderHistory: hasOlderHistory
   )
 }
 
@@ -212,11 +218,13 @@ struct WorkTimelineSignatureFold {
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
     usageLimitTurnId: String?,
-    isLead: Bool
+    isLead: Bool,
+    hasOlderHistory: Bool = false
   ) -> Int {
     var hasher = self.hasher
     hasher.combine(count)
     hasher.combine(isLead)
+    hasher.combine(hasOlderHistory)
     combineOptional(usageLimitTurnId, into: &hasher)
 
     if count == 0 {
@@ -2016,7 +2024,8 @@ func buildWorkTimeline(
   usageLimitTurnId: String? = nil,
   scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]? = nil,
   sourceCountsByTurn: [String: Int]? = nil,
-  isLead: Bool = false
+  isLead: Bool = false,
+  hasOlderHistory: Bool = false
 ) -> [WorkTimelineEntry] {
   let scheduledSnapshots = scheduledWorkSnapshots ?? buildWorkScheduledWorkSnapshots(from: transcript)
   let messages = transcript.isEmpty && !fallbackEntries.isEmpty
@@ -2030,7 +2039,7 @@ func buildWorkTimeline(
           itemId: nil
         )
       }
-    : buildWorkChatMessages(from: transcript)
+    : buildWorkChatMessages(from: transcript, hasOlderHistory: hasOlderHistory)
   let turnEndMarkers = workTurnEndMarkers(
     from: transcript,
     usageLimitTurnId: usageLimitTurnId,
@@ -6156,29 +6165,13 @@ func eventCard(
       )
       card.errorCategory = "auth"
       return card
-    case .error(let message, let detail, _, _, _, _) where workAdeFreeDayIsUsed(message):
-      // Every DAEX Free Model stops until midnight UTC: say when, in the person's own time.
-      let reset = workAdeFreeNextReset(after: workParsedDate(envelope.timestamp) ?? Date())
-      var card = WorkEventCardModel(
-        id: envelope.id,
-        kind: "error",
-        title: "You've used today's \(Brand.name) Free Models",
-        icon: "hourglass",
-        tint: .warning,
-        timestamp: envelope.timestamp,
-        body: "They reset at \(workAdeFreeResetTime(reset)).",
-        bullets: [],
-        metadata: [],
-        technicalDetail: detail,
-        nextAction: "Switch to another model to keep going in this chat."
-      )
-      card.offersModelSwitch = true
-      card.stopsEveryFreeModel = true
-      card.errorCategory = "rate_limit"
-      return card
     case .error(let message, let detail, let category, _, let title, let nextAction):
       if let held = workAdeFreeHeldRefusal(message: message, detail: detail) {
-        // One free model is held back while others run: the server's sentence, with each way out as a button.
+        // Keep the reset local to the phone. The recovery view adds the choices still available.
+        let date = workParsedDate(envelope.timestamp) ?? Date()
+        let body = held == .modelDayOver
+          ? "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
+          : workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
         var card = WorkEventCardModel(
           id: envelope.id,
           kind: "error",
@@ -6186,7 +6179,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
+          body: body,
           bullets: [],
           metadata: [],
           technicalDetail: detail,
@@ -6194,7 +6187,8 @@ func eventCard(
         )
         card.offersModelSwitch = true
         card.offersGitHubConnect = held == .connectGitHub
-        card.errorCategory = "rate_limit"
+        card.freeModelRefusal = held
+        card.errorCategory = held == .planRequired ? "configuration" : "rate_limit"
         return card
       }
       // Title, next action and the technical fold are already resolved on the
@@ -6738,7 +6732,7 @@ func workTurnRecoveryReceiptTitle(action: String, state: String, providerName: S
   case "resume_turn": return "Resumed"
   case "wait": return "Kept waiting"
   case "nudge", "steer": return "Nudge sent"
-  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this thread"
+  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this chat"
   default: return "Restarted \(providerName)"
   }
 }
@@ -6843,6 +6837,7 @@ func workTurnId(for event: WorkChatEvent) -> String? {
 private let workLostProviderThreadErrorFragments = [
   "no conversation found with session id",
   "could not resume the original codex thread",
+  "could not resume the original codex chat",
 ]
 
 /// How long "Reconnecting…" may show before an attempt that never reported back

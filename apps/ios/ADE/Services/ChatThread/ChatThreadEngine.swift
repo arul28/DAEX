@@ -456,7 +456,7 @@ actor ChatThreadEngine {
       work = .rebuild
     }
     if next.optimisticPendingSteers != previous.optimisticPendingSteers
-      || next.optimisticallyAnsweredInputIds != previous.optimisticallyAnsweredInputIds {
+      || next.answeredOccurrenceByItemId != previous.answeredOccurrenceByItemId {
       work = max(work, .presentationOnly)
       urgent = true
     }
@@ -880,7 +880,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     } else {
       let healed = workFoldSelfHealedFailures(transcript)
@@ -893,7 +894,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     }
   }
@@ -1025,9 +1027,10 @@ actor ChatThreadEngine {
     }
 
     let canonicalPending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: summary.pendingInputItemId)
-    let pending = overlays.optimisticallyAnsweredInputIds.isEmpty
-      ? canonicalPending
-      : canonicalPending.filter { !overlays.optimisticallyAnsweredInputIds.contains($0.itemId) }
+    let pending = canonicalPending.filter { item in
+      guard let answered = overlays.answeredOccurrenceByItemId[item.itemId] else { return true }
+      return snapshot.pendingInputQueue.occurrenceByItemId[item.itemId] != answered
+    }
     let steers = mergeWorkPendingSteers(
       optimistic: overlays.optimisticPendingSteers,
       canonical: snapshot.pendingSteers

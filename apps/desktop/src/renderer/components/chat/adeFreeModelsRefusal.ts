@@ -2,6 +2,7 @@ import { BRAND } from "../../../shared/brand";
 import {
   ADE_FREE_MODELS_CONNECT_GITHUB_CODE,
   ADE_FREE_MODELS_NO_ADS_CODE,
+  ADE_FREE_MODELS_PLAN_REQUIRED_CODE,
   ADE_FREE_MODELS_REFUSAL_CODE,
   adeFreeModelsHeldPresentation,
   adeFreeNextReset,
@@ -24,31 +25,42 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  *   smaller day of these models. GitHub opens the whole day; others still run.
  * - `used_up`: the account's day of these models is used; every one stops until
  *   midnight UTC, so the way on is another model.
+ * - `metered_day_used`: the account's daily metered allowance is used, while
+ *   0%-bar hosted models (DeepSeek V4.1 Flash / GLM 5.3 Flash) remain available.
  * - `model_day_over`: this model's day is over for everyone on DAEX's key, or
  *   the account's day at Gravity is; another model runs until midnight UTC.
  * - `other`: any other `free_models_*` refusal (turned off, a country, the
  *   busy limit…): the server's own sentence, under a short title.
  */
-export type AdeFreeModelsRefusal = "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "model_day_over" | "other";
+export type AdeFreeModelsRefusal = "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "metered_day_used" | "model_day_over" | "plan_required" | "other";
 
 /** Whether an ad shown now can end the refusal, so its failed turn still asks for one (`sponsoredTurn.ts`). */
 export const adeFreeModelsRefusalWantsAd = (refusal: AdeFreeModelsRefusal | null): boolean => refusal === "no_cards" || refusal === "no_ads";
 
 const LOCKED = [/free_models_locked/, /to unlock (?:ADE|DAEX) Free Models/i];
 const NO_CARDS = [/free_models_no_cards/, /(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i];
-/** The server's sentence for the day (`DAY_USED_MESSAGE`); the minute's limits carry the same code. */
+/** The server's sentence for the full day (`DAY_USED_MESSAGE`); the minute's limits carry the same code. */
 const USED_UP = /used today's (?:ADE|DAEX) Free Models/i;
+/** The server's partial-exhaustion sentence when metered models hit 0% while DeepSeek/GLM remain available (`free_models_limit`). */
+const METERED_DAY_USED = /used today's allowance for this model/i;
 /** Its sentences for a day over for some models only (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`). */
 const MODEL_DAY_OVER = /(comes back|resets) at midnight UTC/i;
 
 export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined>): AdeFreeModelsRefusal | null {
   const text = texts.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
-  if (!text || !/free.?models/i.test(text)) return null;
+  if (!text) return null;
+  if (!/free.?models/i.test(text)) {
+    // OpenCode may forward the server's partial-exhaustion sentence without the `free_models_limit` code.
+    if (METERED_DAY_USED.test(text) && MODEL_DAY_OVER.test(text)) return "metered_day_used";
+    return null;
+  }
   if (LOCKED.some((pattern) => pattern.test(text))) return "locked";
   if (NO_CARDS.some((pattern) => pattern.test(text))) return "no_cards";
   if (text.includes(ADE_FREE_MODELS_NO_ADS_CODE)) return "no_ads";
   if (text.includes(ADE_FREE_MODELS_CONNECT_GITHUB_CODE)) return "connect_github";
+  if (text.includes(ADE_FREE_MODELS_PLAN_REQUIRED_CODE)) return "plan_required";
   if (USED_UP.test(text)) return "used_up";
+  if (METERED_DAY_USED.test(text)) return "metered_day_used";
   if (MODEL_DAY_OVER.test(text)) return "model_day_over";
   if (ADE_FREE_MODELS_REFUSAL_CODE.test(text)) return "other";
   return null;
@@ -62,6 +74,12 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
       return {
         title: `You've used today's ${BRAND.NAME} Free Models`,
         body: `They reset at ${adeFreeResetTime(adeFreeNextReset(at))}. Switch to another model to keep going in this chat.`,
+        technicalDetail,
+      };
+    case "metered_day_used":
+      return {
+        title: "Daily free limit reached",
+        body: `Resets at ${adeFreeResetTime(adeFreeNextReset(at))}. Keep coding right now with DeepSeek or GLM, or switch to another model.`,
         technicalDetail,
       };
     case "locked":
@@ -86,6 +104,14 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
     case "model_day_over":
       // The reset in the person's own time, as the day's card above says it.
       return { title: "Today's free use is over", body: message.replace(MODEL_DAY_OVER, `$1 at ${adeFreeResetTime(adeFreeNextReset(at))}`), technicalDetail };
+    case "plan_required": {
+      const held = adeFreeModelsHeldPresentation({ code: ADE_FREE_MODELS_PLAN_REQUIRED_CODE, message });
+      return {
+        title: held?.title ?? `Included with ${BRAND.NAME} Plus`,
+        body: message || `This free model is included with ${BRAND.NAME} Plus (with 2× the daily allowance). Upgrade to unlock it, or switch to an available ${BRAND.NAME} Free Model.`,
+        technicalDetail,
+      };
+    }
     case "other":
       return message
         ? { title: `${BRAND.NAME} Free Models can't answer right now`, body: message, technicalDetail }

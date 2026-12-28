@@ -13,7 +13,8 @@
  * person deleting the lane, which also deletes the lane's backups.
  */
 
-import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneWithoutComputer } from "./contract";
+import { captureCloudWork } from "./analytics";
+import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneWithoutComputer, type CloudLaneMovedRequest } from "./contract";
 import { cloudSizeFor } from "./plans";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import type { CloudDb, ComputerRow } from "./store";
@@ -33,6 +34,7 @@ type LaneRow = {
   former_instance_id: string;
   former_machine_key: string | null;
   created_at: number;
+  archived_at: number | null;
 };
 
 function clip(value: string | null | undefined): string | null {
@@ -149,12 +151,12 @@ export function unmarkKeepLaneStatement(env: CloudDb, instanceId: string): D1Pre
  * delete is owed, as an undone move's new computer, doesn't). It must run
  * before the close clears the row's lane facts. The machine it names is the
  * computer's own, or for a continue launch's computer that never finished
- * (`markContinuedLaneKept`) the continued chat's machine, where its chats are.
+ * (`continuedLaneOf`) the continued chat's machine, where its chats are.
  */
 export function keepLaneStatement(env: CloudDb, instanceId: string, now: number): D1PreparedStatement {
   return env.DB.prepare(`
     insert into cloud_lanes_without_computer
-      (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at)
+      (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at, archived_at)
     select c.user_id, c.lane_id, c.lane_name, c.lane_project_origin,
       -- Only the desktop app writes a new lane's branch on its computer. A lane started elsewhere has the one its computer published.
       coalesce(c.lane_branch, (select i.branch from account_lane_index i
@@ -162,7 +164,9 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
       case when c.type in ('vm', 'mac') then c.type else 'default' end, c.cpu, c.memory_gb, c.instance_id,
       -- A continue's computer that never finished its launch never held the lane's chats: they stay filed under the chat's machine.
       coalesce((select l.continue_machine_key from cloud_launches l
-        where l.launch_id = c.request_id and l.user_id = c.user_id and l.continue_chat_id is not null and l.state <> 'done'), c.machine_key), ?
+        where l.launch_id = c.request_id and l.user_id = c.user_id and l.continue_chat_id is not null and l.state <> 'done'), c.machine_key), ?,
+      -- Freed because its lane is archived, or by a cleanup while it was (laneArchive.ts).
+      (select a.archived_at from cloud_lane_archives a where a.instance_id = c.instance_id and a.lane_id = c.lane_id and a.asked <> 2)
     from cloud_computers c
     where c.instance_id = ? and c.deleted_at is null and c.lane_keep_reason in ('freed', 'inactive', 'idle_cleanup', 'plan_limit')
       and c.lane_id is not null and c.lane_name is not null
@@ -175,8 +179,25 @@ export function keepLaneStatement(env: CloudDb, instanceId: string, now: number)
       branch_ref = coalesce(excluded.branch_ref, cloud_lanes_without_computer.branch_ref),
       reason = excluded.reason, type = excluded.type, cpu = excluded.cpu, memory_gb = excluded.memory_gb,
       former_instance_id = excluded.former_instance_id, former_machine_key = excluded.former_machine_key,
-      created_at = excluded.created_at
+      created_at = excluded.created_at, archived_at = excluded.archived_at
   `).bind(now, instanceId);
+}
+
+/**
+ * This computer's lane is archived (`archivedAt`), or it isn't (`laneArchive.ts`). `reportId`: the save the computer may
+ * go with, '' for none. `asked`: the person archived it here, and its brain is still to hear of it. What a brain says never
+ * undoes an unarchive that it hasn't heard of.
+ */
+export function laneArchiveStatement(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id" | "lane_id">, { reportId, archivedAt, asked = false, nextAt }: { reportId: string; archivedAt: number | null; asked?: boolean; nextAt: number }): D1PreparedStatement {
+  if (archivedAt == null || !computer.lane_id) {
+    // Not the row of a computer an archived chat borrowed: that one's brain knows of no archive. Nor what the brain hasn't heard of.
+    return env.DB.prepare("delete from cloud_lane_archives where instance_id = ? and lane_id <> '' and asked = 0").bind(computer.instance_id);
+  }
+  return env.DB.prepare(`
+    insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, asked, next_at) values (?, ?, ?, ?, ?, ?, ?)
+    on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, asked = excluded.asked, next_at = excluded.next_at
+    where excluded.asked = 1 or cloud_lane_archives.asked <> 2
+  `).bind(computer.instance_id, computer.user_id, computer.lane_id, reportId, archivedAt, asked ? 1 : 0, nextAt);
 }
 
 /** A computer for the lane again: its row here ends. Null when there is no lane. */
@@ -263,6 +284,7 @@ function toLane(row: LaneRow, macShown: boolean): CloudLaneWithoutComputer {
     formerInstanceId: row.former_instance_id,
     formerMachineKey: row.former_machine_key,
     since: row.created_at,
+    ...(row.archived_at != null ? { archivedAt: row.archived_at } : {}),
   };
 }
 
@@ -273,8 +295,21 @@ export async function listLanesWithoutComputer(env: CloudDb, userId: string, mac
   return (rows.results ?? []).map((row) => toLane(row, macShown));
 }
 
-/** What a forget deletes with the record: everything, or (a lane moved to the person's machine) all but what moved there. */
-export type KeptLaneDataDelete = (laneId: string, keep?: { machineKey: string; backups: boolean }) => Promise<unknown>;
+/** A lane that has no computer any more: its row, or a computer whose delete is owed and that keeps its lane, whose row comes with the close. */
+const LANE_WITHOUT_COMPUTER_SQL = `select type from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
+  union all select type from cloud_computers where user_id = ?1 and lane_id = ?2 and deleted_at is null
+    and mac_delete_after_save_at is not null and lane_keep_reason is not null limit 1`;
+export const NO_COMPUTER_SQL = `(exists (${LANE_WITHOUT_COMPUTER_SQL}))`;
+
+/** Whether the person can still delete this lane without a computer. A second try of a delete that went through finds none, and changes nothing. */
+const laneWithoutComputer = async (env: CloudDb, userId: string, laneId: string) =>
+  env.DB.prepare(LANE_WITHOUT_COMPUTER_SQL).bind(userId, laneId).first<{ type: string }>();
+
+/**
+ * What a forget deletes with the record: everything, or (a lane moved to the person's machine) all but what moved there.
+ * It answers with what keeps the lane's saved work for the undo, to run in one write with the record's delete.
+ */
+export type KeptLaneDataDelete = (laneId: string, keep?: CloudLaneMovedRequest) => Promise<D1PreparedStatement[]>;
 
 /**
  * `GET /cloud/lanes/without-computer`, `DELETE /cloud/lanes/without-computer/:lane`
@@ -282,10 +317,9 @@ export type KeptLaneDataDelete = (laneId: string, keep?: { machineKey: string; b
  * Needs no provider.
  *
  * `moved` is the forget of a lane that came back on the person's own machine:
- * the chats and CLI copies that moved to its machine key stay, and with
- * `keepBackups` (the lane there has other work than its backup) so do the
- * backups. A new route rather than a flag on the delete, so an older server
- * answers 404 and deletes nothing.
+ * the chats and CLI copies that moved to its machine key stay, and a Git copy
+ * stays unless the app verified that version and allowed cleanup. Servers
+ * without this route answer 404 and delete nothing.
  */
 export async function routeLanesWithoutComputer(request: Request, path: string, env: CloudDb, userId: string, deleteLaneData?: KeptLaneDataDelete, macShown?: () => Promise<boolean>): Promise<Response> {
   const rest = path.slice(CLOUD_PATHS.lanesWithoutComputer.length).split("/").filter(Boolean);
@@ -300,26 +334,46 @@ export async function routeLanesWithoutComputer(request: Request, path: string, 
   }
   const moved = rest.length === 2 && rest[1] === "moved" && request.method === "POST";
   if (!LANE_ID.test(laneId) || !(moved || (rest.length === 1 && request.method === "DELETE"))) return notFound();
-  let keep: { machineKey: string; backups: boolean } | undefined;
+  let keep: CloudLaneMovedRequest | undefined;
   if (moved) {
     const body = await readJson(request);
     const machineKey = typeof body?.toMachineKey === "string" ? body.toMachineKey.trim() : "";
     if (!ROW_ID.test(machineKey) || typeof body?.keepBackups !== "boolean") return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-    keep = { machineKey, backups: body.keepBackups };
+    const receipt = body.verifiedGit as Record<string, unknown> | undefined;
+    const verifiedGit = !body.keepBackups && typeof receipt?.machineKey === "string" && ROW_ID.test(receipt.machineKey)
+      && typeof receipt.fingerprint === "string" && /^[0-9a-f]{64}$/.test(receipt.fingerprint)
+      ? { machineKey: receipt.machineKey, fingerprint: receipt.fingerprint } : undefined;
+    keep = { toMachineKey: machineKey, keepBackups: body.keepBackups, verifiedGit };
   }
   // A lane a computer still holds is not a lane without one: its saved work stays with it.
   const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is null limit 1").bind(userId, laneId).first<{ n: number }>();
   if (live) return fail("lane_has_computer", "This lane has a computer on DAEX Cloud. Delete the lane instead.", 409);
-  // The lane is gone from ADE Cloud, so its saved work and its chats on every computer go with it
-  // (all but what moved to the person's machine). First, and the record last: a delete that fails
-  // part way keeps the record, so the same forget again finishes it (each delete finds only what is left).
-  await deleteLaneData?.(laneId, keep);
-  // With the record goes the keep mark of a computer whose delete is owed: the sweep that closes it later writes no new record.
-  const [, forgotten] = await env.DB.batch([
-    env.DB.prepare("update cloud_computers set lane_keep_reason = null where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is not null").bind(userId, laneId),
-    env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, laneId),
-  ]);
-  return json({ forgotten: (forgotten?.meta?.changes ?? 0) > 0 });
+  // A second try of a forget that went through (its answer got lost): there is nothing left to forget, and what it left for the undo stays as it is.
+  const lane = await laneWithoutComputer(env, userId, laneId);
+  if (!lane) return json({ forgotten: false });
+  const report = (outcome: "completed" | "failed") => {
+    if (!moved) captureCloudWork(env, { user_id: userId, type: lane.type }, "delete", outcome, "without_computer", Date.now());
+  };
+  try {
+    // The lane is gone from DAEX Cloud, so its chats on every computer go with it (all but what moved to the person's
+    // machine). First, and the record last: a delete that fails part way keeps the record, so the same forget again
+    // finishes it (each delete finds only what is left). Its saved work goes to the deleted lanes in the same write as
+    // the record: a restore finds the lane there, or finds nothing to restore yet.
+    const kept = await deleteLaneData?.(laneId, keep) ?? [];
+    const results = await env.DB.batch([
+      ...kept,
+      // With the record goes the keep mark of a computer whose delete is owed: the sweep that closes it later writes no new record.
+      env.DB.prepare("update cloud_computers set lane_keep_reason = null where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is not null and lane_keep_reason is not null").bind(userId, laneId),
+      env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, laneId),
+    ]);
+    // Before the computer closes, its keep mark can be the lane's only record.
+    const forgotten = results.slice(kept.length).some(result => (result.meta?.changes ?? 0) > 0);
+    if (forgotten) report("completed");
+    return json({ forgotten });
+  } catch (error) {
+    report("failed");
+    throw error;
+  }
 }
 
 function notFound(): Response {

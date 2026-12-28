@@ -9,6 +9,7 @@
 
 import { CloudProviderError, type CloudProvider, type CloudStartOptions } from "./cloudProvider";
 import { CLOUD_WAKE_RETRY_MS } from "../../../shared/wokenMachine";
+import { providerWakeScope, sendWake, withPendingWake } from "./cloudPendingWakes";
 
 /**
  * Writes `patch` into the machine's metadata, keeping every other key (the provider
@@ -42,25 +43,31 @@ export async function wakeThroughTransition(
   client: CloudProvider,
   instanceId: string,
   now: () => number = () => Date.now(),
-  start?: Pick<CloudStartOptions, "adProof" | "cause">,
+  start?: Pick<CloudStartOptions, "adProof" | "cause" | "beforeSend">,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<string> {
+  return withPendingWake(providerWakeScope(client), (check) => retryWake(client, instanceId, now, {
+    ...start,
+    beforeSend: () => { check(instanceId); start?.beforeSend?.(); },
+  }, sleep));
+}
+
+async function retryWake(
+  client: CloudProvider, instanceId: string, now: () => number,
+  options: CloudStartOptions, sleep: (ms: number) => Promise<void>,
+): Promise<string> {
   const deadline = now() + WAKE_RETRY_DEADLINE_MS;
-  const options = start?.adProof || start?.cause
-    ? {
-        ...(start.adProof ? { adProof: start.adProof } : {}),
-        ...(start.cause ? { cause: start.cause } : {}),
-      }
-    : undefined;
   let slowFollowups = 0;
   for (;;) {
+    options.beforeSend?.();
     try {
-      return await client.startInstance(instanceId, options);
+      return await sendWake(client, instanceId, options);
     } catch (error) {
       if (!(error instanceof CloudProviderError) || !WAKE_TRANSIENT_CODES.has(error.code)) throw error;
       const pastDeadline = now() >= deadline;
       if (pastDeadline && WAKE_TIMEOUT_RECOVERY_CODES.has(error.code)) {
         const seen = await client.getInstance(instanceId).catch(() => null);
+        options.beforeSend?.();
         if (seen && WAKE_AWAKE_STATUSES.has(seen.status)) return seen.status;
         if (slowFollowups >= MAX_SLOW_TIMEOUT_FOLLOWUPS) throw error;
         slowFollowups += 1;

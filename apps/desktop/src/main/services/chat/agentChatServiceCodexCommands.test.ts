@@ -1,3 +1,4 @@
+import { QUESTION_SKIPPED_FOR_REPLY_ANSWER as skipped } from "../../../shared/pendingInputAnswers";
 import {
   AgentChatEventEnvelope,
   codexComputerUseClientCandidates,
@@ -102,6 +103,39 @@ describe("createAgentChatService", () => {
       });
       const response = mockState.codexRequestPayloads.find((payload) => payload.id === "clock-1");
       expect((response?.result as { currentTimeAt?: number })?.currentTimeAt).toBeGreaterThanOrEqual(before);
+    });
+
+    it("keeps an invalid MCP form open until Codex can receive the exact typed answers once", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.sendMessage({ sessionId, text: "Ask." }, { awaitDispatch: true });
+      const properties = {
+        enabled: { type: "boolean", default: true }, count: { type: "integer" }, price: { type: "number" },
+        sizes: { type: "array", items: { enum: ["S", " L "] } }, optional: { type: "boolean" },
+        text: { type: "string", format: "password" }, choice: { anyOf: [{ const: false }, { const: true }] },
+      };
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0", id: "form", method: "mcpServer/elicitation/request",
+        params: { threadId: "thread-1", turnId: "turn-1", serverName: "orders", mode: "openai/form",
+          requestedSchema: { type: "object", properties, required: ["enabled", "count", "price", "sizes", "text"] } },
+      });
+      const itemId = "mcp-elicitation:orders:form";
+      const pending = () => service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId);
+      await vi.waitFor(() => expect(pending()).toEqual([itemId]));
+      const valid = { enabled: "false", count: "0", price: "1.2e-1", sizes: ["S", " L "], optional: skipped, text: " padded ", choice: "false" };
+      const submit = (answers: Record<string, string | string[]>) => service.respondToInput({ sessionId, itemId, decision: "accept", answers });
+      const replies = () => mockState.codexRequestPayloads.filter(({ id }) => id === "form");
+      for (const invalid of [
+        { enabled: skipped }, { enabled: [skipped, "false"] }, { choice: "no" }, { enabled: "maybe" }, { enabled: ["true", "false"] }, { count: "2px" }, { count: "1.5" },
+        { count: "9007199254740992" }, { price: "0x10" }, { price: "1e500" }, { sizes: [] }, { sizes: ["S", "L"] }, { text: " " },
+      ]) {
+        await expect(submit({ ...valid, ...invalid })).rejects.toMatchObject({ adeExpected: "user" });
+        expect(pending()).toEqual([itemId]);
+        expect(replies()).toHaveLength(0);
+      }
+      await submit(valid);
+      expect(replies()).toEqual([{ id: "form", result: { action: "accept", _meta: null,
+        content: { enabled: false, count: 0, price: 0.12, sizes: ["S", " L "], text: " padded ", choice: false } } }]);
     });
 
     it("keeps Computer Use per-app elicitation user-controlled in full-auto sessions", async () => {
@@ -323,7 +357,7 @@ describe("createAgentChatService", () => {
         .find((env: any) => env?.event?.type === "system_notice" && typeof env.event.message === "string" && env.event.message.startsWith("[injected]"));
       const completionNotice = onEvent.mock.calls
         .map((call) => call[0])
-        .find((env: any) => env?.event?.type === "system_notice" && env.event.message === "Context injected into Codex thread history.");
+        .find((env: any) => env?.event?.type === "system_notice" && env.event.message === "Context injected into Codex chat history.");
       expect(injectedNotice?.event.message).toContain("Remember this for the rest of the thread.");
       expect(injectedNotice?.event.turnId).toBe(completionNotice?.event.turnId);
     });

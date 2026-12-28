@@ -792,44 +792,36 @@ describe("Windows background service helpers", () => {
     });
   });
 
-  it("reports a supervised brain that has not answered yet as starting, not failed", async () => {
-    const calls: Array<{ command: string; args: string[] }> = [];
-    const spawnSync = spawnSequence(calls, [
-      { status: 3, stdout: "", stderr: "" },
-      { status: 3, stdout: "", stderr: "" },
-      { status: 1, stdout: "", stderr: "ERROR: value not found" },
-      { status: 0, stdout: "", stderr: "" },
-      { status: 0, stdout: "The operation completed successfully.", stderr: "" },
-      { status: 0, stdout: "1234", stderr: "" },
-    ]);
+  it.each([
+    { record: "unchanged", starting: true },
+    { record: "cleared", starting: false },
+    { record: "replaced", starting: false },
+  ])("checks the $record supervisor record when the old brain still answers after launch", async ({ record, starting }) => {
+    const run = startupRegistrySpawn([], new Map(), taskName, []);
     const launcherPath = path.join(makeTempHome("ade-windows-service-starting-"), "brain-service.ps1");
+    let current: typeof readyPidRecord | null = readyPidRecord;
 
     const result = await installWindowsService({
-      command: serviceCommand,
+      command: { ...serviceCommand, env: { ...serviceCommand.env, ADE_HOME: path.dirname(launcherPath) } },
       launcherPath,
-      readPidRecord: immediateReadiness.readPidRecord,
-      // The probe's Win32_Process identity check confirmed the recorded pid IS
-      // our supervisor; it is the brain behind it that has not answered.
-      readinessProbe: () => ({
-        ready: false,
-        supervised: true,
-        diagnostic: "Runtime PID 5678 has not bound the pipe yet.",
-      }),
+      readPidRecord: () => current,
       handoverTimeoutMs: 0,
       serviceName,
-      spawnSync,
+      spawnSync: (command, args) => {
+        if (command !== serviceCommand.command || !args.includes("status")) return run(command, args);
+        // The supervisor was verified before this last probe. Its child can
+        // lose the pipe and the supervisor exit while the old owner answers.
+        if (record === "cleared") current = null;
+        if (record === "replaced") current = { ...readyPidRecord, supervisorPid: 4321 };
+        return { status: 0, stdout: JSON.stringify({ ok: true, running: true, pid: 9999 }), stderr: "" };
+      },
       userName: taskUser,
     });
 
-    expect(result).toMatchObject({
-      ok: true,
-      starting: true,
-      serviceName,
-      action: "install",
-      path: taskName,
-    });
-    expect(result.failureStep).toBeUndefined();
-    expect(result.message).toContain("still starting");
+    expect(result).toMatchObject({ ok: starting, serviceName, action: "install", path: taskName });
+    expect(result.starting).toBe(starting ? true : undefined);
+    expect(result.failureStep).toBe(starting ? undefined : "replacement_responsive");
+    expect(result.message).toContain("9999");
   });
 
   it("fails, not starting, when the recorded supervisor pid is not ours", async () => {
@@ -867,53 +859,56 @@ describe("Windows background service helpers", () => {
     expect(result.starting).toBeUndefined();
   });
 
-  it("waits for a young unresponsive brain instead of replacing it", async () => {
+  it.each(["answers", "loses its supervisor"])("leaves a young brain alone when it %s during handover", async (outcome) => {
     const calls: Array<{ command: string; args: string[] }> = [];
-    const spawnSync = spawnSequence(calls, [
-      // legacy task lookups (none)
-      { status: 3, stdout: "", stderr: "" },
-      { status: 3, stdout: "", stderr: "" },
-    ]);
+    const spawnSync = spawnSequence(calls, [{ status: 3, stdout: "", stderr: "" }]);
     const launcherPath = path.join(makeTempHome("ade-windows-service-young-"), "brain-service.ps1");
     const pidPath = `${launcherPath}.pid.json`;
+    const command = { ...serviceCommand, env: { ...serviceCommand.env, ADE_HOME: path.dirname(launcherPath) } };
+    const runtimeEnv = { ...process.env, ...command.env };
     // Pre-render the launcher exactly as the install would, so it reads as unchanged.
-    const machineLayout = resolveMachineAdeLayout(
-      { ...process.env, ...(serviceCommand.env ?? {}) },
-      "win32",
-    );
-    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
-    fs.writeFileSync(launcherPath, `\uFEFF${renderWindowsServiceLauncher(serviceCommand, {
+    const machineLayout = resolveMachineAdeLayout(runtimeEnv, "win32");
+    fs.writeFileSync(launcherPath, `\uFEFF${renderWindowsServiceLauncher(command, {
       pidPath,
       logPath: `${launcherPath}.log`,
       brainOutputLogPath: resolveWindowsBrainOutputLogPath({ launcherPath }),
       heartbeatPath: path.win32.join(machineLayout.runtimeDir, "heartbeat.json"),
       wedgeBreadcrumbPath: path.win32.join(machineLayout.runtimeDir, "event-loop-wedge.json"),
-      adeDir: resolveWindowsAdeDir({ ...process.env, ...(serviceCommand.env ?? {}) }),
+      adeDir: resolveWindowsAdeDir(runtimeEnv),
       mutexName: `Global\\ade-supervisor-${createHash("sha256").update(launcherPath).digest("hex").slice(0, 12)}-${createHash("sha256").update(taskUser).digest("hex").slice(0, 12)}`,
       socketPath: machineLayout.socketPath,
       lastFailurePath: path.win32.join(machineLayout.runtimeDir, "last-failure.json"),
       idleExitPath: path.win32.join(machineLayout.runtimeDir, "brain-idle-exit.json"),
     })}`, "utf8");
     const youngRecord = { ...readyPidRecord, runtimeStartedAtMs: Date.now() - 5_000 };
-    const readinessProbe = vi.fn()
-      .mockReturnValueOnce({ ready: false, diagnostic: "not yet" })
-      .mockReturnValue({ ready: true, diagnostic: "ready" });
+    let record: typeof youngRecord | null = youngRecord;
+    let waited = false;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
 
     const result = await installWindowsService({
-      command: serviceCommand,
+      command,
       launcherPath,
       pidPath,
-      readPidRecord: () => youngRecord,
-      readinessProbe,
+      readPidRecord: () => record,
+      readinessProbe: () => waited
+        ? { ready: true, diagnostic: "ready" }
+        : { ready: false, supervised: true, diagnostic: "not yet" },
       handoverTimeoutMs: 5_000,
-      handoverPollMs: 10,
+      handoverPollMs: 5_000,
+      sleep: async (ms) => {
+        waited = true;
+        clock.mockReturnValue(now + ms);
+        if (outcome !== "answers") record = null;
+      },
       pidAlive: () => true,
       serviceName,
       spawnSync,
       userName: taskUser,
-    });
+    }).finally(() => clock.mockRestore());
 
-    expect(result).toMatchObject({ ok: true, action: "install" });
+    expect(result).toMatchObject({ ok: outcome === "answers", action: "install" });
+    if (outcome !== "answers") expect(result.failureStep).toBe("replacement_responsive");
     expect(result.restarted).toBeUndefined();
     // No run-key rewrite, no supervisor start: the brain was left alone.
     expect(calls.some((call) => call.args.some((arg) => /Add|\/Run|Start-Process/i.test(arg)))).toBe(false);
@@ -1997,38 +1992,41 @@ describe("Windows runtime supervisor", () => {
     });
   });
 
-  it("reports `supervised` from the probe's identity check, never from pid liveness", async () => {
+  it.each([
+    { state: "stable", pids: [4321], identity: true, supervised: true },
+    { state: "recycled", pids: [4321], identity: false, supervised: false },
+    { state: "unknown", pids: [4321], identity: undefined, supervised: false },
+    { state: "rewritten during final check", pids: [4321, null, 4321], identity: true, supervised: true },
+    { state: "rewritten during last poll", pids: [4321, null, 4321], identity: true, supervised: true, poll: true },
+    { state: "removed", pids: [4321, null], identity: true, supervised: false },
+    { state: "replaced", pids: [4321, null, 9876], identity: true, supervised: false },
+    { state: "recycled during rewrite", pids: [4321, null, 4321], identity: false, supervised: false },
+    { state: "changed during recheck", pids: [4321, null, 4321, 9876], identity: true, supervised: false },
+  ])("revalidates supervisor ownership when the PID record is $state", async ({ pids, identity, supervised, poll }) => {
+    const home = makeTempHome("ade-supervisor-recheck-");
     const record = {
-      supervisorPid: 4321,
-      runtimePid: 5678,
-      runtimeStartedAtMs: Date.now(),
-      restartCount: 0,
-      lastExitCode: null,
-      lastExitAt: null,
-      nextRestartAt: null,
-      lastLaunchError: null,
-      sessionBound: null,
+      runtimePid: 5678, runtimeStartedAtMs: Date.now(), restartCount: 0, lastExitCode: null,
+      lastExitAt: null, nextRestartAt: null, lastLaunchError: null, sessionBound: null,
     };
-    const wait = (supervised: boolean | undefined) => waitForWindowsRuntimeReadiness({
-      command: { command: "C:\\ADE\\ade.exe", args: ["serve"] },
-      launcherPath: "C:\\ADE\\brain-service.ps1",
-      pidPath: "C:\\ADE\\brain.pid.json",
-      socketPath: "\\\\.\\pipe\\ade-test",
-      spawnSync,
-      readPidRecord: () => record,
-      readinessProbe: () => ({ ready: false, supervised, diagnostic: "not yet" }),
-      timeoutMs: 0,
-      pollMs: 10,
-    });
-
-    // The recorded pids are alive as far as `process.kill(pid, 0)` is
-    // concerned in every one of these cases -- what differs is whether
-    // `Win32_Process` says the pid is a powershell running OUR launcher. Only
-    // that answer may promote a failed install to "still starting".
-    await expect(wait(true)).resolves.toMatchObject({ ready: false, supervised: true });
-    await expect(wait(false)).resolves.toMatchObject({ ready: false, supervised: false });
-    // A probe that says nothing is unknown, and unknown is not healthy.
-    await expect(wait(undefined)).resolves.toMatchObject({ ready: false, supervised: false });
+    let reads = 0;
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const result = await waitForWindowsRuntimeReadiness({
+      command: { command: "ade.exe", args: ["serve"], env: { ADE_HOME: home } },
+      launcherPath: path.join(home, "brain.ps1"), pidPath: path.join(home, "brain.pid.json"),
+      socketPath: "\\\\.\\pipe\\ade-test", spawnSync: vi.fn(),
+      readPidRecord: () => {
+        const supervisorPid = pids[Math.min(reads++, pids.length - 1)];
+        return supervisorPid == null ? null : { ...record, supervisorPid };
+      },
+      readinessProbe: () => ({
+        ready: false, supervised: reads === 1 && pids.length > 1 ? true : identity, diagnostic: "not yet",
+      }),
+      timeoutMs: poll ? 10 : 0, pollMs: 10, sleep: async (ms) => { now += ms; },
+    }).finally(() => clock.mockRestore());
+    expect(result).toMatchObject({ ready: false, supervised });
+    expect(result.supervisionLost === true).toBe(!supervised && pids.length > 1);
+    expect(reads).toBeLessThanOrEqual(4);
   });
 
   (process.platform === "win32" ? it : it.skip)(

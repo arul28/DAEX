@@ -95,7 +95,9 @@ import {
   FREE_TEXT_VALUE_FLAGS,
   flagNamesOutsideFreeText,
   wordIndexOutsideFreeText,
+  formatMachineChecksCell,
   formatMachineFanOut,
+  formatMachineLoadCell,
   formatMachinesRoster,
   cloudSizeWordArg,
   isCloudLaneMachineSelector,
@@ -254,15 +256,16 @@ export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
-import { isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
-import { searchSettings } from "../../desktop/src/shared/settingsSearch";
+import { isAdeCloudSettingEntry, settingsEntryLabel, settingsLinkLabelPath, settingsTabLabel, type SettingEntry } from "../../desktop/src/shared/settingsManifest";
+import { findSettingsLinks, searchSettings } from "../../desktop/src/shared/settingsSearch";
 import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess";
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
 import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
-import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
+import { reportBrainFailure, startBrainFailureReporting } from "./sentry/brainFailures";
+import { captureError, captureProblem, flushSentry, isSentryActive } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
 import { isMachineScopedAdeAction } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { parseGithubRemoteUrl } from "../../desktop/src/shared/githubRemote";
@@ -447,8 +450,9 @@ import { runCliTurnHook } from "./cliTurnHook";
 import { CLI_TURN_HOOK_COMMAND } from "../../desktop/src/main/services/pty/cliTurnSignals";
 import {
   describePendingInputForAgent,
+  effectivePendingInputDecision,
+  pendingInputItemId,
   resolvePendingInputResponse,
-  type PendingInputResponse,
 } from "../../desktop/src/shared/pendingInputCommand";
 import { adeActionAccess, isBackgroundAdeWrite } from "../../desktop/src/shared/adeActionAccess";
 import {
@@ -584,7 +588,7 @@ import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
 import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
-import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
+import { isValidMcpFieldName, MCP_REGISTRY_LABEL_MAX_LENGTH } from "../../desktop/src/shared/mcpRegistry";
 import { createProjectCopyService } from "./services/projects/projectCopyService";
 import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
@@ -647,7 +651,7 @@ import { createGithubRepoLookup, type GithubApiRequest } from "./services/projec
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
 import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
-import type { SyncProjectCatalogProvider } from "./services/sync/syncHostService";
+import type { SyncProjectCatalogListOptions, SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
 import {
   describeBrainRoleCeiling,
@@ -675,6 +679,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
+import { lostFirstMessageAction, newChatFlagsWithoutLane, newLaneStartFailure, printedMachineFlags, printedTargetFlags } from "./lib/newLaneStart";
 import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
@@ -911,6 +916,7 @@ import {
   parseSnoozeDuration,
   resolveSnoozeUntil,
 } from "./sessionSnoozeDuration";
+import { createDefaultLeadConfig, type SessionLeadConfig } from "../../desktop/src/shared/lead";
 import { snoozeWakeLabel } from "../../desktop/src/renderer/lib/sessionSnooze";
 import type { AdeRuntime } from "./bootstrap";
 import {
@@ -1541,6 +1547,8 @@ export type CliPlan =
       steps: InvocationStep[];
       /** The answer names the chat or CLI session it made: the output adds its `ade link session` link. */
       printsSessionLink?: boolean;
+      /** This plan makes a lane, then a chat in it: the lane's name, and the chat's flags for a start that goes on in that lane. */
+      startsInNewLane?: { laneName: string; surface: "chat" | "cli"; promptIsNextStep: boolean; chatFlags: string };
       visualizer?: "lanes";
       summary?: "status" | "doctor" | "auth";
       formatter?: FormatterId;
@@ -2129,7 +2137,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex scouts list | show | ask | create        ${BRAND.BOTS_NAME}: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -3154,6 +3162,8 @@ ${NEW_CLOUD_HELP}    --reasoning-effort <v> Reasoning tier. Alias: --effort.
   reports back to it. --no-report: it does not report back. --no-parent: a
   separate chat, only when the user asks. --parent <sessionId> names a
   different parent.
+  --lead starts the chat as a DAEX Lead, which runs its own crew. It keeps your
+  access limits.
   Without --permissions, both modes start where a chat would: an Auto
   or full-auto parent's subagent runs as its parent does, otherwise the
   project's default (full access unless configured), never above the agent
@@ -3249,7 +3259,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--keep-chats] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
@@ -3594,7 +3604,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   that work is finished is the user's call. A row leaves the active list when
   the user settles it in ${BRAND.NAME} or when its PR merges. Snooze is the agent-safe
   way to quiet a row you are waiting on — it hides the row without claiming
-  the work is done, and a hand-raise wakes it early.
+  the work is done, and a hand-raise wakes it early. A Lead can't be snoozed.
 
     $ daex session show <id> --text                 Print what the session is doing (status + elapsed), the agent
                                                     processes it is holding open, settle/snooze state, and the wake reason
@@ -3701,7 +3711,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Exit 1 when the host reports no live usage limit.
     $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
                                                     Exit 1 when no other account can take it.
-    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same thread
+    $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a
                                                     usage limit (or other failures you turn on), same chat. set:
@@ -3711,6 +3721,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note --alert-parent "CI broke shared auth" # Managed chat only. Wake a DAEX Lead immediately on an intermediate turn (overrides milestone-only quiet mode).
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for ${STATUS_NOTE_GUIDELINE_WORDS} words or fewer; truncated past ${MAX_STATUS_NOTE_CHARACTERS} characters)
+    $ daex chat lead                                 # Make your own chat a DAEX Lead. No approval needed. Only the user changes or ends a Lead.
     $ daex chat no-reply                             # DAEX Lead only. End a routine background wake silently: the whole turn is hidden from the user. Refused when the user wrote in the turn.
     $ daex chat lead-update --text "All 3 PRs merged; starting beta build" # DAEX Lead only. Post a visible user-facing milestone bubble in the middle of a turn (accepts --text-file <path|->). A normal reply needs no command.
     $ daex chat activity debugging                   Name what this turn is doing when ${BRAND.NAME}'s own detection (from tool calls) cannot tell; use clear to remove it
@@ -3772,7 +3783,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Omit --dispatch to stage for the next turn.
                                                     Claude and Cursor take inline and interrupt; Codex and
                                                     OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends on the same thread, and a Cursor cloud run
+                                                    and resends in the same chat, and a Cursor cloud run
                                                     declines inline and stages instead. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
@@ -3929,6 +3940,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --no-fast, --standard   Disable fast mode explicitly.
     --print-config          Print the createSession payload and permission mapping;
                             does not create a chat.
+    --lead                  Start the chat as a DAEX Lead, which runs its own crew.
+                            It keeps your access limits.
     --parent <sessionId>    Link the new chat as a child of that session.
                             Defaults to $ADE_CHAT_SESSION_ID in tracked agent shells.
     --no-parent             A separate top-level chat that does not report back.
@@ -3958,7 +3971,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     a move with --to refuses both.
     Same-provider, same-lane forks use the provider's own native fork where
     available; switching provider or lane replays the transcript onto a fresh
-    thread in the target lane's worktree, dropping oldest turns only if the
+    chat in the target lane's worktree, dropping oldest turns only if the
     transcript exceeds the replay budget (a share of the target model's context
     window) or the provider input limit.
 
@@ -4122,7 +4135,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     wait    Keep the current turn alive and restart its stalled-turn watchdog.
     nudge   Ask the current provider turn for a short status update.
     retry   Interrupt, then retry on the same provider runtime.
-    resume  Restart the provider runtime, resume its thread, then retry.
+    resume  Restart the provider runtime, resume the chat, then retry.
     resume-turn
             Continue a stopped, failed or crashed Cursor turn (local chats)
             from its last saved step; --turn is that turn. When Cursor can't,
@@ -4480,9 +4493,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
 
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
-    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
-    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Paid plan, default account ASC team only
+    $ daex apple release --upload --text         Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>" --upload  Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud --upload  No Mac or credits needed. Uses your default ASC team.
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 
@@ -4730,6 +4743,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Drag inside a window (--real: onto another app)
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
+    $ daex screen wait --window 42 --gone "Saving" --text
     $ daex screen watch --pattern "Build succeeded" --text
                                                     Watch for a settled screen change (also watches, unwatch, settle)
 
@@ -5737,7 +5751,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   window near its limit blocks the plan. The router runs in shadow mode: it
   logs the route it would have picked for each subagent and changes nothing.
   Registry data is based on Artificial Analysis (artificialanalysis.ai). The
-  efficiency report replays every chat thread from the turn ledger — history
+  efficiency report replays every chat from the turn ledger — history
   from day one — and the shadow-logged subagents; dollars are list prices.
 
     $ daex router routes --text                     Every route with score, cost, time, and billing
@@ -5746,7 +5760,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     The route it would pick for one task (dry run)
     $ daex router pick "fix the flaky test" --provider codex --model gpt-6-sol --kind light_edit
     $ daex router shadow --days 7 --text            What it would have changed for recent subagents
-    $ daex router efficiency --days 7 --text        What it would have saved across every chat thread and subagent
+    $ daex router efficiency --days 7 --text        What it would have saved across every chat and subagent
     $ daex router refresh --text                    Fetch the newest registry (signed-in accounts)
 
   Env: ADE_MODEL_ROUTER_SHADOW=0 stops the shadow log; ADE_MODEL_REGISTRY_FILE=<path>
@@ -6171,7 +6185,9 @@ ${ASC_HELP}`,
                                                     cleanup, biggest disk first. --deleted, --project <origin>
     $ daex cloud lanes <lane> --text              One lane and its saved chats (<lane>: name, id, branch or link)
     $ daex cloud lanes delete <lane>              Delete the lane, its computer and its saved chats.
-                                                    ${BRAND.NAME} checks its work first; the card also offers Keep for later
+                                                    ${BRAND.NAME} checks its work first; the card also offers Keep for later.
+                                                    Work that isn't on GitHub is kept 30 days (Settings, Recently
+                                                    deleted). --without-copy: delete it for good
     $ daex cloud lanes free <lane>                Keep for later: push its work, remove its computer, keep the lane
     $ daex cloud lanes start <lane> [--size medium | --type standard --memory 16]
                                                     A new computer for a lane whose computer was deleted, on its branch
@@ -6243,8 +6259,9 @@ ${ASC_HELP}`,
   A friend's invite or a promo code is entered at the top of Settings, within ${CLOUD_REFERRAL_ENTER_DAYS} days of signing up.
   An account takes one of either; a promo code's credits arrive when it first uses ${BRAND.CLOUD_NAME}.
   Credits from invites and promo codes never expire; they are used after the plan's credits and before
-  extra credits. The free plan is given once per computer and once per GitHub
-  account, which must be at least 30 days old (or add a card, no charge).
+  extra credits. Free needs only a ${BRAND.NAME} account. One free plan per computer
+  and per GitHub account. For a higher daily limit on Free Models, connect a
+  GitHub account at least 30 days old or add a card in Settings (no charge).
 
   Plans: Free, Plus, Pro and Max. \`daex cloud status\` lists each with its price,
   cloud computers and credits, from ${BRAND.CLOUD_NAME} itself. Change it in Settings › ${BRAND.CLOUD_NAME} › Plans.
@@ -6270,17 +6287,16 @@ ${ASC_HELP}`,
   "mcp servers": `${ADE_BANNER}
   ${BRAND.NAME} MCP servers (daex://settings/mcp.servers)
 
-  The MCP servers every agent ${BRAND.NAME} launches gets, defined once for the
-  person's account. Values (tokens, keys) live in the account vault and are
-  never shown: the list says only whether each one is set.
+  The list shows what this project and computer can use. The account vault
+  holds credentials. The list shows only whether each one is set.
 
-    $ daex mcp servers --text                        Every server in ${BRAND.NAME}, where it is on, what is set;
-                                                     and servers other tools' configs here have that ${BRAND.NAME} does not
+    $ daex mcp servers --text                        Every server in ${BRAND.NAME}, its state for this computer and project,
+                                                     what is set, and servers other tools' configs here have that ${BRAND.NAME} does not
 
-  Asking the person to add one (agents: use this, never ask them to paste a
-  key into chat). The chat shows an MCP server card with exactly what runs;
-  the person approves it, in every permission mode, and types any values.
-  ${BRAND.NAME} saves the server to their account, on all their machines:
+  The person approves each request on a card, chooses access, and enters any
+  keys there. Never ask for a key in chat. A first connection defaults to all
+  current and future projects and computers, including ${BRAND.CLOUD_NAME}.
+  Individual project and computer restrictions still apply.
 
     $ daex mcp servers add notion --reason "To read the spec page"
       A quick setup from ${BRAND.NAME}'s catalogue: the vendor's own address. Names:
@@ -6289,12 +6305,19 @@ ${ASC_HELP}`,
     $ daex mcp servers add sentry --import --reason "To read the crash"
       A server another tool here already has (see the list); its values are copied.
     $ daex mcp servers add team-db --reason "To query the staging data" --env DB_TOKEN -- npx -y @example/db-mcp
-      A local server: the command line after --. --env NAME for each value it reads.
+      A local server: the command line after -- (every argument after -- is passed through untouched). --env NAME for each value it reads.
     $ daex mcp servers add team-wiki --reason "To read the runbook" --url https://mcp.example.com/mcp [--sse] [--header Authorization]
       A remote server.
-      --timeout 30m (default, 2h at most). Returns at once if ${BRAND.NAME} already has that name, URL, or command line.
+    $ daex mcp servers add sentry --another "Work" --reason "To read issues for this client"
+      Request a separate account with a distinct label (up to ${MCP_REGISTRY_LABEL_MAX_LENGTH} characters).
+      The card offers to use just this account in the current project or keep both.
+      --timeout 30m (default, 2h at most). An active match normally returns immediately.
       Prints {name, added: true, missing, next} | {name, already: true, existing, next} | {name, declined: true}
         | {name, integration, connected, next} (github, linear, atlassian)
+
+  If the server is off here, respect that choice. Link daex://settings/projects.list
+  to change accounts for a project or daex://settings/mcp.servers to review access.
+  Use --another only when the person wants a separate account.
 
   Never guess a server's address. If you do not know the server, say so and
   ask the person for its link, or offer to search for it; raise the card only
@@ -8078,6 +8101,8 @@ function outputOnlyTextCommand(command: readonly string[]): boolean {
   const family = command[0]?.toLowerCase() ?? "";
   const name = CLI_COMMAND_ALIASES[family] ?? family;
   if (OUTPUT_ONLY_TEXT_COMMANDS.has(name)) return true;
+  // A machine name can precede the verb. Only terminal write takes text as input.
+  if (name === "terminal") return firstStandalonePositional(command.slice(1))?.toLowerCase() === "watch";
   const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
   if (name === "chat") return verb === "group" || verb === "wait-event" || verb === "event-waits";
   if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
@@ -10463,9 +10488,10 @@ function buildLanePlan(args: string[]): CliPlan {
     const force = readFlag(args, ["--force"]);
     const deleteBranch = readFlag(args, ["--delete-branch"]);
     const deleteRemoteBranch = readFlag(args, ["--delete-remote-branch"]);
+    const keepChats = readFlag(args, ["--keep-chats"]);
     if (isRemoteWorkLaneId(laneId)) {
       // A chat's code on another machine: no lane row, no branch of its own, and nothing to preview.
-      if (dryRun || deleteBranch || deleteRemoteBranch) {
+      if (dryRun || deleteBranch || deleteRemoteBranch || keepChats) {
         throw new CliUsageError(`${laneId} is a chat's code on another machine, not a lane: only --force and --machine go with it.`);
       }
       return remoteWorkCopyDeletePlan(laneId, force);
@@ -10475,6 +10501,7 @@ function buildLanePlan(args: string[]): CliPlan {
       force,
       deleteBranch,
       deleteRemoteBranch,
+      ...(keepChats ? { keepChats } : {}),
     });
     if (dryRun) {
       return { kind: "static", value: { ok: true, dryRun: true, action: "lane.delete", input }, formatter: "action-result" };
@@ -10831,6 +10858,21 @@ function readFastTierFlag(args: string[]): "ultrafast" | undefined {
   return readFlag(args, ["--ultrafast"]) ? "ultrafast" : undefined;
 }
 
+/** What makes a chat a DAEX Lead from here: the plain role, with a look picked at random. */
+function newLeadArgs(): { lead: SessionLeadConfig } {
+  return { lead: createDefaultLeadConfig({ seed: randomUUID() }) };
+}
+
+/** `--lead` on a new chat, to spread into its create args. */
+function readNewLeadFlag(args: string[]): { lead?: SessionLeadConfig } {
+  const end = firstTerminatorIndex(args);
+  // Not the words of a prompt: after `--`, or the value of another flag.
+  const index = args.findIndex((arg, at) => arg === "--lead" && (end < 0 || at < end) && !VALUE_CARRIER_FLAGS.has(args[at - 1] ?? ""));
+  if (index < 0) return {};
+  args.splice(index, 1);
+  return newLeadArgs();
+}
+
 /**
  * A merged call's provider, read as the flag is: `--arg provider=` and
  * `--input-json` land here too. A blank one is left out: the call's default applies.
@@ -11053,6 +11095,7 @@ function applyMergedProviderTitle(input: JsonObject): void {
 }
 
 function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan {
+  const chatFlags = newChatFlagsWithoutLane(args);
   const mode = readNewChatMode(args, defaultMode);
   const prompt = readNewChatPrompt(args);
   const lane = resolveNewChatLaneArgs(args, prompt);
@@ -11064,6 +11107,8 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   const droidPermissionMode = readDroidPermissionMode(args);
   const fastMode = readFastModeFlag(args);
   const title = readValue(args, ["--title"]);
+  const lead = readNewLeadFlag(args);
+  if (lead.lead && mode !== "chat") throw new CliUsageError("--lead applies to chat mode only.");
   const printConfig = readFlag(args, ["--print-config"]);
 
   // One options object per surface, so the profile the flag is checked against
@@ -11124,6 +11169,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
         ...(droidPermissionMode ? { droidPermissionMode } : {}),
         ...devinPermissionArgs,
         ...copilotFlags,
+        ...lead,
         title,
         surface: readValue(args, ["--surface"]) ?? "work",
         ...(instanceId ? { instanceId } : {}),
@@ -11196,6 +11242,9 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   }
 
   const steps: InvocationStep[] = [];
+  const startsInNewLane = lane.autoCreateLane
+    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", surface: defaultMode, promptIsNextStep: mode === "chat" && Boolean(prompt), chatFlags } }
+    : {};
   if (lane.autoCreateLane) {
     const create = { ...(lane.createLaneArgs ?? {}) };
     const start = laneStartFromFlags(isRecord(create._startFlags) ? create._startFlags as LaneStartFlags : null);
@@ -11226,6 +11275,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
       formatter: "pty-create",
       printsSessionLink: true,
       steps,
+      ...startsInNewLane,
       ...laneSetupTimeout,
     };
   }
@@ -11278,6 +11328,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
     label: "new chat",
     printsSessionLink: true,
     steps,
+    ...startsInNewLane,
     ...laneSetupTimeout,
   };
 }
@@ -14205,6 +14256,22 @@ function buildSearchPlan(args: string[]): CliPlan {
   };
 }
 
+const TERMINAL_WATCH_FLAGS: StrictFlagSpec = {
+  values: {
+    "--chat": "chat", "--chat-session": "chat", "--chat-session-id": "chat",
+    "--command": "command", "-c": "command",
+    "--pty": "ptyId", "--pty-id": "ptyId",
+    "--terminal": "terminalId", "--terminal-id": "terminalId",
+    "--match": "match", "--grep": "match",
+    "--lifetime": "lifetime", "--for": "lifetime",
+    "--lane": "laneId", "--lane-id": "laneId",
+  },
+  booleans: {},
+  // A missing filter must not turn `--lifetime 30m` into a watch on terminal "30m".
+  allowLeadingDash: (key, value) => key === "match" && value !== "--"
+    && (!value.startsWith("--") || !Object.hasOwn(TERMINAL_WATCH_FLAGS.values, value.split("=")[0]!)),
+};
+
 function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = null): CliPlan {
   const sub = firstPositional(args) ?? "active";
   if (sub === "actions")
@@ -14340,11 +14407,14 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     };
   }
   if (sub === "watch") {
-    // The chat to wake: an agent's own shell names it in ADE_CHAT_SESSION_ID.
-    const explicitChat = readValue(args, ["--chat", "--chat-session", "--chat-session-id"]);
-    const command = readValue(args, ["--command", "-c"]);
-    const ptyId = readValue(args, ["--pty", "--pty-id"]);
-    const terminalId = readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args);
+    // Read in order so a filter like "-c" cannot become a command or a terminal id.
+    const { values, positional } = parseStrictFlags("terminal watch", args, TERMINAL_WATCH_FLAGS, {
+      createUsageError: (message) => new CliUsageError(message),
+      positionalName: "terminal id",
+    });
+    const { chat: explicitChat, command, ptyId, match, lifetime, laneId } = values;
+    if (values.terminalId && positional) throw new CliUsageError("terminal watch takes only one terminal id.");
+    const terminalId = values.terminalId ?? positional;
     if (remote != null) {
       if (command?.trim()) {
         throw new CliUsageError(
@@ -14367,11 +14437,11 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
       // From an agent's own shell the agent armed it.
       armedBy: explicitChat ? "user" : "agent",
     };
-    maybePut(input, "match", readValue(args, ["--match", "--grep"]) ?? undefined);
-    maybePut(input, "lifetime", readValue(args, ["--lifetime", "--for"]) ?? undefined);
+    maybePut(input, "match", match ?? undefined);
+    maybePut(input, "lifetime", lifetime ?? undefined);
     maybePut(input, "command", command ?? undefined);
     if (command?.trim()) Object.assign(input, callerProviderHomeEnv(remote != null));
-    maybePut(input, "laneId", readValue(args, ["--lane", "--lane-id"]) ?? undefined);
+    maybePut(input, "laneId", laneId ?? undefined);
     maybePut(input, "ptyId", ptyId ?? undefined);
     maybePut(input, "terminalId", terminalId ?? undefined);
     return {
@@ -14664,6 +14734,7 @@ const CHAT_LAUNCH_TERMINAL_PHASES = new Set(["completed", "failed", "cancelled"]
  */
 function buildChatLaunchPlan(args: string[]): CliPlan {
   refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+  const lead = readNewLeadFlag(args);
   const modelArg = readValue(args, ["--model"]);
   const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
   const permissionMode = readValue(args, ["--permission-mode", "--permissions"]);
@@ -14725,6 +14796,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   if (fastMode !== undefined) create.fastMode = fastMode;
   if (readFastTierFlag(args)) create.fastTier = "ultrafast";
   if (noParent) create.noParent = true;
+  Object.assign(create, lead);
   const launchArgs: JsonObject = {
     kind: "chat",
     // Nothing on this side opens the chat; "foreground" is for a client that does.
@@ -15041,6 +15113,8 @@ export function formatChatLaunch(value: unknown): string {
     // Someone used its computer meanwhile: `launch-cancel` keeps it, and only `--delete-computer` deletes that work too.
     ["cancel", isRecord(snapshot.cloud) && snapshot.cloud.computerInUse === true && (snapshot.phase === "running" || snapshot.phase === "failed") ? `${CLOUD_LAUNCH_IN_USE_CANCEL_NOTE.replace(/; that work is deleted too\.$/, ".")} launch-cancel keeps the computer; launch-cancel --delete-computer deletes it and that work.` : null],
     ["error", snapshot.error],
+    // It ended with its computer: what to do about the prompt (`LAUNCH_CHECK_THE_CHAT`). A plain cancel says nothing here.
+    ["note", isRecord(snapshot.cloud) && snapshot.cloud.computerGone === true && snapshot.phase !== "failed" ? asString(snapshot.cloud.endNote) : null],
     // A cancel whose computer isn't deleted yet (`error` says who keeps trying): a cancel sent again tries at once.
     ["delete", isRecord(snapshot.cloud) && snapshot.cloud.computerLeft === true ? `daex chat launch-cancel ${asString(snapshot.launchId) ?? "<launch>"} --machine cloud again tries the delete now.` : null],
     ["wait", wrapper?.error === "timed_out" ? `timed out after ${String(wrapper.elapsedMs)}ms` : null],
@@ -15193,7 +15267,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
   }
   // Pure: params and shapeResult both derive from the listed inputs, so the
   // printed result never depends on which of them ran first.
-  const resolve = (values: JsonObject): PendingInputResponse => {
+  const resolve = (values: JsonObject) => {
     const pendingValue = values.pending;
     const listed = !(isRecord(pendingValue) && pendingValue.ok === false);
     const requests = firstArray(unwrapActionEnvelope(pendingValue), ["requests"]) as unknown as PendingInputRequest[];
@@ -15204,7 +15278,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
       }
     }
     try {
-      return resolvePendingInputResponse(requests, listed, {
+      const response = resolvePendingInputResponse(requests, listed, {
         sessionId,
         itemId: requestedItemId,
         options: optionArgs,
@@ -15213,6 +15287,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         text,
         decision: explicitDecision,
       });
+      return { response, requests };
     } catch (error) {
       throw new CliUsageError(error instanceof Error ? error.message : String(error));
     }
@@ -15221,7 +15296,10 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
     kind: "execute",
     label: "chat respond",
     shapeResult: (values) => {
-      const { itemId, decision, kind, title } = resolve(values);
+      const { response, requests } = resolve(values);
+      const { itemId, kind, title } = response;
+      const request = requests.find((entry) => pendingInputItemId(entry) === itemId);
+      const decision = effectivePendingInputDecision(request, response);
       // The step's value is the action envelope (`{ domain, action, result }`);
       // the handoff's id lives one level in, beside `ok`.
       const actionResult = unwrapActionEnvelope(values.result);
@@ -15239,7 +15317,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         unwrapToolResult: true,
         calls: { name: "run_ade_action", domain: "chat", action: "respondToInput" },
         params: (values) => {
-          const { itemId, decision, answers, responseText } = resolve(values);
+          const { itemId, decision, answers, responseText } = resolve(values).response;
           return {
             name: "run_ade_action",
             arguments: {
@@ -15430,7 +15508,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // the caller's own $ADE_CHAT_SESSION_ID and accept --session <id>.
   // `generate-names` takes no text, so a bare id names the session to rename
   // (otherwise it renamed the caller's own chat and lane by surprise).
-  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply";
+  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply" || sub === "lead";
   // New-lane launches take a prompt (`launch`) or a launch id (`launch-status`,
   // `launch-cancel`), never a session positional; they read their own.
   const launchSub = sub === "launch" || sub === "launches"
@@ -15510,6 +15588,20 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
           "chat",
           "leadSilent",
           collectGenericObjectArgs(args, targetSessionId ? { sessionId: targetSessionId } : {}),
+        ),
+      ],
+    };
+  }
+  if (sub === "lead") {
+    return {
+      kind: "execute",
+      label: "chat lead",
+      steps: [
+        actionStep(
+          "result",
+          "session",
+          "setLead",
+          withSession({ ...(sessionId ? {} : { sessionId: envChatSessionId() }), ...newLeadArgs() }),
         ),
       ],
     };
@@ -15956,6 +16048,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   }
   if (sub === "create") {
     refuseRemovedFlags(args, REMOVED_LAUNCH_FLAGS);
+    const lead = readNewLeadFlag(args);
     const modelArg = readValue(args, ["--model"]);
     const reasoningEffort = readValue(args, ["--reasoning-effort", "--effort"]);
     const fastMode = readFastModeFlag(args);
@@ -16038,6 +16131,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       ]),
       droidPermissionMode: readDroidPermissionMode(args),
       ...readCopilotLaunchFlags(args, provider ?? ""),
+      ...lead,
       title: readValue(args, ["--title"]),
       surface: readValue(args, ["--surface"]) ?? "work",
       // Which of this machine's provider accounts the session signs in as.
@@ -25530,20 +25624,28 @@ type SettingsFindRow = {
 };
 
 /**
- * `ade settings find <words>`: where a setting (or an ADE page) is, as a link
- * the chat draws as a chip. Read from the manifest this binary ships with, so
+ * `ade settings find <words>`: where a setting, a whole settings page or an
+ * ADE page is, as a link the chat draws as a chip. Read from the manifest this binary ships with, so
  * it needs no brain and costs one short line per hit.
  */
 function findSettings(query: string): { query: string; results: SettingsFindRow[] } {
-  const rows: SettingsFindRow[] = searchSettings(query, { limit: 3, excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((entry) => {
+  const cardRow = (entry: SettingEntry): SettingsFindRow => {
     const access = settingAgentAccess(entry.id);
     return {
-      path: settingsEntryLabel(entry),
+      path: `${settingsEntryLabel(entry)}${entry.webOnly ? ` (only in ${BRAND.NAME} Web)` : ""}`,
       link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${entry.id}`,
       onlyUser: access.agent === "owner-only" ? access.explanation : null,
       names: SETTING_VALUES.filter((value) => value.entryId === entry.id).slice(0, 4).map((value) => value.id),
     };
-  });
+  };
+  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) });
+  const rows: SettingsFindRow[] = found.map((link) => (link.kind === "card"
+    ? cardRow(link.entry)
+    : { path: `${settingsLinkLabelPath(link).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${link.tab}`, onlyUser: null }));
+  // Last, so DAEX Web's own cards never take a place from a setting every app has.
+  // One named like its page is that page.
+  const [webCard] = searchSettings(query, { limit: 1, everyWord: true, excluded: (entry) => entry.webOnly !== true });
+  if (webCard && webCard.label !== settingsTabLabel(webCard.tab)) rows.push(cardRow(webCard));
   const words = new Set(query.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean));
   for (const place of OPEN_PLACES) {
     if (rows.length >= 4) break;
@@ -26919,7 +27021,7 @@ function buildCloudLanesPlan(args: string[], flags: { project: string | null; si
       if (args.includes("--keep-chats")) {
         throw new CliUsageError("--keep-chats is gone: the delete card asks the person. Delete lane deletes the lane, its computer and its saved chats; to keep the lane and its chats, run: daex cloud lanes free <lane>");
       }
-      return cloudStep("lane delete", "lane_delete", { lane }, "cloud-result", true);
+      return cloudStep("lane delete", "lane_delete", { lane, ...(args.includes("--without-copy") ? { withoutCopy: true } : {}) }, "cloud-result", true);
   }
 }
 
@@ -27086,6 +27188,45 @@ function formatCloudResult(value: unknown): string {
   return JSON.stringify(raw, null, 2);
 }
 
+const MCP_SERVERS_FENCE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--reason", "--why", "--message", "--timeout", "--session", "--session-id",
+  "--command", "--url", "--transport", "--name", "--arg", "--env", "--header",
+]);
+
+/** Keep --arg and other literal field values distinct from MCP flags when
+ * the shared value readers subsequently consume the options in any order. */
+function mcpAddOptions(args: string[]): string[] {
+  const options: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (ANYWHERE_OUTPUT_SWITCHES.has(flag)) continue;
+    if (flag !== "--another" && !MCP_SERVERS_FENCE_VALUE_FLAGS.has(flag)) {
+      options.push(flag);
+      continue;
+    }
+    const value = args[++i];
+    if (value == null || (flag === "--another" && value.startsWith("-"))) {
+      throw new CliUsageError(`${flag} requires a value.`);
+    }
+    options.push(`${flag}=${value}`);
+  }
+  return options;
+}
+
+function validateMcpAnotherLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliUsageError("--another requires a non-empty account label (for example, --another \"Work\").");
+  }
+  if (Array.from(trimmed).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+    throw new CliUsageError("--another label must be a single line with no control characters.");
+  }
+  if (trimmed.length > MCP_REGISTRY_LABEL_MAX_LENGTH) {
+    throw new CliUsageError(`--another label must be at most ${MCP_REGISTRY_LABEL_MAX_LENGTH} characters.`);
+  }
+  return trimmed;
+}
+
 /** `ade mcp servers …`: the MCP registry. `args` are the words after `servers`. */
 function buildMcpServersPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) {
@@ -27093,10 +27234,16 @@ function buildMcpServersPlan(args: string[]): CliPlan {
   }
   // The command line of a local server is everything after `--`, split off
   // before any flag reader can take a token from it.
-  const fence = args.indexOf("--");
+  const fence = terminatorIndex(args, MCP_SERVERS_FENCE_VALUE_FLAGS);
   const commandLine = fence >= 0 ? args.splice(fence).slice(1) : [];
   const sub = firstPositional(args) ?? "list";
+  if (sub === "help") {
+    return { kind: "help", text: HELP_BY_COMMAND["mcp servers"] ?? topLevelHelpText() };
+  }
   if (sub === "list" || sub === "ls" || sub === "status") {
+    if (args.some((arg) => arg === "--another" || arg.startsWith("--another="))) {
+      throw new CliUsageError("--another is only for `daex mcp servers add <name> --another <label> --reason \"…\"`.");
+    }
     return {
       kind: "execute",
       label: "mcp servers",
@@ -27105,6 +27252,10 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "add" || sub === "request") {
+    args = mcpAddOptions(args);
+    const labels = readRepeatedValues(args, ["--another"]);
+    if (labels.length > 1) throw new CliUsageError("Pass --another once with a single account label.");
+    const another = labels.length ? validateMcpAnotherLabel(labels[0]!) : null;
     const reason = readValue(args, ["--reason", "--why", "--message"]);
     const timeoutValue = readValue(args, ["--timeout"]);
     const sessionId = readValue(args, ["--session", "--session-id"]);
@@ -27124,6 +27275,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const envNames = fieldNames("--env");
     const headerNames = fieldNames("--header");
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
+    if (args.length) {
+      throw new CliUsageError("Unexpected MCP server option. Choose project and computer access on the card. Put command arguments after --.");
+    }
     if (!name) throw new CliUsageError("Name the server: daex mcp servers add <name> --reason \"…\" …");
     if (!reason?.trim()) {
       throw new CliUsageError("mcp servers add needs --reason \"…\": one line telling the person why you want it.");
@@ -27146,6 +27300,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         // A bare name: ADE's catalogue entry when there is one, else another
         // tool's server. The host decides; --import forces the other tool's.
         ...(describes ? { source: "agent" } : imported ? { source: "imported" } : {}),
+        ...(another ? { another } : {}),
         ...(command ? { command, args: commandArgs } : {}),
         ...(url?.trim() ? { url: url.trim(), transport: sse ? "sse" : (transport?.trim() || "http") } : {}),
         ...(envNames.length ? { envNames } : {}),
@@ -27156,7 +27311,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
       // The wait for the person is the point of the command; the transport
       // must outlive it.
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to add the MCP server ${name} in the chat. Waiting for them to add it or decline…`,
+      progressNotice: another
+        ? `Requesting approval in chat to add ${name} (${another}) as a separate MCP account…`
+        : `Requesting approval in chat to add the MCP server ${name}…`,
     };
   }
   if (sub === "remove" || sub === "rm" || sub === "delete") {
@@ -27164,6 +27321,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const timeoutValue = readValue(args, ["--timeout"]);
     const sessionId = readValue(args, ["--session", "--session-id"]);
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
+    if (args.some((arg) => arg === "--another" || arg.startsWith("--another="))) {
+      throw new CliUsageError("--another is only for `daex mcp servers add <name> --another <label> --reason \"…\"`.");
+    }
     if (!name) throw new CliUsageError("Name the server: daex mcp servers remove <name>");
     const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
@@ -27177,7 +27337,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         ...(sessionId ? { chatSessionId: sessionId } : {}),
       })],
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to remove the MCP server ${name} in the chat. Waiting for them to answer…`,
+      progressNotice: `Requesting approval in chat to remove the MCP server ${name}…`,
     };
   }
   throw new CliUsageError(`Unknown 'daex mcp servers' command "${sub}". Use list, add or remove.`);
@@ -32533,10 +32693,44 @@ function buildMachinesPlan(args: string[]): CliPlan {
       const raw = values.result;
       const list = isRecord(raw) && isRecord(raw.result) && asString(raw.domain) && asString(raw.action) ? raw.result : raw;
       if (!isRecord(list) || !Array.isArray(list.machines)) return list;
+      const cloudKnown = isRecord(values.cloud);
+      const cloudKeys = cloudComputerKeysOf(values.cloud);
       const canRun = cloudCanRunOf(values.cloud);
+      const rosterRaw = isRecord(values.roster) && Array.isArray(values.roster.machines)
+        ? values.roster.machines.filter(isRecord)
+        : [];
+      const rosterByKey = new Map<string, JsonObject>();
+      for (const row of rosterRaw) {
+        const key = asString(row.machineKey)?.toLowerCase();
+        if (key) rosterByKey.set(key, row);
+      }
+      const markedRaw = markCloudComputers(list.machines, cloudKeys);
+      const marked = Array.isArray(markedRaw)
+        ? markedRaw.map((entry: unknown) => {
+            if (!isRecord(entry)) return entry;
+            const key = asString(entry.machineKey)?.toLowerCase();
+            const extra = key ? rosterByKey.get(key) : undefined;
+            const merged: JsonObject = extra
+              ? {
+                  ...entry,
+                  ...(extra.isThisMachine === true ? { isThisMachine: true } : {}),
+                  ...(extra.cloud === true ? { cloud: true } : {}),
+                  ...(asString(extra.loadStatus) && !asString(entry.loadStatus) ? { loadStatus: extra.loadStatus, loadSummary: extra.loadSummary ?? null } : {}),
+                  ...(asString(extra.healthStatus) && !asString(entry.healthStatus) ? { healthStatus: extra.healthStatus } : {}),
+                  ...(entry.checksAllowed === undefined && extra.checksAllowed !== undefined ? { checksAllowed: extra.checksAllowed } : {}),
+                  ...(extra.checksAllowedExplicit === true ? { checksAllowedExplicit: true } : {}),
+                }
+              : entry;
+            const isCloudEntry = merged.cloud === true || isRecord(merged.cloud);
+            if (isCloudEntry) return { ...merged, cloud: true, checksAllowed: false };
+            // Fail closed when Cloud computer list could not be read: never report `checksAllowed: true`.
+            if (!cloudKnown && merged.checksAllowed === true) return { ...merged, checksAllowed: null };
+            return merged;
+          })
+        : markedRaw;
       return {
         ...list,
-        machines: markCloudComputers(list.machines, cloudComputerKeysOf(values.cloud)),
+        machines: marked,
         // What DAEX Cloud can start when none of these machines fits.
         ...(canRun.length ? { cloudCanRun: canRun } : {}),
       };
@@ -32548,7 +32742,7 @@ function buildMachinesPlan(args: string[]): CliPlan {
         formatter: "machines-roster",
         machineOnly: true,
         machineAutoStart: true,
-        steps: [{ key: "result", method: "machines.list", params: { includeProjects } }, cloudStep],
+        steps: [{ key: "result", method: "machines.list", params: { includeProjects, includeHealth: true } }, cloudStep],
         shapeResult: withCloudMarks,
       };
     }
@@ -32559,7 +32753,11 @@ function buildMachinesPlan(args: string[]): CliPlan {
       machineOnly: true,
       machineAutoStart: true,
       connectRole: "cto",
-      steps: [accountActionStep("result", "listMachines"), cloudStep],
+      steps: [
+        accountActionStep("result", "listMachines"),
+        { key: "roster", method: "machines.list", params: { includeProjects: false, includeHealth: true }, optional: true, timeoutMs: 3_500 },
+        cloudStep,
+      ],
       shapeResult: withCloudMarks,
     };
   }
@@ -36055,9 +36253,12 @@ function removeDeadDevAccountStores(root: string): void {
   }
 }
 
+type ServeStartupReport = { mode: "off" | "capture" | "flush"; recoveryCode?: AdeRecoveryErrorCode };
+
 async function runServe(
   rest: string[],
   options: GlobalOptions,
+  startupReport: ServeStartupReport,
 ): Promise<unknown | null> {
   const args = [...rest];
   if (readFlag(args, ["--install-service"])) {
@@ -36133,6 +36334,10 @@ async function runServe(
   // it the explicit profile from this runtime invocation so its default
   // account uses the same isolated home as the embedded chat service.
   process.env.ADE_RUNTIME_PROFILE = runtimeProfile ?? "full";
+  if (!embedded && isSentryActive()) {
+    startBrainFailureReporting();
+    startupReport.mode = "capture";
+  }
   // One decision, two surfaces: the sentence below and the `brain.jsonl`
   // warning after the socket is up. `describeBrainRoleCeiling` returns null
   // exactly when the ceiling is not worth naming, so the warning reads that
@@ -36765,11 +36970,13 @@ async function runServe(
     // The wipe swept but could not record it: DAEX must not run over a home
     // the next start would sweep again. A home it cannot write is unusable anyway.
     if (wipeResume === "unsaved") {
+      if (startupReport.mode === "capture") startupReport.mode = "flush";
       headlessProjectLogger.error("account.machine_wipe_resume_unsaved", {});
       throw new Error(`${BRAND.NAME} could not record that this computer's wipe finished, so it did not start. Check that ${layout.adeDir} can be written, then start ${BRAND.NAME} again.`);
     }
     // A full sweep is still owed: anything DAEX wrote now would be removed by it.
     if (wipeResume === "blocked") {
+      if (startupReport.mode === "capture") startupReport.mode = "flush";
       headlessProjectLogger.error("account.machine_wipe_resume_blocked", {});
       throw new Error(`${BRAND.NAME} is still wiping this computer and could not read part of ${layout.adeDir} (the folder itself, projects.json or provider-logins). Make it readable, or remove the file it cannot read, then start ${BRAND.NAME} again.`);
     }
@@ -36982,11 +37189,12 @@ async function runServe(
   const toMobileProjectSummary = (
     record: ProjectRecord,
     overrides: Partial<SyncMobileProjectSummary> = {},
+    options?: SyncProjectCatalogListOptions,
   ): SyncMobileProjectSummary => {
     const sharedName = projectRecords.name(record);
     return headlessMobileProjectSummary(
       sharedName ? { ...record, displayName: sharedName } : record,
-      mobileProjectIconDataUrl(record),
+      options?.includeIcons === false ? null : mobileProjectIconDataUrl(record),
       // The phone joins the card to its account project by this id first.
       {
         ...publicAccountProjectFields(record, brainAccountUserId),
@@ -37170,11 +37378,11 @@ async function runServe(
   const cloudMemoryGuardModule = isAdeCloudComputer() ? await import("./services/power/cloudMemoryGuard") : null;
   const cloudMemoryGuard = cloudMemoryGuardModule?.startCloudMemoryGuard({
     logger: headlessProjectLogger,
-    onKill: (kill) => {
+    onKill: (kill, confirmOwner) => {
       void (async () => {
-        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger);
-      })().catch((error: unknown) => {
-        headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { error: error instanceof Error ? error.message : String(error) });
+        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger, confirmOwner);
+      })().catch(() => {
+        headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { phase: "notify_runtimes", outcome: "failed" });
       });
     },
   }) ?? null;
@@ -37807,9 +38015,10 @@ async function runServe(
         adeHome: layout.adeDir,
         readBusy: readCloudBusy,
         requestIdleSleep: async (instanceId, extras) => {
-          const client = await (await getCloudBrainAccess()).client();
-          if (!client) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
-          await client.requestIdleSleep(instanceId, { backupReportId: extras?.backupReportId ?? null, signal: extras?.signal });
+          // Same single access check as client(), retaining its bounded reason.
+          const access = await (await getCloudBrainAccess()).readAccess();
+          if (access.state !== "ready") throw Object.assign(new Error(`no ${BRAND.CLOUD_NAME} access`), { code: access.state });
+          await access.provider.requestIdleSleep(instanceId, { backupReportId: extras?.backupReportId ?? null, signal: extras?.signal });
         },
         // Past the freeze's limit after the server's yes: the sleep failed only when the
         // server reads this computer running again. A Mac reads "stopped" from the 200 on,
@@ -38067,7 +38276,7 @@ async function runServe(
     // the moment the phone opened it.
     await scopeRegistry.get(record.projectId);
     return toMobileProjectSummary(record, {
-      laneCount: headlessProjectLaneCount(record.rootPath),
+      laneCount: await headlessProjectLaneCount(record.rootPath),
       isOpen: true,
       ...overrides,
     });
@@ -38236,41 +38445,72 @@ async function runServe(
   };
   const machineProjectCatalogProvider: SyncProjectCatalogProvider & { copyCommand: typeof copies.command } = {
     copyCommand: copies.command,
-    listProjects: async () => {
-      const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
-      const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
+    listProjects: async (options) => {
+      const catalogHostProjectId = scopeRegistry.getActiveSyncHostProjectId() ?? preferredSyncProjectId;
       // Asks each folder whether it is there before it reads one.
       const listed = await projectRegistry.listForRpc();
+      const recent = listed.filter((record) => record.catalogVisibility === "recent");
       const records = includeHostProjectInCatalog(
-        listed.filter((record) => record.catalogVisibility === "recent"),
+        recent,
         listed.find((record) => record.projectId === catalogHostProjectId) ?? null,
       );
       const states = await readProjectFolderStates(records);
-      const projects = records
-        .map((record, index) => {
-          // The checks above are the only look at the folder: a blocking one
-          // on a mount that never answers would hold the whole brain. A
-          // refused project is there (it froze while opening), and a disk
-          // that did not answer in time may still hold its folder.
-          const refused = scopeRegistry.isOpenBlocked(record.projectId);
-          const state = refused ? "unknown" : states[index];
-          return toMobileProjectSummary(record, {
-            isAvailable: state === "present" || state === "unknown",
-            ...(state === "gone" ? { exists: false } : {}),
-            // Registry rows carry no lane data; read the count off disk so the
-            // catalog does not advertise "0 lanes" for every project. A root
-            // that isn't on this machine has nothing to read — skip the disk
-            // work and leave the summary's default count.
-            // Nor for a folder that is refused or does not answer: the count
-            // opens its database, on the drive that would freeze the brain.
-            ...(state === "present"
-              ? { laneCount: headlessProjectLaneCount(record.rootPath) }
-              : {}),
-          });
-        });
-      return {
-        projects: markActiveHostProjectOpen(projects, activeHostProjectId),
+      // Cold counts still open each project's SQLite database and
+      // inspect its worktrees. Give other requests a turn during long scans.
+      const projects: SyncMobileProjectSummary[] = [];
+      let sliceStart = performance.now();
+      const appendProject = async (record: ProjectRecord, folderState: (typeof states)[number]) => {
+        if (performance.now() - sliceStart >= 8) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          sliceStart = performance.now();
+        }
+        // The checks above are the only look at the folder: a blocking one
+        // on a mount that never answers would hold the whole brain. A
+        // refused project is there (it froze while opening), and a disk
+        // that did not answer in time may still hold its folder.
+        const refused = scopeRegistry.isOpenBlocked(record.projectId);
+        const state = refused ? "unknown" : folderState;
+        projects.push(toMobileProjectSummary(record, {
+          isAvailable: state === "present" || state === "unknown",
+          ...(state === "gone" ? { exists: false } : {}),
+          // Registry rows carry no lane data; read the count off disk so the
+          // catalog does not advertise "0 lanes" for every project. A root
+          // that isn't on this machine has nothing to read — skip the disk
+          // work and leave the summary's default count.
+          // Nor for a folder that is refused or does not answer: the count
+          // opens its database, on the drive that would freeze the brain.
+          ...(state === "present"
+            ? { laneCount: await headlessProjectLaneCount(record.rootPath) }
+            : {}),
+        }, options));
       };
+      for (const [index, record] of records.entries()) {
+        await appendProject(record, states[index]);
+      }
+
+      // A switch during a count can make a system project the host. Read
+      // only the missing row, with one more chance if it switches again.
+      let refreshed: ProjectRecord[] | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const hostId = scopeRegistry.getActiveSyncHostProjectId();
+        if (!hostId || projects.some((project) => project.id === hostId)) break;
+        let host = listed.find((record) => record.projectId === hostId);
+        if (!host) {
+          // The new host may have been registered after the first listing.
+          refreshed ??= await projectRegistry.listForRpc();
+          host = refreshed.find((record) => record.projectId === hostId);
+        }
+        if (!host) continue;
+        const [state] = await readProjectFolderStates([host]);
+        await appendProject(host, state);
+      }
+
+      // Recents come first. Keep only the current host beyond them, or the
+      // original catalog row (closed) if the host disconnected.
+      const activeHostId = scopeRegistry.getActiveSyncHostProjectId();
+      const visibleHostId = activeHostId ?? catalogHostProjectId;
+      const visible = projects.filter((project, index) => index < recent.length || project.id === visibleHostId);
+      return { projects: markActiveHostProjectOpen(visible, activeHostId) };
     },
     prepareProjectConnection: async (
       request: SyncProjectSwitchRequestPayload,
@@ -38322,7 +38562,7 @@ async function runServe(
         // the phone sees on connect matches the one it just tapped.
         const readyProject = toMobileProjectSummary(record, {
           isOpen: true,
-          laneCount: headlessProjectLaneCount(record.rootPath),
+          laneCount: await headlessProjectLaneCount(record.rootPath),
         });
         const activeScope = await scopeRegistry.resolveActiveSyncHost();
         const activeStatus = await activeScope?.runtime.syncService?.getStatus();
@@ -39111,6 +39351,7 @@ async function runServe(
         });
       }
       sweepGithubHeader(root);
+      runtime.agentChatService?.passOnWaitingChildCards?.();
     },
     // A project removed during a repair's teardown: that teardown already
     // handed its emulators off, and nothing will re-adopt them.
@@ -39592,13 +39833,25 @@ async function runServe(
     );
     return agentMachineBridge;
   };
-  if (!embedded) scoutsLate.bridge = getAgentMachineBridge;
+  if (!embedded) {
+    scoutsLate.bridge = getAgentMachineBridge;
+    void import("../../desktop/src/main/services/adeActions/registry")
+      .then(({ registerPeerHealthReader }) => {
+        registerPeerHealthReader(async (machineKey, timeoutMs) => (await getAgentMachineBridge()).readMachineHealth(machineKey, timeoutMs));
+      })
+      .catch((error: unknown) => {
+        headlessProjectLogger.warn("machine_health.reader_registration_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
   const agentMachineBridgeProxy: import("./multiProjectRpcServer").MultiProjectRpcHandlerOptions["agentMachineBridge"] = embedded
     ? null
     : {
       call: async (input) => (await getAgentMachineBridge()).call(input),
       listMachines: async (input) => (await getAgentMachineBridge()).listMachines(input),
       listAccountMachines: async () => (await getAgentMachineBridge()).listAccountMachines(),
+      readMachineHealth: async (machineKey, timeoutMs) => (await getAgentMachineBridge()).readMachineHealth(machineKey, timeoutMs),
       localMachineKey: async () => (await getAgentMachineBridge()).localMachineKey(),
     };
 
@@ -39878,6 +40131,7 @@ async function runServe(
     cloudLaunchParents = createCloudLaunchParents({
       chats: crossScopeChats,
       cancelCloudLaunch,
+      launchStatus: async (launchId) => await (await accountCloudApi())?.launchStatus(launchId) ?? null,
       thisMachine: async () => {
         const { deviceId, machineKey } = machineIdentity.getOrCreateLocalAccountMachineIdentity();
         if (!deviceId || !machineKey) return null;
@@ -39944,14 +40198,15 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, sweepRemoteWorkBundles, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
       ]);
-      // `--scratch` folders a restart left behind.
+      // `--scratch` folders and stale unpushed bundle temp dirs a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
+      sweepRemoteWorkBundles(undefined, headlessProjectLogger);
       // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
       sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
@@ -40389,18 +40644,27 @@ async function runServe(
         const api = await accountCloudApi();
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return { created: false };
-        return await laneBackup.prepareLaneBranchFromBackup({ api, machineKey, laneId, branchRef, projectRoot, logger: headlessProjectLogger });
+        return await laneBackup.prepareLaneBranchFromBackup({ api, machineKey, laneId, branchRef, projectRoot, logger: headlessProjectLogger }).catch((error: unknown) => {
+          laneBackup.reportCloudRestore(api, cloudInstanceId, "branch_prepare_failed");
+          throw error;
+        });
       },
       restore: async ({ laneId, worktreePath, projectRoot }) => {
         const api = await accountCloudApi();
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return null;
         // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+        let left: string | null = null;
         const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger })
-          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, projectRoot, logger: headlessProjectLogger }));
-        return outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
+          .finally(async () => {
+            left = laneBackup.savedWorkLeftSentence(await laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger }));
+          });
+        const note = outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
+          : outcome === "failed" ? `${BRAND.NAME} couldn't verify this lane's restored work. ${BRAND.CLOUD_NAME} keeps the saved copy.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;
+        // A copy that is not back stays stored with the lane.
+        return [note, left ? `${left} ${BRAND.CLOUD_NAME} keeps the saved copy.` : null].filter(Boolean).join(" ") || null;
       },
     });
   }
@@ -40595,6 +40859,17 @@ async function runServe(
         return "failed";
       }
     };
+    const { applyLaneArchiveAsks } = await import("./services/cloudChats/cloudLaneArchiveAsks");
+    const applyLaneArchive = async (): Promise<number> => {
+      const api = await accountCloudApi().catch(() => null);
+      return api ? await applyLaneArchiveAsks({
+        api,
+        instanceId: cloudInstanceId,
+        runtimes: async () => await Promise.all(projectRegistry.list({ skipOrigins: true }).map(async (record) =>
+          await scopeRegistry.get(record.projectId).then((scope) => scope.runtime, () => null))),
+        logger: headlessProjectLogger,
+      }) : 0;
+    };
     const restSave = createCloudRestSave({
       adeHome: layout.adeDir,
       instanceId: cloudInstanceId,
@@ -40615,6 +40890,7 @@ async function runServe(
         ];
       },
       flushChats: (timeoutMs) => uploadPendingCloudChats(timeoutMs),
+      applyLaneArchive,
       accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
       textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
@@ -40774,7 +41050,7 @@ async function runServe(
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
-    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: applySavedCloudChanges });
+    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: async () => await applyLaneArchive() + await applySavedCloudChanges() });
     if (scouts) {
       const { createCloudScoutHandoff } = await import("./services/bots/cloudScoutHandoff");
       cloudScoutHandoff = createCloudScoutHandoff({
@@ -41201,6 +41477,11 @@ async function runServe(
             stores.passwords.startPeriodicSync();
             return { settings: stores.settings, passwords: stores.passwords };
           }
+        : null,
+      getMachineAccountSettingsStore: syncEnabled || devAccountStoresDir
+        ? () => (devAccountStoresDir
+            ? getMachineAccountStores(headlessProjectLogger, { adeDir: devAccountStoresDir })
+            : machineAccountStoresForRecords()).settings
         : null,
       // Settings › Simulators › Android emulators with no project: the same machine settings
       // file every project's emulator service reads.
@@ -41747,7 +42028,7 @@ async function runServe(
           await startSyncHost(true);
         },
         prove: async () => {
-          await machineProjectCatalogProvider.listProjects();
+          await machineProjectCatalogProvider.listProjects({ includeIcons: false });
           return true;
         },
       });
@@ -41889,6 +42170,7 @@ async function runServe(
         process.stderr.write(`${BRAND.NAME} brain sync host startup loop failed: ${message}\n`);
         // The Error itself keeps its stack in the log file; `errorText` keeps the
         // sentence for the stderr mirror, which writes an Error as `{}`.
+        if (!embedded && isSentryActive()) startupReport.mode = "flush";
         headlessProjectLogger.error("sync.host_startup_loop_failed", {
           error: error instanceof Error ? error : new Error(message),
           errorText: message,
@@ -42618,6 +42900,7 @@ async function runServe(
     // Diagnostics must never stop a brain from serving.
   }
   serveStarted = true;
+  startupReport.mode = "off";
   // The RPC socket is up: any recorded startup failure that was NOT about the
   // sync host is over. Sync-host failures stay recorded until the sync host
   // actually comes up (below), so a brain that binds and then dies on a
@@ -43126,6 +43409,8 @@ async function runServe(
         socketPath: serveSocketPath,
         component: /sync host|mobile sync/i.test(details) ? "sync_host" : "brain_startup",
       });
+      startupReport.recoveryCode = code;
+      if (code === "socket_owned_by_other" && startupReport.mode === "capture") startupReport.mode = "off";
     }
     throw error;
   } finally {
@@ -44245,7 +44530,7 @@ function formatRouterEfficiency(value: unknown): string {
           num(registry.agents) != null ? `${count(registry.agents)} agents` : "",
         ].filter(Boolean).join(", "),
       ],
-      ["threads", `${count(threads.threads)}${num(threads.childThreads) ? ` (${count(threads.childThreads)} child)` : ""}`],
+      ["chats", `${count(threads.threads)}${num(threads.childThreads) ? ` (${count(threads.childThreads)} child)` : ""}`],
       ["turns", `${count(threads.turns)} (${count(threads.pricedTurns)} priced)`],
       ["segments", count(threads.segments)],
       ["actual", usd(threads.actualUsd)],
@@ -44256,7 +44541,7 @@ function formatRouterEfficiency(value: unknown): string {
     ]),
     "",
     renderKeyValues("Segments by start", [
-      ["thread start", count(byStart.thread_start)],
+      ["chat start", count(byStart.thread_start)],
       ["compaction", count(byStart.compaction)],
       ["cache expired", count(byStart.cache_expired)],
       ["route changed", count(byStart.route_changed)],
@@ -44338,7 +44623,7 @@ function formatRouterEfficiency(value: unknown): string {
   if (topThreads.length) {
     sections.push(
       "",
-      "Top threads by cost",
+      "Top chats by cost",
       renderTable(
         ["session", "route", "turns", "segments", "actual", "same model", "same harness", "any harness"],
         topThreads.map((thread) => [
@@ -44351,7 +44636,7 @@ function formatRouterEfficiency(value: unknown): string {
           usd(thread.sameHarnessUsd),
           usd(thread.anyHarnessUsd),
         ]),
-        "No threads.",
+        "No chats.",
       ),
     );
   }
@@ -48531,12 +48816,15 @@ function formatMcpServers(value: unknown): string {
     const lines: string[] = [];
     if (typeof record.notice === "string" && record.notice) lines.push(record.notice, "");
     const servers = record.servers.filter(isRecord);
-    lines.push(servers.length ? `In ${BRAND.NAME} (every agent ${BRAND.NAME} launches gets these):` : `${BRAND.NAME}'s MCP registry is empty.`);
+    lines.push(servers.length ? `In ${BRAND.NAME} (state shown for this computer and project):` : `${BRAND.NAME}'s MCP registry is empty.`);
     for (const server of servers) {
       const where = server.state === "on" ? "on"
         : server.state === "off-account" ? "off everywhere"
           : server.state === "off-machine" ? "off on this machine" : "off in this project";
-      lines.push(`  ${cell(server.name)}  ${cell(server.transport)}  ${where}`);
+      const label = typeof server.label === "string" && server.label.trim() && server.label.trim() !== String(server.name ?? "")
+        ? ` (${server.label.trim()})`
+        : "";
+      lines.push(`  ${cell(server.name)}${label}  ${cell(server.transport)}  ${where}`);
       lines.push(`    ${server.transport === "stdio" ? "runs" : "url"}: ${cell(server.runs)}`);
       const secrets = Array.isArray(server.secrets) ? server.secrets.filter(isRecord) : [];
       if (secrets.length) {
@@ -48994,7 +49282,7 @@ function formatAppControlSelection(value: unknown): string {
   ]);
 }
 
-function formatAccountMachines(value: unknown): string {
+export function formatAccountMachines(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const state = asString(result.state) ?? "unavailable";
   if (state === "signed_out") {
@@ -49011,10 +49299,13 @@ function formatAccountMachines(value: unknown): string {
   const machines = Array.isArray(result.machines)
     ? result.machines.flatMap((entry) => {
         const machine = parseAccountMachine(entry);
-        // `cloud`: an ADE Cloud computer (`markCloudComputers`).
-        return machine ? [{ machine, cloud: isRecord(entry) && entry.cloud === true }] : [];
+        // `cloud`: either literal `true` (`markCloudComputers`) or a directory cloud object.
+        return machine && isRecord(entry)
+          ? [{ machine, entry, cloud: entry.cloud === true || isRecord(entry.cloud) || machine.cloud != null }]
+          : [];
       })
     : [];
+  const showLoad = machines.some(({ entry }) => asString(entry.loadStatus) != null || entry.checksAllowed !== undefined);
   // `status` answers "can this be dialled"; `presence` answers "is it awake,
   // and on what power" — the same second line the desktop machine row and the
   // iOS roster render, from the same shared helper, so the three cannot
@@ -49022,27 +49313,38 @@ function formatAccountMachines(value: unknown): string {
   // `connected` is deliberately not passed: this table marks no row as holding
   // a live channel, and a surface that renders no such mark must not claim one.
   let anyAsleep = false;
-  const rows = machines.map(({ machine, cloud }) => {
+  const rows = machines.map(({ machine, entry, cloud }) => {
     const connectionState = accountMachineConnectionState(machine);
     if (accountMachinePresence(machine) === "asleep") anyAsleep = true;
     const lastSeenAt = typeof machine.lastSeenAt === "number" && Number.isFinite(machine.lastSeenAt)
       ? new Date(machine.lastSeenAt).toLocaleString()
       : "never";
-    return [
+    const base = [
       asString(machine.machineKey) ?? "—",
       // With the install ("MacBook Pro · ADE Alpha"), so two installs on one
       // Mac do not look like a duplicate to remove.
       machineListLabel(accountMachineRowLabel(machine) ?? asString(machine.deviceId) ?? "Unnamed machine", cloud),
       connectionState,
       machineStatusLine(machine) ?? "—",
+    ];
+    if (!showLoad) return [...base, lastSeenAt];
+    const rowForCell: JsonObject = { ...entry, cloud, online: machine.online === true };
+    return [
+      ...base,
+      formatMachineLoadCell(rowForCell) || "—",
+      formatMachineChecksCell(rowForCell),
       lastSeenAt,
     ];
   });
+  const headers = showLoad
+    ? ["machine key", "name", "status", "presence", "load", "checks", "last seen"]
+    : ["machine key", "name", "status", "presence", "last seen"];
   return [
     renderTable(
-      ["machine key", "name", "status", "presence", "last seen"],
+      headers,
       rows,
       `No machines are registered to this ${BRAND.NAME} account.`,
+      showLoad ? { fullColumns: ["load", "checks"] } : undefined,
     ),
     "",
     "Connect with: daex machines connect <machine-key>",
@@ -51829,7 +52131,16 @@ async function sessionLinkOn(
   });
 }
 
-function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, machine: string | null, hostName: string): CliExecutionError {
+/** The request went out and no answer came back, so it may have run (`machineBridge.ts` words the other machine's cases). */
+function isLostAnswer(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return error instanceof RpcRequestTimeoutError
+    || message.includes(BRAIN_CONNECTION_LOST_CODE)
+    || /may (?:still|or may not) have run/i.test(message)
+    || /^Failed to parse .* endpoint response/.test(message);
+}
+
+function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, target: GlobalOptions, hostName: string): CliExecutionError {
   const details = isRecord(error) && isRecord(error.details) ? error.details : {};
   const source = isRecord(details.error) ? details.error : details;
   const code = source.code ?? source.status ?? details.code ?? (isRecord(error) ? error.code : null);
@@ -51848,10 +52159,18 @@ function firstTurnFailure(error: unknown, sessionId: string, provider: string | 
     : /(?:^| )32601\b|rpc method not found|method not found.*chat\.messagesession|unsupported (?:chat |rpc )method|(?:incompatible|unsupported) (?:runtime )?protocol|protocol version mismatch/.test(reason)
       ? `Update and restart ${BRAND.NAME} on ${hostName}`
     : `Check the reported error on ${hostName}`;
-  const target = machine ? ` --machine '${machine.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'` : "";
+  const daex = `daex${printedTargetFlags(target)}`;
+  const on = printedMachineFlags(target);
+  const sendPrompt = `\`${daex} chat message ${sessionId} --kind auto${on} --text "<prompt>"\``;
+  if (isLostAnswer(error)) {
+    return new CliExecutionError(`${BRAND.NAME} created chat ${sessionId}, but the answer about its first message got lost.`, {
+      cause, sessionId, hostName,
+      nextAction: lostFirstMessageAction(`${daex} chat read ${sessionId}${on}`, sendPrompt),
+    });
+  }
   return new CliExecutionError(
     `${BRAND.NAME} created chat ${sessionId}, but the connected brain could not start its first turn.`,
-    { cause, sessionId, hostName, nextAction: `${advice}, then retry with \`daex chat message ${sessionId} --kind auto${target} --text "<prompt>"\`.` },
+    { cause, sessionId, hostName, nextAction: `${advice}, then retry with ${sendPrompt}.` },
   );
 }
 
@@ -52006,9 +52325,21 @@ async function executePlan(
           }
           const createdSessionId = madeChatId;
           if (createdSessionId && step.key === "result") {
-            const machine = options.machine?.trim() || null;
-            const host = connection.targetMachineName ?? machine ?? os.hostname();
-            throw firstTurnFailure(error, createdSessionId, createdProvider, machine, host);
+            const host = connection.targetMachineName ?? (options.machine?.trim() || os.hostname());
+            throw firstTurnFailure(error, createdSessionId, createdProvider, options, host);
+          }
+          const halfMade = plan.startsInNewLane
+            ? newLaneStartFailure({
+                ...plan.startsInNewLane,
+                targetFlags: printedTargetFlags(options),
+                laneId: laneIdFromCreateLaneValue(values.lane),
+                machineFlags: printedMachineFlags(options),
+                answerLost: isLostAnswer(error),
+              })
+            : null;
+          if (halfMade) {
+            const { message, ...details } = halfMade;
+            throw new CliExecutionError(message, { cause: error instanceof Error ? error.message : String(error), ...details });
           }
           if (plan.proofFiling) {
             const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
@@ -53545,8 +53876,9 @@ async function runParsedCli(
         }
       }
       let result: Awaited<ReturnType<typeof runServe>>;
+      const startupReport: ServeStartupReport = { mode: "off" };
       try {
-        result = await runServe(plan.rest, parsed.options);
+        result = await runServe(plan.rest, parsed.options, startupReport);
       } catch (error) {
         const errorCode = (error as { code?: unknown } | null)?.code;
         const isExpectedRefusal =
@@ -53560,6 +53892,12 @@ async function runParsedCli(
           } catch {
             // Preserve original serve startup error.
           }
+        }
+        // The wipe and sync-loop error logs already create issues. Other
+        // startup failures reach main as handled errors before forced exit.
+        if (startupReport.mode === "flush" || (startupReport.mode === "capture" && !isExpectedRefusal && !(error instanceof CliToolError))) {
+          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode);
+          await withTimeout(flushSentry(2_000), 2_000, "Brain startup report timed out").catch(() => {});
         }
         throw error;
       }

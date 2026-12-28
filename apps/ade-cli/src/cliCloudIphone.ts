@@ -1263,7 +1263,8 @@ export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
 /**
  * `daex apple … --machine cloud` for one command, like a chat's `ios@cloud`
  * choice: the verb and its arguments with the flag taken out, or null for any
- * other command. Read before machine targeting, which knows no machine "cloud".
+ * other command. `build-log` needs no flag: only cloud builds keep one. Read
+ * before machine targeting, which knows no machine "cloud".
  */
 export function cloudMachineAppleCommand(command: readonly string[]): string[] | null {
   const primary = (command[0] ?? "").toLowerCase();
@@ -1278,5 +1279,6 @@ export function cloudMachineAppleCommand(command: readonly string[]): string[] |
     }
     if (token.toLowerCase() === "--machine=cloud") return [...head.slice(0, index), ...head.slice(index + 1), ...tail];
   }
+  if (head[0]?.toLowerCase() === "build-log" && !head.some((token) => /^--machine(?:=|$)/i.test(token))) return [...head, ...tail];
   return null;
 }

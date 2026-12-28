@@ -6,6 +6,8 @@
 // 20 minutes and no less often than every 60; we cache per-isolate and
 // refresh after 45 minutes.
 
+import { reportRelayFailure } from "./sentry";
+
 export type ApnsKeyConfig = {
   /** Contents of the .p8 file (PKCS#8 PEM). */
   keyPem: string;
@@ -20,6 +22,8 @@ export type ApnsEnvironment = "sandbox" | "production";
 export type ApnsPushType = "alert" | "background" | "liveactivity";
 
 export type ApnsSendArgs = {
+  /** Local attribution only. Omitted by the legacy machine publish route. */
+  operation?: "attention_alert" | "custom_notify" | "live_activity";
   environment: ApnsEnvironment;
   deviceToken: string;
   topic: string;
@@ -120,7 +124,12 @@ export function resetApnsJwtCache(): void {
 }
 
 export async function sendApnsPush(config: ApnsKeyConfig, args: ApnsSendArgs): Promise<ApnsSendResult> {
-  const jwt = await createApnsJwt(config);
+  const operation = args.operation ?? "legacy_publish";
+  const jwt = await createApnsJwt(config).catch((error: unknown) => {
+    // Legacy publish propagates this exception to the Worker's existing handler.
+    if (args.operation) reportRelayFailure("apns_signing_failed", operation);
+    throw error;
+  });
   const headers: Record<string, string> = {
     authorization: `bearer ${jwt}`,
     "apns-topic": args.topic,
@@ -142,6 +151,7 @@ export async function sendApnsPush(config: ApnsKeyConfig, args: ApnsSendArgs): P
     // Timeout or transport error — return a soft failure so the caller keeps
     // delivering to the remaining devices instead of aborting the whole publish.
     const reason = error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network_error";
+    if (args.environment === "production") reportRelayFailure("apns_unavailable", operation, reason);
     return { ok: false, status: 0, apnsId: null, reason, tokenInvalid: false };
   }
   const apnsId = response.headers.get("apns-id");
@@ -155,11 +165,21 @@ export async function sendApnsPush(config: ApnsKeyConfig, args: ApnsSendArgs): P
   } catch {
     reason = null;
   }
+  const tokenInvalid = response.status === 410 || (reason != null && TOKEN_INVALID_REASONS.has(reason));
+  if (!tokenInvalid) {
+    if (response.status === 403 && (reason === "InvalidProviderToken" || reason === "MissingProviderToken" || reason === "ExpiredProviderToken")) {
+      reportRelayFailure("apns_provider_rejected", operation, reason);
+    } else if (response.status === 429 && reason === "TooManyProviderTokenUpdates") {
+      reportRelayFailure("apns_provider_rejected", operation, reason);
+    } else if (response.status >= 500 && args.environment === "production") {
+      reportRelayFailure("apns_unavailable", operation, "upstream_5xx");
+    }
+  }
   return {
     ok: false,
     status: response.status,
     apnsId,
     reason,
-    tokenInvalid: response.status === 410 || (reason != null && TOKEN_INVALID_REASONS.has(reason)),
+    tokenInvalid,
   };
 }

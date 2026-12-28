@@ -5,7 +5,7 @@ description: "DAEX state (`daex`): hand work to another agent, wait/check, ask o
 
 # DAEX CLI control plane
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## Core rule
 
@@ -32,19 +32,20 @@ window behaviour from Windows, a Windows installer from a Mac, an iPhone build
 with no Mac), do not stop at "cannot be verified from here". Look first:
 
 ```bash
-daex machines list --projects --capabilities --text  # online machines, projects, and read-only desktop capabilities
-daex devices --text                                  # simulators, emulators, screens and per-machine capabilities
+daex machines list --projects --capabilities --text  # online machines, live load, checks policy, projects & capabilities
+daex devices --text                                  # simulators, emulators, screens, live load & per-machine capabilities
 ```
 
-If one fits, ask the person once with `daex chat ask` ("Your Mac Studio is
-online. Run the Mac check there?"). Asking is the next step, not the end:
-once they say yes, run it there yourself with `--machine "<name>"`. How:
-**Other machines on the account** below and `references/machines.md`; devices
-and their limits: daex-computer-use `references/other-machines.md`.
+An own computer that is `healthy` and has this project: run a normal check there
+at once (`daex shell start --machine "<name>"`; unpushed commits sync up to
+16 MiB) and say what ran where. Ask first, with the reason (`daex chat ask` for
+shells; devices show DAEX's own card), if it is `busy`, low on memory or
+battery, has `checks: ask`, needs `--clone`, or the work is heavy or opens
+windows there. How: **Other machines on the account** below and
+`references/machines.md`; devices: daex-computer-use `references/other-machines.md`.
 
-If none fits, the lists end with what this account can run on DAEX Cloud
-(Windows, for example, with a free 90-day trial). Read **daex-cloud**, then ask
-the person, with the cost, before you start one.
+None fits: the lists end with what this account can run on DAEX Cloud. Read
+**daex-cloud**. DAEX's card asks about credits, so don't ask in chat.
 
 ## Detail files
 
@@ -111,7 +112,7 @@ a surface you did not start: that surface's `claim` command. Detail:
 
 ## Linear issues attached to your session
 
-The **daex-linear** skill is the home for working an attached Linear issue: the env vars DAEX injects, the read/write commands, and attach/detach. You never need a Linear token — `daex linear ...` routes over the daemon to the desktop runtime, which holds the credentials. Two attachment commands live outside that skill's `daex linear` surface:
+**daex-linear** has the commands (no Linear token needed). Two more attach an issue:
 
 ```
 daex chat attach-linear-issue <session> --issue-id ENG-431
@@ -124,13 +125,13 @@ daex lanes link-linear-issue <lane> --linear-issue-json '{...}'
 
 ## Starting chats
 
-Do the user's work in this chat and this lane. Start another chat or lane only
-when the user asks, or when they ask another model to do part of the work
-(below). `daex new chat` is the launch command:
+Do the user's work in this chat and this lane. Start another chat only when the
+user asks, when they ask another model to do part of the work (below), or when
+you are a Lead. `daex new chat` is the launch command:
 
 ```
 daex new chat --mode chat --provider codex --model openai/gpt-5.6-sol --reasoning-effort xhigh --prompt "Fix the issue"
-daex new chat --mode chat --lane auto --lane-name fix-issue --provider codex --model <m> --prompt "Fix the issue"   # only when the user asks for a new lane
+daex new chat --mode chat --lane auto --lane-name fix-issue --provider codex --model <m> --prompt "Fix the issue"   # a new lane: see Which lane a child goes in
 daex lanes create --name ENG-431 --issue-id ENG-431 --start-chat --provider codex --model <m>   # a lane for an issue, when asked
 ```
 
@@ -159,13 +160,18 @@ Two launch options apply only when the user asks:
   to you when it finishes.
 - `--no-parent`: a separate top-level chat that does not report back.
 
+`--lead` starts the chat as a DAEX Lead, for a mission with its own crew; it
+keeps your access limits. `daex chat lead` makes your own chat one. Neither
+needs an approval. Only the user changes or ends a Lead, and a Lead can't be
+settled or snoozed.
+
 A DAEX Free Model (`opencode/ade-free/<alias>`) runs only in a chat of its own:
 a chat you start under yourself on one is refused at creation (with or
 without `--no-report`), and so is your message to such a chat linked to you.
 Use `--no-parent` for one, and only when the user asks. They share one daily
 allowance: `daex cloud hours --text` says what is left and when it resets; at
 0% none of them runs until then. GPT-6.2 Sol and GPT-6.1 Terra can stop sooner
-(no ad to show, or no GitHub connected): tell the user what the refusal says.
+(no ad, or unverified Free's smaller daily limit): pass on the refusal.
 
 DAEX is a mesh. You can read, message, interrupt, or stop any chat, whoever
 started it, but act on a chat that is not yours only when the user asks.
@@ -285,16 +291,47 @@ What differs for a CLI session:
   other CLIs start fresh there with a brief. The other machine must run a DAEX
   that accepts CLI moves.
 
-**Which lane a child goes in.** A DAEX child chat is a subagent that can run
-another provider, so it works where a native subagent would: in your lane,
-under your chat. Leaving `--lane` out picks your lane when `DAEX_LANE_ID` is
-set (it is in a DAEX chat or lane shell); elsewhere pass `--lane <your lane>`.
-Create a new lane for it (`--auto-create-lane`, `daex lanes create`) only when the user
-asks. Agents in one lane share its Apple device: let one agent drive it and
-hand that agent the device work (see daex-apple).
+**Which lane a child goes in.** Yours: a child works where a native subagent
+would. Leaving `--lane` out picks your lane when `DAEX_LANE_ID` is set (it is
+in a DAEX chat or lane shell); elsewhere pass `--lane <your lane>`. Give a part
+its own lane only when the user asks or it needs separate code: its own branch
+or PR, or edits that collide. Put small parts together before you add lanes.
+Agents in one lane share its Apple device: let one agent drive it and hand that
+agent the device work (see daex-apple).
+
+**Where a new lane goes.** Where the user said. Else to the cheapest place that
+fits, also when you run on DAEX Cloud. Before you make one, run
+`daex machines list --projects --text`: each computer's system, load and projects.
+
+1. **The user's own computers**, this one included: they cost nothing, and one
+   can hold several lanes. One fits when it is online, has the project and the
+   right system, is not busy or low on memory, and will stay on for the work
+   (not a laptop on a low battery). No load shown means unknown: prefer an
+   online one that shows it; if none does, take one that is online. When `checks`
+   says `ask`, or the project needs `--clone`, ask the user once first.
+2. **DAEX Cloud**, when none of them fits, at the smallest size that does
+   (**daex-cloud**). DAEX's card asks the user, so don't ask in chat. A cloud
+   computer holds one lane: a second never goes on the one you run on.
+
+```bash
+daex new chat --machine "Mac mini" --lane auto --lane-name fix-login --provider <p> --model <id> --prompt "<task>"   # no --machine: this computer
+```
+
+It returns after the lane's setup there, often minutes: run it in the
+background and keep its output. If it fails, do what its error says; never run
+the same start again. The lane starts from the project's saved start, normally
+the pushed default branch. For a part that needs your branch, push it and add
+`--from <branch> --on remote`. On DAEX Cloud that takes two commands, the second
+with the computer and lane id the first prints:
+
+```bash
+daex lanes create --machine cloud --size <size> --name fix-login --from <branch> --on remote
+daex new chat --machine "<computer>" --lane <lane id> --provider <p> --model <id> --prompt "<task>"
+```
 
 When the new work must carry the current lane's unmerged commits, use
-`daex lanes create --name <n> --from <your branch> --on local` to continue unmerged work. Use `--on uncommitted` to copy uncommitted changes too.
+`daex lanes create --name <n> --from <your branch> --on local`, or `--on uncommitted` to
+copy uncommitted changes too.
 
 Transcript reads are silent and available for any project-backed chat in any
 registered project on this machine. Personal/no-project chats remain on the
@@ -317,7 +354,7 @@ cross-project message or mutation routing.
 
 In a Claude chat, run another Claude model (Opus, Sonnet, Haiku) with the
 native `Agent` tool and its `model` override. It is a subagent in the same
-thread. Use a DAEX subagent chat for a model from another provider.
+chat. Use a DAEX subagent chat for a model from another provider.
 
 A raw background CLI (`codex exec` in a shell) is not tracked by DAEX. Prefer
 a DAEX subagent chat. If you must, close its stdin (`</dev/null`), capture the
@@ -372,11 +409,11 @@ Never poll and never block on a long wait. Match the thing you wait on:
 | A dev server, build or log | `daex terminal watch <terminal-id> [--match "ready"]` |
 | A chat that does not report back (`--no-report`) | `daex chat wait <id> --async [--for idle]` |
 | A chat, from a script or outside DAEX | `daex chat events <id> --since <cursor> --json` answers at once; `daex chat notify <id> --url https://…` POSTs when it goes idle, needs input or fails |
+| Anything else, later | `daex chat scheduled-work create --in 20m --prompt "<what to check>"` (see Scheduled work) |
 
 Scratch files belong in the lane's `.ade/tmp` (git-ignored). Apps connected
 to DAEX over MCP can read a chat, so never print a secret or a `.env` file into
 one.
-| Anything else, later | `daex chat scheduled-work create --in 20m --prompt "<what to check>"` (see Scheduled work) |
 
 Claude's own `ScheduleWakeup`, `CronCreate` and `/loop` are mirrored into the
 same scheduler, so in a Claude chat they are equivalent.
@@ -575,6 +612,14 @@ user approves it in every permission mode. Never ask for a key in chat.
   link, or offer to search for it. Raise the card only with a real URL or
   command.
 
+The first account starts on all projects and all computers including DAEX
+Cloud. The person can change access on the card. If the account is off here,
+respect that choice. To request a separate account when the person asks,
+use `daex mcp servers add sentry --another "Personal" --reason "…"` with
+the actual server and account label. They can choose which accounts this
+project uses in Settings › Your projects. If more than one tool has the same
+import name, let them choose the source in Settings › Integrations.
+
 When the user named the server, raise the card at once. When it was your own
 idea, ask in words first. A server the user adds reaches this chat only after
 they press **Refresh chat** above the composer; ask them to. If a server says it
@@ -644,8 +689,8 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
 
 - A command refused because it needs another OS (macOS, Windows) names your
   online machines that can run it, with the `--machine "<name>"` to add, or the
-  DAEX Cloud option when none fits. Ask the person once, then run it there;
-  never call the check unverifiable.
+  DAEX Cloud option when none fits. When to run there directly and when to ask
+  first: **Wrong operating system or missing hardware?** above.
 
 - Put all the steps of a task in one `--machine` call (`-- sh -c "npm ci && npm test"`,
   or a script you run once). Each call opens a new shell there and syncs
@@ -662,27 +707,20 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
   with "· on <machine>" and the `daex chat read … --machine` command.
 - `--machine "a,b"` on `chat create` starts one child per machine.
 - An offline machine fails at once and nothing is queued; retry later.
-- Ask the user before you use another machine, and say which one and why
-  ("Your Windows PC is online. Run the Windows tests there?"). Do not spread
-  work across machines on your own. Asking is not a reason to stop: once they
-  say yes, do the work there.
+- Don't move work to another machine without a reason: a check that needs that
+  machine, or a part with its own lane (**Where a new lane goes** above). When
+  you asked first and they say yes, do the work there.
 - Running a command there (tests on Windows) and moving this chat to another
   machine ("continue this on the Mac mini"): `references/machines.md`.
 
 ## Fallback path
 
-If `command -v ade` fails (PowerShell: `Get-Command ade`):
+If `daex` is not found, try in this order:
 
-1. Try `${DAEX_CLI_PATH:-}` if set (PowerShell: `& $env:DAEX_CLI_PATH ...`).
-   On Windows it is an `.exe` (DAEX's CLI launcher, or the standalone
-   `ade.exe`), so multi-line arguments arrive whole. An older DAEX may still
-   set it to `ade.cmd`; from Git Bash prefer step 2 then.
-2. Try `${DAEX_CLI_BIN_DIR:-}/ade` if set (PowerShell: `& "$env:DAEX_CLI_BIN_DIR\ade.cmd" ...`).
-   On Windows that folder holds `ade.cmd` for PowerShell and cmd.exe and an
-   `daex` script for Git Bash.
-3. In a DAEX source checkout, after confirming it exists, use `node apps/ade-cli/dist/cli.cjs ...`.
-
-The normal reason to skip DAEX CLI is that it is truly unreachable after these fallbacks.
+1. `"$DAEX_CLI_PATH"` (PowerShell: `& $env:DAEX_CLI_PATH ...`).
+2. `"$DAEX_CLI_BIN_DIR/daex"`. On Windows that folder holds a `.cmd` for
+   PowerShell and cmd.exe and a script for Git Bash.
+3. In a DAEX source checkout, `node apps/ade-cli/dist/cli.cjs ...` when it exists.
 
 ## Do not repair DAEX from a task
 

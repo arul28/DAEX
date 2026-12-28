@@ -5254,7 +5254,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "handoffChatToModel", () => core({
     description:
-      "Hand a chat to a different model or lane. `brief` writes a summary and starts a fresh thread; "
+      "Hand a chat to a different model or lane. `brief` writes a summary and starts a fresh chat; "
       + "`fork` carries the full transcript (the provider's native fork on the same provider and lane, "
       + "transcript replay when switching provider or lane). Both accept targetLaneId (any active lane in the project) "
       + "and throughTurnId (cut off later turns). "

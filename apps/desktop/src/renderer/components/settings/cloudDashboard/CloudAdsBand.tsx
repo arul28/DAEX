@@ -10,7 +10,7 @@ import { Button } from "../../ui/Button";
 /**
  * Settings › DAEX Cloud's one ads switch (Pricing v3), across the hero under
  * the balance: the switch, the sentence the first chat says, where ads show
- * and what is sent. The prices live in "Sizes and prices" (the swap of its
+ * and what is sent. The prices live in "Available computers" (the swap of its
  * columns shows the switch's effect). Off is one click, no dialog; a yes asks
  * a second time only when the server says so (`confirmYes`).
  *

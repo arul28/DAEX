@@ -747,9 +747,6 @@
     "apps/desktop/src/renderer/components/chat/RewindFilesConfirmDialog.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/chat/SceneFrame.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/chat/cto/CtoSpawnRows.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
@@ -826,7 +823,7 @@
       "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/prs/shared/PrManageLaneDialogHost.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 5
+      "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/prs/shared/PrReviewThreadCard.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2
@@ -879,7 +876,7 @@
       "ade-ui/no-raw-z-index": 1
     },
     "apps/desktop/src/renderer/components/terminals/WorkManageLaneDialogHost.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 3
+      "ade-ui/no-pin-object-effect-dep": 2
     },
     "apps/desktop/src/renderer/components/terminals/importSessions/useExternalSessionDetail.ts": {
       "ade-ui/no-pin-object-effect-dep": 2

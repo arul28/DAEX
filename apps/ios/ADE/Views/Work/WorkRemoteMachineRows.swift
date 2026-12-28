@@ -287,6 +287,13 @@ func workMatchedCheckouts(
     }
     let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
     if let account, let otherIdentity {
+      // A project DAEX hosts, or hosted before it went to GitHub: its address
+      // names that one project on any host.
+      if let hosted = hostedRepoIdentity(originUrl: project.repoOriginUrl), !account.identities.isEmpty {
+        guard account.identities.contains(hosted) else { return false }
+        known.insert(project.projectId)
+        return true
+      }
       if workRepoHost(originUrl: project.repoOriginUrl) != account.host { return false }
       if account.identities.contains(otherIdentity) {
         known.insert(project.projectId)
@@ -359,9 +366,11 @@ func resetWorkRemoteRepoMemoForTesting() {
 
 /// The account project of the focused folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {
-  /// The project's GitHub host (`github.com`, or a GitHub Enterprise host).
+  /// The host of the project's Git address (`github.com`, a GitHub Enterprise
+  /// host, or `git.ade-app.dev` for a project DAEX hosts).
   let host: String
-  /// Every `owner/name` (lowercased) this repository answers to across renames.
+  /// Every address this repository answers to across renames
+  /// (`accountProjectIdentities`).
   let identities: Set<String>
   /// Fleet key -> the registry ids of the account's copies on that computer,
   /// and the main one.
@@ -375,6 +384,14 @@ struct WorkAccountCopies {
     self.host = host
     self.identities = identities
     self.onMachine = onMachine
+  }
+
+  init(project: AccountProject, onMachine: @escaping (String) -> (ids: Set<String>, main: String?)) {
+    self.init(
+      host: workRepoHost(originUrl: project.canonicalCloudOrigin) ?? project.host,
+      identities: Set(accountProjectIdentities(project)),
+      onMachine: onMachine
+    )
   }
 }
 
@@ -400,6 +417,9 @@ struct WorkRemoteMachineMerge {
   var lanes: [LaneSummary]
   /// Session id -> where the session lives, for routing and navigation.
   var remoteChats: [String: SyncRemoteMachineChat]
+  /// Listed chats whose id a second project on the same computer has too: a
+  /// parent id that names the computer cannot say which of them it means.
+  var sharedChatIds: Set<String> = []
 }
 
 /// Qualifies remote `fetchRemoteLaneSnapshots` rows with their checkout id (so
@@ -501,12 +521,17 @@ func workMergeRemoteMachineRows(
   })
   var seenLaneIds = Set(lanes.map(\.id))
   var remoteChats: [String: SyncRemoteMachineChat] = [:]
+  var sharedChatIds = Set<String>()
   for repo in remote {
     let laneById = Dictionary(repo.lanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     var usedLaneIds: [String] = []
     var usedLaneIdSet = Set<String>()
     for chat in repo.chats {
-      guard seenSessionIds.insert(chat.id).inserted else { continue }
+      guard seenSessionIds.insert(chat.id).inserted else {
+        // A row without a route is the open project's.
+        if (remoteChats[chat.id]?.machineKey ?? focusedMachineKey) == repo.machineKey { sharedChatIds.insert(chat.id) }
+        continue
+      }
       mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById, copyLaneIds: copyLaneIds))
       if usedLaneIdSet.insert(chat.laneId).inserted { usedLaneIds.append(chat.laneId) }
       remoteChats[chat.id] = SyncRemoteMachineChat(
@@ -526,7 +551,9 @@ func workMergeRemoteMachineRows(
       mergedLanes.append(summary)
     }
   }
-  return WorkRemoteMachineMerge(sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats)
+  return WorkRemoteMachineMerge(
+    sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats, sharedChatIds: sharedChatIds
+  )
 }
 
 // MARK: - Computers that are away
@@ -890,4 +917,20 @@ func workRemoteMachineRosterChat(sessionId: String, in repos: [WorkRemoteMachine
     if let chat = repo.chats.first(where: { $0.id == sessionId }) { return chat }
   }
   return nil
+}
+
+extension SyncService {
+  /// The lane as Manage lane needs it, from its own computer. Nil: the lane is gone.
+  func manageLaneSnapshots(of laneId: String) async throws -> (snapshots: [LaneListSnapshot], target: LaneListSnapshot)? {
+    if let repo = try laneRepo(laneId: laneId) {
+      let raw = try await fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+      let copyIds = copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)) { copy in
+        copy.id == repo.id ? raw.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId } : []
+      }
+      return workResolveManageLaneSnapshots(raw, targetLaneId: laneId, repo: repo, copyIds: copyIds)
+    } else {
+      let snapshots = try await fetchLaneListSnapshots(includeArchived: true)
+      return workResolveManageLaneSnapshots(snapshots, targetLaneId: laneId, repo: nil, copyIds: nil)
+    }
+  }
 }

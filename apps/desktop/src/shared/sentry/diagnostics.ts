@@ -18,7 +18,7 @@
  * organization), so a process attaches files only to the first event of an
  * issue each day, and to a fixed number of events each day in total.
  */
-import { countInLimiterWindow, createLimiterWindow, DAY_MS, limiterWindowHasRoom, rollLimiterWindow } from "./guardrails";
+import { countInLimiterWindow, createLimiterWindow, DAY_MS, eventBudgetKey, limiterWindowHasRoom, rollLimiterWindow } from "./guardrails";
 import { scrubDiagnosticText } from "./scrub";
 
 /** Lines kept per process: the last several minutes of a busy brain. */
@@ -245,7 +245,17 @@ export function applySentryDiagnostics(
   }
   // Reading and compressing the files is the expensive part: skip it when
   // the budget would refuse them anyway.
-  if (!hint || !limiter.hasRoom(issueKey)) return;
+  if (!hint) return;
+  // Quiet update causes have separate warning budgets but share the original
+  // daily allowance for sending local files, including the log tail.
+  const fp = event.fingerprint;
+  const attachmentKey = fp?.length === 3
+    && fp[0] === "auto_update"
+    && fp[1] === "brain_quiet_auto_update_threw"
+    && (fp[2] === "tar_ownership" || fp[2] === "download" || fp[2] === "unknown")
+    ? eventBudgetKey({ fingerprint: fp.slice(0, 2) })
+    : issueKey;
+  if (!limiter.hasRoom(attachmentKey)) return;
   try {
     const files: DiagnosticHintAttachment[] = [];
     const logTail = readLogTail();
@@ -261,7 +271,7 @@ export function applySentryDiagnostics(
     }
     if (files.length === 0) return;
     const size = files.reduce((sum, file) => sum + attachmentBytes(file), 0);
-    if (!limiter.admit(issueKey, size)) return;
+    if (!limiter.admit(attachmentKey, size)) return;
     hint.attachments = [...(hint.attachments ?? []), ...files];
   } catch {
     // Diagnostics are best effort.

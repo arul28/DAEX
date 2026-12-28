@@ -10,7 +10,7 @@
  *    id when it is free here, and its saved work (the newest lane backup from
  *    another machine key) is applied when the lane lacks it. Nothing is
  *    pushed, and newer local work is never overwritten
- *    (`restoreLaneBackupIfNeeded`): a lane with other work keeps it, and the
+ *    (`restoreLaneBackupWithRetention`): a lane with other work keeps it, and the
  *    backup then stays on the server for the person.
  * 2. **Chats.** Each saved chat and CLI of the lane whose copy is on a
  *    deleted computer comes back with its own id (`restoreCloudChat`): a
@@ -19,7 +19,8 @@
  *    transcripts of a chat's subagents move with it and never become chats.
  * 3. **Cleanup.** Only when 1 and 2 worked for every chat, the kept-lane
  *    record is forgotten (`POST …/without-computer/:lane/moved`), which keeps
- *    everything that moved to this machine's key.
+ *    everything that moved to this machine's key. Only the Git version
+ *    verified in step 1 may be removed.
  *
  * A lane whose computer is asleep (`fromComputer`) first goes through step 0:
  *
@@ -43,6 +44,7 @@
  * after a restart the kept lane still shows and a new start goes on.
  */
 
+import { isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { randomUUID } from "node:crypto";
 import type {
@@ -50,6 +52,7 @@ import type {
   CloudIgnoredFiles,
   CloudInstance,
   CloudLaneWithoutComputer,
+  CloudLaneMovedRequest,
   CloudSessionRow,
 } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
@@ -72,7 +75,7 @@ import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
 import { firstWithParents, parentsFirst, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
-import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches } from "./cloudLaneBackup";
+import { prepareLaneBranchFromBackup, restoreLaneBackupWithRetention, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -118,8 +121,11 @@ export type KeptLaneRestoreProject = {
   /** Step 1: the lane's branch and saved work here (`restoreKeptLaneBranch`). */
   restoreLane: (args: { api: CloudApiClient; machineKey: string; kept: CloudLaneWithoutComputer; branchRef: string }) => Promise<{
     localLaneId: string;
-    /** The lane here has other work than its backup, so the backup stays on the server. */
+    /** At least one saved copy could not be matched or verified here. */
     keepBackups: boolean;
+    verifiedGit?: CloudLaneMovedRequest["verifiedGit"];
+    /** Saved work that didn't come back, as a sentence: the kept lane stays, with its copies. */
+    notBack?: string | null;
   }>;
   /** Whether a chat or CLI with this id exists on this machine. */
   hasSession: (sessionId: string) => Promise<boolean>;
@@ -368,6 +374,13 @@ async function asleepSource(api: CloudApiClient, laneId: string, from: CloudKept
   };
 }
 
+function reportKeptFailure(step: "kept_lane" | "kept_chat" | "kept_cleanup", error: unknown): void {
+  if (isLocalServiceDefect(error)) reportBrainServiceProblem("cloud_restore", `${step}_defect`);
+  else if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+    reportBrainServiceProblem("cloud_restore", `${step}_bad_request`);
+  }
+}
+
 /** A release the server refused, with nothing deleted: the person wakes the computer and moves the lane live. */
 class ReleaseRefusedError extends Error {}
 
@@ -437,6 +450,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       const kept = (await api.lanesWithoutComputer()).find((lane) => lane.laneId === source.laneId);
       if (kept) return kept;
       if (Date.now() >= deadline) {
+        reportBrainServiceProblem("cloud_restore", "released_lane_missing");
         throw new Error(`${BRAND.CLOUD_NAME} deleted the computer but doesn't list the lane yet. Open the lane again to move it from its saved copy.`);
       }
       await new Promise((resolve) => setTimeout(resolve, RELEASE_LIST_POLL_MS));
@@ -510,6 +524,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         } catch (error) {
           entry.state = "failed";
           entry.error = errorText(error);
+          reportKeptFailure("kept_chat", error);
           logger.warn("cloud.kept_lane_chat_restore_failed", { restoreId: record.restoreId, kind: row.kind, error: errorText(error) });
         }
         touch();
@@ -529,6 +544,13 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         logger.warn("cloud.kept_lane_rows_left", { restoreId: record.restoreId, chats: record.chats.length });
         return;
       }
+      // The forget deletes the copies too: not one with work that isn't here.
+      if (lane.notBack) {
+        record.state = "failed";
+        record.error = `${lane.notBack} The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on, or delete it there.`;
+        logger.warn("cloud.kept_lane_work_left", { restoreId: record.restoreId });
+        return;
+      }
       // The chats' subagents' transcripts, before the forget deletes what stayed under an old key: an older
       // server leaves them there, a newer one moved them with their chat and answers "moved already".
       await runWithConcurrency(subagentCopies, 4, async (sub) => {
@@ -538,6 +560,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
           logger.warn("cloud.kept_lane_subagent_move_failed", { restoreId: record.restoreId, error: errorText(error) });
           // Refused: it is gone, saved here already, or on a computer that still has it. A retry would hear the same.
           if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) return;
+          reportKeptFailure("kept_chat", error);
           throw new Error(`${BRAND.NAME} couldn't move a subagent's saved transcript to this computer. The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on.`);
         }
       });
@@ -545,7 +568,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       record.step = "cleanup";
       touch();
       try {
-        await api.forgetMovedLaneWithoutComputer(kept.laneId, { toMachineKey: machineKey, keepBackups: lane.keepBackups });
+        await api.forgetMovedLaneWithoutComputer(kept.laneId, { toMachineKey: machineKey, keepBackups: lane.keepBackups, verifiedGit: lane.verifiedGit });
       } catch (error) {
         if (error instanceof CloudApiError && error.status === 404) {
           throw new Error(`${BRAND.CLOUD_NAME} can't finish this move yet: the lane came back here, and it still shows on ${BRAND.CLOUD_NAME}. Try again later.`);
@@ -562,6 +585,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         record.wakeInstead = true;
         logger.info("cloud.kept_lane_release_refused", { restoreId: record.restoreId });
       } else {
+        reportKeptFailure(record.step === "cleanup" ? "kept_cleanup" : record.step === "chats" ? "kept_chat" : "kept_lane", error);
         logger.warn("cloud.kept_lane_restore_failed", { restoreId: record.restoreId, step: record.step, error: errorText(error) });
       }
     } finally {
@@ -704,7 +728,7 @@ export async function restoreKeptLaneBranch(args: {
   projectRoot: string;
   lanes: KeptLaneLanes;
   logger: Logger;
-}): Promise<{ localLaneId: string; keepBackups: boolean }> {
+}): Promise<{ localLaneId: string; notBack: string | null } & Omit<CloudLaneMovedRequest, "toMachineKey">> {
   const { api, kept, projectRoot, logger } = args;
   const branch = branchNameOf(args.branchRef);
   if (!BRANCH.test(branch)) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't know this lane's branch, so ${BRAND.NAME} can't bring it here.`, "user");
@@ -730,7 +754,8 @@ export async function restoreKeptLaneBranch(args: {
     );
   }
   // The backups are filed under the kept lane's id, whatever this lane's id is.
-  const outcome = await restoreLaneBackupIfNeeded({
+  let notBack: string | null = null;
+  const { outcome, ...copies } = await restoreLaneBackupWithRetention({
     api,
     instanceId: null,
     machineKey: args.machineKey,
@@ -738,11 +763,15 @@ export async function restoreKeptLaneBranch(args: {
     worktreePath: lane.worktreePath,
     projectRoot,
     logger,
-  }).finally(() =>
+  }).finally(async () => {
     // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
-    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger }));
+    notBack = savedWorkLeftSentence(await restoreUnownedBranches({
+      api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, worktreePath: lane.worktreePath, projectRoot, logger,
+      formerMachineKey: kept.formerMachineKey, keptBranch: branch, keptProject: kept.projectOrigin,
+    }));
+  });
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
-  return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs" };
+  return { localLaneId: lane.id, ...copies, notBack };
 }
 
 let installed: KeptLaneRestores | null = null;

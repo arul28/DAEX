@@ -305,6 +305,34 @@ describe("lanes namespace pin guard", () => {
       "lanes.getDeleteRisk",
     ]);
   });
+
+  it("binds checkedLeadLaneId deletes to an explicit owning pin and rejects malformed payloads", async () => {
+    const { infra, call } = namespaceFixture();
+    const lanes = createLanesNamespace(infra);
+    const seen: unknown[] = [];
+    infra.events.on("lanesLifecycle", (event) => seen.push(event));
+    const ownPin = remotePin(OWN_ENV, OWN_PROJECT);
+    const valid = {
+      checkedLeadLaneId: "lane-lead",
+      expectedBranchRef: "feat/lead",
+      expectedSessionIds: ["s-1", "s-2"],
+      keepChats: true,
+    };
+
+    await expect(lanes.delete!(valid, undefined as never)).rejects.toThrow(/explicit runtime binding/);
+    await expect(lanes.delete!(valid, localPin())).rejects.toThrow(/can't reach directly/);
+    await expect(lanes.delete!(valid, remotePin("env-2", OWN_PROJECT))).rejects.toThrow(/lanes\.delete/);
+    await expect(lanes.delete!(valid, remotePin(OWN_ENV, "project-other"))).rejects.toThrow(/lanes\.delete/);
+    await expect(lanes.delete!({ ...valid, laneId: "lane-lead" } as never, ownPin)).rejects.toThrow(/one laneId/);
+    await expect(lanes.delete!({ checkedLeadLaneId: "lane-lead", expectedBranchRef: "feat/lead" } as never, ownPin))
+      .rejects.toThrow(/confirmed session list/);
+    expect(call).not.toHaveBeenCalled();
+    expect(seen).toEqual([]);
+
+    await lanes.delete!(valid, ownPin);
+    expect(call).toHaveBeenCalledWith("lanes.delete", valid, { idempotent: false });
+    expect(seen).toEqual([expect.objectContaining({ type: "lane-deleted", laneId: "lane-lead" })]);
+  });
 });
 
 describe("computerUse namespace pin guard", () => {

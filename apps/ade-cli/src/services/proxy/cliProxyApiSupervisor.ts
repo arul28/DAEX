@@ -1,3 +1,4 @@
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { randomBytes } from "node:crypto";
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -371,6 +372,7 @@ export class CliProxyApiSupervisor {
   private healthTimer: NodeJS.Timeout | null = null;
   private healthCheckPromise: Promise<void> | null = null;
   private restartAttempt = 0;
+  private failedRestarts = 0;
   private stopping = false;
   /** Counts the stops, so a start that waited can tell that one came in between. */
   private stops = 0;
@@ -502,6 +504,7 @@ export class CliProxyApiSupervisor {
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
       }
+      this.failedRestarts = 0;
       this.startHealthChecks();
       return this.getStatus();
     }
@@ -600,6 +603,7 @@ export class CliProxyApiSupervisor {
     try {
       await this.waitForProcessOrHealth(child, summary.port);
       this.markStateHealthy();
+      this.failedRestarts = 0;
       this.startHealthChecks();
       this.restartAttempt = 0;
     } catch (error) {
@@ -738,7 +742,13 @@ export class CliProxyApiSupervisor {
     );
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      void this.ensureRunning().catch(() => this.scheduleRestart());
+      void this.ensureRunning().catch(() => {
+        // Count only failed automatic starts of an installed proxy. A download can wait for connectivity.
+        if (!this.stopping && fs.existsSync(this.paths.binaryPath) && ++this.failedRestarts === 3) {
+          reportBrainServiceProblem("proxy", "restart_loop");
+        }
+        this.scheduleRestart();
+      });
     }, delay);
     this.restartTimer.unref?.();
   }
@@ -767,6 +777,7 @@ export class CliProxyApiSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.failedRestarts = 0;
     this.stops += 1;
     this.stopHealthChecks();
     if (this.restartTimer) {

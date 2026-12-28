@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipc";
+import { LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE } from "../shared/localRuntimeRootRefusal";
 import { mountPreloadBridge } from "./mountPreloadBridge.testHarness";
 import {
   LOCAL_RUNTIME_EVENT_KEEPALIVE_POLL_MS,
@@ -1454,84 +1455,73 @@ describe("preload Apple device input routing", () => {
     }
   });
 
-  it("routes local runtime reads to the target project while a project switch is in flight", async () => {
+  it("routes local runtime reads to the target project while a project switch is in flight, dispatches before binding listeners, and retries only in-flight switch refusals", async () => {
     let resolveSwitch!: (project: unknown) => void;
-    const switchPromise = new Promise((resolve) => {
-      resolveSwitch = resolve;
-    });
+    const switchPromise = new Promise((resolve) => { resolveSwitch = resolve; });
+    let resolveSecond!: (project: unknown) => void;
+    const secondSwitch = new Promise((resolve) => { resolveSecond = resolve; });
+    let rejectBroken!: (error: Error) => void;
+    const brokenSwitch = new Promise((_resolve, reject) => { rejectBroken = reject; });
+    const authorized = new Set<string>();
+    const order: string[] = [];
     const localRuntimeRoots: string[] = [];
     const localRuntimeRequests: Array<{ domain?: string; action?: string }> = [];
+    let unauthorizedCalls = 0;
     const invoke = vi.fn(async (channel: string, arg?: unknown) => {
+      if (channel === IPC.appGetWindowSession) return { windowId: 1, project: null, binding: null };
       if (channel === IPC.projectSwitchToPath) {
-        return switchPromise;
+        const rootPath = (arg as { rootPath?: string })?.rootPath ?? "";
+        order.push(`switch:${rootPath}`);
+        if (rootPath === "/broken") return brokenSwitch;
+        authorized.add(rootPath);
+        return rootPath === "/next" ? switchPromise : secondSwitch;
       }
       if (channel === IPC.localRuntimeCallAction) {
-        const request = arg as {
-          rootPath?: string;
-          request?: { domain?: string; action?: string };
-        };
-        localRuntimeRoots.push(request.rootPath ?? "");
-        localRuntimeRequests.push({
-          domain: request.request?.domain,
-          action: request.request?.action,
-        });
+        const { rootPath = "", request } = arg as { rootPath?: string; request?: { domain?: string; action?: string } };
+        order.push(`call:${rootPath}`);
+        if (rootPath === "/unauthorized") unauthorizedCalls += 1;
+        if (!authorized.has(rootPath)) throw new Error(`Error invoking remote method '${IPC.localRuntimeCallAction}': Error: ${LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE}`);
+        localRuntimeRoots.push(rootPath);
+        localRuntimeRequests.push({ domain: request?.domain, action: request?.action });
         return { result: [] };
-      }
-      if (channel === IPC.appGetWindowSession) {
-        return {
-          windowId: 1,
-          project: { rootPath: "/old", displayName: "Old", baseRef: "main" },
-          binding: {
-            kind: "local",
-            key: "local:/old",
-            rootPath: "/old",
-            displayName: "Old",
-          },
-        };
       }
       throw new Error(`unexpected IPC: ${channel}`);
     });
     const { bridge } = await mountPreloadBridge(invoke);
+    const listenerReads: Array<Promise<unknown>> = [];
+    const unsubscribe = bridge.app.onProjectBindingChanged((binding: { kind?: string; key?: string; rootPath?: string; displayName?: string } | null) => {
+      if (binding?.kind === "local") listenerReads.push(bridge.lanes.list({}, binding));
+    });
     const pendingSwitch = bridge.project.switchToPath("/next");
-
-    await expect(bridge.lanes.list()).resolves.toEqual([]);
+    expect(order.slice(0, 2)).toEqual(["switch:/next", "call:/next"]);
+    await expect(listenerReads[0]).resolves.toEqual([]);
     await expect(bridge.iosSimulator.resolvePreviewMatch({ projectRoot: "/next" })).resolves.toEqual([]);
-    // A read whose name says nothing about reading: the simulator picker's list.
     await expect(bridge.iosSimulator.deviceList({ installed: true })).resolves.toEqual([]);
     expect(invoke).not.toHaveBeenCalledWith(IPC.lanesList, expect.anything());
     expect(localRuntimeRoots).toEqual(["/next", "/next", "/next"]);
-    expect(localRuntimeRequests).toEqual([
-      { domain: "lane", action: "list" },
-      { domain: "ios_simulator", action: "resolvePreviewMatch" },
-      { domain: "ios_simulator", action: "deviceList" },
-    ]);
-
+    expect(localRuntimeRequests).toEqual([{ domain: "lane", action: "list" }, { domain: "ios_simulator", action: "resolvePreviewMatch" }, { domain: "ios_simulator", action: "deviceList" }]);
+    // Queued rapid switch: /second refuses before dispatch, retries after dispatch; unauthorized root never retries.
+    const secondPending = bridge.project.switchToPath("/second");
+    await expect(bridge.lanes.list({}, { kind: "local", key: "local:/unauthorized", rootPath: "/unauthorized", displayName: "Other" })).rejects.toThrow(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
+    expect(unauthorizedCalls).toBe(1);
     resolveSwitch({ rootPath: "/next", displayName: "Next", baseRef: "main" });
     await pendingSwitch;
-
-    await expect(bridge.lanes.list()).resolves.toEqual([]);
-    expect(localRuntimeRoots).toEqual(["/next", "/next", "/next", "/next"]);
+    await expect(listenerReads[1]).resolves.toEqual([]);
+    expect(order.slice(order.indexOf("call:/second"))).toEqual(["call:/second", "call:/unauthorized", "switch:/second", "call:/second"]);
+    resolveSecond({ rootPath: "/second", displayName: "Second", baseRef: "main" });
+    await secondPending;
+    // Failed switch unblocks awaiting local calls and propagates refusal without hanging.
+    const brokenPending = bridge.project.switchToPath("/broken").catch((error: unknown) => error);
+    rejectBroken(new Error("Missing repo"));
+    await expect(listenerReads[2]).rejects.toThrow(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
+    expect(await brokenPending).toBeInstanceOf(Error);
+    unsubscribe();
   });
 
   it("rejects empty project switch paths before updating local runtime binding", async () => {
-    const invoke = vi.fn(async (channel: string) => {
-      if (channel === IPC.appGetWindowSession) {
-        return {
-          windowId: 1,
-          project: { rootPath: "/old", displayName: "Old", baseRef: "main" },
-          binding: {
-            kind: "local",
-            key: "local:/old",
-            rootPath: "/old",
-            displayName: "Old",
-          },
-        };
-      }
-      throw new Error(`unexpected IPC: ${channel}`);
-    });
+    const invoke = vi.fn(async (channel: string) => { throw new Error(`unexpected IPC: ${channel}`); });
     const { bridge } = await mountPreloadBridge(invoke);
     await expect(bridge.project.switchToPath("   ")).rejects.toThrow(/required/i);
-
     expect(invoke).not.toHaveBeenCalledWith(IPC.projectSwitchToPath, expect.anything());
   });
 

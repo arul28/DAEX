@@ -87,42 +87,9 @@ final class WorkTimedOutCards {
   static let shared = WorkTimedOutCards()
   private var closed: Set<String> = []
 
-  private func key(_ sessionId: String, _ itemId: String) -> String { "\(sessionId)\u{0}\(itemId)" }
-  func isClosed(sessionId: String, itemId: String) -> Bool { closed.contains(key(sessionId, itemId)) }
-  func close(sessionId: String, itemId: String) { closed.insert(key(sessionId, itemId)) }
-  func reopen(sessionId: String, itemId: String) { closed.remove(key(sessionId, itemId)) }
-}
-
-/// Which closed cards still say "Timed out" above the composer, in order. One
-/// leaves with the person's next message, with the end of its turn, and with
-/// its subagent's next question. Shared by `deriveWorkPendingInputQueue` and
-/// the incremental fold. Desktop parity: `derivePendingInputRequests`.
-struct WorkTimedOutCardFold {
-  /// Open cards with a time limit, and the subagent that asked.
-  private var askers: [String: String] = [:]
-  private(set) var itemIds: [String] = []
-
-  mutating func consume(_ envelope: WorkChatEnvelope) {
-    switch envelope.event {
-    case .approvalRequest(_, let detail, let itemId, _):
-      guard detail?.contains("\"timeLimit\"") == true, let subagent = workPendingSubagent(detail: detail) else { return }
-      itemIds.removeAll { $0 == itemId || askers[$0] == subagent.key }
-      askers[itemId] = subagent.key
-    case .pendingInputResolved(let itemId, let resolution, _):
-      if resolution == "timed_out", askers[itemId] != nil, !itemIds.contains(itemId) { itemIds.append(itemId) }
-    case .userMessage:
-      // Another agent's message (`sentBy`) is not the person's either.
-      if !envelope.userMessageWrittenByAde, !envelope.userMessageFromSideChat, envelope.userMessageProvenance == nil {
-        itemIds.removeAll()
-      }
-    case .status(let turnStatus, _, _):
-      if turnStatus == "started", envelope.statusSilentTurn != true { itemIds.removeAll() }
-    case .done:
-      itemIds.removeAll()
-    default:
-      break
-    }
-  }
+  func isClosed(_ occurrence: String) -> Bool { closed.contains(occurrence) }
+  func close(_ occurrence: String) { closed.insert(occurrence) }
+  func reopen(_ occurrence: String) { closed.remove(occurrence) }
 }
 
 /// The rest of the wait as a thin line along the card's top edge. It runs out

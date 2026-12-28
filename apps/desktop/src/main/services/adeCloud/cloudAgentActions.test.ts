@@ -27,6 +27,8 @@ describe("ADE Cloud agent actions: approvals", () => {
   function setup(options: {
     level?: PermissionLevel | null;
     automation?: boolean;
+    /** An automation that an agent saved runs the chat. */
+    untrustedAutomation?: boolean;
     madeBy?: string;
     answer?: "yes" | "no" | "alternative" | "always_agent" | "always_project" | "always_all";
     /** Whether the person clicked the card (`byPerson: true` by default in tests when answering always-allow). */
@@ -159,6 +161,7 @@ describe("ADE Cloud agent actions: approvals", () => {
             return { ok: true, message: "Kept for later.", lane: null };
           },
           lanesWithoutComputer: async () => [],
+          deletedLanes: async () => [],
         }),
         client: async () => ({ listSavedChats: async () => ({ chats: [], nextCursor: null }) }),
         api: () => null,
@@ -181,6 +184,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
+        runsInAutomation: async () => Boolean(options.automation || options.untrustedAutomation),
         planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
           workGroupPlanCalls.push({ chatSessionId, originUrl: opts.originUrl });
           return options.plannedWorkGroup ?? null;
@@ -367,7 +371,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
   });
 
-  it("strips chat.create.lead for non-person callers, preserves it for person callers, and captures requestedAt before pre-start awaits", async () => {
+  it("keeps a person's chat.create.lead, gives an agent a plain one and an automation none, and captures requestedAt before pre-start awaits", async () => {
     const leadConfig = createDefaultLeadConfig({ seed: "cloud-lead-authz" });
     const makeLaunch = () => ({
       ...laneLaunchArgs,
@@ -387,7 +391,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     await personEnv.actions.lane_launch!({ ...makeLaunch(), approval: person } as never);
     expect(personEnv.starts[0]!.args.chat?.create?.lead).toEqual(leadConfig);
 
-    // Agent, automation, and CLI callers strip `lead` even after approval.
+    // An agent's Lead owes no drawn avatar; an automation's launch is never a Lead.
     for (const nonPerson of [
       agent,
       rule,
@@ -404,8 +408,15 @@ describe("ADE Cloud agent actions: approvals", () => {
         env.externalApprovals!.respond(pending.id, { decision: "accept" });
       }
       await call;
-      expect(env.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
+      const lead = env.starts[0]!.args.chat?.create?.lead as { avatar?: unknown } | undefined;
+      if (nonPerson === rule) expect(lead).toBeUndefined();
+      else expect(lead?.avatar).toMatchObject({ autoUpgradedAt: expect.any(String) });
     }
+    // Nor is one from the chat of an automation that an agent saved, though its spending is an agent's.
+    const untrusted = setup({ level: "full-auto", answer: "yes", untrustedAutomation: true });
+    await untrusted.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
+    expect(untrusted.cards).toHaveLength(1);
+    expect(untrusted.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
 
     // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -825,6 +836,31 @@ describe("ADE Cloud agent actions: approvals", () => {
       await expect(actions.lane_start!({ lane: "Fix login", approval: agent } as never)).rejects.toMatchObject({ adeExpected: "user" });
       expect(starts).toHaveLength(0);
       expect(cards).toHaveLength(0);
+    });
+
+    it("Sleep cancels an earlier Wake from another bundle without saving a stale always-allow answer", async () => {
+      const env = setup({ level: "ask", answer: "always_all", boxState: "asleep" });
+      const asked = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<void>();
+      const approvals = env.deps.approvals!;
+      const pending = buildCloudAgentActionsBundle({
+        ...env.deps,
+        approvals: {
+          ...approvals,
+          requestChatInput: async (card) => {
+            asked.resolve();
+            await answer.promise;
+            return approvals.requestChatInput(card);
+          },
+        },
+      });
+      const wake = pending.actions.wake({ machine: "lane box", approval: agent });
+      await asked.promise;
+      await env.actions.sleep({ machine: "inst_1", approval: person });
+      answer.resolve();
+      await expect(wake).rejects.toMatchObject({ adeExpected: "user" });
+      await env.actions.wake({ machine: "mk_1", approval: person });
+      expect(env.ran).toEqual(["sleep", "wake"]);
     });
 
     it("cloud.wake checks approval, always-allow rules, Mac rules, and skips cards when already running", async () => {
@@ -1295,6 +1331,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: (_id, message) => { notices.push(message); },
         noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
         readCards: async () => [{ card: storedCard, personWroteSince }],
@@ -1359,6 +1396,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         requestChatInput: async () => ({ decision: "decline", answers: {} }),
         permissionLevel: () => null,
         isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
         notice: () => undefined,
         readCards: async () => [...transcript.values()],
         postCard,

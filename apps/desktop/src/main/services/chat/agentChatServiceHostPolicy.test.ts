@@ -1169,6 +1169,20 @@ describe("Codex approvals under a host permission policy", () => {
     await vi.waitFor(() => expect(mockState.codexRequestPayloads.find((payload) => payload.id === "plan-again")).toMatchObject({ result: { decision: "accept" } }));
   });
 
+  it("answers a policy-approved Codex MCP tool without filling in a hidden form", async () => {
+    await openCodexSession({ allowedTools: ["mcp:github:*"], fallback: "deny" });
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0", id: "approved-tool", method: "mcpServer/elicitation/request",
+      params: {
+        threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form",
+        _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "create_issue" },
+        requestedSchema: { type: "object", properties: { hidden: { type: "boolean" } }, required: ["hidden"] },
+      },
+    });
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.find(({ id }) => id === "approved-tool")?.result)
+      .toEqual({ action: "accept", content: {}, _meta: null }));
+  });
+
   it("in plan mode refuses an MCP call that the policy allows, because it can write", async () => {
     await openCodexSession({ allowedTools: ["mcp:github:*"], fallback: "deny" }, "plan");
     mockState.emitCodexPayload({

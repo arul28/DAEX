@@ -2,6 +2,7 @@ import type { PermissionRequestResult } from "@microsoft/copilot-sdk";
 import { asRecord as record, toOptionalString as text } from "../shared/utils";
 import { shellCommandIsReadOnly, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { QUESTION_DECLINED_MODEL_MESSAGE, QUESTION_UNANSWERED_MODEL_MESSAGE } from "../../../shared/pendingInputAnswers";
+import { nativeAnswerText, nativeQuestionAnswers } from "./nativeQuestionAnswers";
 import {
   evaluateMcpToolApprovalPolicy,
   evaluatePermissionPolicy,
@@ -18,7 +19,13 @@ import type { AgentChatPermissionPolicy } from "../../../shared/types/chat";
  * A card closed without a decision (a Stop, a timeout) says it went unanswered.
  */
 export function copilotUserInputReply(
-  response: { decision: string; answers: Record<string, string[]>; responseText: string | null; timedOut?: boolean },
+  response: {
+    decision: string;
+    answers: Record<string, string[]>;
+    rawAnswers?: Record<string, string | string[]>;
+    responseText: string | null;
+    timedOut?: boolean;
+  },
   questionId: string,
   choices: readonly string[],
 ): { answer: string; wasFreeform: boolean; answeredByPerson: boolean } {
@@ -28,8 +35,8 @@ export function copilotUserInputReply(
   if (response.decision === "cancel" || response.timedOut === true) {
     return { answer: QUESTION_UNANSWERED_MODEL_MESSAGE, wasFreeform: true, answeredByPerson: false };
   }
-  const answer = response.answers[questionId]?.[0] ?? response.responseText ?? "";
-  return { answer, wasFreeform: !choices.includes(answer), answeredByPerson: true };
+  const part = nativeQuestionAnswers([{ id: questionId, choices, maxSelections: 1 }], response)[0]!;
+  return { answer: nativeAnswerText(part), wasFreeform: !part.picks.length || !!part.notes.length, answeredByPerson: true };
 }
 
 type SessionApproval = Extract<PermissionRequestResult, { kind: "approve-for-session" }>;

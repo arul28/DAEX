@@ -1,128 +1,20 @@
-import React, { useMemo, useRef, useState } from "react";
-import { CaretDown, CaretRight, Cloud, GitBranch, Trash } from "@phosphor-icons/react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import { plainErrorText } from "../../lib/plainError";
-import { listSessionsCached } from "../../lib/sessionListCache";
 import { primarySessionLabel } from "../../lib/sessions";
-import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
-import { showToast } from "../app/toast/toastStore";
-import { withChatPin } from "../chat/chatMachinePin";
-import { cloudLanePendingPower, holdCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
-import { borrowedLead } from "../cloudLane/borrowedLead";
+import { rootAppStoreApi, useAppStoreApi } from "../../state/appStore";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
-import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
-import { callCloudMachineAction } from "../remoteTargets/useCloudBoxActions";
-import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
-import { deleteChatOrThrow, releaseChatFromParentOrThrow } from "../terminals/sessionLifecycleActions";
-import { useLanePrsByLaneId } from "../terminals/useLanePrs";
+import { useLaneDeleteRun } from "../lanes/laneDelete/LaneDeleteDialog";
+import { LaneDeleteForm } from "../lanes/laneDelete/LaneDeleteForm";
+import { useLaneDelete, type LaneDeleteTarget } from "../lanes/laneDelete/laneDeletePlan";
 import { Dialog } from "../ui/dialog";
-import { Banner } from "../ui/notice/Banner";
-import { cn } from "../ui/cn";
 import { LeadAvatar } from "./LeadAvatar";
+import { chatKey, leadAttempt, leadProgress } from "./deleteLeadAttempt";
 import {
-  buildLeadCleanupRows,
-  laneIsFinished,
-  leadCleanupActions,
-  useLeadCloudChecks,
-  useLeadLaneChecks,
-  type LeadCleanupAction,
-  type LeadCleanupRow,
-  type LeadCloudCheck,
-  type LeadLaneCheck,
+  buildLeadLaneRows, isTerminal, leadSources, parentOf, readLeadSource, requireSource,
+  type LeadLaneRow, type LeadSource,
 } from "./deleteLeadPlan";
-import { collectLeadManagedChildren } from "./leadApi";
-
-type DeleteLeadPreset = "cleanup_finished" | "keep_in_work" | "individual";
-
-const PRESETS: readonly { id: DeleteLeadPreset; title: string; hint: string }[] = [
-  {
-    id: "cleanup_finished",
-    title: "Delete Lead & clean up finished lanes",
-    hint: `Deletes lanes that are merged, clean and used only by this Lead. Everything else stays, with every ${BRAND.CLOUD_NAME} lane.`,
-  },
-  {
-    id: "keep_in_work",
-    title: "Delete Lead & keep every lane",
-    hint: "Its threads go back to the normal Work sidebar.",
-  },
-  {
-    id: "individual",
-    title: "Choose for each lane",
-    hint: "Pick what happens to each lane or Cloud computer below.",
-  },
-];
-
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
-function actionLabel(action: LeadCleanupAction, row: LeadCleanupRow): string {
-  switch (action) {
-    case "release":
-      return row.kind === "cloud" ? "Keep computer" : "Keep in Work";
-    case "delete_chats":
-      return row.threads.length === 1 ? "Delete chat only" : "Delete chats only";
-    case "archive_lane":
-      return "Archive lane";
-    case "delete_lane":
-      return "Delete lane";
-    case "sleep_cloud":
-      return "Put to sleep";
-    case "delete_cloud":
-      return "Delete Cloud computer";
-  }
-}
-
-type RowTag = { text: string; tone?: "ok" | "warn" | "accent" };
-
-function rowTags(
-  row: LeadCleanupRow,
-  action: LeadCleanupAction,
-  laneCheck: LeadLaneCheck | undefined,
-  cloudCheck: LeadCloudCheck | undefined,
-): RowTag[] {
-  if (row.kind === "main_checkout") return action === "delete_chats" ? [] : [{ text: "Main checkout — kept" }];
-  if (row.kind === "lead_lane") return action === "delete_chats" ? [] : [{ text: "This Lead's own lane — kept" }];
-  if (row.kind === "unknown") return [{ text: "Lane not loaded — kept" }];
-  if (row.cloud) {
-    const work: RowTag | null = cloudCheck === undefined || cloudCheck === "checking"
-      ? { text: "Checking…" }
-      : cloudCheck === "failed" || cloudCheck.unpushed == null
-        ? { text: "Couldn't check for unpushed work", tone: "warn" }
-        : cloudCheck.unpushed ? { text: "Unpushed work", tone: "warn" } : null;
-    return [
-      row.cloud.awake ? { text: "Cloud · Awake", tone: "accent" } : { text: "Cloud · Asleep" },
-      ...(work ? [work] : []),
-    ];
-  }
-  const tags: RowTag[] = [
-    ...(row.isMerged ? [{ text: "Merged", tone: "ok" as const }] : []),
-    row.isDirty ? { text: "Uncommitted changes", tone: "warn" } : { text: "Clean" },
-  ];
-  if (laneCheck?.state === "failed") tags.push({ text: "Couldn't check its chats", tone: "warn" });
-  else if (laneCheck?.state !== "known") tags.push({ text: "Checking…" });
-  else {
-    if (laneCheck.running > 0) tags.push({ text: `${plural(laneCheck.running, "chat")} running`, tone: "warn" });
-    if (laneCheck.outsiders > 0) tags.push({ text: plural(laneCheck.outsiders, "other chat"), tone: "warn" });
-  }
-  return tags;
-}
-
-/** The person picked this in the dialog, so it goes without the question the lane's own moon button asks. */
-async function sleepCloudComputer(instanceId: string): Promise<void> {
-  if (cloudLanePendingPower(instanceId) === "stopping") return;
-  const hold = holdCloudLanePendingPower(instanceId, "stopping");
-  if (!hold) throw new Error("Its computer is busy. Try again in a moment.");
-  const result = await callCloudMachineAction({ instanceId, action: "sleep" });
-  if (result?.ok) hold.answered();
-  else hold.release();
-  void refreshCloudMachines();
-  if (!result?.ok) throw new Error(result?.message || `This window can't reach ${BRAND.CLOUD_NAME}.`);
-}
 
 type DeleteLeadDialogProps = {
   session: TerminalSessionSummary;
@@ -139,417 +31,294 @@ type DeleteLeadDialogProps = {
   ) => Promise<void>;
 };
 
-export function DeleteLeadDialog({
-  session,
-  binding,
-  localSessions,
-  localLanes,
-  onClose,
-  onDeleteLeadChat,
-}: DeleteLeadDialogProps) {
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const count = (n: number, noun: string) => n ? `${n} ${noun}${n === 1 ? "" : "s"}` : null;
+
+export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
+  const { binding, onClose, onDeleteLeadChat } = props;
+  const [session] = useState(props.session);
   const title = primarySessionLabel(session);
-  const projectBinding = useAppStore((s) => s.projectBinding);
-  const crossMachineSlices = useRootAppStore((s) => s.crossMachineLanesByMachineId);
-  const { computers: cloudComputers } = useAdeCloudLaneComputers();
-  const prsByLaneId = useLanePrsByLaneId();
-
-  const liveRows = useMemo(() => buildLeadCleanupRows({
-    leadLaneId: session.laneId,
-    children: collectLeadManagedChildren({
-      leadSessionId: session.id,
-      localSessions,
-      localLanes,
-      localBinding: projectBinding ?? null,
-      crossMachineSlices,
-    }),
-    cloudComputers,
-    prsByLaneId,
-  }), [cloudComputers, crossMachineSlices, localLanes, localSessions, prsByLaneId, projectBinding, session.id, session.laneId]);
-
-  const [preset, setPreset] = useState<DeleteLeadPreset>("cleanup_finished");
-  /** What "Choose for each lane" starts from. */
-  const [basePreset, setBasePreset] = useState<Exclude<DeleteLeadPreset, "individual">>("cleanup_finished");
-  const [chosen, setChosen] = useState<Readonly<Record<string, LeadCleanupAction>>>({});
-  const [showRows, setShowRows] = useState(false);
-  /** The rows as confirmed (and any rows still pending/failed after a partial failure). */
-  const [runningRows, setRunningRows] = useState<readonly LeadCleanupRow[] | null>(null);
-  const [executing, setExecuting] = useState(false);
-  const executingRef = useRef(false);
-  const [progressText, setProgressText] = useState<string | null>(null);
-  const [failures, setFailures] = useState<readonly string[]>([]);
-  /** Rows whose full action already succeeded: never re-added from a lagging live store. */
-  const completedRowKeysRef = useRef(new Set<string>());
-  /** Threads already released/deleted before a later step failed: Retry skips them. */
-  const releasedThreadIdsRef = useRef(new Set<string>());
-  const deletedThreadIdsRef = useRef(new Set<string>());
-  const handledThreadIdsRef = useRef(new Set<string>());
-
-  const rows = runningRows ?? liveRows;
-  const laneChecks = useLeadLaneChecks(session.id, rows);
-  const cloudChecks = useLeadCloudChecks(rows);
-  const threadCount = rows.reduce((count, row) => count + row.threads.length, 0);
-  const cloudRowCount = rows.filter((row) => row.cloud != null).length;
-  const laneRowCount = rows.length - cloudRowCount;
-  const summaryCountsText = [
-    ...(laneRowCount > 0 ? [plural(laneRowCount, "lane")] : []),
-    ...(cloudRowCount > 0 ? [plural(cloudRowCount, "Cloud computer")] : []),
-    plural(threadCount, "chat"),
-  ].join(", ");
-
-  const actionFor = (row: LeadCleanupRow): LeadCleanupAction => {
-    const picked = chosen[row.key];
-    if (picked && leadCleanupActions(row).includes(picked)) return picked;
-    return basePreset === "cleanup_finished" && laneIsFinished(row, laneChecks[row.key]) ? "delete_lane" : "release";
+  const store = useAppStoreApi();
+  const latest = useRef(props);
+  latest.current = props;
+  const [pin] = useState(() => binding ?? store.getState().projectBinding);
+  const current = () => {
+    const tab = store.getState().projectBinding;
+    const now = latest.current;
+    if (now.session.id !== session.id || (now.binding ?? tab)?.key !== pin?.key) return [];
+    return leadSources(tab, now.localLanes, now.localSessions, rootAppStoreApi.getState().crossMachineLanesByMachineId);
   };
-  const awakeKept = rows.filter((row) => row.cloud?.awake && ["release", "delete_chats"].includes(actionFor(row))).length;
+  const [sources, setSources] = useState<LeadSource[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [load, setLoad] = useState(0);
+  const [running, setRunning] = useState(false);
+  const busy = useRef(false);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [retry, setRetry] = useState(false);
+  const [ticks, setTicks] = useState<Record<string, boolean>>({});
+  const [arrivals, setArrivals] = useState<Set<string>>(new Set());
+  const [progress] = useState(leadProgress);
+  const deleteLanes = useLaneDeleteRun();
 
-  const rowsGoing = (...actions: LeadCleanupAction[]) => rows.filter((row) => actions.includes(actionFor(row)));
-  const borrowedWarning = useBorrowedWarning([binding, ...rows.map((row) => row.binding)], () => borrowedRunnersWarningForLead(session.id, {
-    chatIds: rowsGoing("delete_chats").flatMap((row) => row.threads.map((thread) => thread.id)),
-    laneIds: rowsGoing("delete_lane", "delete_cloud").map((row) => row.laneId),
-    instanceIds: rowsGoing("delete_cloud").flatMap((row) => row.cloud?.instanceId ?? []),
-    leadComputerGone: cloudComputerGone(binding ?? projectBinding ?? null),
-  }, localSessions));
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError("");
+    const open = async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      const original = current();
+      const owner = original.find((source) => source.pin.key === pin?.key);
+      if (!owner || owner.state === "off") throw new Error("The Lead's computer isn't connected.");
+      const result = await Promise.all(original.map(async (source) => {
+        if (source.state === "off") return source;
+        return (await readLeadSource(source, current)).source;
+      }));
+      if (!cancelled) setSources(result);
+    };
+    void open().catch((error) => { if (!cancelled) setLoadError(message(error)); });
+    return () => { cancelled = true; };
+    // The window keeps the original inventory, including parents that disappear during a partial delete.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [load, pin?.key]);
 
-  const pickPreset = (next: DeleteLeadPreset) => {
-    setPreset(next);
-    if (next === "individual") {
-      setShowRows(true);
-      return;
+  const rows = useMemo(() => pin ? buildLeadLaneRows(session, pin, sources) : [],
+    // The pin and session are fixed for this window.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session, pin?.key, sources]);
+  const own = rows.find((row) => row.own);
+  const leadGone = own?.source.state === "gone";
+  const targetFor = (row: LeadLaneRow): LaneDeleteTarget => {
+    const { key, laneId, laneName, branchRef, source } = row;
+    const base = { key, laneId, laneName, branchRef, usedBy: null, machineName: source.name };
+    const chats = { kind: "chats" as const, remove: async () => { throw new Error("Confirm which chats to delete."); } };
+    const stays = (why: string) => ({ ...base, place: chats, fixed: { ticked: false, why } });
+    if (progress.lanes.has(key)) return stays("Deleted");
+    if (source.state === "off") return stays(`Nothing on ${source.name} goes. Its chats stay.`);
+    if (row.kind === "unknown") return stays("This lane isn't loaded, so it stays.");
+    if (row.kind === "chats") {
+      const forced = leadGone && source.pin.key === pin?.key;
+      return {
+        ...base, place: forced ? { ...chats, cantKeep: "Their computer is gone, so they go too." } : chats,
+        fixed: { ticked: true, why: forced ? "Its saved chats go with the Lead." : "The lane stays. Only the ticked chats go." },
+      };
     }
-    setBasePreset(next);
-    setChosen({});
+    const shared = row.chats.some(({ role }) => role === "other");
+    return {
+      ...base,
+      usedBy: shared ? "Also used outside this Lead." : arrivals.has(key) ? "New lane" : null,
+      ...(row.kind === "cloud" && source.cloud
+        ? { place: { kind: "cloud" as const, instanceId: source.cloud.instanceId, hasLane: true, pin: source.pin },
+            origin: source.cloud.projectOrigin,
+            unseenChats: source.state === "asleep" ? `${laneName} is asleep. Deleting it also deletes any chats missing from this list.` : null }
+        : {
+            place: { kind: "local" as const, pin: source.pin },
+            expectedSessionIds: row.chats.map(({ session }) => session.id),
+          }),
+    };
   };
-
-  const releaseThreads = async (row: LeadCleanupRow) => {
-    for (const thread of row.threads) {
-      if (releasedThreadIdsRef.current.has(thread.id) || deletedThreadIdsRef.current.has(thread.id)) continue;
-      // A sleeping computer of its own keeps its chats as they are, and nothing
-      // here deletes them: waking it to say so could use credits.
-      const rests = row.binding != null && cloudMachineKeyAtRest(row.binding) != null;
-      if (rests && row.binding?.key !== (binding ?? projectBinding)?.key) continue;
-      await releaseChatFromParentOrThrow(thread.id, row.binding);
-      releasedThreadIdsRef.current.add(thread.id);
-    }
-  };
-
-  const runRow = async (row: LeadCleanupRow, action: LeadCleanupAction) => {
-    switch (action) {
-      case "release":
-        await releaseThreads(row);
-        return;
-      case "delete_chats":
-        for (const thread of row.threads) {
-          if (deletedThreadIdsRef.current.has(thread.id)) continue;
-          await deleteChatOrThrow(thread.id, row.binding, { permanent: cloudComputerGone(row.binding) });
-          deletedThreadIdsRef.current.add(thread.id);
-        }
-        return;
-      case "archive_lane":
-        await releaseThreads(row);
-        await withChatPin(row.binding, (pin) => window.ade.lanes.archive({ laneId: row.laneId }, pin));
-        return;
-      case "delete_lane":
-        await withChatPin(row.binding, (pin) => window.ade.lanes.delete({ laneId: row.laneId, deleteBranch: false }, pin));
-        return;
-      case "sleep_cloud":
-        await releaseThreads(row);
-        if (row.cloud?.awake) await sleepCloudComputer(row.cloud.instanceId);
-        return;
-      case "delete_cloud": {
-        if (!row.cloud) return;
-        // It asks again only about work that is not on GitHub, or that it could not check.
-        const deleted = await deleteCloudLaneWithCheck({
-          instanceId: row.cloud.instanceId,
-          laneName: row.laneName,
-          askFirst: false,
-        });
-        if (!deleted) throw new Error("its Cloud computer was not deleted");
+  const plan = useLaneDelete({ targets: rows.map(targetFor), active: true, mayBeEmpty: true });
+  const planned = new Map(plan.rows.map((row) => [row.target.key, row]));
+  const picked = plan.picks();
+  const lanes = picked.filter(({ target }) => target.place.kind !== "chats");
+  const selected = new Set<string>();
+  const chatIds: string[] = [];
+  let terminals = 0;
+  // Deleting a saved chat also removes its saved descendants, even across lane rows.
+  const forced = new Map<string, LeadSource>();
+  const parents = new Map<string, string>();
+  if (leadGone) forced.set(session.id, own.source);
+  for (const row of rows) {
+    const state = planned.get(row.key)!;
+    for (const { session: chat, role } of row.chats) {
+      const key = chatKey(row, chat.id);
+      const parent = parentOf(chat);
+      if (role !== "crew" || !parent) continue;
+      parents.set(chat.id, parent);
+      if (progress.chats.has(key)) continue;
+      if (row.kind === "chats" && (row.source.state === "gone" || row.source.state === "asleep")
+        && state.ticked && !state.choices.keepChats.on && (ticks[key] ?? !arrivals.has(key))) {
+        forced.set(chat.id, row.source);
       }
     }
-  };
-
-  /** Archived and long settled threads are in no list here, but they are still attached to the Lead. */
-  const releaseUnlistedThreads = async (listed: ReadonlySet<string>) => {
-    const pin = binding ?? projectBinding ?? null;
-    if (!pin || cloudComputerGone(pin)) return;
-    if (cloudMachineKeyAtRest(pin)) return;
-    const all = await listSessionsCached({ limit: null }, { force: true }, pin);
-    for (const thread of all) {
-      if (thread.spawnKind !== "subagent" || listed.has(thread.id)) continue;
-      if (unwrapParentSessionId(thread.orchestrationParentSessionId) !== session.id) continue;
-      await releaseChatFromParentOrThrow(thread.id, pin);
+  }
+  let conflict = "";
+  // Map each descendant to the outermost saved delete that takes it. The
+  // account protects children on other live computers, including sleeping ones.
+  const locked = new Map<string, string>();
+  const protectedComputers = new Set<LeadSource>();
+  for (const row of rows) for (const { session: chat } of row.chats) {
+    const state = planned.get(row.key)!;
+    if (!forced.size || progress.chats.has(chatKey(row, chat.id))) continue;
+    const visited = new Set<string>();
+    for (let id = parents.get(chat.id); id && !visited.has(id); id = parents.get(id)) {
+      visited.add(id);
+      const parent = forced.get(id);
+      if (!parent) continue;
+      // A kept copy loses the account's other-computer protection once the
+      // computer is deleted. Don't promise Keep under a saved parent then.
+      if (row.kind === "cloud" && (progress.lanes.has(row.key) || (state.ticked && state.choices.keepChats.on))) {
+        conflict = `Keep the parent chat too or leave ${row.laneName} on its computer. Its saved chats go with their parent.`;
+        continue;
+      }
+      if (row.source.state !== "gone" && (row.source.state !== "asleep" || parent.savedKey !== row.source.savedKey)) {
+        if (row.source.cloud && (!state.ticked || state.choices.keepChats.on || row.kind === "chats")) protectedComputers.add(row.source);
+        continue;
+      }
+      if (!state.ticked || state.choices.keepChats.on) {
+        conflict = `A saved chat in ${row.laneName} goes with its parent. Keep the parent too or turn off Keep chats here.`;
+      }
+      locked.set(chatKey(row, chat.id), id);
     }
-  };
+  }
+  const display = rows.map((row) => {
+    const state = planned.get(row.key)!;
+    const { source } = row;
+    const done = progress.lanes.has(row.key);
+    const chats = row.chats.map((chat) => {
+      const { session: item, role } = chat;
+      const key = chatKey(row, item.id);
+      const chatDeleted = progress.chats.has(key);
+      const finished = done || chatDeleted;
+      const individual = row.kind === "chats";
+      const released = progress.released.has(key);
+      if (released && !individual && state.ticked && !state.choices.keepChats.on) {
+        conflict = `A chat in ${row.laneName} was already released. Keep chats or untick the lane.`;
+      }
+      const fixed = locked.has(key) || (leadGone && pin?.key === source.pin.key);
+      const checked = !finished && !released && (!individual || role === "lead" ||
+        (state.ticked && !state.choices.keepChats.on && (fixed || (ticks[key] ?? !arrivals.has(key)))));
+      if (role !== "lead" && checked && state.ticked && !state.choices.keepChats.on) {
+        selected.add(key);
+        if (individual) chatIds.push(item.id);
+        if (isTerminal(chat)) terminals++;
+      }
+      return {
+        ...chat, checked, done: chatDeleted, isNew: arrivals.has(key),
+        onChange: individual && role !== "lead" && !finished && !released && !fixed && state.ticked && !state.choices.keepChats.on
+          ? (on: boolean) => setTicks((prev) => ({ ...prev, [key]: on })) : undefined,
+      };
+    });
+    const leadDetails = {
+      own: row.own, mark: row.mark, still: source.state !== "live", done, chats, error: errors[row.key],
+      computer: source.cloud ? BRAND.CLOUD_NAME : source.name + (source.state === "off" ? ", off" : ""),
+    };
+    return { ...state, target: { ...state.target, leadDetails } };
+  });
+  const borrowedWarning = useBorrowedWarning(sources.filter((s) => s.state === "live").map((s) => s.pin), () =>
+    borrowedRunnersWarningForLead(session.id, {
+      chatIds,
+      laneIds: lanes.flatMap(({ target, choices }) => target.place.kind === "local" || !choices.keepChats ? [target.laneId] : []),
+      instanceIds: lanes.flatMap(({ target, choices }) => target.place.kind === "cloud" && !choices.keepChats ? [target.place.instanceId] : []),
+      leadComputerGone: leadGone,
+    }, sources.flatMap((source) => source.sessions)));
 
-  const handleConfirm = async () => {
-    if (executingRef.current) return;
-    executingRef.current = true;
-    setExecuting(true);
+  const blocked = loadError || conflict || (!own ? "Checking chats…" : plan.blocked);
+  const confirm = async () => {
+    if (!pin || !own || blocked || busy.current) return;
+    busy.current = true;
+    setRunning(true);
+    setErrors({});
+    const failure: Record<string, string> = {};
     try {
-      const baseRows = runningRows ?? liveRows;
-      const baseKeys = new Set(baseRows.map((row) => row.key));
-      const mergedRows = runningRows
-        ? [
-            ...runningRows,
-            ...liveRows.filter((row) => !baseKeys.has(row.key) && !completedRowKeysRef.current.has(row.key)),
-          ]
-        : liveRows;
-      const plan = mergedRows
-        .filter((row) => !completedRowKeysRef.current.has(row.key))
-        .map((row) => ({ row, action: actionFor(row) }));
-
-      const leadPin = binding ?? projectBinding ?? null;
-      const gone = cloudComputerGone(leadPin);
-      const keptOnGone = gone && plan.some(({ row, action }) => action === "release" && row.binding?.key === leadPin?.key);
-      if (keptOnGone) {
-        setFailures([
-          `${title}: its computer was deleted, so its saved threads can't be kept without it. Choose to delete those chats too`,
-        ]);
-        setProgressText(null);
-        setShowRows(true);
-        return;
-      }
-
-      setRunningRows(mergedRows);
-      setFailures([]);
-      const failed: string[] = [];
-      const succeededRowKeys = new Set<string>();
-
-      for (const [index, { row, action }] of plan.entries()) {
-        for (const thread of row.threads) handledThreadIdsRef.current.add(thread.id);
-        setProgressText(`${row.laneName} (${index + 1}/${plan.length})…`);
-        try {
-          await runRow(row, action);
-          completedRowKeysRef.current.add(row.key);
-          succeededRowKeys.add(row.key);
-        } catch (error) {
-          failed.push(`${row.laneName}: ${plainErrorText(error, "it didn't answer")}`);
-        }
-      }
-
-      // Keep failed/pending rows frozen (even if step 1 released their threads
-      // and removed them from `liveRows`), dropping only rows whose full action succeeded.
-      const remainingRows = mergedRows.filter((row) => !succeededRowKeys.has(row.key));
-      setRunningRows(remainingRows);
-
-      if (failed.length === 0) {
-        setProgressText("Deleting Lead…");
-        try {
-          await releaseUnlistedThreads(handledThreadIdsRef.current);
-          // On a deleted computer only saved copies are left, and none of them was kept.
-          await onDeleteLeadChat(session, binding, { keepSubagents: !gone });
-        } catch (error) {
-          failed.push(`${title}: ${plainErrorText(error, "it didn't answer")}`);
-        }
-      }
-
-      if (failed.length === 0) {
-        onClose();
-        return;
-      }
-      setFailures(failed);
-      setProgressText(null);
-      setShowRows(true);
-    } finally {
-      executingRef.current = false;
-      setExecuting(false);
-    }
-  };
-
-  const handleClose = () => {
-    // What failed must not leave with the dialog.
-    if (failures.length > 0) {
-      showToast({
-        id: `delete-lead-failed:${session.id}`,
-        tone: "error",
-        title: `Lead not deleted: ${plural(failures.length, "problem")}`,
-        message: failures.join("\n"),
-        durationMs: 0,
-        replayMask: { message: true },
+      const attempt = leadAttempt({
+        lead: session, pin, sources, rows, current, picks: picked, selected, locked, progress, protectedComputers,
+        deleteLead: () => onDeleteLeadChat(session, pin, { keepSubagents: !leadGone }),
       });
+      const result = await deleteLanes(attempt.picks, { name: title, remove: attempt.removeLead });
+      if (result.done) return onClose();
+      for (const { pick, deleted, stays } of result.outcomes) {
+        const { key, place } = pick.target;
+        if (deleted) {
+          if (place.kind !== "chats") {
+            progress.lanes.add(key);
+            if (!pick.choices.keepChats) {
+              const row = rows.find((entry) => entry.key === key)!;
+              for (const chat of row.chats) progress.chats.add(chatKey(row, chat.session.id));
+            }
+          }
+          continue;
+        }
+        failure[key] = stays.join(" ") || "This lane stayed.";
+        if (place.kind !== "chats") {
+          // Freeze the effective branch choice before another work check can make it eligible.
+          plan.setChoice("githubBranch", pick.choices.githubBranch, key);
+          const source = rows.find((row) => row.key === key)!.source;
+          try {
+            requireSource(source, current());
+            plan.checkAgain(key);
+          } catch (error) {
+            failure[key] = message(error);
+          }
+        }
+      }
+      if (attempt.added.size) {
+        const next = sources.map((source) => {
+          const extras = attempt.added.get(source.pin.key);
+          return extras ? { ...source, sessions: [...source.sessions, ...extras.values()] } : source;
+        });
+        const fresh = new Set<string>();
+        let added = 0;
+        for (const row of buildLeadLaneRows(session, pin, next)) {
+          const previous = rows.find((entry) => entry.key === row.key);
+          if (!previous) fresh.add(row.key);
+          for (const { session: item } of row.chats) {
+            if (previous?.chats.some((chat) => chat.session.id === item.id)) continue;
+            fresh.add(chatKey(row, item.id));
+            added++;
+            if (row.kind !== "chats") plan.setTicked(row.key, false);
+          }
+        }
+        setSources(next);
+        setArrivals((before) => new Set([...before, ...fresh]));
+        failure.lead = `${count(added, "new chat")}. Check ${added === 1 ? "it" : "them"}, then try again.`;
+      } else if (!Object.keys(failure).length) {
+        failure.lead = result.subjectError || "The Lead couldn't be deleted.";
+      }
+    } catch (error) {
+      failure.lead = message(error);
+    } finally {
+      setErrors(failure);
+      setRetry(true);
+      setRunning(false);
+      busy.current = false;
     }
-    onClose();
   };
-
+  const notes = [
+    rows.some((row) => row.source.state === "gone") && "Deleting chats on a deleted computer can't be undone.",
+    rows.some((row) => row.source.state === "asleep" && row.kind !== "cloud") && "There can be more chats on the sleeping computer.",
+  ].filter(Boolean).join(" ");
+  const parts = [count(lanes.length, "lane"), count(selected.size - terminals, "chat"), count(terminals, "terminal")].filter(Boolean);
+  const suffix = parts.length > 1 ? `, ${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.length ? ` and ${parts[0]}` : "";
   return (
     <Dialog
       open
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen && !executing) handleClose();
-      }}
-      title={`Delete Lead "${title}"?`}
-      description={borrowedLead(
-        borrowedWarning,
-        threadCount > 0
-          ? `This Lead manages ${plural(threadCount, "thread")}. Choose what happens to them.`
-          : "Delete this Lead chat.",
-      )}
+      onOpenChange={(open) => { if (!open && !busy.current) onClose(); }}
+      title={`Delete ${title}?`}
+      description="The Lead's chat goes. Its own lane stays."
       icon={session.lead ? <LeadAvatar lead={session.lead} seed={title} size={24} /> : <Trash size={16} weight="duotone" />}
       tone="error"
       size="md"
-      dismissible={!executing}
       testId="delete-lead-dialog"
+      footerStart={blocked ? <span className="lane-del-note">{blocked}</span> : undefined}
       actions={[
-        {
-          label: executing ? (progressText ?? "Deleting…") : "Delete Lead",
-          onClick: () => void handleConfirm(),
-          disabled: executing,
-          busy: executing,
+        loadError ? { label: "Check again", onClick: () => setLoad((n) => n + 1) } : {
+          label: running ? "Deleting…" : `${retry ? "Retry: delete" : "Delete"} Lead${suffix}`,
+          onClick: () => { void confirm(); },
+          disabled: running || !!blocked,
           variant: "solid",
         },
-        {
-          label: "Cancel",
-          onClick: handleClose,
-          disabled: executing,
-          variant: "secondary",
-        },
+        { label: "Cancel", onClick: onClose, disabled: running, variant: "secondary" },
       ]}
     >
-      <div className="space-y-3">
-        {rows.length > 0 ? (
-          <>
-            <div className="space-y-1.5" role="radiogroup" aria-label="Cleanup option">
-              {PRESETS.map((option) => {
-                const selected = preset === option.id;
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    disabled={executing}
-                    data-testid={`delete-lead-preset-${option.id}`}
-                    onClick={() => pickPreset(option.id)}
-                    className={cn(
-                      "flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
-                      selected
-                        ? "border-[var(--color-accent)]/60 bg-[color-mix(in_srgb,var(--color-accent)_8%,transparent)]"
-                        : "border-fg/[0.08] bg-fg/[0.02] hover:bg-fg/[0.04]",
-                    )}
-                  >
-                    <span
-                      aria-hidden
-                      className={cn(
-                        "mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border",
-                        selected ? "border-[var(--color-accent)]" : "border-fg/30",
-                      )}
-                    >
-                      {selected ? <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]" /> : null}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-[12px] font-medium text-fg">{option.title}</span>
-                      <span className="mt-0.5 block text-[11.5px] leading-snug text-muted-fg">{option.hint}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {awakeKept > 0 ? (
-              <div className="px-1 text-[11.5px] text-[color:var(--color-warning)]" data-testid="delete-lead-cloud-awake">
-                {awakeKept === 1
-                  ? "1 Cloud computer stays awake until you put it to sleep or delete it."
-                  : `${awakeKept} Cloud computers stay awake until you put them to sleep or delete them.`}
-              </div>
-            ) : null}
-
-            <div className="rounded-lg border border-fg/[0.08] bg-fg/[0.02]">
-              <button
-                type="button"
-                onClick={() => setShowRows((v) => !v)}
-                aria-expanded={showRows}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11.5px] font-medium text-fg/90 hover:text-fg"
-              >
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  {showRows ? <CaretDown size={11} weight="bold" className="shrink-0" /> : <CaretRight size={11} weight="bold" className="shrink-0" />}
-                  <span className="truncate">What happens to each lane ({summaryCountsText})</span>
-                </span>
-                <span className="shrink-0 text-[11.5px] font-medium text-muted-fg">{showRows ? "Hide" : "Show"}</span>
-              </button>
-
-              {showRows ? (
-                <div className="max-h-[240px] divide-y divide-fg/[0.06] overflow-y-auto border-t border-fg/[0.06]">
-                  {rows.map((row) => {
-                    const action = actionFor(row);
-                    const options = leadCleanupActions(row);
-                    const cloudCheck = row.cloud ? cloudChecks[row.cloud.instanceId] : undefined;
-                    return (
-                      <div key={row.key} className="flex items-start gap-2 px-3 py-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            {row.cloud ? (
-                              <Cloud size={12} weight="fill" className="shrink-0 text-[color:var(--color-accent)]" aria-hidden />
-                            ) : (
-                              <GitBranch size={12} className="shrink-0 text-muted-fg" aria-hidden />
-                            )}
-                            <span className="truncate text-[12px] font-medium text-fg" title={row.laneName}>
-                              {row.laneName}
-                            </span>
-                            {row.machineName && !row.cloud ? (
-                              <span className="shrink-0 text-[11.5px] text-muted-fg">on {row.machineName}</span>
-                            ) : null}
-                          </div>
-                          <ul className="mt-0.5 space-y-px">
-                            {row.threads.map((thread) => (
-                              <li key={thread.id} className="truncate text-[11.5px] text-muted-fg" title={primarySessionLabel(thread)}>
-                                {primarySessionLabel(thread)}
-                              </li>
-                            ))}
-                          </ul>
-                          <div className="mt-1 flex flex-wrap items-center gap-1">
-                            {rowTags(row, action, laneChecks[row.key], cloudCheck).map((tag) => (
-                              <span key={tag.text} className="kit-tag" data-tone={tag.tone}>{tag.text}</span>
-                            ))}
-                          </div>
-                        </div>
-
-                        {options.length > 1 ? (
-                          <select
-                            aria-label={`Action for ${row.laneName}`}
-                            value={action}
-                            disabled={executing}
-                            onChange={(event) => {
-                              setPreset("individual");
-                              setChosen((prev) => ({ ...prev, [row.key]: event.target.value as LeadCleanupAction }));
-                            }}
-                            className="kit-input shrink-0 text-[11.5px]"
-                            data-size="sm"
-                          >
-                            {options.map((option) => (
-                              <option key={option} value={option}>{actionLabel(option, row)}</option>
-                            ))}
-                          </select>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : null}
-            </div>
-          </>
-        ) : null}
-
-        {failures.length > 0 ? (
-          <Banner
-            layout="inline"
-            testId="delete-lead-failures"
-            model={{
-              id: `delete-lead:${session.id}`,
-              tone: "error",
-              title: `Lead not deleted: ${plural(failures.length, "problem")}`,
-              detail: "Try again, or choose something else above.",
-              extra: (
-                <ul className="list-disc space-y-0.5 pl-4 text-[11.5px]">
-                  {failures.map((failure) => <li key={failure}>{failure}</li>)}
-                </ul>
-              ),
-              actions: [{ label: "Retry", onClick: () => void handleConfirm(), disabled: executing }],
-              dismiss: { onDismiss: () => setFailures([]) },
-            }}
-          />
-        ) : null}
-      </div>
+      {retry && !running ? <p role="alert">Lead not deleted. {errors.lead}</p> : null}
+      <LaneDeleteForm
+        plan={{ ...plan, rows: display, picked: display.filter((row) => row.ticked) }}
+        disabled={running}
+        onLeave={() => { if (!busy.current) onClose(); }}
+        borrowedWarning={borrowedWarning}
+        alwaysList
+        note={notes || undefined}
+      />
     </Dialog>
   );
 }

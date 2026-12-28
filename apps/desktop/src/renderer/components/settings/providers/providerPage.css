@@ -15,7 +15,7 @@
 /* ── Banner ── */
 .ade-pv-hero {
   position: relative;
-  min-height: 200px;
+  min-height: 152px;
   border-radius: var(--radius-lg, 14px);
   overflow: hidden;
   isolation: isolate;
@@ -60,26 +60,15 @@
   z-index: 1;
   display: flex;
   align-items: center;
-  gap: 26px;
-  padding: 30px 30px 28px 34px;
-  min-height: 200px;
+  gap: 24px;
+  padding: 22px 26px 22px 28px;
+  min-height: 152px;
   box-sizing: border-box;
 }
 
 .ade-pv-hero-id { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1 1 auto; }
-.ade-pv-hero-name {
-  font-size: 30px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.05;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.25);
-}
-.ade-pv-hero[data-light="true"] .ade-pv-hero-name { text-shadow: none; }
-.ade-pv-hero-tagline { font-size: 13px; opacity: 0.86; line-height: 1.4; max-width: 40ch; }
-.ade-pv-hero-chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.ade-pv-hero-tagline { font-size: 13.5px; font-weight: 500; opacity: 0.92; line-height: 1.45; max-width: 40ch; }
+.ade-pv-hero-chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ade-pv-hero-chip {
   display: inline-flex;
   align-items: center;

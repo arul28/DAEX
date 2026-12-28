@@ -23,9 +23,9 @@ import { fileURLToPath } from "node:url";
 /** Status checks that are review bots, not CI. */
 const REVIEW_BOT_CHECK = /coderabbit|greptile|devin|bugbot|codex|copilot/i;
 /** A bot comment that says the bot did not review, or will not review the next push. */
-const BOT_NOTICE = /couldn['’]?t run|usage limit|review limit reached|rate[- ]limit|\b0 remain|not posted on this PR|review(?:s)? (?:paused|skipped)/i;
+const BOT_NOTICE = /couldn['’]?t run|usage limit|review limit reached|rate[- ]limit|trial expired|\b0 remain|not posted on this PR|review(?:s)? (?:paused|skipped|disabled)/i;
 /** Stricter matcher for check-run / commit-status descriptions so normal review text does not false-positive. */
-const CHECK_BOT_NOTICE = /\b(?:couldn['’]?t run|usage limit|review limit reached|review(?:s)? (?:rate[- ]?limited|paused|skipped)|rate[- ]?limited|skipped\b[^.\n]*(?:limit|too many files|exceed)|exceed(?:s|ed)? the (?:file )?limit)\b/i;
+const CHECK_BOT_NOTICE = /\b(?:couldn['’]?t run|usage limit|review limit reached|reviews? (?:paused|skipped|disabled)|rate[- ]?limit(?:ed| reached| exceeded)|trial expired|skipped\b[^.\n]*(?:limit|too many files|exceed)|exceed(?:s|ed)? the (?:file )?limit)\b/i;
 const PENDING_CHECK_STATES = new Set(["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED", "STALE"]);
 const FAILED_RUN_CONCLUSIONS = new Set(["failure", "startup_failure", "action_required"]);
 /** A run or job that stopped before it could pass or fail: rerun it, do not fix code for it. */
@@ -269,6 +269,7 @@ const isBot = (login) => /\[bot\]$/.test(login ?? "");
 const isGreptileBot = (login) => /^greptile(?:-apps)?\[bot\]$/i.test(String(login ?? ""));
 const greptileStarting = (body) => /^[\s#*>]*Greptile is reviewing\b/i.test(body ?? "");
 const isBotCheck = (check) => check.app !== "github-actions" && REVIEW_BOT_CHECK.test(check.name);
+const pending = (check) => PENDING_CHECK_STATES.has(String(check.state).toUpperCase()) || check.bucket === "pending";
 
 // A check can lag the submitted review. Only the bot's own verdict counts.
 // The PR description is editable even when a real empty review exists.
@@ -323,7 +324,6 @@ export function summarizePoll({
 
   const ciChecks = checks.filter((check) => !isBotCheck(check));
   const botChecks = checks.filter(isBotCheck);
-  const pending = (check) => PENDING_CHECK_STATES.has(String(check.state).toUpperCase()) || check.bucket === "pending";
   const interrupted = (check) => check.bucket === "cancel" || INTERRUPTED_CHECK_STATE.test(check.state);
   const failed = (check) => !interrupted(check) && (check.bucket === "fail" || /^(FAILURE|ERROR|ACTION_REQUIRED)$/i.test(check.state));
   // A run GitHub queued has no checks until a runner takes its first job, and
@@ -380,15 +380,6 @@ export function summarizePoll({
       ciFailed.push({ name: `${check.name} (required review: ${check.bucket})`, link: check.link ?? null });
     }
   }
-  const pendingReviewBots = botChecks.filter(pending).filter((check) => {
-    if (!greptileDelivered(pr, check, reviews, nowMs)) return true;
-    // Even a corrective push must wait for a required review. A failed
-    // ci-pass can still establish the policy for repairing or rerunning CI.
-    if (!requiredChecks?.some((item) => item.name === CI_GATE_CHECK)
-      || requiredChecks.some((item) => item.name === check.name)) return true;
-    const repairing = ciFailed.length > 0 || ciInterrupted.length > 0;
-    return requiredChecks.some((item) => item.bucket === "pending" || (!repairing && item.bucket !== "pass"));
-  }).map((check) => check.name);
   const failedBot = botChecks.some((check) => failed(check) || interrupted(check));
   const unverifiedSkip = requiredChecks == null && botChecks.some((check) => check.bucket === "skipping");
 
@@ -448,6 +439,7 @@ export function summarizePoll({
     ...reviews.filter((item) => item.commit_id === pr.headRefOid && item.state !== "DISMISSED")
       .map((item) => [item, item.submitted_at]),
   ];
+  let greptileStarted = false;
   for (const [comment, start] of starts) {
     if (!isGreptileBot(comment.user?.login) || !start || (lastPushAt && second(start) < second(lastPushAt))
       || !greptileStarting(comment.body)) continue;
@@ -456,8 +448,10 @@ export function summarizePoll({
       && ["COMMENTED", "APPROVED", "CHANGES_REQUESTED"].includes(review.state) && !greptileStarting(review.body))
       || issueComments.some((item) => item.user?.login === comment.user.login
         && second(item.updated_at ?? item.created_at) > second(start) && CHECK_BOT_NOTICE.test(item.body ?? ""))
-      || botChecks.some((check) => check.app === "greptile-apps" && !pending(check) && second(check.completedAt) >= second(start));
-    if (!finished && !pendingReviewBots.includes("Greptile Review")) pendingReviewBots.push("Greptile Review");
+      || botChecks.some((check) => canonicalBotIdentity(check.name) === "greptile"
+        && (!pending(check) || CHECK_BOT_NOTICE.test(check.description ?? ""))
+        && second(check.updatedAt ?? check.completedAt ?? check.startedAt) >= second(start));
+    if (!finished) greptileStarted = true;
   }
   const newComments = [
     ...issueComments
@@ -494,7 +488,7 @@ export function summarizePoll({
   const isWalkthroughSummary = (body) =>
     /<!--\s*(?:walkthrough_start|This is an auto-generated comment:\s*summarize\b)/i.test(body)
     && !hasStickyRateLimitMarker(body)
-    && !/\b(?:couldn['’]?t run|usage limit|review limit reached|review(?:s)? (?:rate[- ]?limited|paused|skipped))\b/i.test(body);
+    && !/\b(?:couldn['’]?t run|usage limit|review limit reached|trial expired|review(?:s)? (?:rate[- ]?limited|paused|skipped|disabled))\b/i.test(body);
   const newestByBot = new Map();
   const botEntries = [
     ...issueComments
@@ -524,6 +518,7 @@ export function summarizePoll({
     if (!previous || entry.at > previous.at) newestByBot.set(login, entry);
   }
   const noticeByBot = new Map();
+  const declinedAt = new Map();
   for (const [login, { kind, at, item }] of newestByBot) {
     if (!BOT_NOTICE.test(item.body ?? "") && !hasStickyRateLimitMarker(item.body ?? "")) continue;
     const cleanedLines = String(item.body)
@@ -538,7 +533,7 @@ export function summarizePoll({
         .replace(/^\[![A-Z]+\]\s*/g, "")
         .trim())
       .filter(Boolean);
-    const line = cleanedLines.find((part) => /couldn['’]?t run|usage limit|review limit reached|\b0 remain\b|not posted on this PR|review(?:s)? (?:paused|skipped)/i.test(part))
+    const line = cleanedLines.find((part) => /couldn['’]?t run|usage limit|review limit reached|trial expired|\b0 remain\b|not posted on this PR|review(?:s)? (?:paused|skipped|disabled)/i.test(part))
       ?? cleanedLines.find((part) => BOT_NOTICE.test(part))
       ?? cleanedLines[0]
       ?? "";
@@ -548,6 +543,10 @@ export function summarizePoll({
     const currentHead = kind === "review" && commitId
       ? Boolean(pr.headRefOid && commitId === pr.headRefOid)
       : Boolean(sincePush(at));
+    // Use the original marker, not the shortened display text or a quota footer on a real review.
+    if (currentHead && (hasStickyRateLimitMarker(item.body) || CHECK_BOT_NOTICE.test(line))) {
+      declinedAt.set(canonicalBotIdentity(login), Date.parse(at));
+    }
     noticeByBot.set(login, {
       bot: login,
       at,
@@ -560,7 +559,6 @@ export function summarizePoll({
   // GitHub's status color (e.g. CodeRabbit reports state: "success" with
   // description: "Review rate limited" or "Review skipped: ...").
   for (const check of botChecks) {
-    if (pending(check)) continue;
     const desc = String(check.description ?? "").replace(/\s+/g, " ").trim();
     if (!desc || !CHECK_BOT_NOTICE.test(desc)) continue;
     const checkId = canonicalBotIdentity(check.name);
@@ -580,6 +578,24 @@ export function summarizePoll({
   const botNotices = [...noticeByBot.values()];
   const currentHeadBotNotices = botNotices.filter((notice) => notice.currentHead);
   const historicalBotNotices = botNotices.filter((notice) => !notice.currentHead);
+
+  const pendingReviewBots = botChecks.filter(pending).filter((check) => {
+    // Commit statuses can stay pending even after the bot declined this review.
+    if (!requiredChecks || requiredChecks.some((item) => item.name === check.name)) return true;
+    const declined = declinedAt.get(canonicalBotIdentity(check.name));
+    const started = check.updatedAt ?? check.startedAt;
+    if (CHECK_BOT_NOTICE.test(check.description ?? "") || (declined != null && (!started || declined >= Date.parse(started)))) return false;
+    const reviewing = check.state === "IN_PROGRESS" || (check.state === "PENDING"
+      && /\b(?:review(?: is)? in progress|reviewing|processing (?:new )?changes)\b/i.test(check.description ?? ""));
+    if (!reviewing) return false;
+    if (!greptileDelivered(pr, check, reviews, nowMs)) return true;
+    // Even a corrective push must wait for a required review. A failed
+    // ci-pass can still establish the policy for repairing or rerunning CI.
+    if (!requiredChecks.some((item) => item.name === CI_GATE_CHECK)) return true;
+    const repairing = ciFailed.length > 0 || ciInterrupted.length > 0;
+    return requiredChecks.some((item) => item.bucket === "pending" || (!repairing && item.bucket !== "pass"));
+  }).map((check) => check.name);
+  if (greptileStarted && !pendingReviewBots.includes("Greptile Review")) pendingReviewBots.push("Greptile Review");
 
   const merged = pr.state === "MERGED";
   // Only a conflict with the base needs a rebase. Being behind is normal while
@@ -1157,8 +1173,7 @@ function main() {
     }
   }
   let requiredChecks = null;
-  if (checks.some((check) => greptileDelivered(pr, check, reviews, pollStartedAt)
-    || (isBotCheck(check) && ["fail", "cancel", "skipping"].includes(check.bucket)))) {
+  if (checks.some((check) => isBotCheck(check) && (pending(check) || ["fail", "cancel", "skipping"].includes(check.bucket)))) {
     let output;
     try {
       output = run("gh", ["pr", "checks", String(pr.number), "--repo", `${owner}/${repo}`,

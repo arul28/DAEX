@@ -79,5 +79,5 @@ export function SponsoredInlineOutlet({ turnId }: { turnId: string }) {
 /** Above the prompt box: the docked card goes here. Takes no room while empty. */
 export function SponsoredDockOutlet({ outlets, style }: { outlets: SponsoredOutlets; style?: React.CSSProperties }) {
   const ref = useCallback((element: HTMLDivElement | null) => outlets.setDock(element), [outlets]);
-  return <div ref={ref} className="empty:hidden" style={style} />;
+  return <div ref={ref} data-sponsored-dock-outlet="" className="empty:hidden" style={style} />;
 }

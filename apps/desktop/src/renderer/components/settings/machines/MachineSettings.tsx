@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { localDiskRoute } from "../storage/localDisk";
 import type { KeepAwakeLevel, KeepAwakeSnapshot } from "../../../../shared/types";
 import type { RemoteMcpStatus } from "../../../../shared/types/remoteMcp";
 import { isAnswering, machineState } from "../adeMcp/adeMcpState";
@@ -15,7 +17,7 @@ import { DefaultProjectsFolderRow } from "./DefaultProjectsFolderRow";
 import { osLabel, platformWord, type MachineFacts } from "./machineFacts";
 import { useSettingsMachines } from "./settingsMachinesContext";
 import type { useThisComputerFacts } from "./useThisComputerFacts";
-import { MachineCapabilitiesArea, MachinePreferenceRow } from "./machineSeams";
+import { MachineCapabilitiesArea, MachineChecksRow, MachinePreferenceRow } from "./machineSeams";
 import { MachineMemoryPanel } from "../../machineStress/MachineMemoryPanel";
 import { MachineWorkCopies } from "./MachineWorkCopies";
 import { MachineOnThisComputer } from "./MachineOnThisComputer";
@@ -62,6 +64,7 @@ export function MachineSettings({
   local: ReturnType<typeof useThisComputerFacts>;
 }) {
   const { openMachine, openTab } = useSettingsMachines();
+  const navigate = useNavigate();
   const isThis = scope.isThisMachine;
   const computers = useAdeCloudLaneComputers();
   const web = isWebClientMode();
@@ -114,6 +117,8 @@ export function MachineSettings({
         ) : null}
         {/* How often "Least loaded" sends new work here (kept in the account). */}
         <MachinePreferenceRow machineKey={fact?.colorKey ?? null} name={name} />
+        {/* Zero-nag local simulator/emulator checks (account-wide, dimmed for Cloud / signed out). */}
+        <MachineChecksRow machineKey={fact?.colorKey ?? null} name={name} isCloud={isCloud} />
       </ModernRows>
 
       {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
@@ -144,7 +149,7 @@ export function MachineSettings({
             <MachineMemoryPanel pin={machineRowScope.pin} machineName={name} />
           </SettingsMoreRow>
         ) : null}
-        <SettingsMoreRow title="About this computer" value={[os, arch].filter(Boolean).join(", ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}>
+        <SettingsMoreRow title="About this computer" entryIds={["machines.disk"]} value={[os, arch].filter(Boolean).join(", ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}>
           <ModernRows>
             <ModernRow
               title="System"
@@ -153,6 +158,7 @@ export function MachineSettings({
             />
             {isThis ? (
               <ModernRow
+                anchor="machine-disk"
                 title="Disk"
                 hint={local.pressure && local.pressure.totalBytes > 0
                   ? `${formatStorageBytes(local.pressure.freeBytes, local.info?.platform)} free of ${formatStorageBytes(local.pressure.totalBytes, local.info?.platform)}`
@@ -160,7 +166,7 @@ export function MachineSettings({
                 control={local.error.pressure
                   ? <OpenButton word="Try again" label="Read the disk again" onClick={local.retry} />
                   : hasProject
-                    ? <OpenButton label="Open disk space" onClick={() => openTab("storage")} />
+                    ? <OpenButton label="Open disk space" onClick={() => navigate(localDiskRoute())} />
                     : <span className="ade-modern-muted">No project open</span>}
               />
             ) : null}

@@ -1160,7 +1160,8 @@ struct WorkSessionDestinationContent: View {
     let archivedIds = resolvedWorkArchivedSessionIds(
       localStorage: localArchivedStorage,
       chatSummaries: scopedSummaries,
-      sessions: combined
+      sessions: combined,
+      openPlace: syncService.place(ofSession: sessionId)
     )
     let next = workChatChildRoster(
       parentId: sessionId,
@@ -1418,6 +1419,7 @@ struct WorkSessionDestinationContent: View {
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
+  @ObservedObject private var leadSteps = WorkLeadStepsStore.shared
   /// Post-send reconciliation runs behind the composer rather than in front of
   /// it, so `sending` can drop the moment the host accepts the message. Chained
   /// rather than fire-and-forget: two quick sends must not interleave two
@@ -1436,8 +1438,8 @@ struct WorkSessionDestinationContent: View {
   @State var chatInfoPresented = false
   @State var makeScoutPresented = false
   /// The open Lead's own sheets and questions (`WorkLeadPresentations`).
-  @State var customizeLeadTarget: TerminalSessionSummary?
-  @State var scoutLeadTarget: TerminalSessionSummary?
+  @State var customizeLeadTarget: WorkSessionTarget?
+  @State var scoutLeadTarget: WorkSessionTarget?
   @State var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
   /// The GitHub issue picker opened from the composer's Issue context menu.
@@ -1527,6 +1529,8 @@ struct WorkSessionDestinationContent: View {
   /// "Restart agent session" was refused mid-turn; asks before stopping it.
   @State var restartStopTurnConfirmPresented = false
   @State var savedCopyDeleteConfirmPresented = false
+  /// Where the chat was as that question opened.
+  @State var savedCopyDeletePlace: SyncPlace?
   @State var sessionActionRenamePresented = false
   @State var sessionActionRenameText = ""
   @State var sessionIdCopied = false
@@ -2219,6 +2223,7 @@ struct WorkSessionDestinationContent: View {
       LaneShareHeaderButton(state: shareState, inToolbar: true)
     }
     if let session, isChatSession(session) {
+      let place = syncService.place(ofSession: sessionId)
       WorkChatRailButtons(
         model: headerMenuModel(session),
         session: session,
@@ -2230,7 +2235,7 @@ struct WorkSessionDestinationContent: View {
         onCreatePullRequest: { presentCreateLanePr() },
         onOpenLane: { openSessionLane() },
         onRename: { presentSessionRename() },
-        onDelete: { Task { await deleteCurrentChatSession() } },
+        onDelete: { Task { await deleteCurrentChatSession(at: place) } },
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
@@ -2243,7 +2248,8 @@ struct WorkSessionDestinationContent: View {
 
   /// Chat Actions & Info menu (Desktop `flowchart` icon, strictly Chat Info + Chat Actions).
   func sessionHeaderMenu(_ session: TerminalSessionSummary, toolbarLabel: Bool) -> some View {
-    WorkChatHeaderMenu(
+    let place = syncService.place(ofSession: sessionId)
+    return WorkChatHeaderMenu(
       model: headerMenuModel(session),
       session: session,
       onShowChatInfo: { showChatInfo() },
@@ -2252,7 +2258,7 @@ struct WorkSessionDestinationContent: View {
       onCreatePullRequest: { presentCreateLanePr() },
       onOpenLane: { openSessionLane() },
       onRename: { presentSessionRename() },
-      onDelete: { Task { await deleteCurrentChatSession() } },
+      onDelete: { Task { await deleteCurrentChatSession(at: place) } },
       onCopySessionId: { copyCurrentSessionId() },
       onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
       onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
@@ -3100,6 +3106,7 @@ struct WorkSessionDestinationContent: View {
   /// menu model as the phone's ⋯ (DuoWorkSplit.swift).
   private func duoChatRail(_ pane: DuoWorkPaneModel) -> DuoChatRail {
     let current = session ?? initialSession
+    let place = syncService.place(ofSession: sessionId)
     let menu = current.map(headerMenuModel) ?? WorkChatHeaderMenuModel(
       chatInfoCount: 0,
       artifactCount: 0,
@@ -3143,7 +3150,7 @@ struct WorkSessionDestinationContent: View {
         onCopySessionId: { copyCurrentSessionId() },
         onCopySessionDeepLink: { copyCurrentSessionDeepLink() },
         onTogglePinned: { Task { await toggleCurrentSessionPinned() } },
-        onDelete: { Task { await deleteCurrentChatSession() } }
+        onDelete: { Task { await deleteCurrentChatSession(at: place) } }
       )
     )
   }
@@ -3265,6 +3272,7 @@ struct WorkSessionDestinationContent: View {
         )
         : nil,
       isLead: chatLead != nil,
+      place: syncService.place(ofSession: sessionId),
       offersCall: VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
     )
   }
@@ -3693,7 +3701,8 @@ struct WorkSessionDestinationContent: View {
       ) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
-          Task { await deleteCurrentChatSession(confirmed: true) }
+          guard let place = savedCopyDeletePlace else { return }
+          Task { await deleteCurrentChatSession(at: place, confirmed: true) }
         }
       } message: {
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: [sessionId])
@@ -4898,7 +4907,11 @@ struct WorkSessionDestinationContent: View {
     chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
-    chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
+    if chatView.leadConfig != nil {
+      chatView.leadStatusNote = session.statusNote
+      chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: Date())
+      chatView.leadComputerAway = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    }
     chatView.leadPromotion = leadPromotion
     chatView.canPageOlderHistoryWhileOffline = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     chatView.livePillStore = livePillStore
@@ -5912,6 +5925,7 @@ struct WorkSessionDestinationContent: View {
       }
       var next = snapshot
       next.needsInput = true
+      next.hasOpenCard = true
       return next
     }
   }
@@ -6414,7 +6428,7 @@ extension WorkSessionDestinationContent {
         modelId: summary?.modelId,
         usageLimitTurnId: usageLimitResume?.isWaiting == true ? usageLimitResume?.turnId : nil,
         hasUsageLimitResume: usageLimitResume != nil,
-        isLead: chatLead != nil,
+        isLead: chatLead != nil && !leadSteps.isShown(sessionId),
         pendingInputItemId: hostPendingInputItemId,
         claudeGoal: summary?.claudeGoal,
         chatGoal: summary?.chatGoal,

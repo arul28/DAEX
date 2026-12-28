@@ -1,14 +1,15 @@
 import { useSyncExternalStore } from "react";
 import { ANNOUNCEMENT_PAGES, type AnnouncementPageDef } from "./announcementPages";
 import { createLocalStore, finiteNumber, storedRecord } from "../../onboarding/localStore";
-import { markUnaskedShown, unaskedAllowed } from "../../onboarding/unaskedBudget";
-import { isWebClientMode } from "../../lib/webClientMode";
+import { markUnaskedShown } from "../../onboarding/unaskedBudget";
+import { isWebClientMode, webClientVersion } from "../../lib/webClientMode";
 import {
   mergeSeenAnnouncements,
   seenAnnouncementsCover,
   type SeenAnnouncementsMap,
 } from "../../../shared/announcementsSeen";
-import { updateTrackOfVersion } from "../../../shared/updateTrack";
+import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
+import { shippedVersionOrNull, updateTrackOfVersion } from "../../../shared/updateTrack";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 
 /**
@@ -35,6 +36,7 @@ import { compareUpdateVersions } from "../../../shared/updateVersions";
 export const ANNOUNCEMENTS_SEEN_STORAGE_KEY = "ade.announcements.seen.v1";
 const LAST_SHOWN_STORAGE_KEY = "ade.announcements.lastShownAt.v1";
 export const FIRST_AVAILABLE_STORAGE_KEY = "ade.announcements.firstAvailableAt.v1";
+const HELD_PAGES_STORE = "ade.announcements.held.v1";
 const LAST_AFTER_UPDATE_SHOWN_STORAGE_KEY = "ade.announcements.lastAfterUpdateAt.v1";
 const LAST_ANNOUNCED_VERSION_STORAGE_KEY = "ade.announcements.lastAnnouncedVersion.v1";
 
@@ -42,8 +44,6 @@ const LAST_ANNOUNCED_VERSION_STORAGE_KEY = "ade.announcements.lastAnnouncedVersi
 export const FRESH_MS = 21 * 24 * 60 * 60 * 1000;
 /** Pages per showing. */
 export const PAGES_PER_SHOWING = 2;
-/** Inside a project, one showing a week. A little under 7 days, so a weekly habit is not missed by hours. */
-const IN_PROJECT_GAP_MS = (6 * 24 + 12) * 60 * 60 * 1000;
 /** On Beta, show after-update What's New at most once every 24 hours. */
 export const BETA_AFTER_UPDATE_GAP_MS = 24 * 60 * 60 * 1000;
 
@@ -82,6 +82,23 @@ const announcementsLastShownStore = createLocalStore({
   event: "ade:announcements-last-shown",
   parse: (stored) => finiteNumber(stored) ?? 0,
 });
+/**
+ * Pages a window could not offer because it was not known yet whether this
+ * account has them (offline, a failed or slow read), and the newest version that ran.
+ * They keep their chance for the next update's window: never a second window
+ * in the same version. Ids only, never an account's answer.
+ */
+type HeldPages = { version: string | null; ids: readonly string[] };
+const NOTHING_HELD: HeldPages = { version: null, ids: [] };
+const heldStore = createLocalStore<HeldPages>({
+  key: HELD_PAGES_STORE,
+  event: "ade:announcements-held",
+  parse: (stored) => {
+    const record = storedRecord(stored);
+    if (!Array.isArray(record?.ids)) return NOTHING_HELD;
+    return { version: parseVersionString(record.version), ids: record.ids.filter((id): id is string => typeof id === "string") };
+  },
+});
 const firstAvailableStore = createLocalStore<FirstAvailableState | null>({
   key: FIRST_AVAILABLE_STORAGE_KEY,
   event: "ade:announcements-first-available",
@@ -111,10 +128,25 @@ export function announcementAddedAt(page: Pick<AnnouncementPageDef, "added">): n
   return Number.isFinite(time) ? time : 0;
 }
 
-const availableHere = (page: AnnouncementPageDef) => {
+/** Null while it is not known yet whether this account has the feature. */
+const availableHere = (page: AnnouncementPageDef): boolean | null => {
   if (page.desktopOnly && isWebClientMode()) return false;
-  return page.available?.() ?? true;
+  return page.available ? page.available() : true;
 };
+
+/** Known to be there for this account: only such a page may show. */
+export const announcementOffered = (page: AnnouncementPageDef): boolean => availableHere(page) === true;
+
+/**
+ * The version running now; null in a development build. The notes built into
+ * this code come first: an update applied in place reloads the window, which
+ * keeps the `appVersion` it was created with. ADE Web deploys many times
+ * between releases, so there only the release counts.
+ */
+export function announcementsRunningVersion(): string | null {
+  if (isWebClientMode()) return shippedVersionOrNull(webClientVersion())?.split("-")[0] ?? null;
+  return bundledReleaseNotes.version ?? shippedVersionOrNull(window.ade?.app?.appVersion);
+}
 
 /** Newest first; pages added the same day keep catalogue order. */
 function newestFirst(pages: readonly AnnouncementPageDef[]): AnnouncementPageDef[] {
@@ -128,9 +160,10 @@ function newestFirst(pages: readonly AnnouncementPageDef[]): AnnouncementPageDef
  * Pure update of the per-machine `firstAvailableAt` table.
  * - First run on a machine seeds existing catalogue entries to their static
  *   `added` date so already-expired historical pages never suddenly revive.
- * - Subsequent builds record newly arriving page ids at `Math.max(now, added)`
- *   so users on slower rollout rings get the full 21-day freshness window from
- *   when their machine actually received the build.
+ * - Subsequent builds record newly arriving page ids at `now`, so users on
+ *   slower rollout rings get the full 21-day freshness window from when their
+ *   machine actually received the build, and a showing opened later counts as
+ *   this update's (`dueAnnouncements`).
  */
 export function syncFirstAvailableState(
   existing: FirstAvailableState | null,
@@ -140,7 +173,7 @@ export function syncFirstAvailableState(
   if (!existing) {
     const seededPages: Record<string, number> = {};
     for (const page of pages) {
-      seededPages[page.id] = announcementAddedAt(page);
+      seededPages[page.id] = Math.min(now, announcementAddedAt(page));
     }
     return { state: { seededAt: now, pages: seededPages }, changed: true };
   }
@@ -148,7 +181,7 @@ export function syncFirstAvailableState(
   const nextPages: Record<string, number> = { ...existing.pages };
   for (const page of pages) {
     if (nextPages[page.id] === undefined) {
-      nextPages[page.id] = Math.max(now, announcementAddedAt(page));
+      nextPages[page.id] = now;
       changed = true;
     }
   }
@@ -178,37 +211,65 @@ export function useFirstAvailableAnnouncements(): Record<string, number> {
   );
 }
 
+/** The held pages whose chance is now: those held by an earlier version. Going back to one brings no window. */
+function heldFromEarlierVersion(): readonly string[] {
+  const held = heldStore.get();
+  const running = announcementsRunningVersion();
+  if (!running || (held.version && compareUpdateVersions(running, held.version) <= 0)) return NOTHING_HELD.ids;
+  return held.ids;
+}
+
+/** Unseen pages that still have their chance, newest first, whether or not this account has them. */
+function pagesWithChance(
+  seen: SeenMap,
+  now: number,
+  createdAt: number | null,
+  firstAvailable: Readonly<Record<string, number>>,
+  lastShownAt: number,
+  held: readonly string[],
+): AnnouncementPageDef[] {
+  return newestFirst(ANNOUNCEMENT_PAGES).filter((page) => {
+    if (seen[page.id] !== undefined) return false;
+    const added = announcementAddedAt(page);
+    if (createdAt != null && added < createdAt) return false;
+    const anchor = firstAvailable[page.id] ?? added;
+    return (anchor > lastShownAt || held.includes(page.id)) && now - anchor <= FRESH_MS;
+  });
+}
+
 /**
  * The next pages to show by themselves: unseen, still fresh (anchored to when
  * this machine first ran a build containing each page, falling back to `added`),
  * added after the account was created, newest first, at most two.
+ *
+ * Once per update: a page has its one chance in the first window that opens
+ * after it arrived here. One left over then waits in Help › What's new, so
+ * the window never opens again until an update brings new pages. Only a page
+ * the window could not offer yet (`heldStore`) gets its chance in the next
+ * update's window instead. That one is like any other: a held page behind two
+ * newer ones there is left over too.
  */
 export function dueAnnouncements(
   seen: SeenMap = seenStore.get(),
   now = Date.now(),
   createdAt: number | null = accountCreatedAt,
   firstAvailable: Readonly<Record<string, number>> = readFirstAvailableAnnouncements(),
+  lastShownAt = announcementsLastShownStore.get(),
 ): AnnouncementPageDef[] {
-  return newestFirst(ANNOUNCEMENT_PAGES)
-    .filter((page) => {
-      if (seen[page.id] !== undefined || !availableHere(page)) return false;
-      const added = announcementAddedAt(page);
-      if (createdAt != null && added < createdAt) return false;
-      const anchor = firstAvailable[page.id] ?? added;
-      return now - anchor <= FRESH_MS;
-    })
+  return pagesWithChance(seen, now, createdAt, firstAvailable, lastShownAt, heldFromEarlierVersion())
+    // Asked last: it can start a server read, which a page past its time never needs.
+    .filter(announcementOffered)
     .slice(0, PAGES_PER_SHOWING);
 }
 
-/** Every page, newest first, for Help › What's new. */
+/** Every page this account has, newest first, for Help › What's new. */
 export function allAnnouncements(): AnnouncementPageDef[] {
-  return newestFirst(ANNOUNCEMENT_PAGES).filter(availableHere);
+  return newestFirst(ANNOUNCEMENT_PAGES).filter(announcementOffered);
 }
 
-/** Whether a project may show pages now: none were shown in the last day (after an update counts). */
-export function inProjectShowingAllowed(now = Date.now()): boolean {
-  // The shared budget too: nothing else unasked showed today, and the account is past its quiet first days.
-  return now - announcementsLastShownStore.get() >= IN_PROJECT_GAP_MS && unaskedAllowed(now);
+/** A page waits to learn whether this account has it, so the list of all pages may still grow. */
+export function announcementsUndecided(): boolean {
+  return ANNOUNCEMENT_PAGES.some((page) => availableHere(page) === null);
 }
 
 export type AfterUpdateAnnouncementDecision = {
@@ -342,16 +403,74 @@ export function markAfterUpdateAnnounced(version: string, now = Date.now()): voi
   lastAfterUpdateShownStore.set(now);
 }
 
+const SHOWING_LOCK = "ade.announcements.showing";
+/** Long enough for this window's writes to reach the other windows. */
+const SHOWING_LOCK_MS = 10_000;
+
+/**
+ * Lets one window at a time open What's new by itself: two that finish loading
+ * together would otherwise both find it due. Null while another window has the
+ * claim; look again later. With it, what other windows stored is read fresh, so
+ * check again that there is something to show, then call `opened` or `release`.
+ */
+export async function claimShowing(): Promise<{ opened: () => void; release: () => void } | null> {
+  const release = await new Promise<(() => void) | null>((resolve) => {
+    const unlocked = () => resolve(() => {});
+    if (!window.navigator.locks) return unlocked();
+    window.navigator.locks.request(SHOWING_LOCK, { ifAvailable: true }, (lock) => {
+      if (!lock) return resolve(null);
+      return new Promise<void>((done) => resolve(done));
+    }).catch(unlocked);
+  });
+  if (!release) return null;
+  for (const store of [seenStore, heldStore, announcementsLastShownStore, lastAnnouncedVersionStore]) store.reread();
+  return { opened: () => { window.setTimeout(release, SHOWING_LOCK_MS); }, release };
+}
+
+/** The after-update What's New for `version` already showed, in this window or another one. */
+export function afterUpdateAnnounced(version: string): boolean {
+  return lastAnnouncedVersionStore.get() === version;
+}
+
 export function markAnnouncementSeen(page: AnnouncementPageDef, now = Date.now()): void {
   const current = seenStore.get();
   if (current[page.id] !== undefined) return;
   seenStore.set({ ...current, [page.id]: now });
 }
 
-/** Called when a showing opens by itself (not from Help): the next one waits a week, and it spends the day's unasked budget. */
-export function markShowing(now = Date.now()): void {
+/**
+ * Called when a window opens: every page that has arrived so far had its
+ * chance, but for one not known yet to be there for this account, which is
+ * held for the next update. A held page stays held until a window could show
+ * it: another account here that does not have it, or is newer than it, does
+ * not use up its chance, and neither does an older build without the page. One
+ * that opened by itself with pages also spends the day's unasked budget.
+ */
+export function markShowing({ unasked }: { unasked: boolean }, now = Date.now()): void {
+  const { ids: held, version: heldBy } = heldStore.get();
+  const withChance = (createdAt: number | null, heldIds: readonly string[]) => pagesWithChance(
+    seenStore.get(), now, createdAt, readFirstAvailableAnnouncements(), announcementsLastShownStore.get(), heldIds,
+  );
+  const inThisWindow = withChance(accountCreatedAt, heldFromEarlierVersion());
+  const stillHeld = withChance(null, held).filter((page) => {
+    if (!held.includes(page.id)) return inThisWindow.includes(page) && availableHere(page) === null;
+    return !(inThisWindow.includes(page) && availableHere(page) === true);
+  });
+  if (held.length > 0 || stillHeld.length > 0) {
+    const notInThisBuild = held.filter((id) => !ANNOUNCEMENT_PAGES.some((page) => page.id === id));
+    const running = announcementsRunningVersion();
+    const goneBack = heldBy && (!running || compareUpdateVersions(running, heldBy) < 0);
+    heldStore.set({ version: goneBack ? heldBy : running, ids: [...notInThisBuild, ...stillHeld.map((page) => page.id)] });
+  }
   announcementsLastShownStore.set(now);
-  markUnaskedShown(now);
+  if (unasked) markUnaskedShown(now);
+}
+
+/** The list of all pages shows these now: a held one among them has had its chance. */
+export function markAnnouncementsListed(pages: readonly AnnouncementPageDef[]): void {
+  const held = heldStore.get();
+  const ids = held.ids.filter((id) => !pages.some((page) => page.id === id));
+  if (ids.length < held.ids.length) heldStore.set({ ...held, ids });
 }
 
 /** This computer's seen pages, for the account sync. */

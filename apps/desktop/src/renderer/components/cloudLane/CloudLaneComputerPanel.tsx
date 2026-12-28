@@ -182,7 +182,7 @@ export function CloudLaneComputerPanel({
           </button>
         </ManageRow>
         {life ? (
-          <ManageRow icon={<Trash size={14} />} title="Delete lane and computer" hint="Its chats go too, unless you keep them." tone="crit">
+          <ManageRow icon={<Trash size={14} />} title="Delete lane" hint="Its chats go too, unless you keep them." tone="crit">
             <button type="button" className="kit-btn" data-size="sm" data-tone="crit" onClick={onDelete}>Delete…</button>
           </ManageRow>
         ) : null}

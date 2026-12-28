@@ -11,8 +11,12 @@ import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import {
   consumePendingOpenBundleSummary,
   consumePendingOpenBundleThreadComments,
+  invalidateRecentChatHistoryEvents,
+  publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
+  remoteHistoryFreshMs,
   resetOpenBundleUnsupportedPinsForTests,
+  savedChatHistoryConnectionMark,
 } from "./remoteChatOpenBundle";
 import { getAiStatusCached, invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
 import { getProjectConfigCached, invalidateProjectConfigCache } from "../../lib/projectConfigCache";
@@ -247,5 +251,24 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     expect(history).toEqual(HISTORY);
     expect(openBundle).not.toHaveBeenCalled();
     expect(getEventHistory).toHaveBeenCalledTimes(1);
+
+    const savedMark = savedChatHistoryConnectionMark("mk-1", 189, 1798329801303);
+    const nextMark = savedChatHistoryConnectionMark("mk-1", 190, 1798329999999);
+    const events: AgentChatEventHistorySnapshot["events"] = [
+      {
+        sessionId: "sess-saved",
+        sequence: 1,
+        timestamp: "2026-12-27T00:00:00.000Z",
+        event: { type: "user_message", text: "hi" },
+      },
+    ];
+    try {
+      publishRecentChatHistoryEvents(RESTING_CLOUD_PIN.key, "sess-saved", events, savedMark);
+      expect(remoteHistoryFreshMs(RESTING_CLOUD_PIN.key, "sess-saved", savedMark, events)).toBeGreaterThan(5_000);
+      expect(remoteHistoryFreshMs(RESTING_CLOUD_PIN.key, "sess-saved", nextMark, events)).toBe(0);
+      expect(remoteHistoryFreshMs(RESTING_CLOUD_PIN.key, "sess-saved", "", events)).toBe(0);
+    } finally {
+      invalidateRecentChatHistoryEvents(RESTING_CLOUD_PIN.key, "sess-saved");
+    }
   });
 });

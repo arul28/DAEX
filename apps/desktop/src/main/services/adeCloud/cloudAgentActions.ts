@@ -87,7 +87,7 @@ import {
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
 import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
-import { withoutLeadConfig } from "../../../shared/lead";
+import { withAgentMadeLead, withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
@@ -112,6 +112,7 @@ import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import type { createCloudMachines } from "./cloudMachines";
+import { cancelPendingWakes, withPendingWake } from "./cloudPendingWakes";
 import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import type { CloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import type { CloudExternalApprovalRequester } from "./cloudExternalApprovalBroker";
@@ -188,7 +189,10 @@ export type CloudChatApprovals = {
    * the chat service can't tell (falls back to `{ kind: "chat", id: chatSessionId }`).
    */
   callerIdentity?: (chatSessionId: string) => Promise<CloudCallerIdentity | null>;
+  /** An automation that the person saved runs the chat, so it may spend without a card. */
   isAutomationRun(chatSessionId: string): Promise<boolean>;
+  /** Any automation runs the chat, also one that an agent saved, or the chat can't be read. */
+  runsInAutomation(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
   /**
@@ -343,12 +347,13 @@ function withCallerAccess(
 
 /**
  * Normalizes any explicit `workGroup`, strips CLI lineage control flags
- * (`noParent`), and strips `lead` for non-person callers from a cloud launch's
- * `chat.create` payload before storage.
+ * (`noParent`), and holds `lead` to what its caller may ask for (an agent's
+ * plain one, none from an automation) in a cloud launch's `chat.create`
+ * payload before storage.
  */
 function readCloudLaunchCreateWorkGroup(
   rawCreate: ChatLaunchChatArgs["create"],
-  options: { allowLead: boolean },
+  options: { leadBy: "person" | "agent" | "automation" },
 ): {
   create: ChatLaunchChatArgs["create"];
   noParent: boolean;
@@ -361,7 +366,9 @@ function readCloudLaunchCreateWorkGroup(
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
   const requestedWorkGroup = readRequestedWorkGroup(rawWorkGroup);
-  const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
+  const baseCreate: ChatLaunchChatArgs["create"] = options.leadBy === "person"
+    ? rest
+    : options.leadBy === "agent" ? withAgentMadeLead(rest) : withoutLeadConfig(rest);
   return {
     create: {
       ...baseCreate,
@@ -566,12 +573,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       /** The computer runs already, with the person's yes to it: only where `deviceWork` runs is still theirs to say. */
       running?: boolean;
     },
+    stillWanted?: () => void,
   ): Promise<{ maker: CloudAgentMaker | null; choice: "confirm" | "alternative" }> => {
+    stillWanted?.();
     const noChatToAsk = () => new CloudDeclined(`${card.title} uses credits or deletes something, so it needs your yes, and ${BRAND.NAME} has no chat to ask you in. ${card.personPlace ?? "Run it from a DAEX chat, or do it in DAEX: Settings › DAEX Cloud, the lane's row."}`);
     const saveAlwaysAllowRule = async (rule: CloudAgentAlwaysAllowRule): Promise<"saved" | "full" | "failed"> => {
       const attempt = async (): Promise<"saved" | "full"> => {
         let full = false;
         await deps.alwaysAllow.update((current) => {
+          stillWanted?.();
           // Never overwrite the account's rules from this computer's own old copy.
           if (current.fallback === true) throw new Error("Could not read the always-allow rules from your account.");
           const existing = normalizeCloudAlwaysAllowRules(current.alwaysAllow);
@@ -583,11 +593,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       try {
         return await attempt();
       } catch (error) {
+        stillWanted?.();
         const code = (error as { code?: unknown } | null)?.code;
         if (code === "limits_changed") {
           try {
             return await attempt();
           } catch (retryError) {
+            stillWanted?.();
             logger.warn?.("cloud.always_allow_save_retry_failed", { error: getErrorMessage(retryError) });
             return "failed";
           }
@@ -615,6 +627,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
     const approvals = deps.approvals;
     const notice = (message: string) => {
+      stillWanted?.();
       if (chatSessionId && approvals) approvals.notice(chatSessionId, message);
       else logger.info?.("cloud.unattended_answer", { message });
     };
@@ -667,6 +680,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         })
       : null;
     if (work && picks) {
+      stillWanted?.();
       await pauseAdeToolDeadline(() => picks.authorize({
         kind: work.kind,
         chatSessionId,
@@ -745,6 +759,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       throw noChatToAsk();
     }
     const body = typeof card.body === "function" ? await card.body() : card.body;
+    stillWanted?.();
     const question = card.question?.trim() || `${card.title}?`;
     const projectLabel = shortCloudProjectLabel(normalizedProjectOrigin);
     const alwaysAllowOptions: CloudLaneApprovalAlwaysOption[] = laneStart && canUseAlwaysAllow && !matchedAlwaysAllow
@@ -868,6 +883,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new CloudDeclined(`${card.title}: ${BRAND.NAME} couldn't open the approval card (${getErrorMessage(error)}), so nothing was done.`);
       }
     }
+    // A late answer must not grant future starts after this one was stopped.
+    stillWanted?.();
     const answer = response.answers.decision?.[0] ?? "";
     const approvedMaker: CloudAgentMaker = viaAdeMcp ? "mcp" : "chat";
     // The person said yes to an agent's ask: still an agent's new machine.
@@ -957,8 +974,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     externalLaunchStarters.set(key, starter);
   };
 
-  const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0]): Promise<CloudMachineActionResult> => {
-    const result = await deps.machines.run(action);
+  const wakeScope = () => deps.accountScope?.()?.trim() || deps.machines.run;
+  const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0], beforeWake?: () => void): Promise<CloudMachineActionResult> => {
+    if (action.action === "sleep" || action.action === "delete") cancelPendingWakes(wakeScope(), box.instanceId, action.action);
+    const result = await deps.machines.run(action, { beforeWake });
+    beforeWake?.();
     if (!result.ok) throw new Error(result.message);
     return result;
   };
@@ -1128,11 +1148,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
      * always-allow rules first. A computer already running or starting
      * skips the card (plan mode is still declined).
      */
-    async wake(rawArgs?: unknown) {
+    wake: (rawArgs?: unknown) => withPendingWake(wakeScope(), async (check) => {
       const args = record(rawArgs);
       const { box, all } = await resolveMachine(text(args, "machine"));
       const approval = readApproval(args);
       await outsideAgentCheck(approval, all.account);
+      const beforeWake = () => check(box.instanceId);
+      beforeWake();
       const name = box.name ?? box.instanceId;
       if (box.state === "running" || box.state === "starting") {
         if (approval.by === "agent" && !approval.viaAdeMcp && approval.chatSessionId && deps.approvals) {
@@ -1191,12 +1213,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
                 },
               }
             : {}),
-        });
+        }, beforeWake);
       }
       // An outside agent's wake says so, and the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
-      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
-    },
+      beforeWake();
+      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) }, beforeWake);
+    }),
 
     /**
      * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in
@@ -1300,8 +1323,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
+      // A chat's own command does not say that an automation runs it.
+      const byAutomation = approval.by === "agent" && (approval.automation
+        || (chatSessionId != null && asked.chat?.create?.lead != null && deps.approvals != null
+          && await deps.approvals.runsInAutomation(chatSessionId)));
       const createWorkGroup = asked.chat?.create
-        ? readCloudLaunchCreateWorkGroup(asked.chat.create, { allowLead: approval.by === "person" })
+        ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
+          leadBy: approval.by === "person" ? "person" : byAutomation ? "automation" : "agent",
+        })
         : null;
       const launch: ChatLaunchArgs = {
         ...asked,
@@ -1796,12 +1825,16 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           // Or it borrowed it: a chat that moved has a new id, which only the link knows.
           && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
-      return await runAction(box, {
+      cancelPendingWakes(wakeScope(), box.instanceId, "delete");
+      const result = await deps.machines.run({
         instanceId: box.instanceId,
         action: "delete",
         machineKey: box.machineKey,
         who: approval.by === "agent" && approval.chatSessionId ? `chat ${approval.chatSessionId}` : null,
       });
+      if (result.ok) return result;
+      const laneId = result.notSaved ? (box as CloudLaneMachine).lane?.laneId : null;
+      throw new Error(laneId ? `${result.message} Nothing was deleted. To delete the lane without a copy: daex cloud lanes delete ${laneId} --without-copy` : result.message);
     },
 
     /** Moves the computer to ADE's current image: it restarts, running work stops. */
@@ -1888,6 +1921,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     },
   };
   const approvePhoneStart = async (args: {
+    check?: () => void;
     approval: CloudApproval;
     device?: CloudPhoneDevice | null;
     projectOrigin?: string | null;
@@ -1919,7 +1953,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         detailLine: null,
         macOffered: false,
       },
-    });
+    }, args.check);
   };
 
   return { actions, approvePhoneStart };

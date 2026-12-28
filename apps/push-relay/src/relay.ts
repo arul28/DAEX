@@ -4,6 +4,7 @@ import {
   type ApnsKeyConfig,
   type ApnsSendResult,
 } from "./apns";
+import { reportRelayFailure } from "./sentry";
 import {
   handleAttentionAccountRequest,
   handleAttentionMachinePublish,
@@ -1216,6 +1217,7 @@ async function handlePublish(request: Request, env: PushRelayEnv, machineKey: st
   if (revokedAt) return machineRevokedResponse(revokedAt);
   const config = apnsConfig(env);
   if (!config) {
+    reportRelayFailure("apns_not_configured", "legacy_publish");
     return json({ ok: false, error: "APNs signing key is not configured on the relay" }, { status: 503 });
   }
   const payload = parseBodyJson(body);
@@ -1360,6 +1362,14 @@ export async function handleRequest(request: Request, env: PushRelayEnv): Promis
     if (!kind) throw error;
     const url = new URL(request.url);
     logCloudflareTransient("ade-push-relay", kind, scrubString(url.pathname), error);
+    if (request.method === "POST" && kind.startsWith("d1-") && kind !== "d1-code-updated" && kind !== "d1-import-in-progress") {
+      const route = routeMachine(url.pathname);
+      const action = route?.rest.length === 1 ? route.rest[0] : null;
+      if (action === "attention" || action === "publish") {
+        reportRelayFailure("storage_unavailable", action === "attention" ? "attention_publish" : "legacy_publish",
+          kind === "d1-overloaded" || kind === "d1-account-overloaded" ? kind : "d1_transient");
+      }
+    }
     const response = transientUnavailableResponse();
     const origin = request.headers.get("origin");
     if (!url.pathname.startsWith("/attention/account/") || !origin) return response;
@@ -1453,6 +1463,8 @@ async function routeRequest(request: Request, env: PushRelayEnv): Promise<Respon
   const budget = await recordDailyBudget(env);
   if (!budget.allowed) {
     logEvent("budget_exceeded", { day: budget.day, count: budget.count, budget: budget.budget });
+    // Reservations can skip the exact crossing. Concurrent waiters share one UTC-day report.
+    reportRelayFailure("daily_budget_exceeded", "daily_budget");
     return withAllowedAccountCors(budgetExceededResponse());
   }
   // Per-IP gates apply on every public route. Service-binding calls from
@@ -1461,7 +1473,7 @@ async function routeRequest(request: Request, env: PushRelayEnv): Promise<Respon
   // When verified with `DIRECTORY_AUTH_SECRET`, use the directory-forwarded
   // client IP (`x-ade-forwarded-ip`) for per-caller bucketing, or exempt
   // internal directory control calls (revocation/erasure/re-pair) that carry none.
-  const directoryVerified = "ok" in assertDirectoryProvenance(request, env);
+  const directoryVerified = "ok" in assertDirectoryProvenance(request, env, "probe");
   const forwardedIp = directoryVerified
     ? request.headers.get("x-ade-forwarded-ip")?.trim() || null
     : null;

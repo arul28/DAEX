@@ -1342,13 +1342,14 @@ async function repairRefusedMessage(env: GravityEnv, account: AccountRow, ask: {
  * The targets a turn's own card request named: its send's mark (`ask:`) or
  * its reply's proof, of those this ask names (`targets`). A reply's end that
  * reads the turn's kept answer backs only these, never a computer or phone
- * the turn's request didn't name (one attached later). None when the turn's
- * request left no row (Pricing v3 didn't reach the account then).
+ * the turn's request didn't name (one attached later). Null only if neither
+ * row exists, as when Send preceded the first Free Models inference.
  */
-export async function turnRequestTargets(env: GravityEnv, userId: string, chatId: string, turnId: string, targets: ProofTargets): Promise<ProofTargets> {
+export async function turnRequestTargets(env: GravityEnv, userId: string, chatId: string, turnId: string, targets: ProofTargets): Promise<ProofTargets | null> {
   const rows = await env.DB.prepare(`select instance_id, phone_id from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?) and kind = 'reply'`)
     .bind(userId, chatId, `${ASK_PREFIX}${turnId}`, turnId).all<{ instance_id: string | null; phone_id: string | null }>();
   const named = rows.results ?? [];
+  if (!named.length) return null;
   return {
     instanceId: targets.instanceId && named.some((row) => row.instance_id === targets.instanceId) ? targets.instanceId : null,
     phoneId: targets.phoneId && named.some((row) => row.phone_id === targets.phoneId) ? targets.phoneId : null,

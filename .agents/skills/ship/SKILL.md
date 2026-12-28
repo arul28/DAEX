@@ -294,16 +294,13 @@ diagnosis. Use `scripts/ship-poll.mjs` to interpret bot evidence. A
 notice of a review starting never proves it finished. Check required
 statuses separately even if an optional bot posted a completed review.
 
-**No bot signal means off, not pending.** A review bot blocks Phase 1 only when
-there is positive evidence that it started for the current head: a
-queued/pending/in-progress check, a review, a trigger acknowledgement, or a
-current-head comment. After one full 12-minute post-push grace window, if every
-available DAEX and GitHub surface shows no check, review, acknowledgement, or
-comment for that bot, classify it as `inactive` / `not-triggered`, treat that as
-terminal-neutral, and continue. Record it under `inactiveReviewBots`, never
-`pendingReviewBots`. Do not schedule a second wait for a bot with zero evidence.
-If branch protection requires an absent check, Phase 3c will surface that as a
-merge-policy block.
+**Wait only for active optional reviews.** Continue immediately when a bot
+is absent, queued, rate-limited, paused or skipped. A bare pending status or
+trigger acknowledgement gives no reason to wait. Only an in-progress check
+or an explicit message that the bot is reviewing this head counts. A newer
+skip or limit notice ends that wait. Report the missed review and keep
+checking required statuses, findings and open threads. Never schedule a
+wake for an optional bot to start or regain quota.
 
 **Rebase to resolve a conflict.** Ordinary base movement alone requires
 no push. If the branch is behind, check for conflicts and respect branch
@@ -319,11 +316,16 @@ gets a direct review ping. For a >250-file diff only, ping `@greptile` and
 signals to settle before fixing. This is the playbook's Phase 4 rule — defer to
 it for exact bodies.
 
-**Respect merge policy.** Follow Phase 3c. Accept standing authorization only
-from the owner's own instructions and only for the exception they cover.
-A policy exception cannot waive CI or unresolved
-feedback. Verify the merged result before reporting success. Leave
-remote branch cleanup to repository settings unless the user authorized it.
+**Automatic admin retry for the owner's own PRs.** For an authorized merge
+in `arul28/DAEX`, try the normal merge first. This is the owner's standing
+authorization to retry without asking when `@arul28` is the PR author and
+sole code owner and the only blocker is their own required approval.
+Verify the current account has repo admin rights. Repeat Phase 3c on the
+same head, verify zero commits behind `main` and all other gates passing,
+then retry with `--admin` and
+`--match-head-commit "$QUALITY_VALIDATED_SHA"`. Never bypass any other rule
+or merge in stack-ready mode. Verify the merged result before reporting
+success. Leave remote branch cleanup to repository settings unless authorized.
 
 **Fix discipline (every fix agent must follow):** (1) Fix CI and review together
 in one push, only after BOTH signals are terminal — review fixes routinely cause
@@ -362,8 +364,7 @@ work), then when `next` is `wait`:
   - **Mandatory timer:** `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler). Preserve ALL original `/ship` arguments (including `--stack-ready --base <parent>` when in stack mode).
   - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer (cancel any superseded pending timer with `daex chat scheduled-work cancel <id>` before arming a new one), and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
   Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
-  running, and `--in 30m` when only a person is left. When the only pending
-  signal is a bot's grace period, wake at its original deadline. For a delivered
+  running, and `--in 30m` when only a person is left. For a delivered
   Greptile review, recheck one minute after submission. Follow Phase 5 if the
   check is still stuck, including in stack mode.
 - **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
@@ -382,8 +383,7 @@ the next intended wake time rather than running an infinite shell sleep loop.
 - **Phase 0:** Verify branch identity and local evidence. Adopt a matching
   PR or publish once. Stop after creation if that was the request.
 - **Phase 1 — Poll:** run `node scripts/ship-poll.mjs --pr <n>`. Wait while it
-  reports CI or a review bot running. After one 12-minute grace window, classify
-  bots with zero evidence as inactive/terminal-neutral. Its `next` field is the
+  reports CI or a review running. Its `next` field is the
   Phase 2 route. Don't fix on a partial signal.
 - **Phase 2:** Follow the playbook's route for `next`. A fix count never
   clears a check or review. If fixes recur, reassess the failure class and

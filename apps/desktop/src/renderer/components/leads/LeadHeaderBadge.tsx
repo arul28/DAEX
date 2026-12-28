@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { sessionStatusPresentation } from "../../../shared/sessionStatusPresentation";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
@@ -30,8 +31,8 @@ export type LeadHeaderStatus = LeadCrewSummary & {
   sessionSummary: TerminalSessionSummary | null;
   /** The titles of the child chats at work. */
   activeManagedTitles: readonly string[];
-  /** The status line of the one child chat at work; null when several work. */
-  onlyThreadNote: string | null;
+  /** A single child's own note, or the latest live phase among several. */
+  crewProgress: string | null;
   /** Child chats outside this chat's own lane. */
   managedCount: number;
   /** Known machine binding for `waitingThread` when it lives on the Lead's or active tab's machine. */
@@ -50,8 +51,10 @@ export function useChatLeadStatus(args: {
   leadNeedsInput: boolean;
   /** Provider-native subagents at work in this session; they can outlive the turn that started them. */
   nativeSubagentCount: number;
+  /** The child chats whose card this thread shows. */
+  shownCardIds?: ReadonlySet<string>;
 }): LeadHeaderStatus {
-  const { sessionId, binding, rootPath, isLeadTurnRunning, leadNeedsInput, nativeSubagentCount } = args;
+  const { sessionId, binding, rootPath, isLeadTurnRunning, leadNeedsInput, nativeSubagentCount, shownCardIds } = args;
   const pinnedSessions = useSessionsForPin(binding ?? null);
   const boundSessions = useAppStore((state) => {
     if (binding) return null;
@@ -101,7 +104,22 @@ export function useChatLeadStatus(args: {
       isTurnRunning: isLeadTurnRunning,
       needsInput: leadNeedsInput,
       nativeSubagentCount,
+      shownCardIds,
     });
+    // Use the same live reports as Work. A crew member on a watch or waiting
+    // for input never enters activeThreads. Don't infer progress from age.
+    let crewProgress: string | null = null;
+    let newest = 0;
+    for (const child of summary.activeThreads) {
+      const report = child.activityStatus;
+      if (!report || !child.currentTurnStartedAt || report.value === "compaction_failed") continue;
+      const at = Date.parse(report.updatedAt);
+      if (!(at >= Date.parse(child.currentTurnStartedAt) && at > newest)) continue;
+      const phase = sessionStatusPresentation("running", {}, { activityStatus: report, currentTurnStartedAt: child.currentTurnStartedAt });
+      if (!phase?.activityDetail) continue;
+      crewProgress = phase.label.replace(/…$/, "") + " · " + primarySessionLabel(child);
+      newest = at;
+    }
     const waitingId = summary.waitingThread?.id ?? null;
     const waitingThreadBinding = waitingId
       ? localIds.has(waitingId)
@@ -115,7 +133,7 @@ export function useChatLeadStatus(args: {
       lead,
       sessionSummary,
       activeManagedTitles: summary.activeThreads.map(primarySessionLabel),
-      onlyThreadNote: summary.activeCrewCount === 1 ? summary.activeThreads[0]?.statusNote ?? null : null,
+      crewProgress: summary.activeCrewCount === 1 ? summary.activeThreads[0]?.statusNote?.trim() || crewProgress : crewProgress,
       managedCount: crew.filter((child) => !localIds.has(child.id)
         || (sessionSummary?.laneId && child.laneId !== sessionSummary.laneId)).length,
       waitingThreadBinding,
@@ -131,6 +149,7 @@ export function useChatLeadStatus(args: {
     nativeSubagentCount,
     nowMs,
     sessionSummary,
+    shownCardIds,
     tabBindingInfo.binding,
   ]);
 }

@@ -579,7 +579,7 @@ function CliCard({
         responding={responding}
         error={null}
         chatProvider={provider}
-        onAdd={(answers) => { void onAnswer(request, "accept", answers); }}
+        onAdd={(answers) => onAnswer(request, "accept", answers)}
         onDecline={decline}
       />
     );

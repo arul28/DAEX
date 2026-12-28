@@ -662,18 +662,28 @@ final class DatabaseService {
       """
       var statement: OpaquePointer?
       guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
-            let statement else { return [] }
+            let statement else {
+        CrashReporting.reportSyncFailure(.changesetExport, operation: "prepare")
+        return []
+      }
       defer { sqlite3_finalize(statement) }
       sqlite3_bind_int64(statement, 1, sqlite3_int64(version))
       do {
         try bindHexBlob(cachedSiteIdHex, to: statement, index: 2)
       } catch {
+        CrashReporting.reportSyncFailure(.changesetExport, operation: "bind_site")
         return []
       }
 
       let boundedRowLimit = max(1, rowLimit)
       var rows: [CrsqlChangeRow] = []
-      while sqlite3_step(statement) == SQLITE_ROW {
+      while true {
+        let step = sqlite3_step(statement)
+        guard step == SQLITE_ROW else {
+          // An error can look like an empty or incomplete export to the cursor.
+          if step != SQLITE_DONE { CrashReporting.reportSyncFailure(.changesetExport, operation: "step") }
+          break
+        }
         let dbVersion = Int(sqlite3_column_int64(statement, 5))
         if rows.count >= boundedRowLimit,
            let finalVersion = rows.last?.dbVersion,
@@ -5210,6 +5220,24 @@ final class DatabaseService {
 
   private func columnIsNull(_ statement: OpaquePointer, index: Int32) -> Bool {
     sqlite3_column_type(statement, index) == SQLITE_NULL
+  }
+
+  /// Only known storage failures. Never include a SQLite message or a path.
+  static func failureReason(_ error: Error) -> StaticString {
+    let nsError = error as NSError
+    if nsError.domain == NSCocoaErrorDomain {
+      return nsError.code == CocoaError.fileWriteOutOfSpace.rawValue ? "disk_full" : "file_error"
+    }
+    guard nsError.domain == "ADE.Database" else { return "other" }
+    switch Int32(truncatingIfNeeded: nsError.code) & 0xff {
+    case SQLITE_FULL: return "disk_full"
+    case SQLITE_CANTOPEN: return "cannot_open"
+    case SQLITE_IOERR: return "io_error"
+    case SQLITE_BUSY, SQLITE_LOCKED: return "busy"
+    case SQLITE_NOTADB, SQLITE_CORRUPT: return "corrupt"
+    case SQLITE_CONSTRAINT: return "constraint"
+    default: return "database_error"
+    }
   }
 
   private func sqliteError(_ message: String, code: Int32 = SQLITE_ERROR) -> NSError {

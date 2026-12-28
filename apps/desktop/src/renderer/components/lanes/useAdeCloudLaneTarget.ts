@@ -52,6 +52,7 @@ export function useAdeCloudLaneTarget(open: boolean, originUrl: string | null, o
     words: draft.words,
     /** Pricing v3: each size shows both prices; null without it. */
     priced: draft.priced,
+    hoursLeftMilli: draft.hoursLeftMilli,
     /** The DAEX Cloud Mac offer, or null; `os` is always `linux` without one. */
     macOffer: draft.macOffer,
     os: draft.os,

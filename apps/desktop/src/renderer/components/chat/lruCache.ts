@@ -17,6 +17,20 @@ export class LRUCache<K, V> {
     return value;
   }
 
+  delete(key: K): boolean {
+    return this.map.delete(key);
+  }
+
+  deleteMatching(predicate: (key: K, value: V) => boolean): void {
+    for (const [key, value] of [...this.map.entries()]) {
+      if (predicate(key, value)) this.map.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
   trimTo(limit: number): void {
     for (const key of this.map.keys()) {
       if (this.map.size <= limit) break;

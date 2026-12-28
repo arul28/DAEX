@@ -14,12 +14,12 @@ enum ProviderAccountsPreviewData {
     ProviderAccount(
       id: "work", provider: "claude", label: "Work",
       configHome: "/Users/arul/.ade/provider-homes/claude/work", isDefault: false, createdAt: "2026-02-01T00:00:00Z",
-      account: .init(email: "arul@versic.dev", plan: "max"), signedIn: true
+      account: .init(email: "ada@work.example", plan: "max"), signedIn: true
     ),
     ProviderAccount(
       id: "beats", provider: "claude", label: "Beats",
       configHome: "/Users/arul/.ade/provider-homes/claude/beats", isDefault: false, createdAt: "2026-03-01T00:00:00Z",
-      account: .init(email: "beats@arul.dev", plan: "pro"), signedIn: false, loginBroken: true
+      account: .init(email: "ada@old.example", plan: "pro"), signedIn: false, loginBroken: true
     ),
     ProviderAccount(
       id: "spare", provider: "claude", label: "Spare",
@@ -48,7 +48,7 @@ enum ProviderAccountsPreviewData {
       ],
       accounts: [
         MobileUsageAccount(id: "u-personal", provider: "claude", email: "ada@example.com", plan: "max", instanceId: "claude", machines: [], url: nil),
-        MobileUsageAccount(id: "u-work", provider: "claude", email: "arul@versic.dev", plan: "max", instanceId: "work", machines: [], url: nil),
+        MobileUsageAccount(id: "u-work", provider: "claude", email: "ada@work.example", plan: "max", instanceId: "work", machines: [], url: nil),
       ],
       providerStatus: nil,
       lastPolledAt: iso(0),
@@ -62,7 +62,7 @@ enum ProviderAccountsPreviewData {
     ProviderAccountLogin(
       loginId: "login-1", instanceId: provider == "codex" ? "codex" : "work", provider: provider, state: state,
       url: "https://claude.ai/oauth/authorize?code=true", awaitingCode: awaitingCode, deviceCode: deviceCode,
-      email: state == "succeeded" ? "arul@versic.dev" : nil, message: nil,
+      email: state == "succeeded" ? "ada@work.example" : nil, message: nil,
       startedAt: "2026-10-03T00:00:00Z", endedAt: nil
     )
   }

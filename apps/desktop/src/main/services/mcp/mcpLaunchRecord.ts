@@ -11,8 +11,16 @@ import { createHash } from "node:crypto";
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
 import { isMcpAuthHeaderName } from "../../../shared/mcpRegistry";
 
+/** The exact registration and account at launch. Kept outside provider configs. */
+export type McpLaunchBinding = {
+  accountUserId: string | null;
+  /** Older registrations are identified by their tool name until removed. */
+  connectionId?: string;
+};
+
 export type McpLaunchTarget = {
-  /** Compares equal exactly when the server reaches the same place with the same credential. */
+  binding?: McpLaunchBinding;
+  /** Compares the registration, destination and credential fingerprint. */
   key: string;
   /** A remote server's URL; null for a command server. */
   url: string | null;
@@ -32,12 +40,12 @@ function credentialFingerprint(headers: Readonly<Record<string, string>> | undef
  * env or header values. A sign-in, or a new token after one was refused,
  * changes the key, so the chat picks it up.
  */
-export function mcpLaunchTarget(server: CallerMcpServers[string]): McpLaunchTarget {
+export function mcpLaunchTarget(server: CallerMcpServers[string], binding?: McpLaunchBinding): McpLaunchTarget {
   if (server.type === "stdio") {
-    return { key: JSON.stringify([server.type, server.command, server.args ?? []]), url: null, credential: null };
+    return { binding, key: JSON.stringify([binding, server.type, server.command, server.args ?? []]), url: null, credential: null };
   }
   const credential = credentialFingerprint(server.headers);
-  return { key: JSON.stringify([server.type, server.url, credential]), url: server.url, credential };
+  return { binding, key: JSON.stringify([binding, server.type, server.url, credential]), url: server.url, credential };
 }
 
 /** What one runtime of a chat was started with. */
@@ -66,11 +74,11 @@ export function mcpLaunchRecord(
   epoch: number,
   servers: CallerMcpServers,
   passed: Iterable<string>,
-  native: { blocked?: Iterable<string>; disabled?: Iterable<string> } = {},
+  native: { blocked?: Iterable<string>; disabled?: Iterable<string>; bindings?: ReadonlyMap<string, McpLaunchBinding> } = {},
 ): McpLaunchRecord {
   return {
     epoch,
-    targets: new Map(Object.entries(servers).map(([name, server]) => [name, mcpLaunchTarget(server)])),
+    targets: new Map(Object.entries(servers).map(([name, server]) => [name, mcpLaunchTarget(server, native.bindings?.get(name))])),
     passed: new Set(passed),
     blocked: new Set(native.blocked),
     disabled: new Set(native.disabled),

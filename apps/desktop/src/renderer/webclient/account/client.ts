@@ -10,7 +10,8 @@ import {
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "../../../../../account-directory/src/latestReleasesContract";
 import { ACCOUNT_DELETE_PATH } from "../../../../../account-directory/src/clientMinimumContract";
 import { parseLatestReleasesPayload } from "../../../shared/latestByTrack";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 // Loaded on the first read, so the signed-out page does not pay for it.
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata } from "../../../shared/accountProject";
@@ -2007,7 +2008,13 @@ export class BrowserAccountClient {
       return { ok: true, machineKey };
     } catch (cause) {
       if (isAbortError(cause) || controller.signal.aborted) {
-        throw new Error(REMOVAL_TIMEOUT_MESSAGE);
+        const timeout = new Error(REMOVAL_TIMEOUT_MESSAGE);
+        if (controller.signal.aborted) {
+          reportPersistenceFailure("web_machine_remove", "timeout");
+          // The cloud box action must respect the same reporting budget.
+          markReportedToSentry(timeout);
+        }
+        throw timeout;
       }
       throw cause;
     } finally {

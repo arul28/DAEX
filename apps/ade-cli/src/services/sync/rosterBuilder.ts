@@ -11,6 +11,7 @@ import { parseSessionWorkGroupJson } from "../../../../desktop/src/shared/workGr
 import { parseSessionLeadConfigJson } from "../../../../desktop/src/shared/lead";
 import { normalizeSessionActivityReport } from "../../../../desktop/src/shared/sessionActivity";
 import {
+  backgroundWorkFromSummary,
   isPersistedTurnFailureCurrent,
   isSessionSnoozed,
   lanePrWaitingReason,
@@ -26,6 +27,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AgentChatSpawnKind } from "../../../../desktop/src/shared/types/chat";
 import type { SessionActivePrWatch } from "../../../../desktop/src/shared/prWatch";
 import type { SessionToolUse } from "../../../../desktop/src/shared/sessionToolUse";
+import { spawnTakeoverMark } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   isTrackedAgentCliToolType,
   type TerminalRuntimeState,
@@ -104,6 +106,8 @@ export type RosterLiveSession = {
    * so a chat whose subagents are still working is not reported as idle.
    */
   activeBackgroundTaskCount?: number | null;
+  backgroundWork?: SyncRosterChat["backgroundWork"];
+  backgroundWorkSince?: string | null;
   /** The chat's next scheduled wake, if one is parked. */
   nextWakeAt?: string | null;
   /** Live Jev coordinator verdict when waiting on own launched work. */
@@ -115,6 +119,7 @@ export type RosterLiveSession = {
   turnOpenWorkCount?: number | null;
   /** The chat's live PR watches: it reads running between wakes, like the Work row. */
   activePrWatch?: SessionActivePrWatch | null;
+  usageLimitResume?: SyncRosterChat["usageLimitResume"] | null;
   /**
    * Set on CTO/identity chats. Identity sessions are deliberately omitted from
    * the normal project roster, but this marker remains available as a
@@ -125,6 +130,7 @@ export type RosterLiveSession = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   launchedBySessionId?: string | null;
+  reportingTakenOver?: boolean;
   /** Inline chatLogV2 freshness so the roster skips per-row `getChatLogState` calls. */
   chatLogState?: AgentChatLogState | null;
   /** True when the live service already resolved every sidecar field for this row. */
@@ -404,7 +410,13 @@ function desktopVisibleRosterRows(rows: TerminalSessionRow[], visibleLaneIds: Se
     // roster entry whether it is live or ended — the hub must list every CLI
     // session, not just agent chats.
     return true;
-  });
+  }).map((row) => (
+    // A Lead is never settled or snoozed. Its own computer clears an older row
+    // at startup (`reopenSettledLeads`); one it has not opened yet still says so.
+    row.lead_json && (row.settled_at || row.snoozed_until) && parseSessionLeadConfigJson(row.lead_json)
+      ? { ...row, settled_at: null, snoozed_until: null, snoozed_at: null }
+      : row
+  ));
 }
 
 /** A project with nothing to show; a fresh object each call. */
@@ -863,6 +875,7 @@ type Sidecar = {
   spawnKind?: AgentChatSpawnKind | null;
   orchestrationParentSessionId?: string | null;
   launchedBySessionId?: string | null;
+  reportingTakenOver?: boolean;
 };
 
 function rosterSpawnKind(value: unknown): AgentChatSpawnKind | null {
@@ -1092,6 +1105,12 @@ function parseChatSidecar(filePath: string): Sidecar | null {
       spawnKind: rosterSpawnKind(parsed.spawnKind),
       orchestrationParentSessionId: rosterParentId(parsed.orchestrationParentSessionId),
       launchedBySessionId: rosterParentId(parsed.launchedBySessionId),
+      ...spawnTakeoverMark({
+        spawnKind: rosterSpawnKind(parsed.spawnKind),
+        reportingTakenOver: typeof parsed.reportingTakenOver === "boolean" ? parsed.reportingTakenOver : null,
+        subagentTakeoverPromptShownAt: trimmedNonEmptyString(parsed.subagentTakeoverPromptShownAt),
+        takeoverUnknown: parsed.takeoverUnknown === true,
+      }),
     };
   } catch {
     return null;
@@ -1569,6 +1588,10 @@ async function buildRosterProject(
       ?? sidecar?.launchedBySessionId
       ?? cliLineage?.launchedBySessionId
       ?? null;
+    // A tracked CLI peer has no takeover of its own (`sessionService`).
+    const reportingTakenOver = spawnKind === "peer"
+      ? live?.reportingTakenOver ?? sidecar?.reportingTakenOver ?? (cliLineage ? false : undefined)
+      : undefined;
     const startedAt = trimmedNonEmptyString(row.started_at) ?? trimmedNonEmptyString(live?.startedAt) ?? null;
     const awaitingOwnWorkAt = status === "idle"
       ? trimmedNonEmptyString(live?.awaitingOwnWorkAt)
@@ -1576,6 +1599,9 @@ async function buildRosterProject(
     const turnOpenWorkCount = status === "running" && liveTurnRunning
       ? nonNegativeInteger(live?.turnOpenWorkCount)
       : null;
+    // The roster's running bit alone cannot distinguish a watch from a turn.
+    const restingPrWatch = status === "running" && !liveTurnRunning ? live?.activePrWatch : null;
+    const limit = (restingPrWatch || (status === "failed" && live?.activePrWatch)) ? live?.usageLimitResume : null;
     const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     const lead = parseSessionLeadConfigJson(row.lead_json);
     chats.push(withoutNullFields({
@@ -1585,6 +1611,7 @@ async function buildRosterProject(
       ...(spawnKind ? { spawnKind } : {}),
       ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
       ...(launchedBySessionId ? { launchedBySessionId } : {}),
+      ...(reportingTakenOver === undefined ? {} : { reportingTakenOver }),
       title: row.title,
       provider: live?.provider ?? sidecar?.provider ?? null,
       model: live?.model ?? sidecar?.model ?? null,
@@ -1619,6 +1646,15 @@ async function buildRosterProject(
       ...(live?.currentTurnStartedAt ? { currentTurnStartedAt: live.currentTurnStartedAt } : {}),
       // Sent even when 0: 0 is what enables 5m silent-turn stall detection.
       ...(turnOpenWorkCount !== null ? { turnOpenWorkCount } : {}),
+      ...(restingPrWatch && live ? {
+        restingPrWatch,
+        backgroundWork: backgroundWorkFromSummary(live) ?? undefined,
+        backgroundWorkSince: live.backgroundWorkSince ?? undefined,
+      } : {}),
+      ...(limit ? { usageLimitResume: {
+        state: limit.state, provider: limit.provider, fireAt: limit.fireAt, resetAt: limit.resetAt,
+        attempts: limit.attempts, updatedAt: limit.updatedAt,
+      } } : {}),
       ...(chatLog
         ? { maxSequence: chatLog.maxSequence, historyGeneration: chatLog.historyGeneration }
         : {}),

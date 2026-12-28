@@ -23,6 +23,8 @@
  *   repositories keep matching without losing scope.
  */
 
+export const MAX_MACHINES_IN_LIST = 64;
+export const MAX_PROJECTS_IN_LIST = 128;
 export const DAEX_CLOUD_WHERE_KEY = "__ade_cloud__" as const;
 
 /**
@@ -75,10 +77,12 @@ export function normalizeWhereScope(raw: unknown): WhereScope {
     : [...new Set(
         obj.machines
           .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
-          .map((m) => m.trim())
-          .slice(0, 64),
+          .map((m) => m.trim()),
       )];
-  return { mode, machines };
+  // An incomplete exclusion list could grant access to a computer the user
+  // explicitly removed. Treat an oversized exclusion as unavailable.
+  if (mode === "except" && machines.length > MAX_MACHINES_IN_LIST) return { mode: "only", machines: [] };
+  return { mode, machines: machines.slice(0, MAX_MACHINES_IN_LIST) };
 }
 
 /**
@@ -135,13 +139,15 @@ export function normalizeProjectsScope(raw: unknown): ProjectsScope {
         obj.projects
           .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
           .map((p) => normalizeProjectScopeKey(p))
-          .filter(Boolean)
-          .slice(0, 128),
+          .filter(Boolean),
       )];
+  if (mode === "except" && projects.length > MAX_PROJECTS_IN_LIST) {
+    return { mode: "only", projects: [], personalChats: false };
+  }
   const personalChats = typeof obj.personalChats === "boolean"
     ? obj.personalChats
     : mode !== "only";
-  return { mode, projects, personalChats };
+  return { mode, projects: projects.slice(0, MAX_PROJECTS_IN_LIST), personalChats };
 }
 
 /** Default `personalChats` flag for a projects mode when omitted. */

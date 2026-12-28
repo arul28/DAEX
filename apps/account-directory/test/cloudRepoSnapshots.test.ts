@@ -68,6 +68,7 @@ type FakeA37State = {
   nextId: number;
   failTemplateCreateOnce?: string;
   failDeleteInstanceId?: string;
+  failDeleteStatus?: number;
   timeoutCreateOnce524?: boolean;
   timeoutForkOnceAndCreateStatus?: "provisioning" | "running";
   failAllForks?: boolean;
@@ -157,7 +158,7 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       }
       if (method === "DELETE" && !sub) {
         if (state.failDeleteInstanceId && state.failDeleteInstanceId === id) {
-          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, 500);
+          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, state.failDeleteStatus ?? 500);
         }
         state.deletedInstances.push(id);
         state.instances.delete(id);
@@ -1479,7 +1480,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
     // 4. Failed launch retry preserves snapshot_info_json if delete fails, and clears it once released.
     h.exec("update cloud_launches set state = 'failed', error = 'setup failed' where launch_id = ?", warmLaunchId);
-    h.state.failDeleteInstanceId = warmInstId;
+    Object.assign(h.state, { failDeleteInstanceId: warmInstId, failDeleteStatus: 400 });
     const retryDeleteFailed = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody(warmLaunchId, { retry: true }));
     expect(retryDeleteFailed.status).toBe(503);
     expect(h.rows("select state, snapshot_info_json from cloud_launches where launch_id = ?", warmLaunchId)[0]).toEqual({

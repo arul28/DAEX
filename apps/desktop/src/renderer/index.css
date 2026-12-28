@@ -4297,6 +4297,19 @@ button, [role="button"] {
      Chromium redraw the whole window for every change. */
 }
 
+/* As rows pass a stationary pointer, toggling backdrop blur on these controls
+   switches Chromium on macOS between tiled scrolling and whole-window redraws.
+   Keep the text behind them covered without changing how the pane composites. */
+:root[data-ade-platform="darwin"] .ade-chat-timeline-pane .ade-chat-user-actions {
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--chat-accent) 45%, black);
+}
+:root[data-ade-platform="darwin"] .ade-chat-timeline-pane .ade-chat-copy-button {
+  backdrop-filter: none;
+  --chat-copy-button-bg: var(--chat-code-bg, var(--color-surface-recessed));
+  --chat-copy-button-hover-bg: color-mix(in srgb, var(--chat-copy-button-bg) 92%, currentColor);
+}
+
 /* Code block copy button — theme-aware hover */
 .ade-chat-copy-button:hover {
   border-color: var(--chat-copy-button-hover-border) !important;
