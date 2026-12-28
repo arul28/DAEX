@@ -88,7 +88,7 @@ export async function readCliLaunchSignIn(
         const { codexCustomProviderRouteConfigured } = await import("../ai/codexCustomProviderRoute");
         if (await codexCustomProviderRouteConfigured(env)) return "signed-in";
         const status = await import("../ai/providerConnectionStatus");
-        const login = await status.probeSavedCodexLogin(env);
+        const login = await status.probeSavedCodexLogin(env, { treatUnavailableAsAbsent: true });
         if (login === "unreadable") return "unknown";
         return login === "present" ? "signed-in" : "signed-out";
       }

@@ -317,30 +317,40 @@ describe("per-account credential reads", () => {
       codexExitCode = 44;
       await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("present");
 
-      // In auto mode with absent auth.json, unavailable keyring tool (headless Linux ENOENT)
-      // resolves to signed-out/absent, while a locked/failed keyring stays unreadable/unknown.
+      // In auto mode with absent auth.json, unavailable keyring tool (headless Linux ENOENT):
+      // default probe stays "unreadable" (so destructive callers never assume absence), while
+      // passive status checks ({ treatUnavailableAsAbsent: true }, cliSignInGate, buildProviderConnections)
+      // resolve to absent/signed-out. A locked/failed keyring stays unreadable/unknown for all callers.
       fs.unlinkSync(path.join(codexHome, "auth.json"));
       setPlatform("linux");
       mockState.spawn.mockImplementation(() => fakeErrorChild("ENOENT"));
       await expect(probeCodexKeyringLoginStatus(codexHome, { platform: "linux", fresh: true })).resolves.toBe("unavailable");
-      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("absent");
+      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("unreadable");
+      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true, treatUnavailableAsAbsent: true })).resolves.toBe("absent");
+      await expect(readCliLaunchSignIn("codex", { CODEX_HOME: codexHome })).resolves.toBe("signed-out");
       const unavailableAutoConn = await buildProviderConnections([]);
       expect(unavailableAutoConn.codex.authAvailable).toBe(false);
       expect(unavailableAutoConn.codex.signInState).toBe("signed-out");
 
       mockState.spawn.mockImplementation(() => fakeSecurityChild("", 2));
       await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("unreadable");
+      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true, treatUnavailableAsAbsent: true })).resolves.toBe("unreadable");
       const lockedAutoConn = await buildProviderConnections([]);
       expect(lockedAutoConn.codex.authAvailable).toBe(false);
       expect(lockedAutoConn.codex.signInState).toBe("unknown");
 
-      // Custom/local config.toml provider routes satisfy CLI sign-in gate and provider connections without OpenAI auth.
+      // Custom/local config.toml provider routes satisfy CLI sign-in gate and provider connections
+      // without OpenAI auth, even when `codex login status` reports verified unauthenticated.
       setPlatform("darwin");
       mockState.spawn.mockImplementation(() => fakeSecurityChild("", 44));
       fs.writeFileSync(path.join(codexHome, "config.toml"), 'model_provider = "ollama"\n');
       await expect(readCliLaunchSignIn("codex", { CODEX_HOME: codexHome })).resolves.toBe("signed-in");
-      const ollamaConn = await buildProviderConnections([]);
+      const ollamaConn = await buildProviderConnections([
+        { cli: "codex", installed: true, path: "/bin/codex", authenticated: false, verified: true },
+      ]);
       expect(ollamaConn.codex.authAvailable).toBe(true);
+      expect(ollamaConn.codex.runtimeAvailable).toBe(true);
+      expect(ollamaConn.codex.blocker).toBeNull();
       expect(ollamaConn.codex.signInState).toBe("signed-in");
 
       fs.writeFileSync(
@@ -437,6 +447,39 @@ describe("per-account credential reads", () => {
         authenticated: true,
         authMethod: "api-key",
       });
+
+      // With CODEX_HOME unset and context.env.HOME differing from process.env.HOME,
+      // DEFAULT_AUTH.codex reads auth.json from the context-resolved home rather than process.env.CODEX_HOME.
+      const altUserHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-alt-home-"));
+      try {
+        vi.stubEnv("CODEX_HOME", home1); // has stale auth.json, must not leak into altUserHome
+        const altCodexDir = path.join(altUserHome, ".codex");
+        fs.mkdirSync(altCodexDir, { recursive: true });
+        const altCtx = {
+          env: { HOME: altUserHome },
+          platform: "darwin" as const,
+          arch: "arm64" as const,
+          now: () => Date.now(),
+          fs: { statSync: fs.statSync, existsSync: fs.existsSync },
+          spawn: mockState.spawn as never,
+          terminateTree: vi.fn(),
+          findOnPath: () => null,
+          readTextFile: (target: string) => {
+            try { return fs.readFileSync(target, "utf8"); } catch { return null; }
+          },
+        };
+        await expect(DEFAULT_AUTH.codex(altCtx, notInstalled)).resolves.toEqual({
+          authenticated: false,
+          authMethod: null,
+        });
+        fs.writeFileSync(path.join(altCodexDir, "auth.json"), JSON.stringify({ tokens: { access_token: "alt-tok" } }));
+        await expect(DEFAULT_AUTH.codex(altCtx, notInstalled)).resolves.toEqual({
+          authenticated: true,
+          authMethod: "oauth",
+        });
+      } finally {
+        fs.rmSync(altUserHome, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(home1, { recursive: true, force: true });
       fs.rmSync(home2, { recursive: true, force: true });

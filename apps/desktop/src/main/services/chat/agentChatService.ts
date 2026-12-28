@@ -17532,7 +17532,7 @@ export function createAgentChatService(args: {
     const trimmedInstance = instanceId?.trim();
     const target = trimmedInstance ? store.get(trimmedInstance) : store.getDefault("codex");
     if (!target || target.provider !== "codex" || (trimmedInstance && target.id !== trimmedInstance)) return null;
-    if (trimmedInstance && target.id !== defaultProviderInstanceId("codex")) return null;
+    if (target.id !== defaultProviderInstanceId("codex")) return null;
     let savedKey: ReturnType<typeof getApiCredentialSummary>;
     try {
       savedKey = getApiCredentialSummary("openai", DEFAULT_API_CREDENTIAL_ID);

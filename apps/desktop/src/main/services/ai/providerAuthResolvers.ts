@@ -175,7 +175,7 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
     }
 
     try {
-      if (await readCodexCredentials(context.env.CODEX_HOME)) {
+      if (await readCodexCredentials(home)) {
         return { authenticated: true, authMethod: "oauth" };
       }
     } catch {

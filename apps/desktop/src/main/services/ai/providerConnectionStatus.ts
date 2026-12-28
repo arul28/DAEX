@@ -207,7 +207,7 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
 /** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
 export async function probeSavedCodexLogin(
   env: NodeJS.ProcessEnv,
-  options: { fresh?: boolean } = {},
+  options: { fresh?: boolean; treatUnavailableAsAbsent?: boolean } = {},
 ): Promise<"present" | "absent" | "unreadable"> {
   const home = codexConfigHome({ env });
   const store = codexCredentialsStore(home);
@@ -220,10 +220,13 @@ export async function probeSavedCodexLogin(
     const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
     if (keyring === "present") return "present";
     if (await codexAuthFilePresent(env)) return "present";
-    // When the OS keyring tool is unavailable (e.g. headless Linux without
-    // secret-tool), Codex falls back to file storage; absent auth.json means
-    // signed out. A locked/denied/timed-out keyring stays unreadable.
-    return keyring === "unavailable" ? "absent" : keyring;
+    // Only passive status checks opt in to treating an unavailable keyring
+    // tool (e.g. headless Linux without secret-tool) as absent; destructive
+    // or verification callers keep `"unreadable"` so they never overwrite or
+    // revoke an unverified keyring login.
+    return keyring === "unavailable"
+      ? (options.treatUnavailableAsAbsent ? "absent" : "unreadable")
+      : keyring;
   }
   return (await codexAuthFilePresent(env)) ? "present" : "absent";
 }
@@ -344,7 +347,11 @@ export async function buildProviderConnections(
     // It reads the machine's own login, so a removed one tells nothing either way.
     const ignoreOwnLogin = ignoreBaseLogin(provider);
     const cliAuthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.authenticated && cli.verified);
-    const cliExplicitlyUnauthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.verified && !cli.authenticated);
+    // `codex login status` prints "Not logged in" even when config.toml routes
+    // to a working local/custom non-OpenAI provider (ollama, lmstudio, etc.).
+    const cliExplicitlyUnauthenticated = !ignoreOwnLogin
+      && !(provider === "codex" && codexCustomRoute)
+      && Boolean(cli?.installed && cli.verified && !cli.authenticated);
     const localCredsDetected = Boolean(localCreds);
     const authAvailable = Boolean(localCreds || cliAuthenticated || otherEvidence);
     // Local credential artifacts are only a fallback signal. If the CLI itself
