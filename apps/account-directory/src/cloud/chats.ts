@@ -1,3 +1,4 @@
+import * as Sentry from "@sentry/cloudflare";
 import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
@@ -246,6 +247,59 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
   };
 }
 
+const PART_WRITE = "chat_part_put";
+
+// The SDK finishes R2 spans before put() rejects, and ends the HTTP span before it
+// captures the throw. Redact at the source, including the head() on a replay.
+function protectPartTrace(request: Request): (() => void) | undefined {
+  try {
+    const scope = Sentry.getIsolationScope();
+    const client = scope.getClient();
+    if (!client || scope.getScopeData().sdkProcessingMetadata.normalizedRequest?.url !== request.url) return;
+    scope.setSDKProcessingMetadata({ normalizedRequest: { url: "/cloud/chats/:machine/:chat/parts/:seq" } });
+    const active = Sentry.getActiveSpan();
+    if (!active) return;
+    const root = Sentry.getRootSpan(active);
+    Sentry.updateSpanName(root, PART_WRITE);
+    root.setAttributes({ "url.full": undefined, "url.path": undefined, "url.query": undefined, "url.fragment": undefined });
+    if (!root.isRecording()) return;
+    return client.on("spanStart", span => {
+      try {
+        if (Sentry.getRootSpan(span) === root) {
+          // A conflicting create can also list this chat's prefix to clean up its unpublished parts.
+          span.setAttributes({ "cloudflare.r2.request.key": undefined, "cloudflare.r2.request.prefix": undefined });
+        }
+      } catch { /* Tracing must never change an R2 call. */ }
+    });
+  } catch {
+    // A broken SDK must not prevent a write.
+    return;
+  }
+}
+
+// Only the SDK's original unhandled exception should report this failure.
+function partWriteFailed(error: unknown, stage: "create" | "append" | "replace"): void {
+  try {
+    const scope = Sentry.getIsolationScope();
+    if (!scope.getClient() || error == null) return;
+    const code = error instanceof Error && error.message.endsWith("(10043)") ? "service_unavailable" : "unknown";
+    const active = Sentry.getActiveSpan();
+    const spanId = active && Sentry.getRootSpan(active).spanContext().spanId;
+    scope.addEventProcessor((event, hint) => {
+      const transaction = event.type === "transaction" && spanId && event.contexts?.trace?.span_id === spanId;
+      if (!transaction && hint.originalException !== error) return event;
+      hint.attachments = [];
+      delete event.request;
+      delete event.breadcrumbs;
+      if (event.transaction) event.transaction = PART_WRITE;
+      if (!transaction) event.tags = { ...event.tags, component: "r2", operation: PART_WRITE, stage, failure_code: code };
+      return event;
+    });
+  } catch {
+    // Never mask the storage error.
+  }
+}
+
 /**
  * `PUT /cloud/chats/:machine/:chat/parts/:seq`, from the computer. Parts append
  * by sequence, and every path through here can be replayed:
@@ -334,7 +388,14 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // clears the record: a save that dies in between leaves parts the tick finds.
   const newPrefix = existing ? null : { key: prefix, exact: false };
   if (newPrefix) await sweepStatement(env, userId, newPrefix, now).run();
-  if (sealed) await bucket.put(key, sealed, { customMetadata: { digest } });
+  if (sealed) {
+    try {
+      await bucket.put(key, sealed, { customMetadata: { digest } });
+    } catch (error) {
+      partWriteFailed(error, !existing ? "create" : seq === lastSeq ? "replace" : "append");
+      throw error;
+    }
+  }
 
   const row: CloudChatRow = {
     machineKey,
@@ -1505,7 +1566,12 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
-    return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);
+    const release = protectPartTrace(request);
+    try {
+      return await handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);
+    } finally {
+      try { release?.(); } catch { /* Preserve the response or original error. */ }
+    }
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "proof" && fourth && CLOUD_CHAT_PROOF_ID.test(fourth)) {
     if (request.method === "PUT") return handlePutProof(request, env, userId, machineKey, second, fourth, now);
