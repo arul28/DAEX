@@ -461,7 +461,6 @@ jobs:
             for asset in "${existing_assets[@]}"; do
               gh release delete-asset "$TAG_NAME" "$asset" --repo "$GH_REPO" --yes
             done
-            gh release upload "$TAG_NAME" "${files[@]}" --repo "$GH_REPO" --clobber
           else
             # A draft does not create its tag; GitHub makes it on publish. The
             # target checks below read the tag, and a tag made only at publish
@@ -488,8 +487,79 @@ jobs:
               create_args+=(--generate-notes)
             fi
             create_args+=(--notes-file "$RUNNER_TEMP/release-notes.md")
-            gh release create "$TAG_NAME" "${files[@]}" "${create_args[@]}"
+            gh release create "$TAG_NAME" "${create_args[@]}"
           fi
+
+          # Upload assets concurrently (largest first) instead of serially via
+          # `gh release create`/`upload`, with per-file retries on transient
+          # GitHub upload errors. The strict inventory diff below still gates
+          # publication.
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { spawn } = require("node:child_process");
+            const tag = process.env.TAG_NAME;
+            const repo = process.env.GH_REPO;
+            const concurrency = 6;
+            const maxAttempts = 3;
+            const files = process.argv.slice(1).map((file) => ({
+              file,
+              name: path.basename(file),
+              size: fs.statSync(file).size,
+            })).sort((a, b) => b.size - a.size);
+
+            function runUpload(file) {
+              return new Promise((resolve) => {
+                const child = spawn("gh", ["release", "upload", tag, file, "--repo", repo, "--clobber"], {
+                  stdio: ["ignore", "ignore", "pipe"],
+                });
+                let stderr = "";
+                child.stderr.on("data", (chunk) => { stderr += chunk; });
+                child.on("error", (err) => resolve({ code: 1, stderr: err.message }));
+                child.on("close", (code) => resolve({ code: code ?? 1, stderr }));
+              });
+            }
+
+            async function uploadWithRetry(entry) {
+              for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+                const start = Date.now();
+                const res = await runUpload(entry.file);
+                if (res.code === 0) {
+                  const sec = ((Date.now() - start) / 1000).toFixed(1);
+                  const mb = (entry.size / (1024 * 1024)).toFixed(1);
+                  console.log(`Uploaded ${entry.name} (${mb} MB) in ${sec}s`);
+                  return;
+                }
+                const detail = res.stderr.trim().replace(/\s+/g, " ").slice(0, 300);
+                if (attempt < maxAttempts) {
+                  console.log(`::warning::Upload of ${entry.name} failed (attempt ${attempt}/${maxAttempts}): ${detail}; retrying...`);
+                  await new Promise((r) => setTimeout(r, attempt * 3000));
+                } else {
+                  throw new Error(`Failed to upload ${entry.name} after ${maxAttempts} attempts: ${detail}`);
+                }
+              }
+            }
+
+            (async () => {
+              let cursor = 0;
+              const failures = [];
+              const workers = Array.from({ length: Math.min(concurrency, files.length) }, async () => {
+                while (cursor < files.length) {
+                  const entry = files[cursor++];
+                  try {
+                    await uploadWithRetry(entry);
+                  } catch (err) {
+                    failures.push(err instanceof Error ? err.message : String(err));
+                  }
+                }
+              });
+              await Promise.all(workers);
+              if (failures.length > 0) {
+                for (const msg of failures) console.error(`::error::${msg}`);
+                process.exit(1);
+              }
+            })();
+          ' "${files[@]}"
 
           approved_target="$(git rev-parse HEAD | tr '[:upper:]' '[:lower:]')"
           final_tag_target="$(gh api "repos/$GH_REPO/commits/$TAG_NAME" --jq '.sha' | tr '[:upper:]' '[:lower:]')"

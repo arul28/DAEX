@@ -672,7 +672,12 @@ test("every platform packages the JS built once and proves the app holds the sig
   // Last look at the exact bytes that get signed, after the last step that writes them.
   assert.match(layers, /inject-debug-ids\.mjs[^]*run: cd apps\/desktop && node scripts\/validate-packaged-tree\.mjs[^]*build-signed-layers\.mjs/);
   assert.match(layers, /REQUIRE_SIGNING: \$\{\{ !inputs\.windows_proof && !inputs\.preview \}\}/);
-  assert.match(layers, /--dist shared/);
+  assert.match(layers, /ade-js-sourcemaps-/);
+  assert.doesNotMatch(layers, /sentry-release\.mjs upload|upload-sourcemaps\.mjs/, "build-js-layers stays off the sourcemap upload path");
+  const sourcemaps = job("upload-js-sourcemaps");
+  assert.match(sourcemaps, /build-js-layers/, "upload-js-sourcemaps waits for the one JS build");
+  assert.match(sourcemaps, /--dist shared/);
+  assert.match(sourcemaps, /upload-sourcemaps\.mjs/);
   for (const name of ["build-mac-release", "build-linux-release", "build-win-release"]) {
     const body = job(name);
     assert.match(body, /build-js-layers/, `${name} waits for the one JS build`);
