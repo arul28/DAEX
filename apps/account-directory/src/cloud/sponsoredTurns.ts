@@ -10,8 +10,15 @@ import { reportCloudFailure } from "./store";
 // ask reaches it first (`markTurnShown`), so a reply sent from the desktop and
 // read on the phone shows the desktop's card there, never a second one.
 
-/** How long a reply's answer is kept. */
+/** How long a reply's answer is kept (shown cards, hidden marks, no-fill dedup, feedback). */
 export const TURN_TTL_MS = 24 * 60 * 60_000;
+/**
+ * Gravity rejects impressions on ads older than one hour. Any saved card that
+ * has never been shown on screen (`shown_by === ""`) expires after 55 minutes
+ * (5-minute margin for delivery and render) so the next open fetches a fresh ad
+ * instead of displaying one whose impression would be rejected.
+ */
+export const UNSHOWN_AD_TTL_MS = 55 * 60_000;
 
 /** A reply's ask is being answered: the row is claimed, Gravity's answer not in yet. */
 const PENDING_TURN = "pending";
@@ -72,7 +79,7 @@ export const STALE_CLAIM_MS = 15_000;
  */
 export type StoredTurn = {
   answer: CloudSponsoredAdAnswer;
-  state: "answer" | "pending" | "retrying" | "send_no_fill" | "replace_prefetch";
+  state: "answer" | "pending" | "retrying" | "send_no_fill" | "replace_prefetch" | "expired_unshown";
   claimedAt: number;
   prefetched?: boolean;
   prefetchTargets?: PrefetchTargets;
@@ -130,6 +137,11 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     const shownElsewhere = prefetched || isDeferredSend;
     return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
   }
+  // An unshown prefetched ad older than Gravity's 1-hour impression window would have its impression rejected.
+  // Signal `expired_unshown` regardless of format so the caller atomically discards the row and fetches a fresh ad.
+  if (prefetched && row.shown_by === "" && now - row.created_at > UNSHOWN_AD_TTL_MS) {
+    return { answer: noFill, state: "expired_unshown", claimedAt };
+  }
   const rowFormat = (row.format ?? "below_reply") as CloudSponsoredFormat;
   const sameFormat = rowFormat === format;
   const cardCompatible = rowFormat !== "inline" && format !== "inline";
@@ -148,6 +160,12 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     } else if (elsewhere) {
       return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
     }
+  }
+  // Unshown `send` cards (`!prefetched`: turn's single already-counted request and target binding) stay in D1
+  // for dedup/timed-turn/stopped-turn checks, and suppress the stale ad (`no_fill`) without re-asking Gravity.
+  // Checked after the incompatible-placement ownership checks above so non-owning placements keep `shownElsewhere`.
+  if (unshown && now - row.created_at > UNSHOWN_AD_TTL_MS) {
+    return { answer: noFill, state: "answer", claimedAt, ...deferredMeta };
   }
   let ad: CloudSponsoredAd;
   try {
@@ -172,22 +190,26 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
  * still has the verified targets on the owning placement's retry. Bounded by
  * construction: it writes only a kept row, which only a counted request made.
  */
-export async function markTurnShown(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string): Promise<boolean> {
+export async function markTurnShown(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string, now: number): Promise<boolean> {
   const marked = await env.DB.prepare(`
     update cloud_sponsored_turns set shown_by = ?
     where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and hidden_at is null
-      and (shown_by = '' or shown_by = ? or (shown_by is null and placement_id = ?))
-  `).bind(placementId, userId, chatId, turnId, placementId, placementId).run();
+      and ((shown_by = '' and created_at >= ?) or shown_by = ? or (shown_by is null and placement_id = ?))
+  `).bind(placementId, userId, chatId, turnId, now - UNSHOWN_AD_TTL_MS, placementId, placementId).run();
   return (marked.meta?.changes ?? 0) === 1;
 }
 
 /**
  * Claims a reply before Gravity is asked: of two screens asking at once, only
- * the one that wrote the row asks. False when another ask holds it.
+ * the one that wrote the row asks. False when another ask holds it. Clears any
+ * expired unshown card on the same key so a fresh ask (or cover refresh) can
+ * claim it atomically.
  */
 export async function claimTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, format: CloudSponsoredFormat, placementId: string, now: number): Promise<boolean> {
-  const [, claim] = await env.DB.batch([
+  const [, , claim] = await env.DB.batch([
     env.DB.prepare("delete from cloud_sponsored_turns where created_at < ?").bind(now - TURN_TTL_MS),
+    env.DB.prepare(`delete from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null and created_at < ?`)
+      .bind(userId, chatId, turnId, now - UNSHOWN_AD_TTL_MS),
     env.DB.prepare(`
       insert into cloud_sponsored_turns (user_id, chat_id, turn_id, ad_json, reason, created_at, format, placement_id, shown_by) values (?, ?, ?, null, ?, ?, ?, ?, '')
       on conflict (user_id, chat_id, turn_id) do nothing
@@ -289,9 +311,26 @@ export async function releaseIncompatiblePrefetch(env: GravityEnv, userId: strin
 }
 
 /**
+ * Deletes an unshown prefetched/saved ad older than {@link UNSHOWN_AD_TTL_MS}
+ * so the next request can claim the turn and fetch a fresh ad from Gravity.
+ * Scoped to `${IS_PREFETCHED_SQL}` and guarded on `created_at = claimedAt` and
+ * `shown_by = ''` so a concurrent display, newer claim, or `send` row is never
+ * removed.
+ */
+export async function releaseExpiredUnshown(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, now: number): Promise<boolean> {
+  const deleted = await env.DB.prepare(`
+    delete from cloud_sponsored_turns
+    where user_id = ? and chat_id = ? and turn_id = ? and created_at = ?
+      and ad_json is not null and ${IS_PREFETCHED_SQL} and shown_by = '' and hidden_at is null and created_at < ?
+  `).bind(userId, chatId, turnId, claimedAt, now - UNSHOWN_AD_TTL_MS).run();
+  return (deleted.meta?.changes ?? 0) === 1;
+}
+
+/**
  * Finds the newest unshown stored card for `chatId` (from a prior `send` or
- * `prefetch:latest`) so an unread-chat background warm-up never asks Gravity
- * twice for a chat that already has a ready card waiting in D1.
+ * `prefetch:latest`) that is still within Gravity's impression window
+ * ({@link UNSHOWN_AD_TTL_MS}) so an unread-chat background warm-up never asks
+ * Gravity twice for a chat that already has a fresh ready card waiting in D1.
  */
 export async function readLatestUnshownTurn(
   env: GravityEnv,
@@ -309,7 +348,7 @@ export async function readLatestUnshownTurn(
       and substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}'
       and substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}'
     order by created_at desc limit 1
-  `).bind(userId, chatId, now - TURN_TTL_MS, format, format).first<{ turn_id: string; ad_json: string; placement_id: string | null; format: string | null }>();
+  `).bind(userId, chatId, now - UNSHOWN_AD_TTL_MS, format, format).first<{ turn_id: string; ad_json: string; placement_id: string | null; format: string | null }>();
   if (!row) return null;
   let ad: CloudSponsoredAd;
   try {
@@ -344,8 +383,8 @@ export async function claimPrefetchedLatest(
 ): Promise<StoredTurn | null> {
   if (turnId === PREFETCH_LATEST_TURN_ID) return null;
   const formatMatchSql = "(coalesce(format, 'below_reply') = ? or (? <> 'inline' and coalesce(format, 'below_reply') <> 'inline'))";
-  // Never promote an older reply's `prefetch:latest` onto a newer reply whose send happened after `prefetch:latest` was created.
-  const minCreatedAt = Math.max(now - TURN_TTL_MS, sendAt ?? 0);
+  // Never promote an expired unshown card (Gravity rejects impressions past 1h) or an older reply's `prefetch:latest` onto a newer reply whose send happened after `prefetch:latest` was created.
+  const minCreatedAt = Math.max(now - UNSHOWN_AD_TTL_MS, sendAt ?? 0);
   const notOlderThanAskSql = "not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply' and at > cloud_sponsored_turns.created_at)";
   const askTurnId = `ask:${turnId}`;
   const promoteStmt = env.DB.prepare(`

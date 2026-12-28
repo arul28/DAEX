@@ -29,7 +29,7 @@ import {
 } from "./contract";
 import { readClerkUser } from "./email";
 import { FAVICON_TIMEOUT_MS, adOfGravity, gravityConsentFor, gravityUserTags, inlineFavicon, modelUsageOf, pickOfIndex, type GravityUserTags } from "./gravityAd";
-import { IS_PREFETCHED_SQL, PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
+import { IS_PREFETCHED_SQL, PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseExpiredUnshown, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
 import { CARD_RETRY_MS, handleRoutedAd, handleSidebarAd, twice, writeCardProof, type BackgroundCardDeps } from "./gravityCards";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString, tooManyRequests } from "./http";
 import { utcDay } from "./plans";
@@ -1474,11 +1474,18 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   let stored = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
   // A request for this reply still out (the send's ask, or another screen's): its answer, once in.
   if (!atSend && stored && (stored.state === "pending" || stored.state === "retrying")) stored = await whenAnswered();
+  // An unshown prefetched/saved ad older than Gravity's 1-hour impression window: discard it so this
+  // request can promote a fresh prefetched card or ask Gravity for a new ad instead of showing
+  // one whose impression would be rejected. If a concurrent open won the release, coalesce via whenAnswered().
+  if (stored?.state === "expired_unshown") {
+    if (await releaseExpiredUnshown(env, userId, chatId, storedTurnId, stored.claimedAt, now)) stored = null;
+    else stored = atSend ? await readTurn(env, userId, chatId, storedTurnId, placementId, format, now) : await whenAnswered();
+  }
   // An unshown prefetched row in an incompatible format (`inline` vs card): atomically discard it on a
   // visible open so this surface can fetch a card for its own format instead of caching a terminal `no_fill`.
   if (!atSend && !isPrefetch && stored?.state === "replace_prefetch") {
     if (await releaseIncompatiblePrefetch(env, userId, chatId, turnId, stored.claimedAt)) stored = null;
-    else stored = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
+    else stored = await whenAnswered();
   }
   // Visible reply open: if an unread-chat background warm-up (`prefetch:latest`) already fetched a card for
   // this chat before the transcript was opened, promote it atomically onto `turnId` (including over a send's
@@ -1552,7 +1559,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const drawn = async (answer: CloudSponsoredAdAnswer): Promise<Response> => {
     if ((atSend && !displayNow) || isPrefetch || !answer.ad) return json(answer);
     try {
-      if (!(await markTurnShown(env, userId, chatId, turnId, placementId))) return none("no_fill");
+      if (!(await markTurnShown(env, userId, chatId, turnId, placementId, now))) return none("no_fill");
     } catch (error) {
       reportCloudFailure("cloud.sponsored.shown_failed", { message: error instanceof Error ? error.message : "unknown" });
       return none("unavailable");
@@ -1567,7 +1574,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    * turn's last: no card, kept by the app, never a third request.
    */
   const keptOf = async (found: StoredTurn | null) => {
-    if (!found || found.state === "pending" || (found.state === "retrying" && Date.now() - found.claimedAt <= STALE_CLAIM_MS)) return none("unavailable");
+    if (!found || found.state === "pending" || found.state === "expired_unshown" || (found.state === "retrying" && Date.now() - found.claimedAt <= STALE_CLAIM_MS)) return none("unavailable");
     if (found.state === "replace_prefetch") return none("no_fill");
     // A restored `send_no_fill` on a visible request is retryable on the next look, never terminal `no_fill`.
     if (!atSend && !isPrefetch && found.state === "send_no_fill") return none("unavailable");
@@ -1579,7 +1586,14 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       if (!found.answer.ad.test && outsideCountryList(env, who.country)) return none("country");
       if (atSend || isPrefetch) return drawn(found.answer);
       try {
-        if (!(await markTurnShown(env, userId, chatId, turnId, placementId))) return none("no_fill");
+        if (!(await markTurnShown(env, userId, chatId, turnId, placementId, now))) {
+          // If the prefetched row was pruned/released at the 55-minute boundary rather than claimed by another
+          // surface, return retryable `unavailable` so the next look fetches a fresh ad instead of caching `no_fill`.
+          const after = await readTurn(env, userId, chatId, turnId, placementId, format, now);
+          return !after || after.state === "pending" || after.state === "retrying" || after.state === "expired_unshown"
+            ? none("unavailable")
+            : none("no_fill");
+        }
       } catch (error) {
         reportCloudFailure("cloud.sponsored.shown_failed", { message: error instanceof Error ? error.message : "unknown" });
         return none("unavailable");
@@ -1604,10 +1618,13 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       // screen's): its answer, once in. After a send's no card, the reply's end asks once more, as above.
       let claimed = false;
       let found = await whenAnswered();
-      // If a card-format prefetch won the race against a visible inline request, atomically replace it if time remains.
-      if (!atSend && !isPrefetch && found?.state === "replace_prefetch") {
+      // If an unshown card expired or a card-format prefetch won the race against a visible inline request, atomically replace it if time remains.
+      if (found?.state === "expired_unshown" || (!atSend && !isPrefetch && found?.state === "replace_prefetch")) {
         if (late()) return none("unavailable");
-        if (await releaseIncompatiblePrefetch(env, userId, chatId, turnId, found.claimedAt)) {
+        const released = found.state === "expired_unshown"
+          ? await releaseExpiredUnshown(env, userId, chatId, storedTurnId, found.claimedAt, now)
+          : await releaseIncompatiblePrefetch(env, userId, chatId, turnId, found.claimedAt);
+        if (released) {
           firstAt = Date.now();
           if (await claimTurn(env, userId, chatId, storedTurnId, format, placementId, firstAt)) {
             claimed = true;
@@ -1616,7 +1633,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
             found = await whenAnswered();
           }
         } else {
-          found = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
+          found = atSend ? await readTurn(env, userId, chatId, storedTurnId, placementId, format, now) : await whenAnswered();
         }
       }
       // If a competing prefetch released its row after getting no ad (`found == null`), reclaim cleanly if time remains.
