@@ -1252,8 +1252,9 @@ export function noteLiveClaudeRateLimit(instanceId: string | null | undefined, i
     const names = Object.keys(current?.modelBreakdown ?? {}).filter((name) => !/^(sonnet|opus)$/i.test(name));
     const model = type === "seven_day_overage_included" ? (names.length === 1 ? names[0] : null) : type.slice("seven_day_".length);
     if (!current || !model) return false;
-    update = { ...current, readAt: new Date(now).toISOString(), modelBreakdown: { ...current.modelBreakdown, [model]: percentUsed } };
+    update = { ...current, modelBreakdown: { ...current.modelBreakdown, [model]: percentUsed } };
   }
+  if (claudeReads.get(accountId)?.reading.noPlan) claudeReads.delete(accountId);
   liveClaudeWindows.set(accountId, mergeClaudeWindows(previous, [update]));
   accountRateLimits.delete(accountId);
   claudeBackoff.delete(accountId);
@@ -1264,12 +1265,22 @@ export function noteLiveClaudeRateLimit(instanceId: string | null | undefined, i
   return true;
 }
 
-function readClaudeQuota(instance: QuotaInstance, logger: Logger = NOOP_LOGGER): Promise<ClaudeUsageReading | null> {
+/** A synthesized default account on a new machine has no login to lose. */
+function hadClaudeLogin(instance: QuotaInstance, previous: UsageWindow[] = []): boolean {
+  return Boolean(instance.signedIn || instance.account || instance.loginBroken || previous.length);
+}
+
+function readClaudeQuota(
+  instance: QuotaInstance,
+  logger: Logger = NOOP_LOGGER,
+  knownLogin = hadClaudeLogin(instance),
+): Promise<ClaudeUsageReading | null> {
   const id = usageAccountId({ provider: "claude", instanceId: instance.id });
   const pending = claudeInFlight.get(id);
   if (pending) return pending;
   const revision = accountAuthRevision.get(id);
   const liveBefore = liveClaudeWindows.get(id);
+  const startedAt = Date.now();
   const configHome = scopedConfigHome("claude", instance);
   const task = (async () => {
     let result = await probeClaudeSdkUsage(configHome);
@@ -1282,15 +1293,26 @@ function readClaudeQuota(instance: QuotaInstance, logger: Logger = NOOP_LOGGER):
       };
     }
     if (accountAuthRevision.get(id) !== revision) return null;
-    const liveDuring = liveClaudeWindows.get(id) !== liveBefore;
+    const live = liveClaudeWindows.get(id);
+    const liveDuring = live !== liveBefore;
     if (liveDuring && (result.login !== "ok" || result.noPlan)) return null;
-    if (result.login) noteAccountLogin(id, instance.id, result.login);
+    if (result.login === "ok" || (result.login === "signed_out" && knownLogin)) {
+      noteAccountLogin(id, instance.id, result.login);
+    }
     const at = Date.now();
     // One outcome per actual process, regardless of how many polls awaited it.
     noteAccountPollOutcome(id, result, at);
     if (result.login === "ok") {
       claudeBackoff.delete(id);
-      if (!liveDuring) liveClaudeWindows.delete(id);
+      if (live) {
+        // Reconcile each bucket independently. An in-flight five-hour update
+        // must not bring an older weekly reading back over a fresh probe.
+        const remaining = live.filter((update) =>
+          (liveDuring && Date.parse(update.readAt ?? "") >= startedAt)
+          || !result.windows.some((window) => window.windowType === update.windowType));
+        if (!result.noPlan && remaining.length) liveClaudeWindows.set(id, remaining);
+        else liveClaudeWindows.delete(id);
+      }
       result.windows = result.windows.map((window) => ({ ...window, accountId: id, readAt: new Date(at).toISOString() }));
       claudeReads.set(id, { at, reading: result });
     } else {
@@ -1317,14 +1339,22 @@ async function pollClaudeInstance(
     return windows.length ? { windows, extraUsage: null, errors: [] } : null;
   }
   const id = usageAccountId({ provider: "claude", instanceId: instance.id });
+  const previous = context.previousSnapshot?.windows.filter((window) => window.provider === "claude"
+    && (window.accountId ? window.accountId === id : instance.isDefault)) ?? [];
+  const knownLogin = hadClaudeLogin(instance, previous);
   const cached = claudeReads.get(id);
   const now = Date.now();
+  if (cached?.reading.noPlan) {
+    if (context.reason !== "user" && now - cached.at < MAX_POLL_INTERVAL_MS) {
+      return { disposition: "not_signed_in", windows: [], errors: [] };
+    }
+    claudeReads.delete(id);
+  }
   const since = now - (context.pollIntervalMs ?? ACTIVE_POLL_INTERVAL_MS);
-  const freshLive = () => (liveClaudeWindows.get(id) ?? []).filter((window) => (
-    Date.parse(window.readAt ?? "") > since && !(Date.parse(window.resetsAt) <= Date.now())
-  ));
-  const liveResult = (updates: UsageWindow[]): UsageProviderPollResult => {
-    const previous = context.previousSnapshot?.windows.filter((window) => window.accountId === id) ?? [];
+  const isFresh = (window: UsageWindow) =>
+    Date.parse(window.readAt ?? "") > since && !(Date.parse(window.resetsAt) <= Date.now());
+  const freshLive = () => (liveClaudeWindows.get(id) ?? []).filter(isFresh);
+  const liveResult = (updates: UsageWindow[]): FreshUsageProviderPollResult => {
     const reading = claudeReads.get(id)?.reading;
     const windows = mergeClaudeWindows(reading?.windows ?? previous, liveClaudeWindows.get(id) ?? updates);
     const extraUsage = reading?.extraUsage ?? (instance.isDefault
@@ -1335,19 +1365,22 @@ async function pollClaudeInstance(
       extraUsage: overage && extraUsage ? { ...extraUsage, utilization: overage.percentUsed } : extraUsage,
     };
   };
-  const live = freshLive();
-  if (live.length) return liveResult(live);
-  const result = cached && context.reason !== "user" && cached.at > since
-    && !cached.reading.windows.some((window) => Date.parse(window.resetsAt) <= now)
-    ? cached.reading
-    : await measureUsagePhase(logger, { provider: "claude", phase: "get_usage", reason: context.reason },
-      () => readClaudeQuota(instance, logger));
+  if (context.reason !== "user") {
+    // A busy chat may report only one limit forever. Both Smart Balance
+    // windows must have been measured within this account's poll interval.
+    const live = freshLive();
+    const candidate = live.length ? liveResult(live) : cached?.reading;
+    if (candidate?.windows.some((window) => window.windowType === "five_hour" && isFresh(window))
+      && candidate.windows.some((window) => window.windowType === "weekly" && isFresh(window))
+      && candidate.windows.every((window) => Date.parse(window.readAt ?? "") > now - MAX_POLL_INTERVAL_MS
+        && !(Date.parse(window.resetsAt) <= now))) return candidate;
+  }
+  const result = await measureUsagePhase(logger, { provider: "claude", phase: "get_usage", reason: context.reason },
+    () => readClaudeQuota(instance, logger, knownLogin));
   const newer = freshLive();
-  if (newer.length) return liveResult(newer);
+  if (newer.length && (!result || result.login === "ok")) return liveResult(newer);
   if (!result) return { disposition: "preserve_previous", windows: [], errors: [], source: "cli" };
-  if (result.noPlan) return { disposition: "not_signed_in", windows: [], errors: [] };
-  if (result.login === "signed_out" && !instance.signedIn && !instance.account && !instance.loginBroken
-    && !context.previousSnapshot?.windows.some((window) => window.accountId === id)) {
+  if (result.noPlan || (result.login === "signed_out" && !knownLogin)) {
     return { disposition: "not_signed_in", windows: [], errors: [] };
   }
   return result;
@@ -6072,10 +6105,13 @@ export function createUsageTrackingService({
         providerFailureCount.claude = 0;
         providerNextRetryAtMs.claude = 0;
         claudeBackoff.clear();
+        for (const id of accountRateLimits.keys()) {
+          if (id.startsWith("claude:")) accountRateLimits.delete(id);
+        }
         for (const instance of readQuotaInstances("claude")) {
           const id = usageAccountId({ provider: "claude", instanceId: instance.id });
-          const email = claudeReads.get(id)?.reading.accountEmail;
-          if (email && email === instance.account?.email) continue;
+          const reading = claudeReads.get(id)?.reading;
+          if (!reading?.noPlan && reading?.accountEmail && reading.accountEmail === instance.account?.email) continue;
           claudeReads.delete(id);
           liveClaudeWindows.delete(id);
           advanceAuthRevision(id);

@@ -3,7 +3,7 @@ import path from "node:path";
 import type { UsageWindow } from "../../../shared/types";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
-import { stripParentClaudeSessionEnv } from "../../../shared/parentAgentEnv";
+import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../../shared/parentAgentEnv";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
@@ -24,8 +24,9 @@ import { computeResetsInMs } from "./providerQuotaParsers";
 export function claudeUsageEnv(configHome?: string): NodeJS.ProcessEnv {
   const env = userProcessEnv();
   stripParentClaudeSessionEnv(env);
+  stripInheritedProviderHomeEnv(env);
   for (const key of Object.keys(env)) {
-    if (/^(?:CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_(?:OAUTH_TOKEN.*|USE_.*|SESSION_ACCESS_TOKEN)|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))$/i.test(key)) {
+    if (/^(?:CLAUDECODE|CLAUDE_CODE_(?:OAUTH_TOKEN.*|USE_.*|SESSION_ACCESS_TOKEN)|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))$/i.test(key)) {
       delete env[key];
     }
   }

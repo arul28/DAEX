@@ -41,6 +41,7 @@ import { adeProviderUsageHomes } from "./providerUsageHomes";
 import { ingestClaudeStatusLineUsage } from "./claudeStatusLineUsage";
 import { noteLiveClaudeRateLimit, createUsageTrackingService, isAccountRollupFetchResult, recheckSignedOutLogins, reportProviderAccountAuthFailure, reportProviderAccountAuthRestored, _testing } from "./usageTrackingService";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import type { AdeUsageRollup, UsageSnapshot } from "../../../shared/types/usage";
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
@@ -2619,6 +2620,81 @@ describe("per-account quota attribution", () => {
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
+  it("keeps an unused default absent across polls but marks the loss of a previously metered login", async () => {
+    const instance = { ...defaultInstance(), loginBroken: false };
+    const store = getMachineProviderInstanceStore();
+    const setBroken = vi.spyOn(store, "setLoginBroken").mockImplementation((_id, broken) => {
+      instance.loginBroken = broken;
+    });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? [instance] : [] },
+    });
+    try {
+      for (const reason of ["automatic", "user", "user"] as const) {
+        const snapshot = await service.poll({ reason });
+        expect(snapshot.providerStatus?.claude).toBeUndefined();
+        expect(snapshot.accounts?.some((account) => account.login === "signed_out")).toBeFalsy();
+      }
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(3);
+      expect(setBroken).not.toHaveBeenCalled();
+      mockState.probeClaude.mockResolvedValueOnce(reading(50));
+      await service.poll({ reason: "user" });
+      await service.poll({ reason: "user" });
+      expect(setBroken).toHaveBeenLastCalledWith("claude", true);
+    } finally {
+      service.dispose();
+      setBroken.mockRestore();
+    }
+  });
+
+  it("rechecks an unmetered login after 15 minutes or an explicit refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.now();
+      const poll = (reason: UsageProviderPollContext["reason"]) => _testing.pollClaudeUsage(logger, { reason }, [workInstance()]);
+      mockState.probeClaude.mockResolvedValue({ login: "ok", noPlan: true, windows: [], errors: [] });
+      expect((await poll("automatic")).disposition).toBe("not_signed_in");
+      vi.setSystemTime(start + 15 * 60_000 - 1);
+      expect((await poll("remote")).disposition).toBe("not_signed_in");
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(start + 15 * 60_000);
+      await poll("automatic");
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+      mockState.probeClaude.mockResolvedValueOnce({ errorKind: "unavailable", windows: [], errors: ["offline"] });
+      expect((await poll("user")).errorKind).toBe("unavailable");
+      vi.setSystemTime(start + 16 * 60_000);
+      mockState.probeClaude.mockResolvedValueOnce(reading(31));
+      expect((await poll("automatic")).windows[0]?.percentUsed).toBe(31);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops Claude throttles and same-email unmetered results when a login changes", async () => {
+    const accounts = [{ ...defaultInstance(), account: { email: "base@example.com" } }, workInstance()];
+    const limited = { windows: [], errors: ["slow down"], errorKind: "rate_limited" } as const;
+    mockState.probeClaude.mockImplementation(async (home) => home ? limited : {
+      login: "ok", accountEmail: "base@example.com", noPlan: true, windows: [], errors: [],
+    });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "claude" ? accounts : [] },
+    });
+    try {
+      service.start();
+      await service.poll();
+      expect(_testing.accountRateLimitNextAttemptAtMs("claude:work")).toBeGreaterThan(Date.now());
+      _testing.noteAccountPollOutcome("codex:work", { ...limited, windows: [], errors: [] });
+      mockState.probeClaude.mockImplementation(async (home) => reading(home ? 15 : 32));
+      noteProviderLoginChanged("claude", { refreshModels: false, restart: false });
+      expect(_testing.accountRateLimitNextAttemptAtMs("claude:work")).toBe(0);
+      expect(_testing.accountRateLimitNextAttemptAtMs("codex:work")).toBeGreaterThan(Date.now());
+      const result = await service.poll();
+      expect(result.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([32, 15]);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("shares overlapping checks by account and keeps a promoted default on its own home", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
@@ -2710,15 +2786,53 @@ describe("per-account quota attribution", () => {
       expect(service.getUsageSnapshot().extraUsage[0]?.utilization).toBe(25);
       expect(service.getOwnLiveQuota().windows.find((w) => w.accountId === "claude:work" && w.windowType === "monthly"))
         .toMatchObject({ percentUsed: 42, resetsAt: new Date(reset * 1000).toISOString() });
-      const refreshed = await service.poll({ reason: "user" });
+      const refreshed = await service.poll();
       expect(refreshed.windows.filter((w) => w.accountId === "claude:claude").map((w) => w.percentUsed)).toEqual([98, 40, 25]);
       expect(refreshed.extraUsage[0]).toMatchObject({ usedCreditsUsd: 2, utilization: 25 });
       expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+      const manual = await service.forceRefresh();
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(4);
+      expect(manual.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([20, 95]);
       expect(ingestClaudeStatusLineUsage("work", "{")).toBe(false);
       expect(ingestClaudeStatusLineUsage("work", { rate_limits: { five_hour: { used_percentage: null } } })).toBe(false);
       expect(noteLiveClaudeRateLimit("work", { rateLimitType: "five_hour", utilization: 0.5, resetsAt: 1 })).toBe(false);
     } finally {
       service.dispose();
+    }
+  });
+
+  it("fills missing or expired limits during a stream of partial turns and ages each baseline independently", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.now();
+      const live = () => noteLiveClaudeRateLimit("work", {
+        rateLimitType: "five_hour", utilization: 0.32, resetsAt: start / 1000 + 3600,
+      });
+      const poll = () => _testing.pollClaudeUsage(logger, { reason: "automatic", pollIntervalMs: 60_000 }, [workInstance()]);
+      const partial = reading(0, 12);
+      partial.windows = partial.windows.filter((window) => window.windowType === "weekly");
+      partial.windows[0]!.resetsAt = new Date(start + 10_000).toISOString();
+      mockState.probeClaude.mockResolvedValueOnce(partial).mockResolvedValueOnce(reading(33, 13)).mockResolvedValueOnce(reading(36, 16));
+      live();
+      expect((await poll()).windows).toMatchObject([
+        { windowType: "weekly", percentUsed: 12 }, { windowType: "five_hour", percentUsed: 32 },
+      ]);
+      vi.setSystemTime(start + 10_001);
+      live();
+      expect((await poll()).windows.map((w) => w.percentUsed)).toEqual([33, 13]);
+      vi.setSystemTime(start + 40_000);
+      live();
+      noteLiveClaudeRateLimit("work", { rateLimitType: "seven_day_opus", utilization: 0.9 });
+      expect((await poll()).windows.find((w) => w.windowType === "weekly")).toMatchObject({
+        readAt: new Date(start + 10_001).toISOString(), percentUsed: 13, modelBreakdown: { opus: 90 },
+      });
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
+      vi.setSystemTime(start + 70_002);
+      live();
+      expect((await poll()).windows.map((w) => w.percentUsed)).toEqual([36, 16]);
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
     }
   });
 
@@ -2736,7 +2850,9 @@ describe("per-account quota attribution", () => {
       expect((await _testing.pollClaudeUsage(logger, ctx, instances)).windows.map((w) => w.percentUsed)).toEqual([21, 40]);
       expect(mockState.probeClaude).toHaveBeenCalledTimes(1);
       vi.setSystemTime(now + 300_001);
-      expect((await _testing.pollClaudeUsage(logger, ctx, instances)).windows.map((w) => w.percentUsed)).toEqual([50, 5]);
+      const refresh = _testing.pollClaudeUsage(logger, ctx, instances);
+      noteLiveClaudeRateLimit("work", { rateLimitType: "five_hour", utilization: 0.54, resetsAt: now / 1000 + 3600 });
+      expect((await refresh).windows.map((w) => w.percentUsed)).toEqual([54, 5]);
       expect(mockState.probeClaude).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();

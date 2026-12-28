@@ -33,6 +33,26 @@ function failure(errorKind: UsageProviderErrorKind, message: string): ClaudeUsag
   };
 }
 
+/** Both rejected requests and resolved limits can carry a provider error.
+ * Never expose raw SDK diagnostics, which may include launch arguments. */
+function usageFailure(error: unknown, source: "request" | "limits"): ClaudeUsageReading {
+  const detail = isRecord(error) ? error : {};
+  const status = Number(detail.status ?? detail.status_code ?? detail.statusCode);
+  const message = typeof detail.message === "string" ? detail.message : getErrorMessage(error);
+  const reason = typeof detail.type === "string" ? [detail.type, message].join(" ") : message;
+  if (status === 429 || /\b429\b|too many requests|rate[ _-]limit(?:ed|_error| exceeded| reached)\b/i.test(reason)) {
+    return failure("rate_limited", "Usage check rate limited");
+  }
+  if (status === 401 || /\b401\b|\bunauthorized\b/i.test(reason) || isClaudeRuntimeAuthError(reason)) {
+    return failure("auth", "Claude Code sign-in required");
+  }
+  if (source === "request") {
+    if (status === 403 || /\b403\b/.test(message)) return failure("forbidden", "Plan limits unavailable");
+    if (/timed? ?out|abort/i.test(message)) return failure("timeout", "Usage check timed out");
+  }
+  return failure("unavailable", "Claude Code usage unavailable");
+}
+
 function usageReading(account: AccountInfo, usage: SDKControlGetUsageResponse): ClaudeUsageReading {
   const email = typeof account.email === "string" ? account.email.trim() : "";
   const plan = formatClaudePlan(usage.subscription_type ?? account.subscriptionType);
@@ -40,21 +60,27 @@ function usageReading(account: AccountInfo, usage: SDKControlGetUsageResponse): 
     ...(email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? { accountEmail: email } : {}),
     ...(plan ? { accountPlan: plan } : {}),
   };
+  // Some CLI versions resolve a refused request with an undocumented error envelope.
+  const limits = usage.rate_limits;
+  if (isRecord(limits) && "error" in limits && limits.error != null) {
+    return { ...identity, ...usageFailure(limits.error, "limits") };
+  }
   if (usage.rate_limits_available === false) {
     const external = account.apiProvider && account.apiProvider !== "firstParty";
     const apiKey = account.apiKeySource && account.apiKeySource !== "none";
     if (external || apiKey) {
       return { ...identity, source: "cli", windows: [], errors: [], login: "ok", noPlan: true };
     }
-    if (account.tokenSource === "none" && !email && !plan) return failure("auth", "Claude Code sign-in required");
+    // The profile can outlive the login in .claude.json.
+    if (account.tokenSource === "none") return failure("auth", "Claude Code sign-in required");
     // A subscription with missing profile scope is not evidence of a broken login.
     return { ...identity, ...failure("unavailable", "Claude Code could not read plan limits") };
   }
-  if (usage.rate_limits_available !== true || !isRecord(usage.rate_limits)) {
+  if (usage.rate_limits_available !== true || !isRecord(limits)) {
     return { ...identity, ...failure("unavailable", "Claude Code did not return plan limits") };
   }
-  const parsed = parseClaudeWindows(usage.rate_limits);
-  if (!parsed.windows.length && !parsed.extraUsage) {
+  const parsed = parseClaudeWindows(limits);
+  if (!parsed.windows.length && !parsed.extraUsage?.isEnabled) {
     return { ...identity, ...failure("invalid_response", "Claude Code returned no recognized limits") };
   }
   return { ...identity, ...parsed, source: "cli", errors: [], login: "ok" };
@@ -123,13 +149,7 @@ export async function probeClaudeSdkUsage(configHome?: string): Promise<ClaudeUs
     }
     return usageReading(account ?? {}, usage);
   } catch (error) {
-    // SDK errors can contain launch arguments. Only a fixed diagnostic leaves this boundary.
-    const message = getErrorMessage(error);
-    if (/\b429\b|too many requests|rate.limited/i.test(message)) return failure("rate_limited", "Usage check rate limited");
-    if (/\b401\b/i.test(message) || isClaudeRuntimeAuthError(error)) return failure("auth", "Claude Code sign-in required");
-    if (/\b403\b/.test(message)) return failure("forbidden", "Plan limits unavailable");
-    if (/timed? ?out|abort/i.test(message)) return failure("timeout", "Usage check timed out");
-    return failure("unavailable", "Claude Code usage unavailable");
+    return usageFailure(error, "request");
   } finally {
     clearTimeout(timer);
     // Keep the tree handle until the kill is dispatched. On Windows taskkill

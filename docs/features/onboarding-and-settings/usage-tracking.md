@@ -366,17 +366,23 @@ and `get_usage` with `skipBehaviors: true`. The probe has a ten-second
 deadline, disables session persistence, tools and MCP, and closes the query
 and its process tree on every exit.
 
-The base login runs without `CLAUDE_CONFIG_DIR`. Each additional login
-uses its own config home, even after promotion to default. The SDK supplies
+The base login honors a custom `CLAUDE_CONFIG_DIR` from the user's shell.
+DAEX drops account homes inherited from an agent shell. Each additional
+login uses its own config home, even after promotion to default. The SDK supplies
 email and plan. Non-secret account metadata in `.claude.json` remains a
-fallback. A confirmed sign-out marks that login broken on this computer.
-A working API key or external backend has no plan meter. An inconclusive
+fallback. A confirmed sign-out marks a previously used login broken on this
+computer. An unused account stays absent. A working API key or external
+backend has no plan meter. DAEX remembers this for up to 15 minutes and
+rechecks on a login change or explicit Refresh. An inconclusive
 check keeps the last unexpired windows. A newer turn or completed login wins
 over an older check.
 
-Concurrent callers share one probe per account. A fresh turn within the
-current poll interval suppresses another probe. A failed account backs off
-independently of healthy siblings. Peers exchange dated windows through
+Concurrent callers share one probe per account. Automatic checks reuse
+readings when both the five-hour and weekly limits are unexpired and
+fresh within the current poll interval. A model update leaves the weekly
+read time unchanged. Refresh bypasses cached readings while respecting
+rate limits. A failed account backs off independently of healthy siblings.
+Peers exchange dated windows through
 the existing live quota read, which does not start sleeping computers.
 
 - Call `noteLiveClaudeRateLimit(instanceId, info)` with the native session's

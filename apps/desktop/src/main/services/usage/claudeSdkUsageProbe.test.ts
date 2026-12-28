@@ -1,4 +1,7 @@
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as processExecution from "../shared/processExecution";
 import { probeClaudeSdkUsage } from "./claudeSdkUsageProbe";
 
 const query = vi.hoisted(() => vi.fn());
@@ -12,7 +15,7 @@ describe("Claude Code usage control channel", () => {
 
   beforeEach(() => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE_PATH", "/pinned/claude");
-    vi.stubEnv("CLAUDE_CONFIG_DIR", "/another/account");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", "/home/.ade/provider-homes/claude/another");
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "unrelated");
     vi.stubEnv("ANTHROPIC_API_KEY", "unrelated");
     initializationResult.mockResolvedValue({ account: { email: "person@example.com", subscriptionType: "max" } });
@@ -69,20 +72,61 @@ describe("Claude Code usage control channel", () => {
     });
     expect((await probeClaudeSdkUsage("/work"))?.extraUsage).toMatchObject({ usedCreditsUsd: 1.234, monthlyLimitUsd: 10 });
     expect(query.mock.calls[1]![0].options.env.CLAUDE_CONFIG_DIR).toBe("/work");
-    expect(process.env.CLAUDE_CONFIG_DIR).toBe("/another/account");
+    expect(process.env.CLAUDE_CONFIG_DIR).toBe("/home/.ade/provider-homes/claude/another");
     expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a custom shell home for the base login and overrides it for a scoped account", async () => {
+    vi.stubEnv("CLAUDE_CONFIG_DIR", "/home/.claude-personal");
+    usage.mockResolvedValue({ rate_limits_available: false, rate_limits: null });
+    await probeClaudeSdkUsage();
+    await probeClaudeSdkUsage("/work");
+    expect(query.mock.calls.map(([call]) => call.options.env.CLAUDE_CONFIG_DIR))
+      .toEqual(["/home/.claude-personal", "/work"]);
+    expect(query.mock.calls[0]![0].options.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(process.env.CLAUDE_CONFIG_DIR).toBe("/home/.claude-personal");
   });
 
   it("distinguishes a confirmed sign-out, a working API key and unavailable profile scope", async () => {
     usage.mockResolvedValue({ rate_limits_available: false, rate_limits: null });
     initializationResult.mockResolvedValueOnce({ account: { apiProvider: "firstParty", tokenSource: "none" } });
     expect(await probeClaudeSdkUsage()).toMatchObject({ login: "signed_out", errorKind: "auth" });
+    initializationResult.mockResolvedValueOnce({ account: {
+      tokenSource: "none", email: "former@example.com", subscriptionType: "max", apiKeySource: "none",
+    } });
+    expect(await probeClaudeSdkUsage()).toMatchObject({ login: "signed_out", errorKind: "auth" });
     initializationResult.mockResolvedValueOnce({ account: { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" } });
     expect(await probeClaudeSdkUsage()).toMatchObject({ login: "ok", noPlan: true, windows: [], errors: [] });
+    initializationResult.mockResolvedValueOnce({ account: { tokenSource: "none", apiProvider: "bedrock" } });
+    expect(await probeClaudeSdkUsage()).toMatchObject({ login: "ok", noPlan: true });
     const unavailable = await probeClaudeSdkUsage();
     expect(unavailable?.login).toBeUndefined();
     expect(unavailable?.errorKind).toBe("unavailable");
-    expect(close).toHaveBeenCalledTimes(3);
+    expect(close).toHaveBeenCalledTimes(5);
+  });
+
+  it("classifies resolved refusals like rejected requests without leaking diagnostics or claiming a login", async () => {
+    for (const [error, kind] of [
+      [{ status: 429, message: "sensitive" }, "rate_limited"],
+      [{ message: "Too many requests" }, "rate_limited"],
+      [{ status: "401", message: "sensitive" }, "auth"],
+      [{ type: "authentication_error", message: "sensitive" }, "auth"],
+      [{ status: 503, message: "Could not load rate limits" }, "unavailable"],
+    ] as const) {
+      usage.mockResolvedValueOnce({ rate_limits_available: true, rate_limits: { error } });
+      usage.mockRejectedValueOnce(error);
+      for (const result of [await probeClaudeSdkUsage(), await probeClaudeSdkUsage()]) {
+        expect(result?.errorKind).toBe(kind);
+        expect(result?.login).toBe(kind === "auth" ? "signed_out" : undefined);
+        expect(JSON.stringify(result)).not.toContain("sensitive");
+      }
+    }
+    usage.mockResolvedValueOnce({ rate_limits_available: true, rate_limits: {
+      five_hour: null, seven_day: null, extra_usage: { is_enabled: false },
+    } });
+    const empty = await probeClaudeSdkUsage();
+    expect(empty?.errorKind).toBe("invalid_response");
+    expect(empty?.login).toBeUndefined();
   });
 
   it("only requests the panel for a missing method or unsupported control request", async () => {
@@ -99,6 +143,32 @@ describe("Claude Code usage control channel", () => {
     usage.mockResolvedValueOnce({ rate_limits_available: true, rate_limits: { five_hour: { utilization: null } } });
     expect(await probeClaudeSdkUsage()).toMatchObject({ errorKind: "invalid_response" });
     expect(close).toHaveBeenCalledTimes(5);
+  });
+
+  it("terminates the actual spawned child before closing a failed SDK query", async () => {
+    const terminate = vi.spyOn(processExecution, "terminateProcessTreeAsync");
+    let child: ChildProcess | undefined;
+    let exited: Promise<unknown[]> | undefined;
+    query.mockImplementationOnce(({ options }) => {
+      const spawned: ChildProcess = options.spawnClaudeCodeProcess({
+        command: process.execPath, args: ["-e", "process.stdin.resume()"], cwd: process.cwd(), env: options.env,
+      });
+      child = spawned;
+      exited = once(spawned, "exit");
+      return stream;
+    });
+    initializationResult.mockRejectedValueOnce(new Error("initialization failed"));
+    try {
+      expect(await probeClaudeSdkUsage()).toMatchObject({ errorKind: "unavailable" });
+      expect(child?.pid).toBeDefined();
+      expect(terminate).toHaveBeenCalledWith(child, "SIGKILL");
+      expect(terminate.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!);
+      await exited;
+      expect(child?.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      terminate.mockRestore();
+      if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
   });
 
   it.each(["init", "usage"])("aborts and closes a hung %s without a fallback", async (phase) => {
