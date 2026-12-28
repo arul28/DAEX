@@ -338,7 +338,12 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
 async function startFreeModels(env: GravityEnv, userId: string, who: SponsoredRequester, now: number): Promise<FreeConsentRow | null> {
   // A browser's Global Privacy Control from the US opts the whole account out (and clears every record).
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  if (!freeStartsOn(env, consent, who)) return consent;
+  if (!freeStartsOn(env, consent, who)) {
+    // A yes nobody was asked for, and the person is now where they must be: their open chats' records still
+    // name the old place, and a running turn would keep going on them for hours.
+    if (storedFreeYes(consent) && !freeYesHolds(env, consent, who)) await clearFreeViewers(env, userId).run();
+    return consent;
+  }
   const emailHash = await accountEmailHash(env, userId);
   if (!emailHash) return null;
   const saved = await env.DB.prepare(`

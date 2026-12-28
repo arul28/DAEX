@@ -717,10 +717,18 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
 
     it("never starts over a no, and a yes nobody was asked for doesn't travel", async () => {
       expect(await seen(TEXAS)).toBe(true);
-      for (const cf of [CALIFORNIA, UK]) expect([await shown(cf), await seen(cf)]).toEqual([null, false]);
+      for (const cf of [CALIFORNIA, UK]) {
+        // The look from there ends the record made in Texas, so a chat still open stops too.
+        expect(await seen(TEXAS)).toBe(true);
+        expect([await shown(cf), await seen(cf)]).toEqual([null, false]);
+        expect(db.rows("select * from cloud_free_model_viewers")).toEqual([]);
+        expect((await chat()).status).toBe(403);
+      }
       // Even a viewer record from there doesn't carry it.
+      expect(await seen(TEXAS)).toBe(true);
       db.exec("update cloud_free_model_viewers set region = 'CA'");
       expect(await errorCode(await chat())).toBe("free_models_consent");
+      expect(inferenceCalls).toEqual([]);
       expect((await answer("declined", TEXAS)).status).toBe(200);
       expect([await shown(TEXAS), await seen(TEXAS)]).toEqual(["declined", false]);
       expect(answers()).toMatchObject([{ consent: "declined", email_hash: null, source: "answer" }]);

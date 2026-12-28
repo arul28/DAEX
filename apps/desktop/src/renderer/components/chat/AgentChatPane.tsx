@@ -27924,7 +27924,8 @@ function AgentChatPaneContent({
     accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
   });
   // A send that stopped because ads are off, until ads are on, or another model or draft takes its place.
-  const freeModelsAdsOffHere = freeModelsAdsOff?.draftKey === composerDraftStorageKeyValue && isAdeFreeModelId(modelId)
+  const adsOnElsewhere = useCloudAccount(freeModelsAdsOff != null)?.freeModels?.consent === "granted";
+  const freeModelsAdsOffHere = freeModelsAdsOff?.draftKey === composerDraftStorageKeyValue && isAdeFreeModelId(modelId) && !adsOnElsewhere
     ? freeModelsAdsOff
     : null;
   useEffect(() => {

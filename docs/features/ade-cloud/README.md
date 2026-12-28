@@ -1814,7 +1814,8 @@ the inference keys and handles consent and country checks
   saves the yes with the hashed email Gravity needs (`startFreeModels`), with
   `source` `auto` in `cloud_free_model_consent`; an email that can't be read
   saves nothing, and the next use tries again. That yes holds only where the
-  models start on: in California or the UK the same person is asked. A no is
+  models start on: in California or the UK the same person is asked, and their
+  first look from there drops the viewer rows, so a running chat stops. A no is
   never overridden. An unknown state or country is asked. Global Privacy
   Control over no answer, or over an `auto` yes, saves a `gpc` no: no device
   starts them on after it, and the person is asked (`consent: null`).

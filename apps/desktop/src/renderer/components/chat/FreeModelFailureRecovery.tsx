@@ -345,7 +345,7 @@ export function FreeModelFailureRecovery({
 /**
  * The same card above the prompt box, for a send that stopped because ads are
  * off (no turn ran, so the thread has no row for it). The message stays in the
- * box. Gone once ads are on, whichever screen turned them on.
+ * box. The pane drops it once ads are on, whichever screen turned them on.
  */
 export function FreeModelsAdsOffCard({
   modelId,
@@ -360,7 +360,6 @@ export function FreeModelsAdsOffCard({
   onUseZen: () => void;
   onOpenModelPicker: (target: ModelPickerOpenTarget) => void;
 }) {
-  if (useCloudAccount(true)?.freeModels?.consent === "granted") return null;
   return (
     <FreeModelFailureRecovery
       docked
