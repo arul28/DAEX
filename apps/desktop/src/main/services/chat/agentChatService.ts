@@ -34399,7 +34399,24 @@ export function createAgentChatService(args: {
     if (target && !target.signedIn) {
       return { ok: false, reason: "signed_out", message: "That account is signed out." };
     }
-    if (target && target.provider === managed.session.provider && resolveSessionInstance(managed)?.id === targetId) {
+    const requestedInstance = managed.session.instanceId?.trim();
+    const resolvedCurrent = isProviderInstanceProvider(managed.session.provider)
+      ? (() => {
+        try {
+          return getMachineProviderInstanceStore().resolve(managed.session.provider, requestedInstance);
+        } catch {
+          return null;
+        }
+      })()
+      : null;
+    if (
+      target
+      && target.provider === managed.session.provider
+      && resolvedCurrent
+      && !resolvedCurrent.fellBack
+      && resolvedCurrent.instance.id === targetId
+      && resolveSessionInstance(managed)?.id === targetId
+    ) {
       managed.session.instanceId = targetId;
       persistChatState(managed);
       emitTransientChatEnvelope(normalizedSessionId, { type: "session_meta_updated", instanceId: targetId });
@@ -35336,6 +35353,11 @@ export function createAgentChatService(args: {
   };
 
   const lookupChatAncestor = (id: string) => managedSessions.get(id)?.session ?? readPersistedStateReadOnly(id);
+  const isUnattendedActor = (actor: AgentChatRuntimeActor | null | undefined): boolean =>
+    actor?.kind === "cto"
+    || (actor?.kind === "agent"
+      && Boolean(actor.chatSessionId?.trim())
+      && isUnattendedSession({ launchedBySessionId: actor.chatSessionId!.trim() }, lookupChatAncestor));
 
   /** The spend cap's check before a turn starts (`chatSpendCapGate.ts`). */
   const spendCap = createChatSpendCapGate<ManagedChatSession>({
@@ -72423,7 +72445,6 @@ export function createAgentChatService(args: {
   })();
 
   type AgentChatCreateInternalArgs = AgentChatCreateArgs & {
-    inheritedUnattended?: true;
     deferProviderWarmup?: boolean;
     idempotencyKey?: string;
     /**
@@ -73550,7 +73571,7 @@ export function createAgentChatService(args: {
         ...(surface === "personal" && normalizePersonalProfile(requestedPersonalProfile)
           ? { personalProfile: normalizePersonalProfile(requestedPersonalProfile)! }
           : {}),
-        ...(inheritedUnattended || isUnattendedSession({
+        ...(inheritedUnattended || isUnattendedActor(runtimeActor) || isUnattendedSession({
           orchestrationParentSessionId: requestedOrchestrationParentSessionId,
           launchedBySessionId: requestedLaunchedBySessionId ?? undefined,
         }, lookupChatAncestor) ? { inheritedUnattended: true as const } : {}),
@@ -74253,6 +74274,18 @@ export function createAgentChatService(args: {
       if (row.workGroup) sessionService.setWorkGroup(imported.chatSessionId, row.workGroup);
       // Before anything (the handoff note) runs in it.
       await capImportedChatAccess(imported.chatSessionId, resolvePermissionCeiling({ actor: args.runtimeActor ?? null }));
+      if (
+        args.automationId?.trim()
+        || args.automationRunId?.trim()
+        || isUnattendedActor(args.runtimeActor)
+        || isUnattendedSession({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId }, lookupChatAncestor)
+      ) {
+        const importedManaged = ensureManagedSession(imported.chatSessionId);
+        if (args.automationId?.trim()) importedManaged.session.automationId = args.automationId.trim();
+        if (args.automationRunId?.trim()) importedManaged.session.automationRunId = args.automationRunId.trim();
+        importedManaged.session.inheritedUnattended = true;
+        persistChatState(importedManaged);
+      }
       if (handoffNote) {
         await sendMessage({ sessionId: imported.chatSessionId, text: handoffNote, displayText: handoffNote }, { awaitDispatch: true });
       }

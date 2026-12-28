@@ -1116,8 +1116,9 @@ function mergeQuotaWindows(previous: UsageWindow[], updates: UsageWindow[]): Usa
     const compatible = old && !(invalidCodexReset in update) && (!update.windowDurationMs || !old.windowDurationMs || old.windowDurationMs === update.windowDurationMs);
     const resetsAt = update.resetsAt || (compatible && Date.parse(old.resetsAt) > Date.now() ? old.resetsAt : "");
     const samePeriod = compatible && Date.parse(old.resetsAt) === Date.parse(resetsAt);
+    const { [invalidCodexReset]: _invalidReset, ...cleanUpdate } = update as UsageWindow & { [invalidCodexReset]?: true };
     windows.set(update.windowType, {
-      ...update,
+      ...cleanUpdate,
       resetsAt, resetsInMs: computeResetsInMs(resetsAt),
       ...(samePeriod && old.modelBreakdown
         ? { modelBreakdown: { ...old.modelBreakdown, ...update.modelBreakdown } } : {}),
@@ -3042,7 +3043,7 @@ async function stampProviderAccounts(
         && identity.email.trim().toLowerCase() !== instance.account.email.trim().toLowerCase()) {
         registryStale = true;
       }
-      const known = Boolean(identity.email || identity.plan);
+      const known = Boolean(identity.email || identity.plan || (key === "codex" && workspace));
       const signedIn = instance.signedIn === true;
       if (!instance.isDefault && !known && !signedIn && !activeAccountIds.has(id)) continue;
       const resetCredits = codexMetadata.get(id)?.creditRead?.summary;

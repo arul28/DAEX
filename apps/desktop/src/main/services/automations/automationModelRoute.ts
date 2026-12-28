@@ -54,7 +54,7 @@ export function automationChatAction(domain: string, action: string, args: unkno
   const input = Array.isArray(args) ? args[0] : args;
   if (!isRecord(input)) return null;
   const name = domain + "." + action;
-  const launch = name === "cloud.lane_launch" ? input.launch : input;
+  const launch = name === "cloud.lane_launch" ? (isRecord(input.launch) ? input.launch : input) : input;
   const handoff = name === "chat.handoffSession";
   const create = handoff || name === "chat.createSession" ? input
     : name === "chat.createSessionAndSend" ? input.create

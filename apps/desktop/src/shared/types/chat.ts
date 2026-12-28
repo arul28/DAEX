@@ -5467,6 +5467,7 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   openInUi?: boolean;

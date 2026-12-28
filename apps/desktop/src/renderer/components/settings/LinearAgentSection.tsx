@@ -92,7 +92,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
 
   const [effectiveModelId, setModelId] = useState(defaultUnattendedModelId);
   const [route, setRoute] = useState<Pick<ModelConfig, "credentialId" | "presetId">>({});
-  const notice = unattendedSubscriptionNotice(effectiveModelId);
+  const notice = !route.credentialId && !route.presetId ? unattendedSubscriptionNotice(effectiveModelId) : null;
   const [effort, setEffort] = useState<string | null>(null);
   const [permissionConfig, setPermissionConfig] = useState<AiPermissionSettings | undefined>(undefined);
   const [answerMentions, setAnswerMentions] = useState(true);

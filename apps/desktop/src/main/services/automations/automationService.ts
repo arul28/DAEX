@@ -118,7 +118,7 @@ import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
 import { automationChatAction, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
 import { cursorPermissionFromMisfiledOpenCode } from "../../../shared/cursorModes";
@@ -4166,7 +4166,7 @@ export function createAutomationService({
       if (chat) {
         chat.create.automationRunId = runId;
         const route = resolveAutomationModelRoute(chat.config);
-        const descriptor = route?.descriptor ?? getModelById(chat.config.modelId);
+        const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
         await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null);
       }
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
