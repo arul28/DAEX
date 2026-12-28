@@ -11814,8 +11814,13 @@ function AgentChatMessageListMain({
       <LeadWorkingFooter
         {...leadWorkingInfo}
         toolEntries={liveTurnIndicator ? transcriptToolActivity.activeEntries : EMPTY_WORK_LOG_ENTRIES}
-        // While a tool runs this label is its raw name or command, which the footer words itself.
-        activity={liveTurnIndicator && !/^(tool_calling|running_command)$/.test(latestActivity?.activity ?? "") ? workingActivity : null}
+        activity={liveTurnIndicator ? workingActivity : null}
+        activityKind={liveTurnIndicator ? workingActivityKind : "working"}
+        startedAt={liveTurnIndicator ? (activeTurnStartedAt ?? fallbackTurnStartedAtMs) : null}
+        onNavigateSuggestion={handleNavigateSuggestion}
+        onInsertDraft={onInsertDraft}
+        onRevealChatTerminal={onRevealChatTerminal}
+        sessionId={sessionId}
       />
     </motion.div>
   ) : null) : liveTurnIndicator || wakingIndicator || scoutStart ? (

@@ -2096,6 +2096,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var scheduledWorkPaused: Bool? = nil
   /// Earliest armed, unpaused wake reported by the host. Older hosts omit it.
   var nextWakeAt: String? = nil
+  /// Short human-readable purpose of the earliest armed, unpaused wake. Older hosts omit it.
+  var nextWakePurpose: String? = nil
   /// When the turn-end check (Jev) read the last reply as waiting on the chat's
   /// own work (subagents, CI, a watcher it started). Live only, cleared when the
   /// next turn starts. Older hosts omit it.
@@ -2255,6 +2257,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.scheduledWork == rhs.scheduledWork,
       lhs.scheduledWorkPaused == rhs.scheduledWorkPaused,
       lhs.nextWakeAt == rhs.nextWakeAt,
+      lhs.nextWakePurpose == rhs.nextWakePurpose,
       lhs.awaitingOwnWorkAt == rhs.awaitingOwnWorkAt,
       lhs.autoContinueAtUsageLimit == rhs.autoContinueAtUsageLimit,
       lhs.usageLimitParkedUntil == rhs.usageLimitParkedUntil,
@@ -9267,6 +9270,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// `AgentChatSessionSummary` / `RemoteRosterChat` so cross-machine rows keep
   /// pending/overdue wake state even when `chatSummaries[id]` is nil.
   var nextWakeAt: String? = nil
+  /// Short human-readable purpose of the next scheduled wake, when known. Older hosts omit it.
+  var nextWakePurpose: String? = nil
   /// When the turn-end check (Jev) read the last reply as waiting on the chat's
   /// own work. Mirrored from `AgentChatSessionSummary` / `RemoteRosterChat`.
   var awaitingOwnWorkAt: String? = nil
@@ -9376,6 +9381,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
       lhs.nextWakeAt == rhs.nextWakeAt,
+      lhs.nextWakePurpose == rhs.nextWakePurpose,
       lhs.awaitingOwnWorkAt == rhs.awaitingOwnWorkAt,
       lhs.turnOpenWorkCount == rhs.turnOpenWorkCount,
       lhs.launchRail == rhs.launchRail,
@@ -9457,6 +9463,7 @@ extension TerminalSessionSummary {
     case toolUse
     case currentTurnStartedAt
     case nextWakeAt
+    case nextWakePurpose
     case awaitingOwnWorkAt
     case turnOpenWorkCount
   }
@@ -9536,6 +9543,7 @@ extension TerminalSessionSummary {
     toolUse = try? container.decodeIfPresent([SessionToolUse].self, forKey: .toolUse)
     currentTurnStartedAt = try? container.decodeIfPresent(String.self, forKey: .currentTurnStartedAt)
     nextWakeAt = try? container.decodeIfPresent(String.self, forKey: .nextWakeAt)
+    nextWakePurpose = try? container.decodeIfPresent(String.self, forKey: .nextWakePurpose)
     awaitingOwnWorkAt = try? container.decodeIfPresent(String.self, forKey: .awaitingOwnWorkAt)
     turnOpenWorkCount = try? container.decodeIfPresent(Int.self, forKey: .turnOpenWorkCount)
   }

@@ -110,6 +110,8 @@ export type RosterLiveSession = {
   backgroundWorkSince?: string | null;
   /** The chat's next scheduled wake, if one is parked. */
   nextWakeAt?: string | null;
+  /** Human-readable purpose of that next scheduled wake, if known. */
+  nextWakePurpose?: string | null;
   /** Live Jev coordinator verdict when waiting on own launched work. */
   awaitingOwnWorkAt?: string | null;
   /** The tools the chat uses now (`AgentChatSessionSummary.toolUse`) and its running turn's start. */
@@ -1640,6 +1642,7 @@ async function buildRosterProject(
       snoozedUntil: row.snoozed_until,
       snoozedAt: row.snoozed_at,
       ...(live?.nextWakeAt ? { nextWakeAt: live.nextWakeAt } : {}),
+      ...(live?.nextWakePurpose ? { nextWakePurpose: live.nextWakePurpose } : {}),
       ...(awaitingOwnWorkAt ? { awaitingOwnWorkAt } : {}),
       // Sent even when empty: an empty list is how a client drops a mark.
       ...(Array.isArray(live?.toolUse) ? { toolUse: live.toolUse } : {}),

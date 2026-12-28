@@ -199,6 +199,56 @@ export async function readConfirmedDeletedChatIds(source: LeadSource): Promise<R
   }
 }
 
+/**
+ * Load all sources for Delete Lead without waking sleeping/unavailable boxes.
+ *
+ * The Lead's own computer (`owner`) must always be verified. Any *other*
+ * computer that is currently `"unavailable"` (e.g. a DAEX Cloud computer that
+ * is waking/transitioning or whose cloud lane index hasn't hydrated yet) or
+ * fails verification degrades to `"off"` when the Lead's own computer is not
+ * `"gone"`, leaving everything on that computer safely untouched instead of
+ * blocking Delete Lead. When `owner.state === "gone"`, deleting the Lead at
+ * rest can cascade across other gone computers, so strict verification stays.
+ */
+export async function resolveLeadSourcesForDelete(
+  pin: OpenProjectBinding | null,
+  current: () => readonly LeadSource[],
+  read: (
+    source: LeadSource,
+    now: () => readonly LeadSource[],
+  ) => Promise<{ answer: readonly TerminalSessionSummary[]; source: LeadSource }> = readLeadSource,
+  onRead?: (source: LeadSource, answer: readonly TerminalSessionSummary[]) => void,
+): Promise<LeadSource[]> {
+  const original = current();
+  const owner = original.find((source) => source.pin.key === pin?.key);
+  if (!owner || owner.state === "off") throw new Error("The Lead's computer isn't connected.");
+  if (owner.state === "unavailable") requireSource(owner, original);
+
+  const canDegradeNonOwner = owner.state !== "gone";
+  return Promise.all(
+    original.map(async (source): Promise<LeadSource> => {
+      if (source.state === "off") return source;
+      const isOwner = source.pin.key === owner.pin.key;
+      if (source.state === "unavailable") {
+        if (!isOwner && canDegradeNonOwner) return { ...source, state: "off" };
+        const result = await read(source, current);
+        onRead?.(source, result.answer);
+        return result.source;
+      }
+      try {
+        const result = await read(source, current);
+        onRead?.(source, result.answer);
+        return result.source;
+      } catch (error) {
+        if (!isOwner && canDegradeNonOwner && source.state !== "gone") {
+          return { ...source, state: "off" };
+        }
+        throw error;
+      }
+    }),
+  );
+}
+
 /** Follow only subagent edges. A chat taken over by a person starts another family. */
 function descendantsOf(id: string, sources: readonly LeadSource[]): Set<string> {
   const children = new Map<string, string[]>();
