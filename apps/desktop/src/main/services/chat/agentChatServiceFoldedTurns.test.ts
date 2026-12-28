@@ -675,12 +675,22 @@ describe("createAgentChatService", () => {
       const row = seedCliChild(sessionService, { id: "cli-webhook" });
       ptyService.canTakeTypedMessage.mockReturnValue(true);
       ptyService.canAcceptScheduledTurn.mockReturnValue(true);
+      let emitOutput: (data: string) => void;
+      Object.assign(ptyService, {
+        onCliTurnOutput: (_sessionId: string, listener: (ptyId: string, data: string) => void) => {
+          emitOutput = (data) => listener("pty-cli", data);
+          return () => {};
+        },
+      });
       ptyService.sendToSession.mockImplementation(async () => {
-        fireTurnEnded(row.id, CLI_ENDED_AT);
+        emitOutput("Build succeeded");
+        fireTurnEnded(row.id, new Date().toISOString());
         return { sessionId: row.id, resumed: false };
       });
       const args = { sessionId: row.id, text: "Check build", timeoutMs: 1000 };
-      await expect(service.runSessionTurn(args)).resolves.toMatchObject({ status: "completed", provider: "codex" });
+      const turn = service.runSessionTurn(args);
+      fireTurnEnded(row.id, new Date().toISOString()); // prior turn finishes during message preparation
+      await expect(turn).resolves.toMatchObject({ status: "completed", provider: "codex", outputText: "Build succeeded" });
       expect(ptyService.sendToSession).toHaveBeenCalledWith({ sessionId: row.id, text: args.text });
       row.attentionSource = "sign_in";
       row.attentionRequestedAt = CLI_ENDED_AT;
@@ -689,6 +699,26 @@ describe("createAgentChatService", () => {
       await expect(service.steer({ sessionId: row.id, text: "Stop", dispatchMode: "interrupt" })).rejects.toThrow(/sign in/i);
       await expect(service.runSessionTurn(args)).resolves.toMatchObject({ status: "failed" });
       expect(ptyService.sendToSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("interrupts a bound CLI only after its configured inactivity limit", async () => {
+      const { service, sessionService, ptyService } = createCliHarness({ runtimeState: "idle" });
+      const { id: sessionId } = seedCliChild(sessionService, { id: "cli-timeout" });
+      ptyService.canTakeTypedMessage.mockReturnValue(true);
+      ptyService.sendToSession.mockResolvedValue({ sessionId, resumed: false });
+      const interruptAgentCli = vi.fn();
+      Object.assign(ptyService, { interruptAgentCli });
+      vi.useFakeTimers();
+      try {
+        const turn = service.runSessionTurn({ sessionId, text: "Check build", timeoutMs: null, idleTimeoutMs: 60_000 });
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect(interruptAgentCli).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(turn).resolves.toMatchObject({ status: "failed" });
+        expect(interruptAgentCli).toHaveBeenCalledWith(sessionId);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("keeps an open CLI card unique and refuses board changes until answered", async () => {
@@ -744,6 +774,10 @@ describe("createAgentChatService", () => {
       expect(restartAgentCli).not.toHaveBeenCalled();
       await service.updateAgentCliSession({ sessionId, modelId: "next-native-preview" });
       expect(restartAgentCli).toHaveBeenCalledWith(expect.objectContaining({ model: "next-native-preview" }), {});
+      mockState.sessions.get(sessionId).resumeMetadata.provider = "opencode";
+      const native = "anthropic/claude-sonnet-5-6";
+      await service.updateAgentCliSession({ sessionId, modelId: native });
+      expect(restartAgentCli).toHaveBeenLastCalledWith(expect.objectContaining({ model: native }), {});
     });
 
     it("answers status, list, and read for a CLI child id", async () => {

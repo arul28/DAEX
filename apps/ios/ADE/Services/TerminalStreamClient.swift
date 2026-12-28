@@ -139,6 +139,15 @@ final class TerminalStreamClient {
       if let current { retired.insert(current) }
       current = nil
     }
+
+    mutating func acceptLiveSnapshot(ptyId: String?) {
+      // Older hosts confirm liveness without identifying the writer. Keep
+      // filtering stale exits until ordered output identifies a replacement.
+      guard let ptyId else { return }
+      if current != ptyId { retireCurrent() }
+      retired.remove(ptyId)
+      current = ptyId
+    }
   }
   private var processes: [String: ProcessState] = [:]
   var requestTokens: [String: UUID] = [:]
@@ -235,7 +244,7 @@ final class TerminalStreamClient {
     // Replace, even for a zero-byte delta. An older host has no active turn to restore.
     handler?(.cliTurn(snapshot.cliAdTurn))
     if snapshot.live == true {
-      // Snapshots confirm liveness even without bytes, but carry no PTY id.
+      processes[sessionId, default: ProcessState()].acceptLiveSnapshot(ptyId: nonEmptyTrimmed(snapshot.ptyId))
       handler?(.live)
     } else if snapshot.live == false {
       endProcess(sessionId: sessionId, ptyId: nil, code: nil)

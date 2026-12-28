@@ -556,12 +556,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
     // Resize the PTY BEFORE the first feed so hydrated content wraps for the
     // phone's viewport, not the desktop's.
     sendResizeIfNeeded(cols: terminal.cols, rows: terminal.rows)
-    if !readyToFeed {
-      readyToFeed = true
-      let queued = queuedEvents
-      queuedEvents = []
-      queued.forEach(applyStreamEvent)
-    }
+    beginFeeding()
     // A layout-driven resize (keyboard show/hide, key bar, rotation) must
     // never strand a pinned viewport above the live tail: SwiftTerm only
     // re-snaps when cols/rows change, and a TUI repainting in place emits no
@@ -575,19 +570,29 @@ final class TerminalSessionController: NSObject, ObservableObject {
 
   // MARK: - Stream events
 
+  private func beginFeeding() {
+    guard !readyToFeed else { return }
+    readyToFeed = true
+    let queued = queuedEvents
+    queuedEvents = []
+    queued.forEach(applyStreamEvent)
+  }
+
   private func handleStreamEvent(_ event: TerminalStreamEvent) {
-    // Only terminal bytes depend on layout. Apply lifecycle events in wire
-    // order so a queued exit cannot outlive a later live snapshot or chunk.
+    // Record subscription state on receipt. Painting queued bytes at first
+    // layout must not clear a newer subscription failure.
+    switch event {
+    case .hydrate(_, let replacing, _, let endOffset, _):
+      markStreamLive()
+      noteHostOffsetCapability(endOffset != nil)
+      if !readyToFeed, replacing { queuedEvents.removeAll() }
+    case .chunk(_, let endOffset):
+      noteHostOffsetCapability(endOffset != nil)
+    default:
+      applyStreamEvent(event)
+      return
+    }
     if !readyToFeed {
-      switch event {
-      case .hydrate(_, let replacing, _, _, _):
-        if replacing { queuedEvents.removeAll() }
-      case .chunk:
-        break
-      default:
-        applyStreamEvent(event)
-        return
-      }
       queuedEvents.append(event)
       if queuedEvents.count > Self.maxQueuedEvents {
         if case .hydrate(_, true, _, _, _) = queuedEvents[0] {
@@ -604,8 +609,6 @@ final class TerminalSessionController: NSObject, ObservableObject {
   private func applyStreamEvent(_ event: TerminalStreamEvent) {
     switch event {
     case .hydrate(let text, let replacing, let startOffset, let endOffset, let paintFromScreen):
-      markStreamLive()
-      noteHostOffsetCapability(endOffset != nil)
       if replacing {
         let bytes = Data(text.utf8)
         // Legacy polling refetches the same tail every cycle; rebuilding on an
@@ -632,7 +635,6 @@ final class TerminalSessionController: NSObject, ObservableObject {
     case .cliTurn(let turn):
       cliTurn = turn
     case .chunk(let text, let endOffset):
-      noteHostOffsetCapability(endOffset != nil)
       appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: true)
     case .live:
       markStreamLive()
@@ -885,8 +887,11 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func handleStreamEventForTesting(_ event: TerminalStreamEvent) {
-    readyToFeed = true
     handleStreamEvent(event)
+  }
+
+  func finishFirstLayoutForTesting() {
+    beginFeeding()
   }
 
   func handleInputSubmissionForTesting(_ submission: SyncTerminalInputSubmission) {

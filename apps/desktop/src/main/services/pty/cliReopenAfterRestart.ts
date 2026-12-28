@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -234,14 +234,7 @@ export function recordCliSessionsToReopen(
     writtenAt: now().toISOString(),
     sessions: mergeEntries([earlier?.sessions ?? [], entries]).slice(-MAX_ENTRIES),
   };
-  const tmpPath = `${filePath}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, JSON.stringify(file), { mode: 0o600 });
-    fs.renameSync(tmpPath, filePath);
-  } catch (error) {
-    fs.rmSync(tmpPath, { force: true });
-    throw error;
-  }
+  writeJsonAtomic(filePath, file);
 }
 
 /**
@@ -423,9 +416,14 @@ function ownerKey(ownerPid: number | null, ownerStartedAt: string | null | undef
 }
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(value), { mode: 0o600 });
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value));
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (error) {
     fs.rmSync(tmpPath, { force: true });

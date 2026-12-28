@@ -6540,6 +6540,8 @@ export type AgentChatCrossMachineDestinationPreflightResult = {
    * source refuses a CLI move unless this is 1.
    */
   cliMoveSupport?: 1;
+  /** Imports structured issue links and PR settings before launch. */
+  issueLinkSupport?: 1;
   /**
    * This destination queues `capsule.heldMessages` on the moved chat. Absent
    * on older destinations, which would drop them, so the source refuses a

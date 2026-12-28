@@ -10,18 +10,22 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     let controller = TerminalSessionController()
     let id = "cli"
 
-    init() {
+    init(afterLayout: Bool = true) {
+      if afterLayout { controller.finishFirstLayoutForTesting() }
       stream.desired.insert(id)
       _ = stream.handlers.attach(sessionId: id, handler: controller.handleStreamEventForTesting)
     }
 
     func snapshot(live: Bool?, delta: Bool = false) {
-      let token = UUID()
-      stream.requestTokens[id] = token
-      let snapshot = TerminalSnapshot(
+      accept(TerminalSnapshot(
         sessionId: id, transcript: delta ? "" : "log", capturedAt: "now",
         endOffset: delta ? stream.endOffsets[id] : 3, delta: delta, live: live
-      )
+      ))
+    }
+
+    func accept(_ snapshot: TerminalSnapshot) {
+      let token = UUID()
+      stream.requestTokens[id] = token
       XCTAssertTrue(stream.acceptSnapshot(snapshot, sessionId: id, requestToken: token))
     }
 
@@ -32,6 +36,55 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     func exit(_ ptyId: String) {
       stream.handleExit(["sessionId": id, "ptyId": ptyId, "exitCode": 0])
     }
+  }
+
+  @MainActor
+  func testFirstLayoutPaintsHistoryWithoutClearingANewerSubscriptionFailure() {
+    let session = Session(afterLayout: false)
+    session.snapshot(live: nil)
+    XCTAssertTrue(session.controller.isSubscribed)
+    XCTAssertFalse(session.controller.hasPainted)
+    session.stream.handlers[session.id]?(.subscribeFailure(message: "Disconnected"))
+    session.controller.finishFirstLayoutForTesting()
+    XCTAssertTrue(session.controller.hasPainted)
+    XCTAssertFalse(session.controller.isSubscribed)
+    XCTAssertEqual(session.controller.subscribeError, "Disconnected")
+  }
+
+  @MainActor
+  func testLiveResubscribeReplacesTheWriterEvenWhenItsExitWasLost() throws {
+    let session = Session()
+    session.snapshot(live: true)
+    session.output("old", offset: 4)
+    let wire = #"{"sessionId":"cli","capturedAt":"now","transcript":"","delta":true,"live":true,"ptyId":"new"}"#
+    session.accept(try JSONDecoder().decode(TerminalSnapshot.self, from: Data(wire.utf8)))
+    session.exit("old")
+    XCTAssertFalse(session.controller.hasExited)
+    session.exit("new")
+    XCTAssertTrue(session.controller.hasExited, "The replacement can exit before producing output")
+    session.output("old", offset: 5)
+    XCTAssertTrue(session.controller.hasExited)
+  }
+
+  @MainActor
+  func testLegacyLiveSnapshotPreservesTheKnownWriterAcrossAnOutputTakeover() throws {
+    let wire = #"{"sessionId":"cli","capturedAt":"now","transcript":"log","live":true}"#
+    let snapshot = try JSONDecoder().decode(TerminalSnapshot.self, from: Data(wire.utf8))
+    let session = Session()
+    session.snapshot(live: true)
+    session.output("old", offset: 4)
+    session.accept(snapshot)
+    session.exit("unrelated")
+    XCTAssertFalse(session.controller.hasExited, "Missing PTY identity must not clear the known writer")
+
+    session.output("new", offset: 5)
+    session.accept(snapshot)
+    session.exit("old")
+    XCTAssertFalse(session.controller.hasExited, "The retired writer cannot hide the composer")
+    session.exit("new")
+    XCTAssertTrue(session.controller.hasExited)
+    session.output("old", offset: 6)
+    XCTAssertTrue(session.controller.hasExited, "The old writer must stay retired")
   }
 
   @MainActor

@@ -73,6 +73,7 @@ import {
   CLI_CONTINUE_DRAFT_CHANGED_EVENT,
   moveCliInputQueueToContinueDraft,
   readCliContinueDraft,
+  submitCliContinueDraft,
   writeCliContinueDraft,
   useCliInputMode,
 } from "./cliInputBoxState";
@@ -450,11 +451,18 @@ function WorkCliContinuationComposer({
   const [resolvedLaunch, setResolvedLaunch] = useState<TerminalResumeLaunchConfig | null>(storedLaunch);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [{ text: draft, attachments: files }, setContinuation] = useState(() => readCliContinueDraft(session.id));
+  const [sending, setSending] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   // Only edits replace the queued rows. Mounting or rereading the combined
   // draft must leave their original send IDs and attachments intact.
   const edit = useLatestCallback((text: string, attachments = files) => {
+    if (sending) return;
     const next = { text, attachments };
-    writeCliContinueDraft(session.id, next);
+    if (!writeCliContinueDraft(session.id, next)) {
+      setSubmitError("Couldn’t save that change. The previous draft is still in place. Free up storage and try again.");
+      return;
+    }
+    setSubmitError(null);
     setContinuation(next);
   });
   // Texts the running CLI's input box still had waiting when the CLI ended
@@ -472,8 +480,6 @@ function WorkCliContinuationComposer({
   const { menu, updateDraft, handleMenuKey, closeMenu } = useCliComposerMenu({
     sessionId: session.id, laneId: session.laneId, provider, pin: stableBinding, draft, setDraft: edit, textareaRef,
   });
-  const [sending, setSending] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
   const sentPromptHistory = useSentPromptHistory();
   const launchPromptClipboardEnabled = useAppStore((s) => s.promptClipboardCopyEnabled);
 
@@ -524,15 +530,12 @@ function WorkCliContinuationComposer({
       if (launchPromptClipboardEnabled) {
         void copyLaunchPromptToClipboard(text);
       }
-      // The resumed CLI can mount before sendToSession resolves. Take the
-      // submitted rows out of circulation before it can send them again.
-      writeCliContinueDraft(session.id, { text: "", attachments: [] });
-      await onContinue(session, text, resolvedLaunch, files);
+      await submitCliContinueDraft(session.id, { text: draft, attachments: files }, () =>
+        onContinue(session, text, resolvedLaunch, files));
       setContinuation(readCliContinueDraft(session.id));
       sentPromptHistory.record(text);
       closeMenu();
     } catch (err) {
-      writeCliContinueDraft(session.id, { text: draft, attachments: files });
       setSubmitError(plainErrorText(err, `${BRAND.NAME} couldn't send that.`));
     } finally {
       setSending(false);
@@ -566,7 +569,7 @@ function WorkCliContinuationComposer({
             mode="standard"
             machinePin={stableBinding}
             attachments={files}
-            onRemove={(path) => edit(draft, files.filter((file) => file.path !== path))}
+            onRemove={sending ? undefined : (path) => edit(draft, files.filter((file) => file.path !== path))}
             onFocusPrompt={() => textareaRef.current?.focus()}
           />
         ) : null}
@@ -601,7 +604,6 @@ function WorkCliContinuationComposer({
           rows={1}
           disabled={sending}
           onChange={(event) => {
-            setSubmitError(null);
             updateDraft(event.currentTarget.value, event.currentTarget);
           }}
           onKeyDown={(event) => {

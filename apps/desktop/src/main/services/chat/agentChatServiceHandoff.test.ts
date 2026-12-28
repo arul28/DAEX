@@ -4187,13 +4187,15 @@ describe("createAgentChatService", () => {
       });
       const link = { id: "link", role: "worked", source: "chat_attach", includeInPr: true, closeOnMerge: false,
         sessionId: "source-session", laneId: "source-lane", createdAt: "", updatedAt: "" } as const;
-      laneService.attachGitHubIssueToSession = vi.fn();
-      laneService.attachJiraIssueToSession = vi.fn();
+      const timestamps = { createdAt: "2026-07-10T12:00:00.000Z", updatedAt: "2026-07-10T12:00:00.000Z" };
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         issueLinks: {
           linear: [{ ...link, issue: makeLaneLinearIssue() }],
-          jira: [{ ...link, issue: { id: "J1", title: "Issue", key: "DEV-1" } as never }],
-          github: [{ ...link, issue: { id: "G1", title: "Task", number: 123 } as never }],
+          jira: [{ ...link, issue: { ...timestamps, id: "J1", title: "Issue", key: "DEV-1", projectKey: "DEV",
+            siteUrl: "https://example.atlassian.net", url: "https://example.atlassian.net/browse/DEV-1", labels: [],
+            statusName: "Open", statusCategory: "new", issueTypeName: "Task", priorityName: null, assigneeName: null } }],
+          github: [{ ...link, issue: { ...timestamps, id: "G1", title: "Task", number: 123, owner: "example", repo: "ade",
+            url: "https://github.com/example/ade/issues/123", state: "open", labels: [], assignees: [] } }],
         },
         version: 1,
         handoffId: "handoff-replay-1",
@@ -4227,10 +4229,8 @@ describe("createAgentChatService", () => {
       expect(laneService.importBranch).toHaveBeenCalledTimes(1);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
       expect(laneService.listLinearIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ issue: makeLaneLinearIssue() }]);
-      for (const [attach, id] of [[laneService.attachGitHubIssueToSession, "G1"], [laneService.attachJiraIssueToSession, "J1"]]) {
-        expect(attach).toHaveBeenCalledWith(expect.objectContaining({ chatSessionId: first.session.id, issues: [expect.objectContaining({ id })] }));
-        expect(attach).toHaveBeenCalledTimes(1);
-      }
+      expect(laneService.listGitHubIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ role: "worked", includeInPr: true, closeOnMerge: false, issue: capsule.issueLinks!.github[0].issue }]);
+      expect(laneService.listJiraIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ role: "worked", includeInPr: true, closeOnMerge: false, issue: capsule.issueLinks!.jira[0].issue }]);
       // The cloud computers it borrowed are this copy's, also when the machine it left never says so.
       expect(borrowedComputersMoved).toEqual([["source-session", first.session.id]]);
       const expectedAuthorization = `AUTHORIZATION: basic ${Buffer.from(

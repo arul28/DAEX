@@ -40,7 +40,8 @@ it("arms a live CLI webhook and names its DAEX card in the inbox", async () => {
       id: sessionId, toolType: "codex", status: "running", attentionSource: "provider_structured", attentionRequestedAt: new Date().toISOString(),
     }] };
     if (action === "listPendingInputs") return { domain, action, result: {
-      requests: [{ requestId: "review", title: "Review changes", kind: "approval" }],
+      requests: [{ requestId: "review", title: "Review changes", kind: "approval" },
+        { requestId: "cli-card:status", title: "Build", kind: "question", blocking: false, providerMetadata: { cliCard: {} } }],
     } };
     return {};
   });
@@ -53,7 +54,7 @@ it("arms a live CLI webhook and names its DAEX card in the inbox", async () => {
   const inbox = await chat("inbox");
   expect(JSON.parse(inbox.output).items).toMatchObject([{
     sessionId, kind: "approval", requestId: "review", respond: expect.arrayContaining(["daex chat respond cli-child --item review --approve"]),
-  }]);
+  }, { requestId: "cli-card:status", respond: [] }]);
 });
 
 const DROP_CONNECTION = Symbol("the brain closes the socket instead of an answer");

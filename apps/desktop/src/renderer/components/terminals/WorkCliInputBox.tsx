@@ -197,10 +197,7 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   const fileKey = `${pinKey}:${sessionId}`;
   const [files, setFiles] = useState(() => readCliInputFiles(fileKey));
   useEffect(() => { writeCliInputFiles(fileKey, files); }, [fileKey, files]);
-  useEffect(() => {
-    const restored = restoreCliContinueDraft(sessionId, fileKey);
-    if (restored) setFiles(restored);
-  }, [fileKey, sessionId]);
+  useEffect(() => restoreCliContinueDraft(sessionId, fileKey, setFiles), [fileKey, sessionId]);
 
   const attach = async (picked: File[]) => {
     if (!picked.length) return;

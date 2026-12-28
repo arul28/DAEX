@@ -268,14 +268,14 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       const heading = request.title?.trim() || request.description?.trim()
         || questions[0]?.question || "Input requested";
       const description = approvalPlainWords(request);
-      if (isUserOnlyConsentCard(request.providerMetadata)) {
+      if (request.providerMetadata?.cliCard || isUserOnlyConsentCard(request.providerMetadata)) {
         const descNote = description && clip(description) !== clip(heading) ? `${clip(description)} ` : "";
         items.push({
           ...chat,
           kind,
           requestId,
           text: clip(heading),
-          detail: `${descNote}Answer in ${BRAND.NAME}.`,
+          detail: request.providerMetadata?.cliCard ? descNote.trim() : `${descNote}Answer in ${BRAND.NAME}.`,
           since,
           respond: [],
           link,

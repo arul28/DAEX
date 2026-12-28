@@ -2526,6 +2526,8 @@ export type SyncTerminalScreenSnapshot = {
 };
 
 export type SyncTerminalSnapshotPayload = {
+  /** Live PTY at the barrier, even when no new output followed a relaunch. */
+  ptyId?: string | null;
   /** Authoritative at the snapshot barrier, including a finished turn or no turn. */
   cliAdTurn?: (NonNullable<TerminalSessionSummary["cliAdTurn"]> & { submit: false }) | null;
   sessionId: string;

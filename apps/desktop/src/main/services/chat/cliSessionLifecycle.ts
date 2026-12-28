@@ -432,6 +432,11 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     sessionService.end({ sessionId: args.row.sessionId, endedAt: now, exitCode: null, status: "disposed" });
     try {
       args.beforeLaunch?.();
+    } catch (error) {
+      sessionService.deleteSession(args.row.sessionId);
+      throw error;
+    }
+    try {
       await deps.ptyService!.resumeSession!({ sessionId: args.row.sessionId, cols: DEFAULT_COLS, rows: DEFAULT_ROWS });
       return { resumed: true };
     } catch (error) {

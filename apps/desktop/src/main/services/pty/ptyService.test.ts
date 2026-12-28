@@ -213,7 +213,8 @@ const mocks = vi.hoisted(() => {
       fileContents.delete(p);
       existsSyncResults.set(p, false);
     }),
-    writeFileSync: vi.fn((p: string, data: unknown) => {
+    writeFileSync: vi.fn((target: string | number, data: unknown) => {
+      const p = typeof target === "number" ? openFiles.get(target)! : target;
       fileContents.set(p, String(data));
       existsSyncResults.set(p, true);
     }),
@@ -8038,7 +8039,6 @@ describe("ptyService", () => {
       ["sent Stop while a background agent it started still runs", true, true],
       ["sent Stop with no background agent", false, false],
     ])("a planned stop records a Claude CLI that %s as mid-turn: %s", async (_label, startAgent, midTurn) => {
-      mocks.writeFileSync.mockClear();
       const { service, token } = await hookedCli("cli-planned");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "cli-planned", provider: "claude", payload, token });
@@ -8048,10 +8048,9 @@ describe("ptyService", () => {
       hook({ hook_event_name: "Stop" });
       service.disposeAll({ reopenAfterRestart: true });
 
-      const written = [...mocks.writeFileSync.mock.calls].reverse()
-        .find((args: unknown[]) => String(args[0]).includes("reopen-cli-after-restart"));
-      expect(written, "the planned stop writes the reopen list").toBeDefined();
-      expect(JSON.parse(String(written![1])).sessions).toEqual([{ sessionId: "cli-planned", midTurn }]);
+      const published = mocks.renameSync.mock.calls.find(([, to]) => String(to).includes("reopen-cli-after-restart"));
+      expect(published, "the planned stop publishes the reopen list").toBeDefined();
+      expect(JSON.parse(mocks.fileContents.get(published![0])!).sessions).toEqual([{ sessionId: "cli-planned", midTurn }]);
     });
   });
 

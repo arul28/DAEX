@@ -578,7 +578,7 @@ async function restoreBoardMoveSnapshot(
  * it without a cast at every call site.
  */
 export type BoardMoveChatService = {
-  listPendingInputs?(args: { sessionId: string }): { requests: unknown[] } | Promise<{ requests: unknown[] }>;
+  listPendingInputs?(args: { sessionId: string }): { requests: { blocking?: boolean }[] } | Promise<{ requests: { blocking?: boolean }[] }>;
   messageSession?(args: {
     sessionId: string;
     text: string;
@@ -788,7 +788,7 @@ export function createSessionBoardMoveActions(deps: {
       const agentCli = Boolean(rawRow.tracked && isTrackedAgentCliToolType(rawRow.toolType));
       const cliBlocked = agentCli && to !== "needs_you" && (
         rawRow.attentionSource === "sign_in"
-        || (await deps.agentChatService?.listPendingInputs?.({ sessionId }))?.requests.length
+        || (await deps.agentChatService?.listPendingInputs?.({ sessionId }))?.requests.some((request) => request.blocking !== false)
       );
       if (to !== "needs_you" && (chatSummary?.awaitingInput === true || cliBlocked)) {
         return {

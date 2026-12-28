@@ -12,7 +12,6 @@ import {
   resetCliCrashReopenCount,
   takeCliSessionsToReopen,
 } from "./cliReopenAfterRestart";
-import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createSessionService } from "../sessions/sessionService";
 import { cliHookConversationSummary } from "./cliTurnSignals";
@@ -88,18 +87,23 @@ describe("CLI reopen after restart", () => {
       { sessionId: "chat-machine", midTurn: true, kind: "chat" },
     ]);
 
-    // The left entries cannot be written back (the temp file's name is
-    // taken by a folder): the list goes back whole, and this runtime takes
+    // The left entries cannot be written back. The list goes back whole, and this runtime takes
     // nothing from it, least of all the entry left for the other runtime.
     recordCliSessionsToReopen(root, [
       { sessionId: "chat-machine", midTurn: true, kind: "chat" },
       { sessionId: "cli-f", midTurn: false },
     ], () => stoppedAt);
-    const blockedWrite = path.join(resolveAdeLayout(root).cacheDir, `reopen-cli-after-restart.${process.pid}.json.${process.pid}.tmp`);
-    fs.mkdirSync(blockedWrite);
-    expect(takeCliSessionsToReopen(root, DAY_MS, aMinuteLater, undefined, (entry) => entry.sessionId === "chat-machine"))
-      .toEqual([]);
-    fs.rmdirSync(blockedWrite);
+    const open = fs.openSync;
+    const blockedWrite = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+      if (flags === "wx") throw new Error("Cannot create temp file");
+      return open(file, flags, mode);
+    });
+    try {
+      expect(takeCliSessionsToReopen(root, DAY_MS, aMinuteLater, undefined, (entry) => entry.sessionId === "chat-machine"))
+        .toEqual([]);
+    } finally {
+      blockedWrite.mockRestore();
+    }
     expect(takeCliSessionsToReopen(root, DAY_MS, aMinuteLater)).toEqual([
       { sessionId: "chat-machine", midTurn: true, kind: "chat" },
       { sessionId: "cli-f", midTurn: false },

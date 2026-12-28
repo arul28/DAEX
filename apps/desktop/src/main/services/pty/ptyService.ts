@@ -3726,6 +3726,7 @@ export function createPtyService({
   };
   const runtimeStates = new Map<string, RuntimeStateEntry>();
   const dataListeners = new Set<PtyDataListener>();
+  const turnOutputListeners = new Map<string, Set<(ptyId: string, data: string) => void>>();
   const exitListeners = new Set<PtyExitListener>();
   const relaunchingCliSessions = new Set<string>();
   const transcriptDependentWorkBySession = new Map<string, Promise<void>>();
@@ -11017,7 +11018,19 @@ export function createPtyService({
         : null;
       const workCopyShell = workCopyOwnerId != null;
       const laneRuntimeEnv = workCopyShell ? {} : (await getLaneRuntimeEnv?.(laneId)) ?? {};
-      internal.beforeLaunch?.();
+      try {
+        internal.beforeLaunch?.();
+      } catch (error) {
+        // No PTY exists yet. A retained row would look like a completed arrival on retry.
+        await endTranscriptStream(transcriptStream).catch(() => {});
+        if (!existingSession) {
+          launchingSessions.delete(sessionId);
+          clearIdleTimer(sessionId);
+          runtimeStates.delete(sessionId);
+          sessionService.deleteSession(sessionId);
+        }
+        throw error;
+      }
       const sessionLinearEnv = getSessionLinearEnv?.({ sessionId, chatSessionId }) ?? {};
       const explicitNoColor = hasEnvKey(effectiveArgs.env ?? {}, "NO_COLOR") || hasEnvKey(laneRuntimeEnv, "NO_COLOR");
       const explicitForceColor = hasEnvKey(effectiveArgs.env ?? {}, "FORCE_COLOR") || hasEnvKey(laneRuntimeEnv, "FORCE_COLOR");
@@ -12390,6 +12403,14 @@ export function createPtyService({
         void maybeUpgradePiSessionLease(entry);
         resyncLiveSessionRowIfNeeded(entry, ptyId);
         appendRecentOutput(entry, data);
+        // A single chunk can contain both the reply and its turn-end signal.
+        // Capture it before parsing signals, independently of UI batching.
+        const listeners = turnOutputListeners.get(sessionId);
+        if (listeners && !entry.authOnly && !entry.signInHold) {
+          for (const listener of listeners) {
+            try { listener(ptyId, data); } catch { /* A collector cannot block the terminal. */ }
+          }
+        }
         // Copilot's own word that Ctrl-C stopped the turn. Its `agentStop` can
         // land either side of it, so a notice right after the end counts too.
         if (entry.toolTypeHint === "copilot" && entry.cliTurn && data.includes(COPILOT_CANCEL_NOTICE)) {
@@ -14711,6 +14732,10 @@ export function createPtyService({
       return interrupted;
     },
 
+    getLivePtyId(sessionId: string): string | null {
+      return liveEntryBySessionId(sessionId)?.[0] ?? null;
+    },
+
     /** Whether a live (non-disposed) PTY currently backs `sessionId`. */
     hasLivePty(sessionId: string): boolean {
       if (!sessionId) return false;
@@ -15589,6 +15614,16 @@ export function createPtyService({
       }
       await terminalShellPreferences.writeDefaultShellId(shellId);
       return await readShellSettings();
+    },
+
+    onCliTurnOutput(sessionId: string, listener: (ptyId: string, data: string) => void): () => void {
+      const listeners = turnOutputListeners.get(sessionId) ?? new Set();
+      listeners.add(listener);
+      turnOutputListeners.set(sessionId, listeners);
+      return () => {
+        listeners.delete(listener);
+        if (!listeners.size) turnOutputListeners.delete(sessionId);
+      };
     },
 
     onData(listener: PtyDataListener): () => void {

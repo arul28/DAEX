@@ -1,3 +1,6 @@
+import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
+import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
+import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
 import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
 import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIMED_OUT_REFUSAL, PENDING_INPUT_TIME_LIMIT_KEY, readPendingInputTimeLimit, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
@@ -15495,7 +15498,7 @@ export function createAgentChatService(args: {
     // rows are still archived, only the processes are left alone.
     // `resumeSession` + `hasLivePty` reopen the agent CLIs a stopped runtime
     // left open (`reopenCliSessionsAfterRestart`); `showSessionNotice` says why.
-    & Partial<Pick<ReturnType<typeof createPtyService>, "listTerminals" | "previewTerminal" | "onExit" | "waitForResumeTargetBackfill" | "ensureResumeTargets" | "dispose" | "isSessionOwnedByLivePeerRuntime" | "resumeSession" | "hasLivePty" | "showSessionNotice">>
+    & Partial<Pick<ReturnType<typeof createPtyService>, "listTerminals" | "previewTerminal" | "onCliTurnOutput" | "getLivePtyId" | "onExit" | "waitForResumeTargetBackfill" | "ensureResumeTargets" | "dispose" | "isSessionOwnedByLivePeerRuntime" | "resumeSession" | "hasLivePty" | "showSessionNotice">>
     // The `ade chat` commands a tracked agent CLI answers (`agentCliSessionActions.ts`).
     & Partial<Pick<ReturnType<typeof createPtyService>, "interruptAgentCli" | "restartAgentCli" | "regenerateAgentCliTitle" | "isRelaunchingCli">>
     // A person's text for a CLI (`agentCliTyping.ts`): `typeLineIntoAgentCli` for an older
@@ -68830,7 +68833,7 @@ export function createAgentChatService(args: {
     ptyService: ptyService ?? null,
     isTrackedAgentCliSession,
     agentCliOwnedByAnotherRuntime,
-    deliverWakeToSession: (wakeArgs) => deliverWakeToSession(wakeArgs),
+    deliverWakeToSession,
     armQueuedSend: ({ sessionId, text, metadata }) => armQueuedAgentCliSend({ sessionId, text, metadata }),
     hasQueuedSends: hasQueuedAgentCliSends,
     cancelQueuedSends: cancelQueuedCliSends,
@@ -75191,7 +75194,10 @@ export function createAgentChatService(args: {
       if (!links || ![links.linear, links.github, links.jira].every((list) => Array.isArray(list)
         && list.every((link) => link?.issue && typeof link.issue.id === "string"
           && typeof link.issue.title === "string" && typeof link.includeInPr === "boolean"
-          && typeof link.closeOnMerge === "boolean" && (!link.issue.url || sanitizePortableReferenceUrl(link.issue.url) === link.issue.url)))) {
+          && typeof link.closeOnMerge === "boolean" && (!link.issue.url || sanitizePortableReferenceUrl(link.issue.url) === link.issue.url)))
+        || !links.linear.every(({ issue }) => parseLaneLinearIssueValue(issue)?.id === issue.id)
+        || !links.github.every(({ issue }) => parseLaneGitHubIssueValue(issue)?.id === issue.id)
+        || !links.jira.every(({ issue }) => parseLaneJiraIssueValue(issue)?.id === issue.id)) {
         throw new Error("The handoff capsule has invalid issue links.");
       }
       assertPortableText(JSON.stringify(links), 2_000_000, "issue links");
@@ -76813,6 +76819,7 @@ export function createAgentChatService(args: {
       gitBundleSupport: true,
       batchMoveSupport: 1,
       cliMoveSupport: 1,
+      issueLinkSupport: 1,
       heldMessageSupport: 1,
     };
   };
@@ -109898,13 +109905,11 @@ export function createAgentChatService(args: {
   // Callers waiting for a tracked CLI's turn to end (`waitForCliTurn`): an
   // automation step that started a CLI, which used to count as done the moment
   // the terminal opened.
-  type CliTurnWaitReason = "turn_ended" | "turn_failed" | "needs_input" | "exited" | "closed" | "timeout";
-  const cliTurnWaiters = new Map<string, Set<(reason: CliTurnWaitReason) => void>>();
-  const settleCliTurnWaiters = (sessionId: string, reason: CliTurnWaitReason): void => {
-    const waiters = cliTurnWaiters.get(sessionId);
-    if (!waiters) return;
-    cliTurnWaiters.delete(sessionId);
-    for (const settle of waiters) settle(reason);
+  type CliTurnWaitReason = "relaunching" | "turn_ended" | "interrupted" | "turn_failed" | "idle_timeout" | "needs_input" | "exited" | "closed" | "timeout";
+  type CliTurnWaiter = (reason: CliTurnWaitReason, startedAt?: string | null) => void;
+  const cliTurnWaiters = new Map<string, Set<CliTurnWaiter>>();
+  const settleCliTurnWaiters = (sessionId: string, reason: CliTurnWaitReason, startedAt?: string | null): void => {
+    for (const settle of cliTurnWaiters.get(sessionId) ?? []) settle(reason, startedAt);
   };
   const settleAllCliTurnWaiters = (): void => {
     for (const sessionId of [...cliTurnWaiters.keys()]) settleCliTurnWaiters(sessionId, "closed");
@@ -109919,7 +109924,9 @@ export function createAgentChatService(args: {
    * the timeout. Only where the pty surface has no turn signal does it poll,
    * and only while someone waits.
    */
-  const waitForCliTurn = async (args: { sessionId: string; timeoutMs?: number | null }, dispatch?: AbortSignal): Promise<{
+  const waitForCliTurn = async (args: { sessionId: string; timeoutMs?: number | null }, dispatch?: {
+    signal: AbortSignal; prompt: string; idleTimeoutMs?: number | null;
+  }): Promise<{
     sessionId: string;
     status: "completed" | "failed" | "stopped" | "timed_out" | "needs_input";
     output: string;
@@ -109928,8 +109935,11 @@ export function createAgentChatService(args: {
     const tracked = readTrackedCliRow(sessionId);
     if (!tracked) throw new Error(`Session '${sessionId}' is not a tracked agent CLI session.`);
     const timeoutMs = typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
-      ? Math.floor(args.timeoutMs)
-      : 2 * 60 * 60_000;
+      ? dispatch ? clampTurnTimerMs(args.timeoutMs) : Math.floor(args.timeoutMs)
+      : dispatch ? null : 2 * 60 * 60_000;
+    const dispatchedAt = Date.now();
+    let output = "";
+    let ptyId = ptyService?.getLivePtyId?.(sessionId);
     const reason = !dispatch && tracked.row.status !== "running"
       ? "exited" as const
       : cliChildReportsClosed
@@ -109938,21 +109948,42 @@ export function createAgentChatService(args: {
           let pollTimer: ReturnType<typeof setTimeout> | null = null;
           let sawTurn = false;
           const cancel = () => settle("closed");
-          const settle = (value: CliTurnWaitReason) => {
-            dispatch?.removeEventListener("abort", cancel);
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          let unsubscribe: (() => void) | undefined;
+          const settle: CliTurnWaiter = (value, startedAt) => {
+            if (value === "relaunching" && !dispatch) return;
+            if (dispatch && startedAt && Date.parse(startedAt) < dispatchedAt) return;
+            dispatch?.signal.removeEventListener("abort", cancel);
+            unsubscribe?.();
             clearTimeout(timer);
+            clearTimeout(idleTimer);
             if (pollTimer) clearTimeout(pollTimer);
             const waiters = cliTurnWaiters.get(sessionId);
             waiters?.delete(settle);
             if (waiters && waiters.size === 0) cliTurnWaiters.delete(sessionId);
             resolve(value);
           };
-          const timer = setTimeout(() => settle("timeout"), timeoutMs);
-          timer.unref?.();
+          const timer = timeoutMs ? setTimeout(() => settle("timeout"), timeoutMs) : undefined;
+          timer?.unref?.();
           const waiters = cliTurnWaiters.get(sessionId) ?? new Set();
           waiters.add(settle);
           cliTurnWaiters.set(sessionId, waiters);
-          dispatch?.addEventListener("abort", cancel, { once: true });
+          if (dispatch) {
+            dispatch.signal.addEventListener("abort", cancel, { once: true });
+            const idle = dispatch.idleTimeoutMs;
+            if (idle && Number.isFinite(idle) && idle > 0) {
+              idleTimer = setTimeout(() => settle("idle_timeout"), clampTurnTimerMs(idle));
+              idleTimer.unref?.();
+            }
+            // Only output from this dispatch belongs in the run summary. The
+            // provider's last reply and the screen can both belong to a prior turn.
+            unsubscribe = ptyService?.onCliTurnOutput?.(sessionId, (writerId, data) => {
+              ptyId ??= writerId;
+              if (writerId !== ptyId || !data) return;
+              output = (output + data).slice(-32_768);
+              idleTimer?.refresh();
+            });
+          }
           if (getCliTurnStatus(sessionId)?.pendingInputUserOnly) return settle("needs_input");
           if (ptyService?.onTrackedCliTurnEnded) return;
           const poll = () => {
@@ -109968,9 +109999,31 @@ export function createAgentChatService(args: {
           pollTimer = setTimeout(poll, CLI_TURN_WAIT_FALLBACK_POLL_MS);
           pollTimer.unref?.();
         });
-    if (dispatch?.aborted) return { sessionId, status: "stopped", output: "" };
+    if (dispatch?.signal.aborted) return { sessionId, status: "stopped", output: "" };
     if (reason === "needs_input") {
       return { sessionId, status: "needs_input", output: "Sign in to the CLI on its machine to continue." };
+    }
+    if (dispatch) {
+      if (reason === "timeout" || reason === "idle_timeout") {
+        const limit = reason === "timeout" ? "time" : "inactivity";
+        if (!ptyId || !ptyService?.getLivePtyId || ptyId === ptyService.getLivePtyId(sessionId)) {
+          try {
+            await ptyService?.interruptAgentCli?.(sessionId);
+          } catch (error) {
+            logger.warn("agent_chat.cli_limit_interrupt_failed", { sessionId, error: getErrorMessage(error) });
+          }
+        }
+        return { sessionId, status: "timed_out", output: `The CLI reached the automation's ${limit} limit.` };
+      }
+      const status = reason === "turn_ended" ? "completed" : reason === "turn_failed" ? "failed" : "stopped";
+      const tail = lastMeaningfulTerminalLines(output, undefined, { prompt: dispatch.prompt, afterPrompt: true });
+      const terminalTail = tail ? redactSecrets(tail) : null;
+      return {
+        sessionId,
+        status,
+        output: status === "completed" ? terminalTail ?? ""
+          : composeCliChildReport({ status, scope: "turn", exitCode: null, terminalTail }),
+      };
     }
     const row = readTrackedCliRow(sessionId)?.row ?? tracked.row;
     const provider = tracked.lineage?.provider ?? row.resumeMetadata?.provider ?? providerFromTool(row.toolType ?? null) ?? "";
@@ -109990,8 +110043,8 @@ export function createAgentChatService(args: {
     }
     const endStatus = reason === "exited"
       ? cliChildResultStatus(row) ?? "completed"
-      : reason === "turn_failed" ? "failed" : "completed";
-    const status = endStatus === "stopped" && providerMessage ? "completed" : endStatus;
+      : reason === "turn_failed" ? "failed" : reason === "interrupted" ? "stopped" : "completed";
+    const status = reason === "exited" && endStatus === "stopped" && providerMessage ? "completed" : endStatus;
     return {
       sessionId,
       status,
@@ -110030,7 +110083,11 @@ export function createAgentChatService(args: {
     logger.warn("agent_chat.cli_wait_restore_failed", { error: getErrorMessage(error) });
   }
   const unsubscribeCliChildExit = ptyService?.onExit?.((event) => {
-    if (event.relaunching) return;
+    if (event.relaunching) {
+      // A replacement process cannot complete an in-flight automation turn.
+      settleCliTurnWaiters(event.sessionId, "relaunching");
+      return;
+    }
     chatWebhooks?.signal(event.sessionId, { type: "cli_exit", status: event.exitCode ? "failed" : "completed" });
     settleCliTurnWaiters(event.sessionId, "exited");
     // Nobody is left in the terminal to read a card's answer.
@@ -110069,7 +110126,8 @@ export function createAgentChatService(args: {
     // the same turn then ends again with `done`. The waiter keeps waiting.
     const turnOver = event.outcome !== "needs-input";
     if (turnOver) {
-      settleCliTurnWaiters(event.sessionId, event.outcome === "failed" ? "turn_failed" : "turn_ended");
+      settleCliTurnWaiters(event.sessionId, event.outcome === "failed" ? "turn_failed"
+        : event.outcome === "interrupted" ? "interrupted" : "turn_ended", event.turnStartedAt);
       // A move queued for this CLI's turn end (`--when-turn-ends`, a batch) runs now.
       crossMachineHandoff?.onTurnSettled(event.sessionId);
     }
@@ -115917,13 +115975,17 @@ export function createAgentChatService(args: {
       if (getCliTurnStatus(sessionId)?.pendingInputUserOnly) {
         return { ...base, outputText: "", status: "failed", errorMessage: "Sign in to the CLI on its machine to continue." };
       }
-      // Register before typing so even a synchronous turn end reaches us.
+      // Register inside the per-CLI send queue, after mention expansion and
+      // readiness checks, but before sendToSession can finish synchronously.
       const dispatch = new AbortController();
-      const result = waitForCliTurn({ sessionId, timeoutMs }, dispatch.signal);
+      let result: ReturnType<typeof waitForCliTurn> | undefined;
       try {
         await agentCliActions.messageSession(cli, {
           sessionId, text, attachments, contextAttachments, metadata, kind: "auto",
-        }, true);
+        }, () => {
+          result = waitForCliTurn({ sessionId, timeoutMs }, { signal: dispatch.signal, prompt: trimmed, idleTimeoutMs });
+        });
+        if (!result) throw new Error("The CLI did not receive the automation message.");
         onDispatched?.();
       } catch (error) {
         dispatch.abort();

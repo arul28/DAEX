@@ -106,7 +106,7 @@ export type AgentCliSessionActionDeps = {
   hasBlockingCliCard: (sessionId: string) => boolean;
   agentCliOwnedByAnotherRuntime: (sessionId: string) => boolean;
   /** Types the text at the CLI's prompt, or answers "deferred" while it cannot take it (`agentCliWakes.ts`). */
-  deliverWakeToSession: (args: AgentChatMessageSessionArgs) => Promise<"delivered" | "deferred">;
+  deliverWakeToSession: (args: AgentChatMessageSessionArgs, options?: { beforeTyping?: () => void }) => Promise<"delivered" | "deferred">;
   /** A durable wait on the CLI itself that types the text once it is idle (`chatWaitRegistry`). Returns its id. */
   armQueuedSend: (args: { sessionId: string; text: string; metadata?: Record<string, unknown> | null }) => Promise<{ id: string }>;
   /** Whether durable sends are already queued for this CLI: a new one goes behind them. */
@@ -207,8 +207,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     // A DAEX card marks the session row only. The live PTY can independently
     // report a prompt alongside the card. An enriched row alone cannot prove it.
     const liveState = deps.ptyService?.getRuntimeState?.(row.id, row.status);
-    if (row.attentionSource === "provider_structured") return liveState === "waiting-input";
-    return !row.attentionSource && (liveState ?? row.runtimeState) === "waiting-input";
+    return liveState === "waiting-input" || (!liveState && !row.attentionSource && row.runtimeState === "waiting-input");
   };
 
   // Files are staged on this machine by the chat upload API. Resolve project
@@ -261,7 +260,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const messageSession = async (
     row: TerminalSessionSummary,
     args: AgentChatMessageSessionArgs,
-    requireImmediate = false,
+    beforeTyping?: () => void,
   ): Promise<AgentChatMessageSessionResult> => {
     const sessionId = row.id;
     assertRunsHere(sessionId, "message");
@@ -278,7 +277,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     const queue = async (): Promise<AgentChatMessageSessionResult> => {
       // A blocking automation must observe its own turn, never the one
       // ahead of it or a queued send that could outlive the run.
-      if (requireImmediate) throw new AdeExpectedError("The CLI is busy or waiting for input. Retry when it is ready.", "user");
+      if (beforeTyping) throw new AdeExpectedError("The CLI is busy or waiting for input. Retry when it is ready.", "user");
       const queued = await deps.armQueuedSend({ sessionId, text, metadata: args.metadata as Record<string, unknown> | null | undefined });
       logger.info("agent_chat.cli_message_queued", { sessionId, waiterId: queued.id });
       return { ...base, routedAction: "steer", delivery: "queued", queued: true, steerId: queued.id };
@@ -288,13 +287,13 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       const stopped = await requirePty().interruptAgentCli?.(sessionId);
       if (!stopped) throw new Error(`This ${BRAND.NAME} runtime cannot interrupt a CLI session.`);
       if (!(await waitUntilReady(sessionId, CLI_INTERRUPT_SEND_READY_WAIT_MS))) return await queue();
-      const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata });
+      const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata }, { beforeTyping });
       if (delivered === "deferred") return await queue();
       return { ...base, routedAction: "interrupt-replace", delivery: "sent" };
     }
     // Texts already queued for this CLI go first: a new send waits behind them.
     if (isTypingBusy(row) || awaitingInputBefore || await deps.hasQueuedSends(sessionId)) return await queue();
-    const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata });
+    const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata }, { beforeTyping });
     if (delivered === "deferred") return await queue();
     return { ...base, routedAction: "sendMessage", delivery: "sent" };
   };
@@ -435,7 +434,9 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       const provider = providerOf(row);
       // Prefer a provider-local alias. Unknown native IDs can be newer than the catalog.
       const descriptor = provider && (resolveModelDescriptorForProvider(model, provider) ?? resolveModelDescriptorForProvider(model));
-      if (!provider || (descriptor && resolveProviderGroupForModel(descriptor) !== provider)) {
+      // OpenCode takes provider/model directly, including other providers' catalog IDs.
+      const nativeRoute = provider === "opencode" && /^[^/\s]+\/\S+$/.test(model);
+      if (!provider || (!nativeRoute && descriptor && resolveProviderGroupForModel(descriptor) !== provider)) {
         throw new AdeExpectedError(`${providerName(row)} requires a compatible model. Check available models with daex chat models.`, "user");
       }
     }
