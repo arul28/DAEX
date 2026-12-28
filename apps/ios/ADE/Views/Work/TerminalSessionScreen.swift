@@ -72,10 +72,6 @@ struct TerminalSessionScreen: View {
       .onReceive(keyboardShowPublisher) { _ in handleKeyboardWillShow() }
       .onReceive(keyboardHidePublisher) { _ in keyboardVisible = false }
       .onReceive(pasteboardPublisher) { _ in refreshPasteboardState() }
-      // An agent CLI on an ADE Cloud computer, on screen: the Index may
-      // answer that agent (it says "Sponsored" in its own reply). A terminal
-      // never shows a card.
-      .background(WorkSponsoredViewerBeacon(instanceId: sponsoredViewerInstanceId))
   }
 
   /// The ADE Cloud lane computer of an agent CLI on screen; nil on the person's own machines.
@@ -150,6 +146,12 @@ struct TerminalSessionScreen: View {
         .overlay(alignment: .top) {
           if controller.isLoadingHistory {
             TerminalHistoryShimmer()
+          }
+        }
+        .overlay(alignment: .top) {
+          if isWatchedAgentCli && session.signInNeeded == nil && linkLive && !controller.hasExited {
+            TerminalCliSponsoredOverlay(instanceId: sponsoredViewerInstanceId, sessionId: session.id, controller: controller)
+              .id(session.id)
           }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -356,7 +358,7 @@ struct TerminalSessionScreen: View {
 
       // The session's DAEX Cloud computer: asleep, waking or awake, as a chat's
       // header shows it. Nothing on the person's own machines.
-      CloudLaneHeaderStateButton(fleetKey: sessionMachineKey, inTerminal: true, chatId: session.id)
+      CloudLaneHeaderStateButton(fleetKey: sessionMachineKey, inTerminal: true, trackedCli: isWatchedAgentCli, chatId: session.id)
 
       if isAgentCli && !controller.hasExited {
         Button {
@@ -915,6 +917,41 @@ struct TerminalMessageBar: View, Equatable {
       draft.markSent(notice: notice)
     case .kept(let notice):
       draft.notice = notice
+    }
+  }
+}
+
+/// The chat dock outside SwiftTerm layout. No transcript or terminal buffer enters an ad request.
+struct TerminalCliSponsoredOverlay: View {
+  let instanceId: String?
+  let sessionId: String
+  @ObservedObject var controller: TerminalSessionController
+  @StateObject private var slot = WorkSponsoredSlotModel()
+
+  var body: some View {
+    let turn = controller.cliTurn
+    VStack(spacing: 0) {
+      if let instanceId, let finished = turn?.finished {
+        // The shared reply slot owns the one-time consent question and notice.
+        WorkSponsoredReplySlot(instanceId: instanceId, sessionId: sessionId, turn: finished, cli: true, slot: slot, dockAvailable: true)
+      }
+      WorkSponsoredDockSlot(
+        instanceId: instanceId, sessionId: sessionId, turnActive: turn?.active == true,
+        waitingOnPerson: turn?.active == false && turn?.endedAt == nil,
+        turn: turn?.finished, slot: slot, chatTitle: "Interactive CLI", sentTurn: turn?.sent, cli: true
+      )
+    }
+    .padding(.horizontal, 8)
+    .padding(.top, 4)
+    .background(WorkSponsoredViewerBeacon(
+      instanceId: instanceId, slot: slot, chatId: sessionId, sentTurn: turn?.sent, dockAvailable: true, cli: true
+    ).allowsHitTesting(false))
+    .onReceive(controller.$cliTurn.dropFirst()) { event in
+      guard let event, event.submit, slot.chatVisible, CloudSponsoredStore.shared.appActive else { return }
+      CloudSponsoredStore.shared.noteUserActive()
+      if let instanceId {
+        cloudNoteMessageSent(instanceId: instanceId, sessionId: sessionId, messageId: event.turnId)
+      }
     }
   }
 }

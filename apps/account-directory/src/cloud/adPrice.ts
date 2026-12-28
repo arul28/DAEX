@@ -29,6 +29,32 @@ import { isPendingId, loadAccount, logCloud, reportCloudFailure, settleStatement
 import { usedStatement } from "./timerIdle";
 
 /**
+ * One address space for ad proofs, stopped turns and background cards. A
+ * tracked CLI has its own screen even when a parent agent launched it.
+ * Chat copies retain the native subagent exclusion. Never include shells.
+ */
+export const AD_COPIES_SQL = `(
+  select user_id, chat_id, instance_id, updated_at, last_activity_at, 'chat' as kind,
+    (parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer') as child
+  from cloud_chat_copies
+  union all
+  select user_id, session_id, instance_id, updated_at, last_activity_at, kind, 0
+  from cloud_session_copies where kind = 'cli'
+)`;
+
+/** A known shell must not qualify for even the unsaved-first-message exception. */
+export async function adCopyPlace(env: GravityEnv, userId: string, chatId: string, instanceId: string | null) {
+  const row = await env.DB.prepare(`
+    select count(*) as total, max(child) as child, max(?3 is null or instance_id = ?3) as here,
+      max(kind = 'cli') as cli,
+      exists(select 1 from cloud_session_copies where user_id = ?1 and session_id = ?2 and kind = 'shell') as shell
+    from ${AD_COPIES_SQL} where user_id = ?1 and chat_id = ?2
+  `).bind(userId, chatId, instanceId).first<{ total: number; child: number; here: number; cli: number; shell: number }>();
+  const place = !row || (!row.total && !row.shell) ? "unsaved" : row.here && !row.child ? "here" : "elsewhere";
+  return { place, cli: Boolean(row?.cli) } as const;
+}
+
+/**
  * Pricing v3: the ad price (`docs/features/ade-cloud/README.md`, "Plans,
  * credits and sizes"). Account-wide, so the server decides it: for every
  * minute of every cloud computer and cloud iPhone, the full price or the ad
@@ -45,8 +71,8 @@ import { usedStatement } from "./timerIdle";
  *    or a finished reply asked for an ad (`POST /cloud/sponsored/ad`, whatever
  *    Gravity answered). A proof counts only from a country with ads, from the
  *    account that pays for the computer, once per (account, chat, turn);
- * 3. its brain reports no full-price work while it is awake (an agent CLI
- *    session, an automation), and no outside agent sent it a message through
+ * 3. its brain reports no full-price work while it is awake (a shell running an
+ *    untracked agent CLI, an automation), and no outside agent sent it a message through
  *    the account server whose turn may still run (`noteActivityReport`).
  *
  * The rate lives on the computer row (`multiplier_milli`) and the meter's

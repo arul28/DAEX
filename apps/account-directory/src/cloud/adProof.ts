@@ -1,5 +1,5 @@
 import type { CloudWaitUntil } from "./analytics";
-import { PERSON_START_PREFIX, UNSAVED_CHAT_WINDOW_MS, adContextFor, adsOnHere, cloudNetworkOf, computerRatesMilli, countAdProof, countStoredFirstProof, firstMessageRoom, messageTurnIds, noteCloudNetworkProof, noteUnverified, readFirstProof, repeatOfCountedMessage, type ProofAnswer } from "./adPrice";
+import { PERSON_START_PREFIX, UNSAVED_CHAT_WINDOW_MS, adContextFor, adCopyPlace, adsOnHere, cloudNetworkOf, computerRatesMilli, countAdProof, countStoredFirstProof, firstMessageRoom, messageTurnIds, noteCloudNetworkProof, noteUnverified, readFirstProof, repeatOfCountedMessage, type ProofAnswer } from "./adPrice";
 import type { CloudAdProofAnswer } from "./contract";
 import { blockedReason, freeModelAdGate, honorGpc, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
@@ -40,21 +40,6 @@ async function v3ForSent(env: GravityEnv, userId: string, now: number): Promise<
   return pricingV3Reaches(env, userId, sentModeCache.mode);
 }
 
-/**
- * Where a chat's saved copies are for one computer: `here` (a person's chat
- * it saved), `unsaved` (no copy anywhere yet: a first message, or a chat the
- * server has never seen), or `elsewhere` (another computer's, or a
- * subagent's). With no computer, `here` means saved on any of them.
- */
-async function chatPlace(env: GravityEnv, userId: string, chatId: string, instanceId: string | null): Promise<"here" | "unsaved" | "elsewhere"> {
-  const copies = await env.DB.prepare(`
-    select count(*) as total, coalesce(max(parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer'), 0) as child, coalesce(max(? is null or instance_id = ?), 0) as here
-    from cloud_chat_copies where user_id = ? and chat_id = ?
-  `).bind(instanceId, instanceId, userId, chatId).first<{ total: number; child: number; here: number }>();
-  if (!copies || copies.total === 0) return "unsaved";
-  return copies.here && !copies.child ? "here" : "elsewhere";
-}
-
 /** Why ads don't hold for this request (the country, the plan, the person's answer: `adsOnHere`), or null when they do. */
 async function adsOffHere(env: GravityEnv, request: Request, account: AccountRow, now: number): Promise<"no_ads_here" | "ads_off" | null> {
   const who = sponsoredRequester(request);
@@ -84,7 +69,8 @@ async function proveSent(
   const refused = (reason: CloudAdProofAnswer["reason"]): ProofAnswer => ({ counted: false, reason });
   const userId = account.user_id;
   const who = sponsoredRequester(request);
-  const free = await freeModelAdGate(env, userId, input.chatId, who, now);
+  const copy = await adCopyPlace(env, userId, input.chatId, shortString(input.instanceId, 64));
+  const free = copy.cli ? null : await freeModelAdGate(env, userId, input.chatId, who, now);
   const freeModel = free != null && !("reason" in free) && free.verifiedChat;
   if (!freeModel) {
     const off = await adsOffHere(env, request, account, now);
@@ -93,7 +79,7 @@ async function proveSent(
   const computer = await ownCloudComputer(env, userId, input.instanceId);
   const place = !computer ? null
     : (computer.runner_chat_id ? await borrowedComputerAdPlace(env, userId, computer.instance_id, input.chatId) : null)
-      ?? await chatPlace(env, userId, input.chatId, computer.instance_id);
+      ?? copy.place;
   const instanceId = computer && (place === "here" || (place === "unsaved" && !freeModel)) ? computer.instance_id : null;
   const phoneId = await ownLivePhone(env, userId, input.phoneId);
   if (!instanceId && !phoneId) return refused("not_cloud");
@@ -105,7 +91,7 @@ async function proveSent(
     return refused("unverified");
   }
   if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
-  const saved = instanceId ? place === "here" : (await chatPlace(env, userId, input.chatId, null)) === "here";
+  const saved = instanceId ? place === "here" : (await adCopyPlace(env, userId, input.chatId, null)).place === "here";
   // The new computer's own first message, sent by the app before the tick counted it: counted now as the
   // create priced it (its whole window from the create, `countStoredFirstProof`), so this is its repeat.
   if (computer && readFirstProof(computer.ad_first_proof)?.messageId === input.messageId) await countStoredFirstProof(env, account, computer, now);
@@ -153,7 +139,7 @@ export const PERSON_START_GRACE_MS = 2 * 60_000;
  * minute on, has the price with ads. Ads must hold here, as for `/sent`;
  * nothing from the network of the account's own cloud computers; never for a
  * computer awake longer than `PERSON_START_GRACE_MS`. Not found while Pricing
- * v3 doesn't reach the account. A CLI, an agent, an automation and every
+ * v3 doesn't reach the account. A shell command, an agent, an automation and every
  * server-side wake never send it, so they keep the full price until a
  * person's message.
  */

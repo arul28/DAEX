@@ -56,10 +56,10 @@ export async function pruneSponsored(env: GravityEnv, scheduledTime: number): Pr
 const FORMAT_WORDS: Record<CloudSponsoredFormat, string> = { below_reply: "under the reply", inline: "inline", above_prompt: "above the prompt box" };
 
 /** Which format one of Gravity's placement rows is, by its id (`ade-<surface>-<slug>`) or its type. */
-function formatOfPlacement(entry: Record<string, unknown>): CloudSponsoredFormat | null {
+function formatOfPlacement(entry: Record<string, unknown>): keyof typeof PLACEMENTS | null {
   const key = String(entry.placement_id ?? entry.slug ?? entry.placement ?? "");
-  for (const [format, slot] of Object.entries(PLACEMENTS) as [CloudSponsoredFormat, (typeof PLACEMENTS)[CloudSponsoredFormat]][]) {
-    if (key === slot.placement || key.endsWith(`-${slot.slug}`)) return format;
+  for (const [format, slot] of Object.entries(PLACEMENTS) as [keyof typeof PLACEMENTS, (typeof PLACEMENTS)[CloudSponsoredFormat]][]) {
+    if (key === slot.placement || key === slot.slug || key.endsWith(`-${slot.slug}`)) return format;
   }
   return null;
 }
@@ -99,12 +99,26 @@ export async function sponsoredAbReport(env: GravityEnv, now: number, days: numb
   }
   const weights = settings.gravity_format_split.split("-").map(Number);
   const ratio = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null);
+  const economics = (format: keyof typeof PLACEMENTS) => {
+    const placements = gravity?.filter((entry) => formatOfPlacement(entry) === format) ?? null;
+    const sum = (field: string) => (placements ?? []).reduce((acc, entry) => acc + (typeof entry[field] === "number" ? entry[field] as number : 0), 0);
+    const impressions = sum("impressions");
+    const clicks = sum("clicks");
+    return placements ? { impressions, clicks, ctr: ratio(clicks, impressions), revenue: Math.round(sum("revenue") * 100) / 100 } : null;
+  };
   return {
     format: settings.gravity_format,
     split: settings.gravity_format_split,
     days,
     since,
     gravityReadable: gravity != null,
+    // CLI is a placement, never an experiment arm. Include timed and routed requests and retries.
+    cliTop: {
+      requests: total.get("ad_request:cli_top") ?? 0,
+      fills: total.get("ad_fill:cli_top") ?? 0,
+      hides: total.get("ad_hide:cli_top") ?? 0,
+      gravity: economics("cli_top"),
+    },
     arms: SPLIT_ARMS.map((format, index) => {
       const arm = (arms.results ?? []).filter((row) => row.format === format);
       const inTest = arm.find((row) => row.source === "split");
@@ -114,10 +128,6 @@ export async function sponsoredAbReport(env: GravityEnv, now: number, days: numb
       // A turn's second request (after the send's no card) in its own columns: `requests` and `fills` stay first requests.
       const retries = total.get(`ad_retry:${format}`) ?? 0;
       const retryFills = total.get(`ad_retry_fill:${format}`) ?? 0;
-      const placements = gravity?.filter((entry) => formatOfPlacement(entry) === format) ?? null;
-      const sum = (field: string) => (placements ?? []).reduce((acc, entry) => acc + (typeof entry[field] === "number" ? entry[field] as number : 0), 0);
-      const impressions = sum("impressions");
-      const clicks = sum("clicks");
       return {
         format,
         name: FORMAT_WORDS[format],
@@ -133,7 +143,7 @@ export async function sponsoredAbReport(env: GravityEnv, now: number, days: numb
         retryFills,
         hides,
         hidesPerCard: ratio(hides, fills),
-        gravity: placements ? { impressions, clicks, ctr: ratio(clicks, impressions), revenue: Math.round(sum("revenue") * 100) / 100 } : null,
+        gravity: economics(format),
       };
     }),
   };
@@ -163,6 +173,9 @@ export async function sponsoredReportLines(env: GravityEnv, day: string, freeCos
     `Sponsored (${mode}${live ? ", live" : ", test ads"}): ${n("ad_request")} ad requests, ${n("ad_fill")} filled; `
     + `${n("ad_retry") > 0 ? `${n("ad_retry")} second requests after a send's no card, ${n("ad_retry_fill")} filled; ` : ""}${n("card_request") + n("routed_request") > 0 ? `${n("card_request")} timed and ${n("routed_request")} routed card requests, ${n("card_fill")} filled, ${n("card_hide")} hidden; ` : ""}${n("index_request")} Index searches, ${n("index_pick")} picks.`,
   ];
+  if (n("ad_request:cli_top") || n("ad_fill:cli_top") || n("ad_hide:cli_top")) {
+    lines.push(`CLI top cards: ${n("ad_request:cli_top")} asked, ${n("ad_fill:cli_top")} filled, ${n("ad_hide:cli_top")} hidden.`);
+  }
   const byFormat = SPLIT_ARMS.filter((format) => n(`ad_request:${format}`) + n(`ad_fill:${format}`) + n(`ad_hide:${format}`) > 0)
     .map((format) => `${FORMAT_WORDS[format]} ${n(`ad_request:${format}`)} asked, ${n(`ad_fill:${format}`)} filled, ${n(`ad_hide:${format}`)} hidden`);
   if (byFormat.length) lines.push(`Formats (${(await readCloudSettings(env)).gravity_format}): ${byFormat.join("; ")}.`);

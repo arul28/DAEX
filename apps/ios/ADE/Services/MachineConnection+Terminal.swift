@@ -239,6 +239,10 @@ extension MachineConnection: TerminalStreamTransport {
           let sessionId = dict["sessionId"] as? String,
           let chunk = dict["data"] as? String,
           terminalStream.subscribed.contains(sessionId) else { return }
+    if chunk.isEmpty, let turn = TerminalCliTurn.decode(dict) {
+      terminalStream.handlers[sessionId]?(.cliTurn(turn))
+      return
+    }
     let endOffset = (dict["offset"] as? NSNumber)?.intValue
     guard let deliverable = terminalStream.orderedChunk(
       sessionId: sessionId,

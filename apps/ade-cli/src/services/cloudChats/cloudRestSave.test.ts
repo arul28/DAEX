@@ -1096,6 +1096,7 @@ describe("createCloudRestSave PR wakes", () => {
         },
       ];
       let live: string | null = null;
+      let ready = false;
       const runtime = {
         projectId: "project-1",
         projectRoot: dir,
@@ -1110,7 +1111,7 @@ describe("createCloudRestSave PR wakes", () => {
           getTranscriptWindow: () => ({ endOffset: 12 }),
           terminalSnapshotPath: (id: string) => path.join(dir, `${id}.snap.json`),
           readCloudTerminalSnapshot: async () => live,
-          readTranscriptTail: async ({ raw }: { raw: boolean }) => raw
+          readTranscriptTail: async ({ raw }: { raw: boolean }) => !ready ? "" : raw
             ? "old progress\r\x1b[K\x1b[32mfinished cleanly\x1b[0m\r\n\x1b[31mBearer abcdefghijklmnop\x1b[0m"
             : "finished cleanly\n",
         },
@@ -1138,6 +1139,20 @@ describe("createCloudRestSave PR wakes", () => {
       });
 
       const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      const saveLive = (id: string, edge: "start" | "end") => saver.saveCli(runtime, "registry-id", id, edge);
+      sessions[0]!.tracked = false;
+      await saveLive("cli-sub-1", "start");
+      await saveLive("shell-1", "end");
+      expect(uploads).toHaveLength(0);
+      sessions[0]!.tracked = true;
+      // No screen at turn start yet. Turn end must retry even if the disk
+      // write offset has not advanced. Simultaneous notifications coalesce.
+      await saveLive("cli-sub-1", "start");
+      expect(uploads).toHaveLength(0);
+      ready = true;
+      await Promise.all([saveLive("cli-sub-1", "end"), saveLive("cli-sub-1", "end")]);
+      expect(uploads).toMatchObject([{ sessionId: "cli-sub-1", row: { kind: "cli", projectId: "registry-id" } }]);
+      // Rest reuses the live mark and adds only the shell.
       await run();
       expect(uploads).toHaveLength(2);
       const cold = uploads.find((u) => u.sessionId === "cli-sub-1")!;

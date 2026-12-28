@@ -1,4 +1,4 @@
-import { adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import { AD_COPIES_SQL, adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
 import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSponsoredCardRules, type CloudSponsoredSidebarContext } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { isMeteredStatus } from "./plans";
@@ -140,11 +140,11 @@ export async function cardRulesAccountState(
 }
 
 /**
- * The launch rows a chat's own agent made: `madeBy` names a chat (`agent: "chat"`), never an automation
+ * The launch rows a chat's own agent made: `madeBy` names a chat or tracked CLI, never an automation
  * or an outside agent (DAEX MCP), whose work is the full price. `chat_id`: the chat it names (the app's word).
  */
 const madeByChatSql = (table: string): string => `case when json_valid(${table}.request_json)
-  and json_extract(${table}.request_json, '$.madeBy.kind') = 'agent' and json_extract(${table}.request_json, '$.madeBy.agent') = 'chat'
+  and json_extract(${table}.request_json, '$.madeBy.kind') = 'agent' and json_extract(${table}.request_json, '$.madeBy.agent') in ('chat', 'cli')
   then json_extract(${table}.request_json, '$.madeBy.chatSessionId') end`;
 
 /** The most chats `routedParentChats` names: the ones that made a lane most lately. */
@@ -376,19 +376,15 @@ const ROUTED_MAX_RETRY_MS = 15 * 60_000;
 
 export type OwedRouted = { instanceId: string; chatId: string; laneName: string | null };
 
-type LinkRow = { launch_id: string; instance_id: string; session_id: string; lane_name: string | null };
-
-/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
-const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
-  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
+type LinkRow = { parent_kind: "chat" | "cli"; launch_id: string; instance_id: string; session_id: string; lane_name: string | null };
 
 /**
  * The one lane computer a routed card in `parentChatId` is for now, or the
  * time to ask again. Only a computer the server made for a launch whose
- * `madeBy` names this chat (`agent: "chat"`, the app's word; never an
+ * `madeBy` names this chat or CLI (the app's word; never an
  * automation's or an outside agent's), with its own chat (`session_id`), a
  * person's (no parent) that this very computer saved, still the account's own
- * and awake, with two prices, not held at the full price (a CLI session, an
+ * and awake, with two prices, not held at the full price (a raw shell agent, an
  * automation, an outside agent), its own chat not on a screen now, and its ad
  * time ended or ending within `leadMs`. Of those, the one whose ad time ends
  * first. Never `exceptInstanceId` (the parent chat's own computer), never a
@@ -402,18 +398,19 @@ export async function owedRoutedCard(
   exceptInstanceId: string | null,
   leadMs: number,
   now: number,
-): Promise<{ owed: OwedRouted } | { retryInMs: number }> {
+): Promise<{ cliParent: boolean; owed: OwedRouted } | { retryInMs: number }> {
   // The lane's own chat, saved by the lane's own computer, as a person's chat (root or standalone peer):
   // never the parent's own computer, and never a launch whose computer hasn't reported and saved its chat.
   const links = await env.DB.prepare(`
-    select l.launch_id, l.instance_id, l.session_id, coalesce(c.lane_name, l.lane_name) as lane_name
+    select l.launch_id, l.instance_id, l.session_id, coalesce(c.lane_name, l.lane_name) as lane_name,
+      json_extract(l.request_json, '$.madeBy.agent') as parent_kind
     from cloud_launches l
     join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id and c.deleted_at is null
     where l.user_id = ?1 and l.instance_id is not null and l.state not in ('cancelled', 'retrying')
       and l.session_id is not null and l.session_id <> ?2 and l.launch_id <> ?2
       and ${madeByChatSql("l")} = ?2
-      and exists (select 1 from cloud_chat_copies k where k.user_id = l.user_id and k.chat_id = l.session_id and k.instance_id = l.instance_id and ${NOT_SUBAGENT_COPY_SQL("k")})
-      and not exists (select 1 from cloud_chat_copies p where p.user_id = l.user_id and p.chat_id = ?2 and p.instance_id = l.instance_id)
+      and exists (select 1 from ${AD_COPIES_SQL} k where k.user_id = l.user_id and k.chat_id = l.session_id and k.instance_id = l.instance_id and not k.child)
+      and not exists (select 1 from ${AD_COPIES_SQL} p where p.user_id = l.user_id and p.chat_id = ?2 and p.instance_id = l.instance_id)
     order by l.created_at desc limit 20
   `).bind(account.user_id, parentChatId).all<LinkRow>();
   const byInstance = new Map<string, LinkRow>();
@@ -436,7 +433,7 @@ export async function owedRoutedCard(
   if (first) {
     const link = byInstance.get(first.computer.instance_id)!;
     // The card is kept (and hidden) under the lane's own chat.
-    return { owed: { instanceId: first.computer.instance_id, chatId: link.session_id, laneName: link.lane_name } };
+    return { cliParent: link.parent_kind === "cli", owed: { instanceId: first.computer.instance_id, chatId: link.session_id, laneName: link.lane_name } };
   }
   const soonest = Math.min(...priced.map(({ until }) => (until ?? now) - leadMs - now));
   return { retryInMs: Number.isFinite(soonest) ? Math.min(ROUTED_MAX_RETRY_MS, Math.max(60_000, Math.ceil(soonest))) : ROUTED_IDLE_RETRY_MS };
@@ -459,7 +456,7 @@ export async function owedSidebarCard(
   exclude: { instanceId: string | null; phoneId: string | null },
   leadMs: number,
   now: number,
-): Promise<{ owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {
+): Promise<{ cli?: boolean; owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {
   const userId = account.user_id;
   const [computersRes, viewersRes, phonesRes] = await Promise.all([
     env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null and awake_since is not null").bind(userId).all<ComputerRow>(),
@@ -501,11 +498,12 @@ export async function owedSidebarCard(
         };
       }
       const chatRow = await env.DB.prepare(`
-        select chat_id from cloud_chat_copies
-        where user_id = ? and instance_id = ? and ${NOT_SUBAGENT_COPY_SQL("cloud_chat_copies")}
+        select chat_id, kind from ${AD_COPIES_SQL}
+        where user_id = ? and instance_id = ? and not child
         order by updated_at desc limit 1
-      `).bind(userId, winner.computer.instance_id).first<{ chat_id: string }>();
+      `).bind(userId, winner.computer.instance_id).first<{ chat_id: string; kind: string }>();
       return {
+        cli: chatRow?.kind === "cli",
         owed: {
           kind: "computer",
           instanceId: winner.computer.instance_id,

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { cliAdTurnOf, type TrackedCliTurnActivity } from "../../../../desktop/src/main/services/pty/turnSignals/turnState";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
 import type { createSessionService } from "../../../../desktop/src/main/services/sessions/sessionService";
 import { nowIso, toOptionalString } from "../../../../desktop/src/main/services/shared/utils";
@@ -74,7 +75,7 @@ export type SyncTerminalBackend = {
     | "restoreDesktopSizeBySessionId"
     | "writeBySessionId"
     | "readScreenSnapshot"
-  >;
+  > & Partial<Pick<ReturnType<typeof createPtyService>, "onCliTurnActivity" | "getCliTurnActivity">>;
   sessionService: Pick<ReturnType<typeof createSessionService>, "get">;
 };
 
@@ -136,6 +137,8 @@ export type SyncTerminalStreamsContext<P extends SyncTerminalStreamPeer> = {
   /** A live push the peer may miss under backpressure. */
   send(peer: P, type: SyncEnvelope["type"], payload: unknown): void;
   peerDeviceId(peer: P): string | null;
+  /** Derived from the authenticated controller, never the input envelope. */
+  inputOrigin(peer: P): "desktop" | "mobile" | undefined;
   closePeer(peer: P, code: number, reason: string): void;
   /** This ingress's own project, or null for the projectless ingress. */
   hostedBackend: SyncTerminalBackend | null;
@@ -301,6 +304,27 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
 
   // --- Live output -----------------------------------------------------------
 
+  // The phone may be attached through a light link with no live session list.
+  // Publish only to that session's subscribers. An attach can restore an active
+  // turn, but only a new submit can write /sent. Old peers ignore empty chunks.
+  function deliverTurn(peer: P, backend: SyncTerminalBackend, event: TrackedCliTurnActivity): void {
+    const { sessionId } = event;
+    if (!ctx.isPeerReceiving(peer) || !peer.subscribedSessionIds.has(sessionId) || !ctx.inputOrigin(peer)) return;
+    const ptyId = backend.sessionService.get(sessionId)?.ptyId;
+    if (!ptyId) return;
+    ctx.send(peer, "terminal_data", {
+      sessionId, ptyId, data: "", at: nowIso(),
+      cliAdTurn: { ...cliAdTurnOf(event), submit: event.kind === "cliTurnSubmit" },
+    } satisfies SyncTerminalDataPayload);
+  }
+
+  const hosted = ctx.hostedBackend;
+  const stopHostedTurns = hosted?.ptyService.onCliTurnActivity?.((event) => {
+    for (const peer of ctx.peers()) {
+      if (!routeFor(peer, event.sessionId)) deliverTurn(peer, hosted, event);
+    }
+  });
+
   function deliverData(peer: P, payload: SyncTerminalDataPayload): void {
     if (!ctx.isPeerReceiving(peer) || !peer.subscribedSessionIds.has(payload.sessionId)) return;
     if (peer.pendingTerminalSnapshots.has(payload.sessionId) && enqueueTerminalSnapshotEvent(peer, payload.sessionId, {
@@ -353,7 +377,10 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
       routes = new Map();
       routesByPeer.set(peer, routes);
     }
-    routes.set(sessionId, { projectId, backend: runtime, stopEvents });
+    const stopTurns = runtime.ptyService.onCliTurnActivity?.((event) => {
+      if (event.sessionId === sessionId) deliverTurn(peer, runtime, event);
+    });
+    routes.set(sessionId, { projectId, backend: runtime, stopEvents: () => { stopTurns?.(); stopEvents(); } });
   }
 
   // --- Subscribe -------------------------------------------------------------
@@ -569,6 +596,8 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
         snapshot ??= replacingSnapshotPayload(backend, sessionId, session, transcriptSnapshot);
         if (!ctx.sendRequired(peer, "terminal_snapshot", snapshot, envelope.requestId)) break;
         barrierCompleted = true;
+        const currentTurn = backend.ptyService.getCliTurnActivity?.(sessionId);
+        if (currentTurn) deliverTurn(peer, backend, currentTurn);
         for (const event of flush.events) {
           const sent = event.kind === "data"
             ? ctx.sendRequired(peer, "terminal_data", event.payload)
@@ -829,7 +858,10 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
       sendFailure("dedupe_capacity", "Too many terminal inputs are awaiting retry-window expiry.");
       return;
     }
-    const accepted = backend.ptyService.writeBySessionId(sessionId, data);
+    const origin = ctx.inputOrigin(peer);
+    const accepted = origin
+      ? backend.ptyService.writeBySessionId(sessionId, data, origin)
+      : backend.ptyService.writeBySessionId(sessionId, data);
     if (!accepted) {
       ctx.logger.info("sync.terminal_input_no_active_pty", { sessionId });
       sendFailure("session_not_live", "This terminal session is no longer live.");
@@ -967,6 +999,7 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
      * outlives this ingress, so it gets its desktop size back.
      */
     releaseAll(): void {
+      stopHostedTurns?.();
       liveTerminalStreamInstances.delete(liveInstance);
       for (const peer of ctx.peers()) {
         for (const sessionId of peer.subscribedSessionIds) {

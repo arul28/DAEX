@@ -68624,7 +68624,7 @@ export function createAgentChatService(args: {
     getChatWaits: () => chatWaits,
     isTrackedAgentCliSession,
     expandMentions: (mentionArgs) => chatMentionService.applyChatMentionExpansion(mentionArgs),
-    deliverWakeToSession: (wakeArgs) => deliverWakeToSession(wakeArgs),
+    deliverWakeToSession,
     agentCliTypingDeferred,
     isDisposed: () => serviceDisposed,
   });
@@ -100171,8 +100171,8 @@ export function createAgentChatService(args: {
     sessionExists: (sessionId) => Boolean(sessionService.get(sessionId)),
     // A tracked agent CLI takes its wake typed at its prompt (see
     // `deliverWakeToSession`); a chat takes it as a message.
-    messageSession: async (args) => {
-      if (storageOwed.isMarked() || wakeHeld(args.sessionId) || await deliverWakeToSession(args) === "deferred") throw new ChatWakeDeferredError(args.sessionId);
+    messageSession: async (args, cliOrigin) => {
+      if (storageOwed.isMarked() || wakeHeld(args.sessionId) || await deliverWakeToSession(args, { cliOrigin }) === "deferred") throw new ChatWakeDeferredError(args.sessionId);
     },
     canReceiveWake: (sessionId) => {
       const row = sessionService.get(sessionId);

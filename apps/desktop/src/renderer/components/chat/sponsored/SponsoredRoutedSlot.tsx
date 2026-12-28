@@ -2,8 +2,6 @@ import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentChatEventEnvelope } from "../../../../shared/types";
 import { isGravityUrl, type CloudSponsoredAd, type CloudSponsoredAdAnswer, type CloudSponsoredMessage, type CloudSponsoredRouted } from "../../../../shared/adeCloud";
-import { cloudRoutedCardLabel } from "../../../../shared/cloudAdPriceWords";
-import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { cloudAccountGeneration } from "../../../state/cloudAccountStore";
 import { onNextInput, personActiveWithin } from "../../../state/sponsoredPresence";
@@ -61,11 +59,12 @@ function routedContextMessages(events: readonly AgentChatEventEnvelope[], done: 
 
 /**
  * A card for a lane this chat made on its own cloud computer (`phase: "routed"`),
- * docked above the prompt box with a line naming the lane.
+ * docked like an own card. The Why dialog identifies the source lane.
  */
-export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive, paneVisible, activeMs, gapMs, windowMs, test }: {
+export function SponsoredRoutedSlot({ cli, instanceId, sessionId, events, turnActive, paneVisible, activeMs, gapMs, windowMs, test }: {
   instanceId: string | null;
   sessionId: string;
+  cli?: boolean;
   events: readonly AgentChatEventEnvelope[];
   turnActive: boolean;
   paneVisible: boolean;
@@ -120,8 +119,8 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
       const generation = cloudAccountGeneration();
       const { events: now, finished: done } = askRef.current;
       const running = done ? null : sentTurn(now);
-      const messages = withText ? routedContextMessages(now, done, running) : [];
-      if (withText && !messages.length) return later(ROUTED_FALLBACK_MS);
+      const messages = withText && !cli ? routedContextMessages(now, done, running) : [];
+      if (withText && !cli && !messages.length) return later(ROUTED_FALLBACK_MS);
       void askRouted({
         instanceId,
         chatId: sessionId,
@@ -129,7 +128,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
         phase: "routed",
         messages,
         device: sponsoredDevice(),
-        format: "above_prompt",
+        format: cli && withText ? "cli_top" : "above_prompt",
         surface: sponsoredSurface(),
         renderer: "web1",
       })
@@ -174,7 +173,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
       if (timer != null) window.clearTimeout(timer);
       cancelInput?.();
     };
-  }, [visible, dock, finishedId, sessionId, instanceId, activeMs, slotId]);
+  }, [cli, visible, dock, finishedId, sessionId, instanceId, activeMs, slotId]);
 
   const receivedAt = card?.receivedAt ?? null;
   useEffect(() => {
@@ -221,15 +220,11 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
     void window.ade?.cloud?.sponsoredHide?.({ chatId: card.routed.chatId, turnId: card.key }).catch(() => undefined);
   };
   const gravityAd = card.ad.gravity;
-  const label = card.proved ? cloudRoutedCardLabel(card.routed.laneName ? laneDisplayName({ name: card.routed.laneName }) : null) : null;
   const routedWhy: SponsoredWhyContext = { kind: "routed", chatId: card.routed.chatId, laneName: card.routed.laneName, proved: card.proved };
   return createPortal(
-    <div className="ade-sponsored-routed">
-      {label ? <p className="ade-sponsored-routed-label">{label}</p> : null}
-      {gravityAd && isGravityUrl(gravityAd.clickUrl)
-        ? <SponsoredGravityCard ad={gravityAd} place="bottom_page" brand={card.ad.brand} onHide={hide} whyContext={routedWhy} feedback={{ chatId: card.routed.chatId, turnId: card.key }} />
-        : <SponsoredDockCard ad={card.ad} test={test} onHide={hide} whyContext={routedWhy} />}
-    </div>,
+    gravityAd && isGravityUrl(gravityAd.clickUrl)
+      ? <SponsoredGravityCard ad={gravityAd} place="bottom_page" brand={card.ad.brand} onHide={hide} whyContext={routedWhy} feedback={{ chatId: card.routed.chatId, turnId: card.key }} />
+      : <SponsoredDockCard ad={card.ad} test={test} onHide={hide} whyContext={routedWhy} />,
     dock,
   );
 }

@@ -144,7 +144,7 @@ import {
   parseHelloPayload,
   parsePairingRequestPayload,
 } from "./syncHelloProtocol";
-import { commandErrorResult, evaluateRemoteCommandPolicy, isInteractiveControllerPeer, isLiveSessionCommand } from "./syncRemoteCommandService";
+import { commandErrorResult, controllerCommandContext, evaluateRemoteCommandPolicy, isInteractiveControllerPeer, isLiveSessionCommand } from "./syncRemoteCommandService";
 import { isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import {
@@ -1076,6 +1076,7 @@ export function createBrainProjectActionsSyncHandler(
   });
   // Terminals of every open project, routed by the project each envelope names.
   const terminalStreams = createSyncTerminalStreams<BrainPeerState>({
+    inputOrigin: (peer) => peer.authKind === "paired" ? controllerCommandContext(peer, "terminal_input").cliOrigin : undefined,
     logger: args.logger,
     peers: () => peers,
     isPeerReceiving: (peer) => peer.authenticated && peer.ws.readyState === WS_OPEN,

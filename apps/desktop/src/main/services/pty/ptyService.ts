@@ -84,6 +84,7 @@ import type { TerminalShellPreferenceStore } from "./terminalShells";
 import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
 import { detectDevServersInChunk, devServerRegistry } from "../devServers/devServerRegistry";
+import { parseSessionInputOrigin, type CliHumanOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { buildCliHelperModelCandidates, hasModelControlMarkup, isNamingMetaReply } from "../chat/sessionNaming";
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
@@ -253,6 +254,7 @@ import {
   cliTurnQuietEndAllowed,
   isHookCliTurnSource,
   cliTurnHooksOverdue,
+  CLI_TURN_HOOK_OVERDUE_MS,
   CLI_TURN_HOOK_SOCKET_ENV,
   oscTurnSignalFor,
   VENDOR_OSC_TURN_CLIS,
@@ -262,6 +264,17 @@ import {
   isExactCliTurnSource,
   mergeClaudeHookSettings,
   noteCliTurnSubmit,
+  noteCliPromptTyping,
+  noteCliActivityInput,
+  cliAdTurnOf,
+  cliTurnActivity,
+  finishCliActivity,
+  type CliTurnActivity,
+  cliWorkIndicator,
+  cliScreenShowsSelectionMenu,
+  type CliPromptDraft,
+  type CliInputSource,
+  type TrackedCliTurnActivity,
   openCodeEventReplyText,
   openCodeEventTurnSignal,
   openCodeEventGoal,
@@ -1056,7 +1069,7 @@ type PtySignInHold = {
   resumeFirstMessage: (() => void) | null;
 };
 
-type PtyEntry = {
+type PtyEntry = CliPromptDraft & {
   /** Set only by the private login path, never caller-supplied PtyCreateArgs. */
   authOnly?: boolean;
   pty: IPty;
@@ -1258,6 +1271,7 @@ type PtyEntry = {
    * CLI's own signals when it has them (cliTurnSignals.ts). Null for shells.
    */
   cliTurn: CliTurnState | null;
+  cliAdTurn?: TerminalSessionSummary["cliAdTurn"];
   /**
    * When an exact signal last moved the turn to idle, the user-input count at
    * that moment, and whether keys typed since the last Enter (a draft) were
@@ -1299,14 +1313,6 @@ type PtyEntry = {
    * no hook, so the typed line is the only sign of it.
    */
   cliGoalTypedLine?: string;
-  /**
-   * The line typed into a tracked agent CLI since its last Enter
-   * (`noteCliPromptTyping`), null when keys that move the cursor or recall
-   * history made it unknowable. The line sent becomes the row's subtitle.
-   */
-  cliPromptLine?: string | null;
-  /** Inside a bracketed paste: its line breaks are part of the prompt, not Enter. */
-  cliPromptInPaste?: boolean;
   /**
    * The write a menu just took as its answer (`cliKeyAnswersMenu`), so the
    * first-prompt capture of the same write skips it (`tryCliUserTitleFromWrite`).
@@ -1629,6 +1635,7 @@ function terminatePtyProcessTree(
 
 /** One live terminal, for the cloud busy list. */
 export type CloudBusyTerminalFacts = {
+  authOnly?: boolean;
   kind: "agent_cli" | "shell";
   state: TerminalRuntimeState;
   atPrompt: boolean | null;
@@ -2211,21 +2218,6 @@ function clearResumeScanTimer(entry: Pick<PtyEntry, "resumeScanTimer">): void {
   if (!entry.resumeScanTimer) return;
   clearTimeout(entry.resumeScanTimer);
   entry.resumeScanTimer = null;
-}
-
-/**
- * Whether the bottom of a CLI's screen shows a selection menu: a pointer on a
- * numbered option ("❯ 1. Yes") or a menu's key hints ("↑↓ to navigate",
- * "Enter to select", "Esc to cancel"). Only the last lines count; a menu
- * closed earlier can still be in an output tail above them.
- */
-function cliScreenShowsSelectionMenu(screen: string): boolean {
-  const bottom = screen.split("\n").filter((line) => line.trim()).slice(-14).join("\n").toLowerCase();
-  if (!bottom) return false;
-  return /^[ \t│|]*[❯›▶►●→][ \t]*\d{1,2}[.)][ \t]/mu.test(bottom)
-    || /(?:↑\s*\/?\s*↓|up\s*\/\s*down|arrow keys)[^\n]{0,24}\b(?:navigate|move|select|choose)\b/u.test(bottom)
-    || /\b(?:enter|return|⏎)\s+to\s+(?:select|confirm|choose|apply)\b/u.test(bottom)
-    || /\besc(?:ape)?\s+to\s+(?:cancel|close|go back|dismiss)\b/u.test(bottom);
 }
 
 type RecentOutputRingFields = Pick<
@@ -7084,6 +7076,7 @@ export function createPtyService({
     entry.openCodeLease?.release();
     entry.openCodeLease = null;
     entry.disposed = true;
+    if (entry.cliTurn) publishCliActivity(entry, finishCliActivity(entry.cliTurn, "interrupted", Date.now()));
     recordCliTurnRunning(entry);
     entry.attentionRequested = false;
     // The process that was serving those ports is gone, so the launchpad chips
@@ -7516,52 +7509,6 @@ export function createPtyService({
   };
 
   /**
-   * Follows the line typed into a tracked agent CLI and returns the line an
-   * Enter sent (null when none was sent, or when it cannot be known). Keys
-   * that move the cursor or recall history (any escape sequence but a paste's
-   * markers and focus reports) make the line unknowable until the next Enter;
-   * a paste's line breaks are part of the prompt.
-   */
-  const noteCliPromptTyping = (entry: PtyEntry, data: string): string | null => {
-    let line: string | null = entry.cliPromptLine ?? "";
-    let inPaste = entry.cliPromptInPaste === true;
-    let sent: string | null = null;
-    for (let index = 0; index < data.length; index += 1) {
-      const char = data[index]!;
-      if (char === "\x1b") {
-        if (data.startsWith("\x1b[200~", index)) {
-          inPaste = true;
-          index += 5;
-          continue;
-        }
-        if (data.startsWith("\x1b[201~", index)) {
-          inPaste = false;
-          index += 5;
-          continue;
-        }
-        if (!data.startsWith("\x1b[I", index) && !data.startsWith("\x1b[O", index)) line = null;
-        const sequence = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(data.slice(index, index + 32));
-        index += sequence ? sequence[0].length - 1 : 0;
-        continue;
-      }
-      if ((char === "\r" || char === "\n") && !inPaste) {
-        if (char === "\n" && data[index - 1] === "\r") continue;
-        sent = line;
-        line = "";
-        continue;
-      }
-      if (line == null) continue;
-      if (char === "\r" || char === "\n") line += " ";
-      else if (char === "\x7f" || char === "\b") line = line.slice(0, -1);
-      else if (char === "\x15" || char === "\x03") line = "";
-      else if (char >= " " && line.length < 4_096) line += char;
-    }
-    entry.cliPromptLine = line;
-    entry.cliPromptInPaste = inPaste;
-    return sent;
-  };
-
-  /**
    * Whether one key written to a tracked CLI is a menu's answer, not the first
    * letter of a prompt: a lone number or letter while the CLI waits on the
    * person, or typed into an empty line while its screen shows a selection
@@ -7704,6 +7651,19 @@ export function createPtyService({
   // --- Tracked agent CLI turns (cliTurnSignals.ts) ---------------------------
 
   const cliPersonSubmitListeners = new Set<(sessionId: string) => void>();
+  const activityListeners = new Set<(event: TrackedCliTurnActivity) => void>();
+  const publishCliActivity = (entry: PtyEntry, events: CliTurnActivity[]): void => {
+    if (!entry.tracked || entry.authOnly || !events.length) return;
+    entry.cliAdTurn = cliAdTurnOf(events[events.length - 1]!);
+    try { sessionService.notifyChanged(entry.sessionId); } catch { /* best effort */ }
+    for (const event of events) {
+      const activity = { ...event, sessionId: entry.sessionId, laneId: entry.laneId, provider: providerFromTool(entry.toolTypeHint) };
+      for (const listener of activityListeners) {
+        try { listener(activity); } catch { /* a listener's failure is its own */ }
+      }
+    }
+  };
+
   const cliTurnStartedListeners = new Set<(event: TrackedCliTurnStartedEvent) => void>();
   /** A stopped CLI's process id until it has exited, for `stopAndWaitForExit` retries. */
   const pendingAgentCliExitPids = new Map<string, number>();
@@ -7951,7 +7911,13 @@ export function createPtyService({
       && (signal.reason === "interrupted" || signal.reason === "quiet")
       ? turn.turnStartedAt
       : null;
+    const queued = turn.submittedWhileWorking;
     const transition = reduceCliTurn(turn, signal, origin, now);
+    // A queued wake keeps the Work row running across Stop. It cannot extend
+    // the human turn or inherit its proof.
+    if (!transition && queued && !turn.submittedWhileWorking && signal.kind === "ended") {
+      publishCliActivity(entry, finishCliActivity(turn, signal.reason, now));
+    }
     if (
       interruptedTurnStartedAt != null
       && entry.cliSubagents
@@ -8041,6 +8007,8 @@ export function createPtyService({
       emitRuntimeSignalThrottled(entry, runtimeState);
       try { sessionService.notifyChanged(entry.sessionId); } catch { /* best effort */ }
     }
+    publishCliActivity(entry, cliTurnActivity(turn, transition.to === "idle" && entry.cliLastTurnInterrupted
+      ? { ...transition, endReason: "interrupted" } : transition, now, randomUUID));
     announceCliTurnTransition(entry, transition, now);
     // Copilot, Devin and Antigravity keep the reply only in their own stores.
     if (transition.to === "idle" && transition.announce && (transition.endReason === "stop" || transition.endReason === "quiet")) {
@@ -8097,7 +8065,7 @@ export function createPtyService({
   const noteCliGoalTypedLine = cliGoalTracker.noteTypedLine;
 
   /** Input written to a tracked agent CLI, before it reaches the terminal. */
-  const noteCliTurnInput = (entry: PtyEntry, data: string | undefined, submitted: boolean): void => {
+  const noteCliTurnInput = (entry: PtyEntry, data: string, submitted: boolean, inputSource: CliInputSource = "programmatic"): void => {
     const turn = entry.cliTurn;
     if (!turn) return;
     if (turn.source === "claude-hooks" && typeof data === "string" && data.length > 0) {
@@ -8112,7 +8080,15 @@ export function createPtyService({
       entry.cliPromptLine = "";
       entry.cliMenuKeyWrite = data;
     }
-    const sentLine = !menuKey && typeof data === "string" && data.length > 0 ? noteCliPromptTyping(entry, data) : null;
+    const sentLine = menuKey ? null : noteCliPromptTyping(entry, data, inputSource);
+    noteCliActivityInput(turn, entry, inputSource, data, sentLine, () => {
+      if (entry.signInHold || entry.vendorPromptShown || entry.cliDeviceSignInShown) return null;
+      const provider = providerFromTool(entry.toolTypeHint);
+      const screen = agentCliReadinessText(entry);
+      if (vendorQuestionOnScreen(entry, provider, screen)
+        || (provider && (launchDialogVisible(entry, provider) || signedOutScreenIn(provider, screen)))) return null;
+      return screen;
+    }, Date.now());
     // An Enter while the CLI waits answers its menu; that is no prompt.
     if (sentLine != null && before !== "needs-input") noteSentPromptForSubtitle(entry, sentLine, before);
     // Copilot, Grok and Cursor go on working after Esc; Ctrl-C stops their turn.
@@ -8137,7 +8113,7 @@ export function createPtyService({
       // turn already idle here: an interrupt then is no goal reached.
       if (interrupt) cancelCliGoalReachedCheck(entry);
     }
-    if (submitted) {
+    if (submitted && !menuKey && entry.cliPromptCommitted && before !== "needs-input" && sentLine !== "") {
       noteCliTurnSubmit(turn, before);
       // A line sent while the output guess already reads working makes it a
       // turn now, with no new signal (`recordCliTurnRunning` writes only on a change).
@@ -10029,7 +10005,7 @@ export function createPtyService({
     if (state) state.runningSince = Date.now();
   };
 
-  const markPtyUserInput = (entry: PtyEntry, data?: string): void => {
+  const markPtyUserInput = (entry: PtyEntry, data: string, inputSource: CliInputSource = "programmatic"): void => {
     const submitted = typeof data === "string" && isTurnSubmitWrite(data);
     // A line sent while a CLI's turn runs (Claude queues it) is no new turn:
     // the row's elapsed keeps that turn's start.
@@ -10045,7 +10021,7 @@ export function createPtyService({
       // The reply text held so far answered the line before this one.
       entry.cliReplyText = null;
     }
-    if (entry.cliTurn) noteCliTurnInput(entry, data, submitted);
+    if (entry.cliTurn) noteCliTurnInput(entry, data, submitted, inputSource);
     if (entry.tracked && isTrackedAgentCliToolType(entry.toolTypeHint)) {
       // A submitted line starts a turn, which is what un-settles a chat too.
       // A keystroke alone (scrolling, a half-typed line) does not undo a
@@ -10267,6 +10243,8 @@ export function createPtyService({
         signInRelaunch?: "fresh" | "resume";
         /** Host-only origin for a wake embedded in the resume command. */
         wake?: AgentChatEventMetadata;
+        /** Private sign-in PTY. Only an internal caller can set this. */
+        authOnly?: boolean;
       } = {},
     ): Promise<PtyCreateResult> {
       const signInRelaunch = internal.signInRelaunch ?? null;
@@ -10377,6 +10355,7 @@ export function createPtyService({
       if (existingSession && existingSession.laneId !== laneId) {
         throw new Error(`Terminal session '${requestedSessionId}' belongs to lane '${existingSession.laneId}', not '${laneId}'.`);
       }
+      if (internal.authOnly && existingSession) throw new Error("A private sign-in needs its own terminal.");
       if (existingSession && !existingSession.tracked) {
         throw ptySendPreDeliveryError(`Terminal session '${requestedSessionId}' is not tracked and cannot be resumed.`);
       }
@@ -10437,7 +10416,8 @@ export function createPtyService({
       const ptyId = randomUUID();
       const sessionId = existingSession?.id ?? (requestedSessionId.length ? requestedSessionId : randomUUID());
       const startedAt = new Date().toISOString();
-      const tracked = existingSession?.tracked ?? (args.tracked !== false);
+      // Sign-in terminals never create tracked transcripts or uploadable CLI copies.
+      const tracked = !internal.authOnly && (existingSession?.tracked ?? args.tracked !== false);
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       // Reaching here always spawns a NEW PTY/process — the live-attach case
       // returned above — so resuming a tracked CLI session whose PTY is gone
@@ -11843,6 +11823,7 @@ export function createPtyService({
       // sent now (DAEX's own reopen message, a later prompt) never names it.
       const cliTitleLockedAtLaunch = Boolean(existingSession && !freshRun && cliSessionHasFirstPromptTitle(existingSession));
       const entry: PtyEntry = {
+        authOnly: internal.authOnly,
         pty,
         laneId,
         laneWorktreePath: worktreePath,
@@ -12038,6 +12019,8 @@ export function createPtyService({
             void turnLease.client.session.active().then((active) => {
               if (entry.disposed || !entry.cliTurn) return;
               const running = Boolean(active[turnSessionId]);
+              // Reconciliation is not a live submit. Never bind it to a draft.
+              entry.cliTurn.pendingSubmit = null;
               if (running) applyCliTurnSignal(entry, { kind: "working" }, "opencode-events");
               else if (entry.cliTurn.phase === "working") applyCliTurnSignal(entry, { kind: "ended", reason: "stop" }, "opencode-events");
             }).catch(() => undefined);
@@ -12285,7 +12268,14 @@ export function createPtyService({
             clearIdleTimer(sessionId);
           }
           emitRuntimeSignalThrottled(entry, runtimeState);
-          if (entry.cliTurn && runtimeState !== prevState) noteHeuristicCliRuntimeState(entry, runtimeState);
+          // Typing already set the runtime to running. A provider without
+          // hooks can corroborate the submit without another state change.
+          if (entry.cliTurn?.pendingSubmit && Date.now() - entry.cliTurn.pendingSubmit.submittedAt > CLI_TURN_HOOK_OVERDUE_MS) {
+            entry.cliTurn.pendingSubmit = null;
+          }
+          const work = runtimeState === "running" && entry.cliTurn?.pendingSubmit && cliWorkIndicator(stripAnsi(data));
+          if (entry.cliTurn && (runtimeState !== prevState || work)) noteHeuristicCliRuntimeState(entry, runtimeState);
+          if (work && entry.cliTurn) publishCliActivity(entry, cliTurnActivity(entry.cliTurn, null, Date.now(), randomUUID, true));
         }
 
         // Continuation-command scanning runs an ANSI strip + 2 regex passes over a
@@ -13030,7 +13020,7 @@ export function createPtyService({
         && agentCliMainTurnEndedAndSettled(live[1]);
     },
 
-    async sendToSession(args: PtySendToSessionArgs, wake?: AgentChatEventMetadata): Promise<PtySendToSessionResult> {
+    async sendToSession(args: PtySendToSessionArgs, wake?: AgentChatEventMetadata, cliOrigin?: CliHumanOrigin): Promise<PtySendToSessionResult> {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       const text = typeof args.text === "string" ? args.text.trim() : "";
       if (!sessionId) throw new Error("Session id is required.");
@@ -13084,7 +13074,7 @@ export function createPtyService({
               let generation = entry.userInputGeneration;
               const write = (data: string) => {
                 if (entry.userInputGeneration !== generation) pureWake = undefined;
-                const ok = service.writeBySessionId(targetSessionId, data, "host");
+                const ok = service.writeBySessionId(targetSessionId, data, cliOrigin);
                 generation = entry.userInputGeneration;
                 if (ok && data === submitKey) entry.cliReportOrigin = pureWake;
                 return ok;
@@ -13654,7 +13644,7 @@ export function createPtyService({
       if (!entry) return false;
       // Enter in a CLI chat is a message sent: remember which desktop sent it
       // (or that nobody can tell, when it came without a stamp).
-      if (/[\r\n]/.test(data)) noteSessionInputOrigin(entry.sessionId, inputOrigin);
+      if (!entry.authOnly && /[\r\n]/.test(data)) noteSessionInputOrigin(entry.sessionId, inputOrigin);
       // A terminal's own reply (a CLI's startup query, a focus change) is
       // passed through but is not the user typing.
       const terminalReport = writeIsTerminalReport(data);
@@ -13663,11 +13653,12 @@ export function createPtyService({
           entry.pty.write(data);
         } else {
           entry.lastDirectUserWriteAt = Date.now();
-          markPtyUserInput(entry, data);
+          markPtyUserInput(entry, data, parseSessionInputOrigin(inputOrigin) ? "desktop" : "unstamped");
           claimAgentShellForUser(entry, data);
           entry.pty.write(data);
         }
       } catch (err) {
+        if (entry.cliTurn) entry.cliTurn.pendingSubmit = null;
         logger.warn("pty.write_failed", { ptyId, err: String(err) });
         return false;
       }
@@ -14335,7 +14326,7 @@ export function createPtyService({
      * (e.g. iOS attached after the host process exited — the caller should
      * surface a "session inactive" hint and skip the write).
      */
-    writeBySessionId(sessionId: string, data: string, source: "person" | "host" = "person"): boolean {
+    writeBySessionId(sessionId: string, data: string, inputSource: "programmatic" | CliHumanOrigin = "programmatic"): boolean {
       if (!sessionId || typeof data !== "string") return false;
       const live = liveEntryBySessionId(sessionId);
       if (!live) return false;
@@ -14347,15 +14338,16 @@ export function createPtyService({
           entry.pty.write(data);
           return true;
         }
-        markPtyUserInput(entry, data);
+        markPtyUserInput(entry, data, inputSource);
         claimAgentShellForUser(entry, data);
         entry.pty.write(data);
-        clearCommittedCliActivity(entry, data, source === "person");
+        clearCommittedCliActivity(entry, data, inputSource !== "programmatic");
         tryCliUserTitleFromWrite(entry, data);
         setRuntimeState(entry.sessionId, "running");
         scheduleIdleTransition(entry.sessionId);
         return true;
       } catch (err) {
+        if (entry.cliTurn) entry.cliTurn.pendingSubmit = null;
         logger.warn("pty.write_by_session_failed", { sessionId, err: String(err) });
         return false;
       }
@@ -14369,11 +14361,12 @@ export function createPtyService({
     listBusyFacts(): CloudBusyTerminalFacts[] {
       const facts: CloudBusyTerminalFacts[] = [];
       for (const entry of ptys.values()) {
-        if (entry.disposed || entry.authOnly || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
+        if (entry.disposed || (!entry.authOnly && (!entry.tracked || isChatToolType(entry.toolTypeHint)))) continue;
         const runtime = runtimeStates.get(entry.sessionId);
-        const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
+        const foreground = entry.authOnly ? null : readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
-          kind: isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
+          ...(entry.authOnly ? { authOnly: true } : {}),
+          kind: entry.tracked && isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
           state: runtime?.state ?? "running",
           atPrompt: foreground?.atPrompt ?? (entry.shellPromptVisible ? true : null),
           foreground: foreground?.name ?? null,
@@ -14880,6 +14873,7 @@ export function createPtyService({
             : { currentTurnStartedAt: runningSince ? new Date(runningSince).toISOString() : null }),
           runtimeState,
           ...cliBackgroundWork,
+          ...(liveEntry?.cliAdTurn ? { cliAdTurn: liveEntry.cliAdTurn } : {}),
           // A Claude terminal's goal, from its hooks: this machine's live
           // state, so a Work row on another machine reads it from here too.
           ...(liveEntry?.cliGoal
@@ -15014,6 +15008,7 @@ export function createPtyService({
       entry.openCodeLease?.release();
       entry.openCodeLease = null;
       entry.disposed = true;
+      if (entry.cliTurn) publishCliActivity(entry, finishCliActivity(entry.cliTurn, "interrupted", Date.now()));
       recordCliTurnRunning(entry);
       entry.attentionRequested = false;
       // Same rule as closeEntry: the process serving those ports is going away.
@@ -15390,6 +15385,22 @@ export function createPtyService({
     onTrackedCliPersonSubmit(listener: (sessionId: string) => void): () => void {
       cliPersonSubmitListeners.add(listener);
       return () => { cliPersonSubmitListeners.delete(listener); };
+    },
+
+    /** Content-free, human-confirmed activity. Reattaching never replays /sent. */
+    onCliTurnActivity(listener: (activity: TrackedCliTurnActivity) => void): () => void {
+      activityListeners.add(listener);
+      return () => { activityListeners.delete(listener); };
+    },
+
+    getCliTurnActivity(sessionId: string): TrackedCliTurnActivity | null {
+      const entry = liveEntryBySessionId(sessionId)?.[1];
+      const turn = entry?.cliTurn;
+      if (!entry || !turn?.activeSubmit) return null;
+      return {
+        ...turn.activeSubmit, kind: "cliTurnActive", active: turn.phase === "working",
+        sessionId, laneId: entry.laneId, provider: providerFromTool(entry.toolTypeHint),
+      };
     },
 
     /** A tracked CLI's turn started (see TrackedCliTurnStartedEvent). */

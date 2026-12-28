@@ -14582,7 +14582,7 @@ describe("Pricing v3's ad price", () => {
       expect((await ask({ chatId: "chat-peer", turnId: "t-peer" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ chatId: "chat-sub", turnId: "t-sub" })).reason).toBe("not_cloud");
 
-      // Person-started launch chat passes before cloud_chat_copies uploads; agent-started/automation/CLI launches wait for copy verification.
+      // Person-started chat and CLI launches pass before upload. Agent-started lanes wait for a copy.
       harness.insert("cloud_launches", {
         launch_id: "launch-first", user_id: OWNER, state: "done", kind: "lane", size_id: "small",
         instance_id: INSTANCE, session_id: "chat-brand-new", request_json: JSON.stringify({}),
@@ -14600,7 +14600,7 @@ describe("Pricing v3's ad price", () => {
       });
       expect((await ask({ chatId: "chat-brand-new", turnId: "t-new" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ chatId: "chat-agent-new", turnId: "t-agent-new" })).reason).toBe("not_cloud");
-      expect((await ask({ chatId: "chat-cli-new", turnId: "t-cli-new" })).reason).toBe("not_cloud");
+      expect((await ask({ chatId: "chat-cli-new", turnId: "t-cli-new", messages: [], format: "cli_top" })).ad).toMatchObject({ brand: "Neon" });
 
       // Cloud iPhone ended before reply finished ("Side chat v2"): linked chat within 2h still gets reply card; >2h or unlinked rejected.
       harness.insert("cloud_phones", {

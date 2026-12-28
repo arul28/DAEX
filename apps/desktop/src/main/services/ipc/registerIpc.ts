@@ -10180,7 +10180,7 @@ export function registerIpc({
       text: arg?.text ?? "",
       holdUntilFree: arg?.holdUntilFree === true,
       ...(typeof arg?.clientMessageId === "string" ? { clientMessageId: arg.clientMessageId } : {}),
-    });
+    }, { trustedOrigin: "desktop" });
   });
 
   handle(IPC.agentChatHandoff, async (_event, arg: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {

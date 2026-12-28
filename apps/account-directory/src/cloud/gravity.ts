@@ -53,7 +53,7 @@ import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmall
 import { noFillStatement, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
-import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
+import { AD_COPIES_SQL, adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { handleSent, handleStarted } from "./adProof";
 import { borrowedComputerAdPlace } from "./runnerComputers";
 import { sendOwnerAlert } from "./blocks";
@@ -169,13 +169,13 @@ const DEFAULT_COUNTRIES = ["US", "CA", "GB", "AU"];
 
 /**
  * Gravity's placement for each format, and the slug part of its id: each
- * surface and format is its own registered placement, `ade-<surface>-<slug>`
- * (registered 2026-11-24 with Gravity's placements API), so Gravity reports
- * each one apart. An inline sentence keeps its ad text short.
+ * surface and format needs its own registration, `ade-<surface>-<slug>`.
+ * Only the chat placements were registered on 2026-11-24.
  */
-export const PLACEMENTS: Record<CloudSponsoredFormat, { placement: "below_response" | "bottom_page" | "inline_response"; slug: string; maxChars?: number }> = {
+export const PLACEMENTS: Record<CloudSponsoredFormat | "cli_top", { placement: "below_response" | "bottom_page" | "inline_response"; slug: string; maxChars?: number }> = {
   below_reply: { placement: "below_response", slug: "below" },
   above_prompt: { placement: "bottom_page", slug: "above-prompt" },
+  cli_top: { placement: "bottom_page", slug: "cli-top" },
   inline: { placement: "inline_response", slug: "inline", maxChars: 120 },
 };
 
@@ -498,6 +498,10 @@ export function hashedEmailFor(device: { os: string | null; ua?: string | null; 
   return emailHash;
 }
 
+function cliWorkspaceMessages(): CloudSponsoredMessage[] {
+  return [{ role: "user", content: "Working on a software engineering workspace" }];
+}
+
 function readMessages(value: unknown, keep: number): CloudSponsoredMessage[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry): CloudSponsoredMessage[] => {
@@ -788,7 +792,7 @@ async function stoppedTurnCheck(
 
   if (targets.instanceId) {
     const copy = await env.DB.prepare(`
-      select updated_at, last_activity_at from cloud_chat_copies
+      select updated_at, last_activity_at from ${AD_COPIES_SQL}
       where user_id = ? and chat_id = ? and instance_id = ?
       order by updated_at desc limit 1
     `).bind(userId, chatId, targets.instanceId).first<{ updated_at: number; last_activity_at: number | null }>();
@@ -824,44 +828,37 @@ async function stoppedTurnCheck(
  * non-automation launch on this computer links `chatId` before its first copy
  * uploads. Standalone peer chats spawned by CTO or another chat
  * (`spawn_kind = 'peer'`) count as a person's chat; inline/native subagents
- * stay excluded. `newChat`: a chat with no copy anywhere yet passes too.
- * A borrowed computer runs only what `borrowedComputerAdPlace` says.
+ * stay excluded. An unsaved first turn has a narrower exception in handleAd:
+ * the send and its timed cards can precede the first upload.
  */
 async function chatRunsOn(
   env: GravityEnv,
   userId: string,
   chatId: string,
-  instanceId: string,
-  { newChat = false, now }: { newChat?: boolean; now?: number } = {},
-): Promise<boolean> {
-  const borrowed = await borrowedComputerAdPlace(env, userId, instanceId, chatId);
-  if (borrowed) return borrowed === "here";
-  const copies = await env.DB.prepare(`
-    select count(*) as total,
-      coalesce(max(parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer'), 0) as child,
-      coalesce(max(instance_id = ?), 0) as here
-    from cloud_chat_copies where user_id = ? and chat_id = ?
-  `).bind(instanceId, userId, chatId).first<{ total: number; child: number; here: number }>();
-  if (!copies || copies.total === 0) {
-    if (newChat) return true;
-    if (now == null) return false;
-    // Person-started cloud launches are always root human chats (never subagents, automations, MCP, or CLI).
-    // Agent-started lanes wait for their `cloud_chat_copies` row so `spawn_kind` is verified first.
-    const launch = await env.DB.prepare(`
-      select 1 as hit from cloud_launches
-      where user_id = ? and instance_id = ?
-        and kind in ('chat', 'lane')
-        and (session_id = ? or (session_id is null and launch_id = ?))
-        and state not in ('cancelled', 'retrying')
-        and created_at >= ?
-        and json_valid(request_json)
-        and coalesce(json_extract(request_json, '$.madeBy.kind'), 'person') = 'person'
-        and coalesce(json_extract(request_json, '$.continueChat.kind'), '') <> 'cli'
-      limit 1
-    `).bind(userId, instanceId, chatId, chatId, now - RECENT_LAUNCH_CHAT_MS).first<{ hit: number }>();
-    return launch != null;
-  }
-  return Boolean(copies.here) && !copies.child;
+  instanceId: string | null,
+  now: number,
+) {
+  const [copy, borrowed] = await Promise.all([
+    adCopyPlace(env, userId, chatId, instanceId),
+    instanceId ? borrowedComputerAdPlace(env, userId, instanceId, chatId) : null,
+  ]);
+  if (borrowed) return { ...copy, place: borrowed };
+  if (copy.place !== "unsaved" || !instanceId) return copy;
+  // Agent-started lanes wait for their saved copy. Older launches omit madeBy.
+  const launch = await env.DB.prepare(`
+    select (kind = 'cli' or json_extract(request_json, '$.continueChat.kind') = 'cli'
+      or json_extract(request_json, '$.launch.kind') = 'cli') as cli
+    from cloud_launches
+    where user_id = ? and instance_id = ?
+      and kind in ('chat', 'lane', 'cli')
+      and (session_id = ? or (session_id is null and launch_id = ?))
+      and state not in ('cancelled', 'retrying')
+      and created_at >= ?
+      and json_valid(request_json)
+      and coalesce(json_extract(request_json, '$.madeBy.kind'), 'person') = 'person'
+    order by created_at desc limit 1
+  `).bind(userId, instanceId, chatId, chatId, now - RECENT_LAUNCH_CHAT_MS).first<{ cli: number | null }>();
+  return launch ? { place: "here" as const, cli: Boolean(launch.cli) } : copy;
 }
 
 /**
@@ -976,7 +973,7 @@ export async function freeModelAdGate(
           (select seen_at >= ?3 from cloud_free_model_viewers where user_id = ?1 and chat_id = ?2),
           ?4
             and ?7 is null
-            and not exists (select 1 from cloud_chat_copies where user_id = ?1 and chat_id = ?2)
+            and not exists (select 1 from ${AD_COPIES_SQL} where user_id = ?1 and chat_id = ?2)
             and exists (
               select 1 from cloud_free_model_viewers v
               where v.user_id = ?1 and v.chat_id glob 'launch:*' and v.seen_at >= ?5
@@ -1143,26 +1140,31 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   if (body.phase === "routed") return cardRules?.routed ? handleRoutedAd(request, env, userId, body, { chatId, device }, cardRules, now, backgroundCardDeps(), waitUntil) : none("off");
   if (body.phase === "sidebar") return cardRules?.routed ? handleSidebarAd(request, env, userId, body, { chatId, device }, cardRules, now, backgroundCardDeps(), waitUntil) : none("off");
   const timed = body.phase === "timed";
-  // The text Gravity would get. Every app sends some: the person's message at the send, and at the reply's end
-  // the person's message with the reply (or the message alone after a DAEX Free Models `no_cards` refusal).
-  const messages = readMessages(body.messages, 2);
 
   const who = sponsoredRequester(request);
   // Independent reads at once. Every one that can refuse is still checked, in order, before Gravity is asked.
   // The ones only some requests need (`early`) fail a request only where it uses them.
-  const [account, settings, free, computerRead, phoneRead] = await Promise.all([
+  const [account, settings, freeRead, computerRead, phoneRead, session] = await Promise.all([
     loadAccount(env, userId, now),
     readCloudSettings(env),
     // A chat ADE Free Models served lately, on any machine and plan, has its own rules. The ask sent with a
     // message counts a chat the app reported open with them as one too: a new chat's first message reaches here
     // before its first model call.
-    freeModelAdGate(env, userId, chatId, who, now, { reportedOpen: atSend, freeModelsHint: body.freeModels === true, instanceId: shortString(body.instanceId, 160), phoneId: shortString(body.phoneId, 160) }),
+    body.format === "cli_top" ? null : freeModelAdGate(env, userId, chatId, who, now, { reportedOpen: atSend, freeModelsHint: body.freeModels === true, instanceId: shortString(body.instanceId, 160), phoneId: shortString(body.phoneId, 160) }),
     early(ownCloudComputer(env, userId, body.instanceId)),
     // A chat-level warm-up (`turnId: "latest"`) names no turn, so it can't show the turn began before an ended phone.
     early(ownEligiblePhone(env, userId, body.phoneId, chatId, now, !atSend && !timed && !prefetchLatest ? { turnId, startedAt: readTurnStartedAt(body.turnStartedAt) } : null)),
+    chatRunsOn(env, userId, chatId, shortString(body.instanceId, 64), now),
   ]);
   // Pricing v3 (`adPrice.ts`): every plan, the notice first, a chat that holds the cloud iPhone, and the request is a proof.
   const [v3, switchesRead] = await Promise.all([v3For(env, userId, settings), early(gravitySwitches(env, settings))]);
+  // A CLI opened on an existing computer has no launch record. Its first
+  // send can precede the copy, but the reply must wait for the upload.
+  const unsavedTurn = session.place === "unsaved" && (atSend || timed) && v3;
+  const isCliTop = session.cli || (body.format === "cli_top" && unsavedTurn && used(computerRead) != null);
+  if (body.format === "cli_top" && (!isCliTop || session.place === "elsewhere")) return none("not_cloud");
+  const free = isCliTop ? null : freeRead;
+  const messages = isCliTop ? cliWorkspaceMessages() : readMessages(body.messages, 2);
   // Free Models turns can renew their card coverage independently of Pricing v3 and the instant
   // `gravity_timed_cards` rollout, while still honoring the deployment-level `GRAVITY_CARDS` stop.
   // They still need a server-recorded turn and the usual slot, network, consent and daily checks below.
@@ -1198,12 +1200,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       // The ask sent with a new chat's first message backs its computer before any computer saved the chat; so
       // does a timed card in a new chat's first turn (a computer saves a chat after its turn), for only what
       // that turn's send named (`namedByTurn`, below).
-      if (computer && (await chatRunsOn(env, userId, chatId, computer.instance_id, { newChat: atSend || timed, now }))) targets = { instanceId: computer.instance_id, phoneId };
+      if (computer && (session.place === "here" || ((atSend || timed) && session.place === "unsaved"))) targets = { instanceId: computer.instance_id, phoneId };
       // A first reply on the account's own cloud computer, asked about before that computer saved the
       // chat's copy: a proof is kept once per reply, so one counted now could never name the computer.
       // Nothing is counted or asked of Gravity; the app asks once more a little later (`not_cloud`), as for
       // any chat. A chat with no cloud computer named (the person's own machine) gets its ad as before.
-      else if (!atSend && !timed && computer && (await chatRunsOn(env, userId, chatId, computer.instance_id, { newChat: true, now }))) return none("not_cloud");
+      else if (!atSend && !timed && computer && session.place === "unsaved") return none("not_cloud");
     }
   } else {
     // And the chat itself runs there: that computer saved a copy of it after a
@@ -1213,13 +1215,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // anywhere yet) is that computer's: its mark backs only the account's own
     // computer, and its request counts under the day's limits as any other.
     const switches = used(switchesRead);
-    const soonComputer = computerRead.ok ? computerRead.value : null;
-    const [blocked, read, runsThere] = await Promise.all([
+    const [blocked, read] = await Promise.all([
       // An older build on a paid plan has no ads under Pricing v3 either (its account state has no `sponsored`).
       blockedReason(env, account, who.country, switches, v3 && !(legacy && shownPlanIdOf(account) !== "free")),
       early(readConsent(env, userId)),
-      // A timed card in a new chat's first turn too, for only what that turn's send named (`namedByTurn`, below).
-      early(soonComputer ? chatRunsOn(env, userId, chatId, soonComputer.instance_id, { newChat: (atSend || timed) && v3, now }) : Promise.resolve(false)),
     ]);
     if (blocked) return none(blocked);
     // A browser's Global Privacy Control from the US opts the whole account out, not just this card.
@@ -1239,7 +1238,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // Only a chat on one of the account's own DAEX Cloud computers (or, under Pricing v3, one
     // that holds or recently held its cloud iPhone): never one on the person's own machine otherwise.
     const computer = used(computerRead);
-    const onComputer = computer && used(runsThere) ? computer.instance_id : null;
+    const runsThere = session.place === "here" || unsavedTurn;
+    const onComputer = computer && runsThere ? computer.instance_id : null;
     if (!onComputer && !phoneId) return none("not_cloud");
     targets = { instanceId: onComputer, phoneId };
     cloudInstanceId = onComputer;
@@ -1296,12 +1296,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     }
   }
   // A timed card is always docked above the prompt box, whatever the account's format.
-  const format = timed ? "above_prompt" : isSponsoredFormat(body.format) ? body.format : "below_reply";
+  const format = timed || isCliTop ? "above_prompt" : isSponsoredFormat(body.format) ? body.format : "below_reply";
   // The inline format is ADE's own linked sentence at the reply's end, never a
   // card, so it never asks for Gravity's design.
   const renderer = format === "inline" ? null : CLOUD_SPONSORED_RENDERERS.find((entry) => entry === body.renderer) ?? null;
   const surface = surfaceOf(body.surface, device);
-  const placementId = `ade-${surface}-${PLACEMENTS[format].slug}`;
+  const placementId = `ade-${surface}-${PLACEMENTS[isCliTop ? "cli_top" : format].slug}`;
   // Chat-level unread warm-up (`phase: "prefetch", turnId: "latest"`): reuse any existing unshown card for
   // this chat first (including one fetched at `send`) so Gravity is never called twice.
   if (prefetchLatest) {
@@ -1747,6 +1747,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
 
 const backgroundCardDeps = (): BackgroundCardDeps => ({
   abovePromptSlug: PLACEMENTS.above_prompt.slug,
+  cliTopSlug: PLACEMENTS.cli_top.slug,
+  cliWorkspaceMessages,
   askCostMs: ASK_COST_MS,
   answerByMs: ANSWER_BY_MS,
   v3For,
@@ -1791,8 +1793,12 @@ export type GravityAsk = {
 };
 
 /** The owner's counts when a request goes (`request`) and when it got a card (`fill`). */
-function askCounts(ask: Pick<GravityAsk, "kind" | "format" | "freeModel">): { request: string[]; fill: string[] } {
+function askCounts(ask: Pick<GravityAsk, "kind" | "format" | "freeModel" | "placementId">): { request: string[]; fill: string[] } {
   const { kind, format, freeModel } = ask;
+  if (ask.placementId.endsWith(`-${PLACEMENTS.cli_top.slug}`)) {
+    const aggregate = kind === "card" ? "card_fill" : kind === "retry" ? "ad_retry_fill" : "ad_fill";
+    return { request: ["ad_request:cli_top"], fill: [aggregate, "ad_fill:cli_top"] };
+  }
   if (kind === "card") return { request: [], fill: ["card_fill"] };
   // A DAEX Free Models cover request (`askFreeModelCoverage`) has its own counts.
   if (kind === "cover") return { request: [], fill: [] };
@@ -2058,9 +2064,14 @@ async function handleHide(request: Request, env: GravityEnv, userId: string, now
   // Never hide an unshown prefetched row (`shown_by = ''`): no surface ever displayed it.
   const unhidden = `user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and hidden_at is null and created_at >= ? and not (${IS_PREFETCHED_SQL} and coalesce(shown_by, '') = '')`;
   const since = now - TURN_TTL_MS;
+  // A timed or routed CLI hide counts both toward its placement and the aggregate card total.
   const countHide = (who: string) => env.DB.prepare(`
     insert into cloud_sponsored_days (day, user_id, kind, count)
-    select ?, ?, case when ${serverKeySql()} then 'card_hide' else 'ad_hide:' || coalesce(format, 'below_reply') end, 1 from cloud_sponsored_turns where ${unhidden}
+    select ?, ?, case when cli then 'ad_hide:cli_top' when ${serverKeySql()} then 'card_hide'
+      else 'ad_hide:' || coalesce(format, 'below_reply') end, 1
+    from cloud_sponsored_turns cross join (select 0 as cli union all select 1)
+    where ${unhidden}
+      and (cli = coalesce(placement_id glob '*-${PLACEMENTS.cli_top.slug}', 0) or (cli = 0 and ${serverKeySql()}))
     on conflict (day, user_id, kind) do update set count = count + 1
   `).bind(utcDay(now), who, userId, chatId, turnId, since);
   const results = await env.DB.batch([
@@ -2180,7 +2191,8 @@ async function handleIndex(request: Request, env: GravityEnv, userId: string, no
   const chatId = shortString(body.chatId, 160);
   if (chatId && ROW_ID.test(chatId)) {
     // A chat with no copy yet is on its first turn, before its copy is saved.
-    if (!(await chatRunsOn(env, userId, chatId, computer.instance_id, { newChat: true }))) return none("not_cloud");
+    const session = await chatRunsOn(env, userId, chatId, computer.instance_id, now);
+    if (session.cli || session.place === "elsewhere") return none("not_cloud");
   }
   if (!(await reserveRequest(env, now, userId, "index", switches.live))) return none("limit");
   const messages = readMessages(body.messages, INDEX_CONTEXT_MESSAGES);

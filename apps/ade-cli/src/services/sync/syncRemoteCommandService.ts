@@ -611,6 +611,14 @@ function stableJsonValue(value: unknown): unknown {
   return output;
 }
 
+/** Both sync ingresses derive human CLI input from the host's pairing. */
+export function controllerCommandContext(peer: { pairingRecord: SyncPairingRecord | null }, action: string):
+  Pick<SyncRemoteCommandExecutionContext, "controller" | "cliOrigin"> {
+  if (!isInteractiveControllerPeer(peer)) return {};
+  if (action !== "chat.typeIntoCli" && action !== "terminal_input") return { controller: true };
+  return { controller: true, cliOrigin: peer.pairingRecord?.peerDeviceType === "browser" ? "desktop" : "mobile" };
+}
+
 /** Key-order-independent JSON of a command's args. */
 export function stableJsonKey(value: unknown): string {
   return JSON.stringify(stableJsonValue(value)) ?? "null";
@@ -1043,6 +1051,8 @@ export type SyncRemoteCommandExecutionContext = {
    * else (`workTools.readBrowserTabFrame`'s `viewport`). Absent: a viewer.
    */
   controller?: boolean;
+  /** Host pairing identity for chat.typeIntoCli, never read from command arguments. */
+  cliOrigin?: "desktop" | "mobile";
   /**
    * Set only by the host, for `machineDesktop.*`: the invoking peer's pairing
    * record (null when it is not a paired peer), whether it is a lane-share
@@ -6622,7 +6632,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // prompt is free, else held on this host and typed when it is (neither
   // client keeps a queue of its own). Queueable, so an offline phone's send
   // goes out on reconnect. Lane share guests are not offered it.
-  register("chat.typeIntoCli", { viewerAllowed: true, queueable: true }, async (payload) => {
+  register("chat.typeIntoCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
     const sessionId = requireString(payload.sessionId, "chat.typeIntoCli requires sessionId.");
     const text = requireString(payload.text, "chat.typeIntoCli requires text.");
@@ -6633,7 +6643,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(typeof payload.clientMessageId === "string" && payload.clientMessageId.trim()
         ? { clientMessageId: payload.clientMessageId.trim().slice(0, 128) }
         : {}),
-    });
+    }, context.controller && !context.readOnly && !context.author && context.cliOrigin ? { trustedOrigin: context.cliOrigin } : undefined);
     return { ok: true, outcome: result.outcome, ...(result.typedAtOnce ? { typedAtOnce: true } : {}) };
   });
   register("chat.cancelSteer", { viewerAllowed: true, queueable: false }, async (payload) => {

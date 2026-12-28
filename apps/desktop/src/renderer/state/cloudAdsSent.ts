@@ -10,7 +10,7 @@ export type CloudAdsProofTarget = { sessionId: string | null; instanceId: string
 /**
  * Pricing v3's proof that a person sent a message in a chat that uses DAEX
  * Cloud (`POST /cloud/sponsored/sent`): only from the person's own send in
- * the app (never a CLI, an automation or an outside agent), only for a chat
+ * the app (including a confirmed interactive CLI turn), only for a chat
  * on a cloud computer or holding the cloud iPhone, and only while the account
  * has `pricing` (read at the send, never remembered). Account level, no pin:
  * `instanceId` is the chat's own computer. One id per send. Never blocks or

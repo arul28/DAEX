@@ -71,7 +71,7 @@ export function CloudSizeStepper({
   words?: CloudUnitWords;
   /** Pricing v3 (the account has `pricing`): both prices show. Null shows today's one price. */
   priced?: { view: CloudAdsView | null } | null;
-  /** The start pays the full price whatever the ads (a CLI session): every price and the time left are at it. */
+  /** The start pays the full price whatever the ads (for example, a batch): every price and the time left are at it. */
   fullPrice?: boolean;
   /** One size gets a tag: the size the computer has now. */
   markId?: CloudSizeId | null;

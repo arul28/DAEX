@@ -1740,8 +1740,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         sessionId,
         text,
         holdUntilFree: record.holdUntilFree === true,
-        // A `now` line: typed at once, with the sender's stamp on its Enter.
-        ...(record.when === "now" ? { when: "now" as const, inputOrigin } : {}),
+        // Both the Work box and older direct lines carry the preload stamp.
+        inputOrigin,
+        ...(record.when === "now" ? { when: "now" as const } : {}),
         ...(typeof record.clientMessageId === "string" && record.clientMessageId.trim()
           ? { clientMessageId: record.clientMessageId.trim().slice(0, 128) }
           : {}),

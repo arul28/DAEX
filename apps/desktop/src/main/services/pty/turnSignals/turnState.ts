@@ -4,6 +4,17 @@
  * or from the screen guesses (`heuristic`). Pure: no timers, no services.
  */
 
+/** Shared live projection for session lists and subscribed terminal streams. */
+export function cliAdTurnOf(event: CliTurnActivity) {
+  return {
+    turnId: event.turnId, submittedAt: event.submittedAt, origin: event.origin,
+    active: event.kind === "cliTurnSubmit" || (event.kind === "cliTurnActive" && event.active),
+    ...(event.kind === "cliTurnEnded"
+      ? { endedAt: event.endedAt, stopped: event.reason === "interrupted" || event.reason === "failure" }
+      : {}),
+  };
+}
+
 export type CliTurnPhase = "working" | "idle" | "needs-input";
 export type CliTurnExactSource = "claude-hooks" | "copilot-hooks" | "codex-osc" | "antigravity-osc" | "vendor-osc" | "opencode-events";
 export type CliTurnSource = CliTurnExactSource | "heuristic";
@@ -32,7 +43,26 @@ export type CliTurnSignal =
     reason: "stop" | "failure" | "interrupted" | "quiet";
   };
 
+type HumanSubmit = { origin: "desktop" | "mobile"; submittedAt: number };
+type ConfirmedSubmit = HumanSubmit & {
+  /** A random id shared by /sent and every card phase. Never derived from input. */
+  turnId: string;
+  source: CliTurnSource;
+  confidence: "exact" | "heuristic";
+};
+
+/** Content-free events for visible tracked terminals. Approval waits pause the same turn. */
+export type CliTurnActivity = ConfirmedSubmit & (
+  | { kind: "cliTurnSubmit" }
+  | { kind: "cliTurnActive"; active: boolean }
+  | { kind: "cliTurnEnded"; endedAt: number; reason: NonNullable<CliTurnTransition["endReason"]> }
+);
+
+export type TrackedCliTurnActivity = CliTurnActivity & { sessionId: string; laneId: string; provider: string | null };
+
 export type CliTurnState = {
+  pendingSubmit: HumanSubmit | null;
+  activeSubmit: ConfirmedSubmit | null;
   /** The best source this session has reported through; exact sources stick. */
   source: CliTurnSource;
   phase: CliTurnPhase;
@@ -144,6 +174,8 @@ export function createCliTurnState(
   } = {},
 ): CliTurnState {
   return {
+    pendingSubmit: null,
+    activeSubmit: null,
     source,
     phase: "idle",
     turnStartedAt: null,
@@ -316,4 +348,47 @@ export function reduceCliTurn(
   state.needsInputMessage = signal.message.trim() || "Waiting for input in the terminal";
   state.needsInputPrompt = signal.prompt ?? null;
   return transition("needs-input", state.turnAnnounced);
+}
+
+/** The PTY can exit without a final hook or keep running for a queued line. */
+export function finishCliActivity(
+  turn: CliTurnState,
+  reason: NonNullable<CliTurnTransition["endReason"]>,
+  now: number,
+): CliTurnActivity[] {
+  const active = turn.activeSubmit;
+  turn.pendingSubmit = null;
+  turn.activeSubmit = null;
+  return active ? [{ ...active, kind: "cliTurnEnded", endedAt: now, reason }] : [];
+}
+
+/**
+ * Consume only a live, human-entered prompt corroborated by the turn tracker.
+ * A replayed hook, launch, approval resume or output-only wake has no candidate.
+ * Heuristics need a work indicator too: the PTY goes running on any keystroke.
+ */
+export function cliTurnActivity(
+  turn: CliTurnState,
+  transition: CliTurnTransition | null,
+  now: number,
+  newId: () => string,
+  heuristicWork = false,
+): CliTurnActivity[] {
+  const active = turn.activeSubmit;
+  if (transition?.to === "idle") return finishCliActivity(turn, transition.endReason ?? "quiet", now);
+  if (transition?.to === "needs-input" || transition?.from === "needs-input") {
+    turn.pendingSubmit = null;
+    return active ? [{ ...active, kind: "cliTurnActive", active: transition.to === "working" }] : [];
+  }
+  const pending = turn.pendingSubmit;
+  if (!pending || active || turn.phase !== "working") return [];
+  const exact = isExactCliTurnSource(turn.source);
+  if (exact ? !transition?.announce : !heuristicWork) return [];
+  turn.pendingSubmit = null;
+  if (now < pending.submittedAt || now - pending.submittedAt > CLI_TURN_HOOK_OVERDUE_MS) return [];
+  const confirmed: ConfirmedSubmit = {
+    ...pending, turnId: newId(), source: turn.source, confidence: exact ? "exact" : "heuristic",
+  };
+  turn.activeSubmit = confirmed;
+  return [{ ...confirmed, kind: "cliTurnSubmit" }, { ...confirmed, kind: "cliTurnActive", active: true }];
 }

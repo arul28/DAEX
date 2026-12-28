@@ -151,6 +151,7 @@ enum CloudLaneStatusSubject: Equatable {
 struct CloudLaneStatusSheet: View {
   let subject: CloudLaneStatusSubject
   var inTerminal = false
+  var trackedCli = false
   var turnRunning: Bool? = nil
   /// A failed wake or a refusal the terminal's button shows.
   var problem: String? = nil
@@ -484,7 +485,7 @@ struct CloudLaneStatusSheet: View {
           job: isBorrowed ? nil : cloudLaneMoveLine(move, laneName: subjectName, tiers: store.allSizes),
           setup: isBorrowed ? nil : setupLine(instance),
           timeText: { Date(timeIntervalSince1970: $0 / 1000).formatted(date: .omitted, time: .shortened) },
-          inChat: !inTerminal,
+          inChat: !inTerminal || trackedCli,
           isBorrowed: isBorrowed,
           chatRunsOnCloudComputer: chatRunsOnCloudComputer
         )

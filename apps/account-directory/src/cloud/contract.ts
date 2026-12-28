@@ -390,8 +390,8 @@ export const CLOUD_PATHS = {
   sponsoredFeedback: "/cloud/sponsored/feedback",
   /**
    * Pricing v3 (`adPrice.ts`): `POST` `CloudAdSentRequest`, a person sent a
-   * message in a chat that uses DAEX Cloud. Answers `CloudAdProofAnswer`. Not
-   * sent for CLI sessions, automations or outside agents. Answers 404 while
+   * message in a chat or tracked CLI that uses DAEX Cloud. Answers `CloudAdProofAnswer`.
+   * Never sent for a shell, automation or outside agent. Answers 404 while
    * Pricing v3 doesn't reach the account.
    */
   sponsoredSent: "/cloud/sponsored/sent",
@@ -6739,7 +6739,7 @@ export type CloudSponsoredAdRequest = {
    * background cloud computers / Cloud iPhones with expiring ad coverage
    * (writing one window proof for that target, which renews its ad price).
    */
-  phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
+  phase?: "send" | "reply" | "prefetch" | "timed" | "routed" | "sidebar";
   /**
    * `send` only: the caller will paint the returned card immediately docked
    * above the composer while the turn runs (when its pane is visible and the
@@ -6767,11 +6767,11 @@ export type CloudSponsoredAdRequest = {
   /** `sidebar` only: the open chat's computer and phone, excluded so the sidebar only covers background work. */
   exceptInstanceId?: string | null;
   exceptPhoneId?: string | null;
-  /** The latest request and reply; at the send, the turn's newest message (after the previous reply, if any). */
+  /** Chat context. For a tracked CLI send [] and use its session id as chatId. Never send terminal text. */
   messages: CloudSponsoredMessage[];
   device: CloudSponsoredDevice;
-  /** The format the client shows the card in (the state's `format`). Absent (an older client): `below_reply`. */
-  format?: CloudSponsoredFormat;
+  /** Chat format (default below_reply), or cli_top for a tracked CLI. Never assigned as a chat split arm. */
+  format?: CloudSponsoredFormat | "cli_top";
   /** The app asking. Absent (an older client): `ios` for an iPhone or iPad, else `desktop`. */
   surface?: CloudSponsoredSurface;
   /**
@@ -6995,8 +6995,8 @@ export { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "./pricingHeader";
 export type CloudPriceNow = "ad" | "full";
 
 /**
- * Work on a cloud computer where DAEX can't show an ad: an agent CLI session in
- * a terminal, an automation (a scheduled or webhook run included), or a chat
+ * Work on a cloud computer where DAEX can't show an ad: an untracked agent CLI in
+ * a shell, an automation (a scheduled or webhook run included), or a chat
  * or lane an outside agent started through DAEX MCP. While one runs, the whole
  * computer has the full price.
  */
@@ -7090,8 +7090,8 @@ export type CloudPricingState = {
 };
 
 /**
- * `POST /cloud/sponsored/sent`: a person sent a message in a chat that uses
- * DAEX Cloud. `instanceId`: the cloud computer the chat runs on (null for a
+ * `POST /cloud/sponsored/sent`: a person sent a message in a chat or tracked CLI
+ * that uses DAEX Cloud (chatId is the CLI session id). `instanceId`: the cloud computer the chat runs on (null for a
  * chat on the person's own computer). `phoneId`: the cloud iPhone the chat
  * holds now. `messageId`: the message's own id; one (account, chat, message)
  * counts once on any number of devices.

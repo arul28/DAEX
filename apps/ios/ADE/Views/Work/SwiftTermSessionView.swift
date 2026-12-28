@@ -255,6 +255,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   private static let transcriptByteCap = 4 * 1024 * 1024
   private static let maxQueuedEvents = 256
 
+  @Published private(set) var cliTurn: TerminalCliTurn?
   private(set) var sessionId = ""
   /// The connection of the session's own machine: `SyncService` for the
   /// focused machine, or that machine's light link.
@@ -585,10 +586,13 @@ final class TerminalSessionController: NSObject, ObservableObject {
       } else {
         appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: false)
       }
+    case .cliTurn(let turn):
+      cliTurn = turn
     case .chunk(let text, let endOffset):
       noteHostOffsetCapability(endOffset != nil)
       appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: true)
     case .exit:
+      cliTurn = nil
       hasExited = true
       // Drop the keyboard: input has nowhere to go and the resume bar
       // replaces the key bar.
@@ -822,6 +826,11 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   #if DEBUG
+  var previewGrid: String {
+    guard let grid = terminalView?.getTerminal() else { return "Sizing…" }
+    return "\(grid.cols) × \(grid.rows), \(terminalView?.isFirstResponder == true ? "focused" : "unfocused")"
+  }
+
   func handleStreamEventForTesting(_ event: TerminalStreamEvent) {
     readyToFeed = true
     handleStreamEvent(event)

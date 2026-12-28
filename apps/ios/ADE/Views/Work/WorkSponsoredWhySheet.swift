@@ -11,6 +11,7 @@ struct WorkSponsoredWhyContext: Equatable {
   var chatId: String?
   var chatTitle: String?
   var isCurrentChat = false
+  var proved = false
 
   static func resolve(
     freeModels: CloudFreeModelsState?,
@@ -132,8 +133,11 @@ struct WorkSponsoredWhySheet: View {
     case .freeModels: return "Ads cover the cost of running \(Brand.name) Free Models in this chat."
     case .phone: return "This chat uses a \(Brand.cloudName) iPhone with ads turned on."
     case .timed: return "Ads refresh periodically while a long turn runs on \(Brand.cloudName)."
-    case .routed: return "A lane started from this chat uses ad-supported \(Brand.cloudName) pricing."
-    case .cloud: return "This chat runs on a \(Brand.cloudName) computer with ads turned on."
+    case .routed:
+      let lane = context.chatTitle ?? "a lane started here"
+      let source = "For \(lane) on \(Brand.cloudName)."
+      return context.proved ? "\(source) This card keeps the lane at the price with ads." : source
+    case .cloud: return "This session runs on a \(Brand.cloudName) computer with ads turned on."
     }
   }
 
@@ -210,7 +214,7 @@ struct WorkSponsoredWhySheet: View {
             sourceRow(linked: true)
           }
           .buttonStyle(ADEKitRowButtonStyle())
-          .accessibilityHint("Open source chat")
+          .accessibilityHint("Open source session")
         } else {
           sourceRow(linked: false)
         }
@@ -228,7 +232,7 @@ struct WorkSponsoredWhySheet: View {
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
-        Text(routed ? "Source lane" : "Source chat")
+        Text(routed ? "Source lane" : "Source session")
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
       }
@@ -246,7 +250,7 @@ struct WorkSponsoredWhySheet: View {
         .background(ADEColor.accent.opacity(0.12), in: Capsule(style: .continuous))
         .accessibilityHidden(true)
       } else if context.isCurrentChat {
-        ADEKitTag(text: "This chat", tone: .neutral, keepsCase: true)
+        ADEKitTag(text: "Current session", tone: .neutral, keepsCase: true)
       }
     }
     .padding(.horizontal, 14)

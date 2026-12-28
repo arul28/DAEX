@@ -2566,6 +2566,8 @@ export type SyncTerminalSubscribeError = {
 };
 
 export type SyncTerminalDataPayload = {
+  /** Live-only metadata on an empty chunk. No transcript bytes or offsets. */
+  cliAdTurn?: TerminalSessionSummary["cliAdTurn"] & { submit: boolean };
   sessionId: string;
   ptyId: string;
   data: string;

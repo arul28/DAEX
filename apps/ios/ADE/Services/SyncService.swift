@@ -32297,6 +32297,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     case "terminal_data":
       if let dict = payload as? [String: Any], let sessionId = dict["sessionId"] as? String, let chunk = dict["data"] as? String {
         guard terminalStream.subscribed.contains(sessionId) else { break }
+        if chunk.isEmpty, let turn = TerminalCliTurn.decode(dict) {
+          terminalStream.handlers[sessionId]?(.cliTurn(turn))
+          break
+        }
         handleTerminalDataChunk(sessionId: sessionId, chunk: chunk, endOffset: (dict["offset"] as? NSNumber)?.intValue)
       }
     case "terminal_input_ack":

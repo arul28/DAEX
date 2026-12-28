@@ -1,3 +1,6 @@
+/** Surface class verified at the input boundary. Web uses the desktop class. */
+export type CliHumanOrigin = "desktop" | "mobile";
+
 /**
  * Which desktop sent a session its last message.
  *
