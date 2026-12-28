@@ -4333,6 +4333,9 @@ export class LocalRuntimeConnectionPool {
         }
         const late = await this.tryLateServiceReconnect(socketPath, installBeforeRepair);
         if (late) return late;
+        if (this.isUpdateWindowActive()) {
+          throw new Error(LOCAL_RUNTIME_UPDATE_IN_PROGRESS_MESSAGE);
+        }
         return await this.startIsolatedRuntime(socketPath, error);
       }
       this.logger.debug("local_runtime.connect_existing_failed", {

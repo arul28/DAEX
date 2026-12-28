@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { recordLastFailure } from "../runtime/lastFailureStore";
 import { appFallbackReason } from "./appFallbackPolicy";
-import { computeLocalRuntimeBuildHash, LocalRuntimeConnectionPool } from "./localRuntimeConnectionPool";
+import { computeLocalRuntimeBuildHash, LOCAL_RUNTIME_UPDATE_IN_PROGRESS_MESSAGE, LocalRuntimeConnectionPool } from "./localRuntimeConnectionPool";
 
 type RepairPoolInternals = {
   tryRepairServiceConnection: (
@@ -398,6 +398,53 @@ describe("LocalRuntimeConnectionPool Windows repair diagnostics & bounded state"
       });
       // Initial incompatible dial, installer compatibility probe, then reconnect.
       expect(handshakes).toBe(3);
+      expect(install).toHaveBeenCalledTimes(1);
+      expect(isolated).not.toHaveBeenCalled();
+      expect(fallback).not.toHaveBeenCalled();
+    } finally {
+      pool.dispose();
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("does not start an isolated runtime if an update begins during repair", async () => {
+    const { socketPath, cli } = isolatedEndpoint();
+    fs.writeFileSync(cli, "// fixture cli\n");
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const pool = new LocalRuntimeConnectionPool("1.2.63", logger as never, {
+      preferServiceRepair: true,
+      queryServiceStatusAsync: async () => ({
+        ok: true, serviceName: "test", action: "status", installed: true, running: true, path: "", message: "",
+      }),
+    });
+    const internal = pool as unknown as RepairPoolInternals;
+    const fallback = vi.spyOn(internal, "startAppFallback").mockRejectedValue(new Error("unexpected fallback"));
+    const isolated = vi.spyOn(internal, "startIsolatedRuntime").mockRejectedValue(new Error("unexpected isolated runtime"));
+    let handshakes = 0;
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      createInterface({ input: socket }).on("line", (line) => {
+        const { method, id } = JSON.parse(line);
+        if (method === "ade/initialize") handshakes += 1;
+        const runtimeInfo = { version: "1.2.63", pid: process.pid, defaultRole: "cto", buildHash: "0".repeat(64) };
+        socket.write(JSON.stringify({ jsonrpc: "2.0", id, result: { runtimeInfo } }) + "\n");
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, () => resolve());
+    });
+    const install = vi.fn(async () => {
+      pool.beginUpdateWindow("test", 60_000);
+      return { code: null, stdout: "", stderr: "", parsed: null, timedOut: true };
+    });
+    internal.runServiceManagerCommand = install;
+    try {
+      await expect(pool.callSync("ping")).rejects.toThrow(LOCAL_RUNTIME_UPDATE_IN_PROGRESS_MESSAGE);
+      expect(handshakes).toBe(2);
       expect(install).toHaveBeenCalledTimes(1);
       expect(isolated).not.toHaveBeenCalled();
       expect(fallback).not.toHaveBeenCalled();
