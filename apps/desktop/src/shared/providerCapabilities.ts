@@ -230,7 +230,7 @@ const cliSignInScreenOnly = (screen: string, why: string) => ({
 
 /** The `cli.signIn` row of each provider (`ProviderCliProfile.signIn`). */
 const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
-  claude: cliSignIn("credentials file or Keychain item, `ANTHROPIC_*` env, a Claude pass", "\"Select login method\", or a refused message with \"Please run /login\""),
+  claude: cliSignIn("Claude Code login file or Keychain item attributes, `ANTHROPIC_*` env", "\"Select login method\", or a refused message with \"Please run /login\""),
   codex: cliSignIn("`auth.json` in the launch's `CODEX_HOME`", "its sign-in onboarding, or \"access token could not be refreshed\""),
   cursor: {
     level: "daex",

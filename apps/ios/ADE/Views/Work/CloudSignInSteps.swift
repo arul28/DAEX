@@ -61,7 +61,7 @@ func cloudSignInLead(_ signIn: CloudLaunchSignIn) -> String? {
   }
 }
 
-/// "You have 30 minutes.": the minutes left of the wait, rounded down. Worked
+/// "You have 15 minutes.": the minutes left of the wait, rounded down. Worked
 /// out when the step renders for another reason; there is no countdown.
 func cloudSignInTimeLine(expiresAt: Double?, now: Date = Date()) -> String? {
   guard let expiresAt else { return nil }

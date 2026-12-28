@@ -776,8 +776,7 @@ enum CloudPreviews {
        {"provider":"muse","carry":"fallback","message":"","local":{"state":"not_checked","key":null}},
        {"provider":"claude","carry":"never","message":"","local":{"state":"not_checked","key":null}}
      ],
-     "applied":null,
-     "claudePasses":[{"key":"claude-pass/0123456789ab","unreadable":false,"label":"Claude pass","email":"arul@work.com","on":true,"newChats":true,"endsInDays":200}]}
+     "applied":null}
     """
     return try? JSONDecoder().decode(ProviderLoginsPhoneStatus.self, from: Data(json.utf8))
   }

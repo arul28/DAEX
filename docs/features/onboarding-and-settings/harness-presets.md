@@ -57,17 +57,21 @@ permission mode (chosen at launch, like every provider) and never a credential.
 
 ## Sources
 
-- `account`: a provider sign-in by instance id. In its own harness it sets
-  `CLAUDE_CONFIG_DIR` / `CODEX_HOME`; in another harness (a Codex account in
-  Droid) it runs through the proxy on that account's lent login.
+- `account` selects a provider sign-in by instance id. Claude accounts work
+  only in Claude Code, through `CLAUDE_CONFIG_DIR`. A Codex account uses
+  `CODEX_HOME` in Codex or the proxy in another supported harness.
 - `key`: a credential in the API-key store, by id.
 - `opencode`: a provider signed in inside OpenCode (Go, Zen, …), by OpenCode's
   provider id. Its token is read from OpenCode's store at launch, in the main
   process only.
-- `subscription`: Grok, Kimi, Devin and Muse sign-ins lent through the proxy;
-  older presets with a Claude or Codex subscription now use the default account
-  (or a `daex proxy login` login when present; that sign-in opens the browser on
-  the proxy's own computer, because it comes back to a localhost port there).
+- `subscription` supports Codex, Grok, Kimi, Devin and Muse. An older Codex
+  preset uses the default account or an existing `daex proxy login` sign-in.
+  A legacy Claude subscription route reports `CLAUDE_NATIVE_ONLY`. It never
+  lends the login to CLIProxyAPI.
+
+Claude Code can still **run another model** through `ANTHROPIC_BASE_URL` with
+a configured key or compatible provider. This does not give the other provider
+access to the Claude account.
 
 ## Where a preset lives
 
@@ -100,16 +104,15 @@ A route id (`route.<…>`) carries its whole spec and needs none of this.
 
 ## Your accounts in other harnesses
 
-Every Claude and Codex account on this machine, and its Grok, Kimi, Devin and
-Muse sign-ins, is a source in every harness that takes an endpoint. DAEX's local
-proxy answers using the account's own login, lent by `borrowedLogins.ts`:
+For supported routes, DAEX's local proxy uses a Codex account or the machine's
+Grok, Kimi, Devin or Muse sign-in (`borrowedLogins.ts`).
 
 - **Only the access token is lent** (`ade-borrow-<provider>-<account>.json`),
-  never the refresh token: both vendors rotate it on use, so a copy would sign
+  never the refresh token. Rotation of a shared refresh token could sign
   the user's own CLI out.
 - **Renewal**: near expiry DAEX asks its pinned CLI to renew its own login
-  (Codex app-server `account/read` with `refreshToken`, Claude Code's SDK
-  handshake, `grok models`), then re-lends. One renewal per machine at a time.
+  (Codex app-server `account/read` with `refreshToken` or `grok models`),
+  then re-lends. One renewal per machine at a time.
   Kimi, Devin and Muse have no headless renew; Devin and Muse tokens do not
   expire.
 - A launch takes a lent token only with more than a minute left.
@@ -119,7 +122,7 @@ proxy answers using the account's own login, lent by `borrowedLogins.ts`:
   launch says how to switch Codex to `"file"`. Linux and Windows read the
   keyring copy (`ai/codexKeyringAuth.ts`).
 
-## Routes: any source in any harness
+## Routes by harness and source
 
 `resolveHarnessRoute` decides per harness + source + model:
 
@@ -132,7 +135,7 @@ proxy answers using the account's own login, lent by `borrowedLogins.ts`:
   refuses the chat translation's `max_tokens`). Removing a key drops its
   upstream.
 - **impossible**, with a reason: Cursor, Copilot, Kimi and Pi run only on their
-  own sign-in; OpenCode Zen free models and an OpenAI sign-in inside OpenCode
+  own sign-in. Claude accounts work only in Claude Code. OpenCode Zen free models and an OpenAI sign-in inside OpenCode
   answer only inside OpenCode.
 
 Protocol support is per model, seeded in `OPENCODE_GO_MODEL_PROTOCOLS` and

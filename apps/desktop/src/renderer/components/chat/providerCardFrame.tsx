@@ -4,8 +4,7 @@ import { SignInBrandLogo } from "../settings/providers/signInSheetParts";
 import "./integrationConnectCard.css";
 
 /**
- * A provider's card above the prompt box (the sign-in card, the Claude pass
- * card, the account-switch card): the provider's banner with its art, its
+ * A provider's card above the prompt box (sign-in or account switch): the provider's banner with its art, its
  * logo (`turn` spins it once, the success moment), the heading and the
  * banner's tools, then the body.
  */

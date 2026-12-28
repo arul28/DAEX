@@ -37,18 +37,12 @@ const DEVICE_CODE_EXACT = /^[A-Z0-9]{4}-[A-Z0-9]{4,6}$/;
  */
 export const CODE_PROMPT_PATTERN = /paste\s+(?:the\s+)?(?:authorization\s+)?code|enter\s+(?:the\s+)?(?:authorization\s+)?code|code\s+here/i;
 /**
- * The pause between a pasted code and its Enter. A CLI with a full-screen
- * input (Claude Code's `setup-token`) takes a long code and an Enter that
- * arrive in one read as a paste and never submits it; a key on its own is
- * read as Enter. Measured on Claude Code 2.1.322: 5 ms already works.
+ * Separate the pasted code from Enter. Full-screen CLIs can interpret
+ * a newline in the same read as part of the paste.
  */
 export const LOGIN_CODE_ENTER_DELAY_MS = 150;
 /**
- * A CLI refusing a pasted code. Each pattern ends the sign-in on the CLI's
- * output, at once, with its own reason: Claude Code's `setup-token` prints
- * "OAuth error: …" and waits on "Press Enter to retry", and CLIs that exit on
- * a bad code (`claude auth login`: "Login failed: …", Devin: "Error: Failed
- * to exchange code …") end here before their exit does. The first group is
+ * Catch a rejected code before the CLI exits or offers a retry. The first group is
  * the reason, read only once its line has ended, so a reason split across
  * two reads is never cut.
  */

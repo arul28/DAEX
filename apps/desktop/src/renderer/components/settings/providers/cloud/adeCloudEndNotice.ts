@@ -1,5 +1,5 @@
 /** Expiry warnings for provider keys shared with cloud computers. */
-import type { CloudKeyEnd, CloudSignInEnd } from "../../../../../shared/cloudSignIns";
+import type { CloudSignInEnd } from "../../../../../shared/cloudSignIns";
 import { providerGroupLabel, type ProviderGroupKey } from "../../../../../shared/modelCatalog";
 import { endsInDaysText, shortDate } from "./adeCloudTime";
 import { BRAND } from "../../../../../shared/brand";
@@ -7,24 +7,24 @@ import { BRAND } from "../../../../../shared/brand";
 export type AdeCloudEndNoticeWords = { title: string; detail: string; action: string };
 
 /** The provider's name for a key's notice. */
-export function adeCloudEndProviderName(end: CloudKeyEnd): string {
+export function adeCloudEndProviderName(end: CloudSignInEnd): string {
   return providerGroupLabel(end.provider as ProviderGroupKey) ?? end.provider;
 }
 
-/** What stops working when this provider's saved sign-in ends: said the same for a pass and a key. */
+/** What stops working when this provider's saved sign-in ends. */
 function whatStops(name: string): string {
   return `${name} chats and automations on your ${BRAND.CLOUD_NAME} computers`;
 }
 
 const capitalized = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 
-/** The others that are due: passes and keys alike, so "sign-ins". */
+/** Other sign-ins due for renewal. */
 function moreText(end: CloudSignInEnd): string {
   if (end.more === 0) return "";
   return end.more === 1 ? " 1 more saved sign-in needs a renew too." : ` ${end.more} more saved sign-ins need a renew too.`;
 }
 
-export function adeCloudEndNoticeWords(end: CloudKeyEnd, now: number): AdeCloudEndNoticeWords {
+export function adeCloudEndNoticeWords(end: CloudSignInEnd, now: number): AdeCloudEndNoticeWords {
   const name = adeCloudEndProviderName(end);
   const whose = end.email ? ` (${end.email})` : "";
   const more = moreText(end);

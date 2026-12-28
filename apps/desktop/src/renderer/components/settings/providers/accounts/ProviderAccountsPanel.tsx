@@ -431,10 +431,7 @@ export function ProviderAccountsPanel({
   const chooseFor = (account: ProviderAccount) => (choosing && picksComputers(provider, account)
     ? { where, account, onSignIn: signInOn(account.kind === "account" ? account.title : null) }
     : null);
-  /**
-   * The account of each card, as the computers list names it. A pass on a cloud computer is DAEX Cloud's, not a
-   * computer's login; on the person's own computer it is that account, used there through its pass.
-   */
+  // Match each account to its entry in the computers list.
   const whereOf = new Map(where
     ? instances.flatMap((instance) => {
         const account = accountOfInstance(where.accounts, instance, where.computerId);

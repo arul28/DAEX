@@ -1846,7 +1846,7 @@ When a chat's provider is not downloaded or signed out, the error carries an
   sign-in `api_retry` of a turn is not one: Claude Code refreshes a token that
   ran out and sends the request again, so only a second one in the same turn,
   a failed refresh, or an auth error result ends it. On macOS DAEX
-  first checks the keychain item (`probeClaudeKeychainLogin`); an unanswering
+  checks only the Keychain item attributes (`probeClaudeKeychainLogin`). An unanswering
   keychain retries once after 15 s rather than showing a sign-out.
 
 ### Work draft launches and draft persistence
@@ -3214,8 +3214,9 @@ never changed). Other providers have one identity per machine.
 ## Harness presets
 
 A **harness preset** pairs a harness with a source of intelligence (account,
-stored key, or a Claude/Codex subscription through DAEX's proxy) plus model,
-effort and subagent pins. No permission mode. Full doc:
+stored key, or supported proxy subscription) plus model, effort and subagent
+pins. Claude accounts work only in Claude Code. A Claude subscription on
+DAEX Cloud requires a CLI session. Presets carry no permission mode. See
 [harness presets](../onboarding-and-settings/harness-presets.md).
 
 - `presetId` (or `credentialId`) travels on create args, session, summary and

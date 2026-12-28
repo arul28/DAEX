@@ -5678,7 +5678,7 @@ describe("ADE Cloud account data and event wakes", () => {
     ["on a later page", new Response(JSON.stringify({ settings: [], truncated: true }), { status: 200 }), undefined],
   ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn) => {
     seedAccount(harness, OWNER);
-    const keys = ["codex/0123456789ab.default", "antigravity/0123456789ab.default"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
+    const keys = ["codex/0123456789ab.default", "antigravity/0123456789ab.default", "claude/0123456789ab.default", "claude-pass/0123456789ab"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
     Object.assign(harness.env, {
       PUSH_RELAY_URL: RELAY,
       ACTIVITY_RELAY: {
@@ -5694,7 +5694,7 @@ describe("ADE Cloud account data and event wakes", () => {
     const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
     expect(response.status).toBe(200);
     const body = (await response.json()) as { carried?: Row; carriedOn?: Row };
-    // What was carried reads the same whatever the switch says.
+    // The setting never makes a stale Claude login or pass a carried sign-in.
     expect(body.carried).toEqual({ codex: true, antigravity: true });
     expect(body.carriedOn).toEqual(carriedOn);
   });
@@ -13040,7 +13040,7 @@ describe("Pricing v3's ad price", () => {
     provide(harness, id, "running");
     saveChat("chat-x", id, "key-x");
     const seen = () => harness.exec("update machines set last_seen_at = ? where machine_key = 'key-x'", clock);
-    // `turn`: the agent's turn runs. A waiting sign-in (`claude setup-token`) keeps the brain busy with no agent.
+    // `turn`: the agent's turn runs. A private sign-in terminal (`claude auth login`) keeps the brain busy with no agent.
     const report = (turn: boolean, reportedAt: number) => {
       const busy = turn || busyWithoutAgent;
       // From the computer's own network (a report sets it), never the person's.
@@ -15383,16 +15383,16 @@ describe("Pricing v3's ad price", () => {
     });
 
     it("a Mac's free sign-in wait that ends inside a minute charges that minute once", async () => {
-      // A launch's free sign-in wait from t0 (its window open to 30 minutes); the sign-in finishes 20.5 minutes in.
-      const until = t0 + 30 * MINUTE;
+      // The sign-in finishes 8.5 minutes into the Mac's 10-minute wait.
+      const until = t0 + 10 * MINUTE;
       seedMac({ awake_since: until, free_wake_started_at: t0, free_wake_until: until });
       harness.insert("cloud_launches", { launch_id: "launch-mac", user_id: OWNER, state: "waiting_for_sign_in", kind: "chat", instance_id: MAC, sign_in_free_at: t0, sign_in_free_opened_at: t0, created_at: t0, updated_at: t0, expires_at: t0 + DAY });
       const before = usedMilli(harness);
-      clock = t0 + 20.5 * MINUTE;
+      clock = t0 + 8.5 * MINUTE;
       await chargeSignInWait(harness.env, harness.row("select * from cloud_launches where launch_id = 'launch-mac'") as never, clock);
-      // The wait's 20 whole minutes; the minute begun goes on in the open stretch.
-      expect(usedMilli(harness) - before).toBe(20 * 500);
-      expect(computer(harness, MAC).awake_since).toBe(t0 + 20 * MINUTE);
+      // The wait's eight whole minutes. The current minute stays in the open stretch.
+      expect(usedMilli(harness) - before).toBe(8 * 500);
+      expect(computer(harness, MAC).awake_since).toBe(t0 + 8 * MINUTE);
       // NoMac ends it 30 minutes in: 30 minutes in all, none twice.
       endAt(t0 + 30 * MINUTE);
       await tickAt(t0 + 31 * MINUTE);

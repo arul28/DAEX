@@ -344,7 +344,6 @@ import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
 import { museCredentialEnv } from "../ai/museAuth";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { claudeCodeRefusesBypassHere, claudeRootRuleApplies, rootFullAccessAllowed } from "../chat/claudeRootFullAccess";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
@@ -11599,7 +11598,7 @@ export function createPtyService({
           || initialResumeMetadata?.launch?.routeHomeId?.trim(),
         );
         const launchSignIn = gateProvider && !launchBringsOwnSignIn
-          ? await readCliLaunchSignIn(gateProvider, gateProvider === "claude" ? withClaudePassEnv(launchEnv) : launchEnv, { projectRoot })
+          ? await readCliLaunchSignIn(gateProvider, launchEnv, { projectRoot })
           : null;
         const signInHoldProvider = launchSignIn === "signed-out" ? gateProvider : null;
         if (signInHoldProvider && effectiveArgs.awaitInitialInput) {
@@ -11663,17 +11662,10 @@ export function createPtyService({
           });
         }
         const ptyLib = loadPty();
-        // A Claude CLI on a Claude pass account gets the pass here, at the
-        // spawn: never in `launchEnv`, which a tracked command can carry. The
-        // Copilot CLI on a cloud computer gets the account's Copilot token the same way.
-        const claudePassEnv = isClaudeTrackedCliToolType(toolTypeHint) ? withClaudePassEnv(launchEnv) : null;
-        // Claude CLI as root: the person allowed Full access for agents on this
-        // machine (`claudeRootFullAccess.ts`), so Claude is told it runs in a sandbox.
-        const claudeSpawnEnv = claudePassEnv && claudeRootRuleApplies(claudePassEnv) && rootFullAccessAllowed()
-          ? { ...claudePassEnv, IS_SANDBOX: "1" }
-          : claudePassEnv;
-        const spawnEnv = claudeSpawnEnv
-          ?? (toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv);
+        // Only Claude CLI running as root with Full access needs the sandbox flag.
+        const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
+          ? { ...launchEnv, IS_SANDBOX: "1" }
+          : toolTypeHint === "copilot" ? withCopilotCarriedEnv(launchEnv) : launchEnv;
         const opts: IWindowsPtyForkOptions = {
           name: "xterm-256color",
           cols,

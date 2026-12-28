@@ -263,7 +263,6 @@ function mockCloudLaunches() {
     ({ id, label, providers, method: "key", keyName, keyUrl: null, saved: false, savedAt: null });
   const signIns: CloudAccountSignIns = {
     signIns: [key("cursor", "Cursor", ["cursor"], "Cursor API key"), key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), key("qwen", "Qwen Code", ["qwen"], "DashScope API key")],
-    claudePasses: 0,
     unknown: false,
   };
   // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude and Devin, and done a few reads later.

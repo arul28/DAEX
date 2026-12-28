@@ -9,7 +9,6 @@ import {
   cleanCloudCloudKey,
   cloudSignInVaultKey,
   encodeCloudSignIn,
-  isPastedClaudeToken,
   mirrorCloudKeyToApiStore,
   parseCloudSignIn,
   unmirrorCloudKeyFromApiStore,
@@ -35,8 +34,7 @@ import { logCloud } from "./store";
  * computer's brain already use, in the stored form all three share
  * (desktop `shared/cloudSignIns.ts`): scope `all`, kind `integration`, key
  * `cloud-key-<id>` for a pasted key, mirrored into the one API key store
- * (kind `provider_api_key`) as the desktop does; kind `provider_login`, key
- * `claude-pass/<12 hex>` for a Claude pass. A value passes through memory
+ * (kind `provider_api_key`) as the desktop does. A value passes through memory
  * only: never stored here, never logged, never sent back. Answers carry
  * status only.
  */
@@ -96,6 +94,7 @@ function carriedKeysOf(keys: Array<{ kind?: unknown; key?: unknown }>): Map<stri
     // DAEX Cloud uses the main Codex login, not a computer's extra accounts.
     if (/^codex\/[^/]+\/x\./.test(item.key)) continue;
     const provider = item.key.split("/")[0] ?? "";
+    if (provider === "claude") continue; // A stale vault key cannot sign Claude in on this computer.
     if (isProviderLoginProvider(provider)) byProvider.set(provider, [...(byProvider.get(provider) ?? []), item.key]);
   }
   return byProvider;
@@ -143,8 +142,6 @@ function carriedOnOf(byProvider: Map<string, string[]>, setting: ProviderLoginsC
 }
 
 const PROVIDER_LOGIN_KIND = "provider_login";
-/** Claude passes read one by one; past this many the full read is cheaper. */
-const MAX_PASS_READS = 20;
 
 /**
  * The live sign-in items, read through the relay's narrow routes: the key
@@ -156,17 +153,14 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   const listed = await readVaultKeyList(env, authorization, SCOPE);
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
-    const signInKeys = new Set([...CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)), LEGACY_CLAUDE_SIGN_IN_KEY]);
-    const wanted = listed.value.filter((row: VaultKeyRecord) =>
-      (row.kind === KEY_KIND && signInKeys.has(row.key)) || (row.kind === PASS_KIND && row.key.startsWith(CLAUDE_PASS_KEY_PREFIX)));
+    const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
+    const wanted = listed.value.filter((row: VaultKeyRecord) => row.kind === KEY_KIND && signInKeys.has(row.key));
     const carried = carriedKeysOf(listed.value);
-    if (wanted.filter((row) => row.kind === PASS_KIND).length <= MAX_PASS_READS) {
-      const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row)));
-      if (reads.every((read) => read.ok)) {
-        return { items: reads.flatMap((read) => (read.ok && read.value ? [read.value] : [])), carried };
-      }
-      if (reads.some((read) => !read.ok && read.reason === "failed")) return { items: null, carried };
+    const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row)));
+    if (reads.every((read) => read.ok)) {
+      return { items: reads.flatMap((read) => (read.ok && read.value ? [read.value] : [])), carried };
     }
+    if (reads.some((read) => !read.ok && read.reason === "failed")) return { items: null, carried };
     const items = await readItems(env, authorization);
     return { items, carried };
   }
@@ -182,26 +176,14 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
   const carried = carriedKeys ? carriedOf(carriedKeys) : null;
   const carriedOn = carriedKeys && setting ? carriedOnOf(carriedKeys, setting) : null;
   const found = new Map<string, number | null>();
-  let claudePasses = 0;
-  let claudeAt: number | null = null;
   for (const item of items ?? []) {
-    if (item.kind === PASS_KIND && typeof item.key === "string" && item.key.startsWith(CLAUDE_PASS_KEY_PREFIX)) {
-      const stored = parseCloudSignIn(item.value, isPastedClaudeToken);
-      if (!stored) continue;
-      claudePasses += 1;
-      if (stored.savedAt != null) claudeAt = Math.max(claudeAt ?? 0, stored.savedAt);
-      continue;
-    }
-    if (item.kind !== KEY_KIND || typeof item.key !== "string") continue;
+    if (item.kind !== KEY_KIND || typeof item.key !== "string" || item.key === LEGACY_CLAUDE_SIGN_IN_KEY) continue;
     const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
     if (stored) found.set(item.key, stored.savedAt);
   }
   const signIns: CloudAccountSignIn[] = CLOUD_SIGN_INS.map((spec) => {
     const id: CloudAccountSignInId = spec.id;
-    const claude = id === "claude";
     const keyOf = cloudSignInVaultKey(id);
-    // Claude's own key is the single item of older versions; a pass is its own kind.
-    const saved = claude ? claudePasses > 0 || found.has(LEGACY_CLAUDE_SIGN_IN_KEY) : found.has(keyOf);
     return {
       id,
       label: spec.label,
@@ -209,11 +191,11 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       method: spec.method,
       keyName: spec.keyName,
       keyUrl: spec.keyUrl,
-      saved,
-      savedAt: saved ? (claude ? claudeAt ?? found.get(LEGACY_CLAUDE_SIGN_IN_KEY) ?? null : found.get(keyOf) ?? null) : null,
+      saved: found.has(keyOf),
+      savedAt: found.get(keyOf) ?? null,
     };
   });
-  return { signIns, claudePasses, unknown: items === null, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  return { signIns, unknown: items === null, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */
@@ -287,6 +269,7 @@ async function heldKeyOf(env: RelayEnv, authorization: string, id: CloudSignInId
 }
 
 function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
+  if (raw === "claude") return raw; // DELETE still purges old items. PUT must return 410.
   return CLOUD_SIGN_INS.find((spec) => spec.id === raw)?.id ?? null;
 }
 

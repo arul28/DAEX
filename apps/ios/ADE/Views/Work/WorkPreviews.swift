@@ -2424,10 +2424,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// so the card shows before a send.
   case chatSignInBeforeSend = "chat-signin-before-send"
   /// A Claude chat after sign-in expires on its cloud computer.
-  case chatSignInCloudPass = "chat-signin-cloud-pass"
+  case chatSignInCloudTerminal = "chat-signin-cloud-terminal"
   case chatClaudeCloudChild = "chat-claude-cloud-child"
   /// The same chat before anything is sent.
-  case chatSignInCloudPassBeforeSend = "chat-signin-cloud-pass-before-send"
+  case chatSignInCloudTerminalBeforeSend = "chat-signin-cloud-terminal-before-send"
   /// Settings › Account signed in, with three account machines. See
   /// `SettingsAccountPreviewHost`.
   case settingsAccount = "settings-account"
@@ -3096,11 +3096,11 @@ struct ADEPreviewScreenHost: View {
       WorkProviderSignInPreviewHost(recovered: true)
     case .chatSignInBeforeSend:
       WorkProviderSignInPreviewHost(beforeSend: true)
-    case .chatSignInCloudPass:
+    case .chatSignInCloudTerminal:
       WorkCloudClaudeLoginPreviewHost(beforeSend: false)
     case .chatClaudeCloudChild:
       WorkCloudClaudeLoginPreviewHost(beforeSend: false, mirrored: true)
-    case .chatSignInCloudPassBeforeSend:
+    case .chatSignInCloudTerminalBeforeSend:
       WorkCloudClaudeLoginPreviewHost(beforeSend: true)
     case .settingsAccount:
       SettingsAccountPreviewHost()
