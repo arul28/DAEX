@@ -402,6 +402,7 @@ export type WorkBoardBuckets = Record<WorkBoardColumn, TerminalSessionSummary[]>
 
 import type { WorkBoardWaitingReason } from "../../../shared/types/chat";
 import { lanePrWaitingReason } from "../../../shared/sessionCanonicalState";
+import { hydrateSavedCliInputQueues } from "./cliInputBoxState";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { isReadStillOwned, useAccountOwnedReadEpoch, useOnAccountOwnedDrop } from "../../state/accountOwnedCaches";
@@ -1193,6 +1194,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // The router reads bindings only, so it takes the raw slices and does not
   // re-derive for a pending settle or snooze.
   const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins, ownSessionIds);
+  // The app-wide session list covers the tab's own copy. Work also knows
+  // about live CLIs on other machines, even with their tabs closed.
+  useEffect(() => {
+    const unsubscribe = rawCrossMachineSlices.map((machine) => {
+      const pin = machine.binding;
+      if (!pin || machine.computerGone || pin.key === tabCopyPinKey) return;
+      const rows = machine.sessions.filter((row) => machineRouter.pinForSession(row)?.key === pin.key);
+      return hydrateSavedCliInputQueues(rows, pin, !machine.online);
+    });
+    return () => { for (const stop of unsubscribe) stop?.(); };
+  }, [machineRouter, rawCrossMachineSlices, tabCopyPinKey]);
 
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);

@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { AgentChatLocalFileRef, OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatLocalFileRef, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { useAppStore } from "../../state/appStore";
 import { sendAgentCliText } from "./agentCliTypeSend";
 import { BRAND } from "../../../shared/brand";
@@ -161,8 +162,8 @@ function isCliInputFile(file: unknown): file is AgentChatLocalFileRef {
     && "type" in file && (file.type === "image" || file.type === "file");
 }
 
-export function writeCliInputFiles(key: string, files: AgentChatLocalFileRef[]): void {
-  writeStorage(`ade.work.cliInputFiles.${key}`, files.length ? JSON.stringify(files) : null);
+export function writeCliInputFiles(key: string, files: AgentChatLocalFileRef[]): boolean {
+  return writeStorage(`ade.work.cliInputFiles.${key}`, files.length ? JSON.stringify(files) : null);
 }
 
 /** Sent texts, oldest first. */
@@ -187,29 +188,85 @@ export function cliInputHistoryVersion(sessionId: string): number {
 
 type ContinueDraft = { text: string; attachments: AgentChatLocalFileRef[] };
 
-// Keep text and file references in a single write. The old key holds literal
-// user text, so never interpret its contents as attachment metadata.
-export function readCliContinueDraft(sessionId: string): ContinueDraft {
-  const [text, files] = readJsonArray(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${sessionId}`);
+// Only the third slot is eligible for automatic delivery. During a manual
+// submission, keep its rows separately so late arrivals stay independent.
+function readContinuation(sessionId: string) {
+  const [text, files, rows, submission, pending] = readJsonArray(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${sessionId}`);
   return {
     text: typeof text === "string" ? text : readStorage(`${CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`) ?? "",
     attachments: Array.isArray(files) ? files.filter(isCliInputFile) : [],
+    submission: typeof submission === "string" ? submission : undefined,
+    pendingItems: parseQueueRows(pending),
+    items: parseQueueRows(rows),
   };
 }
 
-export function writeCliContinueDraft(sessionId: string, draft: ContinueDraft): boolean {
+function combinedDraft(draft: ContinueDraft, rows: CliInputQueueItem[]): ContinueDraft {
+  return {
+    text: [draft.text, ...rows.map((item) => item.text)].filter(Boolean).join("\n\n"),
+    attachments: [...draft.attachments, ...rows.flatMap((item) => item.attachments ?? [])],
+  };
+}
+
+export function readCliContinueDraft(sessionId: string): ContinueDraft {
+  const draft = readContinuation(sessionId);
+  return combinedDraft(draft, [...draft.pendingItems, ...draft.items]);
+}
+
+// An edit replaces the displayed whole. Never auto-send part of a user's edit.
+export function writeCliContinueDraft(
+  sessionId: string,
+  draft: ContinueDraft & { submission?: string; pendingItems?: CliInputQueueItem[] },
+  items: CliInputQueueItem[] = [],
+): boolean {
   const key = `${CONTINUE_DRAFT_KEY_PREFIX}${sessionId}`;
-  const next = draft.text.trim() || draft.attachments.length ? JSON.stringify([draft.text, draft.attachments]) : null;
+  const next = draft.text.trim() || draft.attachments.length || items.length || draft.submission
+    ? JSON.stringify([draft.text, draft.attachments, items, draft.submission, draft.pendingItems]) : null;
   if (!writeStorage(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${sessionId}`, next)) return false;
   if (readStorage(key) !== null) writeStorage(key, null);
   return true;
 }
 
+// The lock keeps a second window from mistaking an active submission for
+// an interrupted one. The set covers the same window without Web Locks.
+const pendingSubmissions = new Set<string>();
+
+export async function submitCliContinueDraft(
+  sessionId: string,
+  draft: ContinueDraft,
+  send: () => Promise<void> | void,
+): Promise<void> {
+  await requestQueueLock(sessionId, async () => {
+    const original = readContinuation(sessionId);
+    const pendingItems = [...original.pendingItems, ...original.items];
+    const displayed = combinedDraft(original, pendingItems);
+    if (displayed.text !== draft.text || JSON.stringify(displayed.attachments) !== JSON.stringify(draft.attachments)) {
+      throw new Error("The draft changed. Review it before sending.");
+    }
+    const submission = randomId();
+    if (!writeCliContinueDraft(sessionId, { ...original, submission, pendingItems })) {
+      throw new Error("Couldn’t save this draft. Free up storage and try again.");
+    }
+    pendingSubmissions.add(submission);
+    let delivered = false;
+    try {
+      await send();
+      delivered = true;
+    } finally {
+      pendingSubmissions.delete(submission);
+      const current = readContinuation(sessionId);
+      // An edit replaces the marker. Never undo it, even on rejection.
+      if (current.submission === submission) {
+        if (delivered) writeCliContinueDraft(sessionId, { text: "", attachments: [] }, current.items);
+        else writeCliContinueDraft(sessionId, original, [...original.items, ...current.items]);
+      }
+    }
+  });
+}
+
 function appendToContinueDraft(sessionId: string, items: CliInputQueueItem[]): boolean {
-  const existing = readCliContinueDraft(sessionId);
-  const text = [existing.text, ...items.map((item) => item.text)].map((part) => part.trim()).filter(Boolean).join("\n\n");
-  const attachments = [...existing.attachments, ...items.flatMap((item) => item.attachments ?? [])];
-  if (!writeCliContinueDraft(sessionId, { text, attachments })) return false;
+  const existing = readContinuation(sessionId);
+  if (!writeCliContinueDraft(sessionId, existing, [...existing.items, ...items])) return false;
   try {
     window.dispatchEvent(new CustomEvent(CLI_CONTINUE_DRAFT_CHANGED_EVENT, { detail: { sessionId } }));
   } catch {
@@ -251,6 +308,7 @@ const CLAIM_STALE_MS = 60_000;
 const EMPTY_QUEUE: readonly CliInputQueueItem[] = Object.freeze([]);
 
 const queues = new Map<string, readonly CliInputQueueItem[]>();
+const unsavedQueues = new Set<string>();
 const queueListeners = new Map<string, Set<() => void>>();
 
 function parseQueueItem(value: unknown): CliInputQueueItem | null {
@@ -276,14 +334,23 @@ function parseQueueItem(value: unknown): CliInputQueueItem | null {
   };
 }
 
+function parseQueueRows(rows: unknown): CliInputQueueItem[] {
+  return Array.isArray(rows) ? rows.map(parseQueueItem).filter((item): item is CliInputQueueItem => !!item) : [];
+}
+
 function loadQueue(sessionId: string): readonly CliInputQueueItem[] {
-  const items = readJsonArray(`${QUEUE_KEY_PREFIX}${sessionId}`)
-    .map(parseQueueItem)
-    .filter((item): item is CliInputQueueItem => item !== null)
+  const rows = parseQueueRows(readJsonArray(`${QUEUE_KEY_PREFIX}${sessionId}`));
+  if (!rows.length) return EMPTY_QUEUE;
+  // A crash or a failed rollback can leave both copies on disk. Until the
+  // continuation releases a row, its live copy cannot be claimed here.
+  const draft = readContinuation(sessionId);
+  const parked = new Set([...draft.items, ...draft.pendingItems].map((item) => item.id));
+  const items = rows
+    .filter((item) => (item.state !== "queued" && item.state !== "offline") || !parked.has(item.id))
     .map((item) => {
       // A send this window started before a reload, or one a window that went
       // away started: nobody can say whether it was typed.
-      if (item.state !== "sending") return item;
+      if (item.state !== "sending" || (item.claimedBy === WINDOW_ID && runners.get(sessionId)?.inFlight)) return item;
       const otherWindowStillOnIt = item.claimedBy !== WINDOW_ID
         && item.claimedAt != null
         && Date.now() - item.claimedAt < CLAIM_STALE_MS;
@@ -308,12 +375,21 @@ function getQueue(sessionId: string): readonly CliInputQueueItem[] {
   return queue;
 }
 
+function persistQueue(sessionId: string, items: readonly CliInputQueueItem[]): boolean {
+  return writeStorage(`${QUEUE_KEY_PREFIX}${sessionId}`, items.length ? JSON.stringify(items) : null);
+}
+
+function publishQueue(sessionId: string, items: readonly CliInputQueueItem[]): void {
+  queues.set(sessionId, items.length ? Object.freeze(items) : EMPTY_QUEUE);
+  for (const listener of queueListeners.get(sessionId) ?? []) listener();
+}
+
 /** False when the queue could not be saved: it lives in this window only. */
 function setQueue(sessionId: string, items: readonly CliInputQueueItem[]): boolean {
-  const next = items.length > 0 ? Object.freeze([...items]) : EMPTY_QUEUE;
-  queues.set(sessionId, next);
-  const saved = writeStorage(`${QUEUE_KEY_PREFIX}${sessionId}`, next.length > 0 ? JSON.stringify(next) : null);
-  for (const listener of queueListeners.get(sessionId) ?? []) listener();
+  const saved = persistQueue(sessionId, items);
+  if (saved) unsavedQueues.delete(sessionId);
+  else unsavedQueues.add(sessionId);
+  publishQueue(sessionId, items);
   return saved;
 }
 
@@ -323,21 +399,53 @@ function updateItem(sessionId: string, itemId: string, patch: Partial<CliInputQu
   setQueue(sessionId, queue.map((item) => (item.id === itemId ? { ...item, ...patch } : item)));
 }
 
-// Another window changed a queue: take its copy, so a text it sent or
-// discarded is not sent again here.
+function refreshQueue(sessionId: string): void {
+  if (unsavedQueues.has(sessionId)) return;
+  publishQueue(sessionId, loadQueue(sessionId));
+}
+
+// Live rosters also cover a queue first created by another window after load.
+const liveRosters = new Set<Map<string, CliInputRoute>>();
+
 if (typeof window !== "undefined") {
-  try {
-    window.addEventListener("storage", (event) => {
-      if (!event.key?.startsWith(QUEUE_KEY_PREFIX)) return;
-      const sessionId = event.key.slice(QUEUE_KEY_PREFIX.length);
-      if (!queues.has(sessionId)) return;
-      queues.set(sessionId, loadQueue(sessionId));
-      for (const listener of queueListeners.get(sessionId) ?? []) listener();
+  window.addEventListener?.("storage", (event) => {
+    if (event.key === null) {
+      for (const id of queues.keys()) {
+        refreshQueue(id);
+        kickCliInputQueue(id);
+      }
+      return;
+    }
+    if (event.key.startsWith(`${CONTINUE_DRAFT_KEY_PREFIX}v2.`)) {
+      const sessionId = event.key.slice(`${CONTINUE_DRAFT_KEY_PREFIX}v2.`.length);
+      window.dispatchEvent(new CustomEvent(CLI_CONTINUE_DRAFT_CHANGED_EVENT, { detail: { sessionId } }));
+      return;
+    }
+    if (!event.key.startsWith(QUEUE_KEY_PREFIX)) return;
+    const sessionId = event.key.slice(QUEUE_KEY_PREFIX.length);
+    const previous = queues.get(sessionId);
+    if (previous) refreshQueue(sessionId);
+    const runner = runners.get(sessionId);
+    if (runner) {
+      // Another window released a busy prompt. Keep its retry delay instead
+      // of bouncing that row straight back and forth between two windows.
+      const claim = previous?.find((item) => item.state === "sending");
+      if (claim && event.oldValue && getQueue(sessionId).some((item) => item.id === claim.id && item.state === "queued")) {
+        runner.busySince ??= Date.now();
+        schedule(sessionId, runner, busyRetryDelayMs(runner.busySince));
+        return;
+      }
       kickCliInputQueue(sessionId);
-    });
-  } catch {
-    // No window events (tests).
-  }
+      return;
+    }
+    for (const roster of liveRosters) {
+      const route = roster.get(sessionId);
+      if (route && getQueue(sessionId).length) {
+        setCliInputRoute(sessionId, route);
+        break;
+      }
+    }
+  });
 }
 
 export function useCliInputQueue(sessionId: string): readonly CliInputQueueItem[] {
@@ -409,11 +517,79 @@ export function retryCliInput(sessionId: string, itemId: string): void {
  * where sending it continues the session, instead of sitting here unseen.
  */
 export function moveCliInputQueueToContinueDraft(sessionId: string): void {
+  refreshQueue(sessionId);
   const queue = getQueue(sessionId);
   const waiting = queue.filter((item) => item.state !== "sending");
   if (waiting.length === 0) return;
   if (!appendToContinueDraft(sessionId, waiting)) return;
   setQueue(sessionId, queue.filter((item) => item.state === "sending"));
+}
+
+// The continuation and the live queue share a lock. Read both inside it:
+// another window may have claimed a row while this window was waiting.
+async function requestQueueLock(sessionId: string, run: () => void | Promise<void>): Promise<void> {
+  const locks = window.navigator?.locks;
+  if (!locks) return run();
+  await locks.request(`${QUEUE_KEY_PREFIX}${sessionId}`, run);
+}
+
+function withQueueLock(sessionId: string, run: () => void): void {
+  void requestQueueLock(sessionId, run).catch((error: unknown) => {
+    console.warn("[cliInputBox] queue lock failed", { sessionId, error });
+  });
+}
+
+// Resume the original queue, ahead of anything added during the restart.
+// A draft typed in the ended box remains separate until the live box mounts.
+function restoreContinuedQueue(sessionId: string): void {
+  const draft = readContinuation(sessionId);
+  if (!draft.items.length) return;
+  const queue = getQueue(sessionId);
+  const ids = new Set(queue.map((item) => item.id));
+  const restored = draft.items.filter((item) => !ids.has(item.id));
+  // Ordinary enqueue can send from memory. A transfer must first save the
+  // destination and retire the source, or a later resume could send it again.
+  const merged = [...restored, ...queue];
+  if (!persistQueue(sessionId, merged)) return;
+  if (!writeCliContinueDraft(sessionId, draft)) {
+    persistQueue(sessionId, queue);
+    return;
+  }
+  unsavedQueues.delete(sessionId);
+  publishQueue(sessionId, merged);
+}
+
+/** Bring the person's own edits back as unsent text and machine-local files. */
+export function restoreCliContinueDraft(
+  sessionId: string,
+  fileKey: string,
+  onRestored?: (files: AgentChatLocalFileRef[]) => void,
+): () => void {
+  let cancelled = false;
+  withQueueLock(sessionId, () => {
+    if (cancelled) return;
+    const stored = readContinuation(sessionId);
+    if (stored.submission && pendingSubmissions.has(stored.submission)) return;
+    // After a reload the host outcome is unknown. Recover the submitted
+    // portion for manual review, never as an automatic retry.
+    const draft = combinedDraft(stored, stored.pendingItems);
+    if (!draft.text && !draft.attachments.length) return;
+    // Either destination may already have been updated on a partial write.
+    // A failed text write also leaves its merged value in unsavedDrafts.
+    const files = readCliInputFiles(fileKey);
+    for (const file of draft.attachments) {
+      if (!files.some((existing) => existing.path === file.path)) files.push(file);
+    }
+    if (draft.attachments.length && !writeCliInputFiles(fileKey, files)) return;
+    const before = readCliInputDraft(sessionId);
+    const text = before === draft.text || before.endsWith(`\n\n${draft.text}`)
+      ? before : [before, draft.text].filter(Boolean).join("\n\n");
+    if (!draft.text || writeCliInputDraft(sessionId, text)) {
+      writeCliContinueDraft(sessionId, { text: "", attachments: [] }, stored.items);
+    }
+    onRestored?.(files);
+  });
+  return () => { cancelled = true; };
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +622,32 @@ type Runner = {
 
 const runners = new Map<string, Runner>();
 
+/** Follow one machine's unfiltered roster, without opening any of its tabs. */
+export function hydrateSavedCliInputQueues(
+  sessions: readonly Pick<TerminalSessionSummary, "id" | "tracked" | "toolType" | "status" | "ptyId">[],
+  pin: OpenProjectBinding,
+  offline: boolean,
+): () => void {
+  const live = new Map<string, CliInputRoute>();
+  const route = { pin, offline };
+  liveRosters.add(live);
+  for (const session of sessions) {
+    if (!session.tracked || session.status !== "running" || !session.ptyId || !isTrackedAgentCliToolType(session.toolType)) continue;
+    const id = session.id;
+    live.set(id, route);
+    const runner = runners.get(id);
+    // A fresh roster must not override a mounted composer's holds or
+    // continually restart the backoff on a busy prompt.
+    if (runner?.route.pin && runner.route.pin.key !== pin.key) continue;
+    const parked = readStorage(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${id}`) && readContinuation(id).items.length > 0;
+    if (!parked && runner?.route.pin && runner.route.offline === offline) continue;
+    if (!parked && !queues.has(id) && !readStorage(`${QUEUE_KEY_PREFIX}${id}`)) continue;
+    if (!parked && !getQueue(id).length) continue;
+    setCliInputRoute(id, route);
+  }
+  return () => { liveRosters.delete(live); };
+}
+
 /** Busy CLI: ask often at first, then less, so a long turn is not polled hard. */
 function busyRetryDelayMs(busySince: number): number {
   const waited = Date.now() - busySince;
@@ -464,23 +666,15 @@ const OFFLINE_RETRY_MS = 5_000;
 export function setCliInputRoute(sessionId: string, route: CliInputRoute): void {
   const runner = runners.get(sessionId);
   if (runner) {
-    const cameOnline = runner.route.offline && !route.offline;
     // The Tools pane supplies only a pin and connectivity. Keep the live
     // composer's turn/card holds and delivery callback on that same machine.
     runner.route = route.pin && route.pin.key === runner.route.pin?.key
       ? { ...runner.route, ...route }
       : route;
-    if (cameOnline) {
-      const queue = getQueue(sessionId);
-      // Back on line: the texts that waited for it go back in line, in order.
-      if (queue.some((item) => item.state === "offline")) {
-        setQueue(sessionId, queue.map((item) => (item.state === "offline" ? { ...item, state: "queued" as const, error: null } : item)));
-      }
-    }
   } else {
     runners.set(sessionId, { route, timer: null, inFlight: false, busySince: null });
   }
-  kickCliInputQueue(sessionId);
+  kickCliInputQueue(sessionId, true);
 }
 
 // The host checks both the free prompt and native cards inside its delivery
@@ -496,19 +690,34 @@ function schedule(sessionId: string, runner: Runner, delayMs: number): void {
   if (runner.timer) clearTimeout(runner.timer);
   runner.timer = setTimeout(() => {
     runner.timer = null;
-    void step(sessionId);
+    kickCliInputQueue(sessionId);
   }, delayMs);
 }
 
 /** Try the text at the head of the queue now (a send, a CLI that went idle, a reconnect). */
-export function kickCliInputQueue(sessionId: string): void {
+export function kickCliInputQueue(sessionId: string, liveRoute = false): void {
   const runner = runners.get(sessionId);
-  if (!runner || runner.inFlight) return;
+  if (!runner || (runner.inFlight && !liveRoute)) return;
   if (runner.timer) {
     clearTimeout(runner.timer);
     runner.timer = null;
   }
-  void step(sessionId);
+  const parked = liveRoute && readStorage(`${CONTINUE_DRAFT_KEY_PREFIX}v2.${sessionId}`) !== null;
+  if (!parked && !getQueue(sessionId).length) return;
+  // Only a live route can unpark rows. A retry timer or storage event may
+  // still fire while the ended composer owns the draft.
+  withQueueLock(sessionId, () => {
+    refreshQueue(sessionId);
+    if (liveRoute) {
+      if (parked) restoreContinuedQueue(sessionId);
+      const queue = getQueue(sessionId);
+      if (!runner.route.offline && queue.some((item) => item.state === "offline")) {
+        setQueue(sessionId, queue.map((item) => (item.state === "offline" ? { ...item, state: "queued" as const, error: null } : item)));
+      }
+    }
+    // Claim synchronously, then release the lock during the host RPC.
+    void step(sessionId);
+  });
 }
 
 async function step(sessionId: string): Promise<void> {
@@ -544,6 +753,11 @@ async function step(sessionId: string): Promise<void> {
     // queue when it reconnects; with the box hidden nothing follows the
     // connection, so look again on a timer too.
     if (head.state !== "offline") updateItem(sessionId, head.id, { state: "offline", error: null });
+    // A roster follows this machine even with no mounted box. Its next
+    // connected snapshot kicks the queue without a speculative offline send.
+    for (const roster of liveRosters) {
+      if (roster.get(sessionId)?.offline) return;
+    }
     runner.route = { ...runner.route, offline: false };
     schedule(sessionId, runner, OFFLINE_RETRY_MS);
     return;
@@ -574,6 +788,7 @@ async function step(sessionId: string): Promise<void> {
       clientMessageId: head.id,
       pin: route.pin,
     });
+    refreshQueue(sessionId);
     if (sent.kind === "typed") {
       setQueue(sessionId, getQueue(sessionId).filter((item) => item.id !== head.id));
       appendCliInputHistory(sessionId, head.text);
@@ -587,7 +802,8 @@ async function step(sessionId: string): Promise<void> {
     }
     if (sent.kind === "ended") {
       updateItem(sessionId, head.id, { state: "queued", claimedBy: null, claimedAt: null });
-      moveCliInputQueueToContinueDraft(sessionId);
+      // The old PTY's answer can arrive after the live route was replaced.
+      if (runner.route === route) moveCliInputQueueToContinueDraft(sessionId);
       runner.busySince = null;
       return;
     }

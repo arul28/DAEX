@@ -22,6 +22,8 @@ import {
   useActivityStore,
 } from "../state/activityStore";
 import { selectActiveProjectRoot, useAppStore } from "../state/appStore";
+import { hydrateSavedCliInputQueues } from "../components/terminals/cliInputBoxState";
+import { useRemoteTargetState } from "../state/projectMachines";
 import { useTabCopyPin } from "../state/repositoryScope";
 
 const EMPTY_TERMINAL_ATTENTION = {
@@ -64,6 +66,7 @@ export function useAppWideSessionAttention(): void {
   const tabCopyPinRef = useRef(tabCopyPin);
   tabCopyPinRef.current = tabCopyPin;
   const tabCopyPinKey = tabCopyPin?.key ?? null;
+  const offline = useRemoteTargetState(tabCopyPin?.kind === "remote" ? tabCopyPin.targetId : null) === "offline";
 
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
@@ -129,7 +132,10 @@ export function useAppWideSessionAttention(): void {
       void window.ade?.app?.setDockBadgeCount?.(badgeCount)?.catch?.(() => {});
     };
 
+    let stopFollowingQueues: (() => void) | undefined;
     const applySummarizedSessions = (sessions: TerminalSessionSummary[]) => {
+      stopFollowingQueues?.();
+      stopFollowingQueues = hydrateSavedCliInputQueues(sessions, hostPin, offline);
       const attention = summarizeTerminalAttention(sessions);
       setTerminalAttention(attention);
       // Dock badge mirrors the loud tier only.
@@ -303,6 +309,7 @@ export function useAppWideSessionAttention(): void {
 
     return () => {
       cancelled = true;
+      stopFollowingQueues?.();
       unsubscribeAttention();
       unsubscribeWindowActive();
       try {
@@ -317,5 +324,5 @@ export function useAppWideSessionAttention(): void {
       if (singlePatchBurstTimer != null) window.clearTimeout(singlePatchBurstTimer);
       window.clearInterval(interval);
     };
-  }, [trackedProjectRoot, setTerminalAttention, ctoAwaitingInput, dockBadgeScope, tabCopyPinKey]);
+  }, [trackedProjectRoot, setTerminalAttention, ctoAwaitingInput, dockBadgeScope, tabCopyPinKey, offline]);
 }

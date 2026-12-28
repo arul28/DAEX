@@ -56,7 +56,8 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
   const cliReadHint = (terminalId: string): string => `daex terminal read ${terminalId}`;
   const cliSessionStatusFields = (row: TrackedCliRow, lineage: CliChildLineage | null): CliSessionFacts => ({
     toolType: row.toolType ?? null,
-    provider: lineage?.provider ?? row.resumeMetadata?.provider ?? null,
+    provider: row.resumeMetadata?.provider ?? lineage?.provider ?? providerFromTool(row.toolType),
+    model: row.resumeMetadata?.launch?.model ?? row.model ?? null,
     status: row.status,
     exitCode: row.exitCode ?? null,
     laneId: row.laneId,
@@ -78,7 +79,9 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
       enriched = row;
     }
     const live = enriched.status === "running";
-    const waiting = live && enriched.runtimeState === "waiting-input";
+    const signIn = live && Boolean(enriched.signInNeeded || enriched.attentionSource === "sign_in");
+    const waiting = signIn || (live && (enriched.runtimeState === "waiting-input"
+      || enriched.attentionSource === "provider_structured" || enriched.attentionSource === "cli_prompt"));
     const busy = live && enriched.runtimeState === "running";
     return {
       ...deriveTurnStatus({
@@ -89,9 +92,10 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
         lastActivityAt: enriched.lastActivityAt ?? row.endedAt ?? row.startedAt,
         awaitingInput: waiting,
         // What the CLI said it waits on (a permission, a question), when it said.
-        pendingTitle: waiting ? enriched.attentionMessage?.trim() || "waiting for input in the terminal" : null,
+        pendingTitle: signIn ? "Sign in needed" : waiting ? enriched.attentionMessage?.trim() || "waiting for input in the terminal" : null,
         subagents: [],
       }),
+      ...(signIn ? { pendingInputUserOnly: true } : {}),
       cliSession: cliSessionStatusFields(enriched, lineage),
     };
   };

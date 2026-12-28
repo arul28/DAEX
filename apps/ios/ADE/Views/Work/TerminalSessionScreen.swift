@@ -190,7 +190,10 @@ struct TerminalSessionScreen: View {
               TerminalSignInHold(
                 target: target, need: hold, provider: providerFamilyKey(hold.provider ?? session.resumeMetadata?.provider ?? runtimeLabel),
                 instanceId: session.resumeMetadata?.launch.instanceId ?? session.resumeMetadata?.instanceId
-              ) {
+              ) { signedIn in
+                // A running CLI can be replaced while the release is in flight,
+                // even if the status refresh has already cleared this hold.
+                if signedIn, hold.reason != "no-login" { controller.reattachAfterRestart() }
                 guard cliStatus.signIn == hold else { return }
                 var next = cliStatus
                 next.signIn = nil
@@ -996,7 +999,7 @@ private struct TerminalSignInHold: View {
   let need: TerminalSignInNeed
   let provider: String
   let instanceId: String?
-  let onReleased: () -> Void
+  let onReleased: (_ signedIn: Bool) -> Void
   @State private var showingSignIn = false
   @State private var releasing = false
   @State private var problem: String?
@@ -1083,7 +1086,7 @@ private struct TerminalSignInHold: View {
           problem = "The computer didn’t release this session. Check its status and try again."
           return
         }
-        onReleased()
+        onReleased(signedIn)
       } catch {
         problem = error.localizedDescription
       }

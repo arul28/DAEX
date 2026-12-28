@@ -5192,11 +5192,14 @@ export function createAutomationService({
       let capProvider: string = resolvedChat?.provider ?? budgetProvider;
       if (boundChatId) {
         capModel = undefined;
+        // An unreadable route must still match provider-specific caps.
+        capProvider = "any";
         try {
           const chat = await chatService.getSessionSummary(boundChatId);
-          const chatModel = chat?.modelId ?? chat?.model ?? "";
-          capModel = chatModel ? getModelDescriptorForPermissionMode(chatModel) : undefined;
-          if (chat?.provider) capProvider = chat.provider;
+          const cli = chat ? null : (await chatService.getTurnStatus(boundChatId))?.cliSession;
+          const model = chat?.modelId ?? chat?.model ?? cli?.model;
+          capModel = model ? getModelDescriptorForPermissionMode(model) : undefined;
+          capProvider = chat?.provider || cli?.provider || "any";
         } catch (error) {
           logger.warn("automations.spend_cap_chat_read_failed", {
             automationId: args.rule.id,

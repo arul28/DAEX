@@ -3422,10 +3422,12 @@ function parseAgentChatRespondToInputArgs(value: Record<string, unknown>): Agent
   return parsed;
 }
 
-function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>): AgentChatUpdateSessionArgs {
-  const parsed: AgentChatUpdateSessionArgs = {
+function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
+  const parsed: AgentChatUpdateSessionArgs & { model?: string; pinned?: boolean } = {
     sessionId: requireString(value.sessionId, "chat.updateSession requires sessionId."),
   };
+  if ("model" in value) parsed.model = asTrimmedString(value.model) ?? undefined;
+  if ("pinned" in value) parsed.pinned = asOptionalBoolean(value.pinned);
 
   if ("title" in value) parsed.title = value.title == null ? null : asTrimmedString(value.title) ?? null;
   if ("modelId" in value) parsed.modelId = value.modelId == null ? undefined : asTrimmedString(value.modelId) as AgentChatUpdateSessionArgs["modelId"];
@@ -6733,10 +6735,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const service = requireService(args.agentChatService, "Agent chat service not available.");
     const update = parseAgentChatUpdateSessionArgs(payload);
-    if (update.spawnKind) {
-      const cli = await service.updateAgentCliSession(update);
-      if (cli) return cli;
-    }
+    const cli = await service.updateAgentCliSession?.(update);
+    if (cli) return cli;
     return service.updateSession(update);
   });
   register("chat.regenerateSessionMetadata", { viewerAllowed: true, queueable: false }, async (payload) =>

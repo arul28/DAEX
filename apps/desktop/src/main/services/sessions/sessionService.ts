@@ -253,6 +253,7 @@ function normalizeAttentionSource(value: unknown): SessionAttentionSource | null
     || value === "linear"
     || value === "turn_end_question"
     || value === "cli_prompt"
+    || value === "sign_in"
     ? value
     : null;
 }

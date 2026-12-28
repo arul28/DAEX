@@ -101,7 +101,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     try {
       const sent = onSignInHold
         ? await ptyService.sendToSession({ sessionId, text }, metadata ?? undefined, cliOrigin, onSignInHold)
-        : metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation
+        : metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation || metadata?.automationRun
           ? await ptyService.sendToSession({ sessionId, text }, metadata)
           : cliOrigin
             ? await ptyService.sendToSession({ sessionId, text }, undefined, cliOrigin)
@@ -169,14 +169,14 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
    */
   const deliverWakeToSession = async (
     args: AgentChatMessageSessionArgs,
-    options?: { trustedSpawnCompletion?: boolean; cliOrigin?: CliHumanOrigin; onSignInHold?: SignInListener },
+    options?: { trustedSpawnCompletion?: boolean; cliOrigin?: CliHumanOrigin; onSignInHold?: SignInListener; beforeTyping?: () => void },
   ): Promise<WakeOutcome> => {
     const sessionId = args.sessionId.trim();
     if (!deps.isTrackedAgentCliSession(sessionId)) {
       await deps.messageSession(args, options);
       return "delivered";
     }
-    return await typeWakeInTurn(sessionId, args.text, undefined, args.metadata, options?.cliOrigin, options?.onSignInHold);
+    return await typeWakeInTurn(sessionId, args.text, options?.beforeTyping, args.metadata, options?.cliOrigin, options?.onSignInHold);
   };
 
   /**
