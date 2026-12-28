@@ -294,7 +294,7 @@ export function SyncLayer({ className }: { className?: string }) {
           <span className="block">Accounts and apps</span>
           <span className="dx-accent block">come with you</span>
         </h3>
-        <p className="dx-balance mt-3 text-[17px] leading-snug text-[color:var(--dx-ink-2)]">Sign in once. Every computer has them, cloud ones too.</p>
+        <p className="dx-balance mt-3 text-[17px] leading-snug text-[color:var(--dx-ink-2)]">Keys, integrations, and supported logins follow you to every computer, cloud ones too.</p>
         <div className="mt-5 flex flex-col gap-3.5">
           <div>
             <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-[0.06em] text-[color:var(--dx-ink-3)]">AI plans</p>

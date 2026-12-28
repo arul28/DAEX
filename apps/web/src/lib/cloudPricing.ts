@@ -47,7 +47,7 @@ export { AD_DISCOUNT_PCT_DEFAULT, CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILL
 
 /** Which chats show ads, on the pricing page. The Terms and Privacy pages have the full rule. */
 export const ADS_FREE_PLAN_SENTENCE =
-  `With ads on, a chat that uses ${BRAND.CLOUD_NAME} may show a sponsored card under a finished reply. With ads off, only chats with Free Models show them, on any computer.`;
+  `With ads on, a chat or tracked interactive ${BRAND.NAME} CLI session that uses ${BRAND.CLOUD_NAME} may show a sponsored card. With ads off, only chats with Free Models show them, on any computer.`;
 
 /**
  * Credits an ADE Cloud iPhone minute uses: one, as `CLOUD_CREDIT_UNIT_SENTENCE`
