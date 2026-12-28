@@ -330,12 +330,14 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // A read that fails: the first one goes on (as `unknown`), a later one keeps waiting.
+  // Some CLIs can detect a saved login without verifying it. Claude must
+  // explicitly confirm its login on the first probe and every subsequent poll.
+  const ready = (state: ProviderReadiness) => provider === "claude" ? state === "ready" : state !== "missing";
   const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { fresh, model }).catch((error: unknown) => {
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
     return fresh ? "unknown" : "missing";
   });
-  if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+  if (ready(await readiness(true))) return { kind: "ready", waited: false };
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
   // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
@@ -369,7 +371,7 @@ export async function waitForSignIn(
     // Unreadable for the whole retry window: the account server is down, so a
     // cancel could not have been recorded through it meanwhile either. Logged.
     if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
-    if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+    if (ready(await readiness(true))) return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
@@ -466,10 +468,7 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
-    // Several CLIs can detect a saved login without verifying it. Only
-    // Claude's private login must return an explicit confirmation here.
-    const state = await readiness(false);
-    if (provider === "claude" ? state === "ready" : state !== "missing") {
+    if (ready(await readiness(false))) {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

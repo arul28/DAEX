@@ -8335,6 +8335,8 @@ type SessionTurnCollector = {
 
 type PreparedSendMessage = {
   sessionId: string;
+  /** Original child send, before provider directives and file resolution. */
+  claudeSignInRetry?: AgentChatSendArgs;
   managed: ManagedChatSession;
   submittedText: string;
   promptText: string;
@@ -17473,7 +17475,7 @@ export function createAgentChatService(args: {
     // The text stays in the chat so it can be copied and sent again once the
     // provider is fixed; the provider itself never saw it.
     emitRefusedUserMessage(managed, args, turnId);
-    emitRefusedTurnEnd(managed, turnId, message);
+    emitRefusedTurnEnd(managed, turnId, message, { claudeSignInRetry: args });
   };
 
   /**
@@ -34446,6 +34448,8 @@ export function createAgentChatService(args: {
   };
 
   type CommitChatEventOptions = {
+    /** Only on this turn's end, never written into the event or its mirrored card. */
+    claudeSignInRetry?: AgentChatSendArgs;
     /** A receipt for an ended turn must not wake a new turn or clear its note. */
     historicalReceipt?: boolean;
     liveEvent?: AgentChatEvent;
@@ -36933,7 +36937,7 @@ export function createAgentChatService(args: {
           if (instanceId && managed.session.provider === "claude" && childCardRouteOf(managed.session.id)) {
             const card = claudeCloudSignInRequest(instanceId, { accountId: managed.session.instanceId });
             const sequence = managed.lastUserMessageSequence;
-            const text = [...managed.recentConversationEntries].reverse().find(entry => entry.role === "user")?.text;
+            const retry = options.claudeSignInRetry;
             // Let the failed turn settle before opening an independent child
             // question. The same mirror route handles a Lead on another host.
             queueMicrotask(() => {
@@ -36944,9 +36948,11 @@ export function createAgentChatService(args: {
                 timeoutMs: 15 * 60_000,
                 beforeAccept: () => requireSavedClaudeLogin(managed.session.instanceId),
               }).then(async answer => {
-                if (answer.decision === "accept" && text && !managed.deleted && !managed.closed
+                if (answer.decision === "accept" && retry && !managed.deleted && !managed.closed
                   && sequence === managed.lastUserMessageSequence && signInAttentionRaised.has(managed.session.id)) {
-                  await sendMessage({ sessionId: managed.session.id, text });
+                  // The first dispatch already expanded mentions and consumed its
+                  // client send id. Revalidate the files through the normal send.
+                  await sendMessage(markChatMentionsExpanded(retry));
                 }
               }).catch(() => logger.warn("agent_chat.claude_sign_in_pending", { sessionId: managed.session.id }));
             });
@@ -46284,6 +46290,7 @@ export function createAgentChatService(args: {
   const runClaudeTurn = async (
     managed: ManagedChatSession,
     args: {
+      claudeSignInRetry?: AgentChatSendArgs;
       promptText: string;
       userText?: string;
       displayText?: string;
@@ -48869,7 +48876,7 @@ export function createAgentChatService(args: {
           ...(resultTerminalReason
             ? { terminalReason: resultTerminalReason, terminalReasonSource: "sdk" as const }
             : {}),
-        });
+        }, { claudeSignInRetry: args.claudeSignInRetry });
       } else {
         void emitTurnDiffSummaryIfChanged(managed, turnId);
       }
@@ -49184,7 +49191,7 @@ export function createAgentChatService(args: {
           turnId,
           status: "failed",
           ...doneModel,
-        });
+        }, { claudeSignInRetry: args.claudeSignInRetry });
         if (retryAfterKeychain) {
           scheduleClaudeKeychainRetry(managed, runtime, turnId, () => runClaudeTurn(managed, {
             ...args,
@@ -66559,6 +66566,13 @@ export function createAgentChatService(args: {
       });
     } else if (runtime.kind === "claude") {
       await runClaudeTurn(managed, {
+        claudeSignInRetry: {
+          sessionId: managed.session.id, text: nextSteer.text, displayText: nextSteer.displayText,
+          attachments: nextSteer.attachments, contextAttachments: nextSteer.contextAttachments,
+          metadata: nextSteer.metadata, reasoningEffort: nextSteer.reasoningEffort,
+          interactionMode: nextSteer.interactionMode, executionMode: nextSteer.executionMode,
+          sentByUser: nextSteer.sentByUser,
+        },
         leadReports,
         promptText,
         userText: trimmed,
@@ -80653,22 +80667,12 @@ export function createAgentChatService(args: {
   };
 
   const prepareSendMessage = ({
-    sessionId,
-    text,
-    displayText,
-    attachments = [],
-    contextAttachments = [],
-    metadata,
-    reasoningEffort,
-    executionMode,
-    interactionMode,
-    runtime,
-    cloudOverrides,
     allowActiveSession = false,
     allowContinuityRecovery = false,
     allowPendingInput = false,
     rerunToken,
     autoTitleSeedOverride,
+    ...sendArgs
   }: AgentChatSendArgs & {
     allowActiveSession?: boolean;
     allowContinuityRecovery?: boolean;
@@ -80678,6 +80682,10 @@ export function createAgentChatService(args: {
     /** Internal override used by brief handoffs so auto-titling reads the brief/note instead of boilerplate display text. */
     autoTitleSeedOverride?: string | null;
   }): PreparedSendMessage | null => {
+    const {
+      sessionId, text, displayText, attachments = [], contextAttachments = [],
+      metadata, reasoningEffort, executionMode, interactionMode, runtime, cloudOverrides,
+    } = sendArgs;
     const managed = ensureManagedSession(sessionId);
     // The account gate, re-read at every turn start. A chat that was already on
     // Fast when the account switched the permission off runs Standard from here,
@@ -81087,6 +81095,8 @@ export function createAgentChatService(args: {
       sessionId,
       managed,
       submittedText: agentText,
+      ...(managed.session.provider === "claude" && managed.session.orchestrationParentSessionId
+        ? { claudeSignInRetry: sendArgs } : {}),
       promptText,
       visibleText,
       attachments: publicAttachments,
@@ -81121,6 +81131,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     error: unknown,
     requestedTurnId?: string | null,
+    claudeSignInRetry?: AgentChatSendArgs,
   ): void => {
     if (managed.closed) return;
 
@@ -81244,7 +81255,7 @@ export function createAgentChatService(args: {
     };
     // An end that began ran its side effects before it failed: only the write is due.
     if (failing?.doneBegun) writeTurnEvent(managed, done);
-    else emitChatEvent(managed, done);
+    else emitChatEvent(managed, done, { claudeSignInRetry });
 
     persistChatState(managed);
   };
@@ -81403,7 +81414,7 @@ export function createAgentChatService(args: {
       persistChatState(managed);
       return;
     }
-    emitRefusedTurnEnd(managed, turnId, message, "disk_full", presentDiskFullRefusal(message));
+    emitRefusedTurnEnd(managed, turnId, message, { code: "disk_full", presentation: presentDiskFullRefusal(message) });
   };
 
   /** The error of a turn (or a message) ADE refused. */
@@ -81433,8 +81444,11 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     turnId: string,
     message: string,
-    code?: AdeRecoveryErrorCode,
-    presentation?: ChatErrorPresentation,
+    { code, presentation, claudeSignInRetry }: {
+      code?: AdeRecoveryErrorCode;
+      presentation?: ChatErrorPresentation;
+      claudeSignInRetry?: AgentChatSendArgs;
+    } = {},
   ): void => {
     emitRefusalError(managed, turnId, message, code, presentation);
     emitChatEvent(managed, { type: "status", turnStatus: "failed", message, turnId });
@@ -81444,7 +81458,7 @@ export function createAgentChatService(args: {
       status: "failed",
       model: managed.session.model,
       ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-    });
+    }, { claudeSignInRetry });
     persistChatState(managed);
   };
 
@@ -81562,7 +81576,7 @@ export function createAgentChatService(args: {
       return;
     }
     try {
-      emitManagedSendFailure(prepared.managed, error, prepared.turnId);
+      emitManagedSendFailure(prepared.managed, error, prepared.turnId, prepared.claudeSignInRetry);
     } catch (reportError) {
       logger.warn("agent_chat.send_failure_report_failed", { sessionId: prepared.sessionId, error: getErrorMessage(reportError) });
     }
@@ -90039,6 +90053,7 @@ export function createAgentChatService(args: {
 
     ensureClaudeSessionRuntime(managed);
     await runClaudeTurn(managed, {
+      claudeSignInRetry: prepared.claudeSignInRetry,
       promptText,
       userText: submittedText,
       displayText: visibleText,
@@ -119217,7 +119232,13 @@ ${schedule.prompt}`
       const cli = agentCliActions.target(respondArgs?.sessionId, "answer");
       if (!cli || parseMirroredChildCardItemId(respondArgs.itemId?.trim() ?? "")) return await respondToInput(respondArgs);
       const itemId = respondArgs.itemId?.trim();
-      if (itemId?.startsWith("cli-login:")) return releaseClaudeCliHold(cli.id, itemId, respondArgs);
+      if (itemId?.startsWith("cli-login:")) {
+        const provider = cli.resumeMetadata?.provider ?? providerFromTool(cli.toolType);
+        const hold = ptyService?.enrichSessions?.([cli])[0]?.signInNeeded;
+        if ((provider ?? hold?.provider) === "claude" && (!hold || hold.provider === "claude")) {
+          return releaseClaudeCliHold(cli.id, itemId, respondArgs);
+        }
+      }
       if (await cliCardInputs.respond(respondArgs)) return;
       return await agentCliActions.respondToInput(cli, respondArgs);
     },

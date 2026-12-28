@@ -1374,7 +1374,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(outcome).toEqual({ kind: "ready", waited: true });
   });
 
-  it("Claude waits for a native terminal login without starting a code job or syncing another machine’s login", async () => {
+  it.each(["missing", "unknown", "failed"] as const)("Claude waits for a native terminal login after a %s first probe", async first => {
     const shown: unknown[] = [];
     let checks = 0;
     const isCancelled = vi.fn(async () => false);
@@ -1384,7 +1384,11 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     const outcome = await waitForSignIn(
       {
         logger,
-        providerReady: async () => ++checks >= 8 ? "ready" : checks === 1 ? "missing" : "unknown",
+        providerReady: async () => {
+          if (++checks > 1) return checks >= 8 ? "ready" : "unknown";
+          if (first === "failed") throw new Error("Probe unavailable");
+          return first;
+        },
         waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); },
       },
       "claude",

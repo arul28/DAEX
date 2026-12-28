@@ -3247,9 +3247,6 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
   const nextProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
   const nextModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
-  if (nextProvider === "claude") {
-    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
-  }
   const validProvider = nextProvider === "opencode" || cloudRemoteSignInOf(nextProvider) != null;
   if (!validProvider || !MODEL_ID.test(nextModelId)) {
     return fail("invalid_model", "Choose a valid provider and model.", 400);
@@ -3261,6 +3258,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   const chat = stored?.chat ?? stored?.cli;
   if (!stored || !chat || row.state !== "waiting_for_sign_in" || stored.continueChat != null) {
     return fail("launch_not_waiting", "This launch isn't waiting for a sign-in any more.", 409);
+  }
+  if (!stored.cli && nextProvider === "claude") {
+    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
   }
   if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
   if (chat.provider === nextProvider && chat.modelId === nextModelId) {

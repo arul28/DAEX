@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { type AgentChatEventEnvelope, claudeSdkCreateSessionCompat, createMockSessionService, createService } from "./agentChatService.testHarness";
+import {
+  type AgentChatEventEnvelope, claudeSdkCreateSessionCompat, claudeSdkResumeSessionCompat, createMockSessionService, createService,
+  fs, makeLaneLinearIssue, makeLinearIssueContextAttachment, path, tmpRoot,
+} from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
 import type { AgentChatSpawnKind } from "../../../shared/types";
 import {
+  ChildCardNotWaitingError,
   rememberExternalChat,
   setExternalParentRouter,
   type ExternalChildPendingInputEvent,
@@ -107,6 +111,71 @@ describe("cards of a Lead's crew", () => {
       await service.respondToInput(forwarded);
       expect(releaseSignInHold).toHaveBeenCalledTimes(2);
       await vi.waitFor(() => expect(cards(top)).toEqual([]));
+    } finally {
+      saved.mockRestore();
+      keychain.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ["codex", "codex"], ["codex", "claude"], ["claude", "codex"],
+  ] as const)("keeps a %s CLI with a %s hold on the ordinary card path", async (toolType, provider) => {
+    const releaseSignInHold = vi.fn();
+    const { service, sessionService } = crew({ ptyService: {
+      enrichSessions: (rows: object[]) => rows.map(row => ({ ...row, signInNeeded: { provider, since: "held" } })),
+      releaseSignInHold,
+    } });
+    const sessionId = "held-cli";
+    sessionService.create({ sessionId, laneId: "lane-1", toolType });
+    // A child-gone signal would close the mirror on the parent's machine.
+    const answer = service.respondToInput({ sessionId, itemId: "cli-login:held", decision: "accept" });
+    await expect(answer).rejects.toBeInstanceOf(Error);
+    await expect(answer).rejects.not.toBeInstanceOf(ChildCardNotWaitingError);
+    expect(releaseSignInHold).not.toHaveBeenCalled();
+  });
+
+  it("resends a Claude child's files, context and send options after its Lead confirms sign-in", async () => {
+    const { service, lead, chat, cards, events } = crew();
+    const parent = await lead("Lead");
+    const file = path.join(tmpRoot, "notes.txt");
+    fs.writeFileSync(file, "Verify this attachment.");
+    const message = {
+      text: "Use the attached notes.", displayText: "Review notes",
+      attachments: [{ type: "file" as const, path: file }],
+      contextAttachments: [makeLinearIssueContextAttachment(makeLaneLinearIssue(), "manual")],
+      metadata: { plainPrompt: true as const },
+    };
+    const saved = vi.spyOn(loginSources, "readClaudeCredentials").mockResolvedValue({ accessToken: "test" });
+    const keychain = vi.spyOn(loginSources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloud-computer");
+    let authenticated = false;
+    const worker = {
+      send: vi.fn().mockResolvedValue(undefined),
+      stream: async function* () {
+        yield { type: "system", subtype: "init", session_id: "sdk-worker", slash_commands: [] };
+        if (!authenticated) yield { type: "assistant", error: "authentication_failed", message: { content: [{ type: "text", text: "Not logged in" }] } };
+        else yield { type: "result", subtype: "success", is_error: false };
+      },
+      sessionId: "sdk-worker", close: vi.fn(), setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(worker);
+    vi.mocked(claudeSdkResumeSessionCompat).mockReturnValue(worker);
+    try {
+      const sessionId = await chat("Worker", parent);
+      await service.sendMessage({ sessionId, ...message, clientSendId: "original", interactionMode: "plan", reasoningEffort: "high" });
+      await vi.waitFor(() => expect(cards(parent)).toMatchObject([{ providerMetadata: { claude_cloud_sign_in: { instanceId: "cloud-computer" } } }]));
+      authenticated = true;
+      // Prove the retry uses the send's own options, even if defaults changed.
+      await service.updateSession({ sessionId, interactionMode: "default", reasoningEffort: "low" });
+      await service.respondToInput({ sessionId: parent, itemId: cards(parent)[0]!.itemId!, decision: "accept", answers: { login: ["verified"] } });
+      const messages = () => events.filter(entry => entry.sessionId === sessionId && entry.event.type === "user_message").map(entry => entry.event);
+      await vi.waitFor(() => expect(events.some(entry =>
+        entry.sessionId === sessionId && entry.event.type === "done" && entry.event.status === "completed",
+      )).toBe(true));
+      expect(messages()).toHaveLength(2);
+      expect(messages()[1]).toMatchObject(message);
+      await expect(service.getSessionSummary(sessionId)).resolves.toMatchObject({ interactionMode: "plan", reasoningEffort: "high" });
     } finally {
       saved.mockRestore();
       keychain.mockRestore();

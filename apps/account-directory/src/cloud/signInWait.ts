@@ -30,7 +30,7 @@ import { logCloud, reportCloudFailure, settleStatements, stretchChargeEnd, type 
 /** Free sign-in waits an account gets a UTC day; later ones are charged as before, and the step says so. */
 export const SIGN_IN_FREE_WAITS_PER_DAY = 3;
 /** The longest free window from the computer's first awake moment, whatever the wait (`SIGN_IN_WAIT_MS` in launches.ts, the end for a computer gone silent). */
-export const SIGN_IN_FREE_MAX_MS = 25 * 60_000;
+export const SIGN_IN_FREE_MAX_MS = 45 * 60_000;
 
 export const SIGN_IN_FREE_SENTENCE = "Nothing is charged if you cancel here.";
 export const SIGN_IN_ENDED_FREE_NOTE = "Nothing was charged for the wait.";

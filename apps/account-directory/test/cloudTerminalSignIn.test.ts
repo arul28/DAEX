@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
+import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
@@ -25,7 +25,8 @@ describe("Claude CLI launch sign-in", () => {
       lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, launch,
     });
     expect(start.status).toBe(201);
-    clock += 3 * MINUTE;
+    // A slow join must still leave the full sign-in window plus cleanup grace.
+    clock += 12 * MINUTE;
     const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
       state: "waiting_for_sign_in",
       signIn: { provider: "claude", kind: "terminal", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
@@ -48,9 +49,10 @@ describe("Claude CLI launch sign-in", () => {
     });
   });
 
-  it("refuses a switch to a Claude SDK chat and keeps the terminal wait open", async () => {
+  it("switches Claude models on a lane CLI without ending its terminal wait", async () => {
     const reply = await harness.send(OWNER, "POST", path + "/model", { provider: "claude", modelId: "claude-opus-5" });
-    expect(reply.status).toBe(400);
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ request: { cli: { provider: "claude", modelId: "claude-opus-5", prompt: launch.prompt } } });
     const read = await harness.send(OWNER, "GET", path);
     expect(await read.json()).toMatchObject({ state: "waiting_for_sign_in", signIn: { kind: "terminal" } });
   });
@@ -73,6 +75,8 @@ describe("Claude CLI launch sign-in", () => {
   });
 
   it("preserves the billing outcome when the computer reports a timeout", async () => {
+    expect(harness.row("select free_wake_until from cloud_computers where instance_id = (select instance_id from cloud_launches where launch_id = ?)", id))
+      .toMatchObject({ free_wake_until: clock + CLOUD_SIGN_IN_WAIT_MS + CLOUD_SIGN_IN_END_GRACE_MS });
     clock += CLOUD_SIGN_IN_WAIT_MS;
     const ended = await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
     expect(ended.status).toBe(200);
