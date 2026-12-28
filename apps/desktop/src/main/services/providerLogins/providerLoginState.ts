@@ -155,6 +155,7 @@ export function clearProviderLoginState(adeDir: string, remaining: ProviderLogin
   const codexAccounts = pendingCodexCopies(remaining);
   const file = providerLoginStatePath(adeDir);
   if (codexAccounts) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     writeFileAtomic(file, JSON.stringify({ v: 1, codexAccounts }) + "\n", { mode: 0o600 });
   } else {
     fs.rmSync(file, { force: true });

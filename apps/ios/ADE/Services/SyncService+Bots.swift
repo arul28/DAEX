@@ -3533,9 +3533,12 @@ func botProviderAllowed(_ provider: String) -> Bool {
   providerSupportsLiveRedirect(providerFamilyKey(provider))
 }
 
-func botUnattendedSubscriptionNotice(modelId: String?) -> String? {
+func botUnattendedSubscriptionNotice(modelId: String?, provider: String? = nil) -> String? {
   guard let id = nonEmptyTrimmed(modelId) else { return nil }
-  switch providerFamilyKey(workComposerRuntimeProvider(forModelId: id, currentProvider: "")) {
+  // Pass a non-empty sentinel when provider is unknown so unprefixed models
+  // like Droid's `kimi-k2.5` never hit `workModelCatalogGroupKey`'s empty-provider "claude" fallback.
+  let resolved = workComposerRuntimeProvider(forModelId: id, currentProvider: nonEmptyTrimmed(provider) ?? "unknown")
+  switch providerFamilyKey(resolved) {
   case "claude":
     return "Always-on Scouts can’t use a Claude subscription. Use an Anthropic API key, Bedrock, Vertex AI, a custom endpoint or another provider."
   case "codex":

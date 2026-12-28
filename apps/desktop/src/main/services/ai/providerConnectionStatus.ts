@@ -265,6 +265,10 @@ export async function buildProviderConnections(
     : options?.brokenDefaultProviders ?? null;
   const claudeDefaultCreds = brokenDefaultProviders?.has("claude") ? null : claudeLocalCreds;
   const codexDefaultCreds = codexAuthFile && !brokenDefaultProviders?.has("codex") ? { source: "codex-auth-file" as const } : null;
+  const codexHome = codexConfigHome();
+  const codexKeyring = !codexAuthFile && !brokenDefaultProviders?.has("codex") && codexLoginInKeyring(codexHome)
+    ? await probeCodexKeyringLogin(codexHome)
+    : null;
   // A Keychain-only login needs just an attribute check. Ignore a known broken default.
   const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
     ? await probeClaudeKeychainLogin()
@@ -282,7 +286,7 @@ export async function buildProviderConnections(
     ? brokenDefaultProviders?.has(provider)
     : removedDefault?.has(provider);
   const codexIdentity = !accountIdentities.unreadable.codex && accountIdentities.identities.codex;
-  const codexLoginEvidence = ((codexAuthFile || !!codexIdentity) && !ignoreBaseLogin("codex"))
+  const codexLoginEvidence = ((codexAuthFile || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
     || signedInAccounts?.has("codex") === true;
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
@@ -413,7 +417,11 @@ export async function buildProviderConnections(
     status.signInState = args.provider === "claude" && claudeHelperOnly
       && !args.flags.cliAuthenticated && !args.flags.cliExplicitlyUnauthenticated
       ? "unknown"
-      : signInStateFromFlags(args.flags, args.provider === "claude" && claudeKeychain === "unreadable");
+      : signInStateFromFlags(
+        args.flags,
+        (args.provider === "claude" && claudeKeychain === "unreadable")
+          || (args.provider === "codex" && codexKeyring === "unreadable"),
+      );
     // Plain read: `resolveProviderAccounts` already carries the last-known
     // account across a config that exists but could not be read, and already
     // clears it on a real sign-out, so Settings > Providers and the Limits

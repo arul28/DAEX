@@ -129,7 +129,7 @@ struct NewBotSheet: View {
           if selectedHome != nil {
             CtoSectionTitle(title: "Brain")
             brainButton
-            if let notice = botUnattendedSubscriptionNotice(modelId: brain?.modelId) {
+            if let notice = botUnattendedSubscriptionNotice(modelId: brain?.modelId, provider: brain?.provider) {
               ADESettingsNotice(message: notice, tone: .warn)
             }
             Text("Optional. Its home picks one if you don't.")
