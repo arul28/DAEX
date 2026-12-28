@@ -30522,7 +30522,7 @@ function AgentChatPaneContent({
   ) : null;
 
   const freeModelsAdsOffCard = freeModelsAdsOffHere ? (
-    <div className="text-left" style={composerBannerStyle}>
+    <div className="ade-tfc-dock text-left" style={composerBannerStyle}>
       <FreeModelsAdsOffCard
         modelId={modelId}
         disabled={turnActive}

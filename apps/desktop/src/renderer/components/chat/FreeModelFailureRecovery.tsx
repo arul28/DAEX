@@ -93,6 +93,7 @@ export function FreeModelFailureRecovery({
   daexDayUsed = false,
   planRequired = false,
   onTurnAdsOn,
+  docked = false,
   resetAtMs,
   repeatCount = 1,
   disabled,
@@ -118,6 +119,8 @@ export function FreeModelFailureRecovery({
    * message. Resolves to an error message when it could not.
    */
   onTurnAdsOn?: () => Promise<string | null>;
+  /** Above the prompt box, right beside its model picker: no strip of providers. */
+  docked?: boolean;
   /** Optional reset timestamp for `daexDayUsed` copy when `freeModels.usage` isn't loaded yet. */
   resetAtMs?: number;
   repeatCount?: number;
@@ -192,6 +195,12 @@ export function FreeModelFailureRecovery({
           disabled,
           onClick: onTryAnotherFreeModel,
         }] : []),
+        ...(docked && onOpenModelPicker ? [{
+          label: "Other models",
+          testId: "free-model-change-model",
+          disabled,
+          onClick: () => onOpenModelPicker({ kind: "smart" as const }),
+        }] : []),
       ];
     }
     if (planRequired) {
@@ -234,7 +243,7 @@ export function FreeModelFailureRecovery({
       disabled,
       onClick: onTryAnotherFreeModel,
     }] : [];
-  }, [routineId, onOpenModelPicker, onTurnAdsOn, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
+  }, [routineId, onOpenModelPicker, onTurnAdsOn, docked, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
 
   const openProvidersSettings = (desktopEntryId = "agents.providers") => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
@@ -282,7 +291,7 @@ export function FreeModelFailureRecovery({
       retryLabel={routineId ? "Run now" : undefined}
       onRetry={routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
       retryTestId="free-model-retry"
-      footer={(
+      footer={docked ? undefined : (
         <>
           <span className="ade-tfc-foot-label">Or use your own</span>
           {OWN_PROVIDERS.map((provider) => (
@@ -354,9 +363,10 @@ export function FreeModelsAdsOffCard({
   if (useCloudAccount(true)?.freeModels?.consent === "granted") return null;
   return (
     <FreeModelFailureRecovery
+      docked
       presentation={{
         title: FREE_MODELS_ADS_OFF_TITLE,
-        body: `Ads pay for ${BRAND.NAME} Free Models. Turn ads on to send your message, or switch models.`,
+        body: `Your message wasn't sent. ${BRAND.NAME} Free Models need ads.`,
       }}
       mark={freeModelFailureMark("consent", modelId)}
       disabled={disabled}
