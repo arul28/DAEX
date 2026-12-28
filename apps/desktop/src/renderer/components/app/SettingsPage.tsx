@@ -17,6 +17,7 @@ import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { chatSettingsMachineId } from "../chat/chatDeeplinks";
 import {
   availableSettingsTabs,
+  claudeMachineParam,
   resolveSettingsHash,
   resolveSettingsLink,
   resolveSettingsTab,
@@ -120,12 +121,19 @@ export function SettingsPage({
   // keeps the single bound-machine view it always had.
   const requestedMachine = searchParams.get("machine");
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
-  const legacyCloudClaude = requestedMachine === ADE_CLOUD_PLACE_ID && openProvider === "claude";
+  const onComputer = searchParams.get(PROVIDER_COMPUTER_PARAM);
+  const requestedComputer = onComputer ?? requestedMachine;
+  const providerComputer = openProvider === "claude" && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
+  const legacyCloudClaude = openProvider === "claude" && (tabParam === "cloud" || tabParam === "ade-cloud"
+    || (providerComputer === "cloud" && (onComputer !== "cloud" || requestedMachine != null || tabParam !== "agents")));
   const machineParam = legacyCloudClaude ? null : requestedMachine;
   const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
-  const { machines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && machinesEnabled, { ownOnly: true });
+  const webClaude = !machinesEnabled && openProvider === "claude";
+  const { machines: projectMachines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && (machinesEnabled || webClaude), { ownOnly: true });
+  // The web client has no local computer. Its own computers are all remote targets.
+  const machines = useMemo(() => webClaude ? projectMachines.filter((machine) => !machine.isThisMachine) : projectMachines, [projectMachines, webClaude]);
   const linkedEntryId = location.hash ? resolveSettingsHash(decodeSettingsHash(location.hash))?.id ?? null : null;
   const linkedToMachinePage = !machineParam && linkedEntryId != null && settingsEntryById(linkedEntryId)?.onMachinePage === true;
   // Machine-scoped settings write to the machine the active project tab is
@@ -174,10 +182,10 @@ export function SettingsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [machineBound, githubRepo, accountProviders, standalone, cloudEnabled],
   );
-  const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? searchParams.get(PROVIDER_COMPUTER_PARAM) ?? machineParam : null;
+  const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? providerComputer : null;
   let linkMachine: SettingsLinkMachine = "here";
-  if (linkMachineId && linkMachineId !== THIS_MACHINE_ID && linkMachineId !== ADE_CLOUD_PLACE_ID && !isAdeCloudComputer({ targetId: linkMachineId })) {
-    if (!machinesEnabled) linkMachine = !machineBound || linkMachineId === chatSettingsMachineId({ pin: null }) ? "here" : "other";
+  if (linkMachineId && !(openProvider === "claude" && linkMachineId === "cloud") && linkMachineId !== THIS_MACHINE_ID && linkMachineId !== ADE_CLOUD_PLACE_ID && !isAdeCloudComputer({ targetId: linkMachineId })) {
+    if (!machinesEnabled && !webClaude) linkMachine = !machineBound || linkMachineId === chatSettingsMachineId({ pin: null }) ? "here" : "other";
     else if (!machines.some((machine) => machine.machineId === linkMachineId)) linkMachine = machinesSettled ? "gone" : "reading";
   }
   // Wait for the repository before a link says that the project has none.
@@ -206,7 +214,7 @@ export function SettingsPage({
     if (!decodedHash) return null;
     return resolveSettingsHash(decodedHash)?.tab ?? null;
   }, [decodedHash]);
-  const requestedTab = machineMemoryLink ? "machines" : (hashEntryTab ?? resolveSettingsTab(tabParam));
+  const requestedTab = legacyCloudClaude ? "agents" : machineMemoryLink ? "machines" : (hashEntryTab ?? resolveSettingsTab(tabParam));
   const resolvedTab = requestedTab && tabs.some((tab) => tab.id === requestedTab)
     ? requestedTab
     : requestedTab
@@ -276,7 +284,7 @@ export function SettingsPage({
   // it opens when it can.
   useEffect(() => {
     if (!active) return;
-    if (!tabParam || !requestedTab || tabParam === requestedTab) return;
+    if (legacyCloudClaude || !tabParam || !requestedTab || tabParam === requestedTab) return;
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("tab", requestedTab);
     // A legacy tab that was one card's page (`?tab=archive`) lands on that
@@ -289,7 +297,7 @@ export function SettingsPage({
       { pathname: location.pathname, search: `?${nextParams.toString()}`, hash: legacyAnchor ? `#${legacyAnchor}` : location.hash },
       { replace: true },
     );
-  }, [active, location.hash, location.pathname, navigate, requestedTab, searchParams, tabParam]);
+  }, [active, legacyCloudClaude, location.hash, location.pathname, navigate, requestedTab, searchParams, tabParam]);
 
   // A card on a computer's own page, linked without a computer (`#keep-awake`): this one.
   useEffect(() => {
@@ -302,7 +310,7 @@ export function SettingsPage({
 
   // Claude signs in per computer. Older Cloud links, including ones without a tab, open its provider settings.
   useEffect(() => {
-    if (active && legacyCloudClaude) navigate(settingsRouteFor("agents.provider.claude"), { replace: true });
+    if (active && legacyCloudClaude) navigate(settingsRouteFor("agents.provider.claude", "cloud"), { replace: true });
   }, [active, legacyCloudClaude, navigate]);
 
   // ADE Cloud was an Integrations page (`?integration=cloud`); it is its own tab now. Kept for old links from outside the app.
@@ -476,9 +484,12 @@ export function SettingsPage({
       : oneMachine ? "only" : machineNamed ? "computer" : "everywhere";
   // The machines are still being read: the page waits for the one it names,
   // and for the first list, so "one computer" is never a guess.
-  const machinePending = machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
-    && ((section === "agents" && oneMachine && !machinesListed)
-      || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+  const cloudClaude = openProvider === "claude" && (legacyCloudClaude || providerComputer === "cloud");
+  const machinePending = !cloudClaude && (webClaude
+    ? !machinesListed
+    : machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
+      && ((section === "agents" && oneMachine && !machinesListed)
+        || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed)));
 
   // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
   // from other screens and saved routes) opens the provider's one page with Y
@@ -487,15 +498,15 @@ export function SettingsPage({
   // with no other computer to go back from (the top bar's, the chat's) goes
   // back to the Providers list.
   useEffect(() => {
-    if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID) return;
+    if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID || !providerComputer) return;
     // "One computer" before the first list is a guess: Back would lose the computer's page.
     if (machinesEnabled && oneMachine && !machinesListed) return;
     const next = new URLSearchParams(searchParams);
     const from = next.get("from");
     const backToMachine = from !== "provider" && (!oneMachine || machineParam !== THIS_MACHINE_ID);
-    openProviderOn(next, next.get(PROVIDER_COMPUTER_PARAM) ?? machineParam, from === "tools" ? "tools" : backToMachine ? "machine" : null);
+    openProviderOn(next, providerComputer, from === "tools" ? "tools" : backToMachine ? "machine" : null);
     navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash }, { replace: true });
-  }, [active, location.hash, location.pathname, machineParam, machinesEnabled, machinesListed, navigate, oneMachine, openProvider, searchParams, section]);
+  }, [active, location.hash, location.pathname, machineParam, machinesEnabled, machinesListed, navigate, oneMachine, openProvider, providerComputer, searchParams, section]);
 
   const hasProjectSidebar = useHasProjectSidebar();
 
@@ -759,16 +770,14 @@ export function SettingsPage({
         <SettingsHeaderSlotContext.Provider value={headerSlot}>
         <SettingsMachinesContext.Provider value={machinesValue}>
         <div style={{ display: "flex", flexDirection: "column", gap: 32 }}>
-          {pageScope ? (
+          {machinePending ? null : pageScope ? (
             // Keyed by machine so nothing one machine loaded can linger into,
             // or be saved onto, the next machine's page.
             <SettingsMachineScopeProvider key={pageScope.machineId} scope={pageScope}>
               <ProvidersPlaceProvider place={providersPlace}>
-                {machinePending ? null : (
-                  <React.Suspense fallback={<div className="h-32 w-full animate-pulse rounded-lg bg-muted/20" />}>
-                    <TabContent tab={section} machine={pageScope} standalone={standalone} />
-                  </React.Suspense>
-                )}
+                <React.Suspense fallback={<div className="h-32 w-full animate-pulse rounded-lg bg-muted/20" />}>
+                  <TabContent tab={section} machine={pageScope} standalone={standalone} />
+                </React.Suspense>
               </ProvidersPlaceProvider>
             </SettingsMachineScopeProvider>
           ) : (

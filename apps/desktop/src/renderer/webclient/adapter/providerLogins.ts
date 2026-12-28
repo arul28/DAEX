@@ -2,7 +2,7 @@ import type { ProviderLoginStatus } from "../../../shared/types/providerLogins";
 import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
+import { assertWebRuntimePinRoutable, resolveWebPinScope, type RuntimePinArg } from "./runtimePinGuard";
 import type { AdapterInfra } from "./types";
 import { BRAND } from "../../../shared/brand";
 
@@ -37,7 +37,7 @@ export function createWebProviderLoginsNamespace(infra: Pick<AdapterInfra, "clie
   const { client, commands } = infra;
 
   const read = async (method: "status", args: object | undefined, pin: RuntimePinArg): Promise<ProviderLoginStatus> => {
-    assertWebRuntimePinRoutable(`providerLogins.${method}`, pin, infra);
+    resolveWebPinScope(`providerLogins.${method}`, pin, infra);
     // A tab on ADE Cloud (or a resting cloud lane's pin) is answered by the
     // account, which keeps the sign-ins in a vault only a computer's brain
     // reads. There is no machine to ask: say so, never "update ADE".

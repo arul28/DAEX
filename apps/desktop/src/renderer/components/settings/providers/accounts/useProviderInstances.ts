@@ -67,6 +67,20 @@ function changeKey(pin: OpenProjectBinding | null, provider: ProviderInstancePro
   return `${pin?.key ?? ""}|${provider}`;
 }
 
+function subscribe(key: string, listener: () => void) {
+  const set = changeListeners.get(key) ?? new Set();
+  set.add(listener);
+  changeListeners.set(key, set);
+  return () => {
+    set.delete(listener);
+    if (!set.size) changeListeners.delete(key);
+  };
+}
+
+export function subscribeProviderAccounts(pin: OpenProjectBinding | null, provider: ProviderInstanceProvider, listener: () => void) {
+  return subscribe(changeKey(pin, provider), listener);
+}
+
 function notifyAccounts(key: string, except: (() => void) | null = null): void {
   for (const listener of changeListeners.get(key) ?? []) if (listener !== except) listener();
 }
@@ -150,13 +164,7 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
   useEffect(() => {
     const listener = () => void reload();
     listenerRef.current = listener;
-    const set = changeListeners.get(key) ?? new Set();
-    set.add(listener);
-    changeListeners.set(key, set);
-    return () => {
-      set.delete(listener);
-      if (!set.size) changeListeners.delete(key);
-    };
+    return subscribe(key, listener);
   }, [key, reload]);
   const announce = useCallback(() => notifyAccounts(key, listenerRef.current), [key]);
 

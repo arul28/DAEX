@@ -3,13 +3,28 @@
  * signed in" and "Unknown". One function builds them from the status read,
  * so thirteen providers cannot drift into thirteen vocabularies again.
  */
-import type { AiProviderConnectionStatus } from "../../../../shared/types";
+import type { AiClaudeAvailability, AiProviderConnectionStatus } from "../../../../shared/types";
 import type { ProviderStatusView } from "./types";
 
 export const SIGNED_IN_LABEL = "Signed in";
 export const NOT_SIGNED_IN_LABEL = "Not signed in";
 export const UNKNOWN_LABEL = "Unknown";
 export const SETTING_UP_LABEL = "Setting up";
+
+export type MachineAccounts = { signedIn: number; broken: number; hasApiKey: boolean };
+
+/** The registry describes saved logins. Only the runtime can confirm they work. */
+export function computerStatus(reported: ProviderStatusView, accounts: MachineAccounts | null, auth?: AiClaudeAvailability["auth"]): ProviderStatusView {
+  const status = { ...reported, account: undefined };
+  if (!accounts || status.state !== "connected") return status;
+  const count = accounts.signedIn;
+  if (count > 0) return { ...status, label: `Signed in · ${count} ${count === 1 ? "account" : "accounts"}` };
+  if (accounts.hasApiKey) return { ...status, label: "Connected · API key" };
+  if (accounts.broken && auth?.mode === "oauth") {
+    return { ...status, state: "sign-in", label: NOT_SIGNED_IN_LABEL, message: "Sign in again to use this account." };
+  }
+  return status;
+}
 
 /**
  * The view for a provider once the status has loaded.

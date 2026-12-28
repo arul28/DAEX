@@ -193,7 +193,7 @@ function SolidLayer({ mark, part, style }: { mark: ReactNode; part?: "face" | "g
   return <span {...layer} style={style}>{mark}</span>;
 }
 
-function ProviderLogo3d({ descriptor }: { descriptor: ProviderDescriptor }) {
+export function ProviderLogo3d({ descriptor }: { descriptor: ProviderDescriptor }) {
   const logo = providerBrand(descriptor.id).logo;
   if (logo.kind === "solid") return <SolidLogo spec={logo} floor />;
   return (
