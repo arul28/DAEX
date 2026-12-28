@@ -14,6 +14,7 @@ import { ModelRowLogo } from "../ProviderLogos";
 import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { HarnessLogo } from "../HarnessLogo";
 import type { HarnessPresetLogo } from "../../../../shared/harnessPresets";
+import { BRAND } from "../../../../shared/brand";
 import { cn } from "../../ui/cn";
 import { usePortalContainer } from "../../ui/portalContainer";
 import { Z_LAYERS } from "../../ui/zLayers";
@@ -59,7 +60,7 @@ import { daexFreeModelSkipsBar } from "../../../../shared/freeModels";
 import { showToast } from "../../app/toast/toastStore";
 import type { AccountModelsSource, AdeFreeRowLock } from "./ModelPickerContent";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
-import { askAdeFreeModelsConsent } from "./AdeFreeModelsConsentDialog";
+import { askAdeFreeModelsConsentAnswer, toastFreeModelsAdsOff } from "./AdeFreeModelsConsentDialog";
 import { askAdeFreeModelsUnlock } from "./AdeFreeModelsUnlockDialog";
 import { revalidateProviderAuthStatus } from "./useProviderAuthStatus";
 import { selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
@@ -730,6 +731,12 @@ export const ModelPicker = memo(function ModelPicker({
         if (selection) onChange(modelId, selection);
         else onChange(modelId);
       };
+      // The pick only after a yes. A no hides these rows, so it says how to turn them back on.
+      const commitAfterConsent = async () => {
+        const answer = await askAdeFreeModelsConsentAnswer();
+        if (answer === "granted") commit();
+        else if (answer === "declined") toastFreeModelsAdsOff(`${BRAND.NAME} Free Models need ads. You can also turn them on in Settings.`, commit);
+      };
       if (refusedInThisChat({ skipExhausted: Boolean(adeFreeLockedRef.current) })) return;
       // A locked ADE Free Model is never picked: the unlock sheet first, then
       // the consent sheet if the account hasn't said yes, then the pick.
@@ -737,17 +744,15 @@ export const ModelPicker = memo(function ModelPicker({
         setOpen(false);
         void askAdeFreeModelsUnlock().then(async (unlocked) => {
           if (!unlocked || !unlocked.available || !unlocked.modelIds.includes(modelId)) return;
-          if (unlocked.consent !== "granted" && !(await askAdeFreeModelsConsent())) return;
-          commit();
+          if (unlocked.consent === "granted") commit();
+          else await commitAfterConsent();
         });
         return;
       }
       // An ADE Free Model before the account's yes: the sheet first, and the pick only after a yes.
       if (isAdeFreeModelId(modelId) && adeFreeConsentRef.current !== "granted") {
         setOpen(false);
-        void askAdeFreeModelsConsent().then((granted) => {
-          if (granted) commit();
-        });
+        void commitAfterConsent();
         return;
       }
       if (selection) {

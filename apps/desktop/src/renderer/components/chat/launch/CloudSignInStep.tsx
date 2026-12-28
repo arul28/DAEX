@@ -19,7 +19,7 @@ import { getModelById } from "../../../../shared/modelRegistry";
 import { extractError } from "../../../lib/format";
 import { useTicker } from "../../../lib/ticker";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
-import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { askAdeFreeModelsConsentAnswer, toastFreeModelsAdsOff } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { cn } from "../../ui/cn";
 import { Banner, NoticeCloseButton } from "../../ui/notice";
 import { CloudSignInCodeField, CopyHiddenCloudCode } from "./CloudSignInCodeField";
@@ -328,7 +328,7 @@ function CloudSignInWayOuts({
             label={adsDeclined ? "Start with a free model instead" : words.freeModelButton!}
             emphasize={nudge}
             onError={setFreeModelError}
-            onMoved={(declined) => onSwitched({ modelId: freeModel.modelId, label: freeModel.label, declined: declined || adsDeclined })}
+            onMoved={() => onSwitched({ modelId: freeModel.modelId, label: freeModel.label, declined: adsDeclined })}
           />
         ) : null}
         <CloudSignInModelSwitcher
@@ -374,8 +374,7 @@ function FreeModelWayOut({
   label: string;
   emphasize: boolean;
   onError: (message: string | null) => void;
-  /** `declined`: the person said no to DAEX Free Models on the way. */
-  onMoved: (declined: boolean) => void;
+  onMoved: () => void;
 }) {
   const [busy, setBusy] = useState(false);
 
@@ -387,20 +386,20 @@ function FreeModelWayOut({
       const call = window.ade?.cloud?.launchFreeModel;
       if (!call) throw new Error("This app can't do that yet. Update it and try again.");
       let answer = await call({ launchId });
-      let consent: string | null = null;
       // The account hasn't answered for DAEX Free Models yet: ask once, then try once more.
-      // After a saved no, the server moves the chat to OpenCode Zen's free model instead.
-      // A sheet closed with no answer saves nothing and sends nothing.
+      // A no moves nothing by itself: this button then offers the free model without ads (`adsDeclined`),
+      // which the server starts on the next press. A sheet closed with no answer saves nothing.
       if (!answer.ok && answer.code === "free_models_consent") {
-        consent = await askAdeFreeModelsConsentAnswer();
-        if (!consent) return;
+        const consent = await askAdeFreeModelsConsentAnswer();
+        if (consent === "declined") toastFreeModelsAdsOff("Start with a free model without ads, or turn ads on.");
+        if (consent !== "granted") return;
         answer = await call({ launchId });
       }
       if (!answer.ok) {
         onError(answer.message);
         return;
       }
-      onMoved(consent === "declined");
+      onMoved();
     } catch (cause) {
       onError(extractError(cause));
     } finally {

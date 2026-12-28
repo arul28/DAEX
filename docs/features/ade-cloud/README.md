@@ -686,19 +686,25 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
 - **Home** (`resolveHomeDefaultModel` in `HomeComposer.tsx`) reads no sign-ins:
   a new project on DAEX Cloud starts on the DAEX Free Model by this rule, then
   the last-used model if DAEX Cloud lists it, then OpenCode Zen's free model.
-- **The yes is asked at the first message.** When a person sends the first
-  message of a new DAEX Cloud chat on a DAEX Free Model, the account state
-  lists them as available and not locked, and `freeModels.consent` is not
-  `granted`, Send opens the existing consent sheet once (desktop and web:
-  `confirmCloudFreeModelSend` in `useFreeModelsDraft`, called from
-  `AgentChatPane`'s cloud send; iPhone: `workCloudFreeModelsAsk` from
-  `submitOnCloud`). Otherwise the send goes on as it is. A yes is saved, then the
-  message goes. A no is saved, the draft moves to the Zen model the rule
-  picks, and the same message goes on it with no second press (no Zen model
-  listed: nothing is sent). Closing the sheet sends nothing and keeps the
-  composer as it was; a save that fails keeps the sheet open with its error.
-  A second press while the sheet is open does nothing, and a model the
-  picker already asked for (a yes) is not asked again.
+- **The first message, by where the person is.**
+  - *The US outside California, no Global Privacy Control:* nobody is asked.
+    The account state already reads `freeModels.consent: granted`
+    ([Starting on](#daex-free-models-starting-on)), so the message goes.
+  - *California, the UK, Australia, Canada, or a browser with Global Privacy
+    Control:* Send opens the consent sheet once (desktop and web:
+    `confirmFreeModelSend`, from `confirmCloudFreeModelSend` in
+    `useFreeModelsDraft` for a new chat; iPhone: `workCloudFreeModelsAsk`
+    from `submitOnCloud`). **Agree** saves the yes, then the message goes.
+    **Disable ads** saves the no and sends nothing on desktop and web: the
+    draft keeps its message and its model, and `FreeModelsAdsOffCard` shows
+    above the prompt box with **Turn ads on** (the sheet again, then the
+    message goes), **Use OpenCode Zen** and the model picker. A later Send
+    after a no shows the card, not the sheet. The iPhone still says **Not
+    now**, and its no sends the message on Zen.
+  - *Anywhere else:* the draft starts on Zen's free model, and nothing is asked.
+  - Closing the sheet sends nothing and keeps the composer as it was; a save
+    that fails keeps the sheet open with its error. A second press while the
+    sheet is open does nothing.
 - A model picked by hand, a restored draft, CLI mode, a parallel set and a
   subagent keep their model. The pick is not remembered as a launch default.
 - Only the composer does this. A launch from an automation, an outside agent
@@ -1800,11 +1806,24 @@ the inference keys and handles consent and country checks
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
+- <a id="daex-free-models-starting-on"></a>**Starting on, with nobody asked.**
+  Where `startsOnFor` (`sponsoredConsent.ts`) holds, the US outside
+  California with no Global Privacy Control, an account that never answered
+  reads `consent: granted`, so no app, older ones included, asks at Send. A
+  read saves nothing. The person's first use (`/seen`, or a launch they sent)
+  saves the yes with the hashed email Gravity needs (`startFreeModels`), with
+  `source` `auto` in `cloud_free_model_consent`; an email that can't be read
+  saves nothing, and the next use tries again. That yes holds only where the
+  models start on: in California or the UK the same person is asked. A no is
+  never overridden. An unknown state or country is asked. Global Privacy
+  Control over no answer, or over an `auto` yes, saves a `gpc` no: no device
+  starts them on after it, and the person is asked (`consent: null`).
 - **Sending and recovery on desktop and web.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing
   the sheet cancels the send. If the server still returns
-  `free_models_consent`, **Review and retry** reopens the sheet for that
-  message. **Switch model** lets the person choose another model instead.
+  `free_models_consent`, the turn shows `FreeModelFailureRecovery` with
+  **Turn ads on** (the sheet, then that message again), **Use OpenCode Zen**
+  and the model picker.
   A tracking refusal on the watching iPhone has its own instructions.
   Only a viewer report that returns `ok: true` counts as a recent look.
   A rejected report makes the next send refresh the account.

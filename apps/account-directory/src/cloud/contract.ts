@@ -6569,8 +6569,11 @@ export const CLOUD_FREE_MODELS_TERMS_VERSION = 3;
  * - `available`: they run for this person from where they are now; false
  *   with `reason` (`country`: outside the countries Gravity serves).
  * - `consent`: the person's answer to the one-time sheet (cards in these
- *   chats, and who receives them). Null: never asked, or a yes to a version
- *   that no longer counts (`FREE_MODELS_OLDEST_ANSWER_VERSION`).
+ *   chats, and who receives them), and the one switch for that sheet. Also
+ *   `granted` with no answer where these models start on (`freeStartsOn`: the
+ *   US outside California, no Global Privacy Control). Null: the person is to
+ *   be asked (never answered, a yes that doesn't hold where they are, or one
+ *   to a version that no longer counts, `FREE_MODELS_OLDEST_ANSWER_VERSION`).
  * - `format`: where cards show in these chats.
  * - `test`: Gravity's test ads (nothing paid). True until go-live.
  */

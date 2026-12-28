@@ -992,7 +992,7 @@ export async function freeModelAdGate(
   if (!(await inferenceReaches(env, userId, inference))) return null;
   // A browser's Global Privacy Control from the US opts the account out of ADE Free Models too.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  if (!freeYesHolds(consent, who)) return { reason: "consent" };
+  if (!freeYesHolds(env, consent, who)) return { reason: "consent" };
   if (outsideInferenceCountries(env, who.country)) {
     // Ad countries outside `GRAVITY_INFERENCE_COUNTRIES` run DAEX Free Models strictly via DAEX's own key
     // when fallback is active and still show Gravity ads here to reset their Free Models meter.

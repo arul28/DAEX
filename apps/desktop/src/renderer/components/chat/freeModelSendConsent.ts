@@ -7,8 +7,11 @@ import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnloc
 
 /**
  * Only for a send to a DAEX Free Model. Missing state is never permission.
- * A consent refusal from the host overrides even a recently cached grant.
- * Only an explicit decline may select the draft's Zen fallback.
+ * Where the account needs no yes first, its state already says `granted`.
+ * "declined" sends nothing and picks no other model: the caller shows
+ * `FreeModelsAdsOffCard`. A person who already said no isn't asked again at
+ * each Send, only told. `reviewConsent` (Turn ads on, or a consent refusal from
+ * the host, which overrides even a recently cached grant) always asks.
  */
 export async function confirmFreeModelSend(
   stillWanted: () => boolean,
@@ -30,7 +33,7 @@ export async function confirmFreeModelSend(
     free = await askAdeFreeModelsUnlock();
     if (!current() || !free?.available || free.locked) return null;
   }
-  if (!reviewConsent && free.consent === "granted") return "granted";
+  if (!reviewConsent && free.consent) return free.consent;
   const answer = await askAdeFreeModelsConsentAnswer();
   return current() ? answer : null;
 }

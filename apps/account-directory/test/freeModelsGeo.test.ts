@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_PATHS, type CloudAccountState, type CloudModelCatalog } from "../src/cloud/contract";
 import type { GravityEnv } from "../src/cloud/gravity";
@@ -45,11 +46,12 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
   let openRouterCalls: Array<Record<string, unknown>>;
   let adCalls: Array<Record<string, unknown>>;
   let gravity: () => Response;
+  let clerkUser: () => Response;
 
   const setSetting = (key: string, value: string) =>
     db.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
 
-  const sendAsPerson = (method: string, path: string, body?: Record<string, unknown>, cf: Record<string, unknown> = { country: "GB" }) => {
+  const sendAsPerson = (method: string, path: string, body?: Record<string, unknown>, cf: Record<string, unknown> = { country: "GB" }, headers: Record<string, string> = {}) => {
     const req = new Request(`https://directory.test${path}`, {
       method,
       headers: {
@@ -57,6 +59,7 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
         "content-type": "application/json",
         "cf-connecting-ip": PERSON_IP,
         "user-agent": "ADE/1",
+        ...headers,
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
@@ -87,6 +90,7 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     openRouterCalls = [];
     adCalls = [];
     gravity = () => new Response("{}", { status: 403 });
+    clerkUser = () => Response.json({ id: OWNER, primary_email_address_id: "em_1", email_addresses: [{ id: "em_1", email_address: "Person@Example.com" }] });
     const innerFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -94,6 +98,7 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
         inferenceCalls.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
         return gravity();
       }
+      if (url.startsWith("https://api.clerk.com/v1/users/")) return clerkUser();
       if (url.startsWith("https://openrouter.ai/")) {
         openRouterCalls.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
         return openRouterStream();
@@ -659,5 +664,83 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
       // Went through the ordinary cloud path (`off`), never inheriting Free Models' `launch:*` stand-in.
       expect([unrelatedBody.ad, unrelatedBody.reason, adCalls.length]).toEqual([null, "off", 0]);
     }
+  });
+
+  describe("where they start on with nobody asked", () => {
+    const TEXAS = { country: "US", regionCode: "TX" };
+    const CALIFORNIA = { country: "US", regionCode: "CA" };
+    const UK = { country: "GB" };
+    const GPC = { "sec-gpc": "1" };
+    const EMAIL_HASH = createHash("sha256").update("person@example.com").digest("hex");
+    const answers = () => db.rows("select consent, email_hash, region, terms_version, source from cloud_free_model_consent where user_id = ?", OWNER);
+    const shown = async (cf: Record<string, unknown>, headers?: Record<string, string>) =>
+      ((await (await sendAsPerson("GET", CLOUD_PATHS.account, undefined, cf, headers)).json()) as CloudAccountState).freeModels!.consent;
+    const seen = async (cf: Record<string, unknown>, headers?: Record<string, string>) =>
+      ((await (await sendAsPerson("POST", CLOUD_PATHS.freeModelsSeen, { chatId: "chat-geo-1", device: DEVICE }, cf, headers)).json()) as { ok: boolean }).ok;
+    const answer = (consent: "granted" | "declined", cf: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+      sendAsPerson("PUT", CLOUD_PATHS.freeModelsConsent, { consent, termsVersion: CLOUD_FREE_MODELS_TERMS_VERSION, ...extra }, cf);
+
+    beforeEach(() => {
+      env.CLERK_SECRET_KEY = "sk_test_clerk";
+      gravity = openRouterStream;
+    });
+
+    it("saves the yes at the first use, not at a read, and sends Gravity the account's hashed email", async () => {
+      expect(await shown(TEXAS)).toBe("granted");
+      expect(answers()).toEqual([]);
+      // The email can't be read: nothing is saved, and the next look tries again.
+      const reads = clerkUser;
+      clerkUser = () => new Response("{}", { status: 500 });
+      expect([await seen(TEXAS), answers()]).toEqual([false, []]);
+      clerkUser = reads;
+      expect(await seen(TEXAS)).toBe(true);
+      expect(answers()).toEqual([{ consent: "granted", email_hash: EMAIL_HASH, region: "TX", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION, source: "auto" }]);
+      const res = await chat();
+      await res.text();
+      expect([res.status, inferenceCalls.length]).toEqual([200, 1]);
+      expect(JSON.stringify(inferenceCalls[0])).toContain(EMAIL_HASH);
+    });
+
+    it.each<[string, Record<string, unknown>, Record<string, string>]>([
+      ["California", CALIFORNIA, {}],
+      ["an unknown US state", { country: "US" }, {}],
+      ["the UK", UK, {}],
+      ["Australia", { country: "AU" }, {}],
+      ["a US browser with Global Privacy Control", TEXAS, GPC],
+    ])("asks first in %s, and nothing runs before the answer", async (_label, cf, headers) => {
+      expect(await shown(cf, headers)).toBeNull();
+      expect(await seen(cf, headers)).toBe(false);
+      expect(db.rows("select * from cloud_free_model_viewers")).toEqual([]);
+      expect(await errorCode(await chat())).toBe("free_models_consent");
+      expect(inferenceCalls).toEqual([]);
+    });
+
+    it("never starts over a no, and a yes nobody was asked for doesn't travel", async () => {
+      expect(await seen(TEXAS)).toBe(true);
+      for (const cf of [CALIFORNIA, UK]) expect([await shown(cf), await seen(cf)]).toEqual([null, false]);
+      // Even a viewer record from there doesn't carry it.
+      db.exec("update cloud_free_model_viewers set region = 'CA'");
+      expect(await errorCode(await chat())).toBe("free_models_consent");
+      expect((await answer("declined", TEXAS)).status).toBe(200);
+      expect([await shown(TEXAS), await seen(TEXAS)]).toEqual(["declined", false]);
+      expect(answers()).toMatchObject([{ consent: "declined", email_hash: null, source: "answer" }]);
+    });
+
+    it("Global Privacy Control on one device stops them starting on at the others, and the person is asked", async () => {
+      expect(await shown(TEXAS, GPC)).toBeNull();
+      expect([await shown(TEXAS), await seen(TEXAS)]).toEqual([null, false]);
+      expect(answers()).toMatchObject([{ consent: "declined", email_hash: null, source: "gpc" }]);
+      // Their own yes still counts, there and in the UK.
+      expect((await answer("granted", TEXAS)).status).toBe(200);
+      expect([await shown(TEXAS), await seen(TEXAS), await shown(UK)]).toEqual(["granted", true, "granted"]);
+    });
+
+    it("a signal over a yes nobody was asked for clears its records", async () => {
+      expect(await seen(TEXAS)).toBe(true);
+      expect(await shown(TEXAS, GPC)).toBeNull();
+      expect(db.rows("select * from cloud_free_model_viewers")).toEqual([]);
+      expect(answers()).toMatchObject([{ consent: "declined", email_hash: null, source: "gpc" }]);
+      expect(await errorCode(await chat())).toBe("free_models_consent");
+    });
   });
 });

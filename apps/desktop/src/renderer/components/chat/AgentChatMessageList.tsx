@@ -5179,8 +5179,10 @@ function renderEvent(
     // The account's day is over for metered DAEX Free Models; no-bar models (DeepSeek & GLM) may still be available.
     const daexDayUsed = freeModelsRefusal === "used_up" || freeModelsRefusal === "metered_day_used";
     const planRequired = freeModelsRefusal === "plan_required";
+    // Ads are off for the account: the way on is turning them on for this message, or a model without ads.
+    const adsOff = freeModelsRefusal === "consent";
     const switchFreeModel = options?.onSwitchFreeModel
-      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff })
       : options?.onChooseProviderFailureModel;
     const selectFreeModel = options?.onSwitchFreeModel
       ? (modelId: string) => options.onSwitchFreeModel!({ modelId })
@@ -5200,6 +5202,9 @@ function renderEvent(
             mark={failureMark}
             daexDayUsed={daexDayUsed}
             planRequired={planRequired}
+            onTurnAdsOn={adsOff && options?.onRetryProviderFailure
+              ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, true)
+              : undefined}
             resetAtMs={daexDayUsed ? (Date.parse(envelope.timestamp) || Date.now()) : undefined}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
@@ -5218,7 +5223,7 @@ function renderEvent(
       ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
       : [];
     const failureActions = ((): TurnFailureAction[] => {
-      if (freeModelsRefusal === "consent" || freeModelsRefusal === "tracking") return switchModel;
+      if (freeModelsRefusal === "tracking") return switchModel;
       if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
       if (freeModelsRefusal === "connect_github") {
         return [
@@ -5241,9 +5246,8 @@ function renderEvent(
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}
-          retryLabel={freeModelsRefusal === "consent" ? "Review and retry" : "Retry"}
           onRetry={options?.onRetryProviderFailure
-            ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, freeModelsRefusal === "consent")
+            ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
         />
         {renderAgentCliAuthCard()}

@@ -9,8 +9,11 @@ import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from ".
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
 import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, assertCliModelAllowed, ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, adeFreeUsageNow, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId, zenFreeDefaultModelId } from "../../../shared/freeModels";
 import { confirmFreeModelSend } from "./freeModelSendConsent";
+import { FREE_MODELS_ADS_OFF_RETRY_MESSAGE } from "./adeFreeModelsRefusal";
+import { FreeModelsAdsOffCard } from "./FreeModelFailureRecovery";
+import { toastFreeModelsAdsOff } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { sentenceCase } from "../../lib/format";
@@ -6699,9 +6702,17 @@ function AgentChatPaneContent({
   /** `useFreeModelsDraft`'s ask at Send, written where the hook runs (the send callback is defined earlier). */
   const confirmCloudFreeModelSendRef = useRef<ReturnType<typeof useFreeModelsDraft>["confirmCloudFreeModelSend"] | null>(null);
   const askingChatFreeModelsConsentRef = useRef(false);
+  /**
+   * A send of this composer that stopped because ads are off: its message is
+   * still in the box, and `FreeModelsAdsOffCard` shows above it. `resend`
+   * sends it again, with what this one send carried.
+   */
+  const [freeModelsAdsOff, setFreeModelsAdsOff] = useState<{ draftKey: string; resend: () => void } | null>(null);
+  /** `onAdsOff`: how this caller says ads are off, instead of the toast. */
   const confirmExistingChatFreeModelConsent = useCallback(async (
     reviewConsent = false,
     stillWanted?: () => boolean,
+    onAdsOff: () => void = () => toastFreeModelsAdsOff(`${BRAND.NAME} Free Models need ads. Turn them on and try again, or pick another model.`),
   ): Promise<boolean> => {
     if (askingChatFreeModelsConsentRef.current) return false;
     const key = composerDraftStorageKeyRef.current;
@@ -6717,14 +6728,11 @@ function AgentChatPaneContent({
       askingChatFreeModelsConsentRef.current = false;
     }
     if (!current()) return false;
-    if (answer === "granted") return true;
-    if (answer === "declined") {
-      showToast({
-        tone: "info",
-        title: `${BRAND.NAME} Free Models are off`,
-        message: "Pick another model to send this message.",
-      });
+    if (answer === "granted") {
+      setFreeModelsAdsOff(null);
+      return true;
     }
+    if (answer === "declined") onAdsOff();
     return false;
   }, []);
   /** The open chat's lane kept without a computer, or null (written below, where the chat's binding exists). */
@@ -16615,9 +16623,10 @@ function AgentChatPaneContent({
     const retryModel = options?.retryModelId || selectedSessionModelRef.current.modelId || composerModelIdRef.current;
     const freeModelOnRetry = isAdeFreeModelId(retryModel) || (!retryModel && options?.reviewConsent);
     const retryAccount = accountReadStamp();
-    if (freeModelOnRetry && !(await confirmExistingChatFreeModelConsent(options?.reviewConsent))) {
+    let adsOff = false;
+    if (freeModelOnRetry && !(await confirmExistingChatFreeModelConsent(options?.reviewConsent, undefined, () => { adsOff = true; }))) {
       rejectAuthRetry(sessionId);
-      return null;
+      return adsOff ? FREE_MODELS_ADS_OFF_RETRY_MESSAGE : null;
     }
     const events = readVisibleTranscript();
     let userEvent = failedTurnId ? findUserMessageForTurn(events, failedTurnId) : null;
@@ -19539,6 +19548,8 @@ function AgentChatPaneContent({
     );
   }, [buildDraftLaunchSnapshotForCurrentState, copyPromptForLaunch, launchDraftIntoNewLane, modelId]);
 
+  /** The newest `launchDraftSession`, for a send that goes again after ads are on. */
+  const launchDraftSessionRef = useRef<((kind: DraftLaunchKind, mode: DraftLaunchMode, homeCloud?: HomeCloudLaunchOptions | null) => Promise<void>) | null>(null);
   const launchDraftSession = useCallback(async (
     kind: DraftLaunchKind,
     mode: DraftLaunchMode,
@@ -19705,19 +19716,17 @@ function AgentChatPaneContent({
         stillWanted: () => paneMountedRef.current && composerDraftStorageKeyRef.current === key
           && composerModelIdRef.current === modelBeforeConsent && liveDraftRef.current === draftBeforeConsent
           && attachmentsRef.current === filesBeforeConsent && isAccountReadCurrent(originAtSend.account),
-        onNoFreeModel: () => {
-          // No free model to fall back on: point at the two ways forward
-          // instead of a bare "Select a model" with nothing to select.
-          showToast({
-            tone: "info",
-            title: "No free model is open right now",
-            message: "Add an API key or sign in to a provider.",
-            actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
-          });
-        },
+        onAdsOff: () => setFreeModelsAdsOff({
+          draftKey: key,
+          resend: () => {
+            // The copy's destination was already confirmed for this message.
+            draftCopyConfirmedRef.current = copyConfirmed;
+            void launchDraftSessionRef.current?.(kind, mode, homeCloud);
+          },
+        }),
       });
       if (!confirmed) return;
-      snapshot = confirmed;
+      setFreeModelsAdsOff(null);
     }
     if (copyTarget) {
       // The project is copied by the launch itself, so only where it goes is settled here.
@@ -20062,6 +20071,7 @@ function AgentChatPaneContent({
     workDraftProjectStateKey,
   ]);
 
+  launchDraftSessionRef.current = launchDraftSession;
   const launchDraftChat = useCallback(
     (mode: DraftLaunchMode, homeCloud: HomeCloudLaunchOptions | null = null) => launchDraftSession("chat", mode, homeCloud),
     [launchDraftSession],
@@ -22165,7 +22175,12 @@ function AgentChatPaneContent({
     const sameDraft = () => !submitInFlightRef.current && !rootAppStoreApi.getState().projectTransition
       && (!selectedSessionId || !sendingByChatRef.current.has(selectedSessionId) || (goingOut && !waitsForMore))
       && stripPendingAttachmentTokens(draftStore.get()) === draft && !composerAttachmentsOrContextChanged();
-    const confirmDraftConsent = () => confirmExistingChatFreeModelConsent(false, sameDraft);
+    const adsOffDraftKey = composerDraftStorageKeyRef.current;
+    const showAdsOff = () => setFreeModelsAdsOff({
+      draftKey: adsOffDraftKey,
+      resend: () => { void submitRef.current(activeTurnDispatchMode, homeCloud); },
+    });
+    const confirmDraftConsent = () => confirmExistingChatFreeModelConsent(false, sameDraft, showAdsOff);
     // A launch or sleeping computer takes the message before the live send
     // path below. Check the model that will actually receive it, including a
     // pending switch away from a Free Model. Drafts have their own fallback.
@@ -24668,7 +24683,10 @@ function AgentChatPaneContent({
       // and a model switch can itself release work, so check before either.
       const retryModelId = deferred.modelChanged ? modelId : selectedSessionModelRef.current.modelId || modelId;
       if ((deferred.modelChanged || scheduleId) && isAdeFreeModelId(retryModelId)) {
-        if (!(await confirmExistingChatFreeModelConsent(reviewConsent))) return null;
+        let adsOff = false;
+        if (!(await confirmExistingChatFreeModelConsent(reviewConsent, undefined, () => { adsOff = true; }))) {
+          return adsOff ? FREE_MODELS_ADS_OFF_RETRY_MESSAGE : null;
+        }
         reviewConsent = false;
         if (freeModelSendSeenRef.current) await noteFreeModelChatSend(selectedSessionId);
         if (selectedSessionId !== renderSelectedSessionIdRef.current || modelId !== composerModelIdRef.current) return null;
@@ -26486,7 +26504,6 @@ function AgentChatPaneContent({
     draftKeepsMachineDefaultsRef,
     draftModelChosenRef,
     refreshAvailableModels,
-    cloudModelIds: adeCloudModelIds,
   });
   confirmCloudFreeModelSendRef.current = confirmCloudFreeModelSend;
 
@@ -27544,7 +27561,7 @@ function AgentChatPaneContent({
       }
       return true;
     });
-    const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? alternatives[0] ?? null;
+    const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? zenFreeDefaultModelId(alternatives) ?? alternatives[0] ?? null;
     if (nextModelId) {
       const outcome = latestPickHandlersRef.current.picker?.(nextModelId)
         ?? personModelChangeRef.current?.(nextModelId)
@@ -27906,6 +27923,13 @@ function AgentChatPaneContent({
     bindingKey: projectBinding?.key,
     accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
   });
+  // A send that stopped because ads are off, until ads are on, or another model or draft takes its place.
+  const freeModelsAdsOffHere = freeModelsAdsOff?.draftKey === composerDraftStorageKeyValue && isAdeFreeModelId(modelId)
+    ? freeModelsAdsOff
+    : null;
+  useEffect(() => {
+    if (freeModelsAdsOff && !freeModelsAdsOffHere) setFreeModelsAdsOff(null);
+  }, [freeModelsAdsOff, freeModelsAdsOffHere]);
   const homeSendCover = useHomePromptHandoff({
     coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
       || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
@@ -27914,7 +27938,7 @@ function AgentChatPaneContent({
       && (selectedEvents.length > 0 || optimisticOutgoingMessage != null || (launchAwaitingSession && chatLaunch != null)),
     shownSessionId: renderedSessionId,
     // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
-    stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
+    stopped: freeModelsAdsOffHere != null || (shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…"))),
     coverMatches: (target) => (chatScope?.kind === "personal"
       ? target.kind === "personal"
       : homeHandoffTargetsThisTab(target)),
@@ -30497,6 +30521,21 @@ function AgentChatPaneContent({
     />
   ) : null;
 
+  const freeModelsAdsOffCard = freeModelsAdsOffHere ? (
+    <div className="text-left" style={composerBannerStyle}>
+      <FreeModelsAdsOffCard
+        modelId={modelId}
+        disabled={turnActive}
+        onTurnAdsOn={async () => {
+          if (await confirmExistingChatFreeModelConsent(true, undefined, () => undefined)) freeModelsAdsOffHere.resend();
+          return null;
+        }}
+        onUseZen={() => listSwitchFreeModel({ withoutDaex: true })}
+        onOpenModelPicker={handleListOpenModelPicker}
+      />
+    </div>
+  ) : null;
+
   const composerWithTypographyRoot = (
     <div
       ref={composerDockRef}
@@ -30649,6 +30688,7 @@ function AgentChatPaneContent({
       {claudeModUi}
       {copilotShellAuthCard}
       {sponsoredDock}
+      {freeModelsAdsOffCard}
       {composerElement}
     </div>
   );
@@ -31257,6 +31297,7 @@ function AgentChatPaneContent({
                                           {claudeModUi}
                         {copilotShellAuthCard}
                         {sponsoredDock}
+                        {freeModelsAdsOffCard}
                         {composerElement}
                       </div>
                     ) : null}

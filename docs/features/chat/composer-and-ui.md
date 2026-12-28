@@ -748,7 +748,10 @@ it.
   Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
-    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
+    isn't private): **Agree** or **Disable ads**. The answer is per account
+    (`PUT /cloud/free-models/consent`). In the US outside California nobody is
+    asked. After a no, a send stops with **Turn ads on** or another model
+    ([DAEX Cloud](../ade-cloud/README.md#daex-free-models-starting-on)).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.
@@ -802,7 +805,7 @@ it.
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
-  for the person, asks for it with the consent sheet at Send, and a no sends the same message on Zen
+  for the person, asks for it with the consent sheet at Send, and a no keeps the message in the box with **Turn ads on** or another model
   ([DAEX Cloud › A new chat with nothing signed in](../ade-cloud/README.md#a-new-chat-with-nothing-signed-in)).
 - **A held free plan on DAEX Cloud.** When `freePlan.github` holds a free
   account (why its hours are 0), the label above the box and a resting lane

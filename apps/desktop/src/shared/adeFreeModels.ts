@@ -411,10 +411,10 @@ export function adeFreeModelsConsentPresentation(serverMessage: string): ChatErr
         nextAction: `Allow tracking for ${BRAND.NAME} on this iPhone, or switch model.`,
       }
     : {
-        // Not agreed yet, or agreed while the account's email couldn't be read: either way the switch.
+        // Ads off, not agreed yet, or agreed while the account's email couldn't be read: either way the switch.
         title: `${BRAND.NAME} Free Models can't run yet`,
         body: serverMessage,
-        nextAction: `Turn ${BRAND.NAME} Free Models on (or off and on again), or switch model.`,
+        nextAction: `Turn ads on for ${BRAND.NAME} Free Models (or off and on again), or switch model.`,
       };
 }
 
