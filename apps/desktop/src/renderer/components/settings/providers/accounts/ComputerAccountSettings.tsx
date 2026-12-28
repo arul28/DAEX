@@ -34,9 +34,10 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
   const shown = routingSwitchesShown(provider, instances, settings, snapshot);
   if (!showPick && !shown.smartBalance && !shown.autoStart) return null;
 
-  const current = settings.smartBalance ? BALANCED : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
+  const smartBalanceActive = provider !== "codex" && settings.smartBalance;
+  const current = smartBalanceActive ? BALANCED : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
   const options = [
-    ...(current === BALANCED ? [{ value: BALANCED, label: settings.smartBalance ? "Smart balance picks" : "Choose an account" }] : []),
+    ...(current === BALANCED ? [{ value: BALANCED, label: smartBalanceActive ? "Smart balance picks" : "Choose an account" }] : []),
     ...usable.map((instance) => ({ value: instance.id, label: providerAccountDisplayName(instance) })),
   ];
 
@@ -46,7 +47,7 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
     if (!api || !id || id === current) return;
     try {
       // Smart balance still on would pick for new chats anyway: no switch without it off.
-      if (settings.smartBalance && !(await saveSettings({ smartBalance: false }))) return;
+      if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
       await api.setDefault({ id });
       await reload();
       announce();

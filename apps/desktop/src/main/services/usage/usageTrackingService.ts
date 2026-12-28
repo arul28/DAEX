@@ -108,7 +108,6 @@ import {
   type AccountBalanceResult,
   type ProviderAccountChatLoad,
 } from "./accountBalance";
-import { createWindowAutoStartScheduler } from "./windowAutoStart";
 import { stripInheritedProviderHomeEnv } from "../../../shared/parentAgentEnv";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { normalizeResetsAtMs } from "../../../shared/claudeSessionQuota";
@@ -3609,7 +3608,7 @@ type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
    * registry; injected by tests so they never read the developer's own logins.
    */
   listProviderInstances?: (provider: QuotaInstanceProvider) => QuotaInstance[];
-  /** Provider account/settings seam used by chat balancing and auto-start. */
+  /** Provider accounts and settings used by chat balancing. */
   providerInstanceStore?: Pick<
     ReturnType<typeof getMachineProviderInstanceStore>,
     "list" | "getProviderSettings"
@@ -4649,13 +4648,6 @@ export function createUsageTrackingService({
     }
   }
 
-  const autoStartScheduler = createWindowAutoStartScheduler({
-    logger,
-    listInstances: (provider) => providerInstanceStore.list(provider),
-    getProviderSettings: (provider) => providerInstanceStore.getProviderSettings(provider),
-    requestQuotaRefresh: () => forceRefresh({ allowInteractiveAuth: false }),
-  });
-
   /**
    * The one way a new snapshot becomes visible: stamp it, store it, emit it,
    * and hand the *same* object back to whoever asked. A return path that built
@@ -5118,7 +5110,6 @@ export function createUsageTrackingService({
     const published = stampRevision(withBalanceIssues(snapshot));
     lastSnapshot = published;
     emitUpdate(published);
-    autoStartScheduler.onSnapshot(published);
     dependencies?.turnUsageLedger?.observeQuotaSnapshot(published);
     return published;
   }
@@ -6134,8 +6125,7 @@ export function createUsageTrackingService({
    * The cross-machine quota surface that both the machine-level service and
    * each project scope expose, as one object so the two can never route it
    * differently. The reads return the account-wide display view
-   * (`quotaForDisplay`); internal callers — the auto-start scheduler, the poll
-   * loop — use the bare functions and this machine's own reading.
+   * (`quotaForDisplay`). The poll loop uses this machine's own reading.
    * `getOwnLiveQuota` is the one read that stays this machine's own: it is
    * what peers pool. `setAccountLiveQuotaFetcher` wires the peer pull.
    */
@@ -6367,7 +6357,6 @@ export function createUsageTrackingService({
     }
     const configHome = scopedConfigHome(provider, instance);
     const result = await consumeCodexResetCredit({ logger, configHome });
-    if (result.status === "reset") autoStartScheduler.onWindowReset(accountId);
     // Never reuse a pre-spend read for the post-spend refresh. An
     // inconclusive spend keeps the previous inventory until a read succeeds.
     if (result.status !== "failure") {
@@ -6914,7 +6903,6 @@ export function createUsageTrackingService({
       releaseBalancedInstance,
       peekBalancedInstance,
       getAccountBalanceLoad,
-      getAutoStartState: autoStartScheduler.getAutoStartState,
       setAccountRollupFetcher,
       applyAccountRollups,
       /**
@@ -6960,7 +6948,6 @@ export function createUsageTrackingService({
     releaseBalancedInstance,
     peekBalancedInstance,
     getAccountBalanceLoad,
-    getAutoStartState: autoStartScheduler.getAutoStartState,
     setAccountRollupFetcher,
     applyAccountRollups,
     attachProjectScope,
@@ -6972,7 +6959,6 @@ export function createUsageTrackingService({
       liveQuotaListeners.delete(onLiveQuota);
       stopAccountPrices();
       serviceAbortController.abort();
-      autoStartScheduler.dispose();
       peerQuota.dispose();
       stop();
     },

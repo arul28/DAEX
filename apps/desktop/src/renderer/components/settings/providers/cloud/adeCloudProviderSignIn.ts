@@ -7,6 +7,7 @@ import { expectedErrorKind } from "../../../../../shared/expectedError";
 import { isProviderLoginProvider, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../../../shared/types/providerLogins";
 import {
   CLAUDE_CLOUD_SIGN_IN,
+  CODEX_CLOUD_SIGN_IN,
   adeCloudTile,
   type AdeCloudAccountPart,
   type AdeCloudCloudPart,
@@ -36,6 +37,12 @@ export function adeCloudProviderSignIn(
   },
 ): AdeCloudProviderSignIn {
   if (provider === "claude") return { state: "unknown", provider, line: CLAUDE_CLOUD_SIGN_IN };
+  if (provider === "codex") {
+    const hasKey = parts.saved?.some((entry) => entry.id === "codex" && entry.saved) === true;
+    return hasKey
+      ? { state: "signed_in", provider: "codex", via: "saved_key", line: "Copied key" }
+      : { state: "unknown", provider, line: CODEX_CLOUD_SIGN_IN };
+  }
   if (!isProviderLoginProvider(provider)) {
     return { state: "unknown", provider, line: `${BRAND.CLOUD_NAME} doesn't keep a sign-in for this provider.` };
   }

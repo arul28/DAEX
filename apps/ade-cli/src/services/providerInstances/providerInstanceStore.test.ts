@@ -310,20 +310,40 @@ describe("providerInstanceStore", () => {
     expect(store.list().map((instance) => instance.id)).toEqual(["claude", "codex"]);
   });
 
-  it("round-trips per-provider settings and defaults them off", () => {
-    const { store, changes } = makeStore();
+  it("round-trips per-provider settings, defaults them off, and strips Smart Balance for Codex and Auto-start for all providers", () => {
+    const { store, changes, adeDir } = makeStore();
 
     expect(store.getProviderSettings("claude")).toEqual({
       smartBalance: false,
       autoStartWindows: false,
     });
-    expect(store.setProviderSettings("claude", { smartBalance: true })).toEqual({
+    expect(store.setProviderSettings("claude", { smartBalance: true, autoStartWindows: true })).toEqual({
       smartBalance: true,
       autoStartWindows: false,
     });
     expect(store.getProviderSettings("claude").smartBalance).toBe(true);
-    expect(store.getProviderSettings("codex").smartBalance).toBe(false);
-    expect(changes.at(-1)).toEqual({ reason: "setSettings", provider: "claude" });
+    expect(store.setProviderSettings("codex", { smartBalance: true, autoStartWindows: true })).toEqual({
+      smartBalance: false,
+      autoStartWindows: false,
+    });
+    expect(store.getProviderSettings("codex")).toEqual({
+      smartBalance: false,
+      autoStartWindows: false,
+    });
+    expect(changes.at(-1)).toEqual({ reason: "setSettings", provider: "codex" });
+
+    // Legacy on-disk settings with Codex smartBalance or autoStartWindows enabled are coerced off on read.
+    const filePath = path.join(adeDir, "provider-instances.json");
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as { settings?: Record<string, unknown> };
+    raw.settings = {
+      ...raw.settings,
+      codex: { smartBalance: true, autoStartWindows: true },
+      claude: { smartBalance: true, autoStartWindows: true },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(raw));
+    const reloaded = createProviderInstanceStore({ adeDir, env: {} });
+    expect(reloaded.getProviderSettings("codex")).toEqual({ smartBalance: false, autoStartWindows: false });
+    expect(reloaded.getProviderSettings("claude")).toEqual({ smartBalance: true, autoStartWindows: false });
   });
 
   it("keeps each account's own settings apart and takes only a Claude 1-hour subagent cache", () => {

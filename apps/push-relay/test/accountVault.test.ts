@@ -242,19 +242,32 @@ describe("account vault", () => {
   // item no longer holds back the rest, and it learns which one and why. A
   // write older than the stored row (an eight-day-old queued Linear token
   // after another machine rotated it) comes back with that row to adopt.
-  it("permanently rejects uploads of retired Claude sign-ins from older clients", async () => {
+  it("permanently rejects uploads of retired Claude and Codex sign-ins from older clients while allowing Codex API keys", async () => {
     const items = [
       sealed({ kind: "provider_login", key: "claude-pass/0123456789ab" }),
       sealed({ kind: "provider_login", key: "claude/0123456789ab.default" }),
       sealed({ kind: "integration", key: "cloud-claude-token" }),
       sealed({ kind: "integration", key: "claude" }),
+      sealed({ kind: "provider_login", key: "codex/0123456789ab.base" }),
+      sealed({ kind: "provider_login", key: "codex/0123456789ab/x.work" }),
     ];
     expect((await put(items)).status).toBe(400);
     const response = await call("PUT", "/attention/account/vault", { items, itemResults: true, sentAt: new Date().toISOString() });
     expect(response.body).toMatchObject({
-      written: 0, results: items.map(() => ({ status: "rejected", reason: expect.stringContaining("retired") })),
+      written: 0,
+      results: [
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("no longer shared") },
+        { status: "rejected", reason: expect.stringContaining("no longer shared") },
+      ],
     });
     expect((await call("GET", "/attention/account/vault")).body.items).toEqual([]);
+    // Saved OpenAI API keys for Codex remain accepted.
+    const apiKeyItem = sealed({ kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-live-test", savedAt: 1 }) });
+    expect((await put([apiKeyItem])).status).toBe(200);
   });
 
   it("answers each item on its own when asked, writing the good ones", async () => {
@@ -491,7 +504,7 @@ describe("account vault", () => {
   });
 
   it("hands a sign-in's value only to the computers it is for, on every route that answers a value", async () => {
-    const login = { scope: "all", kind: "provider_login", key: "codex/aaaaaaaaaaaa.base", value: "login-UNIQUEMARKER" };
+    const login = { scope: "all", kind: "provider_login", key: "cursor/aaaaaaaaaaaa.base", value: "login-UNIQUEMARKER" };
     const ref = { scope: login.scope, kind: login.kind, key: login.key };
     const from = (machine: string, headers: Record<string, string> = {}) => ({ "x-ade-machine-key": machine, "x-ade-vault-where": "1", ...headers });
     const path = `/attention/account/vault/all/provider_login/${encodeURIComponent(login.key)}`;
@@ -546,14 +559,14 @@ describe("account vault", () => {
   });
 
   it("changes every copy of an account together, or none while another writer keeps winning one of them", async () => {
-    const copies = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((origin) => ({ scope: "all", kind: "provider_login", key: `codex/${origin}.base`, value: origin }));
+    const copies = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((origin) => ({ scope: "all", kind: "provider_login", key: `cursor/${origin}.base`, value: origin }));
     await put(copies);
     const real = env.DB;
     const turnOff = async (races: number) => {
       env.DB = {
         prepare: (sql: string) => {
           if (sql.includes("set where_scope") && races-- > 0) {
-            raw.prepare("update account_vault_items set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds') where item_key = 'codex/bbbbbbbbbbbb.base'").run();
+            raw.prepare("update account_vault_items set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds') where item_key = 'cursor/bbbbbbbbbbbb.base'").run();
           }
           return real.prepare(sql);
         },

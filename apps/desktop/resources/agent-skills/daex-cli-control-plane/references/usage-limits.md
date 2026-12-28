@@ -51,7 +51,7 @@ Each row is one window of one account: `account` is the id
 `daex chat create --instance` takes (Claude and Codex, the providers with several
 logins), then `left`, `resets`, and `pace` (`lasts to reset` or
 `runs out in 3h`). `(this chat)` marks your own account and `(next chat)` the
-account smart balance would start a new chat on; with smart balance on, a chat
+Claude account Smart balance would start a new chat on. With it on, a chat
 started without `--instance` goes there by itself. A `note` says when a row can't
 be trusted or used: `signed out` (can't take a chat), `login expired` (renews on
 its next chat), a failed check showing the last numbers, or a reading more than
@@ -115,8 +115,8 @@ daex chat fallback clear --text
 
 - `--step "<model>[:effort][@account|@auto]"`, repeated in order, at most 6.
   Model ids come from `daex chat models --text`. `@account` (an email or id)
-  and `@auto` (most room left) work only on Claude and Codex steps; with no
-  `@` the step runs on that provider's default account.
+  works on Claude and Codex steps. Only Claude supports `@auto` (most room
+  left). Omit `@` for the default account. Codex never rotates accounts.
 - `--end wait` (default) waits for the reset and auto-resumes when no step is
   left; `--end stop` shows the limit and waits for the user.
 - `--return-when-reset` goes back to the model the chain left once its limit
@@ -141,7 +141,7 @@ daex chat fallback clear --text
 | Provider | Can fall from | Can fall to | Account rule |
 |---|---|---|---|
 | Claude | yes | yes | account or `@auto` |
-| Codex | yes | yes | account or `@auto` |
+| Codex | yes | yes | named account only |
 | Cursor | yes | yes | no |
 | OpenCode | yes | yes | no |
 | Copilot | yes | yes | no |

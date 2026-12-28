@@ -3,7 +3,17 @@ import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { getModelById, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
 import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
-import { resolveLaunchBrain } from "../chat/harnessPresetLaunch";
+import { harnessPreflightEnv, resolveLaunchBrain } from "../chat/harnessPresetLaunch";
+import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
+
+/** Drafts and handoffs identify their target by model before a session exists. */
+export function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
+  if (!modelId) return null;
+  if (usesClaudeCode(modelId)) return unattendedSubscriptionRefusal("claude", process.env, projectRoot);
+  if (usesCodex(modelId)) return unattendedSubscriptionRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
+  return null;
+}
 
 /**
  * Resolve only the route the author selected. An unrelated key in the store
@@ -16,7 +26,7 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   const presetId = config.presetId?.trim();
   // A provider-card row is named <harness>:<credential id>:<model>.
   // Older drafts retained that row id but dropped the picker selection.
-  const legacy = !presetId && !config.credentialId ? /^claude:([^:]+):(.+)$/.exec(modelId) : null;
+  const legacy = !presetId && !config.credentialId ? /^(?:claude|codex):([^:]+):(.+)$/.exec(modelId) : null;
   const credentialId = config.credentialId?.trim() || legacy?.[1];
   if (!presetId && !credentialId) return null;
   if (presetId && credentialId) throw new AdeExpectedError("Choose either a custom provider or an API key.", "user");
@@ -35,5 +45,5 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   const descriptor: ModelDescriptor = base && resolveProviderGroupForModel(base) === plan.provider
     ? base
     : { ...createCredentialModelDescriptorBase(model, plan.provider), id: model };
-  return { selection, descriptor, env: plan.env };
+  return { selection, descriptor, env: plan.env, codexConfigToml: plan.codexConfigToml };
 }
