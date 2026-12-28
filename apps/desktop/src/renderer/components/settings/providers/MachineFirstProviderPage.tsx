@@ -225,12 +225,15 @@ export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
       announce();
     }
   }, [check, reload, announce]);
-  const logins = accounts.loading || accounts.bridgeMissing || accounts.error ? null
-    : machineLogins(provider, accounts.instances, accounts.snapshot);
+  const logins = accounts.loading || accounts.bridgeMissing || accounts.error ? null : {
+    ...machineLogins(provider, accounts.instances, accounts.snapshot),
+    // Claude can report OAuth even when an environment or saved key supplies access.
+    hasApiKey: provider === "claude" && ctx.hasKeyFor("anthropic"),
+  };
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
   const auth = ctx.status?.availableProviders?.claude?.auth;
-  const summary = provider === "claude" && logins?.signedIn === 0 && auth?.ready && auth.mode === "api_key"
+  const summary = logins?.signedIn === 0 && logins.hasApiKey && auth?.ready
     ? "API key" : logins?.text;
   useEffect(() => {
     if (!summary || !report) return;

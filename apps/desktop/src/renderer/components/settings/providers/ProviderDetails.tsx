@@ -324,7 +324,7 @@ export function ProviderSignInControls({ descriptor, ctx }: { descriptor: Provid
   );
 }
 
-type MachineAccounts = { signedIn: number; broken: number };
+type MachineAccounts = { signedIn: number; broken: number; hasApiKey: boolean };
 
 /** The account registry doesn't include API keys, environment credentials or cloud roles. */
 function computerStatus(reported: ProviderStatusView, accounts: MachineAccounts | null, auth?: AiClaudeAvailability["auth"]): ProviderStatusView {
@@ -332,7 +332,7 @@ function computerStatus(reported: ProviderStatusView, accounts: MachineAccounts 
   if (!accounts || (status.state !== "connected" && status.state !== "sign-in")) return status;
   const count = accounts.signedIn;
   if (count > 0) return { ...status, state: "connected", label: `Signed in · ${count} ${count === 1 ? "account" : "accounts"}` };
-  if (status.state === "connected" && auth?.mode === "api_key") return { ...status, label: "Connected · API key" };
+  if (status.state === "connected" && accounts.hasApiKey) return { ...status, label: "Connected · API key" };
   if (accounts.broken && status.state === "connected" && auth?.mode === "oauth") {
     return { ...status, state: "sign-in", label: NOT_SIGNED_IN_LABEL, message: "Sign in again to use this account." };
   }
