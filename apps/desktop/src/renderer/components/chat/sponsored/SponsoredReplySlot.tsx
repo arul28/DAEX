@@ -229,7 +229,7 @@ export function SponsoredReplySlot(props: SponsoredReplySlotProps) {
   const routedRules = rules?.routed;
   const routed = routedRules && routedRules.parentChats.includes(sessionId) && view?.available && view.on && (view.noticeSeen || view.noticeDue === false) ? (
     <SponsoredRoutedSlot
-      cli={props.cliTurn !== undefined}
+      cliTurn={props.cliTurn}
       instanceId={instanceId}
       sessionId={sessionId}
       events={events}

@@ -1,5 +1,6 @@
 import { DEFAULT_ATTACHMENT_ONLY_PROMPT } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
+import { draftWithPutBack } from "../chat/CloudQueuedMessages";
 import { CliSponsoredOverlay } from "../chat/sponsored/CliSponsoredOverlay";
 import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
@@ -64,7 +65,7 @@ import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chat
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
-import { CliActionsScope, CliActionsSidePane, CliPromptDock, CliTerminalRegion } from "./CliAgentPane";
+import { CliActionsScope, CliActionsSidePane, CliCloudQueue, CliPromptDock, CliTerminalRegion, useCliHasPendingCards } from "./CliAgentPane";
 import { CliSignInSlot } from "./CliSignInSlot";
 import { WorkCliInputBox } from "./WorkCliInputBox";
 import { isTrackedAgentCliToolType } from "../../../shared/types";
@@ -410,14 +411,17 @@ type ContinueCliSession = (
 
 function WorkCliContinuationComposer({
   session,
+  onScreen,
   runtimePin,
   onContinue,
 }: {
   session: TerminalSessionSummary;
+  onScreen: boolean;
   runtimePin: OpenProjectBinding | null;
   onContinue?: ContinueCliSession;
 }) {
   const stableBinding = useStableBinding(runtimePin);
+  const boundBinding = useAppStore((state) => state.projectBinding);
   const provider = continuationProviderForSession(session);
   const providerLabel = continuationProviderLabel(provider);
   // Mirror the active chat composer's model pill: resolve the model the session was
@@ -545,6 +549,14 @@ function WorkCliContinuationComposer({
 
   return (
     <div className="shrink-0">
+      {!sending ? (
+        <CliCloudQueue
+          sessionId={session.id}
+          pin={stableBinding ?? boundBinding}
+          onScreen={onScreen}
+          onPutBack={(text) => setDraft((current) => draftWithPutBack(current, text))}
+        />
+      ) : null}
       <ChatComposerShell
         mode="standard"
         className="mx-auto w-full max-w-[var(--chat-column,52rem)]"
@@ -614,6 +626,7 @@ function WorkCliContinuationComposer({
 
 function ClosedCliSessionSurface({
   session,
+  onScreen,
   lanes,
   runtimePin = null,
   layoutVariant,
@@ -627,6 +640,7 @@ function ClosedCliSessionSurface({
   onOpenFullView,
 }: {
   session: TerminalSessionSummary;
+  onScreen: boolean;
   lanes: LaneSummary[];
   runtimePin?: OpenProjectBinding | null;
   layoutVariant: "standard" | "grid-tile";
@@ -752,6 +766,7 @@ function ClosedCliSessionSurface({
         )}
         {showComposer ? (
           <WorkCliContinuationComposer
+            onScreen={onScreen}
             key={session.id}
             session={session}
             runtimePin={runtimePin}
@@ -845,10 +860,11 @@ function CliSessionSurface({
             className="isolate h-full w-full"
           />
           {inputBoxAvailable ? <CliActionsSidePane /> : null}
-          {inputBoxAvailable ? <CliSponsoredOverlay key={`sponsored:${session.id}`} session={session} pin={runtimePin ?? boundBinding} visible={surfaceActive && terminalVisible && !session.signInNeeded} /> : null}
+          {inputBoxAvailable ? <CliPaneAd key={`sponsored:${session.id}`} session={session} pin={runtimePin ?? boundBinding} visible={surfaceActive && terminalVisible && !session.signInNeeded} /> : null}
         </CliTerminalRegion>
         {/* Signed out on the CLI's machine: the chat's sign-in strip and card. */}
         {inputBoxAvailable && session.signInNeeded ? <CliSignInSlot session={session} runtimePin={runtimePin} /> : null}
+        {inputBoxAvailable ? <CliCloudQueue sessionId={session.id} pin={runtimePin ?? boundBinding} onScreen={pageActive && terminalVisible} /> : null}
         {showInputBox ? (
           <CliPromptDock>
             {(blocked) => (
@@ -870,6 +886,11 @@ function CliSessionSurface({
     </div>
     </CliActionsScope>
   );
+}
+
+function CliPaneAd(props: ComponentProps<typeof CliSponsoredOverlay>) {
+  const hasCards = useCliHasPendingCards();
+  return <CliSponsoredOverlay {...props} visible={props.visible && !hasCards} />;
 }
 
 /**
@@ -1055,6 +1076,7 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   // An ended shell too: its saved output, and the agent sessions that ran in it.
   return (
     <ClosedCliSessionSurface
+      onScreen={surfaceVisible}
       session={session}
       lanes={lanes}
       runtimePin={runtimePin}

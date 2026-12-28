@@ -23597,7 +23597,7 @@ export function createAgentChatService(args: {
       const managed = managedSessions.get(trimmedId);
       const mirrored = managed
         ? collectMirroredChildPendingInputsForScout(managed)
-        : (isColdCoordinatorMirrorParent(trimmedId, snapshotRow)
+        : (isColdCoordinatorMirrorParent(trimmedId, snapshotRow) || managesCliWait(trimmedId)
           ? collectMirroredChildPendingInputsForParentId(trimmedId, { cacheExternal: false })
           : []);
       if (!mirrored.length) return snap;
@@ -68644,7 +68644,7 @@ export function createAgentChatService(args: {
     agentCliWakeDeferred,
     agentCliTypingDeferred,
     agentCliOwnedByAnotherRuntime,
-    deliverWakeToSession,
+    deliverWakeToSession: deliverIncludingSignInHold,
     wakeAgentCliParent,
   } = createAgentCliWakes({
     hasBlockingCliCard,
@@ -68663,6 +68663,11 @@ export function createAgentChatService(args: {
     isDisposed: () => serviceDisposed,
   });
 
+  // Ordinary wakes transfer ownership to the PTY. Only the Cloud message
+  // queue keeps a durable claim until the sign-in hold has been submitted.
+  const deliverWakeToSession = async (...params: Parameters<typeof deliverIncludingSignInHold>): Promise<"delivered" | "deferred"> =>
+    await deliverIncludingSignInHold(...params) === "deferred" ? "deferred" : "delivered";
+
   // Text a person sends to a running agent CLI from an ADE box (`agentCliTyping.ts`).
   const {
     typeIntoAgentCliWhenFree,
@@ -68675,7 +68680,7 @@ export function createAgentChatService(args: {
     getChatWaits: () => chatWaits,
     isTrackedAgentCliSession,
     preparePrompt: (row, args) => agentCliActions.promptText(row, args),
-    deliverWakeToSession,
+    deliverWakeToSession: deliverIncludingSignInHold,
     agentCliTypingDeferred,
     isDisposed: () => serviceDisposed,
   });
@@ -70108,9 +70113,15 @@ export function createAgentChatService(args: {
       ? { toId: link.parentId, away: false, path: [childId] } : null;
   };
 
+  const isCliChildCard = (itemId: string, request?: PendingInputRequest): boolean => {
+    const meta = request?.providerMetadata;
+    return meta?.cliChildCard === true || Boolean(meta?.cliWaitSessionId || meta?.cloudLaunchSignIn)
+      || /^cli-(wait:|login:|cloud-sign-in$)/.test(itemId);
+  };
+
   /** The same for a card that came from another project or computer, asked of `parentSessionId` here. */
   const externalCardRouteOf = (
-    entry: Pick<ExternalMirroredChildCard, "parentSessionId" | "childSessionId" | "childItemId" | "fromPeer">,
+    entry: Pick<ExternalMirroredChildCard, "parentSessionId" | "childSessionId" | "childItemId" | "fromPeer"> & { request?: PendingInputRequest },
   ): ChildCardRoute | null => {
     const route = routeChildCard(
       entry.childSessionId,
@@ -70119,7 +70130,7 @@ export function createAgentChatService(args: {
       isPassedOnCard(entry.childItemId),
     );
     if (!route && !entry.fromPeer
-      && (isTrackedAgentCliSession(entry.parentSessionId) || /^cli-(wait:|login:|cloud-sign-in$)/.test(entry.childItemId))
+      && (isTrackedAgentCliSession(entry.parentSessionId) || isCliChildCard(entry.childItemId, entry.request))
       && childCardPlaceOf(entry.parentSessionId) === "between") {
       return { toId: entry.parentSessionId, away: false, path: [entry.childSessionId] };
     }
@@ -70360,7 +70371,9 @@ export function createAgentChatService(args: {
     if (row?.tracked && isTrackedAgentCliToolType(row.toolType) && row.orchestrationParentSessionId
       && !row.archivedAt && row.status === "running") {
       for (const request of cliCardInputs.list(childId)) {
-        if (isMirrorableChildPendingInput(request)) next.set(request.itemId ?? request.requestId, request);
+        if (isMirrorableChildPendingInput(request)) next.set(request.itemId ?? request.requestId, {
+          ...request, providerMetadata: { ...request.providerMetadata, cliChildCard: true },
+        });
       }
       const signIn = ptyService?.enrichSessions?.([row])[0]?.signInNeeded;
       if (signIn) {
@@ -70697,7 +70710,11 @@ export function createAgentChatService(args: {
       if (childCardRouteOf(childId)?.toId === id) return true;
     }
     for (const entry of externalMirroredChildCards.values()) {
-      if (entry.request.providerMetadata?.cliWaitSessionId && externalCardShownIn(entry) === id) return true;
+      if (externalCardShownIn(entry) === id && isCliChildCard(entry.childItemId, entry.request)) return true;
+    }
+    // A cold parent has no managed-session cache yet. Its router already has the card.
+    for (const entry of getExternalParentRouter()?.collectExternalChildPendingInputs?.(id) ?? []) {
+      if (isCliChildCard(entry.childItemId, entry.request) && externalCardRouteOf(entry)?.toId === id) return true;
     }
     return false;
   };

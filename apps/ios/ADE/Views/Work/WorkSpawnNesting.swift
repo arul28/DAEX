@@ -468,14 +468,14 @@ private func workIsArchivedAttachedShell(_ session: TerminalSessionSummary) -> B
   return !archivedAt.isEmpty
 }
 
-private func workSpawnKind(
+func workSpawnKind(
   _ session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?
 ) -> AgentChatSpawnKind? {
   session.spawnKind ?? session.resumeMetadata?.spawnKind ?? summary?.spawnKind
 }
 
-private func workOrchestrationParentId(
+func workOrchestrationParentId(
   _ session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?
 ) -> String? {

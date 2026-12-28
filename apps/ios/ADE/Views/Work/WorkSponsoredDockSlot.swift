@@ -109,7 +109,7 @@ struct WorkSponsoredDockSlot: View {
   }
 
   private var wanted: Bool {
-    guard docked, let turn, let turnKey, store.noticeTurns[turnKey] == nil else { return false }
+    guard !waitingOnPerson, docked, let turn, let turnKey, store.noticeTurns[turnKey] == nil else { return false }
     guard turn.isFresh(), !store.sendInFlight.contains(turnKey), store.appActive, slot.chatVisible else { return false }
     return store.displayedAtSend.contains(turnKey) || (!store.hiddenTurns.contains(turnKey) && store.placeFree(forChat: sessionId))
   }
@@ -494,7 +494,10 @@ struct WorkSponsoredDockSlot: View {
           waitSec = max(gapSec, (answer.retryInMs ?? 0) / 1000)
         } else if answer.reason == "not_cloud" {
           notCloudCount += 1
-          if notCloudCount <= workSponsoredRoutedNotCloudTries || cloudSponsoredInFirstTurn(liveContext.events) {
+          let inFirstTurn = cloudSponsoredInFirstTurn(
+            liveContext.events, cli: cli, sentTurn: liveContext.sentTurn, turn: liveContext.turn
+          )
+          if notCloudCount <= workSponsoredRoutedNotCloudTries || inFirstTurn {
             waitSec = 60
           } else {
             return

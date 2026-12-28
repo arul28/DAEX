@@ -20,6 +20,9 @@ import {
 const CLI_PARENT_WAKE_RETRY_MS = 5_000;
 const CLI_PARENT_WAKE_GIVE_UP_MS = 24 * 60 * 60_000;
 
+type WakeOutcome = "delivered" | "deferred" | "held_for_sign_in";
+type SignInListener = (completion: Promise<boolean>) => void;
+
 export type AgentCliWakeDeps = {
   logger: Logger;
   sessionService: Pick<ReturnType<typeof createSessionService>, "get">;
@@ -85,7 +88,8 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     beforeTyping?: () => void,
     metadata?: AgentChatMessageSessionArgs["metadata"],
     cliOrigin?: CliHumanOrigin,
-  ): Promise<"delivered" | "deferred"> => {
+    onSignInHold?: SignInListener,
+  ): Promise<WakeOutcome> => {
     if (sessionService.get(sessionId)?.archivedAt) {
       throw new Error(`Terminal session '${sessionId}' is archived, so it cannot be woken.`);
     }
@@ -95,11 +99,13 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     if (!ptyService || typingBlocked(sessionId)) return "deferred";
     beforeTyping?.();
     try {
-      const sent = metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation
-        ? await ptyService.sendToSession({ sessionId, text }, metadata)
-        : cliOrigin
-          ? await ptyService.sendToSession({ sessionId, text }, undefined, cliOrigin)
-          : await ptyService.sendToSession({ sessionId, text });
+      const sent = onSignInHold
+        ? await ptyService.sendToSession({ sessionId, text }, metadata ?? undefined, cliOrigin, onSignInHold)
+        : metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation
+          ? await ptyService.sendToSession({ sessionId, text }, metadata)
+          : cliOrigin
+            ? await ptyService.sendToSession({ sessionId, text }, undefined, cliOrigin)
+            : await ptyService.sendToSession({ sessionId, text });
       submitting.add(sessionId);
       setTimeout(() => submitting.delete(sessionId), 2_500).unref?.();
       // sendToSession relaunches an ended CLI, as for scheduled work; its own
@@ -114,7 +120,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
           });
         }
       }
-      return "delivered";
+      return sent.outcome ?? "delivered";
     } catch (error) {
       // Nothing was typed. Keep the wake only while the CLI still cannot take
       // a turn (it started one, or another runtime took it). An ended CLI
@@ -131,7 +137,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     }
   };
 
-  const cliWakeFlights = new Map<string, Promise<"delivered" | "deferred">>();
+  const cliWakeFlights = new Map<string, Promise<WakeOutcome>>();
 
   /** Types a wake into a tracked agent CLI, one at a time per CLI, so two never land in one turn. */
   const typeWakeInTurn = async (
@@ -140,11 +146,12 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     beforeTyping?: () => void,
     metadata?: AgentChatMessageSessionArgs["metadata"],
     cliOrigin?: CliHumanOrigin,
-  ): Promise<"delivered" | "deferred"> => {
+    onSignInHold?: SignInListener,
+  ): Promise<WakeOutcome> => {
     const previous = cliWakeFlights.get(sessionId) ?? Promise.resolve("delivered" as const);
     const flight = previous
       .catch(() => "deferred" as const)
-      .then(() => typeWakeIntoAgentCli(sessionId, text, beforeTyping, metadata, cliOrigin));
+      .then(() => typeWakeIntoAgentCli(sessionId, text, beforeTyping, metadata, cliOrigin, onSignInHold));
     cliWakeFlights.set(sessionId, flight);
     try {
       return await flight;
@@ -162,14 +169,14 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
    */
   const deliverWakeToSession = async (
     args: AgentChatMessageSessionArgs,
-    options?: { trustedSpawnCompletion?: boolean; cliOrigin?: CliHumanOrigin },
-  ): Promise<"delivered" | "deferred"> => {
+    options?: { trustedSpawnCompletion?: boolean; cliOrigin?: CliHumanOrigin; onSignInHold?: SignInListener },
+  ): Promise<WakeOutcome> => {
     const sessionId = args.sessionId.trim();
     if (!deps.isTrackedAgentCliSession(sessionId)) {
       await deps.messageSession(args, options);
       return "delivered";
     }
-    return await typeWakeInTurn(sessionId, args.text, undefined, args.metadata, options?.cliOrigin);
+    return await typeWakeInTurn(sessionId, args.text, undefined, args.metadata, options?.cliOrigin, options?.onSignInHold);
   };
 
   /**
@@ -199,7 +206,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     for (;;) {
       if (deps.isDisposed()) throw new Error("Chat service is shutting down.");
       if (!deps.isTrackedAgentCliSession(sessionId)) throw new Error("Parent session was deleted.");
-      if (await typeWakeInTurn(sessionId, text, beforeTyping) === "delivered") return;
+      if (await typeWakeInTurn(sessionId, text, beforeTyping) !== "deferred") return;
       if (Date.now() >= giveUpAt) throw gaveUp();
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, CLI_PARENT_WAKE_RETRY_MS);

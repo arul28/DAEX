@@ -994,13 +994,13 @@ extension WorkRootListScreen {
 
   func demoteSessionToPeer(_ session: TerminalSessionSummary) {
     runSessionLifecycle { [syncService] in
-      _ = try await syncService.updateChatSession(sessionId: session.id, spawnKind: "peer")
+      try await syncService.setWorkSessionReporting(session, reports: false)
     }
   }
 
   func promoteSessionToSubagent(_ session: TerminalSessionSummary) {
     runSessionLifecycle { [syncService] in
-      _ = try await syncService.updateChatSession(sessionId: session.id, spawnKind: "subagent")
+      try await syncService.setWorkSessionReporting(session, reports: true)
     }
   }
 

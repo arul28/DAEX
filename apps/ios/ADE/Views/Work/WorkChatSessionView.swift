@@ -1166,6 +1166,7 @@ final class WorkChatSessionActions {
   var onSelectCodexFastMode: @MainActor (Bool) async -> Bool
   var onSelectCopilotTiers: @MainActor (String, String?) async -> Bool
   var onOpenParentSession: (() -> Void)?
+  var onOpenChildSession: (@MainActor (String) -> Void)?
   var loadModelUpgradeCandidates: (@MainActor () async -> [String]?)?
   var onLoadOlderTranscript: (@MainActor () async -> WorkChatOlderHistoryLoadResult)?
   var onOpenChatInfo: (() -> Void)?
@@ -1400,6 +1401,7 @@ final class WorkChatSessionActions {
     if onReactToAssistantMessage != nil { mask |= 1 << 49 }
     if onWakeCloudComputer != nil { mask |= 1 << 50 }
     if onMakeLead != nil { mask |= 1 << 51 }
+    if onOpenChildSession != nil { mask |= 1 << 52 }
     return mask
   }
 }
@@ -7038,7 +7040,8 @@ struct WorkComposerStopButton: View {
   }
 }
 
-private struct WorkSubagentTakeoverBanner: View {
+struct WorkSubagentTakeoverBanner: View {
+  var subject = "chat"
   let parentTitle: String?
   let takeOverEnabled: Bool
   let keepReportingEnabled: Bool
@@ -7047,14 +7050,14 @@ private struct WorkSubagentTakeoverBanner: View {
 
   private var line: String {
     if let named = parentTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
-      return "This chat reports back to \"\(named)\". Take it over?"
+      return "This \(subject) reports back to \"\(named)\". Take it over?"
     }
-    return "This chat reports back to its parent. Take it over?"
+    return "This \(subject) reports back to its parent. Take it over?"
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text("Take over this chat?")
+      Text("Take over this \(subject)?")
         .font(.caption.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
       Text(line)
@@ -7095,7 +7098,8 @@ private struct WorkSubagentTakeoverBanner: View {
   }
 }
 
-private struct WorkSubagentLineageBreadcrumb: View {
+struct WorkSubagentLineageBreadcrumb: View {
+  var reporting = true
   let parentTitle: String?
   let onOpen: () -> Void
 
@@ -7112,7 +7116,7 @@ private struct WorkSubagentLineageBreadcrumb: View {
           .foregroundStyle(ADEColor.accent)
 
         VStack(alignment: .leading, spacing: 1) {
-          Text("Reporting to")
+          Text(reporting ? "Reporting to" : "Started by")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.accent)
           Text(sourceLabel)
@@ -7139,8 +7143,8 @@ private struct WorkSubagentLineageBreadcrumb: View {
       .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Reporting to \(sourceLabel)")
-    .accessibilityHint("Opens the chat this one reports to.")
+    .accessibilityLabel(reporting ? "Reporting to \(sourceLabel)" : "Started by \(sourceLabel)")
+    .accessibilityHint("Opens the parent session.")
   }
 }
 

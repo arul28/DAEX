@@ -199,7 +199,7 @@ export type CloudBootLaunchDeps = {
    * Types a queued message at a restored CLI's prompt (`typeIntoAgentCliWhenFree`
    * with `holdUntilFree`): a CLI row takes no chat send.
    */
-  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string }) => Promise<"delivered" | "held" | "deferred" | "ended">;
+  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: () => void }) => Promise<import("../../../../desktop/src/shared/types/sessions").AgentCliTypeOutcome>;
   /** Fork-continue: the person's picked settings, applied to the restored chat before its message (the queue's own apply). */
   applyChatSettings?: ApplyChatSettings;
   /**

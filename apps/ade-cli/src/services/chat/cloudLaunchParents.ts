@@ -57,7 +57,7 @@ export function createCloudLaunchParents(deps: {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
-  const waitingForLogin = new Map<string, string>();
+  const waitingForLogin = new Map<string, { parentSessionId: string; signature: string }>();
   /** Ends whose report could not be saved, by child: told again with the next check, unless the launch changes first. */
   const unsavedEnds = new Map<string, { launch: ChatLaunchSnapshot; stoppedByParent: boolean }>();
   /**
@@ -393,19 +393,32 @@ export function createCloudLaunchParents(deps: {
       const childItemId = "cli-cloud-sign-in";
       const waiting = launch.kind === "cli" && launch.phase === "running" && !launch.agentStarted && launch.cloud?.signIn;
       const previous = waitingForLogin.get(childId);
-      if (previous && (!waiting || previous !== parentSessionId)) {
+      if (previous && (!waiting || previous.parentSessionId !== parentSessionId)) {
         waitingForLogin.delete(childId);
-        chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous, childSessionId: childId, childItemId, resolution: "cancelled" });
+        chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous.parentSessionId, childSessionId: childId, childItemId, resolution: "cancelled" });
       }
-      if (waiting && previous !== parentSessionId) {
-        waitingForLogin.set(childId, parentSessionId);
-        const title = "Sign in needed on DAEX Cloud";
-        chats.router?.mirrorChildPendingInput?.({
-          kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",
-          ...(child.peer ? { fromPeer: true } : {}),
-          eventKind: "tool_call", requestKind: "structured_question", description: title,
-          request: buildMirroredChildPendingRequest(childId, launch.title || launch.laneName, cliChildWaitRequest(childId, childItemId, title)),
-        });
+      if (waiting) {
+        const cloudLaunchSignIn = {
+          launchId: launch.launchId,
+          instanceId: launch.cloud?.instanceId ?? null,
+          machineKey: launch.cloud?.machineKey ?? null,
+          laneName: launch.laneName ?? null,
+          signIn: waiting,
+        };
+        const signature = JSON.stringify(cloudLaunchSignIn);
+        if (previous?.parentSessionId !== parentSessionId || previous.signature !== signature) {
+          waitingForLogin.set(childId, { parentSessionId, signature });
+          const title = "Sign in needed on DAEX Cloud";
+          const request = cliChildWaitRequest(childId, childItemId, title);
+          chats.router?.mirrorChildPendingInput?.({
+            kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",
+            ...(child.peer ? { fromPeer: true } : {}),
+            eventKind: "tool_call", requestKind: "structured_question", description: title,
+            request: buildMirroredChildPendingRequest(childId, launch.title || launch.laneName, {
+              ...request, providerMetadata: { ...request.providerMetadata, cloudLaunchSignIn },
+            }),
+          });
+        }
       }
       // Only the launch as it is now is told.
       unsavedEnds.delete(childId);

@@ -5742,7 +5742,32 @@ describe("ptyService", () => {
       }
     });
 
-    it.each(["claude", "codex"])("delivers a queued Cloud message once through the saved %s CLI after a cold restart", async (provider) => {
+    it.each(["resume", "live"])("holds the refused prompt when a %s Claude submit finds an expired login", async (mode) => {
+      vi.useFakeTimers();
+      try {
+        const { service, sessionService, mockPty, loadPty } = createHarness();
+        const sessionId = "expired-cli";
+        createDetachedResumableSession(sessionService, { sessionId });
+        if (mode === "live") await service.sendToSession({ sessionId, text: "previous message" });
+        const send = service.sendToSession({ sessionId, text: "recover this prompt" });
+        await vi.advanceTimersByTimeAsync(1000);
+        await send;
+        mockPty._emitter.emit("data", "API Error: 401 · Please run /login\n");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(service.enrichSessions([sessionService.get(sessionId)])[0]?.signInNeeded)
+          .toMatchObject({ provider: "claude", reason: "refused", holdsFirstMessage: true });
+        const released = service.releaseSignInHold({ sessionId, action: "signed-in" });
+        await vi.advanceTimersByTimeAsync(5000);
+        expect((await released).released).toBe(true);
+        const command = loadPty.mock.results.at(-1)!.value.spawn.mock.calls.at(-1)![1].join(" ");
+        expect(command).toContain("recover this prompt");
+        expect(command).not.toContain("previous message");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(["claude", "codex", "signed-out codex"])("delivers a queued Cloud message once through the saved %s CLI after a cold restart", async (provider) => {
       const { service, sessionService, loadPty, logger } = createHarness();
       const sessionId = "cloud-queued-cli";
       if (provider === "claude") createDetachedResumableSession(sessionService, { sessionId });
@@ -5776,6 +5801,17 @@ describe("ptyService", () => {
       expect(await typeIntoAgentCliWhenFree(message)).toEqual({ outcome: "ended" });
       expect(loadPty).not.toHaveBeenCalled();
       const deliver = () => typeIntoAgentCliWhenFree(message, { resumeIfEnded: true });
+      if (provider === "signed-out codex") {
+        vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+        expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
+        expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
+        expect(arm).not.toHaveBeenCalled();
+        await service.releaseSignInHold({ sessionId, action: "signed-in" });
+        expect(await deliver()).toEqual({ outcome: "delivered" });
+        expect(arm).not.toHaveBeenCalled();
+        expect(loadPty).toHaveBeenCalledTimes(1);
+        return;
+      }
       expect((await Promise.all([deliver(), deliver()])).map((result) => result.outcome)).toEqual(["delivered", "delivered"]);
       expect(service.hasLivePty(sessionId)).toBe(true);
       const spawn = loadPty.mock.results[0]!.value.spawn;
@@ -6042,29 +6078,7 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty } = createHarness();
-        sessionService.create({
-          sessionId: "session-codex-visible-composer",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Codex CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-codex-visible-composer.log",
-          toolType: "codex",
-          resumeCommand: "codex resume thread-visible-composer",
-          resumeMetadata: {
-            provider: "codex",
-            targetKind: "thread",
-            targetId: "thread-visible-composer",
-            launch: { permissionMode: "plan" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-codex-visible-composer",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        createEndedCodexSession(sessionService, "session-codex-visible-composer", "thread-visible-composer", "plan");
 
         const pending = service.sendToSession({
           sessionId: "session-codex-visible-composer",
@@ -6148,29 +6162,7 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty, logger } = createHarness();
-        sessionService.create({
-          sessionId: "session-codex-not-ready-preserve",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Codex CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-codex-not-ready-preserve.log",
-          toolType: "codex",
-          resumeCommand: "codex resume thread-not-ready-preserve",
-          resumeMetadata: {
-            provider: "codex",
-            targetKind: "thread",
-            targetId: "thread-not-ready-preserve",
-            launch: { permissionMode: "plan" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-codex-not-ready-preserve",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        createEndedCodexSession(sessionService, "session-codex-not-ready-preserve", "thread-not-ready-preserve", "plan");
 
         const pending = service.sendToSession({
           sessionId: "session-codex-not-ready-preserve",
@@ -6202,34 +6194,23 @@ describe("ptyService", () => {
       }
     });
 
-    it("sendToSession resumes Cursor and sends the prompt after the composer is ready", async () => {
+    function endedCursor(sessionService: ReturnType<typeof createHarness>["sessionService"], sessionId: string, targetId: string) {
+      sessionService.create({
+        sessionId, laneId: "lane-1", ptyId: null, tracked: true, title: "Cursor CLI",
+        startedAt: "2026-04-09T12:00:00.000Z", transcriptPath: `/tmp/transcripts/${sessionId}.log`,
+        toolType: "cursor-cli", resumeCommand: `cursor-agent --model auto --resume ${targetId}`,
+        resumeMetadata: { provider: "cursor", targetKind: "session", targetId, launch: { permissionMode: "default", model: "auto" } },
+      });
+      sessionService.end({ sessionId, endedAt: "2026-04-09T12:30:00.000Z", exitCode: 0, status: "completed" });
+    }
+
+    it.each([false, true])("sendToSession resumes Cursor and sends once after its prompt opens (signed out: %s)", async (signedOut) => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty } = createHarness();
-        sessionService.create({
-          sessionId: "session-cursor-resume",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Cursor CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-cursor-resume.log",
-          toolType: "cursor-cli",
-          resumeCommand: "cursor-agent --model auto --resume cursor-chat-1",
-          resumeMetadata: {
-            provider: "cursor",
-            targetKind: "session",
-            targetId: "cursor-chat-1",
-            launch: { permissionMode: "default", model: "auto" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-cursor-resume",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        endedCursor(sessionService, "session-cursor-resume", "cursor-chat-1");
 
+        if (signedOut) vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
         const pending = service.sendToSession({
           sessionId: "session-cursor-resume",
           text: "Print EXACT_CURSOR_RESUME_526 and stop",
@@ -6240,6 +6221,17 @@ describe("ptyService", () => {
         await vi.waitFor(() => {
           expect(loadPty).toHaveBeenCalled();
         });
+        if (signedOut) {
+          expect(await pending).toMatchObject({ outcome: "held_for_sign_in", session: { signInNeeded: { holdsFirstMessage: true } } });
+          expect(mockPty.write).not.toHaveBeenCalled();
+          const release = service.releaseSignInHold({ sessionId: "session-cursor-resume", action: "signed-in" });
+          await vi.advanceTimersByTimeAsync(500);
+          mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n→ Add a follow-up\n");
+          await vi.advanceTimersByTimeAsync(3000);
+          expect(await release).toEqual({ released: true });
+          expect(vi.mocked(mockPty.write).mock.calls.filter(([data]) => data.includes("EXACT_CURSOR_RESUME_526"))).toHaveLength(1);
+          return;
+        }
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
@@ -6273,29 +6265,7 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, sessionService, mockPty, loadPty, logger } = createHarness();
-        sessionService.create({
-          sessionId: "session-cursor-trust",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Cursor CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-cursor-trust.log",
-          toolType: "cursor-cli",
-          resumeCommand: "cursor-agent --model auto --resume cursor-chat-trust",
-          resumeMetadata: {
-            provider: "cursor",
-            targetKind: "session",
-            targetId: "cursor-chat-trust",
-            launch: { permissionMode: "default", model: "auto" },
-          },
-        });
-        sessionService.end({
-          sessionId: "session-cursor-trust",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
+        endedCursor(sessionService, "session-cursor-trust", "cursor-chat-trust");
 
         const pending = service.sendToSession({
           sessionId: "session-cursor-trust",

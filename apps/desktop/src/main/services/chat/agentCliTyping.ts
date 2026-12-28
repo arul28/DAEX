@@ -1,9 +1,10 @@
 import { parseSessionInputOrigin, type CliHumanOrigin } from "../../../shared/sessionInputOrigin";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { agentCliReadsFreePrompt } from "../../../shared/cliLaunch";
-import type { AgentChatMessageSessionArgs, AgentCliTypeArgs, AgentCliTypeResult, TerminalSessionSummary } from "../../../shared/types";
+import type { AgentCliTypeArgs, AgentCliTypeResult, TerminalSessionSummary } from "../../../shared/types";
 import { providerFromTool } from "../../utils/terminalSessionSignals";
 import { isExactCliTurnSource } from "../pty/cliTurnSignals";
+import type { createAgentCliWakes } from "./agentCliWakes";
 import type { createPtyService } from "../pty/ptyService";
 import type { createSessionService } from "../sessions/sessionService";
 import { isQueuedCliTextWaiter, type ChatWaitRegistry } from "./chatWaitRegistry";
@@ -42,7 +43,7 @@ export type AgentCliTypingDeps = {
   isTrackedAgentCliSession: (sessionId: string) => boolean;
   /** `@model:` / `@chat:` / `@lane:` … tokens get the facts block a chat send appends. */
   preparePrompt: (row: TerminalSessionSummary, args: AgentCliTypeArgs) => Promise<string>;
-  deliverWakeToSession: (args: AgentChatMessageSessionArgs, options?: { cliOrigin?: CliHumanOrigin }) => Promise<"delivered" | "deferred">;
+  deliverWakeToSession: ReturnType<typeof createAgentCliWakes>["deliverWakeToSession"];
   agentCliTypingDeferred: (sessionId: string) => boolean;
   isDisposed: () => boolean;
 };
@@ -107,7 +108,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     return { outcome: typed ? "delivered" : "ended" };
   };
 
-  const typeOrQueue = async (sessionId: string, args: AgentCliTypeArgs, resumeIfEnded: boolean, cliOrigin?: CliHumanOrigin): Promise<AgentCliTypeResult> => {
+  const typeOrQueue = async (sessionId: string, args: AgentCliTypeArgs, resumeIfEnded: boolean, cliOrigin?: CliHumanOrigin, onSignInHold?: (completion: Promise<boolean>) => void): Promise<AgentCliTypeResult> => {
     // Only explicit Cloud queue delivery may resume a saved CLI. Let the
     // serialized wake path resume it with the prepared prompt, once.
     const row = sessionService.get(sessionId);
@@ -122,13 +123,16 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     const delivered: AgentCliTypeResult = agentCliReadsFreePrompt(row?.resumeMetadata?.provider ?? providerFromTool(row?.toolType))
       ? { outcome: "delivered" }
       : { outcome: "delivered", typedAtOnce: true };
-    const deliver = async () =>
-      await deps.deliverWakeToSession({ sessionId, text: typedText, kind: "auto" }, { cliOrigin }) === "delivered";
+    const deliver = async (): Promise<AgentCliTypeResult | null> => {
+      const outcome = await deps.deliverWakeToSession({ sessionId, text: typedText, kind: "auto" }, { cliOrigin, onSignInHold });
+      return outcome === "deferred" ? null : outcome === "held_for_sign_in" ? { outcome } : delivered;
+    };
     // Queued texts go first: a later send must not jump the line, also while
     // it waits for the prompt to settle. Arming checks the queue at once, so
     // a CLI that is free now still takes them.
     if (!(await hasQueuedSends(sessionId))) {
-      if (await deliver()) return delivered;
+      const result = await deliver();
+      if (result) return result;
       // Cloud sends already have durable queue semantics. A second prompt
       // during submit belongs to the next free turn, even before hooks fire.
       if (resumeIfEnded && holdUntilFree && !processEnded(sessionId)) {
@@ -143,7 +147,8 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
         if (processEnded(sessionId)) return { outcome: resumeIfEnded ? "deferred" : "ended" };
         if (deps.agentCliTypingDeferred(sessionId)) continue;
         if (await hasQueuedSends(sessionId)) break;
-        if (await deliver()) return delivered;
+        const retried = await deliver();
+        if (retried) return retried;
       }
     }
     if (holdUntilFree) {
@@ -158,7 +163,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
   // settle, nor be queued ahead of it.
   const flights = new Map<string, Promise<AgentCliTypeResult>>();
 
-  const typeNow = async (args: AgentCliTypeArgs, resumeIfEnded: boolean, cliOrigin?: CliHumanOrigin): Promise<AgentCliTypeResult> => {
+  const typeNow = async (args: AgentCliTypeArgs, resumeIfEnded: boolean, cliOrigin?: CliHumanOrigin, onSignInHold?: (completion: Promise<boolean>) => void): Promise<AgentCliTypeResult> => {
     const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
     const text = typeof args?.text === "string" ? args.text : "";
     if (!sessionId) throw new AdeExpectedError("A session id is required.", "user");
@@ -176,7 +181,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     }
     const flight = (flights.get(sessionId) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => typeOrQueue(sessionId, args, resumeIfEnded, cliOrigin));
+      .then(() => typeOrQueue(sessionId, args, resumeIfEnded, cliOrigin, onSignInHold));
     flights.set(sessionId, flight);
     try {
       return await flight;
@@ -195,7 +200,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
   const typeIntoAgentCliWhenFree = async (
     args: AgentCliTypeArgs,
     // Internal Cloud delivery only. Ordinary terminal input targets the live process.
-    { resumeIfEnded = false, trustedOrigin }: { resumeIfEnded?: boolean; trustedOrigin?: CliHumanOrigin } = {},
+    { resumeIfEnded = false, trustedOrigin, onSignInSettled }: { resumeIfEnded?: boolean; trustedOrigin?: CliHumanOrigin; onSignInSettled?: () => void } = {},
   ): Promise<AgentCliTypeResult> => {
     const cliOrigin = trustedOrigin ?? (parseSessionInputOrigin(args?.inputOrigin) ? "desktop" : undefined);
     const clientMessageId = typeof args?.clientMessageId === "string" ? args.clientMessageId.trim() : "";
@@ -207,12 +212,22 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     }
     const known = answers.get(key);
     if (known) return await known.answer;
-    const answer = typeNow(args, resumeIfEnded, cliOrigin);
+    const answer = typeNow(args, resumeIfEnded, cliOrigin, resumeIfEnded ? (completion) => {
+      // Retries during sign-in must neither arm a second send nor outlive
+      // the dedupe window. An exit without release leaves the claim retryable.
+      answers.set(key, { at: Infinity, answer });
+      void completion.then((sent) => {
+        if (answers.get(key)?.answer !== answer) return;
+        if (sent) answers.set(key, { at: Date.now(), answer: Promise.resolve({ outcome: "delivered" }) });
+        else answers.delete(key);
+        onSignInSettled?.();
+      });
+    } : undefined);
     answers.set(key, { at: now, answer });
     try {
       const result = await answer;
       // Only a typed or queued text is final; busy, ended or a failure may be sent again.
-      if (result.outcome !== "delivered" && result.outcome !== "held") answers.delete(key);
+      if (result.outcome === "ended" || result.outcome === "deferred") answers.delete(key);
       return result;
     } catch (error) {
       answers.delete(key);

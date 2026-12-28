@@ -1098,18 +1098,18 @@ struct WorkSessionListRow: View {
 
   fileprivate var canDemoteToPeer: Bool {
     workCanDemoteChatToPeer(
-      isChat: isChat,
-      spawnKind: chatSummary?.spawnKind,
-      parentSessionId: chatSummary?.orchestrationParentSessionId,
+      isChat: isChat, isAgentCli: terminalIsAgentCli(session),
+      spawnKind: workSpawnKind(session, summary: chatSummary),
+      parentSessionId: workOrchestrationParentId(session, summary: chatSummary),
       hostSupportsSpawnKindUpdate: spawnKindUpdateAvailable
     )
   }
 
   fileprivate var canPromoteToSubagent: Bool {
     workCanPromoteChatToSubagent(
-      isChat: isChat,
-      spawnKind: chatSummary?.spawnKind,
-      parentSessionId: chatSummary?.orchestrationParentSessionId,
+      isChat: isChat, isAgentCli: terminalIsAgentCli(session),
+      spawnKind: workSpawnKind(session, summary: chatSummary),
+      parentSessionId: workOrchestrationParentId(session, summary: chatSummary),
       hostSupportsSpawnKindUpdate: spawnKindUpdateAvailable
     )
   }
@@ -1627,8 +1627,9 @@ struct WorkSessionListRow: View {
   /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent
-      || moreMenu.onFallbackChain != nil || moreMenu.onOpenParent != nil) {
+    if canDemoteToPeer || canPromoteToSubagent
+      || ((isChat || terminalIsAgentCli(session)) && moreMenu.onOpenParent != nil)
+      || (isChat && (restartAvailable || leadMenu != nil || moreMenu.onFallbackChain != nil)) {
       Section {
         if let onOpenParent = moreMenu.onOpenParent {
           Button {
@@ -1672,7 +1673,7 @@ struct WorkSessionListRow: View {
             Label("Fallback chain…", systemImage: "arrow.triangle.swap")
           }
         }
-        if restartAvailable {
+        if isChat && restartAvailable {
           Button {
             onRestartAgent(session)
           } label: {

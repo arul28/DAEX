@@ -40644,7 +40644,7 @@ async function runServe(
   };
   // A queued message waits until the chat's running turn is over (an event wait, at most 30 minutes).
   // A tracked agent CLI takes a queued message at its prompt, held for a running turn.
-  const typeIntoCloudCli = async (projectId: string, sessionId: string, message: { text: string; clientMessageId: string }) => {
+  const typeIntoCloudCli = async (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: () => void }) => {
     const chat = (await cloudChatRuntime(projectId)).agentChatService;
     if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
     const typed = await chat.typeIntoAgentCliWhenFree({
@@ -40652,7 +40652,7 @@ async function runServe(
       text: message.text,
       holdUntilFree: true,
       clientMessageId: message.clientMessageId.slice(0, 128),
-    }, { resumeIfEnded: true });
+    }, { resumeIfEnded: true, onSignInSettled: message.onSignInSettled });
     return typed.outcome;
   };
   const waitCloudChatIdle = async (projectId: string, sessionId: string) => {

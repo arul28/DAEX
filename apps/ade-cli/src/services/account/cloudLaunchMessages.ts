@@ -297,8 +297,8 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
           clientMessageId: cliBatchId(batch, clientSendId),
         });
         if (outcome === "ended") throw new Error(`The CLI has ended, so ${BRAND.NAME} couldn't type this message.`);
-        // Another runtime runs the CLI now: not typed, so a later round types it.
-        if (outcome === "deferred") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });
+        // No durable receipt yet. Keep this claim and batch together for the next drain.
+        if (outcome === "deferred" || outcome === "held_for_sign_in") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });
         return;
       }
       await sendChatMessage!(projectId, sessionId, { text: message.text, clientSendId });

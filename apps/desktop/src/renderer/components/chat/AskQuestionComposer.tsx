@@ -33,6 +33,7 @@ import { QuestionPictureDialog } from "./QuestionPictureDialog";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { agentCardColors, PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
 import "./askQuestionCard.css";
+import { CloudSignInStep, type CloudSignInStepProps } from "./launch/CloudSignInStep";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -329,6 +330,15 @@ export function OpenChildSessionCard({ child, reason }: {
 
 export function AskQuestionComposer(props: Parameters<typeof EditableQuestionComposer>[0]) {
   const { request } = props;
+  const launch = request.providerMetadata?.cloudLaunchSignIn as Pick<CloudSignInStepProps, "launchId" | "instanceId" | "signIn"> | undefined;
+  if (launch?.launchId && launch.signIn && request.subagent) {
+    return (
+      <div className="ade-pc flex flex-col gap-2 px-4 py-3">
+        <div className="truncate font-semibold" title={request.subagent.name}>{request.subagent.name}</div>
+        <CloudSignInStep cli launchId={launch.launchId} instanceId={launch.instanceId} signIn={launch.signIn} className="text-sm" />
+      </div>
+    );
+  }
   const childId = request.providerMetadata?.cliWaitSessionId;
   if (typeof childId === "string" && request.subagent?.key === childId) {
     return <OpenChildSessionCard child={request.subagent} reason={request.title || request.description || "Needs you"} />;

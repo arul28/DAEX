@@ -1,6 +1,6 @@
 import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { AgentChatEventEnvelope } from "../../../../shared/types";
+import type { AgentChatEventEnvelope, TerminalSessionSummary } from "../../../../shared/types";
 import { isGravityUrl, type CloudSponsoredAd, type CloudSponsoredAdAnswer, type CloudSponsoredMessage, type CloudSponsoredRouted } from "../../../../shared/adeCloud";
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
 import { cloudAccountGeneration } from "../../../state/cloudAccountStore";
@@ -10,7 +10,7 @@ import { SponsoredGravityCard } from "./SponsoredGravityCard";
 import { holdSponsoredPlace, releaseSponsoredPlace, SPONSORED_OWED_TAKES_MS, sponsoredPlaceFreeNow, sponsoredPlaceReplaceableIn, useSponsoredPlaceFree, useSponsoredPlaceHolder, yieldingHold } from "./sponsoredOnScreen";
 import { SponsoredOutletsContext, useSponsoredOutlet } from "./sponsoredOutlets";
 import { sponsoredSurface } from "./sponsoredPrefetch";
-import { lastFinishedTurn, lastUserMessage, sentMessageText, sentTurn, sponsoredDevice } from "./sponsoredTurn";
+import { lastFinishedTurn, lastUserMessage, retryRoutedNotCloud, sentMessageText, sentTurn, sponsoredDevice } from "./sponsoredTurn";
 import { evictOldest, hiddenSponsoredKeys } from "./sponsoredView";
 import type { SponsoredWhyContext } from "./SponsoredWhyModal";
 import { useDocumentVisible } from "./useSponsoredViewer";
@@ -22,8 +22,6 @@ const ROUTED_FLOOR_MS = 20_000;
 const ROUTED_STOP_MS = 15 * 60_000;
 
 const ROUTED_NOT_CLOUD_MS = 60_000;
-const ROUTED_NOT_CLOUD_TRIES = 3;
-const ROUTED_FIRST_TURN_AFTER_MS = 2 * 60_000;
 
 const ROUTED_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "country", "consent", "not_cloud", "notice", "unverified"]);
 
@@ -40,17 +38,6 @@ registerAccountOwnedCache("sponsored: routed slot state", () => {
 });
 
 
-/** Whether the chat is in its first turn, or ended it under `ROUTED_FIRST_TURN_AFTER_MS` ago. */
-function inFirstTurn(events: readonly AgentChatEventEnvelope[], now: number): boolean {
-  let endedAt: number | null = null;
-  for (const { event, timestamp } of events) {
-    if (event.type !== "done") continue;
-    if (endedAt != null) return false;
-    endedAt = Date.parse(timestamp);
-  }
-  return endedAt == null || !(now - endedAt >= ROUTED_FIRST_TURN_AFTER_MS);
-}
-
 function routedContextMessages(events: readonly AgentChatEventEnvelope[], done: ReturnType<typeof lastFinishedTurn>, running: ReturnType<typeof sentTurn>): CloudSponsoredMessage[] {
   if (done) return done.messages;
   if (running) return sentMessageText(events, running);
@@ -61,10 +48,10 @@ function routedContextMessages(events: readonly AgentChatEventEnvelope[], done: 
  * A card for a lane this chat made on its own cloud computer (`phase: "routed"`),
  * docked like an own card. The Why dialog identifies the source lane.
  */
-export function SponsoredRoutedSlot({ cli, instanceId, sessionId, events, turnActive, paneVisible, activeMs, gapMs, windowMs, test }: {
+export function SponsoredRoutedSlot({ cliTurn, instanceId, sessionId, events, turnActive, paneVisible, activeMs, gapMs, windowMs, test }: {
   instanceId: string | null;
   sessionId: string;
-  cli?: boolean;
+  cliTurn?: TerminalSessionSummary["cliAdTurn"] | null;
   events: readonly AgentChatEventEnvelope[];
   turnActive: boolean;
   paneVisible: boolean;
@@ -73,6 +60,7 @@ export function SponsoredRoutedSlot({ cli, instanceId, sessionId, events, turnAc
   windowMs: number;
   test: boolean;
 }) {
+  const cli = cliTurn !== undefined;
   const visible = useDocumentVisible() && paneVisible;
   const outlets = useContext(SponsoredOutletsContext);
   const dock = useSponsoredOutlet(outlets, "dock", null);
@@ -82,8 +70,8 @@ export function SponsoredRoutedSlot({ cli, instanceId, sessionId, events, turnAc
   const [card, setCard] = useState<{ key: string; ad: CloudSponsoredAd; routed: CloudSponsoredRouted; proved: boolean; receivedAt: number; takes: boolean } | null>(null);
   const finished = useMemo(() => (turnActive ? null : lastFinishedTurn(events)), [events, turnActive]);
   const finishedId = finished?.turnId ?? null;
-  const askRef = useRef({ events, finished, placeFree, gapMs });
-  askRef.current = { events, finished, placeFree, gapMs };
+  const askRef = useRef({ events, finished, placeFree, gapMs, cliTurn });
+  askRef.current = { events, finished, placeFree, gapMs, cliTurn };
 
   useEffect(() => {
     if (!visible || !dock) return;
@@ -156,7 +144,7 @@ export function SponsoredRoutedSlot({ cli, instanceId, sessionId, events, turnAc
           if (tries > 0) routedNotCloud.set(sessionId, tries);
           else routedNotCloud.delete(sessionId);
           evictOldest(routedNotCloud, CACHE_LIMIT);
-          const soonAgain = tries > 0 && (tries <= ROUTED_NOT_CLOUD_TRIES || inFirstTurn(askRef.current.events, Date.now()));
+          const soonAgain = retryRoutedNotCloud(tries, askRef.current.events, askRef.current.cliTurn, Date.now());
           const stop = !soonAgain && answer.reason != null && ROUTED_STOPS.has(answer.reason);
           let wait = Math.max(answer.retryInMs ?? 0, got ? askRef.current.gapMs : 0);
           if (stop) wait = ROUTED_STOP_MS;

@@ -1045,10 +1045,11 @@ export type AgentCliTypeArgs = {
 /**
  * `delivered`: typed and submitted. `deferred`: nothing typed, the CLI is
  * mid-turn (or run by another ADE runtime); try again later. `held`: nothing
- * typed yet, the host types it when the prompt is free. `ended`: the CLI's
+ * typed yet, the host types it when the prompt is free. `held_for_sign_in`:
+ * the PTY has the prompt in memory only, keep its Cloud claim. `ended`: the CLI's
  * process is gone, so nothing was typed (continue the session instead).
  */
-export type AgentCliTypeOutcome = "delivered" | "deferred" | "held" | "ended";
+export type AgentCliTypeOutcome = "delivered" | "deferred" | "held" | "held_for_sign_in" | "ended";
 
 export type AgentCliTypeResult = {
   outcome: AgentCliTypeOutcome;
@@ -1080,6 +1081,8 @@ export type PtySendToSessionArgs = {
 export type PtyResumeSessionArgs = Omit<PtySendToSessionArgs, "text" | "expandMentions" | "attachments">;
 
 export type PtySendToSessionResult = PtyCreateResult & {
+  /** No delivery receipt yet. The PTY owns a volatile sign-in hold. */
+  outcome?: "held_for_sign_in";
   session: TerminalSessionSummary | null;
   resumed: boolean;
   reusedExistingRuntime: boolean;

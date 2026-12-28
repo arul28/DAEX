@@ -25149,6 +25149,22 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// A CLI has lineage but no managed chat. The dedicated command returns
+  /// its lineage projection, whereas chat.updateSession returns a terminal row.
+  func setWorkSessionReporting(_ session: TerminalSessionSummary, reports: Bool) async throws {
+    let kind = reports ? "subagent" : "peer"
+    guard terminalIsAgentCli(session) else {
+      _ = try await updateChatSession(sessionId: session.id, spawnKind: kind)
+      return
+    }
+    let scope = chatCommandScope(for: session.id)
+    let result = try await sendCommand(
+      action: "chat.setSpawnKind", args: ["sessionId": session.id, "spawnKind": kind],
+      targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath, queueWhenOffline: false
+    )
+    try throwIfCommandRefused(result, fallback: "Couldn’t change reporting for this session.")
+  }
+
   func updateChatSession(
     sessionId: String,
     title: String? = nil,

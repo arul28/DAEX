@@ -4206,6 +4206,7 @@ struct WorkSessionDestinationContent: View {
           session: session,
           header: terminalHeader,
           remoteTerminal: remoteTerminalContext(session),
+          openChildSession: openWaitingSession,
           actionError: $errorMessage
         )
           .environmentObject(syncService)
@@ -4785,6 +4786,7 @@ struct WorkSessionDestinationContent: View {
     actions.onSelectCodexFastMode = selectCodexFastMode
     actions.onSelectCopilotTiers = selectCopilotTiers
     actions.onOpenParentSession = { openParentSession() }
+    actions.onOpenChildSession = openWaitingSession
     actions.loadModelUpgradeCandidates = modelUpgradeCandidatesLoader
     actions.onLoadOlderTranscript = loadOlderTranscriptAction
     actions.onOpenChatInfo = { showChatInfo(origin: .bottomLeading) }
@@ -6082,6 +6084,13 @@ struct WorkSessionDestinationContent: View {
       ?? workChatInfoChildSessionId(snapshot)
     else { return false }
     return openChildChat(childId)
+  }
+
+  @MainActor
+  private func openWaitingSession(_ childId: String) {
+    if !openChildChat(childId) {
+      errorMessage = "This session isn’t listed on this phone yet. Try again in a moment."
+    }
   }
 
   /// Opens a child chat the way `openParentSession()` opens the parent: one

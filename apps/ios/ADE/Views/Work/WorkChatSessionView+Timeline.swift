@@ -495,13 +495,8 @@ extension WorkChatSessionView {
       } else if let pick = card.devicePick {
         // Where iPhone, Android or Mac app work runs in this chat, with Change.
         WorkDevicePickLine(facts: pick, sessionId: session.id, canChange: providerSignInAllowed)
-      } else if card.toolHold != nil {
-        // A person's hold on one of the chat's tools: Take over / Done — hand back.
-        WorkToolHandoffCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
-      } else if card.variant == cloudTierRequestVariant {
-        // An agent's size request: the person answers it here, on the chat's own machine.
-        // A same-machine quick look at another project's chat reads it only, as its sign-in card.
-        WorkCloudTierRequestCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
+      } else if card.toolHold != nil || card.variant == cloudTierRequestVariant {
+        WorkSessionActionCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
       } else if card.variant == "lane_setup", let launchStore = SyncService.shared?.chatLaunchStore {
         // The instant-lane setup record. Rendered from the live launch snapshot
         // while this device holds one, from the card's own rows otherwise.
@@ -1368,6 +1363,7 @@ extension WorkChatSessionView {
         machineName: SyncService.shared?.chatMachineName(sessionId: session.id), errorMessage: errorMessage,
         respond: respondToStrip, agentCardAnswerHandler: agentCardAnswerHandler,
         applePlanRefreshHandler: applePlanRefreshHandler, cardCloseHandler: cardCloseHandler,
+        openChildSession: actions.onOpenChildSession, canAct: providerSignInAllowed,
         subagentName: { timelineSnapshot.pendingInputQueue.subagentByItemId[$0]?.name },
         acceptTargets: bulkAcceptPlan?.displayed ?? [], acceptAll: startAcceptAllPendingInputs,
         dismissQuestion: pendingQuestionDismissHandler,
@@ -1420,7 +1416,7 @@ extension WorkChatSessionView {
         if let card = model.agentCard {
           return TimedOutPendingInput(occurrence: occurrence, itemId: model.id, card: card, prose: model.detail ?? model.description)
         }
-      case .question, .planApproval, .modelSelection:
+      case .question, .planApproval, .modelSelection, .sessionCard:
         continue
       }
     }
@@ -1576,6 +1572,8 @@ struct WorkPendingInputStrip: View {
   let agentCardAnswerHandler: (String) -> AgentAnswer?
   let applePlanRefreshHandler: (String) -> RefreshPlan?
   let cardCloseHandler: (String) -> Close?
+  let openChildSession: (@MainActor (String) -> Void)?
+  let canAct: Bool
   var subagentName: (String) -> String? = { _ in nil }
   var acceptTargets: [WorkBulkAcceptTarget] = []
   var acceptAll: ([WorkBulkAcceptTarget]) -> Void = { _ in }
@@ -1703,6 +1701,38 @@ struct WorkPendingInputStrip: View {
         answerError: errorMessage, onRefreshApplePlan: applePlanRefreshHandler(id),
         onCloseApplePlan: cardCloseHandler(id), linearSignInChatId: sessionId
       )
+    case .sessionCard(_, let title, let card):
+      switch card {
+      case .display(let model):
+        WorkSessionActionCard(card: model, sessionId: sessionId, canAct: canAct && !busy)
+      case .openSession(let childId):
+        HStack {
+          Text(title).font(.subheadline).foregroundStyle(ADEColor.textPrimary)
+          Spacer(minLength: 4)
+          WorkChatLaunchCapsuleButton(title: "Open session", symbol: "terminal", primary: true) {
+            openChildSession?(childId)
+          }
+          .disabled(openChildSession == nil)
+        }
+        .adeKitCard()
+      case .signIn(let launch):
+        VStack(alignment: .leading, spacing: 8) {
+          Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(ADEColor.textPrimary)
+          CloudSignInStepDetail(signIn: launch.signIn, instanceId: launch.instanceId, launchId: launch.launchId) {
+            if let sync = SyncService.shared {
+              await AccountCloudLaunchStore.shared.refresh(launch.launchId, using: sync)
+            }
+          }
+          .id([launch.launchId, launch.signIn.jobId, launch.signIn.signInId])
+          .disabled(!canAct)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .adeKitCard()
+        .adeReplayMasked()
+      case .unavailable:
+        Text("This request couldn’t load. Open it on its computer.")
+          .font(.caption).foregroundStyle(ADEColor.warningText).adeKitCard()
+      }
     case .modelSelection(let model):
       WorkModelSelectionPendingCard(
         request: model, draft: draft, busy: busy, fastModeAllowed: fastModeAllowed,
@@ -1712,6 +1742,24 @@ struct WorkPendingInputStrip: View {
         onConfirm: { selection in _ = await respond(id, .answers(["selection": .string(selection)], nil)) },
         onCancel: { _ = await respond(id, .decline) }
       )
+    }
+  }
+}
+
+/// A display card has its own actions on the session’s computer.
+private struct WorkSessionActionCard: View {
+  let card: WorkAdeCardModel
+  let sessionId: String
+  let canAct: Bool
+
+  var body: some View {
+    if card.toolHold != nil {
+      WorkToolHandoffCard(card: card, sessionId: sessionId, canAct: canAct)
+    } else if card.variant == cloudTierRequestVariant {
+      WorkCloudTierRequestCard(card: card, sessionId: sessionId, canAct: canAct)
+    } else {
+      // Includes WorkSponsoredPickCard and the fallback for newer variants.
+      WorkAdeCardView(card: card)
     }
   }
 }
