@@ -880,6 +880,7 @@ vi.mock("../ai/claudeModelUtils", () => ({
 }));
 
 vi.mock("../ai/providerRuntimeHealth", () => ({
+  resetProviderRuntimeHealth: vi.fn(),
   getProviderRuntimeHealth: vi.fn(() => null),
   reportProviderRuntimeAuthFailure: vi.fn(),
   reportProviderRuntimeFailure: vi.fn(),
@@ -918,6 +919,7 @@ vi.mock("./droidModelsDiscovery", () => ({
 }));
 
 vi.mock("../ai/authDetector", () => ({
+  invalidateCliAuthStatusCache: vi.fn(),
   detectAllAuth: vi.fn(async () => []),
   readCopilotSavedLogins: vi.fn(async () => []),
   // The ACP adapter reads this to resolve a binary and to gate the catalog.
@@ -1970,6 +1972,14 @@ function createMockSessionService() {
         row.lastOutputPreview = preview;
         row.lastActivityAt = new Date().toISOString();
       }
+    }),
+    requestAttention: vi.fn((sessionId: string, message: string, source: string) => {
+      const row = sessions.get(sessionId);
+      if (!row) return false;
+      row.attentionRequestedAt = new Date().toISOString();
+      row.attentionMessage = message;
+      row.attentionSource = source;
+      return true;
     }),
     clearAttentionRequest: vi.fn((sessionId: string, expectedSource?: string, notAfter?: string) => {
       const row = sessions.get(sessionId);

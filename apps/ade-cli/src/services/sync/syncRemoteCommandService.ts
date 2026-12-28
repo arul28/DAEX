@@ -26,7 +26,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withCliCrossMachineMoves, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -57,7 +57,7 @@ import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKep
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import type { AgentChatSetFallbackChainArgs } from "../../../../desktop/src/shared/chatFallbackChain";
 import { isCtoNotesFile } from "../../../../desktop/src/shared/types/cto";
-import { hiddenChatMarker } from "../../../../desktop/src/shared/types/sessions";
+import { hiddenChatMarker, isTrackedAgentCliToolType } from "../../../../desktop/src/shared/types/sessions";
 import { parseGitHubIssueListState } from "../../../../desktop/src/shared/githubIssueList";
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
@@ -1828,9 +1828,28 @@ const COPILOT_PERMISSION_MODE_VALUES = ["plan", "ask", "assisted", "auto-edit", 
 const COPILOT_CONTEXT_TIER_VALUES = ["default", "long_context"] as const;
 const COPILOT_AUTO_TIER_VALUES = COPILOT_AUTO_TIER_INPUT_VALUES;
 
+function parseCrossMachineSourceAndModel(
+  value: Record<string, unknown>,
+  action: string,
+  sessions: SyncRemoteCommandServiceArgs["sessionService"],
+) {
+  const sourceSessionId = requireString(value.sourceSessionId, `${action} requires sourceSessionId.`);
+  const targetModelId = asTrimmedString(value.targetModelId);
+  if (!targetModelId) {
+    // Only a tracked CLI keeps its own model. Use the host row, never a
+    // client-supplied tool type, to allow the empty-model handoff convention.
+    const row = sessions.get(sourceSessionId);
+    if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType) || (value.targetModelId != null && typeof value.targetModelId !== "string")) {
+      throw new Error(`${action} requires targetModelId.`);
+    }
+  }
+  return { sourceSessionId, targetModelId: (targetModelId ?? "") as AgentChatPrepareCrossMachineHandoffArgs["targetModelId"] };
+}
+
 function parseCrossMachineTargetArgs(
   value: Record<string, unknown>,
   action: string,
+  sessions: SyncRemoteCommandServiceArgs["sessionService"],
 ): Omit<AgentChatPrepareCrossMachineHandoffArgs, "handoffId"> {
   const parseNullableString = (key: string): string | null | undefined => {
     if (!(key in value)) return undefined;
@@ -1900,15 +1919,8 @@ function parseCrossMachineTargetArgs(
   const mode = parseHandoffMode(value.mode, action);
   const includeChanges = parseBoolean("includeChanges");
   return {
-    sourceSessionId: requireString(
-      value.sourceSessionId,
-      `${action} requires sourceSessionId.`,
-    ),
+    ...parseCrossMachineSourceAndModel(value, action, sessions),
     ...(mode !== undefined ? { mode } : {}),
-    targetModelId: requireString(
-      value.targetModelId,
-      `${action} requires targetModelId.`,
-    ) as AgentChatPrepareCrossMachineHandoffArgs["targetModelId"],
     ...(continuationPrompt !== undefined ? { continuationPrompt } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(fastMode !== undefined ? { fastMode } : {}),
@@ -1932,9 +1944,10 @@ function parseCrossMachineTargetArgs(
 
 function parsePrepareCrossMachineHandoffArgs(
   value: Record<string, unknown>,
+  sessions: SyncRemoteCommandServiceArgs["sessionService"],
 ): AgentChatPrepareCrossMachineHandoffArgs {
   return {
-    ...parseCrossMachineTargetArgs(value, "chat.prepareCrossMachineHandoff"),
+    ...parseCrossMachineTargetArgs(value, "chat.prepareCrossMachineHandoff", sessions),
     handoffId: requireString(value.handoffId, "chat.prepareCrossMachineHandoff requires handoffId."),
   };
 }
@@ -1942,6 +1955,7 @@ function parsePrepareCrossMachineHandoffArgs(
 /** The brain-owned move: the shared target fields plus where and when. */
 function parseStartCrossMachineHandoffArgs(
   value: Record<string, unknown>,
+  sessions: SyncRemoteCommandServiceArgs["sessionService"],
 ): AgentChatStartCrossMachineHandoffArgs {
   const flag = (key: string): boolean | undefined => {
     if (!(key in value)) return undefined;
@@ -1951,7 +1965,7 @@ function parseStartCrossMachineHandoffArgs(
   const clone = flag("clone");
   const whenTurnEnds = flag("whenTurnEnds");
   return {
-    ...parseCrossMachineTargetArgs(value, "chat.startCrossMachineHandoff"),
+    ...parseCrossMachineTargetArgs(value, "chat.startCrossMachineHandoff", sessions),
     machine: requireString(value.machine, "chat.startCrossMachineHandoff requires machine."),
     ...(clone !== undefined ? { clone } : {}),
     ...(whenTurnEnds !== undefined ? { whenTurnEnds } : {}),
@@ -1960,18 +1974,15 @@ function parseStartCrossMachineHandoffArgs(
 
 function parsePreviewCrossMachineHandoffArgs(
   value: Record<string, unknown>,
+  sessions: SyncRemoteCommandServiceArgs["sessionService"],
 ): AgentChatPreviewCrossMachineHandoffArgs {
   if ("includeChanges" in value && typeof value.includeChanges !== "boolean") {
     throw new Error("chat.previewCrossMachineHandoff includeChanges must be a boolean.");
   }
   const mode = parseHandoffMode(value.mode, "chat.previewCrossMachineHandoff");
   return {
-    sourceSessionId: requireString(value.sourceSessionId, "chat.previewCrossMachineHandoff requires sourceSessionId."),
+    ...parseCrossMachineSourceAndModel(value, "chat.previewCrossMachineHandoff", sessions),
     machine: requireString(value.machine, "chat.previewCrossMachineHandoff requires machine."),
-    targetModelId: requireString(
-      value.targetModelId,
-      "chat.previewCrossMachineHandoff requires targetModelId.",
-    ) as AgentChatPreviewCrossMachineHandoffArgs["targetModelId"],
     ...(mode !== undefined ? { mode } : {}),
     ...(value.includeChanges === true ? { includeChanges: true } : {}),
   };
@@ -2991,7 +3002,10 @@ async function getRemoteWorkSession(
       enriched = projectChatLineage(enriched, chat);
     }
   } else {
-    enriched = { ...enriched, ...await hiddenOwnerMarker(args.agentChatService, enriched, args.logger) };
+    enriched = {
+      ...(withCliCrossMachineMoves(args, [enriched])[0] ?? enriched),
+      ...await hiddenOwnerMarker(args.agentChatService, enriched, args.logger),
+    };
   }
   // A chat row's stored `status: "running"` is not turn liveness. With no
   // summary to project, a row that carries a failure marker is read as resting
@@ -3132,16 +3146,7 @@ async function listRemoteWorkSessions(
   const chatSummaryBySessionId = new Map(
     allChats.filter((chat) => !hiddenSessionIds.has(chat.sessionId)).map((chat) => [chat.sessionId, chat] as const),
   );
-  const withToolUse = (rows: TerminalSessionSummary[]) => args.sessionToolUse?.withToolUse(rows) ?? rows;
-  if (chatSummaryBySessionId.size === 0) {
-    return withToolUse(visibleSessions.map((session) =>
-      isChatToolType(session.toolType) && session.lastTurnFailedAt
-        ? fallbackUnprojectedChatSession(session)
-        : session,
-    ));
-  }
-
-  return withToolUse(visibleSessions.map((session) => {
+  const projected = visibleSessions.map((session) => {
     if (!isChatToolType(session.toolType)) return session;
     const chat = chatSummaryBySessionId.get(session.id);
     if (!chat) {
@@ -3150,7 +3155,9 @@ async function listRemoteWorkSessions(
     // Runtime fields are projected for running rows only; lineage for all chat rows.
     if (session.status !== "running") return projectChatLineage(session, chat);
     return projectChatOntoSession(session, chat);
-  }));
+  });
+  const rows = withCliCrossMachineMoves(args, projected);
+  return args.sessionToolUse?.withToolUse(rows) ?? rows;
 }
 
 function parseSendToSessionArgs(value: Record<string, unknown>): SyncSendToSessionArgs {
@@ -5925,7 +5932,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     ));
   register("chat.prepareCrossMachineHandoff", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").prepareCrossMachineHandoff(
-      parsePrepareCrossMachineHandoffArgs(payload),
+      parsePrepareCrossMachineHandoffArgs(payload, args.sessionService),
     ));
   register("chat.validateCrossMachineSource", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").validateCrossMachineSource(
@@ -5956,11 +5963,11 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // Read-only: asks the destination through this brain's own transport.
   register("chat.previewCrossMachineHandoff", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").previewCrossMachineHandoff(
-      parsePreviewCrossMachineHandoffArgs(payload),
+      parsePreviewCrossMachineHandoffArgs(payload, args.sessionService),
     ));
   register("chat.startCrossMachineHandoff", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").startCrossMachineHandoff({
-      ...parseStartCrossMachineHandoffArgs(payload),
+      ...parseStartCrossMachineHandoffArgs(payload, args.sessionService),
       requestedBy: "user",
     }));
   register("chat.startCrossMachineBatchMove", { viewerAllowed: true, queueable: false }, async (payload) =>

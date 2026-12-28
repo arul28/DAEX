@@ -6270,6 +6270,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Host-stamped `settledSubagentCount` (from compact `work.listSessions` with
   /// `excludeSettledSubagents: true`), preserved across local SQLite round-trips.
   private var sessionSettledSubagentCounts: [String: Int] = [:]
+  /// The host projects a CLI's move onto its Work row. SQLite has no column for it.
+  private var sessionCliMoves: [String: AgentChatCrossMachineHandoffRecord] = [:]
   /// Lightweight projection metadata kept for explicitly retained off-page Work
   /// sessions (never stale row snapshots that could resurrect remote deletes or
   /// overwrite live SQLite edits).
@@ -6277,8 +6279,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     var parentIdentityKey: String?
     var parentBotId: String?
     var settledSubagentCount: Int?
+    var cliMove: AgentChatCrossMachineHandoffRecord?
 
     init(_ row: TerminalSessionSummary) {
+      cliMove = terminalIsAgentCli(row) ? row.crossMachineHandoff : nil
       let trimmedKey = row.parentIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines)
       self.parentIdentityKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
       self.parentBotId = row.parentBotId
@@ -6341,6 +6345,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     var parentIdentityKeys: [String: String]
     var parentBotIds: [String: String]
     var settledSubagentCounts: [String: Int]
+    var cliMoves: [String: AgentChatCrossMachineHandoffRecord]
     var toolUse: [String: SessionToolUseOverlay]
   }
   private var workRowOverlays: WorkRowOverlays {
@@ -6348,6 +6353,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       parentIdentityKeys: sessionParentIdentityKeys,
       parentBotIds: sessionParentBotIds,
       settledSubagentCounts: sessionSettledSubagentCounts,
+      cliMoves: sessionCliMoves,
       toolUse: sessionToolUseOverlay
     )
   }
@@ -15619,6 +15625,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if partialList {
         // Head rows say nothing about the others: add their keys, drop none.
         for session in sessions {
+          if terminalIsAgentCli(session) { sessionCliMoves[session.id] = session.crossMachineHandoff }
           if let botId = session.parentBotId, sessionParentBotIds[session.id] != botId {
             sessionParentBotIds[session.id] = botId
           }
@@ -17160,7 +17167,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     var botIds = Dictionary(sessions.compactMap { session in session.parentBotId.map { (session.id, $0) } }) { _, last in last }
     var nextSettledCounts: [String: Int] = [:]
+    var moves: [String: AgentChatCrossMachineHandoffRecord] = [:]
     for session in sessions {
+      if let move = session.crossMachineHandoff, terminalIsAgentCli(session) { moves[session.id] = move }
       if let count = session.settledSubagentCount, count > 0 {
         nextSettledCounts[session.id] = count
       }
@@ -17168,6 +17177,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // Preserve projection metadata for off-page retained rows without ever
     // overriding a row present in the fresh authoritative head list.
     for (extraId, meta) in workExtraRetainedSessions where !freshIds.contains(extraId) {
+      if let move = meta.cliMove { moves[extraId] = move }
       if next[extraId] == nil, let key = meta.parentIdentityKey {
         next[extraId] = key
       }
@@ -17178,6 +17188,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         nextSettledCounts[extraId] = count
       }
     }
+    sessionCliMoves = moves
     if botIds != sessionParentBotIds { sessionParentBotIds = botIds }
     if nextSettledCounts != sessionSettledSubagentCounts {
       sessionSettledSubagentCounts = nextSettledCounts
@@ -17234,6 +17245,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       next.parentIdentityKey = key
     }
     if next.parentBotId == nil { next.parentBotId = sessionParentBotIds[session.id] }
+    if next.crossMachineHandoff == nil, let move = sessionCliMoves[session.id], terminalIsAgentCli(session) {
+      next.crossMachineHandoff = move
+    }
     if next.settledSubagentCount == nil { next.settledSubagentCount = sessionSettledSubagentCounts[session.id] }
     // The host's tool marks and turn start, the same way (a wire row's own win).
     if let overlay = sessionToolUseOverlay[session.id] {
@@ -17247,6 +17261,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     guard !sessionParentIdentityKeys.isEmpty
       || !sessionParentBotIds.isEmpty
       || !sessionSettledSubagentCounts.isEmpty
+      || !sessionCliMoves.isEmpty
       || !sessionToolUseOverlay.isEmpty
     else { return sessions }
     return sessions.map(applySessionParentIdentityKey(to:))
@@ -17465,6 +17480,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func recordRetainedWorkSessionMeta(id: String, meta: RetainedWorkSessionMeta) {
     workExtraRetainedSessions[id] = meta
+    sessionCliMoves[id] = meta.cliMove
     if let key = meta.parentIdentityKey {
       sessionParentIdentityKeys[id] = key
     }
@@ -17519,6 +17535,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if retainAcrossRefreshes {
         recordRetainedWorkSessionMeta(id: row.id, meta: meta)
       } else {
+        sessionCliMoves[row.id] = meta.cliMove
         if let key = meta.parentIdentityKey { sessionParentIdentityKeys[row.id] = key }
         if let botId = meta.parentBotId { sessionParentBotIds[row.id] = botId }
         if let count = meta.settledSubagentCount, count > 0 { sessionSettledSubagentCounts[row.id] = count }
@@ -17694,6 +17711,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       }
       for row in archived {
         evictWorkExtraRetainedSession(id: row.id)
+        if terminalIsAgentCli(row) { sessionCliMoves[row.id] = row.crossMachineHandoff }
         if let key = row.parentIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
           sessionParentIdentityKeys[row.id] = key
         }
@@ -23576,7 +23594,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func cancelScheduledWork(sessionId: String, scheduleId: String) async throws -> AgentChatCancelScheduledWorkResult {
     let scope = chatCommandScope(for: sessionId)
     let action = chatActionName("chat.cancelScheduledWork", sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     return try await sendDecodableCommand(
       action: action,
       args: ["sessionId": sessionId, "scheduleId": scheduleId],
@@ -34767,6 +34785,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       sessionParentIdentityKeys.removeAll()
       sessionParentBotIds.removeAll()
       sessionSettledSubagentCounts.removeAll()
+      sessionCliMoves.removeAll()
       resetWorkSessionPagingAndRetentionState()
       sessionToolUseOverlay.removeAll()
       sessionToolUseStamps.removeAll()

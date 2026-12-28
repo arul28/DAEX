@@ -4,6 +4,7 @@ import type {
   UsageProviderErrorKind,
   UsageProviderMessage,
   UsageProviderSource,
+  UsageResetCredits,
   UsageSnapshot,
   UsageWindow,
 } from "../../../shared/types";
@@ -12,6 +13,10 @@ export type UsageRefreshReason = "automatic" | "remote" | "user";
 
 export type UsageProviderPollContext = {
   reason: UsageRefreshReason;
+  /** A person pressed Refresh (locally or from Web/iOS), bypassing cached live/unmetered reuse while honoring rate-limit cooldowns. */
+  explicitRefresh?: boolean;
+  /** A disposed tracker releases its interest in a shared native probe. */
+  signal?: AbortSignal;
   /** Last published snapshot, used to retain facts for a preserved account. */
   previousSnapshot?: UsageSnapshot;
   /** Current active, normal or idle cadence for reusing live turn readings. */
@@ -57,6 +62,13 @@ export type FreshUsageProviderPollResult = {
   /** Identity learned while reading quota. The tracker stamps it onto the account row. */
   accountEmail?: string;
   accountPlan?: string;
+};
+
+/** Native account probes carry a login verdict only when the CLI confirmed it. */
+export type NativeUsageReading = FreshUsageProviderPollResult & {
+  login?: "ok" | "signed_out";
+  noPlan?: boolean;
+  resetCredits?: UsageResetCredits;
 };
 
 type PreserveUsageProviderPollResult = {
