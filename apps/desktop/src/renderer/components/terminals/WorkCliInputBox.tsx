@@ -34,6 +34,7 @@ import {
   cliInputQueueSummary,
   enqueueCliInput,
   readCliInputFiles,
+  restoreCliContinueDraft,
   writeCliInputFiles,
   detachCliInputBox,
   steerCliInput,
@@ -195,7 +196,11 @@ export const WorkCliInputBox = memo(function WorkCliInputBox({
   const fileInput = useRef<HTMLInputElement>(null);
   const fileKey = `${pinKey}:${sessionId}`;
   const [files, setFiles] = useState(() => readCliInputFiles(fileKey));
-  useEffect(() => writeCliInputFiles(fileKey, files), [fileKey, files]);
+  useEffect(() => { writeCliInputFiles(fileKey, files); }, [fileKey, files]);
+  useEffect(() => {
+    const restored = restoreCliContinueDraft(sessionId, fileKey);
+    if (restored) setFiles(restored);
+  }, [fileKey, sessionId]);
 
   const attach = async (picked: File[]) => {
     if (!picked.length) return;

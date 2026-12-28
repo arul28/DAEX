@@ -155,6 +155,7 @@ export type RosterAgentChatService = {
 };
 
 export type RosterPtyService = {
+  getSignInNeed?(sessionId: string): { since: string } | null;
   hasLivePty(sessionId: string): boolean;
   /**
    * The live turn of a tracked agent CLI. With an exact source (the CLI's own
@@ -1515,6 +1516,7 @@ async function buildRosterProject(
     // CLI (terminal) sessions never appear in agentChatService; on a booted
     // scope their liveness comes from the PTY table instead.
     const hasLivePty = livePtyService?.hasLivePty(row.id) === true;
+    const signIn = !live && hasLivePty ? livePtyService?.getSignInNeed?.(row.id) : null;
     const cliTurn = !live && hasLivePty ? livePtyService?.getTrackedCliTurn?.(row.id) ?? null : null;
     const exactCliPhase = cliTurn && cliTurn.source !== "heuristic" ? cliTurn.phase : null;
     // A quiet shell at its prompt reads idle here as on this machine's own
@@ -1542,7 +1544,7 @@ async function buildRosterProject(
     const liveTurnRunning = live
       ? live.status === "active" && live.awaitingInput !== true
       : hasLivePty && !plainShellIdle && (exactCliPhase == null || exactCliPhase === "working");
-    const status: SyncRosterChatStatus = row.attention_requested_at
+    const status: SyncRosterChatStatus = signIn || row.attention_requested_at
       ? "awaiting"
       // Settled is checked against a RUNNING row first, exactly as before:
       // background work keeps a settled chat's published status "running".
@@ -1674,8 +1676,8 @@ async function buildRosterProject(
       ...(workGroup ? { workGroup } : {}),
       ...(lead ? { lead } : {}),
       activityStatus,
-      attentionRequestedAt: row.attention_requested_at,
-      attentionMessage: row.attention_message,
+      attentionRequestedAt: row.attention_requested_at ?? signIn?.since ?? null,
+      attentionMessage: signIn ? "Sign in needed" : row.attention_message,
       lastTurnFailedAt: row.last_turn_failed_at,
       exitCode: row.exit_code,
       snoozedUntil: row.snoozed_until,

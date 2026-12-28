@@ -3909,9 +3909,8 @@ describe("createAgentChatService", () => {
         },
         continuationPrompt: "Continue with the destination integration test. token=[REDACTED]",
       });
-      expect(prepared.capsule.linearIssues).toEqual([
-        expect.objectContaining({ identifier: "ADE-123" }),
-      ]);
+      expect(prepared.capsule.linearIssues).toEqual([expect.objectContaining({ identifier: "ADE-123" })]);
+      expect(prepared.capsule.issueLinks?.linear).toMatchObject([{ issue: makeLaneLinearIssue(), role: "worked" }]);
       expect(prepared.capsule.brief.length).toBeLessThanOrEqual(16_000);
       expect(prepared.capsuleFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(prepared.sanitizedSensitiveContext).toBe(true);
@@ -4175,7 +4174,16 @@ describe("createAgentChatService", () => {
           moved: (from: string, to: string) => borrowedComputersMoved.push([from, to]),
         },
       });
+      const link = { id: "link", role: "worked", source: "chat_attach", includeInPr: true, closeOnMerge: false,
+        sessionId: "source-session", laneId: "source-lane", createdAt: "", updatedAt: "" } as const;
+      laneService.attachGitHubIssueToSession = vi.fn();
+      laneService.attachJiraIssueToSession = vi.fn();
       const capsule: AgentChatCrossMachineHandoffCapsule = {
+        issueLinks: {
+          linear: [{ ...link, issue: makeLaneLinearIssue() }],
+          jira: [{ ...link, issue: { id: "J1", title: "Issue", key: "DEV-1" } as never }],
+          github: [{ ...link, issue: { id: "G1", title: "Task", number: 123 } as never }],
+        },
         version: 1,
         handoffId: "handoff-replay-1",
         createdAt: "2026-07-10T12:00:00.000Z",
@@ -4207,6 +4215,11 @@ describe("createAgentChatService", () => {
       expect(second.reusedSession).toBe(true);
       expect(laneService.importBranch).toHaveBeenCalledTimes(1);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
+      expect(laneService.listLinearIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ issue: makeLaneLinearIssue() }]);
+      for (const [attach, id] of [[laneService.attachGitHubIssueToSession, "G1"], [laneService.attachJiraIssueToSession, "J1"]]) {
+        expect(attach).toHaveBeenCalledWith(expect.objectContaining({ chatSessionId: first.session.id, issues: [expect.objectContaining({ id })] }));
+        expect(attach).toHaveBeenCalledTimes(1);
+      }
       // The cloud computers it borrowed are this copy's, also when the machine it left never says so.
       expect(borrowedComputersMoved).toEqual([["source-session", first.session.id]]);
       const expectedAuthorization = `AUTHORIZATION: basic ${Buffer.from(

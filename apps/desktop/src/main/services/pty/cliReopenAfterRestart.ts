@@ -50,6 +50,8 @@ export type CliReopenEntry = {
    * it: the reopened CLI is told why it came back. Older runtimes ignore it.
    */
   awaitingUser?: true;
+  /** The launch has not delivered this prompt. Never serialize argv, env or login data. */
+  signInHold?: { prompt?: string };
   /**
    * What it waited on was the vendor's own screen (a first-run or consent
    * question, a device sign-in, a launch dialog), not a turn's question: it
@@ -146,6 +148,10 @@ function parseEntries(value: unknown): CliReopenEntry[] {
     entries.push({
       sessionId: sessionId.trim(),
       midTurn: record.midTurn === true,
+      ...(record.signInHold && typeof record.signInHold === "object" ? {
+        signInHold: "prompt" in record.signInHold && typeof record.signInHold.prompt === "string"
+          ? { prompt: record.signInHold.prompt } : {},
+      } : {}),
       ...(record.awaitingUser === true ? { awaitingUser: true as const } : {}),
       ...(record.vendorPrompt === true ? { vendorPrompt: true as const } : {}),
       ...(record.neverPrompted === true ? { neverPrompted: true as const } : {}),
@@ -189,6 +195,7 @@ function mergeEntries(lists: Iterable<readonly CliReopenEntry[]>): CliReopenEntr
         : {
           sessionId: entry.sessionId,
           midTurn: entry.midTurn || earlier?.midTurn === true,
+          ...(entry.signInHold || earlier?.signInHold ? { signInHold: entry.signInHold ?? earlier?.signInHold } : {}),
           ...(entry.awaitingUser || earlier?.awaitingUser ? { awaitingUser: true as const } : {}),
           // Only while every list agrees: a prompt or a turn's question in
           // either one is worth the message.
@@ -229,7 +236,7 @@ export function recordCliSessionsToReopen(
   };
   const tmpPath = `${filePath}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(file));
+    fs.writeFileSync(tmpPath, JSON.stringify(file), { mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } catch (error) {
     fs.rmSync(tmpPath, { force: true });
@@ -418,7 +425,7 @@ function ownerKey(ownerPid: number | null, ownerStartedAt: string | null | undef
 function writeJsonAtomic(filePath: string, value: unknown): void {
   const tmpPath = `${filePath}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(value));
+    fs.writeFileSync(tmpPath, JSON.stringify(value), { mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } catch (error) {
     fs.rmSync(tmpPath, { force: true });

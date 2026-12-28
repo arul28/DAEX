@@ -59,7 +59,7 @@ type SessionServiceLike = {
 };
 
 type PtyServiceLike = {
-  create: (args: PtyCreateArgs) => Promise<PtyCreateResult>;
+  create: (args: PtyCreateArgs, internal?: { beforeLaunch?: () => void }) => Promise<PtyCreateResult>;
   enrichSessions: (rows: TerminalSessionSummary[]) => TerminalSessionSummary[];
   dispose?: (args: { ptyId: string; sessionId?: string }) => PtyDisposeResult;
   isSessionOwnedByLivePeerRuntime?: (session: { ownerPid?: number | null; ownerProcessStartedAt?: string | null }) => boolean;
@@ -355,6 +355,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     /** Typed as the new CLI's first prompt (a moved CLI's brief). */
     initialPrompt?: string | null;
     spawnLineage?: PtyCreateArgs["spawnLineage"];
+    beforeLaunch?: () => void;
   }): Promise<void> => {
     const provider = launchProviderOf(args.snapshot);
     if (!provider) throw new Error(`${BRAND.NAME} doesn't know which agent this CLI ran, so it can't start it again.`);
@@ -401,7 +402,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         ...(instanceId ? { instanceId } : {}),
         ...(presetId ? { presetId } : credentialId ? { credentialId } : {}),
       },
-    });
+    }, args.beforeLaunch ? { beforeLaunch: args.beforeLaunch } : undefined);
   };
 
   /**
@@ -413,12 +414,14 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     row: Omit<Parameters<typeof sessionService.create>[0], "ptyId" | "tracked" | "startedAt">;
     provider: string;
     failureEvent: string;
+    beforeLaunch?: () => void;
     fresh: () => Promise<void>;
   }): Promise<{ resumed: true } | { resumed: false; reason: string }> => {
     const now = new Date().toISOString();
     sessionService.create({ ...args.row, ptyId: null, tracked: true, startedAt: now });
     sessionService.end({ sessionId: args.row.sessionId, endedAt: now, exitCode: null, status: "disposed" });
     try {
+      args.beforeLaunch?.();
       await deps.ptyService!.resumeSession!({ sessionId: args.row.sessionId, cols: DEFAULT_COLS, rows: DEFAULT_ROWS });
       return { resumed: true };
     } catch (error) {
@@ -607,6 +610,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     resumeMetadata: TerminalResumeMetadata;
     resumeTargetId: string | null;
     brief: string;
+    beforeLaunch?: () => void;
     goal: string | null;
     /** No `spawnKind`: a child of an older DAEX, which reports nothing. */
     parent: { sessionId: string; spawnKind: TerminalResumeMetadata["spawnKind"] | null } | null;
@@ -634,6 +638,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         title: args.title,
         snapshot,
         initialPrompt: args.brief,
+        beforeLaunch: args.beforeLaunch,
         ...(args.parent ? { spawnLineage: { parentChatSessionId: args.parent.sessionId, spawnKind: args.parent.spawnKind ?? null } } : {}),
       });
     };
@@ -651,6 +656,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
         },
         provider: args.provider,
         failureEvent: "agent_cli.moved_resume_failed",
+        beforeLaunch: args.beforeLaunch,
         fresh,
       });
       return result.resumed

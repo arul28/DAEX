@@ -1,3 +1,5 @@
+import { isTrackedAgentCliToolType } from "../../../../shared/types/sessions";
+import type { ChatTurnStatusSnapshot } from "../../../../shared/chatTurnStatus";
 import { launchModelRequiredMessage } from "../../../../shared/launchModelRule";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -276,6 +278,7 @@ export interface CtoOperatorToolDeps {
   followChats?: CtoFollowChatsDeps | null;
   listChats: (laneId?: string, options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeArchived?: boolean }) => Promise<AgentChatSessionSummary[]>;
   getChatStatus: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
+  getTurnStatus?: (sessionId: string) => Promise<ChatTurnStatusSnapshot | null>;
   eventWaitService?: EventWaitApi;
   /** Durable wait: wake this thread when other chats reach a state. */
   armChatWait?: (args: ArmChatWaitArgs) => Promise<ChatWaiter>;
@@ -1200,15 +1203,17 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   /**
    * True when `sessionId` is a local background helper chat spawned by this
    * scout inside the bots scope (`hasRuntimeProject === false`). Reads
-   * `orchestrationParentSessionId` from `getChatStatus` (managed/persisted chat
-   * summary — native session rows do not store spawn lineage), keeping scouts
+   * the parent from the chat summary or a tracked CLI's session row, keeping scouts
    * in the shared bots scope isolated from one another's chats.
    */
   const isOwnLocalBotHelper = async (sessionId: string): Promise<boolean> => {
     const currentId = deps.currentSessionId?.trim();
     if (deps.hasRuntimeProject !== false || !currentId) return false;
     const summary = await deps.getChatStatus(sessionId);
-    return summary?.orchestrationParentSessionId?.trim() === currentId;
+    if (summary) return summary.orchestrationParentSessionId?.trim() === currentId;
+    const row = deps.sessionService?.get?.(sessionId);
+    if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType)) return false;
+    return (row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId)?.trim() === currentId;
   };
 
   /**
@@ -1988,6 +1993,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             domain: "chat",
             action: "getSessionSummary",
             args: { sessionId },
+          })) ?? asRemoteChat(await runRemote(target, {
+            domain: "chat",
+            action: "getTurnStatus",
+            args: { sessionId },
           }));
           if (!session) return { success: false, error: `Chat not found on ${target.name}: ${sessionId}` };
           return { success: true, ...onMachine(target), session };
@@ -1995,7 +2004,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
-      const session = await deps.getChatStatus(sessionId);
+      const session = await deps.getChatStatus(sessionId) ?? await deps.getTurnStatus?.(sessionId);
       if (!session) return { success: false, error: `Chat not found: ${sessionId}` };
       return { success: true, session, lifecycle: readSessionLifecycle(deps, sessionId) };
     },

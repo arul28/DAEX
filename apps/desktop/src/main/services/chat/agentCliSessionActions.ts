@@ -1,4 +1,5 @@
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { resolveModelDescriptorForProvider, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { randomUUID } from "node:crypto";
 import { cliPromptWithFiles } from "../../../shared/cliPrompt";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
@@ -147,6 +148,14 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     return provider ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)}` : "The CLI";
   };
 
+  const usesCustomRoute = (row: TerminalSessionSummary): boolean => {
+    const launch = row.resumeMetadata?.launch;
+    return Boolean(
+      launch?.presetId?.trim() || launch?.credentialId?.trim() || launch?.routeHomeId?.trim()
+      || row.resumeMetadata?.presetId?.trim()
+    );
+  };
+
   /**
    * The tracked agent CLI row behind `sessionId`, or null when the id is a
    * chat (or unknown) and the chat path should answer. A plain shell, or an
@@ -192,9 +201,9 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const awaitingPrompt = (row: TerminalSessionSummary): boolean => {
     if (!isLive(row)) return false;
     const runtimeState = deps.ptyService?.getRuntimeState?.(row.id, row.status) ?? row.runtimeState;
-    if (runtimeState === "waiting-input") return true;
-    return Boolean(row.attentionRequestedAt)
-      && (row.attentionSource === "cli_prompt" || row.attentionSource === "provider_structured");
+    if (row.signInNeeded || row.attentionSource === "provider_structured" || row.attentionSource === "sign_in") return false;
+    return row.attentionSource === "cli_prompt" ? Boolean(row.attentionRequestedAt)
+      : !row.attentionSource && runtimeState === "waiting-input";
   };
 
   // Files are staged on this machine by the chat upload API. Resolve project
@@ -247,6 +256,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const messageSession = async (
     row: TerminalSessionSummary,
     args: AgentChatMessageSessionArgs,
+    requireImmediate = false,
   ): Promise<AgentChatMessageSessionResult> => {
     const sessionId = row.id;
     assertRunsHere(sessionId, "message");
@@ -257,6 +267,9 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     const text = await promptText(row, args);
     const base = { sessionId, kind, statusBefore, awaitingInputBefore };
     const queue = async (): Promise<AgentChatMessageSessionResult> => {
+      // A blocking automation must observe its own turn, never the one
+      // ahead of it or a queued send that could outlive the run.
+      if (requireImmediate) throw new AdeExpectedError("The CLI is busy or waiting for input. Retry when it is ready.", "user");
       const queued = await deps.armQueuedSend({ sessionId, text, metadata: args.metadata as Record<string, unknown> | null | undefined });
       logger.info("agent_chat.cli_message_queued", { sessionId, waiterId: queued.id });
       return { ...base, routedAction: "steer", delivery: "queued", queued: true, steerId: queued.id };
@@ -403,6 +416,13 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       );
     }
     const model = (typeof args.model === "string" && args.model.trim()) || (typeof args.modelId === "string" && args.modelId.trim()) || undefined;
+    if (model && !usesCustomRoute(row)) {
+      const provider = providerOf(row);
+      const descriptor = provider && resolveModelDescriptorForProvider(model, provider);
+      if (!descriptor || resolveProviderGroupForModel(descriptor) !== provider) {
+        throw new AdeExpectedError(`${providerName(row)} requires a compatible model. Check available models with daex chat models.`, "user");
+      }
+    }
     const fastMode = args.fastMode ?? args.codexFastMode;
     const launch = {
       ...(model ? { model } : {}),
@@ -445,10 +465,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       return { ok: false, reason: "failed", message: `${providerName(row)} CLI sessions do not run on a provider account ${BRAND.NAME} can switch.` };
     }
     const launch = row.resumeMetadata?.launch;
-    if (
-      launch?.presetId?.trim() || launch?.credentialId?.trim() || launch?.routeHomeId?.trim()
-      || row.resumeMetadata?.presetId?.trim()
-    ) {
+    if (usesCustomRoute(row)) {
       return { ok: false, reason: "failed", message: "This CLI session runs on a saved key or custom provider, not an account." };
     }
     if (isBusy(row)) return { ok: false, reason: "busy", message: "Wait for this turn to finish." };

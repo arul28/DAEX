@@ -16558,10 +16558,14 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       steps: [
         // Only the chat's own project can report on it: a miss here goes
         // looking on the account's other machines, like `chat status`.
-        actionArgsListStep("summary", "chat", "getSessionSummary", [target]),
+        actionArgsListStep("summary", "chat", "getTurnStatus", [target]),
         {
           ...actionStep("result", "chat", "armWebhook", { sessionId: target, url, ...(token ? { token } : {}) }),
-          skipWhen: (values) => unwrapActionEnvelope(values.summary) == null,
+          prepare: async (values) => {
+            if (unwrapActionEnvelope(values.summary) == null) {
+              throw new CliUsageError(`Chat session '${target}' was not found.`);
+            }
+          },
         },
       ],
     };
@@ -50854,10 +50858,6 @@ function summarizeExecution(args: {
   }
 
   if (plan.label === "chat notify") {
-    if (unwrapActionEnvelope(values.summary) == null) {
-      chatMissedHere = true;
-      return { result: null };
-    }
     return unwrapActionEnvelope(values.result);
   }
 

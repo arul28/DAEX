@@ -173,6 +173,16 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("routes model and unpin edits to the tracked CLI before the chat updater", async () => {
+    const updateAgentCliSession = vi.fn(async () => ({ id: "cli" }));
+    const updateSession = vi.fn();
+    const { service } = createService({ agentChatService: { updateAgentCliSession, updateSession } });
+    const args = { sessionId: "cli", model: "openai/gpt-5.6-sol", pinned: false };
+    await service.execute(makePayload("chat.updateSession", args));
+    expect(updateAgentCliSession).toHaveBeenCalledWith(args);
+    expect(updateSession).not.toHaveBeenCalled();
+  });
+
   it("attributes CLI typing to the paired phone or browser and ignores origin claims on the wire", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-origin-"));
     const typeIntoAgentCliWhenFree = vi.fn(async () => ({ outcome: "delivered" }));

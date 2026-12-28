@@ -16,6 +16,7 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createSessionService } from "../sessions/sessionService";
 import { cliHookConversationSummary } from "./cliTurnSignals";
+import { readCliLaunchSignIn } from "./cliSignInGate";
 import { createPtyService } from "./ptyService";
 
 // The CLIs' own copies and logins are this machine's; the launch line is not.
@@ -28,7 +29,7 @@ vi.mock("./pinnedProviderCli", async (importOriginal) => ({
 }));
 vi.mock("./cliSignInGate", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./cliSignInGate")>()),
-  readCliLaunchSignIn: async () => "unknown",
+  readCliLaunchSignIn: vi.fn(async () => "unknown"),
 }));
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -187,7 +188,7 @@ afterEach(() => {
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
 describe("a Claude or Codex terminal after /clear", () => {
-  it.each(["claude", "codex"] as const)("reopens the %s conversation the person was last in", async (provider) => {
+  async function terminal(provider: "claude" | "codex", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
@@ -212,13 +213,13 @@ describe("a Claude or Codex terminal after /clear", () => {
         return { dispose: () => { events.off(name, listener); } };
       };
       return {
-        pid: undefined, cols: 80, rows: 24, process: provider, handleFlowControl: false,
+        pid, cols: 80, rows: 24, process: provider, handleFlowControl: false,
         onData: on("data"), onExit: on("exit"),
         write() {}, resize() {}, clear() {}, pause() {}, resume() {},
         kill: () => { events.emit("exit", { exitCode: 0 }); },
       };
     });
-    const service = createPtyService({
+    const makeService = () => createPtyService({
       projectRoot: root,
       transcriptsDir: path.join(root, "transcripts"),
       laneService: { get: () => lane, getLaneBaseAndBranch: () => lane, list: async () => [lane] } as never,
@@ -230,6 +231,68 @@ describe("a Claude or Codex terminal after /clear", () => {
       getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/ade-test/ade") }),
       loadPty: () => ({ spawn }) as never,
     });
+    return { root, sessionService, makeService, spawn };
+  }
+
+  it("restores sign-in attention and the held opening prompt without a Codex thread id", async () => {
+    const { root, sessionService, makeService } = await terminal("codex");
+    const service = makeService();
+    vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out").mockResolvedValueOnce("signed-out");
+    const { sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+      runtimeCliLaunch: { provider: "codex", permissionMode: "default", initialPrompt: "Review the diff" },
+    });
+    expect(sessionService.get(sessionId)).toMatchObject({ attentionSource: "sign_in" });
+    service.disposeAll({ reopenAfterRestart: true });
+    const [plan] = takeCliSessionsToReopen(root, DAY_MS);
+    expect(plan).toEqual({ sessionId, midTurn: false, signInHold: { prompt: "Review the diff" } });
+    expect(takeCliSessionsToReopen(root, DAY_MS)).toEqual([]);
+    const next = makeService();
+    try {
+      await next.resumeSession({ sessionId }, { reopenAfterRestart: true, signInHold: plan!.signInHold });
+      expect(next.getSignInNeed(sessionId)).toMatchObject({ holdsFirstMessage: true });
+      expect((await next.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(true);
+      expect(sessionService.get(sessionId)?.attentionRequestedAt).toBeNull();
+      expect((await next.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
+    } finally {
+      next.disposeAll();
+    }
+  });
+
+  it("marks the exit before waiting for the PID and restores settings on failed resume", async () => {
+    const { sessionService, makeService } = await terminal("codex", DEAD_PID);
+    const service = makeService();
+    const { sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+      runtimeCliLaunch: { provider: "codex", permissionMode: "default" },
+    });
+    const resumeMetadata = { provider: "codex", targetKind: "thread", targetId: "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      launch: { model: "gpt-5.5" } } as const;
+    sessionService.updateMeta({ sessionId, resumeMetadata });
+    const exits: boolean[] = [];
+    service.onExit((event) => exits.push(Boolean(event.relaunching)));
+    const resume = vi.spyOn(service, "resumeSession").mockRejectedValueOnce(new Error("resume failed"));
+    const kill = vi.spyOn(process, "kill").mockReturnValueOnce(true);
+    vi.useFakeTimers();
+    try {
+      const failure = expect(service.restartAgentCli({ sessionId, model: "gpt-5.6-sol" })).rejects.toThrow("resume failed");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(exits).toEqual([true]);
+      expect(resume).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(150);
+      await failure;
+      expect(exits).toEqual([true, false]);
+      expect(sessionService.get(sessionId)?.resumeMetadata?.launch?.model).toBe("gpt-5.5");
+    } finally {
+      kill.mockRestore();
+      vi.useRealTimers();
+      service.disposeAll();
+    }
+  });
+
+  it.each(["claude", "codex"] as const)("reopens the %s conversation the person was last in", async (provider) => {
+    const { sessionService, makeService, spawn } = await terminal(provider);
+    const service = makeService();
     const { ptyId, sessionId } = await service.create({
       laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider,
       runtimeCliLaunch: { provider, permissionMode: "default" },

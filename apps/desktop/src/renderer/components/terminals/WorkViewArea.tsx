@@ -449,28 +449,28 @@ function WorkCliContinuationComposer({
   const appliedRecoveryIdentityRef = useRef<string | null>(null);
   const [resolvedLaunch, setResolvedLaunch] = useState<TerminalResumeLaunchConfig | null>(storedLaunch);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [initial] = useState(() => readCliContinueDraft(session.id));
-  const [draft, setDraft] = useState(initial.text);
-  const [files, setFiles] = useState(initial.attachments);
-  useEffect(() => {
-    writeCliContinueDraft(session.id, { text: draft, attachments: files });
-  }, [draft, files, session.id]);
+  const [{ text: draft, attachments: files }, setContinuation] = useState(() => readCliContinueDraft(session.id));
+  // Only edits replace the queued rows. Mounting or rereading the combined
+  // draft must leave their original send IDs and attachments intact.
+  const edit = useLatestCallback((text: string, attachments = files) => {
+    const next = { text, attachments };
+    writeCliContinueDraft(session.id, next);
+    setContinuation(next);
+  });
   // Texts the running CLI's input box still had waiting when the CLI ended
   // land here, where sending continues the session.
   useEffect(() => {
     const reread = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
       if (detail?.sessionId !== session.id) return;
-      const next = readCliContinueDraft(session.id);
-      setDraft(next.text);
-      setFiles(next.attachments);
+      setContinuation(readCliContinueDraft(session.id));
     };
     window.addEventListener(CLI_CONTINUE_DRAFT_CHANGED_EVENT, reread);
     moveCliInputQueueToContinueDraft(session.id);
     return () => window.removeEventListener(CLI_CONTINUE_DRAFT_CHANGED_EVENT, reread);
   }, [session.id]);
   const { menu, updateDraft, handleMenuKey, closeMenu } = useCliComposerMenu({
-    sessionId: session.id, laneId: session.laneId, provider, pin: stableBinding, draft, setDraft, textareaRef,
+    sessionId: session.id, laneId: session.laneId, provider, pin: stableBinding, draft, setDraft: edit, textareaRef,
   });
   const [sending, setSending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -524,14 +524,15 @@ function WorkCliContinuationComposer({
       if (launchPromptClipboardEnabled) {
         void copyLaunchPromptToClipboard(text);
       }
-      await onContinue(session, text, resolvedLaunch, files);
-      // A successful resume can unmount this composer before its next effect.
+      // The resumed CLI can mount before sendToSession resolves. Take the
+      // submitted rows out of circulation before it can send them again.
       writeCliContinueDraft(session.id, { text: "", attachments: [] });
-      setFiles([]);
+      await onContinue(session, text, resolvedLaunch, files);
+      setContinuation(readCliContinueDraft(session.id));
       sentPromptHistory.record(text);
-      setDraft("");
       closeMenu();
     } catch (err) {
+      writeCliContinueDraft(session.id, { text: draft, attachments: files });
       setSubmitError(plainErrorText(err, `${BRAND.NAME} couldn't send that.`));
     } finally {
       setSending(false);
@@ -554,7 +555,7 @@ function WorkCliContinuationComposer({
           sessionId={session.id}
           pin={stableBinding ?? boundBinding}
           onScreen={onScreen}
-          onPutBack={(text) => setDraft((current) => draftWithPutBack(current, text))}
+          onPutBack={(text) => edit(draftWithPutBack(draft, text))}
         />
       ) : null}
       <ChatComposerShell
@@ -565,7 +566,7 @@ function WorkCliContinuationComposer({
             mode="standard"
             machinePin={stableBinding}
             attachments={files}
-            onRemove={(path) => setFiles((current) => current.filter((file) => file.path !== path))}
+            onRemove={(path) => edit(draft, files.filter((file) => file.path !== path))}
             onFocusPrompt={() => textareaRef.current?.focus()}
           />
         ) : null}

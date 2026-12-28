@@ -35,7 +35,7 @@ import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPort
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
 import type { FileDiff } from "./git";
-import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink } from "./lanes";
+import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink, SessionGitHubIssueLink, SessionJiraIssueLink } from "./lanes";
 import type { LaneJiraIssue } from "./jira";
 import type { AdeRecoveryErrorCode } from "./recovery";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
@@ -6062,6 +6062,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
     fileChanges: string[];
     commands: string[];
     errors: string[];
+  };
+  /** Full session links for destination launches. Older hosts carry only the brief below. */
+  issueLinks?: {
+    linear: SessionLinearIssueLink[];
+    jira: SessionJiraIssueLink[];
+    github: SessionGitHubIssueLink[];
   };
   linearIssues: Array<{
     identifier: string;

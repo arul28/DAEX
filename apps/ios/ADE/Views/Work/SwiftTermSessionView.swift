@@ -576,41 +576,29 @@ final class TerminalSessionController: NSObject, ObservableObject {
   // MARK: - Stream events
 
   private func handleStreamEvent(_ event: TerminalStreamEvent) {
-    guard readyToFeed else {
-      enqueueUntilReady(event)
+    // Only terminal bytes depend on layout. Apply lifecycle events in wire
+    // order so a queued exit cannot outlive a later live snapshot or chunk.
+    if !readyToFeed {
+      switch event {
+      case .hydrate(_, let replacing, _, _, _):
+        if replacing { queuedEvents.removeAll() }
+      case .chunk:
+        break
+      default:
+        applyStreamEvent(event)
+        return
+      }
+      queuedEvents.append(event)
+      if queuedEvents.count > Self.maxQueuedEvents {
+        if case .hydrate(_, true, _, _, _) = queuedEvents[0] {
+          queuedEvents.remove(at: 1)
+        } else {
+          queuedEvents.removeFirst()
+        }
+      }
       return
     }
     applyStreamEvent(event)
-  }
-
-  private func enqueueUntilReady(_ event: TerminalStreamEvent) {
-    if case .hydrate(_, true, _, _, _) = event {
-      queuedEvents.removeAll { pending in
-        if case .exit = pending { return false }
-        return true
-      }
-    }
-    queuedEvents.append(event)
-    guard queuedEvents.count > Self.maxQueuedEvents else { return }
-    var hydrate: TerminalStreamEvent?
-    var exitEvent: TerminalStreamEvent?
-    var rest: [TerminalStreamEvent] = []
-    for pending in queuedEvents {
-      switch pending {
-      case .hydrate(_, true, _, _, _):
-        hydrate = pending
-      case .exit:
-        exitEvent = pending
-      default:
-        rest.append(pending)
-      }
-    }
-    let reserved = (hydrate == nil ? 0 : 1) + (exitEvent == nil ? 0 : 1)
-    let keep = max(0, Self.maxQueuedEvents - reserved)
-    var next = Array(rest.suffix(keep))
-    if let hydrate { next.insert(hydrate, at: 0) }
-    if let exitEvent { next.append(exitEvent) }
-    queuedEvents = next
   }
 
   private func applyStreamEvent(_ event: TerminalStreamEvent) {
@@ -646,6 +634,10 @@ final class TerminalSessionController: NSObject, ObservableObject {
     case .chunk(let text, let endOffset):
       noteHostOffsetCapability(endOffset != nil)
       appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: true)
+    case .live:
+      markStreamLive()
+      if hasExited { hasExited = false }
+      if resumeError != nil { resumeError = nil }
     case .exit:
       cliTurn = nil
       hasExited = true
