@@ -39,7 +39,8 @@ export function preloadGravityRenderer(): void {
   void loadGravityRenderer().catch(() => undefined);
 }
 
-const GravityAd = lazy(() => loadGravityRenderer().then((module) => ({ default: module.GravityAd })));
+const lazyGravityAd = () => lazy(() => loadGravityRenderer().then((module) => ({ default: module.GravityAd })));
+let GravityAd = lazyGravityAd();
 
 /** Gravity's placement type for each ADE format: the renderer only reads it for its own requests. */
 export type SponsoredGravityPlace = "below_response" | "bottom_page";
@@ -50,12 +51,14 @@ type Props = {
   place: SponsoredGravityPlace;
   brand: string;
   onHide: () => void;
+  /** Release the slot locally. A renderer failure is not a person's dismissal. */
+  onRenderFailure: () => void;
   whyContext?: SponsoredWhyContext;
   /** The card as a hide names it: with it, the thumbs up and down show (on hover, or always without a pointer that hovers). */
   feedback?: SponsoredFeedbackTarget;
 };
 
-export function SponsoredGravityCard({ ad, adId, place, brand, onHide, whyContext, feedback }: Props) {
+export function SponsoredGravityCard({ ad, adId, place, brand, onHide, onRenderFailure, whyContext, feedback }: Props) {
   const ref = useRef<HTMLElement | null>(null);
   const theme = useGravityTheme(ref, place);
   const viewedBefore = useMemo(
@@ -103,7 +106,7 @@ export function SponsoredGravityCard({ ad, adId, place, brand, onHide, whyContex
       onClickCapture={onClickCapture}
       onAuxClickCapture={onClickCapture}
     >
-      <GravityAdBoundary>
+      <GravityAdBoundary onRenderFailure={onRenderFailure}>
         <Suspense fallback={null}>
           <GravityAdOnce ad={data} adId={adId} place={place} impUrl={ad.impUrl} viewedBefore={viewedBefore} />
           {/* Mount controls with the creative so a pending renderer leaves no floating hide button. */}
@@ -167,11 +170,8 @@ function SponsoredFeedbackButtons({ target, onThumbsDown }: {
   );
 }
 
-/**
- * A renderer that fails to load (a stale chunk on the web) or to draw leaves
- * only an empty card's place, never a broken chat page.
- */
-class GravityAdBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+/** A failed renderer gives the placement back without taking down the chat. */
+class GravityAdBoundary extends Component<{ children: ReactNode; onRenderFailure: () => void }, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError(): { failed: boolean } {
@@ -179,6 +179,10 @@ class GravityAdBoundary extends Component<{ children: ReactNode }, { failed: boo
   }
 
   componentDidCatch(error: unknown): void {
+    // React.lazy remembers a rejected import even after the loader drops it.
+    // The next card should be able to try the module again.
+    if (!gravityRenderer) GravityAd = lazyGravityAd();
+    this.props.onRenderFailure();
     captureError(error, { fingerprint: ["cloud", "sponsored_gravity_renderer"], handled: true });
   }
 

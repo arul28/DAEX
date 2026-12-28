@@ -862,7 +862,11 @@ function SponsoredReplySlotOn({
   // Only while its turn runs: the turn's end leaves the place to the reply's own card.
   const timedShows = timedAd !== null && turnActive && dock !== null && visible && timedHideKey !== null && !hiddenSponsoredKeys.has(timedHideKey);
 
-  const adShown = ad !== null && ad.key === turnKey && ad.format === shownFormat;
+  // Send and reply-end can return the same creative. Leave a failed one
+  // out of placement decisions even when the reply rehydrates it from cache.
+  const [failedReply, setFailedReply] = useState<{ key: string; id: string } | null>(null);
+  const renderable = ad !== null && (ad.key !== failedReply?.key || ad.ad.id !== failedReply.id);
+  const adShown = renderable && ad.key === turnKey && ad.format === shownFormat;
   const told = pricingV3
     ? adsNotice !== null && (!noticeDelivers || (turnKey !== null && turnKey === noticeDeliveryTurn()))
     : startsOn && consent === null;
@@ -991,7 +995,7 @@ function SponsoredReplySlotOn({
       && turnActive
       && target
       && visible
-      && ad
+      && renderable
       && ad.format === "above_prompt"
       && (ad.key === activeSentKey || ad.key === lastTurnKey)
       && !hiddenSponsoredKeys.has(ad.key)
@@ -1081,7 +1085,9 @@ function SponsoredReplySlotOn({
       card = <SponsoredInlineLine key={ad.ad.id} ad={ad.ad} test={test} onHide={hide} whyContext={replyWhy} />;
     } else if (gravityAd && isGravityUrl(gravityAd.clickUrl)) {
       // Gravity's own renderer and design, in the card's place.
-      card = <SponsoredGravityCard key={ad.ad.id} adId={ad.ad.id} ad={gravityAd} place={GRAVITY_PLACE[ad.format]} brand={ad.ad.brand} onHide={hide} whyContext={replyWhy} feedback={{ chatId: sessionId, turnId: ad.turnId }} />;
+      card = <SponsoredGravityCard key={ad.ad.id} adId={ad.ad.id} ad={gravityAd} place={GRAVITY_PLACE[ad.format]} brand={ad.ad.brand}
+        onRenderFailure={() => setFailedReply({ key: ad.key, id: ad.ad.id })}
+        onHide={hide} whyContext={replyWhy} feedback={{ chatId: sessionId, turnId: ad.turnId }} />;
     } else if (ad.format === "above_prompt") {
       // Docked native card above the composer.
       card = <SponsoredDockCard key={ad.ad.id} ad={ad.ad} test={test} onHide={hide} whyContext={replyWhy} />;
@@ -1092,7 +1098,9 @@ function SponsoredReplySlotOn({
     const timedGravity = timedAd.ad.gravity;
     card = createPortal(
       timedGravity && isGravityUrl(timedGravity.clickUrl)
-        ? <SponsoredGravityCard key={timedAd.ad.id} adId={timedAd.ad.id} ad={timedGravity} place="bottom_page" brand={timedAd.ad.brand} onHide={hideTimed} whyContext={timedWhy} feedback={{ chatId: sessionId, turnId: timedAd.key }} />
+        ? <SponsoredGravityCard key={timedAd.ad.id} adId={timedAd.ad.id} ad={timedGravity} place="bottom_page" brand={timedAd.ad.brand}
+            onRenderFailure={() => setTimedAd((current) => current === timedAd ? null : current)}
+            onHide={hideTimed} whyContext={timedWhy} feedback={{ chatId: sessionId, turnId: timedAd.key }} />
         : <SponsoredDockCard key={timedAd.ad.id} ad={timedAd.ad} test={test} onHide={hideTimed} whyContext={timedWhy} />,
       dock,
     );

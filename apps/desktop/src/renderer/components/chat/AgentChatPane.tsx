@@ -22095,7 +22095,13 @@ function AgentChatPaneContent({
     const launching = launchRoutesSends && chatLaunch && selectedSessionId && selectedSessionId === chatLaunch.sessionId;
     const currentModel = selectedSessionModelRef.current.modelId;
     const targetModel = selectedSessionId && turnActiveBySession[selectedSessionId] ? currentModel : modelId;
-    const onFreeModelAtSend = isAdeFreeModelId((launching && chatLaunch.modelId) || targetModel || modelId || currentModel);
+    // While the previous send settles, this message can either steer the
+    // session or start a turn with the pending pick. Check both before queuing.
+    const onFreeModelAtSend = launching && chatLaunch.modelId
+      ? isAdeFreeModelId(chatLaunch.modelId)
+      : goingOut
+        ? isAdeFreeModelId(currentModel) || isAdeFreeModelId(modelId)
+        : isAdeFreeModelId(targetModel || modelId || currentModel);
     if (onFreeModelAtSend && !draft.trim() && !sideCommandCarriesContext
       && !(selectedSessionId && threadCommentsSessionIdRef.current === selectedSessionId && threadCommentsIntendedForSend(selectedSessionId).length)) return;
     if (selectedSessionId && onFreeModelAtSend && !(await confirmDraftConsent())) return;
