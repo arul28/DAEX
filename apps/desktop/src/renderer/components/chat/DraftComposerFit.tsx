@@ -57,7 +57,9 @@ export function DraftComposerFit({ active, className, children }: {
     const frame = frameRef.current;
     const observer = observerRef.current;
     if (!frame || !observer) return;
-    const targets = [frame, ...essentialRows(frame)];
+    // The logo too: a scene picture hides it with no commit here.
+    const mark = frame.querySelector(".ade-draft-wordmark");
+    const targets = [frame, ...(mark ? [mark] : []), ...essentialRows(frame)];
     const observed = observedRef.current;
     if (targets.length === observed.length && targets.every((target, index) => target === observed[index])) return;
     observer.disconnect();

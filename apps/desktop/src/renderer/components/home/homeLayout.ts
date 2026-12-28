@@ -3,7 +3,7 @@ import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
 import { mergeAttachments, type AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
-import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
+import { homePromptOnItsWay, subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
 import { showToast } from "../app/toast/toastStore";
 import { onAccountScope } from "../../state/accountScopedStorage";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -829,11 +829,13 @@ subscribeHomePromptHandoffExpired((handoff) => {
 // A sign-out or another account drops the kept draft and its file bytes. The
 // first account read after the reload (from unknown, or from signed out) keeps
 // it for that account to take back.
-onAccountScope((_next, previous) => {
+onAccountScope((next, previous) => {
   if (previous) {
     dropHomeComposerDraftForRedirect();
     dropHomeComposerDraftForReload();
     useHomeComposerDraftStore.getState().requestModel(null);
+    // Home may not be on screen to do it: a page that hides after the sign-out must not keep the draft again.
+    useHomeComposerDraftStore.getState().syncOwner(next ?? null);
   }
 });
 
@@ -846,12 +848,22 @@ export function dropHomeComposerDraftForRedirect(): void {
   }
 }
 
+function nothingToKeep(state: Pick<HomeComposerDraftStore, "draft" | "attachments" | "requestedModelId">): boolean {
+  return !state.draft.trim() && state.attachments.length === 0 && !state.requestedModelId;
+}
+
+/** The Home draft as it is kept, or null when there is nothing to keep or no account to keep it for. */
+function homeDraftToKeep(): RedirectDraft | null {
+  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine } = useHomeComposerDraftStore.getState();
+  if (!ownerUserId || nothingToKeep({ draft, attachments, requestedModelId })) return null;
+  return { userId: ownerUserId, draft, attachments, held: [], machines: machinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), at: Date.now() };
+}
+
 /** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
 export function keepHomeComposerDraftForRedirect(): void {
-  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine } = useHomeComposerDraftStore.getState();
-  if (!ownerUserId || (!draft.trim() && attachments.length === 0 && !requestedModelId)) return;
-  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], machines: machinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), at: Date.now() };
-  const held = heldAttachmentsToCarry(attachments.map((attachment) => attachment.path), REDIRECT_HELD_MAX_CHARS);
+  const kept = homeDraftToKeep();
+  if (!kept) return;
+  const held = heldAttachmentsToCarry(kept.attachments.map((attachment) => attachment.path), REDIRECT_HELD_MAX_CHARS);
   try {
     window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify({ ...kept, held }));
     return;
@@ -885,14 +897,19 @@ function dropHomeComposerDraftForReload(): void {
 
 /** Held files keep their own stored copy, so only their paths go here. */
 function keepHomeComposerDraftForReload(): void {
-  const { ownerUserId, draft, attachments } = useHomeComposerDraftStore.getState();
+  // A prompt on its way to its chat is kept by the handoff. A second copy here would come back after it was sent.
+  if (homePromptOnItsWay()) {
+    dropHomeComposerDraftForReload();
+    return;
+  }
+  const kept = homeDraftToKeep();
   // Before the account is known the last copy still waits to be taken.
-  if (!ownerUserId || (!draft.trim() && attachments.length === 0)) return;
-  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], machines: machinesOf(attachments), at: Date.now() };
+  if (!kept) return;
   try {
     window.sessionStorage.setItem(RELOAD_DRAFT_KEY, JSON.stringify(kept));
   } catch {
-    // No session storage: the draft can't outlive the page.
+    // No room for it: an older copy must not come back in its place.
+    dropHomeComposerDraftForReload();
   }
 }
 
@@ -903,7 +920,6 @@ if (isWebClientMode()) {
   });
   // A sent or cleared draft never comes back.
   useHomeComposerDraftStore.subscribe((state, previous) => {
-    const empty = !state.draft.trim() && state.attachments.length === 0;
-    if (empty && (previous.draft.trim() || previous.attachments.length > 0)) dropHomeComposerDraftForReload();
+    if (nothingToKeep(state) && !nothingToKeep(previous)) dropHomeComposerDraftForReload();
   });
 }

@@ -3,7 +3,7 @@ import { HELD_ATTACHMENT_PATH_PREFIX, heldAttachmentGoneMessage } from "../../..
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
-import { onAccountScope, whenAccountScopeKnown } from "../../state/accountScopedStorage";
+import { accountScope, onAccountScope, whenAccountScopeKnown } from "../../state/accountScopedStorage";
 
 /**
  * Files attached to a chat while its ADE Cloud computer rests, kept on this
@@ -200,6 +200,8 @@ async function deleteStored(db: IDBDatabase, paths: readonly string[]): Promise<
 }
 
 function storeHeldCopy(path: string, entry: HeldAttachment): void {
+  // No account to name yet: stored when it is known (`onAccountScope` below).
+  if (isWebClientMode() && accountScope() === undefined) return;
   void openStoredCopy().then(async (db) => {
     if (!db) return;
     const access = await storedCopyAccess();
@@ -306,11 +308,19 @@ registerAccountOwnedCache("heldChatAttachments", () => {
   }).catch((error) => warnStoredCopy("clear on account change", error));
 });
 
-// A browser whose last account signed out with no tab open still has its files:
+// The first account DAEX Web knows. Files held before it are stored now. A
+// browser whose last account signed out with no tab open still has its files:
 // opening the store drops them (`pruneStoredCopy`).
 onAccountScope((_next, previous) => {
-  if (previous === undefined && isWebClientMode()) void openStoredCopy();
+  if (previous !== undefined || !isWebClientMode()) return;
+  void openStoredCopy();
+  for (const [path, entry] of held) storeHeldCopy(path, entry);
 });
+
+/** Whether a held file with no bytes here may still be read later: the account that owns it is not known yet. */
+export function heldAttachmentMayComeBack(): boolean {
+  return isWebClientMode() && storedCopyAvailable() && accountScope() === undefined;
+}
 
 function newId(): string {
   const random = globalThis.crypto?.randomUUID?.();

@@ -1071,6 +1071,10 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   align-items: center;
   justify-content: center;
 }
+/* No room for the logo above the prompt box and its toolbar. */
+@container welcome (max-height: 420px) {
+  .ade-home-chat-wordmark { display: none; }
+}
 
 .ade-home-chat-greeting {
   margin: 0;

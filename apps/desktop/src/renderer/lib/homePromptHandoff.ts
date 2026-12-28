@@ -355,6 +355,13 @@ export function clearHomeSendCover(id: string): void {
   if (sendCover?.handoff.id === id) setHomeSendCover(null);
 }
 
+/** Whether a sent prompt has not reached its chat yet, in this window or in the copy a reload left. */
+export function homePromptOnItsWay(): boolean {
+  if (sendCover && sendCover.phase !== "submitted") return true;
+  const waiting = peekHomePromptHandoff();
+  return waiting !== null && !waiting.action;
+}
+
 export function peekHomePromptHandoff(): HomePromptHandoff | null {
   pruneExpired();
   return pendingHandoff;

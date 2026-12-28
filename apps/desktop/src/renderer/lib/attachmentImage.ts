@@ -2,7 +2,7 @@ import { registerChatCacheCompactor } from "./chatCacheCompaction";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import { useAppStore } from "../state/appStore";
 import { effectiveRuntimeBinding } from "./chatMachineRouting";
-import { heldAttachmentImageDataUrl, isHeldAttachmentPath } from "../components/chat/heldChatAttachments";
+import { heldAttachmentImageDataUrl, heldAttachmentMayComeBack, isHeldAttachmentPath } from "../components/chat/heldChatAttachments";
 import { draftAttachmentSource } from "../components/chat/draftAttachmentSources";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../shared/types/chat";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
@@ -194,7 +194,8 @@ const FINAL_FILE_ANSWER = /Path does not exist|not an image|not a file|or smalle
 
 /** Whether a failed image read would only fail again: the answer was about the file, not the way to it. */
 export function isFinalImageReadError(path: string, error: unknown): boolean {
-  return isHeldAttachmentPath(path) || FINAL_FILE_ANSWER.test(errorText(error));
+  if (isHeldAttachmentPath(path)) return !heldAttachmentMayComeBack();
+  return FINAL_FILE_ANSWER.test(errorText(error));
 }
 
 function errorText(error: unknown): string {
