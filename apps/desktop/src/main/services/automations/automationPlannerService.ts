@@ -38,7 +38,10 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
-import { getModelById } from "../../../shared/modelRegistry";
+import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { usesClaudeCode } from "../../../shared/unattendedModel";
+import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
+import { resolveAutomationModelRoute } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -55,7 +58,6 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createLaneService } from "../lanes/laneService";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { getErrorMessage, quoteIfNeeded, resolvePathWithinRoot, terminateChildProcessTree } from "../shared/utils";
 import { normalizeWebhookTriggerConfig } from "../../../shared/automationWebhooks";
 import { customNotificationProblem } from "../../../shared/types/attention";
@@ -648,13 +650,12 @@ async function runClaudeHeadless(args: {
   const claudeExecutable = (await requirePinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable())).path;
   const commandPreview = [quoteIfNeeded(claudeExecutable), ...cliArgs.map(quoteIfNeeded)].join(" ");
 
-  // No account named: on a cloud computer, the "New chats" Claude pass.
-  const env = withClaudePassEnv({
+  const env = {
     ...userProcessEnv(),
     ...providerSelfUpdateEnv("claude"),
     NO_COLOR: "1",
     TERM: "dumb"
-  });
+  };
   const invocation = resolveCliSpawnInvocation(claudeExecutable, cliArgs, env);
   const PLANNER_HEADLESS_TIMEOUT_MS = 10 * 60_000;
   const child = spawn(invocation.command, invocation.args, {
@@ -1145,6 +1146,33 @@ function normalizeDraft(args: {
       level: "error",
       path: "execution.builtIn.actions",
       message: "Built-in automations require at least one task.",
+    });
+  }
+
+  // Reject before saving, including agent steps that inherit the rule's model.
+  // A bound session keeps its own login. The executing computer checks again
+  // at turn start because its credentials can differ or change after save.
+  const checkModel = (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null) => {
+    if (!config?.modelId) return;
+    try {
+      const route = resolveAutomationModelRoute(config);
+      if (route ? resolveProviderGroupForModel(route.descriptor) !== "claude" : !usesClaudeCode(config.modelId)) return;
+      const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
+      const message = unattendedClaudeRefusal("claude", { ...process.env, ...route?.env }, root);
+      if (message) issues.push({ level: "error", path, message });
+    } catch (error) {
+      issues.push({ level: "error", path, message: getErrorMessage(error) });
+    }
+  };
+  if (execution.kind === "agent-session") {
+    if (!execution.session?.chatSessionId) checkModel(args.draft.modelConfig, "modelConfig.modelId");
+  } else {
+    normalizedActions.forEach((action, index) => {
+      if (action.type === "agent-session") {
+        checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
+      } else if (action.type === "handoff" && action.targetModelId && (action.handoffMode !== "fork" || action.promptTemplate)) {
+        checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
+      }
     });
   }
 

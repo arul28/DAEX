@@ -100,6 +100,7 @@ Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `s
 - One computer holds one lane, so on a cloud computer plain `daex lanes create` is refused. Name another place with `--machine`: the person's own computers first.
 - Right after a new cloud lane starts, old-history commands (`git blame`, `git log -p`, diffs of old commits) can be slow for the first minutes while its history downloads in the background.
 - A Linear issue: pass the whole issue with `--linear-issue-json`; the new lane is bound to it there. A bare issue id is refused.
+- Standalone unattended automations and always-on Scouts cannot use a Claude consumer subscription. Choose an Anthropic API key, Bedrock, Vertex AI, a custom provider or another provider.
 - The CTO: `createLane` or `spawnChat` with `machine: "cloud"` (and `size`). An automation: "Run on DAEX Cloud" in the rule; each run counts as an agent.
 
 ## 3. Follow, retry, cancel
@@ -243,7 +244,7 @@ cards, they are watching).
 - Delete a computer you didn't make without the person's yes on its card (or any computer over DAEX MCP without their yes on the native approval card).
 - Change a size (`daex cloud resize <machine>`) yourself (growing the disk with `--free` is yours to do). Ask instead: `daex cloud resize --request --size large --reason "<why>"` (or `--type standard|full --memory <GB>`) puts a card in your chat, and the person confirms it. Don't wait in a loop: DAEX tells you in the chat when they keep the size, and when the change is done or stopped. Ask once per need: a repeat adds no second card, and after a no you get that no again until the person writes in the chat.
 - Wake computers to look at them: the status already knows.
-- Sign a provider in for the person, or save a sign-in. For AI providers the person does it once in DAEX (`ade://settings/integrations.ade-cloud-sign-ins`); for GitHub (DAEX for GitHub App, `gh` CLI, or a personal access token), point them to Settings › Integrations › GitHub (`ade://settings/integrations.github`).
+- Sign a provider in for the person, or save a sign-in. For Claude Code the person signs in separately on each computer, including after a move. For providers with saved sign-ins, point them to DAEX (`daex://settings/integrations.ade-cloud-sign-ins`); for GitHub (DAEX for GitHub App, `gh` CLI, or a personal access token), point them to Settings › Integrations › GitHub (`daex://settings/integrations.github`).
 - Print, ask for or pass on a key or token.
 
 ## What you manage
@@ -295,22 +296,16 @@ Cloud computers update themselves when idle or asleep, never while work runs.
 `daex cloud status` shows each one's `update` (image, channel, target, state).
 Use `daex cloud update <machine>` only to update now or to retry a failed one.
 
-Android needs a full computer. Start the lane at that size: `daex chat create
---machine cloud --size large ...` (`xlarge` for a big build). Your chat needs
-Android but runs on a standard computer (`daex android start` says so): use an
-emulator on an own computer that fits (`daex devices --text`). None fits: tell the
-person, commit and push the lane's branch, then start a lane on a full computer
-on that branch: `daex lanes create --machine cloud --size large --existing-branch
-<branch> --name "<name>"`. Then start a chat there: `daex chat create --machine
-<its computer> --lane <its lane id> --provider <p> --model <id> --prompt "<the
-task, and what is done>"`, and end your turn. Over DAEX MCP, pass the cloud
-computer's name as `machine` on `chat_start` (with `lane`), or make the lane
-with `lanes_create` (`machine: "cloud"`, `size: "large"`) and start the chat
-there. The old computer stays; offer to delete it from
-the new chat.
+Android needs a Full computer. Start a new lane at that size with `daex chat create
+--machine cloud --size large ...` (`xlarge` for a big build). On Standard, use a
+suitable emulator on an own computer (`daex devices --text`) or ask the person
+to approve a move in place with `daex cloud resize --request --type full --memory <GB> --reason "Android needs an emulator on a Full computer"`.
+Choose enough memory for the build. The card shows the cost.
 
 A Windows VM can test a Windows build when the person has no Windows machine
-online. It also needs a full computer (KVM and Docker are there). Offer it when
+online. Windows VMs and Docker need a Full computer. On Standard, request the
+move with `daex cloud resize --request --type full --memory <GB> --reason "..."`
+and explain why the task needs KVM or Docker. Offer a Windows VM when
 it would help, with nothing to buy: it runs Microsoft's free 90-day trial of
 Windows (its terms are the person's responsibility). Start one only after the
 person says yes, because it takes about 25 minutes, up to 21 GB of disk and

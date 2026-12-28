@@ -5705,6 +5705,11 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(body.carriedOn).toEqual(carriedOn);
   });
 
+  it("rejects retired Claude sign-ins before contacting the vault", async () => {
+    seedAccount(harness, OWNER);
+    expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/claude", {})).status).toBe(410);
+  });
+
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {
     seedAccount(harness, OWNER);
     let stored: Row | null = null;

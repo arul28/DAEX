@@ -101,7 +101,6 @@ export const ProviderSignInStrip = memo(function ProviderSignInStrip({
   provider,
   machineName,
   runsHere,
-  adeCloudPass = false,
   onSignIn,
   onUseFreeModel,
   secondaryAction,
@@ -115,8 +114,6 @@ export const ProviderSignInStrip = memo(function ProviderSignInStrip({
   secondaryAction?: { label: string; onClick: () => void; disabled?: boolean };
   /** The chat runs on the computer in front of the person. */
   runsHere: boolean;
-  /** Claude on ADE Cloud: what it needs there is a pass, not a sign-in. */
-  adeCloudPass?: boolean;
   onSignIn: () => void;
   /**
    * Shown only to a brand-new person (nothing signed in, never was): switch
@@ -124,19 +121,18 @@ export const ProviderSignInStrip = memo(function ProviderSignInStrip({
    */
   onUseFreeModel?: () => void;
 }) {
-  // A pass is Claude's own (the account's plan), not Claude Code's sign-in.
-  const label = adeCloudPass ? "Claude" : providerSignInSpec(provider)?.label ?? provider;
+  const label = providerSignInSpec(provider)?.label ?? provider;
   const where = runsHere || machineName === THIS_MACHINE_NAME ? "this computer" : machineName;
   return (
     <ComposerStrip
       accent={providerColor(provider)}
       logo={<ProviderLogo family={provider} size={13} />}
       long={{
-        lead: adeCloudPass ? `${label} needs a pass on ` : `${label} isn't signed in on `,
+        lead: `${label} isn't signed in on `,
         strong: where,
         end: ".",
       }}
-      short={adeCloudPass ? `${label}: needs a pass` : `${label}: not signed in`}
+      short={`${label}: not signed in`}
       testId="provider-sign-in-strip"
       dataAttributes={{ "data-provider": provider }}
     >

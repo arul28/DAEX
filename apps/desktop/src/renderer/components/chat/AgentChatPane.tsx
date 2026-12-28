@@ -26391,7 +26391,6 @@ function AgentChatPaneContent({
   const signInMachineName = selectedSessionId ? chatMachineName : draftMachineDisplayName;
   const signInRunsHere = !isWebClientMode()
     && machineIdForBinding(activeComposerRuntimeBinding ?? projectBinding ?? null) === THIS_MACHINE_ID;
-  const composerCloudInstanceId = useAdeCloudInstanceIdForBinding(activeComposerRuntimeBinding);
   const handleProviderSignedIn = useCallback(() => {
     const need = providerSignInShown;
     if (!need) return;
@@ -26718,7 +26717,6 @@ function AgentChatPaneContent({
               provider={scopeSignInProvider}
               machineName={chatScope?.machineName ?? THIS_MACHINE_NAME}
               runsHere={false}
-              adeCloudPass={scopeSignInProvider === "claude" && !isWebClientMode() && scopedCloudInstanceId != null}
               onSignIn={() => openScopeSignIn?.(scopeSignInProvider)}
             />
           ) : null}
@@ -26728,7 +26726,6 @@ function AgentChatPaneContent({
               provider={adeCloudSignInNeed.provider}
               machineName={BRAND.CLOUD_NAME}
               runsHere={false}
-              adeCloudPass={adeCloudSignInNeed.kind === "claude-pass"}
               onSignIn={openAdeCloudSignIn}
             />
           ) : null}
@@ -26747,7 +26744,6 @@ function AgentChatPaneContent({
             provider={providerSignInShown.provider}
             machineName={signInMachineName}
             runsHere={signInRunsHere}
-            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
             onSignIn={() => setSignInCardKey(providerSignInShown.key)}
             {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
           />
@@ -26786,7 +26782,6 @@ function AgentChatPaneContent({
     chatComputerConnected,
     chatScope,
     cloudTurnCutShort,
-    composerCloudInstanceId,
     composerRuntimePin,
     continueSwitchInNewThread,
     handleProviderSignedIn,
@@ -26799,7 +26794,6 @@ function AgentChatPaneContent({
     returnFocusToComposer,
     openScopeSignIn,
     scopeSignInProvider,
-    scopedCloudInstanceId,
     selectedSession?.instanceId,
     shownComputerChange,
     signInAccountEmail,

@@ -14,7 +14,7 @@
  *    `unreachable` entry with the route decision's reason (the wizard lists
  *    those greyed under the source, instead of silently dropping them); only a
  *    source that supplies nothing at all is absent.
- * 3. Every Claude and Codex account on this machine, in every other harness
+ * 3. Each eligible subscription on this machine, in every other harness
  *    that takes an endpoint. ADE's proxy runs it on that account's own login,
  *    lent to it (`ade-cli/src/services/proxy/borrowedLogins.ts`), so there is
  *    no second sign-in.
@@ -26,6 +26,7 @@ import {
   HARNESS_PRESET_BODIES,
   harnessAccountProviderLabel,
   harnessBodyLabel,
+  isHarnessPresetSubscriptionProvider,
   presetSourceSummary,
   type HarnessPresetAccountProvider,
   type HarnessPresetBody,
@@ -225,7 +226,10 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
   // its own harness.
   for (const routeSource of inputs.catalog?.sources ?? []) {
     if (routeSource.source.kind === "account") continue;
-    if (routeSource.source.kind === "subscription" && routeSource.source.provider === harness) continue;
+    if (routeSource.source.kind === "subscription") {
+      const { provider } = routeSource.source;
+      if (provider === harness || !isHarnessPresetSubscriptionProvider(provider)) continue;
+    }
     const models: ReachableModel[] = [];
     const unreachable: UnreachableModel[] = [];
     for (const model of routeSource.models) {
@@ -263,10 +267,10 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
     });
   }
 
-  // 3 — every other provider's accounts, on their own lent login.
+  // 3 — only accounts that the subscription proxy can use.
   if (harnessAcceptsRoutes(harness)) {
     for (const account of inputs.accounts) {
-      if (account.provider === harness) continue;
+      if (account.provider === harness || !isHarnessPresetSubscriptionProvider(account.provider)) continue;
       const source: HarnessPresetSource = { kind: "account", provider: account.provider, instanceId: account.instanceId };
       const key = `account:${account.instanceId}`;
       const models = inputs.nativeModels[account.provider].map((model) =>

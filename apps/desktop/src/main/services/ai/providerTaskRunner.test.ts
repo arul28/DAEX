@@ -468,6 +468,26 @@ describe("runProviderTask", () => {
     }
   });
 
+  it("lets naming fall back without launching Claude on a signed-out Cloud computer", async () => {
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcdefghij");
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "abcdefghij");
+    try {
+      await expect(runProviderTask({
+        cwd: process.cwd(),
+        descriptor: { family: "anthropic", isCliWrapped: true, providerModelId: "claude-haiku-5-5" } as any,
+        auth: [{ type: "cli-subscription", cli: "claude", path: "/tools/claude", verified: true, authenticated: false }],
+        accountEnv: { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "", CLAUDE_CODE_OAUTH_TOKEN: "", CLAUDE_CODE_USE_BEDROCK: "", CLAUDE_CODE_USE_VERTEX: "" },
+        prompt: "Name this lane.",
+        feature: "unit-test",
+        backgroundUtility: true,
+        projectConfig: {} as any,
+      })).rejects.toThrow(/not logged in/);
+      expect(spawnMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([
     { label: "a background utility call", backgroundUtility: true },
     { label: "an ordinary read-only call", backgroundUtility: false },

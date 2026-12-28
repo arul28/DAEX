@@ -161,6 +161,7 @@ function buildKeySourceEnv(args: {
       const env: Record<string, string> = {
         CLAUDE_CONFIG_DIR: configHome,
         ANTHROPIC_AUTH_TOKEN: key,
+        CLAUDE_CODE_OAUTH_TOKEN: "",
       };
       if (baseUrl) env.ANTHROPIC_BASE_URL = stripTrailingV1(baseUrl);
       // OpenRouter rejects a request that carries both an `x-api-key` and a

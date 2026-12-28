@@ -282,35 +282,30 @@ describe("provider login capture: stable reads", () => {
       for (const release of releases.splice(0)) release();
     });
 
-    it("turns a pass on here and reconciles now, and off elsewhere for later", async () => {
+    it("refuses retired passes here and elsewhere but still prunes their selections", async () => {
       const { sync, settingValues } = await makeSync([{ key: PASS_KEY, value: passValue() }], undefined, {
-        "providerLogins.cloud": { v: 1, enabled: true, off: ["claude/keep"] },
+        "providerLogins.cloud": { v: 1, enabled: true, off: ["claude/keep"], claudePassMachines: { "machine-a": [PASS_KEY] } },
       });
       const passes: unknown[] = [];
       releases.push(onProviderLoginPass((info) => void passes.push(info)));
 
       const on = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: true });
-      expect(on.change?.result).toBe("done");
-      expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY] });
-      // The other fields of the setting stay.
-      expect((settingValues.get("providerLogins.cloud") as { off: string[] }).off).toEqual(["claude/keep"]);
-      expect(passes).toEqual([expect.objectContaining({ accountUserId: USER, providers: ["claude"] })]);
-
+      expect(on.change?.result).toBe("sign_in_there");
       const later = await sync.setOnComputer({ provider: "claude", key: PASS_KEY, on: true, machineKey: "machine-b" });
-      expect(later.change?.result).toBe("later_offline");
-      expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY], "machine-b": [PASS_KEY] });
-      expect(passes).toHaveLength(1);
+      expect(later.change?.result).toBe("sign_in_there");
+      expect(machinesOf(settingValues)).toEqual({ "machine-a": [PASS_KEY] });
+      expect(passes).toHaveLength(0);
 
       // Removing the pass prunes claudePassMachines and reconciles this own computer immediately.
       await sync.remove({ key: PASS_KEY });
       expect(machinesOf(settingValues)).toEqual({});
-      expect(passes).toHaveLength(2);
-      expect(passes[1]).toEqual(expect.objectContaining({ accountUserId: USER, cloudComputer: false, providers: ["claude"] }));
+      expect(passes).toHaveLength(1);
+      expect(passes[0]).toEqual(expect.objectContaining({ accountUserId: USER, cloudComputer: false, providers: ["claude"] }));
 
       // Account sign-out notifies pass listeners with accountUserId: null so local tokens and accounts drop.
       sync.forgetAccount();
-      expect(passes).toHaveLength(3);
-      expect(passes[2]).toEqual(expect.objectContaining({ accountUserId: null, providers: ["claude"], captureOff: "signed_out" }));
+      expect(passes).toHaveLength(2);
+      expect(passes[1]).toEqual(expect.objectContaining({ accountUserId: null, providers: ["claude"], captureOff: "signed_out" }));
     });
 
     it("asks before turning off a pass a chat uses here, and turns it off when told to", async () => {

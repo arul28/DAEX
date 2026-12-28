@@ -416,7 +416,7 @@ const ROWS: CarryRow[] = [
   {
     provider: "claude",
     carry: "never",
-    message: `${BRAND.NAME} never copies Claude's own login. ${BRAND.CLOUD_NAME} uses the Claude pass instead.`,
+    message: `${BRAND.NAME} never copies Claude's own login. ${BRAND.CLOUD_NAME} needs a separate sign-in on each computer.`,
   },
   {
     provider: "codex",
@@ -732,6 +732,7 @@ const ROWS: CarryRow[] = [
         const buffer = contents.get(spec.rel);
         // A file the proxy can't read either is not carried.
         if (!data || !buffer || !proxyAccessToken(data)) continue;
+        if ([data.type, data.provider, data.ade_provider].some((value) => typeof value === "string" && value.toLowerCase() === "claude")) continue;
         files.push(carriedFile(spec, buffer));
         const email = str(data, "email");
         if (email) emails.add(email);
