@@ -903,7 +903,7 @@ extension SyncService {
         namedProjectId: namedProjectId,
         answeredBy: answeredBy,
         openProject: (
-          ids: Set([activeProject?.id, open?.projectId].compactMap { $0 }),
+          ids: Set([activeProject?.id, open?.projectId, isAccountProjectScope ? nil : activeProjectId].compactMap { $0 }),
           holds: { openLaneIds.contains($0) }
         )
       )
@@ -933,10 +933,14 @@ extension SyncService {
       if let copy = SyncRemoteWorkCopyProjects.shared.project(laneId: id) {
         return LaneDetailAddress(machine: target.machineKey, project: copy.projectId, id: id, routed: true)
       }
-      guard let repo = try laneCheckout(for: target, namedProjectId: target.checkoutProjectId) else {
+      if let repo = try laneCheckout(for: target, namedProjectId: target.checkoutProjectId) {
+        return LaneDetailAddress(machine: repo.machineKey, project: repo.projectId, id: id, routed: true)
+      }
+      // `laneCheckout` returns nil only when a namespaced lane belongs to the
+      // workspace owner's open project; never assume the open project for another machine.
+      guard let workspaceMachineKey, target.machineKey == workspaceMachineKey else {
         throw syncLaneMachineListsNoCheckout
       }
-      return LaneDetailAddress(machine: repo.machineKey, project: repo.projectId, id: id, routed: true)
     }
     guard let project = openProjectPlace.projectId ?? activeProjectId, !isAccountProjectScope else {
       throw syncLaneMachineListsNoCheckout

@@ -188,7 +188,13 @@ extension WorkNewChatScreen {
       return false
     }
     // The machine and project every step, Retry and cleanup go to.
-    let target = remoteRepo.map(WorkChatStartTarget.init(repo:)) ?? workspaceStartTarget(existingLane)
+    let target: WorkChatStartTarget
+    do {
+      target = try remoteRepo.map(WorkChatStartTarget.init(repo:)) ?? workspaceStartTarget(existingLane)
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
     // The last pick the person sent with, not a free model DAEX picked.
     if !isOnFreeDefault { WorkComposerPreferences.save(composerSelection) }
     busy = true
@@ -321,7 +327,12 @@ extension WorkNewChatScreen {
 
   /// The workspace owner, held by its key, and the lane's project (or the
   /// open one for a new lane): a later switch of either never moves a step.
-  func workspaceStartTarget(_ existingLane: LaneSummary?) -> WorkChatStartTarget {
+  func workspaceStartTarget(_ existingLane: LaneSummary?) throws -> WorkChatStartTarget {
+    // Resolve a namespaced lane before a fallback to the visible project
+    // can override its actual checkout. Keep that owner through retries.
+    if let existingLane, let repo = try syncService.laneRepo(laneId: existingLane.id) {
+      return WorkChatStartTarget(repo: repo)
+    }
     let laneScope = existingLane.map { workShellProjectScope(for: $0, projects: syncService.projects) }
     return WorkChatStartTarget(
       machineKey: syncService.workspaceMachineKey,

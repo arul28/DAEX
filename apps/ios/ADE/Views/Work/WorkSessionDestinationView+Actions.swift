@@ -1419,6 +1419,11 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  @MainActor
+  private func maxConcurrentProofMediaDownloads() -> Int {
+    syncService.prefersReducedSyncLoad ? 1 : 2
+  }
+
   /// Loads one artifact's preview. A stored video larger than
   /// `workArtifactEagerVideoMaxBytes` is only sized on `.preview` (rows and
   /// cards show a play placeholder) and downloads on `.play`.
@@ -1438,41 +1443,53 @@ extension WorkSessionDestinationContent {
         removeArtifactContent(for: artifact.id)
       }
     }
-    guard isCurrentArtifact(artifact, registerLookup: true) else { return }
+    guard !Task.isCancelled, isCurrentArtifact(artifact, registerLookup: true) else { return }
     invalidateIfStaleURI()
     guard needsLoad() else { return }
     let scope = artifactLoadScope
-    // If a prior load is already running (or unwinding from cancellation),
-    // supersede it on URI change, or wait for it to finish and re-check so a
-    // reappearing LazyVStack tile never drops its load and strands on a spinner.
+    let expectedOwnerKey = currentProofOwnerKey
+    // Coalesce per (owner, artifactId, uri): individual views cancel only their
+    // own wait so scrolling one row off-screen never aborts a sibling's load.
     while let existing = artifactContentLoadTasks[artifact.id] {
-      if existing.uri != artifact.uri {
-        existing.task.cancel()
+      if existing.uri != artifact.uri || existing.ownerKey != expectedOwnerKey {
+        existing.cancel()
         artifactContentLoadTasks.removeValue(forKey: artifact.id)
         break
       }
-      await existing.task.value
-      guard scope.isActive, !Task.isCancelled, isCurrentArtifact(artifact, registerLookup: true) else { return }
+      await existing.wait()
+      guard scope.isActive, !Task.isCancelled,
+            currentProofOwnerKey == expectedOwnerKey,
+            isCurrentArtifact(artifact, registerLookup: true)
+      else { return }
       invalidateIfStaleURI()
       guard needsLoad() else { return }
     }
-    let token = UUID()
+    guard scope.isActive, !Task.isCancelled else { return }
+    let handle = WorkArtifactInFlightLoad(
+      uri: artifact.uri,
+      ownerKey: expectedOwnerKey,
+      intent: intent
+    )
     let loadTask = Task { @MainActor in
       defer {
-        // Clean up inside the load task before it completes so any waiter
-        // resuming from `await existing.task.value` sees cleared bookkeeping.
-        if scope.isActive, artifactContentLoadTasks[artifact.id]?.token == token {
+        // Clear bookkeeping before waking waiters so resuming callers re-check
+        // fresh state without re-entering this completed handle.
+        if scope.isActive, artifactContentLoadTasks[artifact.id]?.token == handle.token {
           artifactContentLoadTasks.removeValue(forKey: artifact.id)
         }
+        handle.finish()
       }
-      await runArtifactContentLoad(artifact, intent, scope: scope, token: token)
+      await runArtifactContentLoad(
+        artifact,
+        intent,
+        scope: scope,
+        handle: handle,
+        expectedOwnerKey: expectedOwnerKey
+      )
     }
-    artifactContentLoadTasks[artifact.id] = (token, artifact.uri, loadTask)
-    await withTaskCancellationHandler {
-      await loadTask.value
-    } onCancel: {
-      loadTask.cancel()
-    }
+    handle.attach(loadTask)
+    artifactContentLoadTasks[artifact.id] = handle
+    await handle.wait()
   }
 
   @MainActor
@@ -1506,13 +1523,14 @@ extension WorkSessionDestinationContent {
     _ artifact: ComputerUseArtifactSummary,
     _ intent: WorkArtifactLoadIntent,
     scope: WorkArtifactLoadScope,
-    token: UUID
+    handle: WorkArtifactInFlightLoad,
+    expectedOwnerKey: WorkChatProofOwnerKey?
   ) async {
-    let expectedOwnerKey = currentProofOwnerKey
     func publish(_ content: WorkLoadedArtifactContent) {
       guard scope.isActive,
+            !Task.isCancelled,
             currentProofOwnerKey == expectedOwnerKey,
-            artifactContentLoadTasks[artifact.id]?.token == token,
+            artifactContentLoadTasks[artifact.id]?.token == handle.token,
             isCurrentArtifact(artifact)
       else {
         workRemoveLoadedArtifactTempFile(content)
@@ -1521,9 +1539,10 @@ extension WorkSessionDestinationContent {
       setArtifactContent(content, for: artifact.id, uri: artifact.uri)
     }
 
-    let cacheKey = workProofImageCacheKey(artifact)
+    let cacheKey = workProofImageCacheKey(artifact, ownerKey: expectedOwnerKey)
     let isVideo = workArtifactIsVideo(artifact)
 
+    // Cache hits bypass the remote download concurrency gate completely.
     if !isVideo, let cachedImage = await workSavedProofImage(cacheKey) {
       publish(.image(cachedImage))
       return
@@ -1532,22 +1551,33 @@ extension WorkSessionDestinationContent {
     if let directURL = URL(string: artifact.uri), directURL.scheme?.hasPrefix("http") == true {
       if isVideo {
         // Saved to Photos once: play and share the downloaded copy.
-        if let cached = WorkProofMediaCache.cachedRemoteVideo(directURL, artifactId: artifact.id) {
+        if let cached = WorkProofMediaCache.cachedRemoteVideo(
+          directURL,
+          artifactId: artifact.id,
+          ownerKey: expectedOwnerKey
+        ) {
           publish(.video(cached))
         } else {
           publish(.remoteURL(directURL))
         }
       } else {
         do {
-          let image = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
-          // Decoded here, off the main thread, not at its first draw.
-          publish(.image(await workSavedProofImage(cacheKey) ?? image))
+          let image = try await scope.withNetworkDownloadSlot(
+            maxConcurrent: { maxConcurrentProofMediaDownloads() }
+          ) {
+            guard scope.isActive, !Task.isCancelled else { throw CancellationError() }
+            handle.markStartedNetworkWork()
+            let fetched = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
+            // Decoded here, off the main thread, not at its first draw.
+            return await workSavedProofImage(cacheKey) ?? fetched
+          }
+          publish(.image(image))
         } catch is CancellationError {
           // Scrolling a LazyVStack tile off screen cancels its preview task;
           // leave content unset so scrolling back starts a fresh load cleanly.
           return
         } catch {
-          guard !Task.isCancelled else { return }
+          guard scope.isActive, !Task.isCancelled else { return }
           if let urlError = error as? URLError, urlError.code == .cancelled { return }
           publish(.error("The machine returned an unreadable image preview."))
         }
@@ -1559,13 +1589,13 @@ extension WorkSessionDestinationContent {
     let videoURL = workArtifactVideoTempURL(artifactId: artifact.id, fileExtension: videoExtension)
     /// A finished download goes into the proof media cache, so the next open
     /// of this chat (and Save and Share) does not fetch it again.
-    let videoRevision = WorkProofMediaCache.revision(of: artifact)
+    let videoRevision = WorkProofMediaCache.revision(of: artifact, ownerKey: expectedOwnerKey)
     func cachedVideo(_ downloaded: URL) -> URL {
       WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension)
     }
 
     // Already downloaded once: shown at once, even a video over the eager
-    // size a row would otherwise wait on Play for.
+    // size a row would otherwise wait on Play for (skips network gate).
     if isVideo, let cached = WorkProofMediaCache.cachedFile(
       artifactId: artifact.id,
       revision: videoRevision,
@@ -1575,71 +1605,91 @@ extension WorkSessionDestinationContent {
       return
     }
 
-    if isVideo {
-      // Pulled in slices: a long recording is larger than the whole-file read
-      // allows. A host on an older build does not know the slice read, so that
-      // one case falls through to the whole-file read below, which the host
-      // caps at 8 MiB.
-      do {
-        if intent == .preview {
-          let size = try await syncService.artifactSize(artifactId: artifact.id, uri: artifact.uri)
-          if workArtifactVideoWaitsForPlay(intent: intent, sizeBytes: size) {
-            publish(.videoOnDemand(sizeBytes: size))
+    do {
+      try await scope.withNetworkDownloadSlot(
+        maxConcurrent: { maxConcurrentProofMediaDownloads() }
+      ) {
+        guard scope.isActive, !Task.isCancelled else { return }
+        handle.markStartedNetworkWork()
+
+        if isVideo {
+          // Pulled in slices: a long recording is larger than the whole-file read
+          // allows. A host on an older build does not know the slice read, so that
+          // one case falls through to the whole-file read below, which the host
+          // caps at 8 MiB.
+          do {
+            if intent == .preview {
+              let size = try await syncService.artifactSize(artifactId: artifact.id, uri: artifact.uri)
+              if workArtifactVideoWaitsForPlay(intent: intent, sizeBytes: size) {
+                publish(.videoOnDemand(sizeBytes: size))
+                return
+              }
+            }
+            try await syncService.downloadArtifact(
+              artifactId: artifact.id,
+              uri: artifact.uri,
+              to: videoURL,
+              shouldContinue: { scope.isActive && !Task.isCancelled }
+            )
+            publish(.video(cachedVideo(videoURL)))
             return
+          } catch {
+            guard scope.isActive, !Task.isCancelled else { return }
+            switch workArtifactVideoLoadFailure(error) {
+            case .retryLater:
+              return
+            case .useWholeFileRead:
+              break
+            case .show:
+              publish(.error(artifactLoadErrorMessage(error)))
+              return
+            }
           }
         }
-        try await syncService.downloadArtifact(
-          artifactId: artifact.id,
-          uri: artifact.uri,
-          to: videoURL,
-          shouldContinue: { scope.isActive }
-        )
-        publish(.video(cachedVideo(videoURL)))
-        return
-      } catch {
-        switch workArtifactVideoLoadFailure(error) {
-        case .retryLater:
+
+        do {
+          let blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
+          guard scope.isActive, !Task.isCancelled else { return }
+          // Up to 8 MiB of base64: not on the main thread.
+          let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+            blob.isBinary ? Data(base64Encoded: blob.content) : blob.content.data(using: .utf8)
+          }.value
+          guard scope.isActive, !Task.isCancelled else { return }
+
+          guard let data else {
+            publish(.error("The machine returned an artifact payload that could not be decoded."))
+            return
+          }
+
+          if isVideo {
+            try data.write(to: videoURL, options: .atomic)
+            publish(.video(cachedVideo(videoURL)))
+          } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
+            publish(.image(image))
+          } else {
+            publish(.text(blob.content))
+          }
+        } catch is CancellationError {
           return
-        case .useWholeFileRead:
-          break
-        case .show:
+        } catch where workArtifactIsImage(artifact) && workArtifactHostRefusedWholeFileRead(error) {
+          guard scope.isActive, !Task.isCancelled else { return }
+          do {
+            publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, scope: scope)))
+          } catch is CancellationError {
+            return
+          } catch {
+            guard scope.isActive, !Task.isCancelled else { return }
+            publish(.error(artifactLoadErrorMessage(error)))
+          }
+        } catch {
+          guard scope.isActive, !Task.isCancelled else { return }
           publish(.error(artifactLoadErrorMessage(error)))
-          return
         }
-      }
-    }
-
-    do {
-      let blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
-      // Up to 8 MiB of base64: not on the main thread.
-      let data = await Task.detached(priority: .userInitiated) { () -> Data? in
-        blob.isBinary ? Data(base64Encoded: blob.content) : blob.content.data(using: .utf8)
-      }.value
-
-      guard let data else {
-        publish(.error("The machine returned an artifact payload that could not be decoded."))
-        return
-      }
-
-      if isVideo {
-        try data.write(to: videoURL, options: .atomic)
-        publish(.video(cachedVideo(videoURL)))
-      } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
-        publish(.image(image))
-      } else {
-        publish(.text(blob.content))
       }
     } catch is CancellationError {
       return
-    } catch where workArtifactIsImage(artifact) && workArtifactHostRefusedWholeFileRead(error) {
-      do {
-        publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, scope: scope)))
-      } catch is CancellationError {
-        return
-      } catch {
-        publish(.error(artifactLoadErrorMessage(error)))
-      }
     } catch {
+      guard scope.isActive, !Task.isCancelled else { return }
       publish(.error(artifactLoadErrorMessage(error)))
     }
   }
@@ -1660,7 +1710,7 @@ extension WorkSessionDestinationContent {
       artifactId: artifact.id,
       uri: artifact.uri,
       to: file,
-      shouldContinue: { scope.isActive }
+      shouldContinue: { scope.isActive && !Task.isCancelled }
     )
     let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
     guard let image = await workStoredProofImage(data, cacheKey: cacheKey) else {

@@ -1481,16 +1481,15 @@ struct WorkSessionDestinationContent: View {
   /// fallback) always invalidates stale cached content.
   @State var artifactContentURIs: [String: String] = [:]
   @State var artifactContentRenderSignature = workLoadedArtifactContentRenderSignature([:])
-  /// Active artifact load tasks keyed by artifact id, so a tile that reappears
-  /// while a previous cancelled load is still unwinding awaits its teardown
-  /// and retries cleanly instead of staying stuck on a spinner.
-  @State var artifactContentLoadTasks: [String: (token: UUID, uri: String, task: Task<Void, Never>)] = [:]
+  /// Active coalesced artifact loads keyed by artifact id, so sibling views and
+  /// reappearing tiles share in-flight downloads without cancelling each other.
+  @State var artifactContentLoadTasks: [String: WorkArtifactInFlightLoad] = [:]
   /// Ended and replaced when the chat goes away, which stops its downloads.
   @State var artifactLoadScope = WorkArtifactLoadScope()
   /// Cited proof outside this chat's list, found on its host (citations only).
   @State var citedProofArtifacts: [String: ComputerUseArtifactSummary] = [:]
-  /// Cited ids already asked about, so a row that reappears does not ask again.
-  @State var askedMissingProofIds: Set<String> = []
+  /// Keep the proof drawer reachable while the host resolves cited items.
+  @State private var hasProofCitations = false
   /// Per-id failure messages from missing-proof lookups (shown as a Retry card
   /// inside `WorkProofCitationView` rather than claiming the proof does not exist).
   @State var missingProofErrors: [String: String] = [:]
@@ -2687,6 +2686,7 @@ struct WorkSessionDestinationContent: View {
       onSetScheduledWorkPaused: scheduledWorkPauseAction,
       onStopTask: stopTaskAction,
       proof: personalChat ? [] : artifacts,
+      hasProofCitations: !personalChat && hasProofCitations,
       onShowProof: personalChat ? nil : {
         if duoUsesPane {
           duoPane?.open(.proof)
@@ -3115,7 +3115,8 @@ struct WorkSessionDestinationContent: View {
     }.count
     return WorkChatInfoPillModel(
       running: runningAgents + runningBackground,
-      proof: personalChat ? 0 : artifacts.count
+      proof: personalChat ? 0 : artifacts.count,
+      hasCitations: !personalChat && hasProofCitations
     )
   }
 
@@ -4922,6 +4923,7 @@ struct WorkSessionDestinationContent: View {
       citedProofArtifacts: citedProofArtifacts,
       missingProofErrors: missingProofErrors,
       proofRetryGeneration: proofRetryGeneration,
+      proofOwnerKey: syncInputs.proofOwnerKey,
       resolvedSessionStatus: resolvedSessionStatus,
       lanes: lanes,
       lanesRenderSignature: lanesRenderSignature,
@@ -5611,7 +5613,7 @@ struct WorkSessionDestinationContent: View {
     artifactContent.removeAll()
     artifactContentURIs.removeAll()
     refreshArtifactContentRenderSignature()
-    artifactContentLoadTasks.values.forEach { $0.task.cancel() }
+    artifactContentLoadTasks.values.forEach { $0.cancel() }
     artifactContentLoadTasks.removeAll()
   }
 
@@ -5647,7 +5649,6 @@ struct WorkSessionDestinationContent: View {
   func handleProofOwnerChange(from oldOwner: WorkChatProofOwnerKey?, to newOwner: WorkChatProofOwnerKey?) {
     guard oldOwner != newOwner else { return }
     cleanupLoadedArtifactContent()
-    askedMissingProofIds.removeAll()
     missingProofErrors.removeAll()
     refreshTimestamps.seenFrameProofIds.removeAll()
     lastArtifactRefreshAt = .distantPast
@@ -5673,8 +5674,6 @@ struct WorkSessionDestinationContent: View {
     refreshTimestamps.lastProofRefreshKey = key
 
     if isSubsequentChange, isLiveAndReachable, syncInputs.supportsProofList {
-      let knownIds = Set(artifacts.map(\.id)).union(citedProofArtifacts.keys)
-      askedMissingProofIds = askedMissingProofIds.intersection(knownIds)
       if !missingProofErrors.isEmpty {
         missingProofErrors.removeAll()
       }
@@ -5689,7 +5688,7 @@ struct WorkSessionDestinationContent: View {
   @MainActor
   func handleProofDrawerPresented(_ presented: Bool) {
     guard presented, !personalChat else { return }
-    let needsForced = artifactRefreshError != nil
+    let needsForced = artifactRefreshError != nil || (hasProofCitations && artifacts.isEmpty)
       || (currentProofOwnerKey.map { !WorkChatProofMetadataCache.shared.hasAuthoritativeList(for: $0) } ?? true)
     Task { await refreshArtifacts(force: needsForced) }
   }
@@ -5741,20 +5740,30 @@ struct WorkSessionDestinationContent: View {
       return
     }
 
-    guard askedMissingProofIds.insert(trimmedId).inserted else { return }
+    // Every visible citation awaits the shared request. Scrolling one row off
+    // screen must not cancel delivery to a second row citing the same id.
     missingProofErrors.removeValue(forKey: trimmedId)
 
     let cache = WorkChatProofMetadataCache.shared
-    if !cache.hasAuthoritativeList(for: requestOwnerKey) || cache.hasInFlightList(for: requestOwnerKey) {
-      await refreshArtifacts(force: !cache.hasAuthoritativeList(for: requestOwnerKey))
-      guard currentProofOwnerKey == requestOwnerKey else {
-        askedMissingProofIds.remove(trimmedId)
-        return
+    if artifactRefreshError != nil || !cache.hasAuthoritativeList(for: requestOwnerKey)
+      || cache.hasInFlightList(for: requestOwnerKey) {
+      // A reader joins the current list. Only a later change or explicit
+      // reload requires a second trip to the host.
+      let join = cache.hasInFlightList(for: requestOwnerKey)
+      await refreshArtifacts(force: !join)
+      guard !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
+      // A change can queue a trailing read after this card joined the first
+      // one. Give that read a chance to satisfy every newly cited id.
+      if !artifacts.contains(where: { $0.id == trimmedId }), cache.hasInFlightList(for: requestOwnerKey) {
+        await refreshArtifacts(force: false)
+        guard !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
       }
       if artifacts.contains(where: { $0.id == trimmedId }) {
         missingProofErrors.removeValue(forKey: trimmedId)
         return
       }
+      // Avoid fanning out a timed-out list into one more timeout per image.
+      if artifactRefreshError != nil { return }
       if let cached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: trimmedId) {
         missingProofErrors.removeValue(forKey: trimmedId)
         WorkChatProofMetadataCache.shared.storeCitedArtifact(cached, for: requestOwnerKey)
@@ -5769,7 +5778,6 @@ struct WorkSessionDestinationContent: View {
         artifactId: trimmedId
       )
       guard currentProofOwnerKey == requestOwnerKey else {
-        askedMissingProofIds.remove(trimmedId)
         return
       }
       switch outcome {
@@ -5783,20 +5791,16 @@ struct WorkSessionDestinationContent: View {
         // if the citation reappears after new proof is filed, and do not flag
         // a transport retry error.
         missingProofErrors.removeValue(forKey: trimmedId)
-        askedMissingProofIds.remove(trimmedId)
       case .unsupported:
-        askedMissingProofIds.remove(trimmedId)
         missingProofErrors[trimmedId] = proofUnsupportedMessage()
       case .unavailable:
-        askedMissingProofIds.remove(trimmedId)
         if savedCloudCopyAccountKey == nil, !syncInputs.hostIsConnecting {
           missingProofErrors[trimmedId] = proofUnavailableMessage()
         }
       }
     } catch is CancellationError {
-      askedMissingProofIds.remove(trimmedId)
+      return
     } catch {
-      askedMissingProofIds.remove(trimmedId)
       guard currentProofOwnerKey == requestOwnerKey else { return }
       missingProofErrors[trimmedId] = error.localizedDescription
     }
@@ -5827,15 +5831,14 @@ struct WorkSessionDestinationContent: View {
     let now = Date()
     let minimumRefreshInterval: TimeInterval = syncService.prefersReducedSyncLoad ? 15.0 : 4.0
     let cache = WorkChatProofMetadataCache.shared
-    if !force {
+    if !force && !cache.hasInFlightList(for: requestOwnerKey) {
       if cache.isFresh(for: requestOwnerKey, maxAge: minimumRefreshInterval, now: now) {
         if let entry = cache.cachedEntry(for: requestOwnerKey) {
           applyLoadedArtifacts(entry.artifacts, ownerKey: requestOwnerKey, clearError: true)
         }
         return
       }
-      if now.timeIntervalSince(lastArtifactRefreshAt) < minimumRefreshInterval,
-         !cache.hasInFlightList(for: requestOwnerKey) {
+      if now.timeIntervalSince(lastArtifactRefreshAt) < minimumRefreshInterval {
         return
       }
     }
@@ -5928,7 +5931,7 @@ struct WorkSessionDestinationContent: View {
     }
     refreshArtifactContentRenderSignature()
     for (id, entry) in artifactContentLoadTasks where !validArtifactIds.contains(id) {
-      entry.task.cancel()
+      entry.cancel()
       artifactContentLoadTasks.removeValue(forKey: id)
     }
 
@@ -5937,7 +5940,7 @@ struct WorkSessionDestinationContent: View {
         ?? artifactContentURIs[artifact.id]
         ?? artifactContentLoadTasks[artifact.id]?.uri
       guard let priorURI, priorURI != artifact.uri else { continue }
-      artifactContentLoadTasks.removeValue(forKey: artifact.id)?.task.cancel()
+      artifactContentLoadTasks.removeValue(forKey: artifact.id)?.cancel()
       workRemoveLoadedArtifactTempFile(artifactContent[artifact.id])
       removeArtifactContent(for: artifact.id)
     }
@@ -6800,6 +6803,10 @@ extension WorkSessionDestinationContent {
         Task { await refreshChatSummaryFromHost() }
       }
     }
+    // A citation is enough to offer the drawer, but it is not evidence of
+    // how many artifacts the host filed in this chat.
+    let hasReferences = threadModel?.frame?.rowProofIds.isEmpty == false
+    if hasProofCitations != hasReferences { hasProofCitations = hasReferences }
     // When a brand-new proof id appears in the live transcript (e.g. a tool
     // result or answer citing newly filed proof), pull the chat's authoritative
     // proof list once without relying on the local SQLite replica.
@@ -6819,7 +6826,10 @@ extension WorkSessionDestinationContent {
         }
       }
       if hasNewUnknownProof {
-        Task { await refreshArtifacts(force: false) }
+        // New citations invalidate even a fresh empty list. On cold open,
+        // join the first request instead of queueing another for each cell.
+        let force = currentProofOwnerKey.map { WorkChatProofMetadataCache.shared.hasAuthoritativeList(for: $0) } ?? false
+        Task { await refreshArtifacts(force: force) }
       }
     }
   }

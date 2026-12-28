@@ -97,6 +97,11 @@ struct SettingsProviderAccountsPage: View {
   @State private var selectedMachineId: String?
   @StateObject private var directory = ProviderAccountsMachineDirectory()
 
+  /// Non-nil when the caller opened this page for a specific computer (for
+  /// example from its machine page). Preserves explicit cloud selection when
+  /// that computer supports provider accounts.
+  private let explicitMachineKey: String?
+
   /// False leaves the machine picker off: the caller already stands on one
   /// machine's page, so a second picker for the same thing only confuses.
   private let showsMachinePicker: Bool
@@ -110,11 +115,18 @@ struct SettingsProviderAccountsPage: View {
     showsMachinePicker: Bool = true
   ) {
     self.syncService = syncService
+    self.explicitMachineKey = machineKey
     self.showsMachinePicker = showsMachinePicker
     _provider = State(initialValue: provider)
-    // Pin the machine chosen when the page opened so automatic failover cannot
-    // silently retarget an open AI accounts screen onto a different computer.
-    let initialMachineKey = machineKey ?? (syncService.workspaceDisconnectedByUser ? nil : syncService.workspaceMachineKey)
+    // Pin the machine chosen when the page opened so connection transitions
+    // cannot silently retarget an open AI accounts screen onto a different
+    // computer. Never default-seed from a disconnected or cloud workspace link;
+    // explicit `machineKey` selection is preserved as-is.
+    let defaultWorkspaceKey: String? = (!syncService.workspaceDisconnectedByUser
+      && !syncService.isCloudFleetKey(syncService.workspaceMachineKey))
+      ? syncService.workspaceMachineKey
+      : nil
+    let initialMachineKey = machineKey ?? defaultWorkspaceKey
     _selectedMachineId = State(initialValue: initialMachineKey)
   }
 
@@ -129,16 +141,21 @@ struct SettingsProviderAccountsPage: View {
   private var choices: [(option: ProviderAccountsMachineOption, host: ProviderAccountsHost)] {
     var result: [(ProviderAccountsMachineOption, ProviderAccountsHost)] = []
     let socketMounted = mountedMachineIds.contains(currentSocketId) && selectedMachineId == currentSocketId
-    if !syncService.workspaceDisconnectedByUser && (syncService.providerAccountsConnected || socketMounted) {
+    let workspaceIsCloud = syncService.isCloudFleetKey(syncService.workspaceMachineKey)
+    let allowWorkspaceSocket = !workspaceIsCloud || explicitMachineKey == currentSocketId || socketMounted
+    if allowWorkspaceSocket
+      && !syncService.workspaceDisconnectedByUser
+      && (syncService.providerAccountsConnected || socketMounted) {
       result.append((
         ProviderAccountsMachineOption(id: currentSocketId, name: syncService.hostName ?? "Connected computer"),
         syncService
       ))
     }
     // DAEX Cloud's sign-ins are the account's (the DAEX Cloud sign-ins card),
-    // never one cloud computer's: its computers are not choices here.
+    // never one cloud computer's, unless that cloud computer was explicitly
+    // selected by the caller and supports accounts.
     for machine in fleet.machines where machine.machineKey != syncService.workspaceMachineKey
-      && !syncService.isCloudFleetKey(machine.machineKey) {
+      && (!syncService.isCloudFleetKey(machine.machineKey) || machine.machineKey == explicitMachineKey) {
       guard let connection = fleet.connection(for: machine.machineKey) else { continue }
       let isMountedSelection = mountedMachineIds.contains(machine.machineKey) && machine.machineKey == selectedMachineId
       guard (machine.state == .live && connection.supportsProviderAccounts) || isMountedSelection else { continue }
@@ -172,6 +189,9 @@ struct SettingsProviderAccountsPage: View {
           )
           .id(machine.id)
           .onAppear {
+            if selectedMachineId == nil {
+              selectedMachineId = selected.option.id
+            }
             if selected.host.supportsProviderAccounts {
               mountedMachineIds.insert(selected.option.id)
             }
@@ -191,6 +211,11 @@ struct SettingsProviderAccountsPage: View {
         )
       } else {
         ProviderAccountsUnavailableView(hostName: syncService.hostName, connected: false)
+      }
+    }
+    .onChange(of: selected?.option.id, initial: true) { _, resolvedId in
+      if selectedMachineId == nil, let resolvedId {
+        selectedMachineId = resolvedId
       }
     }
     .navigationTitle("AI accounts")

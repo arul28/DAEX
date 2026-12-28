@@ -9609,6 +9609,9 @@ struct PrSummary: Codable, Identifiable, Equatable {
   var checksReason: String? = nil
   /// Required check contexts that never reported, in the order GitHub declared them.
   var checksMissingRequired: [String]? = nil
+  /// GitHub reports merge conflicts (desktop `PrSummary.mergeConflicts`).
+  /// Nil when unknown or omitted by an older host.
+  var mergeConflicts: Bool? = nil
 }
 
 struct PullRequestListItem: Codable, Identifiable, Equatable {

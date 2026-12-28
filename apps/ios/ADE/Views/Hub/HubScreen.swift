@@ -587,19 +587,71 @@ struct HubRootView: View, Equatable {
 
   private func openCreated(_ created: HubCreatedChat) {
     dismissToast()
+    pendingHubChatOpen = nil
     let chat = RemoteRosterChat(
-      id: created.sessionId, laneId: "", chatSessionId: nil, title: nil, provider: created.provider, model: nil,
+      id: created.sessionId, laneId: created.laneId ?? "", chatSessionId: nil, title: nil, provider: created.provider, model: nil,
       toolType: created.stubToolType,
       status: .running, awaitingInput: nil, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil
     )
-    // A chat on another machine (a cloud lane's computer) opens through that machine.
-    if let machineKey = created.machineKey {
-      guard let project = machineFleet.machine(for: machineKey)?.projects.first(where: { $0.projectId == created.projectId }) else { return }
-      presence.openChat = HubChatTarget(project: project.asRemoteMachineProjectSummary, lane: nil, chat: chat, machineKey: machineKey)
+    let targetRoot = syncNormalizedProjectRootScope(created.projectRootPath)
+    // A session on another machine opens through that machine. If that machine
+    // became the workspace owner before the toast was tapped, open it through
+    // the workspace owner's catalog instead of missing in `machineFleet`.
+    if let machineKey = created.machineKey, machineKey != syncService.workspaceMachineKey {
+      guard let remoteProject = machineFleet.machine(for: machineKey)?.projects.first(where: { candidate in
+        candidate.projectId == created.projectId
+          || (targetRoot != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRoot)
+      }) else { return }
+      let projectSummary = remoteProject.asRemoteMachineProjectSummary
+      // An older live peer that cannot stream terminals falls back to opening
+      // that checkout as workspace owner, matching Work's `openRemoteMachineTerminal`.
+      if created.isCli, !created.opensLaunchPage,
+         let connection = machineFleet.connection(for: machineKey),
+         connection.presentedLink.showsLive,
+         !connection.canStreamTerminals {
+        let sessionId = created.sessionId
+        let laneId = created.laneId
+        let request = UUID()
+        pendingHubChatOpen = request
+        Task { @MainActor in
+          let ready = await syncService.openProjectAndWait(projectSummary, onMachine: machineKey)
+          guard pendingHubChatOpen == request, syncService.shouldShowProjectHub, !personalChatsPresented else { return }
+          pendingHubChatOpen = nil
+          guard ready else {
+            projectOpenFailureToast = ADEToastMessage(
+              text: "Couldn\u{2019}t open \(projectSummary.displayName)",
+              kind: .failure,
+              detail: syncService.lastError ?? "Can\u{2019}t reach that computer right now."
+            )
+            return
+          }
+          syncService.closeProjectHub()
+          syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
+            sessionId: sessionId,
+            laneId: laneId
+          )
+        }
+        return
+      }
+      let lane = created.laneId.flatMap { id in remoteProject.lanes.first { $0.id == id } }
+        ?? created.laneId.map { RemoteRosterLane(id: $0, name: created.laneName, color: nil, icon: nil, laneType: nil, branchRef: nil) }
+      presence.openChat = HubChatTarget(
+        project: projectSummary,
+        lane: lane,
+        chat: chat,
+        machineKey: machineKey,
+        terminalSession: created.terminalSession,
+        allowsImmediateRemoteTerminal: created.isCli && !created.opensLaunchPage
+      )
       return
     }
-    guard let project = syncService.projects.first(where: { $0.id == created.projectId }) else { return }
-    presence.openChat = HubChatTarget(project: project, lane: nil, chat: chat)
+    guard let project = syncService.projects.first(where: { candidate in
+      candidate.id == created.projectId
+        || (targetRoot != nil && syncNormalizedProjectRootScope(candidate.rootPath) == targetRoot)
+    }) else { return }
+    let lane = created.laneId.flatMap { id in syncService.rosterProject(for: project)?.lanes.first { $0.id == id } }
+      ?? created.laneId.map { RemoteRosterLane(id: $0, name: created.laneName, color: nil, icon: nil, laneType: nil, branchRef: nil) }
+    presence.openChat = HubChatTarget(project: project, lane: lane, chat: chat)
   }
 
   @MainActor

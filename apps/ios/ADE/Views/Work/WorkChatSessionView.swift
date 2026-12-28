@@ -1550,6 +1550,9 @@ struct WorkChatSessionView: View, Equatable {
   /// Bumped when connectivity, proof capability, or ownership recovers so
   /// failed citations automatically re-try.
   var proofRetryGeneration: Int = 0
+  /// Owning machine + project/bot + chat for scoping proof media caches and
+  /// rebinding citations cleanly across ownership changes.
+  var proofOwnerKey: WorkChatProofOwnerKey? = nil
 
   var resolvedSessionStatus: String? = nil
   /// Set while the chat's ADE Cloud computer is not awake: the picker lists
@@ -2169,6 +2172,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.citedProofArtifacts == rhs.citedProofArtifacts,
           lhs.missingProofErrors == rhs.missingProofErrors,
           lhs.proofRetryGeneration == rhs.proofRetryGeneration,
+          lhs.proofOwnerKey == rhs.proofOwnerKey,
           lhs.threadComments == rhs.threadComments,
           lhs.threadCommentSaveStates == rhs.threadCommentSaveStates
     else { return false }
@@ -3396,9 +3400,12 @@ struct WorkChatSessionView: View, Equatable {
       let content = artifactContent[id]
       var hasher = Hasher()
       hasher.combine(record)
+      hasher.combine(proofOwnerKey)
       if record == nil {
         hasher.combine(missingProofErrors[id])
         hasher.combine(artifactRefreshError)
+        hasher.combine(proofRetryGeneration)
+      } else if content == nil {
         hasher.combine(proofRetryGeneration)
       }
       workCombineLoadedArtifactContent(content, into: &hasher)
@@ -4568,6 +4575,7 @@ struct WorkChatSessionView: View, Equatable {
       boxes: thread.proofBoxes,
       metadataError: artifactRefreshError,
       missingErrors: missingProofErrors,
+      ownerKey: proofOwnerKey,
       retryGeneration: proofRetryGeneration
     )
   }

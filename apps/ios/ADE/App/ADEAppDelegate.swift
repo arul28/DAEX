@@ -75,12 +75,16 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
     /// system says it wants memory back, give it these first.
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
         workPurgeMarkdownRenderCaches()
+        clearWorkTimelineMemos()
+        clearWorkErrorAndMessageMemos()
+        clearWorkRemoteRepoMemos()
         hubResetFleetMergeCaches()
         hubResetPresentationMemoCache()
         rosterResetProjectIndexCache()
         ADECodeRenderingCache.shared.purgeOnMemoryWarning()
         MainActor.assumeIsolated {
             WorkPendingUploadPreviewStore.shared.purge()
+            WorkChatProofMetadataCache.shared.trimOnMemoryWarning()
         }
     }
 

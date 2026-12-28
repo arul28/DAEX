@@ -2012,6 +2012,11 @@ enum WorkProofPreviewData {
 enum ADEPreviewScreen: String, CaseIterable {
   case proofList = "proof"
   case proofEmpty = "proof-empty"
+  case proofRetry = "proof-retry"
+  case proofOffline = "proof-offline"
+  case proofOfflineCached = "proof-offline-cached"
+  case proofChatInfo = "proof-chat-info"
+  case machinesGeneral = "machines-general"
   case proofViewer = "proof-viewer"
   case tools = "tools"
   /// A reply with links and a skill chip (long-press for the link menu, tap
@@ -2491,27 +2496,62 @@ enum ADEPreviewScreen: String, CaseIterable {
 /// argument in `ADEApp`; DEBUG-only, so it cannot exist in a release build.
 struct ADEPreviewScreenHost: View {
   let screen: ADEPreviewScreen
+  @EnvironmentObject private var previewSync: SyncService
 
   @State private var content = WorkProofPreviewData.content
 
   var body: some View {
     switch screen {
-    case .proofList:
+    case .machinesGeneral:
+      NavigationStack {
+        SettingsGeneralPage(
+          syncService: previewSync,
+          machines: SettingsMachinesPreviewHost.machines,
+          onSignIn: {},
+          accountPage: { AnyView(EmptyView()) },
+          usagePage: { AnyView(EmptyView()) },
+          providersPage: { AnyView(EmptyView()) },
+          machinesPage: { AnyView(SettingsMachinesPreviewHost()) },
+          advancedPage: { AnyView(EmptyView()) },
+          connection: { _ in AnyView(EmptyView()) }
+        )
+        .environmentObject(AppUpdateAdvisor())
+      }
+    case .proofRetry:
+      WorkPreviewTranscriptList(rows: [AnyView(
+        WorkMarkdownRenderer(markdown: "The dashboard loads. I checked the export screen too.\n\n![The dashboard](ade-proof://proof-1)\n\n![The export screen](ade-proof://pending-export)")
+          .environment(\.workProofCitations, WorkProofCitationContext(
+            artifactsById: Dictionary(uniqueKeysWithValues: WorkProofPreviewData.turnArtifacts.map { ($0.id, $0) }),
+            content: content,
+            load: { _, _ in },
+            resolveMissing: { _ in },
+            metadataError: "Can’t reach MacBook right now."
+          ))
+      )])
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+    case .proofChatInfo:
+      WorkChatInfoDetailsSheet(
+        sessionId: "preview", subagentSnapshots: [], scheduledWorkSnapshots: [],
+        scheduledWorkPaused: false, nextWakeAt: nil, provider: "claude",
+        expandedTaskIds: .constant([]), onSelect: { _ in },
+        hasProofCitations: true, onShowProof: {}
+      )
+    case .proofList, .proofOfflineCached:
       WorkProofSheet(
         artifacts: WorkProofPreviewData.turnArtifacts,
         transcript: WorkProofPreviewData.transcript,
         artifactContent: $content,
         isRefreshing: false,
-        refreshError: nil,
+        refreshError: screen == .proofOfflineCached ? "Can’t reach MacBook right now." : nil,
         onRefresh: {},
         onLoadArtifact: { _, _ in }
       )
-    case .proofEmpty:
+    case .proofEmpty, .proofOffline:
       WorkProofSheet(
         artifacts: [],
         artifactContent: .constant([:]),
         isRefreshing: false,
-        refreshError: nil,
+        refreshError: screen == .proofOffline ? "Can’t reach MacBook right now." : nil,
         onRefresh: {},
         onLoadArtifact: { _, _ in }
       )

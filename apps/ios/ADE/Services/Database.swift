@@ -1980,16 +1980,27 @@ final class DatabaseService {
   }
 
   /// `merged_at` keeps the stored value when a list leaves it out.
-  private static let pullRequestHydrationDiffersSql: String = {
+  /// On legacy CRR links, `merge_conflicts` also keeps a stored value when
+  /// omitted; under `mobileCacheV1`, `nil` clears stale conflict state.
+  private static let pullRequestHydrationBaseDiffersClauses: [String] = {
     let columns = [
       "project_id", "lane_id", "repo_owner", "repo_name", "github_pr_number", "github_url", "github_node_id",
       "title", "state", "base_branch", "head_branch", "checks_status", "review_status", "additions", "deletions",
       "last_synced_at", "created_at", "updated_at", "checks_reason", "checks_missing_required",
     ]
-    return (columns.map { "pull_requests.\($0) is not excluded.\($0)" }
-      + ["coalesce(excluded.merged_at, pull_requests.merged_at) is not pull_requests.merged_at"])
-      .joined(separator: " or ")
+    return columns.map { "pull_requests.\($0) is not excluded.\($0)" }
+      + ["coalesce(excluded.merged_at, pull_requests.merged_at) is not pull_requests.merged_at"]
   }()
+
+  private static let pullRequestHydrationLegacyDiffersSql: String = (
+    pullRequestHydrationBaseDiffersClauses
+      + ["coalesce(excluded.merge_conflicts, pull_requests.merge_conflicts) is not pull_requests.merge_conflicts"]
+  ).joined(separator: " or ")
+
+  private static let pullRequestHydrationAuthoritativeDiffersSql: String = (
+    pullRequestHydrationBaseDiffersClauses
+      + ["pull_requests.merge_conflicts is not excluded.merge_conflicts"]
+  ).joined(separator: " or ")
 
   private func replacePullRequestHydrationLocked(
     _ payload: PullRequestRefreshPayload,
@@ -2059,13 +2070,21 @@ final class DatabaseService {
         }
       }
 
+      let mergeConflictsUpdateSql = persistChatLinks
+        ? "excluded.merge_conflicts"
+        : "coalesce(excluded.merge_conflicts, merge_conflicts)"
+      let differsSql = persistChatLinks
+        ? Self.pullRequestHydrationAuthoritativeDiffersSql
+        : Self.pullRequestHydrationLegacyDiffersSql
+
       for pr in hydratablePrs {
         let written = try execute("""
           insert into pull_requests(
             id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, github_node_id,
             title, state, base_branch, head_branch, checks_status, review_status, additions, deletions,
-            last_synced_at, created_at, updated_at, merged_at, checks_reason, checks_missing_required
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            last_synced_at, created_at, updated_at, merged_at, checks_reason, checks_missing_required,
+            merge_conflicts
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             project_id = excluded.project_id,
             lane_id = excluded.lane_id,
@@ -2089,8 +2108,9 @@ final class DatabaseService {
             -- Plain assignment, like checks_status: the reason legitimately clears
             -- when a later rollup no longer needs to explain itself.
             checks_reason = excluded.checks_reason,
-            checks_missing_required = excluded.checks_missing_required
-          where \(Self.pullRequestHydrationDiffersSql)
+            checks_missing_required = excluded.checks_missing_required,
+            merge_conflicts = \(mergeConflictsUpdateSql)
+          where \(differsSql)
         """) { statement in
           try bindText(pr.id, to: statement, index: 1)
           try bindText(projectId, to: statement, index: 2)
@@ -2130,6 +2150,11 @@ final class DatabaseService {
             sqlite3_bind_null(statement, 21)
           }
           try bindOptionalJson(pr.checksMissingRequired, to: statement, index: 22)
+          if let mergeConflicts = pr.mergeConflicts {
+            sqlite3_bind_int(statement, 23, mergeConflicts ? 1 : 0)
+          } else {
+            sqlite3_bind_null(statement, 23)
+          }
         }
         if written > 0 { touchedTables.insert("pull_requests") }
 
@@ -2227,6 +2252,8 @@ final class DatabaseService {
 
       if pruneStale {
         let changesBefore = sqlite3_total_changes(db)
+        // A lane can arrive after this list. The host still listed those PRs,
+        // so retain their cached detail until the lane is available again.
         try deleteStalePullRequestRows(projectId: projectId, keeping: payload.prs.map(\.id))
         if sqlite3_total_changes(db) != changesBefore {
           touchedTables.formUnion(["pull_requests", "pull_request_stack_snapshots"])
@@ -3411,6 +3438,26 @@ final class DatabaseService {
     }
   }
 
+  /// Pull request ids currently stored as open or draft for the active project.
+  func fetchActivePullRequestIds() -> [String] {
+    withReadLock { fetchActivePullRequestIdsLocked() }
+  }
+
+  private func fetchActivePullRequestIdsLocked() -> [String] {
+    guard let projectId = currentProjectIdLocked() else { return [] }
+    let sql = """
+      select id
+        from pull_requests
+       where project_id = ?
+         and lower(state) in ('open', 'draft')
+    """
+    return query(sql, bind: { [self] statement in
+      try self.bindText(projectId, to: statement, index: 1)
+    }) { statement in
+      stringValue(statement, index: 0) ?? ""
+    }.filter { !$0.isEmpty }
+  }
+
   func fetchPullRequests() -> [PrSummary] {
     withReadLock { fetchPullRequestsLocked() }
   }
@@ -3422,7 +3469,7 @@ final class DatabaseService {
              pr.github_url, pr.github_node_id,
              title, state, base_branch, head_branch, checks_status, review_status, additions, deletions,
              last_synced_at, created_at, updated_at, merged_at, stack_snapshot.stack_json,
-             pr.checks_reason, pr.checks_missing_required
+             pr.checks_reason, pr.checks_missing_required, pr.merge_conflicts
         from pull_requests pr
         left join pull_request_stack_snapshots stack_snapshot on stack_snapshot.pr_id = pr.id
        where pr.project_id = ?
@@ -3457,7 +3504,8 @@ final class DatabaseService {
           as: GitHubPrStackMembership.self
         ),
         checksReason: stringValue(statement, index: 21),
-        checksMissingRequired: decodeJson(stringValue(statement, index: 22), as: [String].self)
+        checksMissingRequired: decodeJson(stringValue(statement, index: 22), as: [String].self),
+        mergeConflicts: columnIsNull(statement, index: 23) ? nil : sqlite3_column_int(statement, 23) != 0
       )
     }
   }

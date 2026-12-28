@@ -570,7 +570,8 @@ extension SyncTransportSelectionTests {
         service.capturedCommandForTesting(requestId: $0)?.action == "computerUse.listArtifacts"
       }
     }
-    for _ in 0..<100 where requests().isEmpty { await Task.yield() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while requests().isEmpty && ContinuousClock.now < deadline { await Task.yield() }
     let request = try XCTUnwrap(requests().first)
     XCTAssertEqual(service.capturedCommandForTesting(requestId: request)?.projectId, "checkout")
     XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: request)?["ownerId"] as? String, chat)
@@ -635,6 +636,239 @@ extension SyncTransportSelectionTests {
     XCTAssertEqual(offlineLink(a, profile: first).commandDescriptor(for: action)?.policy.queueable, true)
     XCTAssertEqual(offlineLink(b, profile: second).commandDescriptor(for: action)?.policy.queueable, false)
     XCTAssertEqual(service.workspaceMachineKey, "machine:" + b)
+  }
+
+  @MainActor
+  func testLaneDetailAddressResolvesNamespacedOpenProjectLaneAndFailsClosed() throws {
+    let defaults = UserDefaults.standard
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles"]
+    let saved = keys.map { defaults.object(forKey: $0) }
+    keys.forEach { defaults.removeObject(forKey: $0) }
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      SyncSavedActions.remove("machine:host-lanes")
+      for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "host-lanes", "deviceName": "Desktop"],
+      "features": ["crossProjectChat": true],
+    ])
+    service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
+      MobileProjectSummary(
+        id: id, displayName: "Repo", rootPath: "/\(id)/Repo", repoOwner: "owner", repoName: "repo",
+        laneCount: 2, isAvailable: true, isCached: true
+      )
+    })
+    service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: ["main", "clone"].map { id in
+      RemoteRosterProject(
+        projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
+        booted: true, runningCount: 0, attentionCount: 0,
+        lanes: ["lane-\(id)", "lane-both"].map {
+          RemoteRosterLane(id: $0, name: $0, color: nil, icon: nil, laneType: "worktree", branchRef: $0)
+        },
+        chats: [],
+        repoOriginUrl: "https://github.com/owner/repo.git"
+      )
+    }))
+
+    let plain = try service.laneDetailAddress("lane-main")
+    XCTAssertEqual(plain, LaneDetailAddress(machine: "machine:host-lanes", project: "main", id: "lane-main", routed: false))
+
+    let openTagged = workRemoteLaneId(machineKey: "machine:host-lanes", laneId: "lane-main")
+    let openResolved = try service.laneDetailAddress(openTagged)
+    XCTAssertFalse(openResolved.routed)
+    XCTAssertEqual(openResolved.machine, "machine:host-lanes")
+    XCTAssertEqual(openResolved.project, "main")
+    XCTAssertEqual(openResolved.displayId, "lane-main")
+    XCTAssertEqual(openResolved.key, plain.key)
+
+    let openExplicit = workRemoteLaneId(machineKey: "machine:host-lanes", laneId: "lane-both", checkoutProjectId: "main")
+    let openExplicitResolved = try service.laneDetailAddress(openExplicit)
+    XCTAssertFalse(openExplicitResolved.routed)
+    XCTAssertEqual(openExplicitResolved.project, "main")
+    XCTAssertEqual(openExplicitResolved.displayId, "lane-both")
+
+    let cloneTagged = workRemoteLaneId(machineKey: "machine:host-lanes", laneId: "lane-clone")
+    let cloneResolved = try service.laneDetailAddress(cloneTagged)
+    XCTAssertTrue(cloneResolved.routed)
+    XCTAssertEqual(cloneResolved.project, "clone")
+
+    // Ambiguous checkout, unknown checkout, and foreign machine must all fail closed.
+    XCTAssertThrowsError(try service.laneDetailAddress(workRemoteLaneId(machineKey: "machine:host-lanes", laneId: "lane-both")))
+    XCTAssertThrowsError(try service.laneDetailAddress(workRemoteLaneId(machineKey: "machine:host-lanes", laneId: "lane-main", checkoutProjectId: "unknown")))
+    XCTAssertThrowsError(try service.laneDetailAddress(workRemoteLaneId(machineKey: "machine:other", laneId: "lane-main")))
+  }
+
+  @MainActor
+  func testOfflineChatCreationStripsFleetScopeAndMigratesLegacyOutboxFailingClosed() async throws {
+    let defaults = UserDefaults.standard
+    let pendingOpsKey = "ade.sync.pendingOperations"
+    let pendingChatsKey = "ade.sync.pendingChatCreations.v1"
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles", pendingOpsKey]
+    let saved = keys.map { defaults.object(forKey: $0) }
+    let savedChats = ADESharedContainer.defaults.object(forKey: pendingChatsKey)
+    keys.forEach { defaults.removeObject(forKey: $0) }
+    ADESharedContainer.defaults.removeObject(forKey: pendingChatsKey)
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      SyncSavedActions.remove("machine:host-outbox")
+      for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+      ADESharedContainer.defaults.set(savedChats, forKey: pendingChatsKey)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "host-outbox", "deviceName": "Desktop"],
+      "features": ["mobileCacheV1": ["enabled": true]],
+    ])
+    service.setActiveProjectForTesting(projectId: "proj-open", rootPath: "/work/open")
+    service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+
+    let markedProject = syncFleetMarkedProjectId(machineKey: "machine:host-outbox", projectId: "proj-2")
+    let taggedLane = workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-2", checkoutProjectId: "proj-2")
+    do {
+      _ = try await service.createChatSession(
+        laneId: taggedLane,
+        provider: "claude",
+        targetProjectId: markedProject,
+        targetProjectRootPath: "/work/proj-2"
+      )
+      XCTFail("Expected offline chat.create to throw QueuedRemoteCommandError.")
+    } catch is QueuedRemoteCommandError {
+      // Expected.
+    }
+
+    let queued = service.pendingOperationsForTesting()
+    XCTAssertEqual(queued.count, 1)
+    let queuedCreation = try XCTUnwrap(queued.first)
+    XCTAssertEqual(queuedCreation.projectId, "proj-2")
+    XCTAssertEqual(queuedCreation.projectRootPath, "/work/proj-2")
+    XCTAssertEqual(queuedCreation.fallbackToActiveProjectScope, false)
+    XCTAssertEqual(service.pendingChatCreations.first?.projectId, "proj-2")
+
+    struct StoredOp: Codable {
+      let id: String
+      let kind: String
+      let action: String
+      let payload: Data
+      let queuedAt: String
+      let hostId: String?
+      let ownerKey: String?
+      let projectId: String?
+      let projectRootPath: String?
+      let fallbackToActiveProjectScope: Bool?
+    }
+    let storedData = try XCTUnwrap(defaults.data(forKey: pendingOpsKey))
+    let storedOps = try JSONDecoder().decode([StoredOp].self, from: storedData)
+    let storedArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(storedOps.first).payload) as? [String: Any])
+    XCTAssertEqual(storedArgs["laneId"] as? String, "lane-2")
+    XCTAssertEqual(try XCTUnwrap(storedOps.first).ownerKey, "machine:host-outbox")
+
+    // Conflicting checkout and ambiguous namespaced lane must fail closed without queueing.
+    do {
+      _ = try await service.createChatSession(
+        laneId: workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-2", checkoutProjectId: "proj-other"),
+        provider: "claude",
+        targetProjectId: markedProject,
+        targetProjectRootPath: "/work/proj-2"
+      )
+      XCTFail("Expected conflicting checkout to fail closed.")
+    } catch is QueuedRemoteCommandError {
+      XCTFail("Conflicting checkout must not queue.")
+    } catch {
+      // Expected.
+    }
+    do {
+      _ = try await service.createChatSession(
+        laneId: workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-ambig"),
+        provider: "claude"
+      )
+      XCTFail("Expected ambiguous namespaced lane without project scope to fail closed.")
+    } catch is QueuedRemoteCommandError {
+      XCTFail("Ambiguous namespaced lane must not queue.")
+    } catch {
+      // Expected.
+    }
+    XCTAssertEqual(service.pendingOperationsForTesting().count, 1)
+
+    // Verify persisted outbox migration: unambiguous entries migrate cleanly;
+    // ambiguous or contradictory entries are dropped (fail closed).
+    func payloadData(_ dict: [String: Any]) throws -> Data {
+      try JSONSerialization.data(withJSONObject: dict)
+    }
+    let legacyEntries: [StoredOp] = [
+      StoredOp(
+        id: "op-migrate-marked", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-a", checkoutProjectId: "proj-a")]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: "machine:host-outbox", ownerKey: "machine:host-outbox",
+        projectId: syncFleetMarkedProjectId(machineKey: "machine:host-outbox", projectId: "proj-a"),
+        projectRootPath: "/work/a", fallbackToActiveProjectScope: true
+      ),
+      StoredOp(
+        id: "op-migrate-legacy-host", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": "lane-legacy"]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: "host-outbox", ownerKey: nil,
+        projectId: syncFleetMarkedProjectId(machineKey: "machine:host-outbox", projectId: "proj-legacy"),
+        projectRootPath: "/work/legacy", fallbackToActiveProjectScope: true
+      ),
+      StoredOp(
+        id: "op-drop-missing-owner", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": "lane-x"]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: nil, ownerKey: nil,
+        projectId: syncFleetMarkedProjectId(machineKey: "machine:host-outbox", projectId: "proj-x"),
+        projectRootPath: nil, fallbackToActiveProjectScope: true
+      ),
+      StoredOp(
+        id: "op-drop-wrong-owner", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": "lane-y"]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: "machine:host-outbox", ownerKey: "machine:host-outbox",
+        projectId: syncFleetMarkedProjectId(machineKey: "machine:other", projectId: "proj-y"),
+        projectRootPath: nil, fallbackToActiveProjectScope: true
+      ),
+      StoredOp(
+        id: "op-drop-ambig-checkout", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-z")]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: "machine:host-outbox", ownerKey: "machine:host-outbox",
+        projectId: nil, projectRootPath: nil, fallbackToActiveProjectScope: true
+      ),
+      StoredOp(
+        id: "op-drop-inferred-checkout", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-z")]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: "machine:host-outbox", ownerKey: "machine:host-outbox",
+        projectId: "proj-open", projectRootPath: "/work/open", fallbackToActiveProjectScope: true
+      ),
+      StoredOp(
+        id: "op-drop-conflict-checkout", kind: "command", action: "chat.create",
+        payload: try payloadData(["laneId": workRemoteLaneId(machineKey: "machine:host-outbox", laneId: "lane-c", checkoutProjectId: "proj-2")]),
+        queuedAt: "2026-12-28T00:00:00Z", hostId: "machine:host-outbox", ownerKey: "machine:host-outbox",
+        projectId: "proj-1", projectRootPath: nil, fallbackToActiveProjectScope: false
+      ),
+    ]
+    defaults.set(try JSONEncoder().encode(legacyEntries), forKey: pendingOpsKey)
+    let orphanSnapshot = PendingChatCreation(
+      id: "op-drop-missing-owner", projectId: "proj-x", projectRootPath: nil,
+      laneId: "lane-x", name: "Orphan", provider: "claude", model: "", queuedAt: "2026-12-28T00:00:00Z"
+    )
+    ADESharedContainer.defaults.set(try JSONEncoder().encode([orphanSnapshot]), forKey: pendingChatsKey)
+
+    let migrated = service.pendingOperationsForTesting()
+    XCTAssertEqual(migrated.map(\.id), ["op-migrate-marked", "op-migrate-legacy-host"])
+    XCTAssertEqual(try XCTUnwrap(migrated.first).projectId, "proj-a")
+    XCTAssertEqual(try XCTUnwrap(migrated.first).fallbackToActiveProjectScope, false)
+    XCTAssertEqual(try XCTUnwrap(migrated.dropFirst().first).projectId, "proj-legacy")
+    XCTAssertEqual(try XCTUnwrap(migrated.dropFirst().first).fallbackToActiveProjectScope, false)
+    XCTAssertTrue(service.pendingChatCreations.isEmpty)
+
+    let persistedAfterMigration = try JSONDecoder().decode([StoredOp].self, from: try XCTUnwrap(defaults.data(forKey: pendingOpsKey)))
+    XCTAssertEqual(persistedAfterMigration.map(\.ownerKey), ["machine:host-outbox", "machine:host-outbox"])
+    let firstMigratedArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(persistedAfterMigration.first).payload) as? [String: Any])
+    XCTAssertEqual(firstMigratedArgs["laneId"] as? String, "lane-a")
   }
 
   @MainActor

@@ -284,6 +284,16 @@ final class WorkChatProofMetadataCache {
     storeContainer(container, for: containerKey)
   }
 
+  /// Drops cached proof metadata on memory warning without bumping `epoch` or
+  /// cancelling in-flight proof requests/waiters. Sign-out must still use
+  /// `removeAll()` so pre-signout in-flight responses are rejected.
+  func trimOnMemoryWarning() {
+    entries.removeAll()
+    order.removeAll()
+    artifactsByContainer.removeAll()
+    containerOrder.removeAll()
+  }
+
   func removeAll() {
     epoch &+= 1
     entries.removeAll()
@@ -327,7 +337,9 @@ final class WorkChatProofMetadataCache {
         pendingTrailingLists[key] = PendingListOperation(request: trailing, operation: operation)
         return try await trailing.wait()
       }
-      return try await existing.wait()
+      // The leading request predates the change that queued a second read.
+      // Readers arriving now need the newer answer, even if it is empty.
+      return try await (pendingTrailingLists[key]?.request ?? existing).wait()
     }
     let request = WorkProofCoalescedRequest<WorkChatProofListFetchOutcome>()
     startListTask(for: key, request: request, operation: operation)
@@ -592,7 +604,8 @@ extension SyncService {
   ) async throws -> WorkChatProofListFetchOutcome {
     guard let route = chatProofRoute(for: sessionId) else { return .unavailable }
     let cache = WorkChatProofMetadataCache.shared
-    if !force, maxCacheAge > 0, cache.isFresh(for: route.ownerKey, maxAge: maxCacheAge),
+    if !force, maxCacheAge > 0, !cache.hasInFlightList(for: route.ownerKey),
+       cache.isFresh(for: route.ownerKey, maxAge: maxCacheAge),
        let entry = cache.cachedEntry(for: route.ownerKey) {
       return .loaded(entry.artifacts)
     }

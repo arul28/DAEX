@@ -1075,6 +1075,7 @@ final class MachineConnection {
     projectId: String? = nil,
     timeoutNanoseconds: UInt64,
     timeoutMessage: String,
+    disconnectOnTimeout: Bool = true,
     accept: ((Any) throws -> Void)? = nil,
     lateWriteAction: String? = nil,
     lateWriteMachineName: String? = nil
@@ -1101,7 +1102,7 @@ final class MachineConnection {
         let timeoutTask = Task { @MainActor [weak self] in
           try? await Task.sleep(nanoseconds: timeoutNanoseconds)
           guard !Task.isCancelled else { return }
-          self?.handleRequestTimeout(requestId: requestId, timeoutMessage: timeoutMessage)
+          self?.handleRequestTimeout(requestId: requestId, timeoutMessage: timeoutMessage, disconnectOnTimeout: disconnectOnTimeout)
         }
         pending[requestId] = PendingRequest(
           continuation: continuation,
@@ -1128,7 +1129,7 @@ final class MachineConnection {
     }
   }
 
-  private func handleRequestTimeout(requestId: String, timeoutMessage: String) {
+  private func handleRequestTimeout(requestId: String, timeoutMessage: String, disconnectOnTimeout: Bool) {
     if let pendingRequest = pending[requestId], let lateWrite = pendingRequest.lateWrite {
       recordLateWriteWaiter(requestId: requestId, waiter: lateWrite)
       resolve(
@@ -1142,7 +1143,7 @@ final class MachineConnection {
     // socket has actually been silent; a slow/busy cellular link still carrying
     // frames should not tear itself down because one heavy command timed out.
     if syncRequestTimeoutRecoveryAction(
-      disconnectOnTimeout: true,
+      disconnectOnTimeout: disconnectOnTimeout,
       now: ProcessInfo.processInfo.systemUptime,
       lastInboundMessageAt: lastInboundUptime > 0 ? lastInboundUptime : nil
     ) == .probeTransport {
@@ -1280,7 +1281,8 @@ final class MachineConnection {
     /// ledger answers a repeat with the first call's result.
     commandId: String? = nil,
     queueWhenOffline: Bool = false,
-    failurePolicy: SyncAttemptedLiveFailurePolicy = .preserveForManualRetry
+    failurePolicy: SyncAttemptedLiveFailurePolicy = .preserveForManualRetry,
+    disconnectOnTimeout: Bool = true
   ) async throws -> Any {
     let commandId = commandId ?? UUID().uuidString
     let holdLateWrite = syncShouldHoldLateWriteResult(
@@ -1305,6 +1307,7 @@ final class MachineConnection {
       requestId: commandId,
       timeoutNanoseconds: timeoutNanoseconds ?? SyncRequestTimeout.commandTimeoutNanoseconds(for: action),
       timeoutMessage: SyncRequestTimeout.message,
+      disconnectOnTimeout: disconnectOnTimeout,
       lateWriteAction: holdLateWrite ? action : nil,
       lateWriteMachineName: holdLateWrite ? machineName : nil
     )
@@ -1320,7 +1323,8 @@ final class MachineConnection {
       payload: ["action": action, "args": args],
       projectId: projectId,
       timeoutNanoseconds: SyncRequestTimeout.defaultTimeoutNanoseconds,
-      timeoutMessage: SyncRequestTimeout.message
+      timeoutMessage: SyncRequestTimeout.message,
+      disconnectOnTimeout: action != "readArtifact" && action != "readArtifactRange"
     )
     if let response = raw as? [String: Any], let ok = response["ok"] as? Bool, ok == false {
       let message = (response["error"] as? [String: Any])?["message"] as? String ?? "File request failed."

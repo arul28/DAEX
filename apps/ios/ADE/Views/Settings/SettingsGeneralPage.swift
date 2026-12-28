@@ -802,24 +802,25 @@ struct SettingsAdeHeroCard: View {
   private func machineRow(_ machine: SettingsMachine) -> some View {
     HStack(spacing: 10) {
       ADESettingsIconTile(symbol: machine.symbol, tint: machine.isLive ? .accent : .slate, size: 28)
-      // `title`, as every machine row shows it (`SettingsMachines.swift`), so
-      // two installs on one computer line up under the computer's own name.
-      Text(machine.title)
-        .font(.system(size: 14.5, weight: .medium))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-        .truncationMode(.tail)
-      // Stable is the default and needs no tag; Beta does, unless the
-      // install line beside the name already says it.
-      if machine.showsBetaTag {
-        ADEKitTag(text: "Beta", tone: .warn)
+      // Keep the computer identifiable even with a long beta version and
+      // an update action in the same row.
+      VStack(alignment: .leading, spacing: 3) {
+        Text(machine.title)
+          .font(.system(size: 14.5, weight: .medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(2)
+        HStack(spacing: 6) {
+          Text(machine.appVersion.map(adeVersionValue) ?? "—")
+            .font(.adeMono(12))
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+          if machine.showsBetaTag {
+            ADEKitTag(text: "Beta", tone: .warn)
+          }
+        }
       }
-      Spacer(minLength: 8)
-      Text(machine.appVersion.map(adeVersionValue) ?? "—")
-        .font(.adeMono(12))
-        .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
-        .fixedSize()
+      Spacer(minLength: 4)
       if machineUpdates.isBusy(machine) || machineUpdates.target(for: machine) != nil {
         SettingsMachineUpdateControl(machine: machine, origin: Self.updateOrigin)
           .fixedSize()

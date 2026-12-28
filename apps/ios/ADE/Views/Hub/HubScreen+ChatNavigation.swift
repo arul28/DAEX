@@ -104,6 +104,7 @@ extension SyncService {
 private enum HubChatOpenMode: Equatable {
   case deciding
   case activated(TerminalSessionSummary?)
+  case remoteTerminal(WorkRemoteTerminalContext)
   case failed(String)
 }
 
@@ -298,12 +299,18 @@ private struct HubChatCover: View {
     self.onClose = onClose
     let stub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
     if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
-      // Another machine: paint from the roster stub and stream through that
-      // machine's roster connection. Never activate the project (that would
-      // tear down the project socket for nothing).
-      _mode = State(initialValue: stub.map { .activated($0) } ?? .failed(
-        "Terminal sessions open from their machine's project. Open this project on its machine to see it."
-      ))
+      // Another machine: paint chats from the roster stub and stream terminals
+      // over that machine's roster connection when supported. Never activate
+      // the project (that would tear down the project socket for nothing).
+      if let stub {
+        _mode = State(initialValue: .activated(stub))
+      } else if let remote = Self.remoteTerminalContext(for: target, sync: syncService) {
+        _mode = State(initialValue: .remoteTerminal(remote))
+      } else {
+        _mode = State(initialValue: .failed(
+          "Terminal sessions open from their machine's project. Open this project on its machine to see it."
+        ))
+      }
       return
     }
     let ownerIsActive = syncService.isActiveProject(target.project)
@@ -314,6 +321,41 @@ private struct HubChatCover: View {
         canPaintFromStub: canPaint,
         requiresActivation: requiresActivation
       ) ? .activated(stub) : .deciding
+    )
+  }
+
+  /// Streams a peer terminal over its machine's light link when supported and
+  /// the owning project is booted (or just created the terminal on that peer).
+  private static func remoteTerminalContext(
+    for target: HubChatTarget,
+    sync: SyncService
+  ) -> WorkRemoteTerminalContext? {
+    guard !target.chat.isChatTool,
+          !target.chat.isIdentityChat,
+          let machineKey = target.machineKey,
+          machineKey != sync.workspaceMachineKey,
+          let connection = sync.machineFleet?.connection(for: machineKey),
+          connection.canStreamTerminals
+    else { return nil }
+    let projectBooted = target.allowsImmediateRemoteTerminal
+      || target.terminalSession != nil
+      || sync.machineFleet?.machine(for: machineKey)?.projects.first(where: { $0.projectId == target.project.id })?.booted == true
+    guard projectBooted else { return nil }
+    var summary = target.terminalSession ?? target.chat.asTerminalSessionSummary(
+      laneName: target.lane?.displayName ?? target.chat.laneId
+    )
+    if summary.laneName.isEmpty, let laneName = target.lane?.displayName {
+      summary.laneName = laneName
+    }
+    if (target.chat.provider ?? "").lowercased() == "shell",
+       (summary.toolType ?? "").lowercased() != "shell" {
+      summary.toolType = "shell"
+    }
+    return WorkRemoteTerminalContext(
+      machineKey: machineKey,
+      projectId: target.project.id,
+      rootPath: target.project.rootPath ?? "",
+      session: summary
     )
   }
 
@@ -386,6 +428,15 @@ private struct HubChatCover: View {
             }
           }
           .id(target.id)
+        case .remoteTerminal(let remote):
+          TerminalSessionScreen(
+            session: remote.session,
+            laneName: remote.session.laneName,
+            leading: .back,
+            remoteTerminal: remote
+          )
+          .environmentObject(syncService)
+          .id(target.id)
         case .failed(let message):
           HubChatActivationFailedView(
             projectName: target.project.displayName,
@@ -413,7 +464,17 @@ private struct HubChatCover: View {
   }
 
   private func decideAndOpen() async {
-    guard !hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) else { return }
+    if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
+      if makeRosterSessionStub(chat: target.chat, lane: target.lane) != nil { return }
+      if let remote = Self.remoteTerminalContext(for: target, sync: syncService) {
+        mode = .remoteTerminal(remote)
+      } else {
+        mode = .failed(
+          "Terminal sessions open from their machine's project. Open this project on its machine to see it."
+        )
+      }
+      return
+    }
     let generation = beginActivationAttempt()
     let sessionStub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
     let ownerIsActive = syncService.isActiveProject(target.project)
@@ -569,4 +630,9 @@ struct HubChatTarget: Identifiable, Equatable {
   var machineKey: String? = nil
   /// The chat the last run left open over the Hub.
   var isRestored = false
+  /// Optional terminal summary returned when starting a peer shell from the Hub.
+  var terminalSession: TerminalSessionSummary? = nil
+  /// True for a freshly created peer terminal whose roster row may not yet have
+  /// marked the project booted when the toast is tapped.
+  var allowsImmediateRemoteTerminal = false
 }

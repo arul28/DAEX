@@ -1176,9 +1176,16 @@ metadata request across citations, Chat Info and the Proof button. The cache
 key includes the computer, project or bot, and session. Reads go to that
 computer even when a local project has no artifact records. Concurrent retries
 share a single follow-up request. An unresolved citation keeps its caption and
-a manual retry. `WorkProofViewer` pages items. Videos read in
-2 MiB slices (`readArtifactRange`), auto-downloading up to 8 MiB. A downloaded
-video is kept in `WorkProofMediaCache` (Caches, keyed by artifact id and `uri`,
+a manual retry. Chat Info and the Proof button remain available while
+citations are loading. Both the project host and a computer with no project
+open can route proof requests by registered project ID.
+
+Cards that show the same media share one download. Scrolling one card away
+leaves the other card's request running. A chat allows one network download
+at a time in reduced-load mode and two otherwise. Cache hits skip that queue.
+`WorkProofViewer` pages items. Videos read in 2 MiB slices (`readArtifactRange`),
+auto-downloading up to 8 MiB. A downloaded video is kept in
+`WorkProofMediaCache` (Caches, keyed by owner, artifact ID and revision,
 400 MB least recently used), so reopening a chat, Share and **Save to Photos**
 (add-only Photos access) do not download it again.
 

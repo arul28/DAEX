@@ -35,6 +35,12 @@ struct HubCreatedChat: Equatable {
   /// `sessionId` is a start this phone runs: its page opens under the
   /// launch id, as a chat stub, and becomes the chat or terminal in place.
   var opensLaunchPage = false
+  /// Lane id on the owning checkout, when known at creation (used by shell/CLI
+  /// toast opens to keep peer terminal routing and workspace fallback scoped).
+  var laneId: String? = nil
+  /// Terminal summary returned by `startShellSession`, allowing immediate peer
+  /// terminal streaming before a roster delta arrives.
+  var terminalSession: TerminalSessionSummary? = nil
 
   /// Tool type for the toast's Open-shortcut stub. A CLI session must never
   /// read as a chat (the cross-project chat quick-look renders blank for it);
@@ -1244,7 +1250,9 @@ struct HubInlineComposer: View {
       onCreated(HubCreatedChat(
         projectId: project.id, projectRootPath: project.rootPath, projectName: project.displayName,
         laneName: laneName, sessionId: result.sessionId, isCli: true, provider: "shell",
-        machineKey: machineKey
+        machineKey: machineKey,
+        laneId: laneId,
+        terminalSession: result.session
       ))
     } catch {
       ADEHaptics.error()
@@ -1299,7 +1307,8 @@ struct HubInlineComposer: View {
       sessionId: sessionId,
       isCli: isCli,
       provider: provider,
-      machineKey: machineKey
+      machineKey: machineKey,
+      laneId: plainLaneId.isEmpty ? nil : plainLaneId
     ))
   }
 

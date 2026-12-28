@@ -13,7 +13,7 @@ The largest speedup on a constrained link came **after the first reply**. When t
 
 ## Controlled network results
 
-Windows, Node 24.13.1. The [benchmark](../../scripts/perf/net/mobile-cache-weak-net.bench.mts) runs the production sync host and command dispatcher over loopback sockets through the [network proxy](../../scripts/perf/net/slow-proxy.mjs). It uses a headless phone client and deterministic in-memory services with 20 lanes, 200 sessions and 24 PRs. The same host runs both protocols. Legacy activates changeset acknowledgements. The new client additionally advertises `mobileCacheV1`. The host skips changeset replay and sends invalidations. The profiles use no packet loss. LAN is unshaped, LTE is 10 Mbps with a 60 ms round trip, and 3G is 400 kbps in each direction with a 400 ms round trip.
+Windows, Node 24.13.1. The [benchmark](../../scripts/perf/net/mobile-cache-weak-net.bench.mts) runs the production sync host and command dispatcher over loopback sockets through the [network proxy](../../scripts/perf/net/slow-proxy.mjs). It uses a headless phone client and deterministic in-memory services with 20 lanes, 200 sessions and 24 PRs. The same host runs both protocols. Legacy activates changeset acknowledgements. The new client additionally advertises `mobileCacheV1`. The host skips changeset replay and sends invalidations. The profiles use no packet loss except for the retransmission check below. LAN is unshaped, LTE is 10 Mbps with a 60 ms round trip, and 3G is 400 kbps in each direction with a 400 ms round trip.
 
 The reported times start at connection initiation and end when a complete reply arrives, except for the separate follow-up and steady-state intervals below. The cold Work reply contains the first 20 rows. Idle reconnects receive a matching signature and busy reconnects receive a two-row delta. Real project reads, radio wake-up, TLS, packet loss, rendering and SQLite work on iPhone can all change these results. Small differences from two or three samples are inconclusive.
 
@@ -29,6 +29,19 @@ Medians of three paired runs per condition. Each run sends Work in the handshake
 | LTE | Reconnect, backlog | 213.7 → 217.9 | 79.1 → 93.0 | +17.6% |
 
 The first LTE reconnect run showed a 13.9 ms increase on the second request. In a separate nine-pair LTE repeat, median Work took 215.0 → 219.9 ms and Lanes after Work took 78.1 → 78.8 ms. The larger second-request difference did not persist. The small Work slowdown remained.
+
+### Retransmission check
+
+Medians of four paired runs per condition with Work in the handshake and Lanes requested immediately afterwards. The proxy delays a random 2% of pieces to model retransmission. The last column counts downstream bytes during the five seconds after the handshake, including both replies and any catch-up traffic.
+
+| Network | Scenario | Work (ms) | Lanes after Work (ms) | Downstream (KiB) |
+|---|---|---:|---:|---:|
+| 3G | Cold, backlog | 1614.0 → 1476.7 | 1130.4 → 467.8 | 151.2 → 11.7 |
+| 3G | Busy reconnect | 1433.0 → 1439.8 | 1043.7 → 469.8 | 59.5 → 10.0 |
+| LTE | Cold, backlog | 233.4 → 220.6 | 78.9 → 84.7 | 151.2 → 11.7 |
+| LTE | Busy reconnect | 223.2 → 222.9 | 164.6 → 93.1 | 59.5 → 10.0 |
+
+The 3G follow-up still arrived more than half a second sooner in both cases. Two intervals were slightly slower, by 6.8 ms for Work on 3G reconnect and 5.8 ms for Lanes on cold LTE. This sample is too small to distinguish those changes from run-to-run variation.
 
 ### Work included in the handshake
 
@@ -101,6 +114,7 @@ Run from the repository root after installing the CLI dependencies. Use a Mac si
 node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts --runs 2 --profiles lan,lte,3g --post-hello-ms 5000
 node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts --runs 2 --profiles 3g,lte --pipelined --scenarios cold_contended,reconnect_idle,reconnect_behind
 node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts --runs 3 --profiles 3g,lte --pipelined --followup-lanes --scenarios cold_contended,reconnect_behind --post-hello-ms 5000
+node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts --runs 4 --profiles 3g,lte --pipelined --followup-lanes --scenarios cold_contended,reconnect_behind --post-hello-ms 5000 --loss 2
 node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts --runs 9 --profiles lte --pipelined --followup-lanes --scenarios reconnect_behind --post-hello-ms 5000
 ```
 

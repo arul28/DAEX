@@ -193,7 +193,7 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
     let asleep = machine.state != .live
       && syncService.cloudServerInstance(fleetKey: machine.machineKey)?.isResting == true
     if syncService.isCloudFleetKey(machine.machineKey) {
-      if workspaceLinkIsCloud {
+      if workspaceLinkIsCloud, !rows.isEmpty {
         rows[0].projectCount += machine.projects.count
         rows[0].workingCount += working
         // ADE Cloud is up while any of its computers is, the workspace owner or not.
@@ -250,7 +250,7 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
       }
       tone = .neutral
     }
-    rows.insert(
+    rows.append(
       DuoHomeMachine(
         id: "duo-ade-cloud",
         name: ADECloudMachine.name,
@@ -259,8 +259,7 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
         projectCount: cloud.projects,
         workingCount: cloud.working,
         isLive: cloud.live
-      ),
-      at: 1
+      )
     )
   }
   return rows.sorted {

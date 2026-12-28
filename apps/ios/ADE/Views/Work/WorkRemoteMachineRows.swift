@@ -424,9 +424,14 @@ private let workRemoteCheckoutMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKe
 /// SyncService publish.
 private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteRepoMemoEntry>(capacity: 16)
 
-func resetWorkRemoteRepoMemoForTesting() {
+/// Drops cached per-machine remote checkout and repo memos on sign-out or memory warning.
+func clearWorkRemoteRepoMemos() {
   workRemoteCheckoutMemo.removeAll()
   workRemoteRepoMemo.removeAll()
+}
+
+func resetWorkRemoteRepoMemoForTesting() {
+  clearWorkRemoteRepoMemos()
 }
 
 /// The account project of the open folder, for `workRemoteMachineRepos`.

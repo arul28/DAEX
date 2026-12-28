@@ -119,4 +119,5 @@ func removeSavedScreens() {
   WorkProofShapes.removeAll()
   workPurgeMarkdownRenderCaches()
   rosterResetProjectIndexCache()
+  clearWorkRemoteRepoMemos()
 }

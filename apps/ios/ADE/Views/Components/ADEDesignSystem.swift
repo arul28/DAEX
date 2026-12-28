@@ -938,7 +938,14 @@ enum ADEMotion {
 final class ADEImageCache {
   static let shared = ADEImageCache()
 
-  private let memoryCache = NSCache<NSString, NSData>()
+  // A long chat can load many full-size proofs. Keep compressed bytes on
+  // disk after eviction and account for them independently of decoded images.
+  private let memoryCache: NSCache<NSString, NSData> = {
+    let cache = NSCache<NSString, NSData>()
+    cache.countLimit = 256
+    cache.totalCostLimit = 32 * 1024 * 1024
+    return cache
+  }()
   private let decodedImageCache: NSCache<NSString, UIImage> = {
     let cache = NSCache<NSString, UIImage>()
     cache.countLimit = 128
@@ -968,6 +975,8 @@ final class ADEImageCache {
     NotificationCenter.default.addObserver(
       forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
     ) { [weak self] _ in
+      self?.memoryCache.removeAllObjects()
+      self?.decodedImageCache.removeAllObjects()
       self?.faces.withLockUnchecked { $0.drop() }
     }
   }
@@ -979,7 +988,7 @@ final class ADEImageCache {
 
     let url = cacheDirectory.appendingPathComponent(diskFilename(for: key))
     guard let data = try? Data(contentsOf: url) else { return nil }
-    memoryCache.setObject(data as NSData, forKey: key as NSString)
+    memoryCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
     return data
   }
 
@@ -1053,7 +1062,7 @@ final class ADEImageCache {
 
   func store(_ data: Data, for key: String) {
     let nsKey = key as NSString
-    memoryCache.setObject(data as NSData, forKey: nsKey)
+    memoryCache.setObject(data as NSData, forKey: nsKey, cost: data.count)
     // Whoever draws the new bytes decodes them: here it would be on the caller's thread.
     decodedImageCache.removeObject(forKey: nsKey)
     for size in boundedSizes.withLock({ $0 }) {
