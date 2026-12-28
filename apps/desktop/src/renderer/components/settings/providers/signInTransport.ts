@@ -19,6 +19,7 @@
  *   swapping web account panels during a brief reconnect flicker.
  */
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { stripAnsiSequences } from "../../../../shared/ansiStrip";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import {
   isMachineNeedsUpdateError,
@@ -392,4 +393,28 @@ export function useSignInPoll({
       }
     };
   }, [active, immediate, intervalMs, reconnectIntervalMs, timeoutMs]);
+}
+
+// Work on the accumulated stream, never on individual packets. Claude prints
+// a blank line or its next prompt after the link. Do not publish a partial URL.
+export function claudeLoginUrl(output: string): string | null {
+  const text = stripAnsiSequences(output).replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const start = lines[i]!.match(/https:\/\/[^\s<>"']*/i)?.[0];
+    if (!start) continue;
+    let link = start;
+    let next = i + 1;
+    while (next < lines.length && /^[\w%&+./=?#~:-]+$/.test(lines[next]!.trim())) {
+      link += lines[next++]!.trim();
+    }
+    if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
+    try {
+      const url = new URL(link);
+      if (next === lines.length - 1 && !lines[next]!.trim()) continue;
+      if (!url.username && !url.password && !url.port && /(^|\.)(claude\.ai|anthropic\.com)$/i.test(url.hostname)
+        && url.search && /auth|login/i.test(url.pathname)) return link;
+    } catch { /* Another output chunk may finish the link. */ }
+  }
+  return null;
 }

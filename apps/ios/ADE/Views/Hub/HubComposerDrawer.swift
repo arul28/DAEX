@@ -621,6 +621,9 @@ struct HubInlineComposer: View {
     .onChange(of: canStartNewProject) { _, _ in reconcileDestination() }
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
+    .onChange(of: cloudClaude, initial: true) { _, required in
+      if required { sessionMode = .cli }
+    }
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
       guard mode == .cli else { return }
@@ -658,6 +661,7 @@ struct HubInlineComposer: View {
     }
     .onChange(of: selectedLaneId) { _, _ in rememberLiveSelection() }
     .onChange(of: pickedMachineKey) { _, _ in
+      selectedModelOption = nil
       rememberLiveSelection()
       // Issue links name things on the previous machine (Work's rule).
       launchIssues.removeAll()
@@ -853,6 +857,7 @@ struct HubInlineComposer: View {
   private func move(to copy: HubComposerCopy) {
     guard !isPicked(copy) else { return }
     copyFirst = nil
+    if pickedMachineKey != copy.machineKey { selectedModelOption = nil }
     pickedMachineKey = copy.machineKey
     pickedProjectId = copy.project.id
   }
@@ -1561,6 +1566,10 @@ struct HubInlineComposer: View {
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
     errorIsGitHubHold = false
+    guard !cloudClaude || sessionMode == .cli else {
+      errorMessage = "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
+      return false
+    }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -1587,6 +1596,7 @@ struct HubInlineComposer: View {
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
         presetId: nil,
+        credentialId: cloudCredentialId,
         accountId: nil,
         issues: issues,
         rawText: rawText,
@@ -1858,6 +1868,15 @@ struct HubInlineComposer: View {
 
   /// An ADE Cloud lane computer exists for its one lane: its main checkout is
   /// left out and no new lane is made there.
+  var cloudCredentialId: String? {
+    let entry = pickedAccountCloud ? cloudLaunches.catalog?.providers.first { $0.provider == provider } : nil
+    return workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
+  }
+
+  var cloudClaude: Bool {
+    workCloudClaudeRequiresCli(onCloud: pickedMachineIsCloud, provider: provider, credentialId: cloudCredentialId)
+  }
+
   private var pickedMachineIsCloud: Bool {
     pickedAccountCloud || syncService.isCloudFleetKey(pickedMachineKey ?? syncService.workspaceMachineKey)
   }

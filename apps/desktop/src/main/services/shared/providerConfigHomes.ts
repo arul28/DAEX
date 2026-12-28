@@ -52,6 +52,22 @@ function trimmed(value: string | undefined): string | null {
   return next?.length ? next : null;
 }
 
+/** Keep the unscoped Keychain service for the ordinary, unset home. */
+export function baseClaudeLoginHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (shouldIsolateEmbeddedProviderLogins(env.ADE_RUNTIME_PROFILE, env)) {
+    const root = path.resolve(env.ADE_HOME?.trim() || resolveDefaultAdeHome(null), "provider-homes", "claude");
+    const configured = trimmed(env.CLAUDE_CONFIG_DIR);
+    if (configured && path.isAbsolute(configured)) {
+      const relative = path.relative(root, configured);
+      if (relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+        return path.resolve(configured);
+      }
+    }
+    return path.join(root, "default");
+  }
+  return trimmed(env.CLAUDE_CONFIG_DIR) ? claudeConfigHome({ env }) : undefined;
+}
+
 /** `CLAUDE_CONFIG_DIR` names the config directory itself. */
 export function claudeConfigHome(args: HomeArg = {}): string {
   const configured = trimmed((args.env ?? process.env).CLAUDE_CONFIG_DIR);
