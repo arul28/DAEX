@@ -1425,7 +1425,9 @@ export function createBrainProjectActionsSyncHandler(
       }
       case "roster_chats_request": {
         if (!rosterFanout.enabled) break;
-        send(peer.ws, "roster_chats", await rosterFanout.chatPage(envelope.payload), envelope.requestId);
+        const page = await rosterFanout.chatPage(envelope.payload);
+        if (!isCurrent() || !peer.authenticated) break;
+        send(peer.ws, "roster_chats", page, envelope.requestId);
         break;
       }
       case "heartbeat": {
