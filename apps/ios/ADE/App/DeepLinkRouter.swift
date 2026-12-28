@@ -497,7 +497,7 @@ final class DeepLinkRouter {
     case "account.sign-out": return ["Leaving"]
     case "account.promo-code": return ["Invite", "Promo code"]
     case "agents.dictation": return ["Dictation"]
-    case "agents.harnesses": return ["Custom providers"]
+    case "agents.harnesses": return ["Agent presets"]
     case "appearance.streamer-mode": return ["Streamer mode"]
     case "chat.fast-mode": return ["Allow Fast mode"]
     case "chat.send-with-enter": return [SettingsChatTopic.composer.title]

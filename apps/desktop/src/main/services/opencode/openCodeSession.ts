@@ -11,6 +11,7 @@ import { ADE_OPENCODE_LAUNCH_ENV } from "../../../shared/cliLaunch";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { pinnedToolNotReadyError } from "../ai/pinnedProviderTools";
 import { readOpenCodeDb } from "./openCodeCredentials";
+import { ensureOpenCodeApiConnectionsForLaunch } from "./openCodeApiConnections";
 import {
   buildOpenCodeConfig,
   openCodeProfileFor,
@@ -254,6 +255,7 @@ export async function startOpenCodeChatSession(args: {
   logger?: Logger | null;
 }): Promise<OpenCodeSessionHandle> {
   await ensureOpenCodeAvailable();
+  await ensureOpenCodeApiConnectionsForLaunch(args.model, args.logger);
   const lease = await acquireOpenCodeServer({
     profile: openCodeProfileFor({
       projectConfig: args.config.projectConfig,
@@ -407,6 +409,9 @@ export async function runOpenCodeTextPrompt(args: {
   // A first-use download can take minutes; a caller that gave up meanwhile
   // gets no session and no prompt.
   if (args.signal?.aborted) throw new Error("OpenCode prompt aborted.");
+  const targetModel = helperModelRef(args.modelDescriptor, args.reasoningEffort);
+  await ensureOpenCodeApiConnectionsForLaunch(targetModel, args.logger);
+  if (args.signal?.aborted) throw new Error("OpenCode prompt aborted.");
   const lease = await acquireOpenCodeServer({
     profile: sharedOpenCodeProfileFor(args.config.projectConfig),
     config: buildOpenCodeConfig(args.config),
@@ -432,7 +437,7 @@ export async function runOpenCodeTextPrompt(args: {
     const created = await client.session.create({
       location: { directory: args.directory },
       agent: args.agent ?? "ade-helper",
-      model: helperModelRef(args.modelDescriptor, args.reasoningEffort),
+      model: targetModel,
     });
     sessionId = created.id;
     await applyOpenCodeSessionContext({ client, sessionId }, { instructions: args.system });

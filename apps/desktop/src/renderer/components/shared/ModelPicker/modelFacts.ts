@@ -5,6 +5,7 @@ import {
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
 import { openCodeHouseProviderName } from "../../../../shared/opencodeProviders";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { ADE_FREE_MODEL_MAKER_LABELS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelById } from "../../../../shared/adeFreeModels";
 import type { AdeFreeModelCost } from "../../../../shared/adeFreeModels";
 import { freeModelSourceLabel } from "../../../../shared/freeModels";
@@ -68,6 +69,13 @@ export function runsOnLabel(model: ModelDescriptor): string {
 
 export function subProviderLabel(model: ModelDescriptor): string | null {
   const sub = (model as ModelDescriptor & { subProvider?: string }).subProvider;
+  if (isOpenCodeApiConnectionProviderId(model.openCodeProviderId)) {
+    // Account catalog rows are named "<connection> · <model>". Live rows
+    // carry the provider name directly. Neither should expose a routing UUID.
+    const suffix = " · " + model.openCodeModelId;
+    if (model.displayName.endsWith(suffix)) return model.displayName.slice(0, -suffix.length);
+    return sub?.trim() && sub !== model.openCodeProviderId ? sub.trim() : "API connection";
+  }
   if (typeof sub === "string" && sub.trim().length) return sub.trim();
   if (isPiRoutedModel(model) && model.piProviderId) {
     const label = formatPiProviderLabel(model.piProviderId);

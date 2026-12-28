@@ -36,13 +36,20 @@ daex machines list --projects --capabilities --text  # online machines, live loa
 daex devices --text                                  # simulators, emulators, screens, live load & per-machine capabilities
 ```
 
-An own computer that is `healthy` and has this project: run a normal check there
-at once (`daex shell start --machine "<name>"`; unpushed commits sync up to
-16 MiB) and say what ran where. Ask first, with the reason (`daex chat ask` for
-shells; devices show DAEX's own card), if it is `busy`, low on memory or
-battery, has `checks: ask`, needs `--clone`, or the work is heavy or opens
-windows there. How: **Other machines on the account** below and
-`references/machines.md`; devices: daex-computer-use `references/other-machines.md`.
+Run a normal check on a healthy computer the person owns that has this project
+(`daex shell start --machine "<name>"` syncs up to 16 MiB of unpushed commits).
+Say what ran where. For shell checks, ask first and explain why if it is busy,
+low on memory or battery, has `checks: ask`, needs `--clone`, or the work is
+heavy or opens windows. See `references/machines.md`.
+
+For iOS Simulator and Android Emulator use DAEX's device commands. Keep the
+person's saved computer. When only load blocks it, tell them once you'll wait
+and can show other options on request. On `device_pick_cooling` or
+`answerWait.state = cooling`, continue other work. DAEX wakes the chat to
+retry on that computer. Don't poll, schedule a second wake or switch on your
+own. If the person requests a change, show the picker once. If a card is
+already open, let them answer it. Never treat a wake as approval. See
+daex-computer-use `references/other-machines.md`.
 
 None fits: the lists end with what this account can run on DAEX Cloud. Read
 **daex-cloud**. DAEX's card asks about credits, so don't ask in chat.

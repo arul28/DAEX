@@ -4,6 +4,32 @@ import XCTest
 /// Account API contracts through the phone's public client. In particular, silent proof
 /// requests must name the right targets, and older server responses must remain usable.
 final class CloudAccountRequestTests: XCTestCase {
+  func testConnectionSaveAndDeletePreserveTheComputerScopeAndRevision() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CloudAccountStubProtocol.self]
+    let client = CloudServerClient(baseURL: URL(string: "https://account.test")!, token: "account",
+                                   session: URLSession(configuration: config))
+    defer { CloudAccountStubProtocol.reset() }
+    let draft = ApiConnectionDraft(name: "Test", format: "chat", baseUrl: "https://gateway.example.com/v1",
+      whereScope: .init(whereMode: .only, machines: ["mac"]), key: "fixture-secret", headers: [])
+    CloudAccountStubProtocol.answer = Data("""
+      {"connection":{"id":"e1dd4b91-8008-4c13-8da6-e26d290bb427","name":"Test","format":"chat",
+       "baseUrl":"https://gateway.example.com/v1","where":{"mode":"only","machines":["mac"]},
+       "models":["org/example"],"keyTail":"cret","headerNames":[],"revision":"2026-12-28T08:00:00.000Z"}}
+      """.utf8)
+    let saved = try await client.saveApiConnection(draft: draft, models: ["org/example"], testedModel: nil, revision: nil)
+    XCTAssertEqual(CloudAccountStubProtocol.request?.url?.absoluteString, "https://account.test/cloud/api-connections")
+    XCTAssertEqual(CloudAccountStubProtocol.bearers, ["Bearer account"])
+    let body = try JSONSerialization.jsonObject(with: XCTUnwrap(CloudAccountStubProtocol.body)) as? [String: Any]
+    let sent = try XCTUnwrap(body?["draft"] as? [String: Any])
+    XCTAssertEqual(sent["where"] as? NSDictionary, ["mode": "only", "machines": ["mac"]] as NSDictionary)
+    XCTAssertEqual(sent["key"] as? String, draft.key)
+    XCTAssertFalse(saved.whereScope.allowsCloud)
+    CloudAccountStubProtocol.answer = Data(#"{"ok":true}"#.utf8)
+    try await client.deleteApiConnection(id: saved.id, revision: saved.revision)
+    XCTAssertEqual(CloudAccountStubProtocol.deleteRequest?.value(forHTTPHeaderField: "If-Match"), saved.revision)
+  }
+
   private struct Case {
     let name: String
     let path: String

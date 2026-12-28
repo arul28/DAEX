@@ -5189,7 +5189,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
   { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
-  { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "OpenCode on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
+  { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "antigravity", label: "Antigravity", remoteSignIn: "desktop", reason: "Antigravity signs in with Google in a browser on the same computer.", accountSignIn: null },
   // Qwen's own OAuth sign-in ended on 2026-04-15; Qwen Code runs on a DashScope API key.

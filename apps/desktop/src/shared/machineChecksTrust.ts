@@ -216,7 +216,7 @@ export function evaluateSavedPeerPick(input: {
   nowMs: number;
   machineName: string;
   graceMs?: number;
-}): { reuse: boolean; notice: string | null } {
+}): { reuse: boolean; notice: string | null; waitForRoom?: false } | { reuse: false; notice: string; waitForRoom: true } {
   const { decision, savedAtMs, nowMs, machineName } = input;
   if (decision.allow === true) return { reuse: true, notice: null };
   // Ownership/Cloud revalidation explicitly failed: never reuse a saved local-peer
@@ -240,6 +240,15 @@ export function evaluateSavedPeerPick(input: {
     && nowMs - savedAtMs <= graceMs
     && savedAtMs - nowMs <= SAVED_PEER_PICK_FUTURE_SKEW_MS;
   if (withinGrace) return { reuse: true, notice: null };
+  // Busy is temporary only when load is the sole reason. A disabled or
+  // unhydrated setting can carry the same busy telemetry but still needs consent.
+  if (decision.reason === "busy") {
+    return {
+      reuse: false,
+      waitForRoom: true,
+      notice: `${machineName} is busy${decision.load ? ` (${decision.load.summary})` : ""}.`,
+    };
+  }
   if (decision.busy === true) {
     return {
       reuse: false,

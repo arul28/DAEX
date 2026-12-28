@@ -2135,6 +2135,7 @@ import {
   openCodeUsageLimit,
   type OpenCodeTurnMapper,
 } from "./openCodeEventMapper";
+import { ensureOpenCodeApiConnectionsLoaded } from "../opencode/openCodeApiConnections";
 import { lastOpenCodeDiscoveredLocalModels, openCodeInventoryGeneration, peekOpenCodeInventoryCache, probeOpenCodeProviderInventory } from "../opencode/openCodeInventory";
 import { launchModelRequiredMessage, unknownModelHint } from "../../../shared/launchModelRule";
 import { inspectLocalProvider } from "../ai/localModelDiscovery";
@@ -15059,6 +15060,8 @@ function isClaudeStaleSessionError(err: unknown): boolean {
 
 /** What the brain's device picks need from the chats, and the chats from them. */
 export type DevicePickHost = {
+  /** Stop and teardown also cancel outstanding idle peer checks. */
+  cancelPeerWaits?(sessionId?: string): void;
   /** The person's pick that covers this chat, or null. A cheap, local read. */
   pickFor(sessionId: string, kind: DevicePickKind): DevicePick | null;
   /** The person wrote in this chat. `agentSaid`: the agent's last message, which a bare "yes" may answer instead. */
@@ -27393,6 +27396,7 @@ export function createAgentChatService(args: {
     options: { stopIfUnused?: boolean } = {},
   ): Promise<T> => {
     if (managed.runtime?.kind === "opencode") return await fn(managed.runtime.handle.client);
+    await ensureOpenCodeApiConnectionsLoaded(logger);
     const personal = isPersonalSession(managed.session);
     const lease = await acquireOpenCodeServer({
       profile: personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(projectConfigService.get().effective),
@@ -96435,6 +96439,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatInterruptResult> => {
     const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
     assertChatRuntimeOwnedHere(args.sessionId, "interrupt");
+    if (internalOptions.cancelAutoResume) devicePickHost?.cancelPeerWaits?.(args.sessionId);
     visited.add(args.sessionId);
     const stopped = managedSessions.get(args.sessionId);
     // The messages on their way in now are the ones this Stop takes back. DAEX's own stops (turn recovery, a
@@ -103110,6 +103115,7 @@ export function createAgentChatService(args: {
 
   const forceDisposeManagedSession = (managed: ManagedChatSession, reason: string): void => {
     const sessionId = managed.session.id;
+    devicePickHost?.cancelPeerWaits?.(sessionId);
     rejectActiveSessionTurnCollector(sessionId, reason);
     clearSubagentSnapshots(sessionId);
     closeDeviceCards(managed);
@@ -108222,6 +108228,7 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const managed = ensureManagedSession(sessionId);
     managed.closing = true;
+    devicePickHost?.cancelPeerWaits?.(sessionId);
     heldSends.stop(sessionId);
     // A turn whose agent still starts ends here, as with Stop, not with that start's error.
     stopTurnShownBeforeRuntime(managed);
@@ -108525,6 +108532,7 @@ export function createAgentChatService(args: {
     automaticContinuityRecoveryAt.delete(trimmedSessionId);
     const existing = sessionService.get(trimmedSessionId);
     // A chat that goes away takes its waiting messages with it, or one would start it again.
+    devicePickHost?.cancelPeerWaits?.(trimmedSessionId);
     heldSends.stop(trimmedSessionId);
     if (!existing) {
       // Idempotent, for the same reason the mid-flight `if (!current) return`
@@ -108860,6 +108868,7 @@ export function createAgentChatService(args: {
     const existing = sessionService.get(trimmedSessionId);
     if (!existing) throw new Error(`Chat session '${trimmedSessionId}' was not found.`);
     const movedAway = isChatMovedAway(trimmedSessionId);
+    devicePickHost?.cancelPeerWaits?.(trimmedSessionId);
     heldSends.stop(trimmedSessionId);
     if (isTrackedAgentCliRow(existing)) {
       await cancelScheduledWorkFor(trimmedSessionId);
@@ -108986,6 +108995,7 @@ export function createAgentChatService(args: {
     flushAllCoalescedPersists();
     flushPendingLaunchDefaults();
     serviceDisposed = true;
+    devicePickHost?.cancelPeerWaits?.();
     heldSends.stopAll();
     forgetLiveTurnProject(projectRoot);
     runtimeBudget.unregister(runtimeBudgetParticipant);

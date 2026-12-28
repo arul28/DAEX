@@ -5904,6 +5904,7 @@ export function createMultiProjectRpcRequestHandler(
             target: target.ownRunner ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX) : machinePlace(target.machineKey),
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(work.action),
+            peerAction: work.action,
             approved: target.ownRunner,
             alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });

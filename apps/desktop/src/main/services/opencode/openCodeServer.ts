@@ -21,6 +21,8 @@ import { probeOpenCodeBinaryQuarantine, resolveOpenCodeBinaryPath } from "./open
 import { pinnedToolNotReadyError } from "../ai/pinnedProviderTools";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { pinnedToolSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
+import { getOpenCodeApiConnectionProviders, isOpenCodeApiConnectionProviderId, registerApiConnectionServerSync } from "./openCodeApiConnections";
+import type { OpenCodeProviderMap } from "./openCodeConfig";
 import {
   ADE_OPENCODE_MANAGED_ENV,
   ADE_OPENCODE_OWNER_PID_ENV,
@@ -778,7 +780,7 @@ async function launchOpenCodeServerWithRetry(
 }
 
 function logServerEvent(
-  logger: Logger | null | undefined,
+  logger: Pick<Logger, "info"> | null | undefined,
   event: string,
   entry: OpenCodeServerEntry,
   extra: Record<string, unknown> = {},
@@ -1135,6 +1137,81 @@ export function peekOpenCodeServerUrl(profile: OpenCodeServerProfile): string | 
   const entry = serverEntries.get(profile.key);
   return entry && !entry.closed ? entry.server.url : null;
 }
+
+function applyApiConnectionProvidersToEntry(
+  entry: OpenCodeServerEntry,
+  apiConnectionProviders: OpenCodeProviderMap,
+  logger?: Pick<Logger, "info" | "warn"> | null,
+): boolean {
+  if (entry.closed) return false;
+  let running: OpenCodeServerConfig;
+  try {
+    running = JSON.parse(entry.configJson) as OpenCodeServerConfig;
+  } catch {
+    return false;
+  }
+  const existingProviders =
+    running.providers && typeof running.providers === "object" && !Array.isArray(running.providers)
+      ? (running.providers as Record<string, unknown>)
+      : {};
+  const nextProviders: Record<string, unknown> = {};
+  for (const [id, block] of Object.entries(existingProviders)) {
+    if (!isOpenCodeApiConnectionProviderId(id)) nextProviders[id] = block;
+  }
+  for (const [id, block] of Object.entries(apiConnectionProviders)) {
+    if (isOpenCodeApiConnectionProviderId(id)) nextProviders[id] = block;
+  }
+  const nextConfig: Record<string, unknown> = { ...running };
+  if (Object.keys(nextProviders).length > 0) nextConfig.providers = nextProviders;
+  else delete nextConfig.providers;
+  const nextJson = JSON.stringify(nextConfig);
+  if (nextJson === entry.configJson) return false;
+  writeProfileConfig(entry.configFile, nextJson);
+  entry.configJson = nextJson;
+  logServerEvent(logger, "opencode.server_config_updated", entry);
+  return true;
+}
+
+/**
+ * Reconcile synced account API connection providers (`daex-<uuid>`) in every
+ * running (and in-flight starting) OpenCode server's config file so OpenCode
+ * hot-reloads additions, rotations, deletions, withheld changes, and sign-outs
+ * without starting any new server or disturbing other providers/agents/MCP.
+ */
+export function syncRunningOpenCodeServerApiConnections(
+  apiConnectionProviders: OpenCodeProviderMap,
+  logger?: Pick<Logger, "info" | "warn"> | null,
+): number {
+  let updated = 0;
+  for (const entry of [...serverEntries.values()]) {
+    if (entry.closed) continue;
+    try {
+      if (applyApiConnectionProvidersToEntry(entry, apiConnectionProviders, logger)) updated += 1;
+    } catch (error) {
+      logger?.warn("opencode.server_api_connections_sync_failed", {
+        profile: entry.key,
+        error: error instanceof Error ? error.name : "unknown",
+      });
+    }
+  }
+  for (const pending of inFlightEntries.values()) {
+    void pending.then((entry) => {
+      if (entry.closed) return;
+      try {
+        // Re-read the latest synced providers when the server finishes starting.
+        applyApiConnectionProvidersToEntry(entry, getOpenCodeApiConnectionProviders(), logger);
+      } catch (error) {
+        logger?.warn("opencode.server_api_connections_sync_failed", {
+          profile: entry.key,
+          error: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }, () => {});
+  }
+  return updated;
+}
+
+registerApiConnectionServerSync(syncRunningOpenCodeServerApiConnections);
 
 export function shutdownOpenCodeServers(filter: { key?: string } = {}, logger?: Logger | null): void {
   for (const entry of [...serverEntries.values()]) {

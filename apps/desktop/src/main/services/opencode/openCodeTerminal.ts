@@ -22,6 +22,7 @@ import {
   sharedOpenCodeProfileFor,
 } from "./openCodeConfig";
 import { readOpenCodeDb, resolveAdeOpenCodeDbPath } from "./openCodeCredentials";
+import { ensureOpenCodeApiConnectionsForLaunch } from "./openCodeApiConnections";
 import { lastOpenCodeDiscoveredLocalModels } from "./openCodeInventory";
 import {
   ADE_FREE_MODELS_CHAT_ONLY_MESSAGE,
@@ -306,6 +307,7 @@ export async function attachOpenCodeTerminal(args: {
   const lineRest = direct && line ? splitOpenCodeArgs(line.args).rest : rest;
 
   const mcpServers = args.mcpServers && Object.keys(args.mcpServers).length ? args.mcpServers : undefined;
+  await ensureOpenCodeApiConnectionsForLaunch(model, args.logger);
   const lease = await acquireOpenCodeServer({
     profile: mcpServers
       ? openCodeProfileFor({ projectConfig: args.projectConfig, mcpServers })

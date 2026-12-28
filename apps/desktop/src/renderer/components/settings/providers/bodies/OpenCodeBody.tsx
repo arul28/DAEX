@@ -280,14 +280,14 @@ function AdvancedOpenCode({ ctx }: { ctx: ProvidersViewContext }) {
     return (
       <ProjectConfigNote
         machineName={ctx.machineName}
-        sentence="Local model servers, custom providers and model slugs are saved per project."
+        sentence="Local servers, project endpoints and model slugs are saved per project."
       />
     );
   }
   return (
     <details style={{ border: `1px solid ${COLORS.border}`, background: COLORS.cardBg }}>
       <summary style={{ cursor: "pointer", padding: "10px 12px", fontSize: 11, fontFamily: SANS_FONT, fontWeight: 600, color: COLORS.textSecondary, listStyle: "none" }}>
-        Advanced — custom providers &amp; model slugs
+        Advanced — project endpoints &amp; model slugs
       </summary>
       <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 18, borderTop: `1px solid ${COLORS.border}` }}>
         {/* Was a six-field form with two Save buttons that both lit up when

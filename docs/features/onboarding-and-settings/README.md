@@ -286,6 +286,7 @@ Renderer components are under `renderer/components/`.
 - Voice: `VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
   `DictationSection.tsx`.
 - Providers: `ProvidersSection.tsx`, `providers/ProviderDetailPage.tsx`,
+  `providers/connections/` (account API connections),
   `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
@@ -1036,6 +1037,29 @@ the global chord (both Cmd on macOS, both Ctrl on Windows); see
   only.
 
 ## Providers
+
+**Settings → Providers → Connect API provider** opens the account editor.
+The model picker and the OpenCode page lead to the same connections.
+Name the connection, choose its API format, enter the base URL and credentials,
+then choose the computers that may use it. **DAEX Cloud** includes current and
+future Cloud computers. A separate connection can use a different key at the
+same address.
+
+The second step lists models or accepts manual IDs. Azure uses deployment
+names. **Test model** sends a short prompt that the provider may bill. For
+public HTTPS endpoints, the account directory makes the request without
+starting a computer. A localhost check runs on the desktop hosting the
+server. Exclude DAEX Cloud for localhost.
+
+Each connection has one encrypted account vault entry containing the URL,
+format, models, key and custom headers. Changing the destination or format
+requires fresh credentials. The account editor receives masked summaries.
+Authorized computers give OpenCode a temporary runtime configuration with
+the credentials. Removing access takes effect as the computer syncs. To
+invalidate the key itself, revoke it at the provider.
+
+**Agent presets** save a choice of agent and model. **Project endpoints**
+under OpenCode's advanced options keep the existing project configuration.
 
 `ProvidersSection.tsx` has one page per provider. With one computer it is the
 whole page. With several (`ProvidersPlace`, `SettingsMachineScope.tsx`):

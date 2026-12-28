@@ -1,3 +1,5 @@
+import { apiConnectionId, apiConnectionPath, type ApiConnectionOperation, type ApiConnectionResult } from "./apiConnections";
+
 /**
  * A typed client for ADE Cloud's server routes (`/cloud/*` on the account
  * directory), for callers with no computer of their own: the web client, the
@@ -752,6 +754,22 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       request<CloudRemoteSignInStatus>("GET", `${instancePath(instanceId)}/sign-ins/${encodeURIComponent(jobId)}`, { timeoutMs: timeoutMs * 3 }),
 
     /* ---- The account's ADE Cloud sign-ins (status only, never a value) ---- */
+    apiConnections: (op: ApiConnectionOperation): Promise<ApiConnectionResult> => {
+      switch (op.action) {
+        case "list":
+          return request("GET", apiConnectionPath);
+        case "models":
+        case "test":
+          return request("POST", apiConnectionPath + "/" + op.action, { body: op, timeoutMs: 24_000 });
+        case "save":
+          return request("PUT", apiConnectionPath, { body: op });
+        case "remove":
+          if (typeof op.id !== "string" || !apiConnectionId.test(op.id)) throw new Error("Invalid connection.");
+          return request("DELETE", apiConnectionPath + "/" + op.id + "?revision=" + encodeURIComponent(op.revision));
+        default:
+          throw new Error("Unknown API connection request.");
+      }
+    },
     accountSignIns: () => request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns),
     /** An API key saved to the account vault. */
     saveAccountSignIn: (signInId: string, key: string) =>

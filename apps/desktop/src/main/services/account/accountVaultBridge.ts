@@ -22,6 +22,7 @@ import {
   type AccountActionPool,
 } from "./accountActionBridge";
 import { BRAND } from "../../../shared/brand";
+import { normalizeWhereScope } from "../../../shared/whereScope";
 import { isRecord } from "../../../shared/guards";
 
 export const ACCOUNT_VAULT_UNAVAILABLE_MESSAGE =
@@ -76,6 +77,9 @@ function toItem(value: unknown): AccountVaultItem | null {
     updatedAt,
     ...(refreshOwner !== undefined ? { refreshOwner } : {}),
     ...(value.deleted === true ? { deleted: true } : {}),
+    ...(typeof value.readable === "boolean" ? { readable: value.readable } : {}),
+    ...(value.withheld === true ? { withheld: true } : {}),
+    ...(value.where === null ? { where: null } : isRecord(value.where) ? { where: normalizeWhereScope(value.where) } : {}),
     ...(typeof value.revision === "string" && value.revision ? { revision: value.revision } : {}),
   };
 }

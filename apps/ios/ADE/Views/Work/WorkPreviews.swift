@@ -2331,6 +2331,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case hubMachinePicker = "hub-machine-picker"
   /// Settings › Integrations ("Connect apps") with fixture connected apps.
   case settingsIntegrations = "settings-integrations"
+  case settingsApiConnections = "settings-api-connections"
   /// One machine's page. See `SettingsMachinesPreviewHost`.
   case settingsMachinePage = "settings-machine-page"
   /// A machine page whose last connect failed: one status, one action.
@@ -2766,6 +2767,12 @@ struct ADEPreviewScreenHost: View {
       SettingsMachinesPreviewHost()
     case .settingsIntegrations:
       SettingsIntegrationsPreviewHost()
+    case .settingsApiConnections:
+      ConnectionSettingsView(syncService: WorkPreviewData.syncService)
+        .onAppear {
+          AccountService.shared.seedPreviewSignedIn(SettingsAccountPreviewData.identity)
+          AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.freeCatalog, catalogError: nil, entries: [])
+        }
     case .settingsSpendCap:
       SpendCapPreviewHost()
     case .settingsAppearance:

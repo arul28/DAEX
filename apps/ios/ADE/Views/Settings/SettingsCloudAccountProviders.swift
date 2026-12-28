@@ -8,6 +8,7 @@ import SwiftUI
 struct SettingsCloudAccountProviders: View {
   let syncService: SyncService
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @ObservedObject private var apiConnections = ApiConnectionsStore.shared
   @State private var signIns: CloudAccountSignIns?
   @State private var signInsError: String?
   /// Saves from several rows at once: only the newest reply lands, and the
@@ -21,7 +22,9 @@ struct SettingsCloudAccountProviders: View {
   #endif
 
   var body: some View {
-    ADESettingsSection("Providers on \(Brand.cloudName)", hint: "What each coding agent needs before it runs a chat on \(Brand.cloudName). Keys save to your account, so every cloud computer can use them.") {
+    let hasSharedConnection: Bool? = apiConnections.hasLoaded && apiConnections.loadError == nil
+      ? apiConnections.connections.contains { $0.whereScope.allowsCloud } : nil
+    ADESettingsSection("Providers on \(Brand.cloudName)", hint: "Sign-ins and keys available to your cloud computers.") {
       if let error = launches.catalogError, launches.catalog == nil {
         ADESettingsNotice(
           message: "Couldn't load the providers. \(error)",
@@ -46,6 +49,7 @@ struct SettingsCloudAccountProviders: View {
             SettingsCloudProviderRow(
               syncService: syncService,
               provider: provider,
+              hasSharedConnection: hasSharedConnection,
               signIn: signIns?.signIns.first { $0.providers.contains(provider.provider) },
               vaultUnknown: signIns?.unknown == true,
               carried: signIns?.carried[provider.provider],
@@ -62,6 +66,10 @@ struct SettingsCloudAccountProviders: View {
     }
     .task {
       #if DEBUG
+      if apiConnections.previewing {
+        signIns = ApiConnectionPreview.signIns
+        return
+      }
       if let fixtureSignIns {
         signIns = fixtureSignIns
         return
@@ -118,6 +126,7 @@ private struct SettingsCloudKeySave {
 private struct SettingsCloudProviderRow: View {
   let syncService: SyncService
   let provider: CloudCatalogProvider
+  let hasSharedConnection: Bool?
   let signIn: CloudAccountSignIn?
   let vaultUnknown: Bool
   /// Whether ADE desktop's sign-in reached ADE Cloud (a `desktop` provider); nil when unknown.
@@ -137,6 +146,9 @@ private struct SettingsCloudProviderRow: View {
   private var perComputer: Bool { provider.provider == "claude" || provider.remoteSignIn == "terminal" }
   private var isCodex: Bool { provider.provider == "codex" }
   private var saved: Bool { signIn?.saved == true }
+  private var hasConnection: Bool {
+    provider.provider == "opencode" && (hasSharedConnection ?? provider.models.contains { $0.id.hasPrefix("opencode/daex-") })
+  }
 
   private var status: (text: String, tone: ADEKitTone) {
     if perComputer { return ("Per computer", .neutral) }
@@ -146,6 +158,7 @@ private struct SettingsCloudProviderRow: View {
     switch provider.remoteSignIn {
     case "desktop": return carried == true ? ("Signed in from \(Brand.name) desktop", .ok) : ("Sign in from \(Brand.name) desktop", .neutral)
     case "api_key":
+      if hasConnection { return ("API connected", .ok) }
       if saved { return ("Key saved", .ok) }
       return vaultUnknown ? ("Couldn't check", .neutral) : ("Needs a key", .warn)
     default: return ("Signs in at your first chat", .neutral)
@@ -159,6 +172,8 @@ private struct SettingsCloudProviderRow: View {
         ? "\(signIn?.keyName ?? "OpenAI API key") saved to your account. ChatGPT sign-ins stay on each cloud computer."
         : "ChatGPT sign-ins stay on each cloud computer. Or save an OpenAI API key for API usage."
     }
+    if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
+    if provider.provider == "opencode", !saved { return "Share an API connection above or add an OpenRouter key." }
     switch provider.remoteSignIn {
     case "desktop":
       return carried == true
@@ -214,7 +229,7 @@ private struct SettingsCloudProviderRow: View {
           }
         } else {
           HStack(spacing: 8) {
-            Button(saved ? "Replace" : "Add key") { editing = true }
+            Button(saved ? "Replace" : hasConnection ? "Add OpenRouter key" : "Add key") { editing = true }
               .buttonStyle(ADEKitButtonStyle())
             if saved {
               Button("Remove", action: remove)

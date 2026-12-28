@@ -17,7 +17,8 @@ import {
   pickOpenCodeZenFallbackModelId,
   zenFreeDefaultModelId,
 } from "../../../shared/freeModels";
-import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
+import { decodeOpenCodeRegistryId, getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
+import { isOpenCodeApiConnectionProviderId } from "../../../shared/apiConnections";
 import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus, LaneSummary } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
@@ -39,10 +40,10 @@ import {
 } from "../../lib/nativeLaunchControls";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { useRemoteTargetVersion } from "../../state/projectMachines";
+import { remoteTargetMachineKeyNow, useRemoteTargetVersion } from "../../state/projectMachines";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
-import { localBindingFromRecent } from "../app/projectTabGrouping";
+import { ACCOUNT_MACHINE_TARGET_PREFIX, localBindingFromRecent } from "../app/projectTabGrouping";
 import { AgentChatComposer } from "../chat/AgentChatComposer";
 import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
@@ -545,9 +546,19 @@ export default function HomeComposer({
     retryAccountAdd,
   } = useHomeCloudTarget({ webMode, selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
-  // A model asked for from Settings › Providers signs in on DAEX Cloud, so the chat starts there. Once per ask: a Run on pick after it stands.
+  // A connection has an explicit destination. Never redirect an unavailable
+  // project copy to Cloud or silently substitute the destination's default.
   const requestedModelId = useHomeComposerDraftStore((state) => state.requestedModelId);
-  const cloudAskedForRef = useRef<string | null>(null);
+  const requestedMachine = useHomeComposerDraftStore((state) => state.requestedMachine);
+  const requestedConnection = !!requestedModelId && isOpenCodeApiConnectionProviderId(
+    decodeOpenCodeRegistryId(requestedModelId)?.openCodeProviderId);
+  const requestedPick = requestedMachine && picks.find(candidate =>
+    candidate.kind === "local" ? requestedMachine === "local" :
+      candidate.kind === "remote" && (candidate.targetId === ACCOUNT_MACHINE_TARGET_PREFIX + requestedMachine
+        || remoteTargetMachineKeyNow(candidate.targetId) === requestedMachine));
+  const requestedKey = !requestedMachine ? (cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID)
+    : requestedPick ? homePickKey(requestedPick)
+      : isNewProject && !webMode && requestedMachine === "local" ? HOME_NEW_LOCAL_OPTION_ID : null;
   useEffect(() => {
     if (clearRequestedModelTimer != null) {
       window.clearTimeout(clearRequestedModelTimer);
@@ -561,14 +572,11 @@ export default function HomeComposer({
     };
   }, []);
   useEffect(() => {
-    if (!requestedModelId) {
-      cloudAskedForRef.current = null;
-      return;
-    }
-    if (!selected || personal || cloudAskedForRef.current === requestedModelId) return;
-    cloudAskedForRef.current = requestedModelId;
-    setMachine({ project: selected.id, key: cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID });
-  }, [cloudPickOfProject, personal, requestedModelId, selected]);
+    if (!requestedModelId || !selected || personal || !requestedKey) return;
+    setMachine(prev => prev?.project === selected.id && prev.key === requestedKey
+      ? prev : { project: selected.id, key: requestedKey });
+    setModelChoice(null);
+  }, [personal, requestedKey, requestedModelId, selected?.id]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
@@ -704,7 +712,13 @@ export default function HomeComposer({
     cloudModelIds: cloudModels,
     computerVersion,
   }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const askedModelId = isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId) ? requestedModelId : null;
+  const connectionBlock = !requestedConnection || !selected ? null
+    : personal || !requestedKey || (requestedMachine ? isCloudTarget || (!isNewProject && pick !== requestedPick) : !isCloudTarget)
+      ? "Choose a project available on the computer you selected for this connection."
+      : isCloudTarget && !cloudModels.includes(requestedModelId)
+        ? cloudCatalog ? "This model is unavailable on DAEX Cloud. Check the connection’s access or select another model." : "Checking DAEX Cloud models…"
+        : null;
+  const askedModelId = requestedConnection || (isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId)) ? requestedModelId : null;
   const effectiveModelId = modelChoice?.id ?? askedModelId ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
@@ -809,7 +823,7 @@ export default function HomeComposer({
   const promptModelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
 
   const triggerSend = async () => {
-    if (sendInFlightRef.current || locked) return;
+    if (sendInFlightRef.current || locked || connectionBlock) return;
     const text = draft;
     if (!text.trim() && attachments.length === 0) return;
     // Account projects still hydrating: queue one pending submission instead of blocking with "Pick a project first."
@@ -851,6 +865,7 @@ export default function HomeComposer({
       // A destination whose catalog Home has not read (this computer too)
       // picks its own default in Work: nothing unread is sent as a choice.
       const submittedModelId = modelChoice?.id
+        ?? (requestedConnection ? requestedModelId : null)
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
       const accountUserId = accountProjectListUserId();
       const prompt = text.trim();
@@ -1216,9 +1231,9 @@ export default function HomeComposer({
             modelSelectionLocked={locked}
             effortSelectionLocked={locked}
             permissionModeLocked={locked}
-            sendBlockedReason={cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
+            sendBlockedReason={connectionBlock ?? cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
             aboveComposerSlot={(
-              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={sendHint} sendHintRetries={sendHint != null && sendHint === destinationsError && onRetryDestinations != null} onAction={onCloudTrayAction} />
+              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={connectionBlock ?? sendHint} sendHintRetries={!connectionBlock && sendHint != null && sendHint === destinationsError && onRetryDestinations != null} onAction={onCloudTrayAction} />
             )}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}

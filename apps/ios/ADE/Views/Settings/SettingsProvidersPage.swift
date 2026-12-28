@@ -15,7 +15,7 @@ import SwiftUI
 /// their smart switching, and the account's sign-ins.
 ///
 /// Below the list: the cloud place, whose chats use the account's sign-ins,
-/// and the Custom providers the account saved from the desktop.
+/// and the Agent presets the account saved from the desktop.
 struct SettingsProvidersPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -27,6 +27,7 @@ struct SettingsProvidersPage: View {
   /// brief WebSocket reconnect (e.g. >10 s in Safari mid-sign-in) never
   /// replaces the list or destroys an open `ProviderSignInSheet`.
   @State private var keepLiveProvidersMounted = false
+  @State private var toast: ADEToastMessage?
 
   /// The id the cloud place carries: the reserved id every ADE picker uses for
   /// it, so it can never collide with a machine key.
@@ -62,6 +63,11 @@ struct SettingsProvidersPage: View {
     let canShowLiveList = showsConnected && syncService.supportsRemoteAction("ai.getStatus")
     let showLiveList = canShowLiveList || (keepLiveProvidersMounted && syncService.hasPairedHost)
     ADESettingsPage(route: .providers) {
+      // Keep a single editor mounted while the focused computer connects or sleeps.
+      if let userId = account.identity?.userId {
+        SettingsApiConnectionsCard(syncService: syncService, context: .providers, onToast: { toast = $0 })
+          .id(userId)
+      }
       if showLiveList {
         if !showsConnected {
           ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
@@ -71,17 +77,19 @@ struct SettingsProvidersPage: View {
           computers: computers,
           model: model,
           logins: logins,
-          cloudOffered: cloudOffered
+          cloudOffered: cloudOffered,
+          onToast: { toast = $0 }
         )
       } else if !showsConnected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
-        // No computer of the person's own: the providers on the cloud.
+        // No computer of the person's own: the providers on the cloud and saved API connections.
         SettingsCloudAccountProviders(syncService: syncService)
       } else if !showsConnected {
-        // The account's cloud providers need no computer of the person's own:
-        // with theirs offline, the cloud ones still show and save.
+        // Account-level providers and API connections need no computer connected.
         if account.identity != nil && syncService.cloudSettingsOffered {
           ADESettingsNotice(message: "Connect a machine to change its own providers.", tone: .neutral)
           SettingsCloudAccountProviders(syncService: syncService)
+        } else if account.identity != nil {
+          ADESettingsNotice(message: "Connect a machine to change its own providers.", tone: .neutral)
         } else {
           ADEEmptyStateView(symbol: "desktopcomputer", title: "No computer connected", message: SettingsPageCopy.connectMachine)
         }
@@ -89,6 +97,7 @@ struct SettingsProvidersPage: View {
         ADEEmptyStateView(symbol: "arrow.down.circle", title: "Update \(Brand.name)", message: SettingsPageCopy.updateADE(on: machine))
       }
     }
+    .adeToast($toast)
     .onAppear {
       if canShowLiveList { keepLiveProvidersMounted = true }
     }
@@ -443,7 +452,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   }
 
   /// Best effort, and silent against a host that never registered the
-  /// command: the section then says where Custom providers come from.
+  /// command: the section then says where Agent presets come from.
   private func loadPresets(syncService: SyncService, generation: Int) async {
     guard loadGeneration == generation else { return }
     presetsError = nil
@@ -734,7 +743,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
 // MARK: - The unified list
 
-/// One list of every provider, then the cloud, then the Custom providers.
+/// One list of every provider, then the cloud, then the Agent presets.
 ///
 /// A narrow screen shows the grouped rows. A wide one (the open Duo, an iPad)
 /// shows the desktop's `EverywhereGrid`: one card per provider, two across.
@@ -744,6 +753,7 @@ struct SettingsEverywhereProvidersList: View {
   @ObservedObject var model: SettingsEverywhereProvidersModel
   @ObservedObject var logins: ProviderLoginsModel
   let cloudOffered: Bool
+  var onToast: ((ADEToastMessage) -> Void)? = nil
   @EnvironmentObject private var fleet: MachineFleet
   @Environment(\.duoLayout) private var duo
   @State private var unsetShown = false
@@ -840,6 +850,7 @@ struct SettingsEverywhereProvidersList: View {
         }
       }
     }
+
 
     SettingsCustomProvidersSection(model: model, retry: reload)
       .sheet(item: $signingIn) { provider in
@@ -1348,7 +1359,7 @@ struct SettingsCloudProvidersPage: View {
   }
 }
 
-// MARK: - Custom providers
+// MARK: - Agent presets
 
 /// The Custom harnesses the account saved: any harness on a model the person
 /// already pays for. They are made on the desktop and saved to the account, so
@@ -1359,13 +1370,13 @@ struct SettingsCustomProvidersSection: View {
 
   var body: some View {
     ADESettingsSection(
-      "Custom providers",
-      hint: "Any harness on a model you already pay for — saved to your account, on every machine.",
+      "Agent presets",
+      hint: "Save an agent and model together for use across your computers.",
       symbol: "slider.horizontal.3",
       tint: .teal
     ) {
       if let error = model.presetsError {
-        SettingsReadErrorCard(title: "Couldn't load custom providers", message: error, retry: retry)
+        SettingsReadErrorCard(title: "Couldn't load agent presets", message: error, retry: retry)
       }
       if let presets = model.presets, !presets.isEmpty {
         ADESettingsRows {
@@ -1373,12 +1384,12 @@ struct SettingsCustomProvidersSection: View {
         }
       } else if model.presetsError == nil {
         if model.presets == nil, !model.presetsUnsupported {
-          ADELoadingStateView(title: "Reading your custom providers…").adeKitCard(padding: nil)
+          ADELoadingStateView(title: "Reading your agent presets…").adeKitCard(padding: nil)
         } else {
           ADEEmptyStateView(
             symbol: "slider.horizontal.3",
             title: "None saved yet",
-            message: "Create a custom provider in \(Brand.name) on your computer under Settings › Providers › Custom. It syncs to every machine."
+            message: "Create an agent preset on your computer in Settings › Providers › Agent presets. It syncs across your computers."
           )
         }
       }
@@ -1498,6 +1509,9 @@ struct SettingsProviderDetailPage: View {
       projectSection
       modelsSection
 
+      if provider.id == "opencode" {
+        SettingsApiConnectionsCard(syncService: syncService, context: .openCode, onToast: { toast = $0 })
+      }
       ProviderMachineSignIns(
         model: logins,
         provider: provider.id,
@@ -1507,7 +1521,9 @@ struct SettingsProviderDetailPage: View {
 
       if kind == .settings {
         ADESettingsNotice(
-          message: "\(provider.label) signs in with a key or a sub-provider, in Settings › Providers on the computer itself.",
+          message: provider.id == "opencode"
+            ? "Add API connections above, or configure additional OpenCode sub-providers in Settings › Providers on your computer."
+            : "\(provider.label) signs in with a key or a sub-provider, in Settings › Providers on the computer itself.",
           tone: .neutral
         )
       }

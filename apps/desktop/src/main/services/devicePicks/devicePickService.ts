@@ -78,8 +78,10 @@ import { firstAnswer, type CardRequestChatInput } from "../chat/chatCardRequest"
 import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import type { DevicePickHost } from "../chat/agentChatService";
 import type { DevicePickStore, DevicePickTarget } from "./devicePickStore";
+import { IOS_SIMULATOR_INPUT } from "./devicePickActions";
 import {
   devicePickClosedMessage,
+  devicePickCoolingMessage,
   devicePickAutomationMessage,
   devicePickConflictMessage,
   devicePickMovedMessage,
@@ -117,6 +119,8 @@ type DevicePickAsk = DevicePickTarget & {
   reason?: string | null;
   notice?: string | null;
   waitMs?: number | null;
+  /** Closing an optional Change card keeps the earlier wait alive. */
+  change?: boolean;
   /** The command that carries on once the person picked. */
   resume?: string | null;
   /** The card's "Simulator: <model>" line, and what to do with its answer. */
@@ -126,6 +130,8 @@ type DevicePickAsk = DevicePickTarget & {
 
 export type DevicePickServiceDeps = {
   store: DevicePickStore;
+  /** A read-only recheck. Never launches work or wakes a Cloud machine. */
+  recheckPeer?: (machineKey: string, kind: DevicePickKind) => Promise<PeerAutoChecksDecision>;
   /** Every place this kind of work can run now, ready or not. `fresh` skips every cache. */
   places: (target: DevicePickTarget, options: { fresh: boolean }) => Promise<WherePlace[]>;
   chats: {
@@ -165,7 +171,7 @@ export type DevicePickServiceDeps = {
 
 /** The person's pick, or their open answer, keeps this call from running. */
 export class DevicePickRefusal extends AdeExpectedError {
-  constructor(message: string, readonly code: "device_pick_waiting" | "device_pick_no" | "device_pick_closed" | "device_pick_elsewhere") {
+  constructor(message: string, readonly code: "device_pick_waiting" | "device_pick_cooling" | "device_pick_no" | "device_pick_closed" | "device_pick_elsewhere") {
     super(message, "user");
   }
 }
@@ -463,7 +469,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const key = keyOf(entry.root, entry.kind);
     open.delete(key);
     deps.track?.(outcome.state === "waiting" ? "closed" : outcome.state, entry.kind);
-    if (outcome.state === "no" || outcome.state === "closed") {
+    if (outcome.state === "no") stopWait(key);
+    if (outcome.state === "no" || (outcome.state === "closed" && !cooling.has(key))) {
       setHold(entry.root, entry.kind, outcome.state, entry.places, entry.askers);
     } else clearHold(entry.root, entry.kind);
     for (const [chatSessionId, asker] of entry.askers) {
@@ -482,6 +489,124 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     }
   };
 
+  // A busy peer never holds an RPC or an agent turn open. Like a late card
+  // answer, readiness wakes the owning chat. It never authorizes the command.
+  // Retain only the planner command needed to resume, never a live RPC.
+  type PeerWait = {
+    root: string;
+    pick: ResolvedDevicePick;
+    askers: Map<string, { laneId: string | null; resume: string | null }>;
+    timer?: ReturnType<typeof setTimeout>;
+  };
+  const cooling = new Map<string, PeerWait>();
+  const probes = new Map<string, Promise<PeerAutoChecksDecision>>();
+  const cancelledAt = new Map<string, number>();
+  let generation = 0;
+  let disposed = false;
+  // Captured before the first async read. A Stop can arrive before there is
+  // even a wait to cancel, including while the planner is gathering facts.
+  const peerWaitGeneration = () => generation;
+  const stopWait = (key: string): void => {
+    const wait = cooling.get(key);
+    if (wait?.timer) clearTimeout(wait.timer);
+    cooling.delete(key);
+  };
+  const cancelPeerWaits = (sessionId?: string): void => {
+    if (sessionId) remember(cancelledAt, sessionId, ++generation);
+    else disposed = true;
+    for (const [key, wait] of cooling) {
+      if (sessionId) wait.askers.delete(sessionId);
+      if (!sessionId || wait.root === sessionId || !wait.askers.size) stopWait(key);
+    }
+  };
+  const waitForRoom = (
+    { chatSessionId, kind, laneId }: DevicePickTarget & { chatSessionId: string },
+    pick: ResolvedDevicePick,
+    notice: string,
+    resume: string | null = null,
+    started = generation,
+  ): string => {
+    const root = store.rootOf(chatSessionId);
+    if (disposed || (cancelledAt.get(chatSessionId) ?? 0) > started || (cancelledAt.get(root) ?? 0) > started) {
+      return "The request was stopped. Nothing ran. Do not restart it.";
+    }
+    const key = keyOf(root, kind);
+    const machineKey = placeMachineKey(pick.place);
+    const check = deps.recheckPeer;
+    if (!check || !machineKey || !chats.canTell(chatSessionId)) return devicePickCoolingMessage(kind, pick.label, notice, false);
+    const samePick = (current: ResolvedDevicePick | null) =>
+      current && sameDevicePlace(current.place, pick.place) && current.at === pick.at && !current.price;
+    if (!samePick(store.resolve({ chatSessionId, kind, laneId })) || heldAnswer(root, kind)) {
+      return "The saved choice changed while checking this computer. Nothing ran. Do not retry the old choice.";
+    }
+    const pending = cooling.get(key);
+    if (pending && !samePick(pending.pick)) stopWait(key);
+    const existing = cooling.get(key);
+    const wait: PeerWait = existing ?? { root, pick, askers: new Map() };
+    const joining = wait.askers.get(chatSessionId);
+    wait.askers.set(chatSessionId, { laneId, resume: resume ?? joining?.resume ?? null });
+    if (joining) return `Already waiting for ${pick.label}. Nothing ran. No further update or picker is needed until the chat wakes.`;
+    if (!existing) {
+      cooling.set(key, wait);
+      const current = () => {
+        if (cooling.get(key) !== wait) return false;
+        for (const [id, asker] of wait.askers) {
+          if (!chats.canTell(id) || !samePick(store.resolve({ kind, chatSessionId: id, laneId: asker.laneId }))) wait.askers.delete(id);
+        }
+        if (wait.askers.size && !heldAnswer(root, kind) && (open.has(key) || !openCard(root, kind))) return true;
+        stopWait(key);
+        return false;
+      };
+      let unavailable = 0;
+      const startedAt = now();
+      const probeKey = keyOf(machineKey, kind);
+      const recheck = async (delay: number): Promise<void> => {
+        if (!current()) return;
+        // Let a person considering alternatives finish. No rechecks or
+        // wake-ups while deciding. Dismissing Change keeps the original pick.
+        if (open.has(key)) return schedule(15_000);
+        // Different conversations may be waiting on the same machine. Share
+        // only the in-flight probe, never cache an authorization decision.
+        let probe = probes.get(probeKey);
+        if (!probe) {
+          probe = check(machineKey, kind).finally(() => probes.delete(probeKey));
+          probes.set(probeKey, probe);
+        }
+        const decision = await probe.catch(() => null);
+        if (!current()) return;
+        if (open.has(key)) return schedule(15_000);
+        // A loaded Mac sometimes misses one health deadline. Don't mistake
+        // this for readiness or ask for a decision after a transient timeout.
+        unavailable = !decision || decision.reason === "health_unavailable" ? unavailable + 1 : 0;
+        if (decision?.reason === "busy" || (unavailable > 0 && unavailable < 3)) {
+          // Back off further for prolonged pressure such as low disk/battery.
+          return schedule(now() - startedAt >= 10 * 60_000 ? 5 * 60_000 : Math.min(60_000, delay * 2));
+        }
+        stopWait(key);
+        for (const [id, asker] of wait.askers) {
+          try {
+            chats.tell(id, decision?.allow
+              ? `${pick.label} has room now. If the work is still wanted, continue the pending ${DEVICE_PICK_NOUN[kind]} with normal authorization. ${asker.resume ?? "Retry the same command on the saved computer."}`
+              : `Couldn’t confirm that ${pick.label} is available and allowed. Nothing ran. Keep the saved pick and tell the person the check stopped. Don’t open the picker just because it was busy.`);
+          } catch {
+            deps.warn("device_pick.tell_failed", { chatSessionId: id, kind });
+          }
+        }
+      };
+      const schedule = (delay: number): void => {
+        wait.timer = setTimeout(() => {
+          void recheck(delay).catch(() => {
+            if (cooling.get(key) === wait) stopWait(key);
+            deps.warn("device_pick.peer_wait_failed", { kind });
+          });
+        }, delay);
+        wait.timer.unref?.();
+      };
+      schedule(15_000);
+    }
+    return devicePickCoolingMessage(kind, pick.label, notice, true);
+  };
+
   const ask = async (input: DevicePickAsk): Promise<AskOutcome> => {
     const root = store.rootOf(input.chatSessionId);
     const key = keyOf(root, input.kind);
@@ -494,12 +619,17 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       return { state: "closed", message: devicePickNowhereMessage(input.kind) };
     }
     if (!entry) {
+      if (!input.change) stopWait(key);
       const created: OpenAsk = { root, kind: input.kind, places: input.places, askers: new Map(), result: Promise.resolve({ state: "closed", message: "" }) };
       open.set(key, created);
       remember(lastAsked, key, { places: input.places, at: now(), laneId: input.laneId });
       deps.track?.("asked", input.kind);
       created.result = askPerson(input, created, requestChatInput).then(
         (outcome) => {
+          const wait = cooling.get(key);
+          if (wait && outcome.state === "closed") {
+            outcome = { state: "closed", message: `No change. Still waiting for ${wait.pick.label}. Don’t ask again.` };
+          }
           settle(created, outcome);
           return outcome;
         },
@@ -550,6 +680,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     paid?: boolean;
     /** What it uses is already running with the person's yes: only a pick of another place stops it. */
     approved?: boolean;
+    /** Action name from the trusted dispatcher, never the caller's arguments. */
+    peerAction?: string;
     /**
      * A saved or default "always allow" check of the person covers it.
      * Returning `{ allow: false, notice }` asks with that reason on the card
@@ -560,6 +692,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const { kind, chatSessionId } = input;
     // A person's own terminal, or DAEX itself.
     if (!chatSessionId) return { picked: false };
+    const started = generation;
     const target = normalizeDevicePlace(input.target, store.selfKey()) ?? input.target;
     const root = store.rootOf(chatSessionId);
     const key = keyOf(root, kind);
@@ -583,12 +716,31 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
           const decisionObj: PeerAutoChecksDecision = typeof decision === "boolean"
             ? { allow: decision }
             : decision;
+          if (kind === "ios" && input.peerAction && IOS_SIMULATOR_INPUT.has(input.peerAction)
+            && !binding.price && placeMachineKey(target) && (decisionObj.allow || decisionObj.reason === "busy")) {
+            // Only load can be ignored for input on a chosen personal Mac.
+            // Recheck after the asynchronous probe. A tap must not consume a
+            // pending wake for an actual launch on this same computer.
+            const current = store.resolve(input);
+            if (disposed || (cancelledAt.get(chatSessionId) ?? 0) > started || (cancelledAt.get(root) ?? 0) > started
+              || !current || current.at !== binding.at || current.price || !sameDevicePlace(current.place, target)
+              || heldAnswer(root, kind) || open.has(key) || openCard(root, kind)) {
+              throw new DevicePickRefusal("Device input stopped because the request or saved choice changed.", "device_pick_elsewhere");
+            }
+            if (!cooling.has(key)) noteUse(input, current);
+            return { picked: true };
+          }
           const savedEval = evaluateSavedPeerPick({
             decision: decisionObj,
             savedAtMs: parseSavedPickAtMs(binding.at),
             nowMs: now(),
             machineName: input.targetLabel?.trim() || binding.label || CLOUD_PLACE_LABEL[target] || target,
           });
+          if (savedEval.waitForRoom) {
+            if (await chats.isAutomationRun(chatSessionId).catch(() => false)) return { picked: false };
+            const message = waitForRoom({ kind, chatSessionId, laneId: input.laneId }, binding, savedEval.notice, null, started);
+            throw new DevicePickRefusal(message, "device_pick_cooling");
+          }
           if (!savedEval.reuse) {
             savedSuperseded = true;
             if (savedEval.notice) notice = savedEval.notice;
@@ -737,6 +889,12 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   ): void => {
     if (!target.chatSessionId) return;
     const { kind } = target;
+    const waitKey = keyOf(store.rootOf(target.chatSessionId), kind);
+    const pending = cooling.get(waitKey);
+    if (pending && !how.next) {
+      pending.askers.delete(target.chatSessionId);
+      if (!pending.askers.size || !sameDevicePlace(pending.pick.place, used.place)) stopWait(waitKey);
+    }
     const price = devicePickPriceWords(used.price);
     const machineKey = sameDevicePlace(used.place, DEVICE_PLACE_HERE) ? store.selfKey() : placeMachineKey(used.place);
     const pick: AdeCardDevicePick = {
@@ -823,7 +981,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const root = store.rootOf(args.sessionId);
     const key = keyOf(root, args.kind);
     const pick = { place: chosen.place, label: chosen.option.label, price: chosen.priceKey };
-    const before = store.resolve(target) ?? lastUsed(args.sessionId, args.kind);
+    const savedBefore = store.resolve(target);
+    const before = savedBefore ?? lastUsed(args.sessionId, args.kind);
     if (args.when === "next" && args.scope !== "chat") {
       // This chat stays where it is; what starts next follows the new pick.
       const scopes = store.scopesFor(target);
@@ -832,7 +991,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       }
       store.save(target, pick, args.scope, "device-picker", { keepChat: true });
       if (before) {
-        store.save(target, { place: before.place, label: before.label, price: "price" in before && typeof before.price === "string" ? before.price : null }, "chat", "device-picker");
+        store.save(target, { place: before.place, label: before.label, price: savedBefore?.price ?? null }, "chat", "device-picker", { preservePickAt: savedBefore?.at });
       }
       clearHold(root, args.kind);
       const stays = store.resolve(target);
@@ -887,6 +1046,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const suggested = recommend ? recommendedPlace(places, recommend) : null;
     const outcome = await ask({
       ...target,
+      change,
       places: highlighted(places, suggested),
       reread: async () => highlighted(await deps.places(target, { fresh: true }), suggested),
       reason: why ?? null,
@@ -1132,6 +1292,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   };
 
   const host: DevicePickHost = {
+    cancelPeerWaits,
     pickFor: (sessionId, kind) => store.resolve({ kind, chatSessionId: sessionId, laneId: null }),
     onPersonMessage,
     answerAfterRestart,
@@ -1142,7 +1303,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     refuseAgainstPick,
   };
 
-  return { ask, authorize, askInstead, noteUse, host, priceHolds, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };
+  return { ask, authorize, askInstead, waitForRoom, peerWaitGeneration, noteUse, host, priceHolds, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };
 }
 
 export type DevicePickService = ReturnType<typeof createDevicePickService>;

@@ -164,6 +164,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var messageSends: [String: Int] = [:]
   @Published private(set) var catalog: CloudModelCatalog?
   @Published private(set) var catalogError: String?
+  private var catalogRevision = 0
+  private var catalogReadAt: Date?
   /// Provider sign-ins ADE desktop carried to ADE Cloud (`carried` of
   /// `GET /cloud/sign-ins`), read with the catalog. Empty until read.
   @Published private(set) var carriedSignIns: [String: Bool] = [:]
@@ -246,9 +248,23 @@ final class AccountCloudLaunchStore: ObservableObject {
     hiddenIds.contains(launchId)
   }
 
+  /// Saved API connections are account-specific. A list started before the
+  /// edit must never put a revoked model back in the picker.
+  func apiConnectionsChanged(using sync: SyncService) {
+    catalogRevision &+= 1
+    catalogReadAt = nil
+    catalogError = nil
+    let hadCatalog = catalog != nil
+    catalog = nil
+    if hadCatalog {
+      Task { await loadCatalogIfNeeded(using: sync) }
+    }
+  }
+
   func loadCatalogIfNeeded(using sync: SyncService) async {
     let generation = accountGeneration
-    let needsCatalog = catalog == nil
+    let revision = catalogRevision
+    let needsCatalog = catalog == nil || (catalogReadAt.map { Date().timeIntervalSince($0) >= 60 } ?? false)
     let needsSignIns = signInsReadGeneration != generation
     guard needsCatalog || needsSignIns else { return }
     guard let client = await sync.cloudServerClient() else { return }
@@ -260,12 +276,15 @@ final class AccountCloudLaunchStore: ObservableObject {
     if needsCatalog {
       do {
         let read = try await client.modelCatalog()
-        guard generation == accountGeneration else { return }
-        catalog = read
+        guard generation == accountGeneration, revision == catalogRevision else { return }
+        catalogReadAt = Date()
+        if read != catalog {
+          catalog = read
+          catalogRead = true
+        }
         catalogError = nil
-        catalogRead = true
       } catch {
-        guard generation == accountGeneration else { return }
+        guard generation == accountGeneration, revision == catalogRevision else { return }
         catalogError = cloudServerFailureMessage(error)
       }
     }
@@ -1253,6 +1272,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     carriedSignIns = [:]
     accountSignIns = nil
     accountGeneration += 1
+    catalog = nil
+    catalogError = nil
+    catalogReadAt = nil
     entries = []
     pendingFiles = [:]
     // The next account reads its own on its first look.

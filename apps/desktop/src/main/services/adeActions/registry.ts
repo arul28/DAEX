@@ -424,6 +424,8 @@ import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 import { createCloudBrainAccess } from "../adeCloud/cloudBrainAccess";
 import {
+  evaluatePeerAutoChecks,
+  readHydratedMachineChecksSetting,
   machineChecksKeyFromSetting,
   readMachineChecksSetting,
   type PeerHealthProbeResult,
@@ -7300,6 +7302,22 @@ async function verifyOwnLocalMachineKey(runtime: AdeRuntime, machineKey: string)
   return Boolean(match && match.verifiedOwn === true && !match.isCloud);
 }
 
+// Projects can wait on the same Mac for different device kinds. Share the
+// in-flight directory and health reads for that account only. Each launch
+// still verifies its own machine, access and load from scratch.
+const pendingPeerHealth = new Map<string, Promise<PeerHealthProbeResult | null>>();
+function peerHealthForWait(runtime: AdeRuntime, userId: string, machineKey: string): Promise<PeerHealthProbeResult | null> {
+  const key = JSON.stringify([userId, machineKey]);
+  const pending = pendingPeerHealth.get(key);
+  if (pending) return pending;
+  const probe = verifyOwnLocalMachineKey(runtime, machineKey).then(verified => {
+    if (!verified || runtime.accountAuthService?.getStatus().userId !== userId) return null;
+    return readRegisteredPeerHealth(machineKey, 2_500);
+  }).finally(() => pendingPeerHealth.delete(key));
+  pendingPeerHealth.set(key, probe);
+  return probe;
+}
+
 /** This computer's account key, or null when it can't be read. */
 function localMachineKeyOrNull(logger: AdeRuntime["logger"]): string | null {
   try {
@@ -7349,6 +7367,19 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     accountSettings: runtime.accountSettingsStore ?? null,
     selfKey: () => localMachineKeyOrNull(runtime.logger),
     verifyLocalMachineKey: (machineKey) => verifyOwnLocalMachineKey(runtime, machineKey),
+    recheckPeer: async (machineKey, kind) => {
+      const userId = runtime.accountAuthService?.getStatus().userId;
+      if (onCloudComputer || !userId) return { allow: false, reason: "not_eligible" };
+      const setting = await readHydratedMachineChecksSetting(runtime.accountSettingsStore, machineKey);
+      if (!setting.loaded || !setting.allowed) return { allow: false, reason: setting.loaded ? "setting_off" : "setting_unloaded" };
+      const health = await peerHealthForWait(runtime, userId, machineKey);
+      if (!health || runtime.accountAuthService?.getStatus().userId !== userId) return { allow: false, reason: "not_eligible" };
+      return evaluatePeerAutoChecks({
+        verifiedOwn: true, isCloud: false, ownRunner: false, hostIsCloud: false,
+        domain: kind === "ios" ? "ios_simulator" : "android_emulator",
+        kind, machineName: "Your computer", setting, health,
+      });
+    },
     computers: () => listAccountComputers(runtime),
     cloudStatus: async () => {
       try {

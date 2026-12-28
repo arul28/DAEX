@@ -1860,6 +1860,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
           </div>
           <div className="shrink-0 px-1.5 pb-1.5">
             <MenuSettingsFooter
+              entryId="agents.api-connections"
+              label="Connect API provider…"
+              onBeforeNavigate={onRequestClose}
+            />
+            <MenuSettingsFooter
               entryId="agents.providers"
               label="Providers & accounts…"
               pin={runtimePin}

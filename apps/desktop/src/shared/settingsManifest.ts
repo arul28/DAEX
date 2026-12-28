@@ -1477,6 +1477,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
 
   // ── Agents & Models ──────────────────────────────────────────────────────
   {
+    id: "agents.api-connections",
+    label: "API connections",
+    keywords: ["connect api provider", "openai-compatible", "openai compatible", "custom provider", "base url", "endpoint",
+      "api key", "byok", "gemini", "anthropic", "azure openai", "ollama", "lm studio", "chat completions", "responses", "opencode"],
+    tab: "agents",
+    anchor: "api-connections",
+    scope: "account",
+    web: "account",
+    group: "Connections",
+  },
+  {
     id: "agents.providers",
     label: "AI connections",
     // Provider accounts and stored API keys are PANELS on each provider's page,
@@ -1660,7 +1671,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     // The id and anchor keep the old word: they are storage and deeplinks, and
     // renaming them would break every saved link. Only the label is copy.
     id: "agents.harnesses",
-    label: "Custom providers",
+    label: "Agent presets",
     // "harness"/"harnesses"/"preset" stay as keywords: older docs and
     // screenshots used them, and someone may still search for them.
     // "body"/"brain" were internal shorthand that leaked into the wizard copy

@@ -107,8 +107,21 @@ building, running and testing (`shared/devicePicks.ts`,
   active builds, not low battery/disk) and has *"Let agents run checks here
   without asking"* (`machine.checks-allowed.<machineKey>`, default ON, person-only
   in Settings › Your computers) enabled — unless the person already picked
-  another place or clicked No. Mac app work (`mac_desktop`, `app_control`),
-  busy/stressed local computers, and DAEX Cloud always ask.
+  another place or clicked No. Mac app work (`mac_desktop`, `app_control`)
+  and paid Cloud work keep their own consent checks.
+- **When the saved computer is busy.** A first choice can still show the load.
+  After the immediate approval window, if load alone blocks the saved computer,
+  planning and launching both wait. The agent tells the person once and offers
+  to show other places on request. DAEX checks again after 15 seconds, then
+  30 seconds, then once a minute. After ten minutes it checks every five
+  minutes. Once healthy it wakes the chat to retry with
+  normal authorization. A Stop, a new pick or chat teardown cancels the wait.
+  A read-only plan reports `wait` without starting a check loop. A chat plan
+  with `--ask` reports `answerWait.state = cooling`. A direct launch returns
+  `device_pick_cooling`. Neither opens a picker or selects a fallback.
+  Taps, typing and gestures on the selected Mac's simulator can continue
+  while a launch waits. The Mac must still belong to the account and allow
+  checks. Changing the pick or stopping the chat cancels pending input.
 - **The small line.** "iPhone work runs on Mac Studio · your pick for this
   lane · Change" (`ade_card` variant `device_pick`), one per kind, only when
   there was another place to run. "Switch now" moves the chat and tells the

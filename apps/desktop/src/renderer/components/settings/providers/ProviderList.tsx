@@ -8,6 +8,7 @@
  */
 import React, { useMemo, useState } from "react";
 import { CaretDown, CaretRight } from "@phosphor-icons/react";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { BRAND } from "../../../../shared/brand";
 import { isAgentCliLoginProvider } from "../../../../shared/types";
 import { isProviderLoginProvider } from "../../../../shared/types/providerLogins";
@@ -76,7 +77,11 @@ function ProviderCard({
   // the account or what is wrong, never the chip again.
   const problem = status.errorLine
     ?? (healthy || status.state === "sign-in" || status.state === "unknown" ? null : status.message);
+  const connections = descriptor.id === "opencode"
+    ? ctx.status?.opencodeProviders?.filter(provider => provider.connected && isOpenCodeApiConnectionProviderId(provider.id)).length
+    : 0;
   const metaParts = [
+    ...(connections ? [`${connections} API connection${connections === 1 ? "" : "s"}`] : []),
     // The signed-in account first: it is the half of "Signed in" the chip
     // has no room for.
     ...(healthy && status.account ? [status.account] : []),

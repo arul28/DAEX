@@ -12,6 +12,18 @@ import {
   type ResolvedDevicePick,
 } from "../../../shared/devicePicks";
 
+/** A saved machine under load needs time, not another decision. */
+export function devicePickCoolingMessage(kind: DevicePickKind, label: string, notice: string, watching: boolean): string {
+  const switchCommand = `${BRAND.CLI} devices ask ${kind} --change --why "The selected computer is busy"`;
+  return [
+    notice, "Your command hasn’t run. Keep the saved computer. Do not reopen the picker or switch computers on your own.",
+    watching
+      ? `Tell the person once now: “${label} is busy. I’ll wait and continue when it has room. If you’d like to run elsewhere, tell me and I’ll show the choices.” Keep working on other tasks. DAEX will wake this chat automatically. Don’t poll.`
+      : "No chat is available for automatic resumption. Retry the same command when the computer has room.",
+    `Only if the person asks for other options, run ${switchCommand}.`,
+  ].join(" ");
+}
+
 /** The one short line an agent ends its turn with while a device card is open. */
 function devicePickWaitingLine(kind: DevicePickKind): string {
   return `Waiting for you to pick where ${DEVICE_PICK_NOUN[kind]} runs`;

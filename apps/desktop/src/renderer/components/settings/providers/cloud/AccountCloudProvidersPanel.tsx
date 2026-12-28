@@ -6,6 +6,7 @@ import type {
   CloudCatalogProvider,
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
+import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConnections";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { useAppStore } from "../../../../state/appStore";
@@ -251,7 +252,7 @@ export function AccountCloudProvidersPanel() {
           {tiles.map(({ descriptor, signIn: saved, tile }) => {
             const brand = providerBrand(descriptor.id);
             const edit = tile.key && saved ? () => setEditing(descriptor.id) : undefined;
-            const action: ProviderTileAction | null = edit && !saved?.saved
+            const action: ProviderTileAction | null = edit && !saved?.saved && tile.state !== "connected"
               ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
               : tile.signsIn
                 ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
@@ -316,6 +317,13 @@ function accountTile(
 ): AccountTile {
   const kind = provider.remoteSignIn;
   const key = kind === "api_key" || provider.provider === "codex";
+  if (provider.provider === "opencode" && provider.models.some(model =>
+    isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1])
+  )) {
+    return { state: "connected", chipLabel: "API CONNECTED", chipTone: "ok",
+      fact: facts.signIn?.saved ? "API connections and OpenRouter key available" : "Uses shared API connections. OpenRouter is optional.",
+      key, signsIn: false };
+  }
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
     return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }

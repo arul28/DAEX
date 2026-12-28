@@ -19,6 +19,7 @@ import { isWebClientMode } from "../lib/webClientMode";
 
 type CatalogState = { catalog: CloudModelCatalog | null; error: string | null; loading: boolean };
 
+let reloadAfterRead = false;
 let state: CatalogState = { catalog: null, error: null, loading: false };
 const listeners = new Set<() => void>();
 
@@ -28,6 +29,7 @@ function set(next: CatalogState): void {
 }
 
 registerAccountOwnedCache("cloud: model catalog", () => {
+  reloadAfterRead = false;
   clearAccountModelDescriptors();
   set({ catalog: null, error: null, loading: false });
 });
@@ -39,6 +41,13 @@ function catalogReader(): (() => Promise<CloudModelCatalog | null>) | null {
   if (isAdeAvailable(web)) return web;
   const desktop = window.ade?.cloud?.modelCatalog;
   return isAdeAvailable(desktop) ? desktop : null;
+}
+
+/** A connection can add or revoke models on every Cloud computer. */
+export function refreshCloudModelCatalog(): void {
+  if (!state.catalog && !state.loading) return;
+  if (state.loading) reloadAfterRead = true;
+  else void load();
 }
 
 async function load(): Promise<void> {
@@ -56,6 +65,11 @@ async function load(): Promise<void> {
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;
     set({ ...state, error: error instanceof Error ? error.message : String(error), loading: false });
+  } finally {
+    if (reloadAfterRead && isAccountReadCurrent(stamp)) {
+      reloadAfterRead = false;
+      void load();
+    }
   }
 }
 

@@ -190,8 +190,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
     try {
       const { methods: runtime } = buildApplePlanRuntime({
         projectId: "billing", projectRoot: root, db: null, getCloudAccountStatus: async () => status,
+        where: { resolve: () => null, ask: async () => { throw new Error("No card here."); }, peerWaitGeneration: () => 0, waitForRoom: vi.fn(), noteUse: () => {}, isAutomationRun: async () => false },
         getCloudPhoneStatus: async () => ({ access: "on", supported: true, reason: null, minutes: { included: 60, used: 0, left: 60 }, phone: null, abilities: ["tests"], lacks: [], capabilities: [], toolchains: [], recent: [] }),
-        where: { resolve: () => null, ask: async () => { throw new Error("No card here."); }, noteUse: () => {}, isAutomationRun: async () => false },
       });
       const plan = await runtime.plan({ intent: "preview" });
       if (!("options" in plan)) throw new Error("Missing plan");

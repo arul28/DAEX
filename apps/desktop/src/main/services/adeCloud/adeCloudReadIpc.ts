@@ -20,6 +20,7 @@ import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 
 import { IPC } from "../../../shared/ipc";
 import { reportDesktopFailure } from "../../sentry/desktopFailure";
+import { isLoopback, parseConnectionDraft, validConnectionModel, type ApiConnectionOperation } from "../../../shared/apiConnections";
 import { markExpected } from "../../../shared/expectedError";
 import { CloudApiError, createCloudApiClient, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
@@ -188,6 +189,17 @@ export function registerAdeCloudReadIpc(args: {
   ipcMain.handle(IPC.adeCloudAccountCall, async (event, call: unknown) => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.adeCloudAccountCall)) {
       return { ok: false, code: "untrusted", status: 0, message: `Only the ${BRAND.NAME} window can read this.` };
+    }
+    const given = call as { call?: string; operation?: ApiConnectionOperation } | null;
+    const op = given?.call === "apiConnections" ? given.operation : null;
+    if (op?.action === "models" || op?.action === "test") {
+      const draft = parseConnectionDraft(op.draft);
+      const model = op.action === "test" ? op.model : null;
+      if (draft && isLoopback(new URL(draft.baseUrl)) && (model === null || validConnectionModel(model))) {
+        const { probeApiConnection } = await import("../../../shared/apiConnectionProbe");
+        const result = await probeApiConnection(draft, model, fetch, AbortSignal.timeout(15_000));
+        return result.ok ? { ok: true, result } : { ok: false, status: 400, code: "invalid", message: result.message };
+      }
     }
     const answer = await runAdeCloudAccountCall(client(), call);
     // Signed out is a state, not a refusal: a surface that syncs on open keeps its local copy.

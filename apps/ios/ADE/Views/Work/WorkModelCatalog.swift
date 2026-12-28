@@ -1022,7 +1022,7 @@ func workModelCatalogGroups(
       guard !sortedModels.isEmpty else { return nil }
       return WorkModelProvider(
         key: providerKey,
-        displayName: workProviderDisplayName(groupKey: groupKey, providerKey: providerKey, curatedGroups: curatedGroups),
+        displayName: workProviderDisplayName(groupKey: groupKey, providerKey: providerKey, curatedGroups: curatedGroups, firstModel: sortedModels.first),
         models: workPrioritizeCodex56Models(sortedModels, groupKey: groupKey, providerKey: providerKey)
       )
     }
@@ -1722,8 +1722,19 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
 private func workProviderDisplayName(
   groupKey: String,
   providerKey: String,
-  curatedGroups: [WorkModelCatalogGroup]
+  curatedGroups: [WorkModelCatalogGroup],
+  firstModel: WorkModelOption? = nil
 ) -> String {
+  if groupKey == "opencode", providerKey.hasPrefix("daex-"),
+     UUID(uuidString: String(providerKey.dropFirst(5))) != nil {
+    if let firstModel, let modelId = firstModel.id.split(separator: "/", maxSplits: 2).last {
+      let suffix = " · " + (String(modelId).removingPercentEncoding ?? String(modelId))
+      if firstModel.displayName.hasSuffix(suffix) {
+        return String(firstModel.displayName.dropLast(suffix.count))
+      }
+    }
+    return "API connection"
+  }
   if groupKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "pi" {
     if let parts = workPiProviderSectionParts(providerKey) {
       let providerLabel = workPiProviderLabel(parts.providerId)

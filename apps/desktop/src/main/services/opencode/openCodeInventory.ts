@@ -28,6 +28,13 @@ import {
 } from "./openCodeAuthMethods";
 import { openCodeAudioTypes } from "../chat/attachmentMediaRouting";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import {
+  ensureOpenCodeApiConnectionsLoaded,
+  isOpenCodeApiConnectionProviderId,
+  openCodeApiConnectionsFingerprint,
+  registerApiConnectionInventoryClear,
+  syncOpenCodeApiConnections,
+} from "./openCodeApiConnections";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { buildOpenCodeConfig, type DiscoveredLocalModelEntry, sharedOpenCodeProfileFor } from "./openCodeConfig";
 import { acquireOpenCodeServer, waitForOpenCodeCatalog } from "./openCodeServer";
@@ -432,6 +439,8 @@ export function clearOpenCodeInventoryCache(options?: { modelsMayHaveChanged?: b
   });
 }
 
+registerApiConnectionInventoryClear(clearOpenCodeInventoryCache);
+
 /** The provider ids with a key in ADE's store; values stay in the store. */
 function storedApiKeyProviderIds(): string[] {
   try {
@@ -457,6 +466,7 @@ function fingerprintOpenCodeConfig(
   return sha256Hex(stableStringify({
     apiKeys: ai.apiKeys ?? {},
     storedKeys: storedApiKeyProviderIds(),
+    accountApiConnections: openCodeApiConnectionsFingerprint(),
     localProviders: ai.localProviders ?? {},
     customProviders: ai.customProviders ?? [],
     customModelSlugs: ai.customModelSlugs ?? [],
@@ -692,7 +702,9 @@ function buildInventory(args: {
 }): { modelIds: string[]; providers: OpenCodeProviderInfo[]; descriptors: ModelDescriptor[]; registryDescriptors: ModelDescriptor[] } {
   // 2.0 lists only providers it can use; `disabled` ones stay listed.
   const connected = new Set<string>();
+  const connectionNames = new Map<string, string>();
   for (const provider of args.providers) {
+    if (isOpenCodeApiConnectionProviderId(provider.id) && provider.name) connectionNames.set(provider.id, provider.name);
     if (provider.activation === "disabled") continue;
     connected.add(provider.id);
     if (provider.integrationID) connected.add(provider.integrationID);
@@ -749,6 +761,7 @@ function buildInventory(args: {
   }
 
   for (const [providerId, models] of modelsByProvider) {
+    const connectionName = connectionNames.get(providerId);
     const isLocal = isLocalProviderFamily(providerId);
     const discoveryExists = isLocal && discoveredLocalProviderIds.has(providerId);
     if (isLocal && !discoveryExists) continue;
@@ -759,7 +772,7 @@ function buildInventory(args: {
       if (discoveryExists && (!allowedModels || !allowedModels.has(mid))) continue;
       const variants = classifyOpenCodeVariants(model);
       const fastRoutes = openCodeFastRoutesFromVariants(variants);
-      const rawDisplayName = model.name?.trim() || undefined;
+      const rawDisplayName = connectionName ? connectionName + " · " + mid : model.name?.trim() || undefined;
       const normalizedModel = normalizeOpenCodeProviderModel(providerId, mid, rawDisplayName);
       const ctx = model.limit?.context;
       const out = model.limit?.output;
@@ -907,6 +920,11 @@ export async function probeOpenCodeProviderInventory(args: {
     loadRegistry([]);
     inventoryCache = null;
     return { modelIds: [], providers: [], error: null, descriptors: [] };
+  }
+  if (args.force) {
+    await syncOpenCodeApiConnections({ pullVault: true, logger: args.logger });
+  } else {
+    await ensureOpenCodeApiConnectionsLoaded(args.logger);
   }
   if (args.discoveredLocalModels) lastDiscoveredLocalModels = args.discoveredLocalModels;
 

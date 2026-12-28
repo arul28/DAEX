@@ -37,6 +37,7 @@ type DevicePickRuntimeHost = {
   selfKey: () => string | null;
   /** Fail-closed verification that `machineKey` is a non-Cloud local computer on the signed-in account. */
   verifyLocalMachineKey?: (machineKey: string) => Promise<boolean>;
+  recheckPeer?: Parameters<typeof createDevicePickService>[0]["recheckPeer"];
   computers: () => Promise<AccountComputer[]>;
   /** Null with no cloud account: nothing to borrow. */
   cloudStatus: () => Promise<CloudAccountStatus | null>;
@@ -166,6 +167,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
   const summary = async (sessionId: string) => (isChatHere(sessionId) ? await chats!.getSessionSummary(sessionId) : null);
 
   const service = createDevicePickService({
+    recheckPeer: host.recheckPeer,
     store,
     places,
     chats: {

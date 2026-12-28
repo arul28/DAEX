@@ -35,6 +35,10 @@ import {
   captureApiCredentialAnalytics,
   type FeatureAnalytics,
 } from "../analytics/featureProductAnalytics";
+import {
+  configureOpenCodeApiConnections,
+  purgeOpenCodeApiConnections,
+} from "../opencode/openCodeApiConnections";
 import { BRAND } from "../../../shared/brand";
 
 
@@ -1217,6 +1221,11 @@ export function initApiKeyStore(projectRoot: string, options: InitApiKeyStoreOpt
   vaultLogger = options.logger ?? null;
   productAnalytics = options.analytics ?? null;
   cursorKeyOrigin = null;
+  configureOpenCodeApiConnections({
+    getAccountVault: options.getAccountVault ?? null,
+    getAccountUserId: options.getAccountUserId ?? null,
+    logger: options.logger ?? null,
+  });
 }
 
 function getApiKeyStoreStatusIn(scope: ApiKeyScopeState): ApiKeyStoreStatus {
@@ -1596,6 +1605,7 @@ export function getApiKeyProvenance(provider: string): ApiKeyProvenance {
 /** Remove account-hydrated provider keys while retaining device-origin keys. */
 export function purgeAccountApiKeys(): void {
   purgeApiKeysMatching(projectScope, (value) => value.source === "account");
+  purgeOpenCodeApiConnections(vaultLogger);
 }
 
 /**

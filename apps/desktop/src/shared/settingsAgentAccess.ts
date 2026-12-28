@@ -64,6 +64,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     // Each quick setup adds a server with its keys or sign-in.
     ...MCP_CATALOGUE_SETTINGS_INDEX.map(([id]) => mcpCatalogueSettingsEntryId(id)),
     "agents.providers",
+    "agents.api-connections",
     "agents.accounts",
     "agents.provider.claude",
     "agents.provider.codex",

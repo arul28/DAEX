@@ -50,6 +50,7 @@ const NotificationsPage = React.lazy(() => import("./notifications/Notifications
 const McpServersSection = React.lazy(() => import("./mcp/McpServersSection").then((m) => ({ default: m.McpServersSection })));
 const ProvidersSection = React.lazy(() => import("./ProvidersSection").then((m) => ({ default: m.ProvidersSection })));
 const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/AccountCloudProvidersPanel").then((m) => ({ default: m.AccountCloudProvidersPanel })));
+const AccountApiConnections = React.lazy(() => import("./providers/connections/AccountApiConnections").then(m => ({ default: m.AccountApiConnections })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
 const WebSignInSharingCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebSignInSharingCard })));
 const ProviderAccountsPanel = React.lazy(() => import("./providers/accounts/ProviderAccountsPanel").then((m) => ({ default: m.ProviderAccountsPanel })));
@@ -138,6 +139,7 @@ function AdeCloudSettingsPage() {
       {accountProviders ? (
         <div className="mt-8">
           <h2 className="m-0 mb-1 text-[15px] font-semibold">Providers on {ADE_CLOUD_NAME}</h2>
+          <div className="mb-6"><AccountApiConnections /></div>
           <AccountCloudProvidersPanel />
         </div>
       ) : null}
@@ -194,28 +196,36 @@ function AgentsTabContent() {
     );
   }, [location.pathname, navigate, place, searchParams]);
 
+  const connections = <WebSettingsSection entryIds={["agents.api-connections"]}><AccountApiConnections /></WebSettingsSection>;
   if (accountProviders) {
-    return <AccountCloudProvidersPanel />;
+    return <ModernPage>{connections}<AccountCloudProvidersPanel /></ModernPage>;
   }
 
   if (isWebClientMode()) {
     return (
-      <WebSettingsSection entryIds={["agents.accounts"]}>
-        <WebAiAccountsPage />
-      </WebSettingsSection>
+      <ModernPage>
+        {connections}
+        <WebSettingsSection entryIds={["agents.accounts"]}>
+          <WebAiAccountsPage />
+        </WebSettingsSection>
+      </ModernPage>
     );
   }
 
   if (providerId) {
     return (
-      <WebSettingsSection entryIds={[`agents.provider.${providerId}`]}>
-        <ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />
-      </WebSettingsSection>
+      <>
+        {providerId === "opencode" && <div className="mb-6">{connections}</div>}
+        <WebSettingsSection entryIds={[`agents.provider.${providerId}`]}>
+          <ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />
+        </WebSettingsSection>
+      </>
     );
   }
 
   return (
     <ModernPage>
+      {connections}
       <WebSettingsSection entryIds={["agents.providers"]}>
         <ProvidersSection
           providerParam={null}
