@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.156] - 2026-12-28
+
+DAEX 1.2.156 makes DAEX Cloud backups more reliable, keeps your place in long chats and gives you clearer control over one-time approvals.
+
+### Improved
+
+- DAEX Cloud can back up a lane’s branch when its clean checkout is still on an earlier commit of that branch (#4144).
+- DAEX stays more responsive while searching files and loading project data (#4144).
+
+### Fixed
+
+- You can scroll back through a reply as it streams without losing your place (#4146).
+- Guests in shared lanes can approve a request once when that option is available, while lasting permissions stay with the owner (#4147).
+- Droid and OpenCode honor a typed refusal option even if you also selected an approval option (#4147).
+- DAEX recovers interrupted chats in the background during startup (#4147).
+- Closing a stale connection in DAEX Web no longer removes its replacement pairing or closes its tabs (#4147).
+- When DAEX keeps an oversized simulator recording, the proof explains why without exposing local filenames or decoder errors (#4148).
+
+### iOS
+
+- You can switch between requests that block work and optional questions without losing your draft (#4147).
+- Accept all approves eligible requests once and leaves requests that require lasting access pending (#4147).
+
+### Windows
+
+- Password setup explains what to do when Remote Desktop reports sign-in error 2055 (#4144).
+- A temporary background process can exit during repair without disconnecting its replacement (#4147).
+
+### Linux
+
+- Remote setup works with SSH servers that allow only one session at a time and can recover after an interrupted installation (#4144).
+
 ## [1.2.155] - 2026-12-27
 
 DAEX 1.2.155 keeps your drafts safe on the web, makes long chat lists more responsive and restores access to remote lists after a project ID changes.
@@ -3320,7 +3352,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.155...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.156...HEAD
+[1.2.156]: https://github.com/arul28/DAEX/compare/v1.2.155...v1.2.156
 [1.2.155]: https://github.com/arul28/DAEX/compare/v1.2.154...v1.2.155
 [1.2.154]: https://github.com/arul28/DAEX/compare/v1.2.153...v1.2.154
 [1.2.153]: https://github.com/arul28/DAEX/compare/v1.2.152...v1.2.153
