@@ -619,6 +619,7 @@ struct TerminalSessionKeyBar: View {
   var showReconnectingCaption = false
   var status: String? = nil
   var ready = true
+  var pasteTint = ADEColor.accent
   var restart: (() -> Void)? = nil
 
   var body: some View {
@@ -664,10 +665,10 @@ struct TerminalSessionKeyBar: View {
         Text("Paste")
           .font(.system(size: 12, weight: .semibold))
       }
-      .foregroundStyle(restart == nil ? ADEColor.accent : Color.accentColor)
+      .foregroundStyle(pasteTint)
       .padding(.horizontal, 10)
       .padding(.vertical, 5)
-      .background((restart == nil ? ADEColor.accent : Color.accentColor).opacity(0.12), in: Capsule())
+      .background(pasteTint.opacity(0.12), in: Capsule())
     }
     .buttonStyle(.plain)
   }

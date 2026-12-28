@@ -68,7 +68,7 @@ import {
   setSharedAccountRollupFetcher,
 } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { consumeCliViaCmdMarker } from "../../desktop/src/main/services/cli/windowsCliLauncher";
-import { isCloudOlderShapeWord } from "../../desktop/src/shared/cloudTiers";
+import { isCloudOlderShapeWord, type CloudSizeId } from "../../desktop/src/shared/cloudTiers";
 import { liveOnlyCallLabel } from "./lib/liveRuntimeActions";
 import {
   LEDGER_HELP,
@@ -1128,7 +1128,7 @@ export type GlobalOptions = {
   /** Verified borrowed DAEX Cloud runner target for this command (set by `ensureCloudRunnerTarget` or `withChatDeviceChoice`). */
   cloudRunner?: {
     os?: "linux" | "mac";
-    size?: "small" | "medium" | "large" | "xlarge" | "auto" | null;
+    size?: CloudSizeId | "auto" | null;
     instanceId?: string;
     machineKey?: string;
     label?: string;

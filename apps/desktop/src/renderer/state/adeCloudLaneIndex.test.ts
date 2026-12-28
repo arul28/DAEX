@@ -294,6 +294,14 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     expect(parseCloudMentions("ignore @cloud:macos and @cloud:linuxes")).toEqual([]);
     const [xl] = parseCloudMentions("run on @cloud:linux?size=x-large now");
     expect(xl).toMatchObject({ os: "linux", size: "xlarge" });
+    const [shape] = parseCloudMentions("Offload relevant work to @cloud:linux?size=vm-8x32.\n");
+    expect(shape).toMatchObject({ os: "linux", size: "vm-8x32", token: "@cloud:linux?size=vm-8x32" });
+    expect(formatCloudMentionToken(shape!)).toBe(shape!.token);
+    const expanded = buildCloudMentionDetail(shape!);
+    expect(expanded.hint).toContain("--os linux --size vm-8x32");
+    expect(expanded.hint).toContain("--os linux --shape vm-8x32");
+    expect(cloudRunnerSpecFor("app", "linux", shape!.size)).toMatchObject({ ok: true, size: "vm-8x32" });
+    expect(cloudRunnerSpecFor("android", "linux", "c-4x16")).toMatchObject({ ok: false });
     const [bad] = parseCloudMentions("run on @cloud:linux?size=huge now");
     expect(bad).toMatchObject({ os: "linux", size: "auto", ignoredSize: "huge" });
     expect(formatCloudMentionToken(bad!)).toBe("@cloud:linux?size=huge");

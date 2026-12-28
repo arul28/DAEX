@@ -1121,18 +1121,25 @@ struct WorkNewChatScreen: View {
           Text("Claude can only run as CLI on DAEX Cloud").fixedSize()
           Text("Claude: CLI only on Cloud")
         }
-        .foregroundStyle(ADEColor.textSecondary)
+        .foregroundStyle(ADEColor.textPrimary)
         Button { showClaudeCloudDetails = true } label: {
           Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
         }
+        .foregroundStyle(ADEColor.textPrimary)
         .accessibilityLabel("Why does Claude run as CLI on Cloud?")
         .popover(isPresented: $showClaudeCloudDetails) {
           VStack(alignment: .leading, spacing: 10) {
             Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
-            if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(.secondary) }
+            if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(ADEColor.textSecondary) }
             Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
           }
-          .font(.subheadline).padding().frame(maxWidth: 300)
+          .font(.subheadline)
+          .lineLimit(nil)
+          .tint(ADEColor.accent)
+          .padding()
+          .frame(width: 288, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .presentationBackground(ADEColor.surfaceBackground)
           .presentationCompactAdaptation(.popover)
         }
         Spacer(minLength: 0)
@@ -1145,6 +1152,7 @@ struct WorkNewChatScreen: View {
       }
     }
     .padding(.horizontal, 8).padding(.vertical, 6)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
     .modifier(WorkComposerTabSurface(tint: tint))
     .padding(.horizontal, 22)
   }
@@ -1154,7 +1162,11 @@ struct WorkNewChatScreen: View {
       cloudAction("Switch to CLI", symbol: showIcons ? "terminal" : nil, primary: true) { sessionMode = .cli }
     }
     cloudAction("Run locally + Cloud", symbol: showIcons ? "laptopcomputer" : nil) {
-      offload(WorkOffloadTarget(name: Brand.cloudName, token: cloudMac ? "@cloud:mac" : "@cloud:linux"), runLocally: true)
+      let choice = cloudPick.choice
+      let target = choice?.onMac != nil
+        ? WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
+        : WorkCloudOffload.linux(size: choice?.current?.id ?? cloudSizeId)
+      offload(target, runLocally: true)
     }
     cloudAction("Switch model", symbol: showIcons ? "arrow.left.arrow.right" : nil) { modelPickerPresented = true }
   }
@@ -1174,10 +1186,10 @@ struct WorkNewChatScreen: View {
   }
 
   private var offloadTargets: [WorkOffloadTarget] {
-    var targets = [
-      WorkOffloadTarget(name: "\(Brand.cloudName) · Linux", token: "@cloud:linux"),
-      WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
-    ]
+    var targets = [WorkOffloadTarget(name: "\(Brand.cloudName) · Linux", token: "@cloud:linux")]
+    if cloudStore.account?.macOffer != nil {
+      targets.append(WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac"))
+    }
     for machine in machineOptions where machine.isLive && !machine.isCloud {
       guard let key = machine.machineKey ?? syncService.focusedMachineKey, !syncService.isCloudFleetKey(key) else { continue }
       let accountKey = AccountService.shared.accountMachineKey(forFleetKey: key) ?? key
@@ -1200,8 +1212,7 @@ struct WorkNewChatScreen: View {
     }
     let draft = firstMessage.text
     let token = target.token
-    let title = token == "@cloud:linux" ? "\(Brand.cloudName) · Linux" : token == "@cloud:mac" ? "\(Brand.cloudName) · Mac" : target.name
-    WorkComposerMentionTitleCache.remember(token: token, title: title)
+    WorkComposerMentionTitleCache.remember(token: token, title: target.name)
     let line = "Offload relevant work to \(token).\n"
     firstMessage.text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? line : line + "\n" + draft
     if runOnPresented { composerFocusedBeforeSheet = true } else { composerFocused = true }
@@ -3568,7 +3579,20 @@ private struct WorkNewChatComposerBar: View {
     attachments = restored.attachments
   }
 
+  @StateObject private var cloudSuggestions = WorkComposerSuggestionController()
+
   var body: some View {
+    VStack(spacing: 6) {
+      if cloudSuggestions.isVisible {
+        WorkComposerSuggestionStrip(controller: cloudSuggestions)
+          .frame(maxHeight: 204)
+          .padding(.horizontal, 10)
+      }
+      messageField
+    }
+  }
+
+  private var messageField: some View {
     ADEPlainGlassComposer(
       text: $firstMessage.text,
       isFocused: $composerFocused,
@@ -3581,6 +3605,7 @@ private struct WorkNewChatComposerBar: View {
       disabledSendAccessibilityLabel: cloudClaudePaused
         ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat."
         : "Enter a message to send",
+      cloudSuggestions: cloudSuggestions,
       dictationTargetId: dictationTargetId,
       onSend: { dispatch() },
       menu: { startDictation in

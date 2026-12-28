@@ -183,18 +183,19 @@ struct ClaudeTerminalSignInSheet: View {
           .id(ObjectIdentifier(login.terminal))
           .adeReplayMasked()
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .clipShape(RoundedRectangle(cornerRadius: 10))
+          .padding(9)
+          .background(.black, in: RoundedRectangle(cornerRadius: 10))
       }
     }
     .padding(.horizontal, 12)
     .padding(.top, 12)
-    .tint(accent)
     .safeAreaInset(edge: .bottom) {
       if !login.signedIn {
         TerminalSessionKeyBar(controller: login.terminal, pasteboardHasStrings: hasStrings,
-                              status: login.status, ready: login.ready, restart: { attempt += 1 })
+                              status: login.status, ready: login.ready, pasteTint: accent, restart: { attempt += 1 })
       }
     }
+    .tint(accent)
     .presentationDetents([.large])
     .onChange(of: scenePhase) { _, phase in
       if phase == .active { hasStrings = UIPasteboard.general.hasStrings; login.focus() }

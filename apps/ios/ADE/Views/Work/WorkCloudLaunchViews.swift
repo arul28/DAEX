@@ -444,6 +444,7 @@ struct WorkCloudLaunchPendingScreen: View {
             }
             .id(entry.launchId)
             .padding(.horizontal, 14)
+            .zIndex(1)
           }
           WorkChatLaunchQueueComposer(
             draft: $draft,
@@ -702,6 +703,10 @@ struct WorkCloudLaunchSetupCard: View {
               : (record?.snapshot?.used == true ? cloudWarmSnapshotLabel : nil)
           )
           WorkChatLaunchHairline()
+          if record?.stages.contains(where: { $0.id == "join" && $0.status == "done" }) == true {
+            stepLine("person.crop.circle.badge.checkmark", "Join your account", .done)
+            WorkChatLaunchHairline()
+          }
           if entry.isLane {
             stepLine("arrow.triangle.branch", "Check out the branch", steps.repo)
             WorkChatLaunchHairline()

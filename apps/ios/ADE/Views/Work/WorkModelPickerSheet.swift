@@ -2761,16 +2761,19 @@ struct ModelPickerListRow: View {
             .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
             .foregroundStyle(looksAvailable ? ADEColor.textPrimary : ADEColor.textMuted)
             .lineLimit(1)
-          if cloudCliOnly {
-            ADEKitTag(text: "CLI only on Cloud", tone: .neutral, keepsCase: true)
-              .layoutPriority(1)
-          }
           if newer != nil { previousVersionTag }
           if adeFree?.isNew == true {
             ADEKitTag(text: "New", tone: .neutral, keepsCase: true)
               .layoutPriority(1)
               .accessibilityHidden(true)
           }
+        }
+        if cloudCliOnly {
+          Text("CLI only on Cloud")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(ADEColor.textMuted.opacity(0.10), in: Capsule())
         }
         if let caption {
           HStack(spacing: 6) {
@@ -2815,6 +2818,7 @@ struct ModelPickerListRow: View {
   ) -> String {
     [
       model.displayName,
+      cloudCliOnly ? "CLI only on Cloud" : nil,
       adeFree?.isNew == true ? "New" : nil,
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },

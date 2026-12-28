@@ -627,6 +627,52 @@ struct WorkOffloadTarget: Identifiable {
   var id: String { token }
 }
 
+/// The same choices back Run on, the editable tag and the label saved in a message.
+enum WorkCloudOffload {
+  static func parts(_ id: String) -> [String] {
+    if id == "mac" { return [Brand.cloudName, "Mac"] }
+    let base = [Brand.cloudName, "Linux"]
+    guard id.hasPrefix("linux?size=") else { return base }
+    let key = String(id.dropFirst("linux?size=".count))
+    guard let shape = cloudShape(ofKey: key), let kind = shape.kind else { return base }
+    let name = cloudPhoneTierLabel(id: key) ?? "\(shape.cpu) CPU · \(cloudGbText(shape.memoryGb)) GB"
+    return base + [kind.label, name]
+  }
+
+  static func linux(size: String) -> WorkOffloadTarget {
+    let id = "linux?size=\(size)"
+    return WorkOffloadTarget(name: parts(id).joined(separator: " · "), token: "@cloud:" + id)
+  }
+
+  /// Keep typed @ suggestions local, including while the chat's computer is asleep.
+  @MainActor static func suggestions(query: String, account: CloudPhoneAccount?) -> [WorkComposerSuggestion] {
+    guard let account else { return [] }
+    let words = query.lowercased().split { $0.isWhitespace || $0 == ":" }
+    var rows: [WorkComposerSuggestion] = []
+    func add(_ title: String, _ subtitle: String, _ token: String) {
+      let search = "\(title) \(subtitle)".lowercased()
+      guard words.allSatisfy({ search.contains($0) }) else { return }
+      rows.append(WorkComposerSuggestion(id: "mention:\(token)", kind: .at, title: title,
+        subtitle: subtitle, insertText: token, mentionKind: .cloud))
+    }
+    if let mac = account.macOffer {
+      let price = CloudAdPriceWords(account)?.compactRate(CloudMacWords.ratePair(mac), unit: .minute)
+        ?? CloudStartWords.macPrice(mac, words: CloudBalanceWords(account), ad: nil)
+      add("\(Brand.cloudName) · Mac", "\(CloudMacWords.shapeText(mac)) · \(price)", "@cloud:mac")
+    }
+    for tier in cloudPhoneTiers(account.catalog) {
+      add("\(Brand.cloudName) · Linux · \(tier.kind.label)",
+          "\(tier.shortLabel) · \(detail(tier, account: account))", linux(size: tier.id).token)
+    }
+    return rows
+  }
+
+  @MainActor static func detail(_ tier: CloudPhoneTier, account: CloudPhoneAccount?) -> String {
+    let rate = CloudAdPriceWords(account)?.compactRate(tier.ratePair) ?? CloudBalanceWords(account).uses(tier)
+    return tier.isTier ? "\(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB · \(rate)" : rate
+  }
+}
+
 struct WorkRunOnSheet: View {
   let rows: [WorkRunOnRow]
   /// The computer a new DAEX Cloud lane starts; nil unless that is picked.
@@ -639,6 +685,7 @@ struct WorkRunOnSheet: View {
   @Environment(\.colorScheme) private var colorScheme
   @State private var contentHeight: CGFloat = 320
   @State private var showsAllSizes = false
+  @ObservedObject private var cloud = AccountCloudStore.shared
 
   var body: some View {
     NavigationStack {
@@ -716,23 +763,31 @@ struct WorkRunOnSheet: View {
           ForEach(offloadTargets) { target in
             if target.token == "@cloud:linux" {
               Menu {
-                Button { pickOffload(target) } label: { Label("Auto", systemImage: "wand.and.stars") }
-                if let computer {
-                  ForEach(computer.tiers.filter { $0.isTier && $0.offered }) { tier in
-                    Button {
-                      pickOffload(WorkOffloadTarget(name: "\(target.name) · \(tier.label)", token: "\(target.token)?size=\(tier.id)"))
-                    } label: {
-                      Label("\(tier.kind.label) · \(tier.label)", systemImage: tier.symbol)
-                      let rate = computer.ad?.compactRate(tier.ratePair) ?? computer.words.uses(tier)
-                      Text("\(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB · \(rate)")
+                let tiers = cloudPhoneTiers(cloud.account?.catalog)
+                ForEach(CloudSizeKind.allCases, id: \.rawValue) { kind in
+                  let sizes = tiers.filter { $0.kind == kind }
+                  if !sizes.isEmpty {
+                    Section(kind.label) {
+                      ForEach(sizes) { tier in
+                        Button {
+                          pickOffload(WorkCloudOffload.linux(size: tier.id))
+                        } label: {
+                          Label(tier.shortLabel, systemImage: tier.symbol)
+                          Text(WorkCloudOffload.detail(tier, account: cloud.account))
+                        }
+                      }
                     }
                   }
                 }
               } label: { Label(target.name, systemImage: "cloud.fill") }
+              .disabled(cloudPhoneTiers(cloud.account?.catalog).isEmpty)
             } else {
               Button { pickOffload(target) } label: {
                 Label(target.name, systemImage: target.token == "@cloud:mac" ? "apple.logo" : target.symbol)
                 if target.token.hasPrefix("@mac:") { Text("Online") }
+                if target.token == "@cloud:mac", let offer = cloud.account?.macOffer {
+                  Text(CloudStartWords.mac(offer, words: CloudBalanceWords(cloud.account), ad: CloudAdPriceWords(cloud.account)))
+                }
               }
             }
           }

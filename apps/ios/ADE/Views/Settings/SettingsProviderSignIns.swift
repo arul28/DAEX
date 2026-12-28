@@ -142,6 +142,7 @@ struct ProviderCloudPlace: View {
   var body: some View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       if let status = model.status {
+        let tiles = providerCloudTiles(status)
         ADESettingsSection(
           "\(Brand.cloudName)",
           hint: "Your cloud computers sign in with these. A sign-in on any of your computers reaches them in about a minute.",
@@ -161,11 +162,13 @@ struct ProviderCloudPlace: View {
               .tint(ADEColor.accent)
               .disabled(!model.canWrite || model.pendingAll != nil)
             }
+            ForEach(tiles.filter { $0.state == .perComputer }) { tile in
+              ProviderCloudProviderRow(tile: tile)
+            }
           }
         }
-        let tiles = providerCloudTiles(status)
         let ready = tiles.filter { $0.state == .signedIn }
-        let rest = tiles.filter { $0.state != .signedIn }
+        let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
         if !rest.isEmpty {
           ADESettingsSection(
             status.cloud.enabled ? "Needs you" : "Not shared",
@@ -204,17 +207,13 @@ struct ProviderCloudPlace: View {
     }
   }
 
-  @ViewBuilder private func row(_ tile: ProviderCloudTile) -> some View {
-    if tile.state == .perComputer {
+  private func row(_ tile: ProviderCloudTile) -> some View {
+    NavigationLink {
+      ProviderCloudProviderPage(model: model, provider: tile.provider)
+    } label: {
       ProviderCloudProviderRow(tile: tile)
-    } else {
-      NavigationLink {
-        ProviderCloudProviderPage(model: model, provider: tile.provider)
-      } label: {
-        ProviderCloudProviderRow(tile: tile)
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
     }
+    .buttonStyle(ADEKitRowButtonStyle())
   }
 }
 
@@ -227,7 +226,7 @@ struct ProviderCloudProviderRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      ADEBrandTile(brand: .provider(tile.provider), size: 30, dimmed: tile.state != .signedIn)
+      ADEBrandTile(brand: .provider(tile.provider), size: 30, dimmed: tile.state != .signedIn && tile.state != .perComputer)
       VStack(alignment: .leading, spacing: 2) {
         Text(tile.label)
           .font(.system(size: 15, weight: .medium))
@@ -236,8 +235,8 @@ struct ProviderCloudProviderRow: View {
         Text(streamerMode ? tile.source : tile.account.map { "\($0) · \(tile.source)" } ?? tile.source)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
       }
       .layoutPriority(1)
       Spacer(minLength: 8)

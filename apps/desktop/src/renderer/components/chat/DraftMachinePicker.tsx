@@ -5,8 +5,8 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { DevinLogo } from "../shared/ProviderLogos";
 import type { ComposerCloudInfo } from "./composerCloudChip";
-import { CLOUD_KIND_LABELS } from "../../../shared/cloudTiers";
-import { formatCloudMentionToken } from "../../../shared/cloudMentions";
+import { cloudSizeKinds, isCloudTierId } from "../../../shared/cloudTiers";
+import { cloudMentionChipLabel, cloudMentionSizeLabel, formatCloudMentionToken } from "../../../shared/cloudMentions";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
@@ -564,17 +564,26 @@ export function DraftMachinePicker({
                                       style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
                                       className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "max-w-[calc(100vw-16px)] p-1 font-sans text-[11px] text-fg/90")}
                                     >
-                                      <DropdownMenu.Item className={item} onSelect={() => onOffload(target.token, target.name)}>
-                                        <CloudMark size={14} brand />Auto
-                                        <span className="ml-auto text-[10px] text-muted-fg">{offloadCloud.sizeDetails.auto}</span>
-                                      </DropdownMenu.Item>
-                                      {offloadCloud.tiers.map(tier => (
-                                        <DropdownMenu.Item key={tier.id} className={item}
-                                          onSelect={() => onOffload(formatCloudMentionToken({ os: "linux", size: tier.id }), target.name)}>
-                                          <CloudSizeIcon tier={tier.id} size={14} />
-                                          <span className="whitespace-nowrap">{CLOUD_KIND_LABELS[tier.type]} · {tier.label}</span>
-                                          <span className="ml-auto text-right text-[10px] text-muted-fg">{offloadCloud.sizeDetails[tier.id]}</span>
-                                        </DropdownMenu.Item>
+                                      {cloudSizeKinds(offloadCloud.tiers).map(group => (
+                                        <DropdownMenu.Group key={group.type}>
+                                          <DropdownMenu.Label className="px-2 py-1 text-[10px] font-medium text-muted-fg">
+                                            {group.label}
+                                          </DropdownMenu.Label>
+                                          {group.sizes.map(tier => {
+                                            const choice = { os: "linux" as const, size: tier.id };
+                                            const detail = offloadCloud.sizeDetails[tier.id];
+                                            return (
+                                              <DropdownMenu.Item key={tier.id} className={item}
+                                                onSelect={() => onOffload(formatCloudMentionToken(choice), cloudMentionChipLabel(choice))}>
+                                                <CloudSizeIcon tier={tier.id} size={14} />
+                                                <span className="whitespace-nowrap">{cloudMentionSizeLabel(tier.id)}</span>
+                                                <span className="ml-auto text-right text-[10px] text-muted-fg">
+                                                  {isCloudTierId(tier.id) ? detail : offloadCloud.rates[tier.id]}
+                                                </span>
+                                              </DropdownMenu.Item>
+                                            );
+                                          })}
+                                        </DropdownMenu.Group>
                                       ))}
                                     </DropdownMenu.SubContent>
                                   </DropdownMenu.Portal>
@@ -584,7 +593,14 @@ export function DraftMachinePicker({
                             return (
                               <DropdownMenu.Item key={target.token} className={item} onSelect={() => onOffload(target.token, target.name)}>
                                 {target.token === "@cloud:mac" ? (
-                                  <><CloudMark size={14} brand bold />{target.name}<AppleLogo className="ml-auto" weight="fill" size={13} /></>
+                                  <>
+                                    <CloudMark size={14} brand bold />
+                                    <span className="flex min-w-0 flex-col">
+                                      {target.name}
+                                      {offloadCloud?.macDetail && <span className="text-[10px] text-muted-fg">{offloadCloud.macDetail}</span>}
+                                    </span>
+                                    <AppleLogo className="ml-auto" weight="fill" size={13} />
+                                  </>
                                 ) : (
                                   <><MachinePlatformLogo platform={target.platform} size={14} fallback />
                                     <span className="truncate">{target.name}</span>

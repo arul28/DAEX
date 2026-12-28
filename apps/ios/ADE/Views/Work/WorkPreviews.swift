@@ -2420,6 +2420,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case chatSignInBeforeSend = "chat-signin-before-send"
   /// A Claude chat after sign-in expires on its cloud computer.
   case chatSignInCloudPass = "chat-signin-cloud-pass"
+  case chatClaudeCloudChild = "chat-claude-cloud-child"
   /// The same chat before anything is sent.
   case chatSignInCloudPassBeforeSend = "chat-signin-cloud-pass-before-send"
   /// Settings › Account signed in, with three account machines. See
@@ -3092,6 +3093,8 @@ struct ADEPreviewScreenHost: View {
       WorkProviderSignInPreviewHost(beforeSend: true)
     case .chatSignInCloudPass:
       WorkCloudClaudeLoginPreviewHost(beforeSend: false)
+    case .chatClaudeCloudChild:
+      WorkCloudClaudeLoginPreviewHost(beforeSend: false, mirrored: true)
     case .chatSignInCloudPassBeforeSend:
       WorkCloudClaudeLoginPreviewHost(beforeSend: true)
     case .settingsAccount:
@@ -5256,6 +5259,18 @@ private struct WorkProviderSignInPreviewHost: View {
 
 private struct WorkCloudClaudeLoginPreviewHost: View {
   let beforeSend: Bool
+  var mirrored = false
+
+  private static let childTranscript: [WorkChatEnvelope] = [
+    WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Review the new settings screen on DAEX Cloud.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+    WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "I started a Claude review on a cloud computer.", turnId: "turn-1", itemId: "a1")),
+    WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(
+      description: "Sign in to Claude",
+      detail: #"{"request":{"kind":"question","providerMetadata":{"claude_cloud_sign_in":{"instanceId":"i_sign_in","launchId":"l_sign_in"}}}}"#,
+      itemId: "claude-child", turnId: "turn-1"
+    )),
+  ]
+
   @StateObject private var machine = WorkCloudClaudeLoginPreviewMachine()
 
   private static let transcript: [WorkChatEnvelope] = {
@@ -5289,10 +5304,12 @@ private struct WorkCloudClaudeLoginPreviewHost: View {
 
   private var cloudChat: WorkChatSessionView {
     workPreviewChatSessionView(
-      transcript: beforeSend ? [] : Self.transcript,
-      provider: "claude",
+      transcript: mirrored ? Self.childTranscript : beforeSend ? [] : Self.transcript,
+      provider: mirrored ? "codex" : "claude",
       providerSignInHost: machine,
-      providerSignInMachineName: Brand.cloudName
+      providerSignInMachineName: Brand.cloudName,
+      isStreaming: mirrored,
+      artifacts: []
     )
   }
 }

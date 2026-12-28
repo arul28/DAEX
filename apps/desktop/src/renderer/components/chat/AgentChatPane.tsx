@@ -25805,7 +25805,7 @@ function AgentChatPaneContent({
   const offloadTargets = [
     ...(adeCloud.available ? [
       { name: BRAND.CLOUD_NAME + " · Linux", token: "@cloud:linux" },
-      { name: BRAND.CLOUD_NAME + " · Mac", token: "@cloud:mac" },
+      ...(adeCloud.macOffer ? [{ name: BRAND.CLOUD_NAME + " · Mac", token: "@cloud:mac" }] : []),
     ] : []),
     ...[...laneMachineOptions, ...draftCloneMachineOptions].flatMap(option => {
       const key = option.targetId && draftMachineKeyByTargetId.get(option.targetId);
@@ -26791,7 +26791,7 @@ function AgentChatPaneContent({
               paused={cloudClaudePaused}
               onCli={() => onShowCliDraft?.()}
               onOffload={() => offloadDraft(
-                adeCloud.os === "mac" ? "@cloud:mac" : "@cloud:linux",
+                adeCloud.os === "mac" ? "@cloud:mac" : `@cloud:linux?size=${adeCloud.tierId}`,
                 BRAND.CLOUD_NAME + (adeCloud.os === "mac" ? " · Mac" : " · Linux"), true,
               )}
               onSwitchModel={handleListChooseProviderFailureModel}
@@ -26845,6 +26845,7 @@ function AgentChatPaneContent({
     cloudClaudeCli,
     cloudClaudePaused,
     adeCloud.os,
+    adeCloud.tierId,
     onShowCliDraft,
     offloadDraft,
     handleListChooseProviderFailureModel,

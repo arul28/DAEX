@@ -142,6 +142,7 @@ import {
   applyCloudMentionSegment,
   cloudChipOptions,
   cloudChipSegments,
+  cloudChipValue,
   composerCloudInfo,
   createCloudChipNode,
   initialCloudMention,
@@ -6931,7 +6932,7 @@ function AgentChatComposerImpl({
     if (!mention) return;
     const info = cloudChipInfoRef.current;
     const options = cloudChipOptions(segment, info, mention);
-    const current = segment === "os" ? mention.os : (mention.size ?? "auto");
+    const current = cloudChipValue(mention, segment);
     const index = Math.max(0, options.findIndex((option) => option.value === current));
     cloudChipDirtyWhileOpenRef.current = false;
     renderCloudChip(chip, mention, info, segment);
@@ -6950,7 +6951,7 @@ function AgentChatComposerImpl({
     const info = cloudChipInfoRef.current;
     const option = cloudChipOptions(segment, info, mention)[index];
     if (!option || option.disabled) return;
-    const next = applyCloudMentionSegment(mention, segment, option.value);
+    const next = applyCloudMentionSegment(mention, segment, option.value, info);
     renderCloudChip(chip, next, info, active);
     syncRichDraft();
   }, [syncRichDraft]);
@@ -10625,7 +10626,7 @@ function AgentChatComposerImpl({
           ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
           : cloudChipInfo.hostCloudOs === "mac"
             ? { subtitle: "Linux · pick size" }
-            : { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" }
+            : { subtitle: cloudChipInfo.macAvailable ? "Linux or Mac · type and size" : "Linux · type and size" }
         : null}
       anchor={commandMenuAnchor}
       onSelect={handleCommandMenuSelectLatest}

@@ -17,7 +17,7 @@
 import { remoteMachineHostPlatform } from "../machineIdentity";
 import { BRAND } from "../brand";
 import { PRODUCT_NAME_PATTERN } from "../brandNames";
-import { CLOUD_TIER_IDS, isCloudTierId, type CloudTierId } from "../cloudTiers";
+import { CLOUD_TIER_IDS, cloudRunnerSizeId, cloudShapeOfSizeId, cloudSizeIdOf, type CloudSizeId } from "../cloudTiers";
 
 export const DEVICE_KINDS = ["ios", "android", "screen", "app"] as const;
 export type DeviceKind = (typeof DEVICE_KINDS)[number];
@@ -217,7 +217,7 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
 }
 
 export type CloudDeviceRunnerOs = "linux" | "mac";
-export type CloudDeviceRunnerSize = CloudTierId;
+export type CloudDeviceRunnerSize = CloudSizeId;
 
 export type CloudRunnerSpecResult =
   | { ok: true; kind: "iphone" }
@@ -242,15 +242,15 @@ export function cloudRunnerSpecFor(
     return { ok: false, error: "--os takes linux or mac." };
   }
   if (rawSize !== null && rawSize !== undefined && !rawSize.trim()) {
-    return { ok: false, error: `--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.` };
+    return { ok: false, error: `--size takes ${CLOUD_TIER_IDS.join(", ")}, or a Linux shape id.` };
   }
-  const sizeRaw = rawSize?.trim().toLowerCase().replace(/[\s-]+/g, "") || null;
+  const sizeRaw = rawSize?.trim().toLowerCase() || null;
   let explicitSize: CloudDeviceRunnerSize | null = null;
   if (sizeRaw && sizeRaw !== "auto") {
-    if (!isCloudTierId(sizeRaw)) {
-      return { ok: false, error: `--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.` };
+    explicitSize = cloudRunnerSizeId(sizeRaw);
+    if (!explicitSize) {
+      return { ok: false, error: `--size takes ${CLOUD_TIER_IDS.join(", ")}, or a Linux shape id.` };
     }
-    explicitSize = sizeRaw;
   }
 
   if (kind === "ios") {
@@ -271,9 +271,9 @@ export function cloudRunnerSpecFor(
 
   if (kind === "android") {
     if (osNorm === "mac") {
-      return { ok: false, error: "android@cloud runs on Linux (Large or X-Large), not Mac." };
+      return { ok: false, error: "android@cloud requires a Full Linux computer." };
     }
-    if (explicitSize && explicitSize !== "large" && explicitSize !== "xlarge") {
+    if (explicitSize && cloudShapeOfSizeId(explicitSize).type !== "vm") {
       return { ok: false, error: "android@cloud needs a full Linux computer (--size large or xlarge; KVM isn't on Small or Medium)." };
     }
     return { ok: true, kind: "runner", os: "linux", size: explicitSize ?? "large" };
@@ -338,9 +338,7 @@ export function normalizeChatDeviceSources(value: unknown): ChatDeviceSources | 
     const record = entry as Record<string, unknown>;
     if (record.kind === "cloud") {
       const os = record.os === "linux" || record.os === "mac" ? record.os : undefined;
-      const size = os !== "mac" && typeof record.size === "string" && isCloudTierId(record.size)
-        ? record.size
-        : undefined;
+      const size = os === "mac" ? null : cloudSizeIdOf(record.size);
       out[kind] = {
         kind: "cloud",
         ...(os ? { os } : {}),

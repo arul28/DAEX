@@ -379,8 +379,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud runner status --text",
     },
     runner_ensure: {
-      description: "Ensure a live borrowed DAEX Cloud runner (Linux small/medium/large/xlarge, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the chat before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
-      input: "object { os?: \"linux\" | \"mac\", size?: \"auto\" | \"small\" | \"medium\" | \"large\" | \"xlarge\", projectOrigin?: string, name?: string }",
+      description: "Ensure a live borrowed DAEX Cloud runner (a Linux tier or catalog shape, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the chat before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
+      input: "object { os?: \"linux\" | \"mac\", size?: Linux tier or shape id (e.g. \"medium\", \"vm-8x32\"), projectOrigin?: string, name?: string }",
       example: "daex app-control launch --machine cloud --os linux --size medium -- npm run dev",
     },
     runner_stop: {

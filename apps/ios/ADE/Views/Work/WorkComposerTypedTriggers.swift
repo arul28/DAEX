@@ -512,10 +512,7 @@ struct WorkChatMention: Equatable {
     case .lane: return "Lane \(short)"
     case .terminal: return "Terminal \(short)"
     case .pullRequest: return "PR \(short)"
-    case .cloud:
-      if id == "mac" { return Brand.cloudName + " · Mac" }
-      let size = id.components(separatedBy: "?size=").last.flatMap { cloudPhoneTierLabel(id: $0) }
-      return Brand.cloudName + " · Linux" + (size.map { " · " + $0 } ?? "")
+    case .cloud: return WorkCloudOffload.parts(id).joined(separator: " · ")
     case .machine: return "Machine \(short)"
     case .mcp: return "MCP \(id)"
     case .bot: return "\(Brand.botNoun.prefix(1).uppercased())\(Brand.botNoun.dropFirst()) \(short)"
@@ -534,7 +531,7 @@ enum WorkChatMentionDetector {
   // and the token must sit at a word boundary so emails and `foo@chat:bar`
   // substrings never match.
   private static let regex = try! NSRegularExpression(
-    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|cloud|mcp|bot):((?:(?<=@cloud:)linux\\?size=(?:small|medium|large|xlarge)\\b)|[A-Za-z0-9._-]*[A-Za-z0-9_-])",
+    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|cloud|mcp|bot):((?:(?<=@cloud:)linux\\?size=(?:small|medium|large|xlarge|(?:c|vm)-[1-9]\\d{0,2}x[1-9]\\d{0,3})\\b)|[A-Za-z0-9._-]*[A-Za-z0-9_-])",
     options: []
   )
 
@@ -1911,7 +1908,8 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
 
   /// SF Symbol for the row and for the pill it becomes.
   var symbolName: String {
-    kind == .slash ? "command" : pillKind.symbolName
+    if mentionKind == .cloud { return insertText == "@cloud:mac" ? "apple.logo" : "cloud.fill" }
+    return kind == .slash ? "command" : pillKind.symbolName
   }
 }
 
@@ -2439,6 +2437,17 @@ final class WorkComposerSuggestionController: ObservableObject {
     activeMatch != nil && (isLoading || !suggestions.isEmpty)
   }
 
+  /// A new chat has no lane to query. Only offer targets from the account catalog.
+  func updateCloudTargets(_ match: WorkComposerTriggerMatch?) {
+    guard let match, match.kind == .at else {
+      if activeMatch != nil { clear() }
+      return
+    }
+    guard match != activeMatch else { return }
+    activeMatch = match
+    suggestions = WorkCloudOffload.suggestions(query: match.query, account: AccountCloudStore.shared.account)
+  }
+
   func update(match: WorkComposerTriggerMatch?) {
     guard let match else {
       clear()
@@ -2828,6 +2837,10 @@ final class WorkComposerSuggestionController: ObservableObject {
       switch section {
       case .models: all = Self.modelSuggestions(query: match.query).rows
       case .files: all = atFiles
+      case .machines:
+        let machines = atMentions.filter { $0.section == .machines }
+        let targets = WorkCloudOffload.suggestions(query: atRest, account: AccountCloudStore.shared.account)
+        all = atRest.isEmpty ? machines + targets : targets + machines
       case .bots:
         // The scouts are the account's: when the host lists none (an older
         // brain), the phone's own registry read answers.
@@ -3062,6 +3075,7 @@ struct WorkComposerPillSpec {
   /// Set for an `@model:` pill, which draws as the desktop chip's parts
   /// instead of one icon and one label.
   var model: WorkModelPillParts? = nil
+  var cloudParts: [String]? = nil
 
   /// A model pill: its label is the parts read aloud, so VoiceOver and the
   /// drawing come from one source.
@@ -3070,7 +3084,7 @@ struct WorkComposerPillSpec {
   }
 
   func drawsSame(as other: WorkComposerPillSpec) -> Bool {
-    model == other.model
+    model == other.model && cloudParts == other.cloudParts
       && symbolName == other.symbolName
       && label == other.label
       && monospaced == other.monospaced
@@ -3146,7 +3160,9 @@ enum WorkComposerPillRenderer {
     traits: UITraitCollection
   ) -> (image: UIImage, bounds: CGRect) {
     let labelSize = max(11, font.pointSize - 2)
-    let labelFont: UIFont = spec.monospaced
+    let labelFont: UIFont = spec.cloudParts != nil
+      ? .systemFont(ofSize: min(12, labelSize), weight: .semibold)
+      : spec.monospaced
       ? .monospacedSystemFont(ofSize: labelSize - 1, weight: .semibold)
       : .systemFont(ofSize: labelSize, weight: .semibold)
     let isDark = traits.userInterfaceStyle == .dark
@@ -3161,7 +3177,10 @@ enum WorkComposerPillRenderer {
       .paragraphStyle: paragraph,
     ]
     let label = spec.label as NSString
-    let labelWidth = min(ceil(label.size(withAttributes: attributes).width), maxLabelWidth)
+    let segments = spec.cloudParts?.map { ($0 as NSString, ceil(($0 as NSString).size(withAttributes: attributes).width)) }
+    let labelWidth = segments.map { parts in
+      parts.reduce(CGFloat(0)) { $0 + $1.1 } + 12 * CGFloat(parts.count - 1)
+    } ?? min(ceil(label.size(withAttributes: attributes).width), maxLabelWidth)
     let horizontalPadding: CGFloat = 6
     let gap: CGFloat = 4
     let margin: CGFloat = 1.5
@@ -3225,6 +3244,19 @@ enum WorkComposerPillRenderer {
         width: labelWidth,
         height: ceil(labelFont.lineHeight)
       )
+      if let segments {
+        var x = labelRect.minX
+        for (index, part) in segments.enumerated() {
+          if index > 0 {
+            resolvedTint.withAlphaComponent(0.35).setFill()
+            context.cgContext.fill(CGRect(x: x + 5.5, y: 1, width: 0.75, height: height - 2))
+            x += 12
+          }
+          part.0.draw(at: CGPoint(x: x, y: labelRect.minY), withAttributes: attributes)
+          x += part.1
+        }
+        return
+      }
       label.draw(
         with: labelRect,
         options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
@@ -3548,7 +3580,13 @@ final class WorkComposerPillEngine {
   func pillString(for chip: WorkChip) -> NSAttributedString {
     let label: String
     switch chip.origin {
-    case .mention:
+    case .mention(let mention):
+      if mention.kind == .cloud {
+        let parts = WorkCloudOffload.parts(mention.id)
+        return pillString(source: .token(chip.canonicalText), spec: WorkComposerPillSpec(
+          symbolName: "cloud.fill", label: parts.joined(separator: ", "), cloudParts: parts
+        ))
+      }
       label = WorkComposerMentionTitleCache.title(for: chip.canonicalText) ?? chip.label
     case .link(let link):
       label = WorkComposerMentionTitleCache.title(for: link.url) ?? link.pillLabel
@@ -3564,7 +3602,18 @@ final class WorkComposerPillEngine {
     )
   }
 
+  func insertSuggestion(_ suggestion: WorkComposerSuggestion, replacing range: NSRange) {
+    guard let textView else { return }
+    guard NSMaxRange(range) <= textView.textStorage.length else { return }
+    let insertion = NSMutableAttributedString(attributedString: pillString(for: suggestion))
+    insertion.append(NSAttributedString(string: " ", attributes: baseAttributes))
+    replace(range, with: insertion)
+    textView.selectedRange = NSRange(location: range.location + insertion.length, length: 0)
+    publishNow()
+  }
+
   func pillString(for suggestion: WorkComposerSuggestion) -> NSAttributedString {
+    if suggestion.mentionKind == .cloud { return hydrate(suggestion.insertText, includeAttachments: false) }
     let label: String
     switch suggestion.kind {
     case .slash: label = suggestion.insertText
@@ -4100,6 +4149,8 @@ final class WorkComposerPastingTextView: UITextView {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     guard window != nil, traitRegistration == nil else { return }
+    // Restored drafts rasterize pills before the text view inherits the window's appearance.
+    onTraitsChange?()
     traitRegistration = registerForTraitChanges(
       [UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]
     ) { (textView: WorkComposerPastingTextView, _: UITraitCollection) in
@@ -4272,7 +4323,9 @@ struct WorkComposerFoldedFieldLayout: Layout {
 
 /// Long-press menu and tap handling for pills.
 @MainActor
-private final class WorkComposerPillInteractionController: NSObject, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate {
+private final class WorkComposerPillInteractionController: NSObject, UIContextMenuInteractionDelegate, @MainActor UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate {
+  private lazy var cloudMenu = UIEditMenuInteraction(delegate: self)
+  private var editingCloud: (range: NSRange, token: String)?
   weak var textView: UITextView?
   weak var engine: WorkComposerPillEngine?
   var onOpenAttachment: ((UUID) -> Void)?
@@ -4297,6 +4350,11 @@ private final class WorkComposerPillInteractionController: NSObject, UIContextMe
     else { return }
     if case .attachment(let id) = hit.pill.source {
       onOpenAttachment?(id)
+    } else if hit.pill.spec.cloudParts != nil, case .token(let token) = hit.pill.source,
+              (textView as? WorkComposerPastingTextView)?.allowsEditing() ?? true {
+      editingCloud = (hit.range, token)
+      if cloudMenu.view == nil { textView.addInteraction(cloudMenu) }
+      cloudMenu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: gesture.location(in: textView)))
     } else if let token = hit.pill.modelToken, let onTapModelPill {
       // Past either end counts as the nearest part, so the tap slop around
       // the pill still lands somewhere.
@@ -4305,6 +4363,39 @@ private final class WorkComposerPillInteractionController: NSObject, UIContextMe
         ?? (hit.localX < (spans.first?.minX ?? 0) ? spans.first : spans.last)
       onTapModelPill(hit.range, token, span?.segment)
     }
+  }
+
+  func editMenuInteraction(
+    _ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+    suggestedActions: [UIMenuElement]
+  ) -> UIMenu? {
+    guard let edit = editingCloud else { return nil }
+    let account = AccountCloudStore.shared.account
+    let sizes = cloudPhoneTiers(account?.catalog)
+    func choice(_ title: String, _ detail: String, _ symbol: String, _ token: String) -> UIAction {
+      UIAction(title: title, subtitle: detail, image: UIImage(systemName: symbol),
+               state: token == edit.token ? .on : .off) { [weak self] _ in
+        guard let engine = self?.engine, let textView = self?.textView,
+              (textView as? WorkComposerPastingTextView)?.allowsEditing() ?? true,
+              NSMaxRange(edit.range) <= textView.textStorage.length,
+              engine.serialize(range: edit.range) == edit.token else { return }
+        engine.replace(edit.range, with: engine.hydrate(token))
+        engine.publishNow()
+      }
+    }
+    var items: [UIMenuElement] = []
+    for kind in CloudSizeKind.allCases {
+      let options = sizes.filter { $0.kind == kind }.map { tier in
+        choice(tier.shortLabel, WorkCloudOffload.detail(tier, account: account), tier.symbol,
+               WorkCloudOffload.linux(size: tier.id).token)
+      }
+      if !options.isEmpty { items.append(UIMenu(title: "Linux · \(kind.label)", children: options)) }
+    }
+    if let mac = account?.macOffer {
+      items.append(choice("Mac", CloudStartWords.mac(mac, words: CloudBalanceWords(account), ad: CloudAdPriceWords(account)),
+                          "apple.logo", "@cloud:mac"))
+    }
+    return items.isEmpty ? nil : UIMenu(children: items)
   }
 
   func gestureRecognizer(
@@ -4417,13 +4508,14 @@ private func workComposerMakeTextKit1TextView() -> (WorkComposerPastingTextView,
   return (textView, textStorage, layoutManager)
 }
 
-/// Start-chat composer (new chat, hub, personal chats). No typed-trigger menu,
+/// Start-chat composer (new chat, hub, personal chats). Optional Cloud suggestions,
 /// but the same pills as the chat composer: links and mentions in the text,
 /// and — where an attachment list is passed — image and file pills.
 struct WorkPlainComposerTextView: UIViewRepresentable {
   @Binding var text: String
   @Binding var isFocused: Bool
   let placeholder: String
+  var cloudSuggestions: WorkComposerSuggestionController? = nil
   var acceptsPastedImages = true
   var onPasteImages: (([UIImage]) -> Void)? = nil
   /// Staged attachments, when this surface has a tray.
@@ -4509,6 +4601,13 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       engine.writeDraft = { [weak self] value in self?.parent.text = value }
       engine.attachmentsBinding = { [weak self] in self?.parent.attachments }
       engine.acceptsPastedFiles = { [weak self] in self?.parent.acceptsPastedFiles ?? false }
+      parent.cloudSuggestions?.onCommit = { [weak self] suggestion, range in
+        guard let self, let textView = self.textView, suggestion.mentionKind == .cloud,
+              self.currentTrigger(in: textView) == self.parent.cloudSuggestions?.activeMatch else { return }
+        self.engine.insertSuggestion(suggestion, replacing: range)
+        self.updatePlaceholderVisibility()
+        self.updateHeight()
+      }
     }
 
     func attach(to textView: WorkComposerPastingTextView) {
@@ -4534,10 +4633,17 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
 
     func textViewDidEndEditing(_ textView: UITextView) {
       if parent.isFocused { parent.isFocused = false }
+      parent.cloudSuggestions?.clear()
+    }
+
+    private func currentTrigger(in textView: UITextView) -> WorkComposerTriggerMatch? {
+      guard textView.isFirstResponder, textView.markedTextRange == nil, textView.selectedRange.length == 0 else { return nil }
+      return WorkComposerTriggerDetector.detect(in: engine.scanningString(), cursor: textView.selectedRange.location)
     }
 
     func textViewDidChange(_ textView: UITextView) {
       if textView.markedTextRange == nil { engine.userDidEdit() }
+      parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView))
       engine.publishNow()
       updatePlaceholderVisibility()
       textView.invalidateIntrinsicContentSize()
@@ -4546,6 +4652,12 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
 
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
+      guard parent.cloudSuggestions != nil, textView.isFirstResponder else { return }
+      // A selection change can come from SwiftUI restoring the draft.
+      Task { @MainActor [weak self] in
+        guard let self, let textView = self.textView else { return }
+        self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView))
+      }
     }
 
     func textView(
@@ -4975,13 +5087,8 @@ struct WorkComposerTextView: UIViewRepresentable {
     }
 
     func commit(_ suggestion: WorkComposerSuggestion, replacing range: NSRange) {
-      guard let textView, parent.canCompose else { return }
-      guard NSMaxRange(range) <= textView.textStorage.length else { return }
-      let insertion = NSMutableAttributedString(attributedString: engine.pillString(for: suggestion))
-      insertion.append(NSAttributedString(string: " ", attributes: engine.baseAttributes))
-      engine.replace(range, with: insertion)
-      textView.selectedRange = NSRange(location: range.location + insertion.length, length: 0)
-      engine.publishNow()
+      guard parent.canCompose else { return }
+      engine.insertSuggestion(suggestion, replacing: range)
       updatePlaceholderVisibility()
       updateHeight()
       updateModelChipEditing()
