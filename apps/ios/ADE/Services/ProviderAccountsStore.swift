@@ -174,28 +174,9 @@ enum ProviderAccountSettingChange: Equatable {
   }
 }
 
-/// A sign-in the host is running for one account.
-struct ProviderAccountLogin: Codable, Equatable {
-  var loginId: String
-  var instanceId: String
-  var provider: String
-  /// running · verifying · succeeded · failed · cancelled
-  var state: String
-  var url: String?
-  var awaitingCode: Bool
-  var deviceCode: String?
-  var email: String?
-  var message: String?
-  var startedAt: String
-  var endedAt: String?
-
-  var isLive: Bool { state == "running" || state == "verifying" }
-}
-
 private struct ProviderAccountListEnvelope: Decodable { var instances: [ProviderAccount] }
 private struct ProviderAccountEnvelope: Decodable { var instance: ProviderAccount }
 private struct ProviderAccountSettingsEnvelope: Decodable { var settings: ProviderAccountSettings }
-private struct ProviderAccountLoginEnvelope: Decodable { var login: ProviderAccountLogin }
 
 enum ProviderAccountProvider: String, CaseIterable, Identifiable {
   case claude
@@ -203,24 +184,6 @@ enum ProviderAccountProvider: String, CaseIterable, Identifiable {
 
   var id: String { rawValue }
   var title: String { self == .claude ? "Claude" : "Codex" }
-
-  /// Codex signs in from the phone with a device code; Claude shows a code to
-  /// paste back. See `ProviderAccountsClient.startLogin`.
-  var usesDeviceCode: Bool { self == .codex }
-
-  var signInSubtitle: String {
-    usesDeviceCode
-      ? "Approve this \(title) login in your browser with a one-time code."
-      : "Approve this \(title) login in your browser, then paste the code it shows."
-  }
-
-  var signInSteps: [String] {
-    [
-      "Open the sign-in page",
-      usesDeviceCode ? "Paste the code on the page" : "Paste the code it gives you",
-      "\(Brand.name) checks the login",
-    ]
-  }
 }
 
 // MARK: - Host calls
@@ -569,10 +532,6 @@ struct ProviderAccountsClient {
     try await call("providerAccounts.\(method)", args, as: ProviderAccountEnvelope.self).instance
   }
 
-  private func login(_ method: String, _ args: [String: Any]) async throws -> ProviderAccountLogin {
-    try await call("providerAccounts.\(method)", args, as: ProviderAccountLoginEnvelope.self).login
-  }
-
   private func settings(_ method: String, _ args: [String: Any]) async throws -> ProviderAccountSettings {
     try await call("providerAccounts.\(method)", args, as: ProviderAccountSettingsEnvelope.self).settings
   }
@@ -591,7 +550,7 @@ struct ProviderAccountsClient {
     try await settings("getSettings", ["provider": provider.rawValue])
   }
 
-  /// Smart balance or auto-start, for the whole provider on this machine.
+  /// Smart balance routing setting, for the whole provider on this machine.
   func setRouting(_ provider: ProviderAccountProvider, key: String, enabled: Bool) async throws -> ProviderAccountSettings {
     try await settings("setSettings", ["provider": provider.rawValue, "settings": [key: enabled]])
   }
@@ -644,26 +603,6 @@ struct ProviderAccountsClient {
 
   func dismissReplaced(id: String) async throws -> ProviderAccount {
     try await account("dismissReplaced", ["id": id])
-  }
-
-  /// The phone's browser is never on the machine, so the sign-in says so:
-  /// Codex then uses a device code (its normal sign-in returns to a localhost
-  /// port the phone cannot reach), and Claude does not open a second page on
-  /// the machine's own screen.
-  func startLogin(id: String, provider: ProviderAccountProvider) async throws -> ProviderAccountLogin {
-    try await login("loginStart", ["id": id, "deviceAuth": true])
-  }
-
-  func loginStatus(loginId: String) async throws -> ProviderAccountLogin {
-    try await login("loginStatus", ["loginId": loginId])
-  }
-
-  func submitLoginCode(loginId: String, code: String) async throws -> ProviderAccountLogin {
-    try await login("loginSubmitCode", ["loginId": loginId, "code": code])
-  }
-
-  func cancelLogin(loginId: String) async throws -> ProviderAccountLogin {
-    try await login("loginCancel", ["loginId": loginId])
   }
 
   /// The machine's own quota readings. Account ids repeat across machines
@@ -769,10 +708,6 @@ final class ProviderAccountsStore: ObservableObject {
 
   func setSmartBalance(_ enabled: Bool) async {
     await setRouting(key: "smartBalance", enabled: enabled) { $0.smartBalance = enabled }
-  }
-
-  func setAutoStartWindows(_ enabled: Bool) async {
-    await setRouting(key: "autoStartWindows", enabled: enabled) { $0.autoStartWindows = enabled }
   }
 
   @discardableResult

@@ -236,9 +236,13 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
     await vi.waitFor(() => expect(fs.existsSync(racingStaging)).toBe(false));
     await service.authTerminal({ ptyId: racing.ptyId, dispose: true });
 
-    // 4. A login saved in the OS keyring cannot be staged, so the CLI that would revoke it never starts.
+    // 4. A login saved in the OS keyring (or an unreadable/unavailable keyring probe in auto mode)
+    // cannot be staged safely, so the CLI that would revoke it never starts.
     fs.writeFileSync(path.join(realHome, "config.toml"), 'cli_auth_credentials_store = "keyring"\n', "utf8");
     savedLogin.mockResolvedValue("present");
+    await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toMatchObject({ code: "codex_keyring_login" });
+    fs.writeFileSync(path.join(realHome, "config.toml"), 'cli_auth_credentials_store = "auto"\n', "utf8");
+    savedLogin.mockResolvedValue("unreadable");
     await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toMatchObject({ code: "codex_keyring_login" });
     expect(spawn).toHaveBeenCalledTimes(4);
 

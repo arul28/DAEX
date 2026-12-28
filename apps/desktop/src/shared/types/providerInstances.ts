@@ -1,6 +1,5 @@
 import type { ClaudePromptCacheTtl } from "../claudePromptCache";
 import type { ProviderCompactionSettings } from "../compactionSettings";
-import type { UsageWindowType } from "./usage";
 /**
  * Provider accounts ("instances").
  *
@@ -217,11 +216,6 @@ export type ProviderInstanceSettings = {
    */
   ownLoginRemoved?: boolean;
 };
-
-/** Legacy clients can still ask whether a provider offers Auto-start. */
-export function autoStartWindowType(_provider: ProviderInstanceProvider): UsageWindowType | undefined {
-  return undefined;
-}
 
 export const DEFAULT_PROVIDER_INSTANCE_SETTINGS: ProviderInstanceSettings = {
   smartBalance: false,

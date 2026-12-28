@@ -1572,7 +1572,8 @@ async function pollCodexViaCliRpc(
     });
     const profile = responses.get(2)?.result;
     const account = isRecord(profile?.account) ? profile.account : null;
-    if (account?.type === "apiKey" || account?.type === "amazonBedrock" || account?.type === "gcp"
+    if (account?.type === "apiKey" || account?.type === "amazonBedrock"
+      || account?.type === "bedrockApiKey" || account?.type === "bedrockAccessKeys" || account?.type === "gcp"
       || (profile?.account === null && profile.requiresOpenaiAuth === false)) {
       return { source: "cli", login: "ok", noPlan: true, windows: [], errors: [] };
     }

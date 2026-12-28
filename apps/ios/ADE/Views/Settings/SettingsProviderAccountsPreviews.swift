@@ -1,8 +1,7 @@
 import SwiftUI
 
 #if DEBUG
-/// `-adePreviewScreen accounts | account-detail | account-signin-claude |
-/// account-signin-codex | account-signin-done | account-remove-login |
+/// `-adePreviewScreen accounts | account-detail | account-remove-login |
 /// accounts-removed-login`: the AI accounts screens from fixtures.
 enum ProviderAccountsPreviewData {
   static let accounts: [ProviderAccount] = [
@@ -57,19 +56,10 @@ enum ProviderAccountsPreviewData {
       balanceNext: [MobileUsageBalanceNext(provider: "claude", instanceId: "work")]
     )
   }
-
-  static func login(provider: String, awaitingCode: Bool = false, deviceCode: String? = nil, state: String = "running") -> ProviderAccountLogin {
-    ProviderAccountLogin(
-      loginId: "login-1", instanceId: provider == "codex" ? "codex" : "work", provider: provider, state: state,
-      url: "https://claude.ai/oauth/authorize?code=true", awaitingCode: awaitingCode, deviceCode: deviceCode,
-      email: state == "succeeded" ? "ada@work.example" : nil, message: nil,
-      startedAt: "2026-10-03T00:00:00Z", endedAt: nil
-    )
-  }
 }
 
 struct ProviderAccountsPreviewHost: View {
-  enum Screen { case list, otherMachine, detail, signInClaude, signInCodex, signInDone, removeLogin, removedLogin }
+  enum Screen { case list, otherMachine, detail, removeLogin, removedLogin }
   let screen: Screen
   @State private var provider: ProviderAccountProvider = .claude
   @State private var selectedMachineId: String
@@ -164,24 +154,6 @@ struct ProviderAccountsPreviewHost: View {
           .navigationTitle("AI accounts")
           .navigationBarTitleDisplayMode(.inline)
       }
-    case .signInClaude:
-      ProviderAccountSignInSheet(controller: ProviderAccountSignInController(
-        account: ProviderAccountsPreviewData.accounts[1],
-        fixture: ProviderAccountsPreviewData.login(provider: "claude", awaitingCode: true)
-      ))
-    case .signInCodex:
-      ProviderAccountSignInSheet(controller: ProviderAccountSignInController(
-        account: ProviderAccount(
-          id: "codex", provider: "codex", label: "Default", configHome: "/Users/arul/.codex",
-          isDefault: true, createdAt: "", account: nil, signedIn: false
-        ),
-        fixture: ProviderAccountsPreviewData.login(provider: "codex", deviceCode: "K7QF-29XM")
-      ))
-    case .signInDone:
-      ProviderAccountSignInSheet(controller: ProviderAccountSignInController(
-        account: ProviderAccountsPreviewData.accounts[1],
-        fixture: ProviderAccountsPreviewData.login(provider: "claude", state: "succeeded")
-      ))
     }
   }
 }

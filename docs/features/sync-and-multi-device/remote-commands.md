@@ -108,7 +108,8 @@ namespaces over the wire. Notable rules per family:
 - **`account.getMachineInventory`** — viewer-allowed, token-free, only for an
   online connected machine.
 - **`providerAccounts.*`** (runtime) — `list`, `getSettings`, `refresh` are
-  viewer-allowed; changes and sign-in reads (link, device code) are
+  viewer-allowed; changes and sign-in reads (kept for older clients; current
+  Claude and Codex sign-ins use `pty.authTerminal` private terminals) are
   controller-only. `providerAccountRemoteCommands.ts` forwards each to the
   `provider_instances` action domain.
 - **`usage.*`** — `getAdeStats` (`scope` `account`/`machine`/`project`; `force`

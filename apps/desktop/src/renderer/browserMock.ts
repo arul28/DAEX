@@ -14012,9 +14012,6 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           else delete account.onExtraUsage;
         }
         if (typeof args.settings?.smartBalance === "boolean") current.smartBalance = args.settings.smartBalance;
-        if (typeof args.settings?.autoStartWindows === "boolean") {
-          current.autoStartWindows = args.settings.autoStartWindows;
-        }
         return { ...current };
       },
       loginCommand: async (args: { id: string }) =>

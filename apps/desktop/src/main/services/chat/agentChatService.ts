@@ -2190,6 +2190,7 @@ import {
 } from "./acpHost";
 import { createChatGoalTracker } from "./chatGoalTracker";
 import {
+  claudeKeychainProbeHome,
   codexConfigHome,
   copilotConfigHome,
   grokConfigHome,
@@ -17149,6 +17150,21 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Keychain probe home for a Claude session. The base/default Claude account
+   * (`id === "claude"`) probes the unscoped `Claude Code-credentials` item
+   * unless `CLAUDE_CONFIG_DIR` or embedded login isolation scopes it
+   * (`baseClaudeLoginHome`). Only secondary accounts and presets overriding
+   * `CLAUDE_CONFIG_DIR` pass a scoped directory.
+   */
+  const sessionClaudeKeychainHome = (managed: ManagedChatSession): string | undefined => {
+    if (managed.session.provider !== "claude") return undefined;
+    return claudeKeychainProbeHome({
+      presetConfigDir: resolveSessionLaunchPlan(managed)?.env?.CLAUDE_CONFIG_DIR,
+      instance: resolveSessionInstance(managed),
+    });
+  };
+
+  /**
    * The account a background call for this chat (its name, status line,
    * summary) runs as: the same config home its own runtime uses. Without it
    * the call ran on whatever account the process environment named, so a chat
@@ -17516,7 +17532,7 @@ export function createAgentChatService(args: {
     const trimmedInstance = instanceId?.trim();
     const target = trimmedInstance ? store.get(trimmedInstance) : store.getDefault("codex");
     if (!target || target.provider !== "codex" || (trimmedInstance && target.id !== trimmedInstance)) return null;
-    if (trimmedInstance && target.id !== defaultProviderInstanceId("codex")) return null;
+    if (target.id !== defaultProviderInstanceId("codex")) return null;
     let savedKey: ReturnType<typeof getApiCredentialSummary>;
     try {
       savedKey = getApiCredentialSummary("openai", DEFAULT_API_CREDENTIAL_ID);
@@ -17693,7 +17709,7 @@ export function createAgentChatService(args: {
     const health = getProviderRuntimeHealth("claude");
     if (health?.state !== "auth-failed" || claudeSignInRefusalProof === health.checkedAt) return null;
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return null;
-    if (sessionConfigHome(managed)) return null;
+    if (resolveSessionInstance(managed)?.id !== "claude") return null;
     if (await savedSignInPresent("claude")) return null;
     // Read again after the await: a sign-in may have landed meanwhile.
     const current = getProviderRuntimeHealth("claude");
@@ -46603,7 +46619,7 @@ export function createAgentChatService(args: {
         if (!isPending()) return;
         const login = chatMovedOn()
           ? null
-          : await probeClaudeKeychainLogin(sessionConfigHome(managed) ?? undefined, { bypassCache: true, checkUnlocked: true });
+          : await probeClaudeKeychainLogin(sessionClaudeKeychainHome(managed), { bypassCache: true, checkUnlocked: true });
         // A message sent during the check already took the retry's place.
         if (!isPending()) return;
         if (login === "absent") {
@@ -49428,7 +49444,7 @@ export function createAgentChatService(args: {
         // active, so no new turn can start during the check.
         const authError = claudeAuthStopRequested || isClaudeRuntimeAuthError(effectiveError);
         const keychainUnreadable = authError
-          && (await probeClaudeKeychainLogin(sessionConfigHome(managed) ?? undefined, { bypassCache: true, checkUnlocked: true })) === "unreadable";
+          && (await probeClaudeKeychainLogin(sessionClaudeKeychainHome(managed), { bypassCache: true, checkUnlocked: true })) === "unreadable";
         if (managed.runtime === runtime) markSessionIdleWithFreshCache(managed);
         const isAuthFailure = authError && !keychainUnreadable;
         // A busy keychain usually clears in seconds. A turn that ran nothing
@@ -67269,7 +67285,7 @@ export function createAgentChatService(args: {
           // Never turn an unreadable/locked Keychain during prewarm into a confirmed sign-out.
           const keychainUnreadable = (
             await probeClaudeKeychainLogin(
-              sessionConfigHome(managed) ?? undefined,
+              sessionClaudeKeychainHome(managed),
               { bypassCache: true, checkUnlocked: true },
             ).catch(() => "unreadable" as const)
           ) === "unreadable";

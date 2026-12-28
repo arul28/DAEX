@@ -46,12 +46,11 @@ type AccountSignInSheetProps = SignInMachine & {
 };
 
 /**
- * Add a login for one provider, or sign an existing one in again. The host
- * runs the provider's own login for THIS account's config home in a private
- * PTY (`provider_instances.loginStart`) and reports the link, a device code,
- * and whether it waits for a pasted code. The outcome is read, not assumed:
- * the host verifies the account's saved login when the CLI exits, and the
- * sheet polls that status.
+ * Add a login for one provider, or sign an existing one in again. On remote,
+ * cloud, or hosted web, Claude and Codex open the private sign-in terminal
+ * sheet (`ProviderTerminalSignInSheet`). Locally on Desktop, the host runs the
+ * provider's own login for THIS account's config home (`provider_instances.loginStart`)
+ * and verifies the account's saved login when the CLI exits.
  */
 function AccountSignInSheet({
   provider,
@@ -173,21 +172,20 @@ function AccountSignInSheet({
         if (notOn.size) throw err;
       });
     }
-    // On another machine, or in the hosted web client, the browser is not on
-    // the account's computer, so a sign-in that returns to its localhost fails.
-    const browserOnHost = isThisMachine && !isWebClientMode();
+    // On remote, cloud, or hosted web, Claude and Codex take the private
+    // terminal sheet; local Desktop runs `loginStart` directly on this computer.
     if (terminal) {
       if (aliveRef.current && startSeqRef.current === seq) setTerminalId(id);
       return;
     }
-    const next = await api.loginStart!({ id, ...(browserOnHost ? {} : { deviceAuth: true }) });
+    const next = await api.loginStart!({ id });
     // A later start replaced this reply; its status is the real one.
     if (seq !== startSeqRef.current) {
       if (isProviderLoginLive(next)) void api.loginCancel?.({ loginId: next.loginId }).catch(() => undefined);
       return;
     }
     applyLogin(next);
-  }, [api, applyLogin, isThisMachine, notOn, provider, resuming, terminal, useOn]);
+  }, [api, applyLogin, notOn, provider, resuming, terminal, useOn]);
 
   /** Start (or restart) a sign-in for an account that exists; a failure ends the sheet's attempt. */
   const runLogin = useCallback((id: string) => {
@@ -308,19 +306,20 @@ function AccountSignInSheet({
   // An account is called by its email. One that has never signed in has none
   // yet: the machine's own login is just "the provider" to the person signing
   // in (first run, the provider card), any other is "this account".
+  const explicitExpected = expectedEmail?.trim() || null;
   const existingName = existingInstance
     ? existingInstance.account?.email?.trim() || (existingInstance.isDefault ? providerLabel : null)
     : null;
-  const accountName = existingName ?? expectedEmail ?? "this account";
-  // The account ADE knew before: the one being signed in again, or the one a
-  // new account is meant for.
-  const expectedAccount = existingInstance?.account?.email?.trim() || expectedEmail?.trim() || null;
+  const accountName = explicitExpected ?? existingName ?? "this account";
+  // The account ADE knew before: an explicit target (e.g. restoring a replaced
+  // login into a copy slot), else the existing account being signed in again.
+  const expectedAccount = explicitExpected ?? existingInstance?.account?.email?.trim() ?? null;
   const signedInEmail = signedInAs?.trim() || null;
   const wrongAccount = phase === "success" && signInAccountMismatch(expectedAccount, signedInEmail);
   // The header already names the target computer on a remote sign-in.
   const title = phase === "form"
     ? isThisMachine ? "Add a new account to this computer" : "Add a new account"
-    : resuming ? `Sign in to ${existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
+    : resuming ? `Sign in to ${explicitExpected ?? existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
   const host = linkHost(login?.url ?? null);
 
   const stage: SignInStage = phase === "form"
@@ -453,7 +452,7 @@ export function useAccountSignInSheet({
   const element = target ? queue.frame(
     <AccountSignInSheet
       // A new target is a new sheet, never the old one's state.
-      key={`${target.machine?.pin?.key ?? ""}:${target.existing?.id ?? `new:${target.email ?? ""}`}`}
+      key={`${target.machine?.pin?.key ?? ""}:${target.existing?.id ?? `new:${target.email ?? ""}`}:${target.email ?? ""}`}
       provider={provider}
       providerLabel={providerLabel}
       existingInstance={target.existing}

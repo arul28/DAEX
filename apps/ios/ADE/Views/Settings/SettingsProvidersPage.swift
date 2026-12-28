@@ -990,7 +990,7 @@ struct SettingsEverywhereProvidersList: View {
 /// Which command a provider's sign-in runs on the computer.
 func settingsProviderSignInAction(_ kind: WorkProviderSignInKind) -> String {
   switch kind {
-  case .account: return "providerAccounts.loginStart"
+  case .terminal: return "pty.createAuthTerminal"
   case .antigravity: return "ai.antigravitySignInStart"
   default: return "ai.cliLoginStart"
   }

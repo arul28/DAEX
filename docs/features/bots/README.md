@@ -11,10 +11,10 @@ one when the person asks it to in that chat.
 A scout is not a lane or a subagent. Those are throwaway work for one task; a
 scout stays until the person deletes it, and only the person can.
 
-An always-on Scout cannot use a Claude subscription, even on a computer
-signed in to Claude Code. Use an Anthropic API key, Bedrock, Vertex AI, a
-custom provider or another provider. See the
-[unattended run checks](../automations/guardrails.md#unattended-claude-runs).
+An always-on Scout cannot use a Claude or ChatGPT/Codex subscription, even on
+a computer signed in to Claude Code or Codex. Use an Anthropic or OpenAI API
+key, Bedrock, Vertex AI, a custom provider or another provider. See the
+[unattended run checks](../automations/guardrails.md#unattended-claude-and-codex-runs).
 
 The code name is `bot`/`bots`: types, files, IPC channels, routes, setting
 keys and the CLI's `daex bots` alias keep it. Copy says "scout" through

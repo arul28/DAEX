@@ -137,6 +137,42 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     expect(await ready("codex", { instanceId: secondary.id, cli: false })).toBe("missing");
   });
 
+  it("isolates a secondary Codex default account from ambient OPENAI_API_KEY, honors explicit base codex checks, and accepts config.toml custom routes", async () => {
+    const adeHome = path.join(dir, ".ade");
+    const codexHome = path.join(dir, ".codex");
+    const baseEnv = {
+      HOME: dir,
+      ADE_HOME: adeHome,
+      CODEX_HOME: codexHome,
+    };
+    const store = getMachineProviderInstanceStore(baseEnv);
+    const secondary = store.create({ provider: "codex", label: "Work" }).instance;
+    store.setDefault(secondary.id);
+
+    // 1. When a secondary Codex account is the machine default and instanceId is omitted,
+    //    ambient OPENAI_API_KEY must NOT satisfy readiness in either CLI or SDK chat mode,
+    //    while explicit instanceId: "codex" still targets the base account.
+    const ambientReady = createProviderReady(async () => [], { ...baseEnv, OPENAI_API_KEY: "sk-ambient-base-only" });
+    expect(await ambientReady("codex", { cli: true })).toBe("missing");
+    expect(await ambientReady("codex", { cli: false })).toBe("missing");
+    expect(await ambientReady("codex", { instanceId: "codex", cli: true })).toBe("ready");
+    expect(await ambientReady("codex", { instanceId: "codex", cli: false })).toBe("ready");
+
+    // 2. Explicit instanceId: "codex" checks the base Codex home rather than
+    //    falling through to a non-base machine default (secondary).
+    fs.mkdirSync(secondary.configHome, { recursive: true });
+    fs.writeFileSync(path.join(secondary.configHome, "auth.json"), JSON.stringify({ tokens: { refresh_token: "sec-tok" } }), "utf8");
+    const readyDefaultSecondary = createProviderReady(async () => [], baseEnv);
+    expect(await readyDefaultSecondary("codex", { cli: true })).toBe("ready");
+    expect(await readyDefaultSecondary("codex", { instanceId: "codex", cli: true })).toBe("missing");
+
+    // 3. Valid non-OpenAI config.toml routes satisfy Codex Cloud readiness in CLI and SDK chat modes.
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.writeFileSync(path.join(codexHome, "config.toml"), 'model_provider = "ollama"\n', "utf8");
+    expect(await readyDefaultSecondary("codex", { instanceId: "codex", cli: true })).toBe("ready");
+    expect(await readyDefaultSecondary("codex", { instanceId: "codex", cli: false })).toBe("ready");
+  });
+
   it("prefers stored OPENAI_API_KEY over a ChatGPT login for Codex SDK chat while keeping CLI subscription-first", async () => {
     const adeHome = path.join(dir, ".ade");
     const codexHome = path.join(dir, ".codex");

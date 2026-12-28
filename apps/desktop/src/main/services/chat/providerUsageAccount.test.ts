@@ -91,6 +91,10 @@ describe("Codex usage account kind", () => {
       .toEqual({ authMode: "apikey", planType: null });
     expect(codexAuthModeFromAccountRead({ account: { type: "amazonBedrock", usesCodexManagedCredentials: false } }))
       .toEqual({ authMode: "amazonBedrock", planType: null });
+    expect(codexAuthModeFromAccountRead({ account: { type: "bedrockApiKey" } }))
+      .toEqual({ authMode: "bedrockApiKey", planType: null });
+    expect(codexAuthModeFromAccountRead({ account: { type: "bedrockAccessKeys" } }))
+      .toEqual({ authMode: "bedrockAccessKeys", planType: null });
     expect(codexAuthModeFromAccountRead({ account: { type: "gcp" } }))
       .toEqual({ authMode: "gcp", planType: null });
     expect(codexAuthModeFromAccountRead({ account: null, requiresOpenaiAuth: true })).toBeNull();

@@ -72,7 +72,7 @@ function ReadFailed({ id, onRetry }: { id: string; onRetry: () => void }) {
 /**
  * The one switch for all of ADE Cloud's sign-ins: `providerLogins.cloud`
  * `enabled` (absent = on). The write keeps every other field of the setting
- * (the picks, the keys switched off, Claude's smart balance) as it is.
+ * (the picks and the keys switched off) as it is.
  */
 export function WebSignInSharingCard() {
   const navigate = useNavigate();

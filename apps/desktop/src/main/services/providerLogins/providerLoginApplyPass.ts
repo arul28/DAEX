@@ -107,7 +107,7 @@ type ApplyPolicy = {
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude (it signs in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
+ * Never down: Claude and Codex (they sign in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
  * computer's proxy has its own; only ADE Cloud computers get copies).
  */
 const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "copilot", "proxy"]);

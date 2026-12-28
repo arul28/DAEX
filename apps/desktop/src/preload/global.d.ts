@@ -5113,7 +5113,7 @@ declare global {
         use: (args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         setCloud: (args: { key: string; on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         setCloudAll: (args: { on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
-        /** Claude's smart balance on ADE Cloud: one switch for ADE Cloud, apart from each computer's own. */
+        /** Remove one carried sign-in from the account; every computer hears it. */
         remove: (args: { key: string }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         /**
          * Have an account on the pinned computer, or not (`change` in the answer). For a computer

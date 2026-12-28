@@ -2391,9 +2391,6 @@ enum ADEPreviewScreen: String, CaseIterable {
   case accounts = "accounts"
   case accountsOtherMachine = "accounts-other-machine"
   case accountDetail = "account-detail"
-  case accountSignInClaude = "account-signin-claude"
-  case accountSignInCodex = "account-signin-codex"
-  case accountSignInDone = "account-signin-done"
   case accountRemoveLogin = "account-remove-login"
   case accountsRemovedLogin = "accounts-removed-login"
   /// "Continue on another machine" with fixture machines and blockers. See
@@ -2845,12 +2842,6 @@ struct ADEPreviewScreenHost: View {
       ProviderAccountsPreviewHost(screen: .otherMachine)
     case .accountDetail:
       ProviderAccountsPreviewHost(screen: .detail)
-    case .accountSignInClaude:
-      ProviderAccountsPreviewHost(screen: .signInClaude)
-    case .accountSignInCodex:
-      ProviderAccountsPreviewHost(screen: .signInCodex)
-    case .accountSignInDone:
-      ProviderAccountsPreviewHost(screen: .signInDone)
     case .accountRemoveLogin:
       ProviderAccountsPreviewHost(screen: .removeLogin)
     case .accountsRemovedLogin:

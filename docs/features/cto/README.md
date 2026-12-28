@@ -348,9 +348,10 @@ The CTO's backups are its chat's fallback chain, the same engine and editor as
 any chat (`docs/features/chat/README.md`, Fallback chain). CTO settings › Brain ›
 Fallback chain opens `FallbackChainEditor` on the CTO chat with the home's pin;
 the CTO chat shows `FallbackChainMark` beside the composer (the pane hides model
-controls but not the mark). At a usage limit Smart Balance moves accounts first;
-when it can't, the chain moves down (`runPendingUsageLimitMove`, and the pill's
-Continue on <account>). The CTO is never handed off as a new chat
+controls but not the mark). At a usage limit, Smart Balance moves Claude
+accounts first (Codex stays on its selected account and moves directly to the
+chain); when it can't, the chain moves down (`runPendingUsageLimitMove`, and the
+pill's Continue on <account>). The CTO is never handed off as a new chat
 (`handOffUsageLimitChat` refuses `cto`); with no chain it waits for the reset.
 
 - **What the scout knows:** each provider thread carries a fallback line

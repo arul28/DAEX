@@ -12,7 +12,7 @@
  * only where a probe exists — a button that always answers "this provider does
  * not support verification" teaches people to stop pressing buttons.
  */
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "@phosphor-icons/react";
 import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
@@ -211,6 +211,52 @@ export function ProviderApiKeysPanel({
   const [sheet, setSheet] = useState<{ existing: ApiCredentialSummary | null } | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
   const [verify, setVerify] = useState<Record<string, { busy: boolean; message: string | null; ok: boolean | null }>>({});
+  const verifySeqRef = useRef<Record<string, number>>({});
+  const prevCredentialFingerprintsRef = useRef<Map<string, string>>(new Map());
+
+  const clearVerify = useCallback((...ids: string[]) => {
+    const unique = ids.filter(Boolean);
+    if (unique.length === 0) return;
+    for (const id of unique) {
+      verifySeqRef.current[id] = (verifySeqRef.current[id] ?? 0) + 1;
+    }
+    setVerify((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of unique) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    const nextMap = new Map<string, string>();
+    for (const credential of credentials) {
+      const id = `${credential.provider}#${credential.credentialId}`;
+      const fingerprint = [
+        credential.source,
+        credential.maskedTail ?? "",
+        credential.updatedAt ?? "",
+        credential.baseUrl ?? "",
+        credential.label,
+      ].join("|");
+      nextMap.set(id, fingerprint);
+    }
+    const prevMap = prevCredentialFingerprintsRef.current;
+    const staleIds: string[] = [];
+    for (const [id, prevFingerprint] of prevMap) {
+      if (nextMap.get(id) !== prevFingerprint) staleIds.push(id);
+    }
+    for (const id of nextMap.keys()) {
+      if (!prevMap.has(id)) staleIds.push(id);
+    }
+    prevCredentialFingerprintsRef.current = nextMap;
+    if (staleIds.length > 0) clearVerify(...staleIds);
+  }, [clearVerify, credentials]);
 
   const hasDefaultStoreRow = credentials.some(
     (row) => row.source === "store"
@@ -244,12 +290,16 @@ export function ProviderApiKeysPanel({
         ...(draft.models.length ? { models: draft.models } : {}),
       });
     }
+    clearVerify(
+      `${writeProvider}#${credentialId ?? DEFAULT_API_CREDENTIAL_ID}`,
+      ...(existing ? [`${existing.provider}#${existing.credentialId}`] : []),
+    );
     await onAfterSave?.(draft);
     await reload();
     refreshAccountKeys();
     setSheet(null);
     setWriteError(null);
-  }, [hasDefaultStoreRow, onAfterSave, pin, refreshAccountKeys, reload, sheet, spec, store]);
+  }, [clearVerify, hasDefaultStoreRow, onAfterSave, pin, refreshAccountKeys, reload, sheet, spec, store]);
 
   const onDelete = useCallback(async (credential: ApiCredentialSummary) => {
     const ok = await confirmDialog({
@@ -265,6 +315,7 @@ export function ProviderApiKeysPanel({
       } else {
         await remove(credential.provider, credential.credentialId);
       }
+      clearVerify(`${credential.provider}#${credential.credentialId}`);
       await onAfterRemove?.(credential);
       await reload();
       refreshAccountKeys();
@@ -272,15 +323,19 @@ export function ProviderApiKeysPanel({
     } catch (err) {
       setWriteError(providerActionMessage(err, "That key change did not go through."));
     }
-  }, [onAfterRemove, pin, refreshAccountKeys, reload, remove, spec.legacyDefaultSlot]);
+  }, [clearVerify, onAfterRemove, pin, refreshAccountKeys, reload, remove, spec.legacyDefaultSlot]);
 
   const onVerify = useCallback(async (credential: ApiCredentialSummary) => {
     const id = `${credential.provider}#${credential.credentialId}`;
+    const seq = (verifySeqRef.current[id] ?? 0) + 1;
+    verifySeqRef.current[id] = seq;
     setVerify((prev) => ({ ...prev, [id]: { busy: true, message: null, ok: null } }));
     try {
       const result = await window.ade.ai.verifyApiKey(credential.provider, pin);
+      if (verifySeqRef.current[id] !== seq) return;
       setVerify((prev) => ({ ...prev, [id]: { busy: false, message: result.message, ok: result.ok } }));
     } catch (err) {
+      if (verifySeqRef.current[id] !== seq) return;
       setVerify((prev) => ({
         ...prev,
         [id]: { busy: false, message: providerActionMessage(err, "This key could not be checked."), ok: false },

@@ -116,7 +116,7 @@ export function ClaudeLoginPromptButton({
         provider={provider}
         pin={runtimePin}
         instanceId={isClaudePassAccountId(instanceId) ? null : instanceId}
-        machineName={runtimePin?.displayName || "this computer"}
+        machineName={runtimePin?.kind === "remote" ? runtimePin.runtimeName || runtimePin.displayName || "this computer" : "this computer"}
         onClose={(ok, savedKey) => {
           setOpening(false);
           if (ok || savedKey) dismiss();

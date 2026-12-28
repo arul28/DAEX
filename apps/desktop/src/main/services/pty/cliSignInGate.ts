@@ -85,8 +85,10 @@ export async function readCliLaunchSignIn(
       case "codex": {
         // Codex can be set up to read a key from the environment instead.
         if (envSet(env, "OPENAI_API_KEY", "CODEX_API_KEY")) return "unknown";
+        const { codexCustomProviderRouteConfigured } = await import("../ai/codexCustomProviderRoute");
+        if (await codexCustomProviderRouteConfigured(env)) return "signed-in";
         const status = await import("../ai/providerConnectionStatus");
-        const login = await status.probeSavedCodexLogin(env);
+        const login = await status.probeSavedCodexLogin(env, { treatUnavailableAsAbsent: true });
         if (login === "unreadable") return "unknown";
         return login === "present" ? "signed-in" : "signed-out";
       }

@@ -604,11 +604,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       return await answer(change);
     },
 
-    /** Codex logins are never shared across computers, so local logout owns sign-out. */
-    async signOutHere(_instanceId: string): Promise<boolean> {
-      return false;
-    },
-
     /** "Use it on", before a sign-in here. */
     async chooseComputers(args: { provider: ProviderLoginProvider; where: WhereScope | null }): Promise<ProviderLoginStatus> {
       const accountUserId = deps.staticOff ? null : deps.accountUserId();

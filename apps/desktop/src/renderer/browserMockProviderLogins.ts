@@ -17,8 +17,7 @@
  *  - `elsewhere`: both cloud computers are awake, but neither has this
  *    project's repo, so the page can't reach one from here.
  *  - `showcase`: as `on`, but every carried sign-in is healthy and in use
- *    (Codex and Droid come from MacBook, Cursor does not end soon), for
- *    screenshots.
+ *    (Droid comes from MacBook, Cursor does not end soon), for screenshots.
  *
  * `&mockGhCli=<state>` stages Mac Studio's GitHub CLI login for Copilot:
  * `on` (default: in the account, in use), `off`, `classic` (a classic
@@ -137,7 +136,6 @@ function initialState(): MockState {
     }),
     signIn("cursor", MACBOOK, { class: "fixed", expiresAt: iso(now + 2 * DAY), inUseOnCloud: true }),
     signIn("droid", MAC_STUDIO, { onForCloud: false }),
-    signIn("codex", MAC_STUDIO, { account: { email: "ada@example.com", id: null } }),
     signIn("kimi", MACBOOK, { inUseOnCloud: true }),
     signIn("devin", MACBOOK, { inUseOnCloud: true }),
     signIn("qwen", MACBOOK, { inUseOnCloud: true }),
@@ -159,14 +157,11 @@ function initialState(): MockState {
   };
   if (scenario === "showcase") {
     state.signIns = state.signIns
-      .filter((entry) => entry.provider !== "codex" && entry.provider !== "droid" && entry.provider !== "cursor")
+      .filter((entry) => entry.provider !== "droid" && entry.provider !== "cursor")
       .concat([
-        signIn("codex", MACBOOK, { account: { email: "ada@example.com", id: null }, inUseOnCloud: true }),
         signIn("cursor", MACBOOK, { inUseOnCloud: true }),
         signIn("droid", MACBOOK, { inUseOnCloud: true }),
       ]);
-    saved.delete("codex");
-    delete state.inUse.codex;
   }
   applyGrokRow(state, now);
   if (row === "F3") saved.add("muse");
@@ -209,7 +204,7 @@ function applyGrokRow(state: MockState, now: number): void {
 
 function providerRows(state: MockState, own = true): ProviderLoginProviderStatus[] {
   const carry = (provider: ProviderLoginProvider): ProviderLoginProviderStatus["carry"] => {
-    if (provider === "claude") return "never";
+    if (provider === "claude" || provider === "codex") return "never";
     if (provider === "muse") return "fallback";
     if (provider === "copilot" && state.scenario === "copilot-fallback") return "fallback";
     return "carried";

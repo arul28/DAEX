@@ -646,7 +646,6 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "account_signed_out",
   "default_selected",
   "balance_changed",
-  "auto_start_changed",
   "subagent_cache_changed",
   "main_cache_changed",
   "extra_usage_stop_changed",

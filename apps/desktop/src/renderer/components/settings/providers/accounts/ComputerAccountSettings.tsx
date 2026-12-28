@@ -1,6 +1,6 @@
 /**
  * How one computer picks among its Claude or Codex accounts: which one new
- * chats use, Smart balance and Auto-start. The top of that computer's
+ * chats use, and Smart balance (Claude only). The top of that computer's
  * Details on a provider's page, under its scope, so a change lands on the
  * computer the Details are about. The Accounts box above reads the change too
  * (`useProviderInstances().announce`).
@@ -43,8 +43,8 @@ export function AccountRouting({ provider, accounts, snapshot, inline = false }:
   );
   if (bridgeMissing || (loading && !instances.length)) return null;
   const showPick = usable.length > 1 || (inline && usable.length === 1);
-  const shown = routingSwitchesShown(provider, inline ? instances.filter(providerInstanceHasAccount) : instances, settings, snapshot);
-  if (!showPick && !shown.smartBalance && !shown.autoStart) return null;
+  const shown = routingSwitchesShown(provider, inline ? instances.filter(providerInstanceHasAccount) : instances, settings);
+  if (!showPick && !shown.smartBalance) return null;
 
   const smartBalanceActive = provider !== "codex" && settings.smartBalance;
   const current = smartBalanceActive ? BALANCED : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;

@@ -10,13 +10,13 @@
  * this one computer (and DAEX Cloud).
  *
  * The computers: This computer (Mac Studio), MacBook (online), Work server
- * (online, Windows, its own work account for Codex, Cursor and Claude, and its
+ * (online, Windows, its own work accounts for Claude, Codex and Cursor, and its
  * own GitHub CLI login), Old PC (offline for 3 days, with an OpenCode sign-in
  * it saved to the account) and three more that are offline. They replace the
  * preview's other machines. The account also keeps sign-ins of computers that
  * are gone: a deleted DAEX Cloud one and a PC, known only by their host names.
- * Claude, Codex, Copilot, Cursor, Pi, Grok and Antigravity are signed in here,
- * with a few sample models.
+ * Claude, Codex (each per computer), Copilot, Cursor, Pi, Grok and Antigravity
+ * are signed in here, with a few sample models.
  */
 import type { AuthTerminalCreateArgs, AuthTerminalRequest } from "../shared/types";
 import {
@@ -80,12 +80,10 @@ function extraSignIns(): ProviderLoginSignIn[] {
   const old = COMPUTERS[2]!;
   const base = { class: "renewing" as const, capturedAt: iso(now - 9 * DAY), renewedAt: null, renewedBy: null, expiresAt: null, onForCloud: true, inUseOnCloud: false };
   return [
-    { ...base, key: "codex/work-server.default", provider: "codex", slot: "default", origin: origin(work), account: { email: "work@company.example", id: "ws-team" } },
     { ...base, key: "cursor/work-server.default", provider: "cursor", slot: "default", class: "fixed", origin: origin(work), account: { email: "work@company.example", id: null } },
     { ...base, key: "opencode/old-pc.default", provider: "opencode", slot: "default", origin: origin(old), account: { email: "ada@example.com", id: null } },
     // Gone computers: the same account as here, one no listed computer has, and some that name nobody.
     ...GONE.flatMap((gone) => [
-      { ...base, key: `codex/${gone.machineKey}.default`, provider: "codex" as const, slot: "default", origin: origin(gone), account: { email: "dev@example.com", id: null } },
       { ...base, key: `grok/${gone.machineKey}.default`, provider: "grok" as const, slot: "default", origin: origin(gone), account: { email: "old@example.com", id: null } },
       { ...base, key: `qwen/${gone.machineKey}.default`, provider: "qwen" as const, slot: "default", origin: origin(gone), account: null },
       { ...base, key: `droid/${gone.machineKey}.default`, provider: "droid" as const, slot: "default", origin: origin(gone), account: null },
@@ -97,10 +95,8 @@ function extraSignIns(): ProviderLoginSignIn[] {
 function accountSignIns(base: ProviderLoginSignIn[], viewerKey: string): ProviderLoginSignIn[] {
   return [...base, ...(ONE ? [] : extraSignIns())].map((signIn) => {
     const machineKey = signIn.origin.machineKey ?? ORIGIN_KEYS[signIn.origin.label] ?? undefined;
-    // The preview's own Codex account (its usage) is dev@example.com.
-    const account = signIn.provider === "codex" && machineKey === THIS_KEY ? { email: "dev@example.com", id: null } : signIn.account;
     const where = WHERES.get(signIn.key);
-    return { ...signIn, ...(where ? { where } : {}), account, origin: { ...signIn.origin, ...(machineKey ? { machineKey } : {}), thisComputer: machineKey === viewerKey } };
+    return { ...signIn, ...(where ? { where } : {}), origin: { ...signIn.origin, ...(machineKey ? { machineKey } : {}), thisComputer: machineKey === viewerKey } };
   }).filter((signIn) => !ONE || signIn.origin.thisComputer);
 }
 
@@ -124,14 +120,12 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
     devin: { state: "captured", key: "devin/macbook.default" },
     qwen: { state: "captured", key: "qwen/macbook.default" },
     pi: { state: "captured", key: "pi/macbook.xai" },
-    codex: { state: "from_account", key: "codex/mac-studio.default" },
     opencode: { state: "from_account", key: "opencode/old-pc.default" },
     droid: { state: "not_signed_in", key: null },
     copilot: { state: "not_checked", key: null },
     antigravity: { state: "not_signed_in", key: null },
   },
   mk_work_server: {
-    codex: { state: "captured", key: "codex/work-server.default" },
     cursor: { state: "captured", key: "cursor/work-server.default" },
     grok: { state: "from_account", key: "grok/mac-studio.default" },
     kimi: { state: "from_account", key: "kimi/macbook.default" },
@@ -147,8 +141,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
 
 /** Where each sign-in may be, once the preview's person picked; by vault key. */
 const WHERES = new Map<string, WhereScope>();
-/** Codex accounts switched on or off on a computer: its machine key, then the email. */
-const CODEX_AT = new Map<string, string | null>();
 
 function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): ProviderLoginProviderStatus[] {
   const locals = LOCALS[machineKey] ?? {};
@@ -240,7 +232,7 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
     };
   };
 
-  // Work server has two Codex chats open, and a Grok account of its own can be replaced there.
+  // Work server has a Cursor account of its own that can be replaced there.
   ade.providerLogins.setOnComputer = async (
     args: { provider: ProviderLoginProvider; key?: string | null; on: boolean; machineKey?: string | null; replace?: boolean; evenIfInUse?: boolean },
     pin?: unknown,
@@ -249,7 +241,6 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
     const at = targetOf(pin)?.machineKey ?? THIS_KEY;
     const machineKey = args.machineKey ?? at;
     const answer = async (change: ProviderLoginChange) => ({ ...(await ade.providerLogins.status({}, pin)), change });
-    if (!args.on && at === "mk_work_server" && args.provider === "codex" && !args.evenIfInUse) return await answer({ result: "in_use", chats: 2, message: "" });
     if (args.on && at === "mk_work_server" && args.provider === "cursor" && !args.replace) return await answer({ result: "other_account", otherAccount: "work@company.example", message: "" });
     if (args.on && at === "mk_macbook" && args.provider === "grok") return await answer({ result: "failed", message: "DAEX couldn't write the Grok login on this computer. Nothing changed." });
     if (args.machineKey) {
@@ -259,7 +250,6 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
         : { mode: "except", machines: [...before, machineKey] });
       return await answer({ result: "later_offline", message: "" });
     }
-    if (args.provider === "codex") CODEX_AT.set(at, args.on ? "dev@example.com" : null);
     (LOCALS[at] ??= {})[args.provider] = args.on ? { state: "from_account", key: args.key ?? null } : { state: "not_signed_in", key: null };
     return await answer({ result: "done", message: "" });
   };
@@ -274,11 +264,10 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
       const computer = targetOf(pin);
       if (!computer) return await baseList(args, pin);
       await wait(300);
-      const codex = CODEX_AT.get(computer.machineKey);
       const work = computer.id === "mock-work-server";
       return [
         accountOf("claude", work ? "work@company.example" : "ada@example.com", "max"),
-        ...(codex === null ? [] : [accountOf("codex", codex ?? (work ? "work@company.example" : "dev@example.com"), "pro")]),
+        accountOf("codex", work ? "work@company.example" : "dev@example.com", "pro"),
       ].filter((account) => !args?.provider || account.provider === args.provider);
     };
   }

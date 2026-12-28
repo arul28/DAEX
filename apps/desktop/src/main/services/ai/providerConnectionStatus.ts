@@ -8,7 +8,8 @@ import {
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
 } from "./providerCredentialSources";
-import { codexLoginInKeyring, probeCodexKeyringLogin } from "./codexKeyringAuth";
+import { codexCredentialsStore, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
+import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
 import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
@@ -206,11 +207,28 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
 /** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
 export async function probeSavedCodexLogin(
   env: NodeJS.ProcessEnv,
-  options: { fresh?: boolean } = {},
+  options: { fresh?: boolean; treatUnavailableAsAbsent?: boolean } = {},
 ): Promise<"present" | "absent" | "unreadable"> {
-  if (await codexAuthFilePresent(env)) return "present";
   const home = codexConfigHome({ env });
-  return codexLoginInKeyring(home) ? probeCodexKeyringLogin(home, { fresh: options.fresh }) : "absent";
+  const store = codexCredentialsStore(home);
+  if (store === "keyring") {
+    // Strict keyring mode ignores auth.json completely, even if a stale file exists.
+    const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
+    return keyring === "unavailable" ? "unreadable" : keyring;
+  }
+  if (store === "auto") {
+    const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
+    if (keyring === "present") return "present";
+    if (await codexAuthFilePresent(env)) return "present";
+    // Only passive status checks opt in to treating an unavailable keyring
+    // tool (e.g. headless Linux without secret-tool) as absent; destructive
+    // or verification callers keep `"unreadable"` so they never overwrite or
+    // revoke an unverified keyring login.
+    return keyring === "unavailable"
+      ? (options.treatUnavailableAsAbsent ? "absent" : "unreadable")
+      : keyring;
+  }
+  return (await codexAuthFilePresent(env)) ? "present" : "absent";
 }
 
 /** Check local files, OS credential stores and the environment without starting either provider CLI. */
@@ -258,7 +276,7 @@ export async function buildProviderConnections(
   const checkedAt = nowIso();
   const claudeCli = cliStatuses.find((entry) => entry.cli === "claude") ?? null;
   const codexCli = cliStatuses.find((entry) => entry.cli === "codex") ?? null;
-  const [claudeLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper] = await Promise.all([
+  const [claudeLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper, codexCustomRoute] = await Promise.all([
     readClaudeFileLogin(baseClaudeLoginHome()),
     // The same reader the usage poller uses, so Settings > Providers and the
     // Limits cards can never name two different accounts for one provider. It
@@ -266,6 +284,7 @@ export async function buildProviderConnections(
     resolveProviderAccounts(),
     codexAuthFilePresent(process.env),
     claudeApiKeyHelperConfigured(process.env, options?.projectRoot),
+    codexCustomProviderRouteConfigured(process.env),
   ]);
   const signedInAccounts = options?.signedInAccountProviders ?? null;
   const removedDefault = options?.removedDefaultProviders ?? null;
@@ -273,10 +292,17 @@ export async function buildProviderConnections(
     ? new Set([...(options?.brokenDefaultProviders ?? []), ...removedDefault])
     : options?.brokenDefaultProviders ?? null;
   const claudeDefaultCreds = brokenDefaultProviders?.has("claude") ? null : claudeLocalCreds;
-  const codexDefaultCreds = codexAuthFile && !brokenDefaultProviders?.has("codex") ? { source: "codex-auth-file" as const } : null;
   const codexHome = codexConfigHome();
-  const codexKeyring = !codexAuthFile && !brokenDefaultProviders?.has("codex") && codexLoginInKeyring(codexHome)
-    ? await probeCodexKeyringLogin(codexHome)
+  const codexStore = codexCredentialsStore(codexHome);
+  const codexStrictKeyring = codexStore === "keyring";
+  const codexKeyring = !brokenDefaultProviders?.has("codex") && (codexStore === "keyring" || codexStore === "auto")
+    ? await probeCodexKeyringLoginStatus(codexHome)
+    : null;
+  // Strict `cli_auth_credentials_store = "keyring"` never falls back to auth.json.
+  const codexFileAllowed = !codexStrictKeyring;
+  const codexAuthFileUsable = codexFileAllowed && codexAuthFile;
+  const codexDefaultCreds = codexAuthFileUsable && !brokenDefaultProviders?.has("codex")
+    ? { source: "codex-auth-file" as const }
     : null;
   // A Keychain-only login needs just an attribute check. Ignore a known broken default.
   const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
@@ -295,8 +321,11 @@ export async function buildProviderConnections(
     ? brokenDefaultProviders?.has(provider)
     : removedDefault?.has(provider);
   const codexIdentity = !accountIdentities.unreadable.codex && accountIdentities.identities.codex;
-  const codexLoginEvidence = ((codexAuthFile || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
+  const codexLoginEvidence = ((codexAuthFileUsable || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
+    || codexCustomRoute
     || signedInAccounts?.has("codex") === true;
+  const codexKeyringUnknown = codexKeyring === "unreadable"
+    || (codexStrictKeyring && codexKeyring === "unavailable");
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
@@ -318,7 +347,11 @@ export async function buildProviderConnections(
     // It reads the machine's own login, so a removed one tells nothing either way.
     const ignoreOwnLogin = ignoreBaseLogin(provider);
     const cliAuthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.authenticated && cli.verified);
-    const cliExplicitlyUnauthenticated = !ignoreOwnLogin && Boolean(cli?.installed && cli.verified && !cli.authenticated);
+    // `codex login status` prints "Not logged in" even when config.toml routes
+    // to a working local/custom non-OpenAI provider (ollama, lmstudio, etc.).
+    const cliExplicitlyUnauthenticated = !ignoreOwnLogin
+      && !(provider === "codex" && codexCustomRoute)
+      && Boolean(cli?.installed && cli.verified && !cli.authenticated);
     const localCredsDetected = Boolean(localCreds);
     const authAvailable = Boolean(localCreds || cliAuthenticated || otherEvidence);
     // Local credential artifacts are only a fallback signal. If the CLI itself
@@ -429,7 +462,7 @@ export async function buildProviderConnections(
       : signInStateFromFlags(
         args.flags,
         (args.provider === "claude" && claudeKeychain === "unreadable")
-          || (args.provider === "codex" && codexKeyring === "unreadable"),
+          || (args.provider === "codex" && codexKeyringUnknown),
       );
     // Plain read: `resolveProviderAccounts` already carries the last-known
     // account across a config that exists but could not be read, and already

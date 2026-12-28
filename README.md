@@ -97,7 +97,7 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 
 Go to **Settings → AI Providers**.
 
-- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Claude Code and Codex sign in separately on each computer. On DAEX Cloud, use a CLI session for a Claude subscription or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
+- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Claude Code and Codex sign in separately on each computer. On DAEX Cloud, use a CLI session for a Claude or ChatGPT/Codex subscription, add a saved OpenAI API key for Codex SDK chats, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
 - **Or start free.** Pick a [DAEX Free Model](https://daex.dev/free) or an OpenCode Zen free model with no AI account or API key.
 - **Or paste an API key.** Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, OpenRouter, and others. OpenCode reaches 160+ more.
 - **Click Verify, then pick a default model.** You can switch models in any chat.

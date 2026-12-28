@@ -2,23 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { claudeApiKeyHelperConfigured, claudeApiKeyHelperConfiguredSync } from "../ai/claudeApiKeyHelper";
+import { codexConfigUsesCustomProvider, isNonOpenAiEndpointUrl } from "../ai/codexCustomProviderRoute";
 import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
 import { isRecord } from "../shared/utils";
 import { codexConfigHome } from "../shared/providerConfigHomes";
 import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
-
-function isNonOpenAiEndpointUrl(raw: string | undefined): boolean {
-  const trimmed = raw?.trim();
-  if (!trimmed) return false;
-  try {
-    const endpoint = new URL(trimmed);
-    return ["http:", "https:"].includes(endpoint.protocol)
-      && !/(^|\.)(openai|chatgpt)\.com\.?$/i.test(endpoint.hostname);
-  } catch {
-    return false;
-  }
-}
 
 // Missing files are normal for an isolated API route. Other read failures
 // must not be mistaken for the absence of an existing subscription.
@@ -42,23 +31,7 @@ function codexAllows(
   if (configRaw === undefined) return false;
   try {
     const config = parseProviderConfigToml(configRaw ?? "");
-    const profile = typeof config.profile === "string" && isRecord(config.profiles)
-      ? config.profiles[config.profile] : null;
-    const selected = (isRecord(profile) && profile.model_provider) || config.model_provider;
-    if (typeof selected === "string" && ["ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime", "gcp"].includes(selected)) return true;
-    if (typeof selected === "string" && selected !== "openai" && isRecord(config.model_providers)) {
-      const provider = config.model_providers[selected];
-      if (isRecord(provider)) {
-        // Codex prefers provider-specific credentials over OpenAI auth.
-        if (typeof provider.env_key === "string" && env[provider.env_key]?.trim()) return true;
-        if (typeof provider.experimental_bearer_token === "string" && provider.experimental_bearer_token.trim()) return true;
-        if (provider.requires_openai_auth !== true) {
-          if (provider.requires_openai_auth === false || isRecord(provider.aws) || isRecord(provider.aws_auth)) return true;
-          if (isRecord(provider.auth) && typeof provider.auth.command === "string" && provider.auth.command.trim()) return true;
-          if (typeof provider.base_url === "string" && isNonOpenAiEndpointUrl(provider.base_url)) return true;
-        }
-      }
-    }
+    if (codexConfigUsesCustomProvider(config, env)) return true;
     const presetRoute = Boolean(env.ADE_PRESET_OPENAI_API_KEY?.trim()
       || env.ADE_PRESET_API_KEY?.trim() || isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL));
     const store = config.cli_auth_credentials_store;

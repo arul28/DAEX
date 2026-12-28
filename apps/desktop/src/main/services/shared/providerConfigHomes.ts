@@ -68,6 +68,24 @@ export function baseClaudeLoginHome(env: NodeJS.ProcessEnv = process.env): strin
   return trimmed(env.CLAUDE_CONFIG_DIR) ? claudeConfigHome({ env }) : undefined;
 }
 
+/**
+ * Resolve the configHome argument for `probeClaudeKeychainLogin` for a Claude
+ * session. The base/default Claude account (`id === "claude"`) probes the
+ * unscoped `Claude Code-credentials` item unless `CLAUDE_CONFIG_DIR` or
+ * embedded login isolation scopes it (`baseClaudeLoginHome`). Secondary
+ * accounts and presets overriding `CLAUDE_CONFIG_DIR` pass their scoped path.
+ */
+export function claudeKeychainProbeHome(args: {
+  presetConfigDir?: string | null;
+  instance?: { id: string; configHome: string } | null;
+  env?: NodeJS.ProcessEnv;
+}): string | undefined {
+  const presetHome = trimmed(args.presetConfigDir ?? undefined);
+  if (presetHome) return presetHome;
+  if (!args.instance || args.instance.id === "claude") return baseClaudeLoginHome(args.env);
+  return args.instance.configHome;
+}
+
 /** `CLAUDE_CONFIG_DIR` names the config directory itself. */
 export function claudeConfigHome(args: HomeArg = {}): string {
   const configured = trimmed((args.env ?? process.env).CLAUDE_CONFIG_DIR);

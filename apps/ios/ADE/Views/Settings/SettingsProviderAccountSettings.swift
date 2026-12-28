@@ -19,16 +19,8 @@ func providerAccountRoutingBadge(_ account: ProviderAccount, smartBalance: Bool,
 /// a section hint, which wraps as far as it needs.
 enum ProviderAccountRoutingCopy {
   static let smartBalanceOn = "New chats go to the account with the most weekly room to use before it resets. A chat at a limit moves to one with room."
-  static let autoStart = "When a window ends, one tiny request on the cheapest model starts the next. \(Brand.name) logs each one with its cost."
   /// One line, for a row beside a switch.
   static let smartBalanceOnShort = "Chats go to the account with the most room left."
-  /// One line, for a row beside a switch.
-  static let autoStartShort = "One tiny request starts the next window when one ends."
-}
-
-/// Auto-start is retired for both Claude and Codex.
-func providerAccountOffersAutoStart(_ provider: ProviderAccountProvider, snapshot: MobileUsageQuotaSnapshot?) -> Bool {
-  false
 }
 
 // MARK: - Account settings
@@ -366,15 +358,6 @@ struct ProviderAccountsInlineSection: View {
             isOn: store.settings?.smartBalance ?? false
           ) { value in Task { await store.setSmartBalance(value) } }
         }
-        if providerAccountOffersAutoStart(provider, snapshot: machine.quota) {
-          switchRow(
-            "Auto-start 5-hour windows",
-            symbol: "timer",
-            tint: .amber,
-            hint: ProviderAccountRoutingCopy.autoStartShort,
-            isOn: store.settings?.autoStartWindows ?? false
-          ) { value in Task { await store.setAutoStartWindows(value) } }
-        }
         if store.settings?.ownLoginRemoved == true {
           ADESettingsRow(
             title: "Removed login hidden",
@@ -406,17 +389,27 @@ struct ProviderAccountsInlineSection: View {
         }
       }
     }
-    .task(id: ObjectIdentifier(store)) {
+    .task(id: "\(provider.rawValue):\(ObjectIdentifier(store))") {
       if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
     .adeToast($toast)
-    .sheet(item: $signIn) { route in
-      ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in
-        signIn = nil
-        toast = ADEToastMessage(text: streamerMode ? "Signed in" : email.map { "Signed in as \($0)" } ?? "Signed in")
-        Task { await store.refreshAfterSignIn(id: route.account.id) }
-      }
+    .sheet(item: $signIn, onDismiss: { Task { await store.load(refresh: true) } }) { route in
+      ProviderAccountSignInSheet(
+        account: route.account,
+        host: machine.host,
+        expectedEmail: route.expectedEmail,
+        onKeySaved: {
+          signIn = nil
+          toast = ADEToastMessage(text: "API key saved")
+          Task { await store.load(refresh: true) }
+        },
+        onDone: { email in
+          signIn = nil
+          toast = ADEToastMessage(text: streamerMode ? "Signed in" : email.map { "Signed in as \($0)" } ?? "Signed in")
+          Task { await store.refreshAfterSignIn(id: route.account.id) }
+        }
+      )
       .presentationDetents([.large])
     }
     .alert(
@@ -555,13 +548,13 @@ struct ProviderAccountsInlineSection: View {
     }
   }
 
-  private func addAccount() {
+  private func addAccount(expectedEmail: String? = nil) {
     guard !adding else { return }
     adding = true
     Task {
       let created = await store.create()
       adding = false
-      if let created { signIn = ProviderAccountSignInRoute(account: created) }
+      if let created { signIn = ProviderAccountSignInRoute(account: created, expectedEmail: expectedEmail) }
     }
   }
 
@@ -587,10 +580,11 @@ struct ProviderAccountsInlineSection: View {
   /// account is the natural slot: signing it in to the replaced email makes
   /// two accounts again. Without one, a new account is added for it.
   private func restoreReplaced(_ account: ProviderAccount) {
+    let replacedEmail = account.replacedAccount?.email
     if let slot = store.accounts.first(where: { $0.sameLoginAs == account.id && !$0.isMachineLogin }) {
-      signIn = ProviderAccountSignInRoute(account: slot)
+      signIn = ProviderAccountSignInRoute(account: slot, expectedEmail: replacedEmail)
     } else {
-      addAccount()
+      addAccount(expectedEmail: replacedEmail)
     }
   }
 
