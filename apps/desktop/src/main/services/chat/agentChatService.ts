@@ -765,6 +765,7 @@ import {
   type ProviderConversationHome,
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import {
+  noteLiveClaudeRateLimit,
   reportProviderAccountAuthFailure,
   reportProviderAccountAuthRestored,
 } from "../usage/usageTrackingService";
@@ -4730,6 +4731,8 @@ type ClaudeRuntime = {
    * `none` for a claude.ai login). Feeds the done event's account.
    */
   apiKeySource?: string | null;
+  /** The account this query launched on. Keyed presets have no local quota. */
+  quotaInstanceId?: string;
   forkFromSdkSessionId: string | null;
   /**
    * With `forkFromSdkSessionId`: keep the source history only through this
@@ -45183,6 +45186,20 @@ export function createAgentChatService(args: {
     return record.parent_tool_use_id ? "own" : "unknown";
   };
 
+  const noteClaudeRateLimit = (managed: ManagedChatSession, runtime: ClaudeRuntime, payload: unknown) => {
+    const info = asRecord(payload);
+    // The quota classifier treats an unknown status as a rejection.
+    if (!info || (info.status !== "allowed" && info.status !== "allowed_warning" && info.status !== "rejected")) return null;
+    try {
+      const pass = claudePassAccountOf(managed, "use");
+      if (pass) noteClaudePassRateLimit(pass, info);
+      else if (runtime.quotaInstanceId) noteLiveClaudeRateLimit(runtime.quotaInstanceId, info);
+    } catch {
+      // Usage tracking must never interrupt the turn or mask a real rejection.
+    }
+    return info;
+  };
+
   const handleClaudeIdleMessage = async (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
@@ -45356,9 +45373,8 @@ export function createAgentChatService(args: {
     }
 
     if (msg.type === "rate_limit_event") {
-      const info = asRecord(record.rate_limit_info) ?? {};
-      // A Claude pass account's limits come only from its turns (claudePassUse.ts).
-      noteClaudePassRateLimit(claudePassAccountOf(managed, "use"), info);
+      const info = noteClaudeRateLimit(managed, runtime, msg.rate_limit_info);
+      if (!info) return;
       const classified = classifyClaudeRateLimitInfo(info);
       if (classified.kind === "rejected") {
         noteClaudeSessionQuota(managed, classified.snapshot, state.turnId);
@@ -47104,10 +47120,8 @@ export function createAgentChatService(args: {
 
         // rate_limit_event — Claude plan usage/rate-limit status
         if (msg.type === "rate_limit_event") {
-          const rateMsg = msg as any;
-          const info = rateMsg.rate_limit_info ?? {};
-          // A Claude pass account's limits come only from its turns (claudePassUse.ts).
-          noteClaudePassRateLimit(claudePassAccountOf(managed, "use"), info);
+          const info = noteClaudeRateLimit(managed, runtime, msg.rate_limit_info);
+          if (!info) continue;
           const classified = classifyClaudeRateLimitInfo(info);
           if (classified.kind === "rejected") {
             quotaTrippedThisTurn = true;
@@ -64897,6 +64911,9 @@ export function createAgentChatService(args: {
       // (`claudeRootFullAccess.ts`): Claude is told it runs in a sandbox.
       ...(claudePermissionMode === "bypassPermissions" && claudeRootRuleApplies(process.env) ? { IS_SANDBOX: "1" } : {}),
     };
+    runtime.quotaInstanceId = claudePresetPlan
+      ? claudePresetPlan.instanceId
+      : resolvedInstanceIdOf(managed) ?? defaultProviderInstanceId("claude");
     // The account's own prompt cache choice. A preset or stored credential
     // bills another endpoint, so it gets none.
     if (!claudePresetPlan) {
