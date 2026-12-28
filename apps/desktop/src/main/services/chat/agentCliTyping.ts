@@ -207,7 +207,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
   const typeIntoAgentCliWhenFree = async (
     args: AgentCliTypeArgs,
     // Internal Cloud delivery only. Ordinary terminal input targets the live process.
-    { resumeIfEnded = false, trustedOrigin, onSignInSettled }: { resumeIfEnded?: boolean; trustedOrigin?: CliHumanOrigin; onSignInSettled?: () => void } = {},
+    { resumeIfEnded = false, trustedOrigin, onSignInSettled }: { resumeIfEnded?: boolean; trustedOrigin?: CliHumanOrigin; onSignInSettled?: (submitted: boolean) => void } = {},
   ): Promise<AgentCliTypeResult> => {
     const cliOrigin = trustedOrigin ?? (parseSessionInputOrigin(args?.inputOrigin) ? "desktop" : undefined);
     const clientMessageId = typeof args?.clientMessageId === "string" ? args.clientMessageId.trim() : "";
@@ -227,7 +227,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
         if (answers.get(key)?.answer !== answer) return;
         if (sent) answers.set(key, { at: Date.now(), answer: Promise.resolve({ outcome: "delivered" }) });
         else answers.delete(key);
-        onSignInSettled?.();
+        onSignInSettled?.(sent);
       });
     } : undefined);
     answers.set(key, { at: now, answer });

@@ -93,7 +93,13 @@ building, running and testing (`shared/devicePicks.ts`,
   a Stop it waits for the person's next message).
 - **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
   the person pressed Change. Restarts and lower prices don't ask. Closing the
-  card is not a No; only No is, and it holds until the person writes again.
+  card leaves it unanswered. **No** holds until the person asks to retry or names a new choice.
+  Even after the 30-minute answer window, a new order or the exact name of a computer
+  on the declined card can replace a No. This also works after a restart. The
+  chat keeps the available destinations and whether each needs confirmation,
+  without saving the declined price or recommendation. You can quote the name
+  of a free computer. Quoted instructions, Markdown blockquotes and conflicting
+  destinations leave the question unanswered. A paid choice still needs confirmation.
 - **When it doesn't ask.** An automation, an always-allowed cloud computer,
   work on the chat's own computer with nothing picked, or iOS Simulator /
   Android Emulator checks on a verified non-Cloud local computer that has

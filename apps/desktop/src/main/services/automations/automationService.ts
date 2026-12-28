@@ -4164,6 +4164,11 @@ export function createAutomationService({
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
         : await callable(resolvedArgs);
+      // A hold owns the prompt but has not submitted it. A later turn or
+      // exit is not its completion, and an automatic retry could duplicate it.
+      if (startsCliTurn && isRecord(result) && result.outcome === "held_for_sign_in") {
+        return { status: "failed", retryable: false, output: "The CLI is holding this message for sign-in. Sign in on the session before continuing." };
+      }
       const cliSessionId = waitForCliTurn ? cliSessionIdOfActionResult(result, resolvedArgs) : null;
       if (cliSessionId && agentChatServiceRef?.waitForCliTurn) {
         const turn = await agentChatServiceRef.waitForCliTurn({

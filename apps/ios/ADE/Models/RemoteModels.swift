@@ -4266,6 +4266,7 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   case providerHealth = "provider_health"
   case queueRecovery = "queue_recovery"
   case threadError = "thread_error"
+  case subagentAnswerUnsent = "subagent_answer_unsent"
   case warning
   case error
   case config
@@ -4362,6 +4363,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
   case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
+  case AgentChatNoticeKind.subagentAnswerUnsent.rawValue: return .subagentAnswerUnsent
   default: return nil
   }
 }
@@ -5063,6 +5065,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// so `AgentChatEvent.userMessage` does not grow. A scene reads it: only a
   /// message the reader wrote answers a scene.
   var userMessageWrittenByAde: Bool = false
+  /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
+  var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
   /// True for a `user_message` that DAEX or another agent put in the chat: its
   /// queued form is not the person's (`derivePendingWorkSteers`).
   var userMessageIsAutomatic: Bool = false
@@ -5474,6 +5480,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     isLegacySubagentCompletedFrame = rawEvent?.type == "subagent.completed"
     stopSource = rawEvent?.stopSource
     stopReason = rawEvent?.stopReason
+    userMessageTurnId = rawEvent?.type == "user_message" ? rawEvent?.turnId : nil
+    isGeneratedMedia = rawEvent?.type == "generated_media"
     userMessageWrittenByAde = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAdeAuthor == true
     userMessageIsAutomatic = rawEvent?.type == "user_message" && rawEvent?.metadataMarksAutomatic == true
     userMessageFromSideChat = rawEvent?.type == "user_message" && rawEvent?.metadataMarksSideChat == true
@@ -6858,7 +6866,10 @@ extension AgentChatEvent {
       // A PR Watch / Ship wake: ADE wrote this message, not the user. It shows
       // as its card, with the exact text the agent read folded underneath.
       let wakeContainer = try? container.decodeIfPresent(AgentChatPrWatchWakeContainer.self, forKey: .metadata)
-      if let wakeCard = wakeContainer?.prWatchWake?.card ?? wakeContainer?.terminalWatchWake?.card {
+      if var wakeCard = wakeContainer?.prWatchWake?.card ?? wakeContainer?.terminalWatchWake?.card {
+        // The enclosing message identifies the turn that this watch woke.
+        // Keep it when converting to a card, as the saved transcript does.
+        wakeCard.turnId = eventTurnId ?? wakeCard.turnId
         var card = makeWorkAdeCardModel(from: wakeCard)
         card.wakeText = text
         self = .adeCard(card: card)

@@ -1765,6 +1765,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     }(),
     sourceOffset: entry.sourceOffset
   )
+  envelope.userMessageTurnId = entry.userMessageTurnId
+  envelope.isGeneratedMedia = entry.isGeneratedMedia
   envelope.userMessageWrittenByAde = entry.userMessageWrittenByAde
   envelope.userMessageIsAutomatic = entry.userMessageIsAutomatic
   envelope.userMessageFromSideChat = entry.userMessageFromSideChat

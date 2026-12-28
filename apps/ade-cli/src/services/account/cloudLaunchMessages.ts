@@ -33,6 +33,42 @@ export type MessageJournal = {
 /** The journal key of the queue of existing chats (`cloudChatMessageQueue.ts`). */
 export const CHAT_QUEUE_JOURNAL_KEY = "chat-queue";
 
+// A release can land during a later drain. Update that drain's journal so
+// another chat saving its own claim cannot overwrite the receipt.
+const draining = new Map<string, MessageJournal>();
+
+export async function withDrainingJournal<T>(file: string, journal: MessageJournal, run: () => Promise<T>): Promise<T> {
+  draining.set(file, journal);
+  try {
+    return await run();
+  } finally {
+    if (draining.get(file) === journal) draining.delete(file);
+  }
+}
+
+export function cliSignInReceipt(
+  file: string, journal: MessageJournal, batch: readonly OrderedMessage[], logger: MessageDeps["logger"], drain?: () => void,
+): (submitted: boolean) => void {
+  const key = journal.launchId;
+  const claims = batch.map(({ messageId }) => [messageId, journal.claims[messageId]] as const);
+  return (submitted) => {
+    if (submitted) {
+      try {
+        const current = draining.get(file) ?? readMessageJournal(file, key, logger);
+        if (current.launchId !== key) return;
+        const sent = claims.filter(([id, claim]) => claim && current.claims[id] === claim && !current.sent.includes(id));
+        if (sent.length) {
+          current.sent.push(...sent.map(([id]) => id));
+          writeMessageJournal(file, current);
+        }
+      } catch (error) {
+        logger.warn("cloud.cli_receipt_write_failed", { launchId: key, error: errorText(error) });
+      }
+    }
+    return drain?.();
+  };
+}
+
 /** A delivery that couldn't finish (the server didn't answer) is tried this many times, with a backoff; a later boot tries again. */
 const DELIVERY_ATTEMPTS = 6;
 const DELIVERY_FIRST_DELAY_MS = 2_000;
@@ -228,6 +264,8 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
     }
     if (cloudFreezeRefusal()) return false;
     const ids = batch.map((row) => row.messageId);
+    // The hold could settle during claim, sign-in or idle waits.
+    if (ids.some((id) => journal.sent.includes(id))) return false;
     journal.attempted.push(...ids.filter((id) => !journal.attempted.includes(id)));
     channel.saveJournal();
     try {
@@ -277,7 +315,7 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
   const file = `${deps.stateFile}.messages.json`;
   const journal = readMessageJournal(file, launchId, logger);
   const waitForChatIdle = deps.waitForChatIdle;
-  return await deliverInOrder(listed.messages.filter((message) => message.seq > 1), {
+  return withDrainingJournal(file, journal, () => deliverInOrder(listed.messages.filter((message) => message.seq > 1), {
     journal,
     saveJournal: () => writeMessageJournal(file, journal),
     claim: async (messageId, claimId) => {
@@ -295,7 +333,7 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
         const outcome = await typeIntoCli(projectId, sessionId, {
           text: batch.map((row) => row.text).join("\n\n"),
           clientMessageId: cliBatchId(batch, clientSendId),
-          onSignInSettled,
+          onSignInSettled: cliSignInReceipt(file, journal, batch, logger, onSignInSettled),
         });
         if (outcome === "ended") throw new Error(`The CLI has ended, so ${BRAND.NAME} couldn't type this message.`);
         // No durable receipt yet. Keep this claim and batch together for the next drain.
@@ -306,7 +344,7 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
     },
     logger,
     logMeta: { launchId },
-  });
+  }));
 }
 
 /** `deliverQueuedMessages`, tried again with a backoff until nothing is left; false when it still couldn't finish. */

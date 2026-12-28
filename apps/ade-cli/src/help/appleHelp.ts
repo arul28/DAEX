@@ -15,8 +15,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   app stack & capabilities, App Store Connect state, saved preferences,
   and physical iPhone availability. Plan always runs on this computer
   and lists remote targets. On preview and test plans, --target <machine|here>
-  (alias --machine) selects a free, ready Mac for this run. Other choices
-  require a card. The plan itself always runs here.
+  (alias --machine) checks a named Mac. The person's pick wins.
+  Only --ask can open a device picker. A paid run needs consent.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]

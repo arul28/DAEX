@@ -177,7 +177,7 @@ struct TerminalSessionScreen: View {
               )
               .adeReplayMasked()
             }
-            if let hold {
+            if let hold, !controller.hasExited {
               TerminalSignInHold(
                 target: target, need: hold, provider: providerFamilyKey(hold.provider ?? session.resumeMetadata?.provider ?? runtimeLabel),
                 instanceId: session.resumeMetadata?.launch.instanceId ?? session.resumeMetadata?.instanceId
@@ -237,10 +237,12 @@ struct TerminalSessionScreen: View {
         TerminalCliLineage(
           target: target, session: session, parent: parent, kind: kind, actionError: $actionError
         ) { updated in
+          guard cliStatus.parent == parent else { return }
           var next = cliStatus
           next.kind = updated
           liveStatus = next
         }
+        .id(parent)
       }
       SwiftTermSessionView(controller: controller)
         .adeReplayMasked()
@@ -969,7 +971,7 @@ private struct TerminalCliLineage: View {
     defer { changing = false; showingTakeover = false }
     do {
       try target.requireLive()
-      try await target.sync.setWorkSessionReporting(session, reports: reports)
+      try await target.sync.setWorkSessionReporting(session, reports: reports, expectedParent: parent)
       onChange(reports ? .subagent : .peer)
       ADEHaptics.light()
     } catch {

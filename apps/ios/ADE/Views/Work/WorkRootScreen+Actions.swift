@@ -2276,7 +2276,8 @@ func workPrepareAndBuildRootSessionPresentation(
     localSessions: input.localSessions,
     localLanes: input.localLanes,
     roster: input.activeRoster,
-    identitySessionIds: identitySessionIds
+    identitySessionIds: identitySessionIds,
+    chatSummaries: knownChatSummaries
   )
   let remoteMerge = workMergeRemoteMachineRows(
     sessions: input.focusedListed ? activeRosterProjection.sessions : [],
@@ -2355,14 +2356,6 @@ func workPrepareAndBuildRootSessionPresentation(
               let stableStartedAt = nonEmptyTrimmed(rosterChat?.startedAt)
                 ?? nonEmptyTrimmed(knownSummary?.startedAt) {
       session.startedAt = stableStartedAt
-    }
-    // The database has no place for whether a person took a peer over, so the
-    // open project's roster says it, about the same parent.
-    if session.reportingTakenOver == nil, !isWorkRemoteLaneId(session.laneId),
-       let listed = openProjectChatsById[session.id],
-       let parentId = nonEmptyTrimmed(session.orchestrationParentSessionId ?? knownSummary?.orchestrationParentSessionId),
-       parentId == nonEmptyTrimmed(listed.orchestrationParentSessionId) {
-      session.reportingTakenOver = listed.reportingTakenOver
     }
     if session.launchedBySessionId == nil,
        let value = nonEmptyTrimmed(rosterChat?.launchedBySessionId)
@@ -2485,6 +2478,9 @@ func workPrepareAndBuildRootSessionPresentation(
 
   var presentation = buildWorkRootSessionPresentation(
     sessions: sessionsSnapshot,
+    parentOnlySessions: input.focusedListed
+      ? activeRosterProjection.parentOnlySessions.filter { !input.hiddenSessionIds.contains($0.id) }
+      : [],
     optimisticSessions: optimisticSessionsSnapshot,
     chatSummaries: effectiveChatSummaries,
     archivedSessionIds: archivedSessionIdsSnapshot,
@@ -2507,7 +2503,6 @@ func workPrepareAndBuildRootSessionPresentation(
     focusedMachineKey: input.focusedMachineKey,
     sharedChatIds: remoteMerge.sharedChatIds
   )
-  presentation.sharedChatIds = remoteMerge.sharedChatIds
   for chat in input.activeRoster?.chats ?? [] where effectiveChatSummaries[chat.id] == nil {
     presentation.savedModelById[chat.id] = chat.model
   }

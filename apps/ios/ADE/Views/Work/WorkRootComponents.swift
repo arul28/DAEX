@@ -1638,7 +1638,7 @@ struct WorkSessionListRow: View {
             Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
           }
         }
-        if let leadMenu {
+        if isChat, let leadMenu {
           if session.isLead {
             Button {
               leadMenu.onCustomize(session)

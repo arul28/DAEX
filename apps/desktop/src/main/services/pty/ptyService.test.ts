@@ -3919,29 +3919,45 @@ describe("ptyService", () => {
       }
     });
 
+    const cursorTrustScreen = "Cursor Agent\nWorkspace Trust Required\nDo you trust the content of this directory?\n[a] Trust this workspace\n";
+    const cursorLaunch = (command: string) => ({
+      laneId: "lane-1", title: "Cursor CLI", cols: 80, rows: 24, toolType: "cursor-cli" as const,
+      command: "/bin/bash", args: ["-lc", command], startupCommand: command,
+    });
+
+    it.each(["signed-in", "open-anyway"] as const)("retries the refused live prompt in a targetless Cursor CLI after %s", async (action) => {
+      vi.useFakeTimers();
+      try {
+        const { service, mockPty } = createHarness();
+        const { sessionId } = await service.create(cursorLaunch("cursor-agent"));
+        const ready = () => mockPty._emitter.emit("data", "Cursor Agent\r\n→ Add a follow-up\r\n");
+        ready();
+        const send = service.sendToSession({ sessionId, text: "recover cursor" });
+        await vi.advanceTimersByTimeAsync(3000);
+        await send;
+        mockPty._emitter.emit("data", "Not logged in. Run /login first.\r\n");
+        await vi.advanceTimersByTimeAsync(200);
+        const release = service.releaseSignInHold({ sessionId, action });
+        const writes = () => vi.mocked(mockPty.write).mock.calls.filter(([text]) => text.includes("recover cursor"));
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(writes()).toHaveLength(1);
+        ready();
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(await release).toEqual({ released: true });
+        expect(writes()).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("answers Cursor's workspace trust prompt itself and types initialInput only once the composer shows", async () => {
       vi.useFakeTimers();
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Cursor CLI",
-          cols: 80,
-          rows: 24,
-          toolType: "cursor-cli",
-          command: "/bin/bash",
-          args: ["-lc", "cursor-agent --resume chat-1"],
-          startupCommand: "cursor-agent --resume chat-1",
-          initialInput: "print cwd",
-        });
+        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
 
-        mockPty._emitter.emit("data", [
-          "Cursor Agent\n",
-          "Workspace Trust Required\n",
-          "Do you trust the content of this directory?\n",
-          "[a] Trust this workspace\n",
-        ].join(""));
+        mockPty._emitter.emit("data", cursorTrustScreen);
         await vi.advanceTimersByTimeAsync(1_000);
         // DAEX's answer, and nothing of the person's message, goes into the dialog.
         expect(vi.mocked(mockPty.write).mock.calls).toEqual([["a"]]);
@@ -4197,24 +4213,9 @@ describe("ptyService", () => {
       try {
         const { service, mockPty, logger, sessionService } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Cursor CLI",
-          cols: 80,
-          rows: 24,
-          toolType: "cursor-cli",
-          command: "/bin/bash",
-          args: ["-lc", "cursor-agent --resume chat-1"],
-          startupCommand: "cursor-agent --resume chat-1",
-          initialInput: "print cwd",
-        });
+        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
 
-        mockPty._emitter.emit("data", [
-          "Cursor Agent\n",
-          "Workspace Trust Required\n",
-          "Do you trust the content of this directory?\n",
-          "[a] Trust this workspace\n",
-        ].join(""));
+        mockPty._emitter.emit("data", cursorTrustScreen);
         // A launch waits up to AGENT_CLI_LAUNCH_READY_TIMEOUT_MS for the first prompt.
         await vi.advanceTimersByTimeAsync(180_500);
 
@@ -4251,17 +4252,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty, logger } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Cursor CLI",
-          cols: 80,
-          rows: 24,
-          toolType: "cursor-cli",
-          command: "/bin/bash",
-          args: ["-lc", "cursor-agent --resume chat-1"],
-          startupCommand: "cursor-agent --resume chat-1",
-          initialInput: "print cwd",
-        });
+        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
 
         mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n");
         await vi.advanceTimersByTimeAsync(180_500);
@@ -6284,12 +6275,7 @@ describe("ptyService", () => {
           (error: Error) => ({ result: null, error }),
         );
         await Promise.resolve();
-        mockPty._emitter.emit("data", [
-          "Cursor Agent\n",
-          "Workspace Trust Required\n",
-          "Do you trust the content of this directory?\n",
-          "[a] Trust this workspace\n",
-        ].join(""));
+        mockPty._emitter.emit("data", cursorTrustScreen);
 
         await vi.advanceTimersByTimeAsync(20_500);
         await expect(pending).resolves.toEqual(expect.objectContaining({

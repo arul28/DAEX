@@ -988,7 +988,16 @@ enum WorkToolActivitySheetSelection: Identifiable, Equatable {
   }
 }
 
-func workTurnToolActivityIndex(from entries: [WorkTimelineEntry]) -> WorkTurnToolActivityIndex {
+func workTurnToolActivityIndex(
+  from entries: [WorkTimelineEntry], leadTurns: WorkLeadTurns? = nil
+) -> WorkTurnToolActivityIndex {
+  // A check cut off before done has no end sheet. Never carry its steps
+  // into the next live check or the next completed turn.
+  func hasActivityDestination(_ entry: WorkTimelineEntry) -> Bool {
+    guard let leadTurns, let id = normalizedWorkTurnId(entry.turnId) else { return true }
+    return id == leadTurns.liveCandidate || leadTurns.ended.contains(id)
+  }
+
   var completed: [String: WorkToolGroupModel] = [:]
   var completedFiles: [String: WorkChangedFilesGroupModel] = [:]
   var claimedInlineGroupIds = Set<String>()
@@ -1050,9 +1059,11 @@ func workTurnToolActivityIndex(from entries: [WorkTimelineEntry]) -> WorkTurnToo
       }
       currentUserTurnId = normalizedTurnId
     case .toolGroup(let group):
+      guard hasActivityDestination(entry) else { continue }
       pendingMembers.append(contentsOf: group.members)
       pendingGroupIds.append(entry.id)
     case .changedFiles(let group):
+      guard hasActivityDestination(entry) else { continue }
       pendingFiles.append(contentsOf: group.files)
       pendingGroupIds.append(entry.id)
     case .turnEndMarker(let marker):

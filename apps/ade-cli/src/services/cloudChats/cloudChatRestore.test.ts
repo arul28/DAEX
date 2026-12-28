@@ -338,7 +338,7 @@ describe("a queued message for a chat that is not here", () => {
   });
 });
 
-it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "ended", "fatal"])(
+it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "settled", "ended", "fatal"])(
   "drains sleeping CLI prompts in sequence with individual claims and reports (%s)", async (scenario) => {
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-batch-"));
     const rows = [3, 1, 2].map((seq) => ({
@@ -347,6 +347,7 @@ it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "ended", 
     const claims = new Map<string, string>();
     const reports: string[] = [];
     const typed: string[] = [];
+    let settle: ((submitted: boolean) => void) | undefined;
     let first = true;
     const api = {
       computerMessages: async () => rows.filter((row) => ["queued", "sending"].includes(row.state)),
@@ -374,8 +375,12 @@ it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "ended", 
       locateChat: async () => ({ projectId: "project", rootPath: adeHome }),
       sessionKind: async () => "cli", chatProvider: async () => "claude",
       waitForChatIdle: async () => true, sendChatMessage: async () => { throw new Error("unexpected chat"); },
-      typeIntoCli: async (_, __, { text }) => {
+      typeIntoCli: async (_, __, { text, onSignInSettled }) => {
         typed.push(text);
+        if (scenario === "settled" && first) {
+          settle = onSignInSettled;
+          return "held_for_sign_in";
+        }
         if (scenario === "fatal") throw new Error("CLI unavailable");
         if ((scenario === "deferred" || scenario === "held_for_sign_in") && first) return scenario;
         return scenario === "ended" ? "ended" : "delivered";
@@ -385,7 +390,7 @@ it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "ended", 
       vi.useFakeTimers();
       const queue = start();
       const restart = scenario === "held_for_sign_in";
-      const retry = scenario === "timeout" || scenario === "deferred" || restart;
+      const retry = scenario === "timeout" || scenario === "deferred" || restart || scenario === "settled";
       expect((await queue.drain("wake")).done).toBe(!retry);
       if (restart) {
         expect(reports).toEqual([]);
@@ -393,6 +398,11 @@ it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "ended", 
         vi.clearAllTimers();
       }
       first = false;
+      if (scenario === "settled") {
+        settle!(true);
+        // The whole batch must be durable before the next async list returns.
+        expect(JSON.parse(fs.readFileSync(path.join(adeHome, "cloud/chat-messages.json"), "utf8")).sent).toEqual(["1", "2", "3"]);
+      }
       if (retry) expect((await (restart ? start() : queue).drain("next")).done).toBe(true);
       const all = "1\n\n2\n\n3";
       expect(typed).toEqual(scenario === "cancel" ? ["1\n\n3"] : scenario === "timeout" ? ["1", "2\n\n3"]

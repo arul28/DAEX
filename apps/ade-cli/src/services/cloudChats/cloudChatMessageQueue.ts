@@ -32,6 +32,8 @@ import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClie
 import {
   CHAT_QUEUE_JOURNAL_KEY,
   cliBatchId,
+  cliSignInReceipt,
+  withDrainingJournal,
   deliverInOrder,
   readMessageJournal,
   writeMessageJournal,
@@ -100,7 +102,7 @@ export type CloudChatQueueDeps = {
   /** `cli`: a tracked agent CLI, including one that needs resuming. */
   sessionKind?: (projectId: string, sessionId: string) => Promise<"chat" | "cli">;
   /** Types the text at the CLI's prompt (`typeIntoAgentCliWhenFree` with `holdUntilFree`). */
-  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: () => void }) => Promise<import("../../../../desktop/src/shared/types/sessions").AgentCliTypeOutcome>;
+  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: (submitted: boolean) => void }) => Promise<import("../../../../desktop/src/shared/types/sessions").AgentCliTypeOutcome>;
   /** The provider sign-in wait (`cloudLaunchSignInWait.ts`); left out, nothing waits. */
   signIn?: SignInWaitDeps;
   /**
@@ -456,7 +458,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
             const outcome = await deps.typeIntoCli(where.projectId, chatId, {
               text: parts.join("\n\n"),
               clientMessageId: cliBatchId(batch, message.clientSendId || message.messageId),
-              onSignInSettled: () => { void requestDrain("cli_sign_in"); },
+              onSignInSettled: cliSignInReceipt(journalFile, journal, batch, logger, () => { void requestDrain("cli_sign_in"); }),
             });
             if (outcome === "ended") throw new Error(CLI_ENDED_SENTENCE);
             // No durable receipt yet. Keep this claim and batch together for the next drain.
@@ -500,7 +502,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         if (!finished) done = false;
       }
     };
-    await Promise.all(Array.from({ length: Math.min(CHAT_PARALLEL, chats.length) }, worker));
+    await withDrainingJournal(journalFile, journal, () =>
+      Promise.all(Array.from({ length: Math.min(CHAT_PARALLEL, chats.length) }, worker)));
     logger.info("cloud.chat_queue_drained", { reason, listed: messages.length, done });
     return { listed: messages.length, done };
   };

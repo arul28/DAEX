@@ -25151,15 +25151,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// A CLI has lineage but no managed chat. The dedicated command returns
   /// its lineage projection, whereas chat.updateSession returns a terminal row.
-  func setWorkSessionReporting(_ session: TerminalSessionSummary, reports: Bool) async throws {
+  func setWorkSessionReporting(_ session: TerminalSessionSummary, reports: Bool, expectedParent: String? = nil) async throws {
     let kind = reports ? "subagent" : "peer"
     guard terminalIsAgentCli(session) else {
       _ = try await updateChatSession(sessionId: session.id, spawnKind: kind)
       return
     }
+    guard let parent = expectedParent ?? workOrchestrationParentId(session, summary: nil) else {
+      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Refresh this session before changing reporting."])
+    }
     let scope = chatCommandScope(for: session.id)
     let result = try await sendCommand(
-      action: "chat.setSpawnKind", args: ["sessionId": session.id, "spawnKind": kind],
+      action: "chat.setSpawnKind", args: ["sessionId": session.id, "spawnKind": kind, "expectedParentSessionId": parent],
       targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath, queueWhenOffline: false
     )
     try throwIfCommandRefused(result, fallback: "Couldn’t change reporting for this session.")
@@ -37867,7 +37870,7 @@ extension SyncService {
     guard !wanted.isEmpty, await canSendLiveRequestsAfterResuming(actsInOpenProject: false),
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true]),
           page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }

@@ -77,7 +77,7 @@ export function applePlanHelpText(): string {
     "  --change          With --ask: the person wants to change a remembered choice, so show the card again",
     '  --why "<text>"    What you need it for, in a few plain words. The person reads it on the card',
     "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
-    "                    The person's pick wins over it. Without one, another computer or credits ask first.",
+    "                    The person's pick wins. Only --ask can open a device picker.",
     "  --scheme <name>, --configuration <name>",
     "                    ship: what to archive, when it is not the default scheme with Release.",
     "                    The card names it and the release command carries it",
@@ -310,7 +310,7 @@ export function parseApplePlanArgs(
   }
   return {
     intent: intent ?? "preview",
-    ask: ask || Boolean(targetPreference),
+    ask,
     ...(targetPreference ? { targetPreference } : {}),
     ...(scheme ? { scheme } : {}),
     ...(configuration ? { configuration } : {}),

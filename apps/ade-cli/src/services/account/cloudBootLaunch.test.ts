@@ -151,7 +151,7 @@ describe("runCloudBootLaunch: a machine launch", () => {
   it("reports an owed CLI batch after sign-in outlasts the boot retries", async () => {
     const owed = { sessionId: "cli", kind: "cli" };
     fs.writeFileSync(stateFile, JSON.stringify({ launchId: LAUNCH, phase: "ended", projectId: "p", messagesOwed: owed }));
-    let settled: (() => void) | undefined;
+    let settled: ((submitted: boolean) => void) | undefined;
     const delivered: [string, string][] = [];
     let ready = false;
     await boot({
@@ -161,14 +161,15 @@ describe("runCloudBootLaunch: a machine launch", () => {
         reportLaunchMessage: async (_: string, id: string, update: { state: string }) => delivered.push([id, update.state]),
       }) as unknown as CloudApiClient,
       typeIntoCli: async (_, __, message) => {
+        expect(ready).toBe(false);
         settled ??= message.onSignInSettled;
-        return ready ? "delivered" : "held_for_sign_in";
+        return "held_for_sign_in";
       },
     });
     expect(delivered).toEqual([]);
     expect(JSON.parse(fs.readFileSync(stateFile, "utf8")).messagesOwed).toEqual(owed);
     ready = true;
-    await settled!();
+    await settled!(true);
     expect(delivered).toEqual([["two", "delivered"]]);
     expect(JSON.parse(fs.readFileSync(stateFile, "utf8")).messagesOwed).toBeUndefined();
   });

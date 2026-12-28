@@ -27,7 +27,7 @@ const ROUTED_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "
 
 const routedAskedAt = new Map<string, number>();
 const routedNextAt = new Map<string, number>();
-const routedNotCloud = new Map<string, number>();
+const routedNotCloud = new Map<string, { tries: number; turnId?: string }>();
 const routedOwedSince = new Map<string, number>();
 
 registerAccountOwnedCache("sponsored: routed slot state", () => {
@@ -61,6 +61,7 @@ export function SponsoredRoutedSlot({ cliTurn, instanceId, sessionId, events, tu
   test: boolean;
 }) {
   const cli = cliTurn !== undefined;
+  const cliTurnId = cliTurn?.turnId;
   const visible = useDocumentVisible() && paneVisible;
   const outlets = useContext(SponsoredOutletsContext);
   const dock = useSponsoredOutlet(outlets, "dock", null);
@@ -77,6 +78,11 @@ export function SponsoredRoutedSlot({ cliTurn, instanceId, sessionId, events, tu
     if (!visible || !dock) return;
     const askAd = window.ade?.cloud?.sponsoredAd;
     if (!askAd) return;
+    const previous = routedNotCloud.get(sessionId);
+    if (cliTurnId && previous && previous.turnId !== cliTurnId) {
+      routedNotCloud.delete(sessionId);
+      routedNextAt.delete(sessionId);
+    }
     const askRouted = askAd;
     let live = true;
     let timer: number | null = null;
@@ -140,8 +146,8 @@ export function SponsoredRoutedSlot({ cliTurn, instanceId, sessionId, events, tu
             : null;
           if (got) setCard(got);
           routedOwedSince.delete(sessionId);
-          const tries = answer.reason === "not_cloud" ? (routedNotCloud.get(sessionId) ?? 0) + 1 : 0;
-          if (tries > 0) routedNotCloud.set(sessionId, tries);
+          const tries = answer.reason === "not_cloud" ? (routedNotCloud.get(sessionId)?.tries ?? 0) + 1 : 0;
+          if (tries > 0) routedNotCloud.set(sessionId, { tries, turnId: cliTurnId });
           else routedNotCloud.delete(sessionId);
           evictOldest(routedNotCloud, CACHE_LIMIT);
           const soonAgain = retryRoutedNotCloud(tries, askRef.current.events, askRef.current.cliTurn, Date.now());
@@ -161,7 +167,7 @@ export function SponsoredRoutedSlot({ cliTurn, instanceId, sessionId, events, tu
       if (timer != null) window.clearTimeout(timer);
       cancelInput?.();
     };
-  }, [cli, visible, dock, finishedId, sessionId, instanceId, activeMs, slotId]);
+  }, [cli, cliTurnId, visible, dock, finishedId, sessionId, instanceId, activeMs, slotId]);
 
   const receivedAt = card?.receivedAt ?? null;
   useEffect(() => {

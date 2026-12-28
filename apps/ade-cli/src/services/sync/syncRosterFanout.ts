@@ -6,6 +6,7 @@ import type {
   AgentChatEventEnvelope,
   SyncRosterChat,
   SyncRosterChatsPayload,
+  SyncRosterChatsRequestPayload,
   SyncRosterDeltaPayload,
   SyncRosterProject,
   SyncRosterProjectPatch,
@@ -101,6 +102,30 @@ export const ROSTER_PRIORITY_REST_DELAY_MS = 3_000;
 /** A page request reuses a roster built this recently. */
 export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
 
+/** A chat can point to itself or a deleted row in the shell attachment
+ * column. Follow every surviving link once, even on a cycle. */
+function includeRosterAncestors(
+  ids: Set<string>, byId: ReadonlyMap<string, SyncRosterChat>, alreadySent?: ReadonlySet<string>,
+  maxParents = Infinity,
+): SyncRosterChat[] {
+  const parents: SyncRosterChat[] = [];
+  // Set iteration visits newly inserted ancestors too.
+  for (const id of ids) {
+    const chat = byId.get(id);
+    if (!chat) continue;
+    for (const link of [chat.chatSessionId, chat.orchestrationParentSessionId, chat.launchedBySessionId]) {
+      const parentId = link?.trim();
+      if (!parentId || ids.has(parentId) || alreadySent?.has(parentId)) continue;
+      const parent = byId.get(parentId);
+      if (!parent) continue;
+      ids.add(parentId);
+      parents.push(parent);
+      if (parents.length >= maxParents) return parents;
+    }
+  }
+  return parents;
+}
+
 /**
  * A project as a partial first snapshot (and a paged roster) carries it: every
  * chat a client shows in a column other than Done (running, waiting for input,
@@ -152,20 +177,7 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
     if (isQuietNestedSubagent(chat)) continue;
     keep.add(chat.id);
   }
-  for (const id of [...keep]) {
-    let parentId = byId.get(id)?.chatSessionId
-      ?? byId.get(id)?.orchestrationParentSessionId
-      ?? byId.get(id)?.launchedBySessionId
-      ?? null;
-    // Each step adds a row, so a cycle ends too.
-    while (parentId && byId.has(parentId) && !keep.has(parentId)) {
-      keep.add(parentId);
-      parentId = byId.get(parentId)?.chatSessionId
-        ?? byId.get(parentId)?.orchestrationParentSessionId
-        ?? byId.get(parentId)?.launchedBySessionId
-        ?? null;
-    }
-  }
+  includeRosterAncestors(keep, byId);
   return { ...project, chats: project.chats.filter((chat) => keep.has(chat.id)) };
 }
 
@@ -196,12 +208,12 @@ function compareChatRecency(
 /**
  * One `roster_chats_request` answer from a built roster: the chats the head
  * rows leave out, most recent first, after `before`; or the chats named by
- * `ids`. A page also carries the parents of its rows that are not head rows,
- * so a subagent does not show without its parent.
+ * `ids`. Cursor pages include parents outside the head rows. Exact lookups
+ * only expand parents on request and have a separate cap for those extras.
  */
 export function rosterChatsPage(
   projects: SyncRosterProject[],
-  request: { projectId?: unknown; before?: unknown; ids?: unknown; limit?: unknown } | null | undefined,
+  request: Partial<Record<keyof SyncRosterChatsRequestPayload, unknown>> | null | undefined,
 ): SyncRosterChatsPayload {
   const projectId = typeof request?.projectId === "string" ? request.projectId.trim() : "";
   const project = projectId ? projects.find((entry) => entry.projectId === projectId) : undefined;
@@ -214,7 +226,11 @@ export function rosterChatsPage(
         .slice(0, SYNC_ROSTER_CHAT_PAGE_MAX)
         .map((id) => id.trim()),
     );
-    return { projectId, chats: project.chats.filter((chat) => wanted.has(chat.id)), hasMore: false, total };
+    const chats = project.chats.filter((chat) => wanted.has(chat.id));
+    if (request.includeAncestors !== true) return { projectId, chats, hasMore: false, total };
+    const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
+    const parents = includeRosterAncestors(wanted, byId, undefined, SYNC_ROSTER_CHAT_PAGE_MAX);
+    return { projectId, chats: [...chats, ...parents], hasMore: false, total };
   }
   const limitValue = typeof request?.limit === "number" && Number.isFinite(request.limit) ? Math.floor(request.limit) : SYNC_ROSTER_CHAT_PAGE_DEFAULT;
   const limit = Math.min(SYNC_ROSTER_CHAT_PAGE_MAX, Math.max(1, limitValue));
@@ -235,17 +251,7 @@ export function rosterChatsPage(
   const page = rest.slice(start, start + limit);
   const pageIds = new Set(page.map((chat) => chat.id));
   const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
-  const parents: SyncRosterChat[] = [];
-  for (const chat of page) {
-    let parentId = chat.chatSessionId ?? chat.orchestrationParentSessionId ?? null;
-    while (parentId && !headIds.has(parentId) && !pageIds.has(parentId)) {
-      const parent = byId.get(parentId);
-      if (!parent) break;
-      parents.push(parent);
-      pageIds.add(parentId);
-      parentId = parent.chatSessionId ?? parent.orchestrationParentSessionId ?? null;
-    }
-  }
+  const parents = includeRosterAncestors(pageIds, byId, headIds);
   const hasMore = start + limit < rest.length;
   const last = page.at(-1);
   return {

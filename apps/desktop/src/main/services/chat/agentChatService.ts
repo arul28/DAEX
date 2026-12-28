@@ -68504,7 +68504,7 @@ export function createAgentChatService(args: {
     reportingTakenOver: row.reportingTakenOver,
   });
 
-  const setSpawnKind = ({ sessionId, spawnKind, actingAgentSessionId }: AgentChatSetSpawnKindArgs): AgentChatSession => {
+  const setSpawnKind = ({ sessionId, spawnKind, actingAgentSessionId, expectedParentSessionId }: AgentChatSetSpawnKindArgs): AgentChatSession => {
     if (spawnKind !== "subagent" && spawnKind !== "peer") {
       throw new Error(`Spawn type must be "subagent" (reports back) or "peer" (does not report back).`);
     }
@@ -68518,6 +68518,9 @@ export function createAgentChatService(args: {
     const actor = actingAgentSessionId?.trim();
     const cli = agentCliActions.target(sessionId, "change reporting for");
     const session = cli ? cliLineageSession(cli) : ensureManagedSession(sessionId).session;
+    if (expectedParentSessionId !== undefined && expectedParentSessionId !== session.orchestrationParentSessionId?.trim()) {
+      throw new Error("This session’s parent changed. Check the new parent before changing reporting.");
+    }
     if (actor) {
       if (actor !== session.orchestrationParentSessionId?.trim()) {
         throw new Error("This chat no longer reports to you, so you can't change whether it reports back.");

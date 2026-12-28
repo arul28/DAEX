@@ -608,6 +608,12 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
     the controls (`applyPickedChatSettings`).
   - **Older server:** the answer has no `controlsKept: true`, so the client
     takes the message back (`tookBackForDroppedControls`) and sends directly.
+- Before rolling a file-joined Cloud computer back to an older image, finish
+  any pending sign-in and verify that `messagesOwed` is absent from
+  `$ADE_HOME/cloud/boot-launch.json`. Keep the current image running until
+  the queued messages have drained. An older runtime can remove
+  `cloud/launch-join-taken.json` once the launch ends, leaving the next
+  boot unable to find the owed messages from the journal alone.
 - Deploy order: the account server first, then images. An older server or
   image only makes these sends go direct.
 - `DELETE` takes a queued message back (409 `message_taken` once claimed). An
