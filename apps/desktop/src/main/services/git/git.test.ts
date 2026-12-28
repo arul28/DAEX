@@ -630,3 +630,113 @@ describe("describeUnsavedWorktreeWork", () => {
     expect(await describeUnsavedWorktreeWork(lane)).toBeNull();
   });
 });
+
+describe("runGit off-thread spawn contracts", () => {
+  async function withSpawnDisabled<T>(disabled: boolean, run: () => Promise<T>): Promise<T> {
+    const previous = process.env.ADE_DISABLE_OFF_THREAD_SPAWN;
+    if (disabled) process.env.ADE_DISABLE_OFF_THREAD_SPAWN = "1";
+    else delete process.env.ADE_DISABLE_OFF_THREAD_SPAWN;
+    try {
+      return await run();
+    } finally {
+      if (previous === undefined) delete process.env.ADE_DISABLE_OFF_THREAD_SPAWN;
+      else process.env.ADE_DISABLE_OFF_THREAD_SPAWN = previous;
+    }
+  }
+
+  it("keeps stdin, raw binary stdout, and output limits equivalent with off-thread spawning on or off", async () => {
+    const repo = initRepo("ade-git-spawn-parity-");
+    try {
+      const input = `${"0123456789abcdef".repeat(8_192)}\n`;
+      const blob = Buffer.alloc(150_000);
+      for (let index = 0; index < blob.length; index += 1) blob[index] = (index * 31 + 7) & 0xff;
+      const hash = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, input: blob, encoding: "utf8" });
+      expect(hash.status).toBe(0);
+      const blobSha = (hash.stdout ?? "").trim();
+      const expectedTextSha = (spawnSync("git", ["hash-object", "--stdin"], { cwd: repo, input, encoding: "utf8" }).stdout ?? "").trim();
+
+      const runBothPaths = async () => {
+        const stdin = await runGit(["hash-object", "--stdin"], { cwd: repo, timeoutMs: 20_000, stdin: input });
+        const raw = await runGit(["cat-file", "blob", blobSha], { cwd: repo, timeoutMs: 20_000, rawStdout: true });
+        const capped = await runGit(["cat-file", "blob", blobSha], { cwd: repo, timeoutMs: 20_000, rawStdout: true, maxOutputBytes: 4_096 });
+        return { stdin, raw, capped };
+      };
+      const offThread = await withSpawnDisabled(false, runBothPaths);
+      const direct = await withSpawnDisabled(true, runBothPaths);
+
+      expect(offThread.stdin).toEqual(direct.stdin);
+      expect(offThread.stdin.exitCode).toBe(0);
+      expect(offThread.stdin.stdout.trim()).toBe(expectedTextSha);
+      expect(direct.raw.stdoutBuffer?.equals(blob)).toBe(true);
+      expect(offThread.raw.exitCode).toBe(0);
+      expect(offThread.raw.stdoutTruncated).toBe(false);
+      expect(offThread.raw.stdoutBuffer?.equals(blob)).toBe(true);
+      expect(offThread.capped).toEqual(direct.capped);
+      expect(offThread.capped.stdoutBuffer?.equals(blob.subarray(0, 4_096))).toBe(true);
+      expect(offThread.capped.stdoutTruncated).toBe(true);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("never starts a cancelled write before dispatch or at onStart", async () => {
+    const repo = initRepo("ade-git-spawn-cancel-write-");
+    try {
+      const content = "cancelled object content\n";
+      const blobSha = (spawnSync("git", ["hash-object", "--stdin"], { cwd: repo, input: content, encoding: "utf8" }).stdout ?? "").trim();
+      const controller = new AbortController();
+      const queued = runGit(["hash-object", "-w", "--stdin"], {
+        cwd: repo,
+        timeoutMs: 15_000,
+        stdin: content,
+        signal: controller.signal,
+      });
+      controller.abort();
+      expect(await queued).toMatchObject({ exitCode: 130, stdout: "", cancelled: true });
+      expect(spawnSync("git", ["cat-file", "-e", blobSha], { cwd: repo }).status).not.toBe(0);
+
+      const headBefore = git(repo, ["rev-parse", "HEAD"]);
+      fs.writeFileSync(path.join(repo, "README.md"), "changed\n", "utf8");
+      const startAbort = new AbortController();
+      const commit = await runGit(["commit", "-am", "must not run"], {
+        cwd: repo,
+        timeoutMs: 15_000,
+        signal: startAbort.signal,
+        onStart: () => startAbort.abort(),
+      });
+      expect(commit).toMatchObject({ exitCode: 130, stdout: "", cancelled: true });
+      expect(git(repo, ["rev-parse", "HEAD"])).toBe(headBefore);
+      expect(git(repo, ["status", "--porcelain"])).toContain("README.md");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform === "linux")("cancels an in-flight git tree and reports it cancelled", async () => {
+    const repo = initRepo("ade-git-spawn-abort-");
+    const worktrees = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-spawn-abort-wt-"));
+    try {
+      git(repo, ["branch", "side"]);
+      const hook = path.join(repo, ".git", "hooks", "post-checkout");
+      fs.writeFileSync(
+        hook,
+        "#!/usr/bin/env node\nprocess.stderr.write('hook-ready\\n');\nsetTimeout(() => process.exit(1), 12000);\n",
+        { mode: 0o755 },
+      );
+      const controller = new AbortController();
+      const pending = runGit(["worktree", "add", path.join(worktrees, "cancelled"), "side"], {
+        cwd: repo,
+        timeoutMs: 10_000,
+        signal: controller.signal,
+        onStderrLine: (line) => {
+          if (!line.includes("hook-ready")) return;
+          controller.abort();
+        },
+      });
+      await expect(pending).resolves.toMatchObject({ exitCode: 130, cancelled: true });
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(worktrees, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
