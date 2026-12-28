@@ -48,6 +48,15 @@ export class DemoRecordingUnusableError extends Error {}
 
 type DemoFailureStage = "missing_engine" | "analyze" | "render";
 
+// Proof can leave this machine. Keep the engine's diagnostics in local logs.
+function demoFailureReason(stage: DemoFailureStage): string {
+  switch (stage) {
+    case "missing_engine": return "no demo engine was available";
+    case "analyze": return "the recording could not be read for demo editing";
+    case "render": return "the demo video could not be rendered";
+  }
+}
+
 /** The caller can retain the original locally. Only the sanitized reason belongs in proof. */
 export class DemoRawOversizeError extends Error {
   readonly fallbackReason: string;
@@ -59,10 +68,7 @@ export class DemoRawOversizeError extends Error {
     super(`The demo video could not be made (${reason}), and the recording is over ${limitMb} MB as it was recorded.`);
     this.bytes = bytes;
     this.durationSeconds = durationSeconds;
-    const failure = stage === "missing_engine" ? "no demo engine was available"
-      : stage === "analyze" ? "the recording could not be read for demo editing"
-        : "the demo video could not be rendered";
-    this.fallbackReason = `${failure} and the raw recording exceeds ${limitMb} MB`;
+    this.fallbackReason = `${demoFailureReason(stage)} and the raw recording exceeds ${limitMb} MB`;
   }
 }
 
@@ -249,7 +255,7 @@ export async function produceDemoVideo(args: {
         cutSeconds: 0,
         spedUpSourceSeconds: 0,
         steps: [],
-        fallbackReason: reason,
+        fallbackReason: demoFailureReason(stage),
       },
     };
   };
@@ -316,7 +322,7 @@ export async function produceDemoVideo(args: {
         removeQuietly(rawPath);
         const metadata = demoMetadataFor({ plan, analysis, track: args.track, plain: attempt.plain, engine: engine.id });
         if (attempt.plain && !args.plain && lastError) {
-          metadata.fallbackReason = `the demo could not be made (${errorText(lastError)}), so this is the plain recording`;
+          metadata.fallbackReason = "the demo could not be made, so this is the plain recording";
         }
         logger.info("demo_video.produced", {
           engine: engine.id,
@@ -376,5 +382,7 @@ export async function produceDemoVideo(args: {
       fingerprint: ["demo_video", "all_engines_failed", process.platform, engineIds, failedStage],
     });
   }
-  return await fileRawAsIs(lastReason, lastAnalysis, failedStage);
+  // Report the last attempt above. For proof, any successful analysis means
+  // we reached rendering, even if a later engine could not read the file.
+  return await fileRawAsIs(lastReason, lastAnalysis, lastAnalysis !== null ? "render" : "analyze");
 }
