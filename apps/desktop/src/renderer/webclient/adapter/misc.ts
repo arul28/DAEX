@@ -80,9 +80,8 @@ import { createProviderAccountsNamespace } from "./providerAccounts";
 import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
-import { isMachineScopePin } from "../../../shared/machineScope";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
-import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
+import { assertWebMachinePinRoutable, assertWebRuntimePinRoutable, guardPinnedMembers, resolveWebPinScope, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
 import type { ExportHistoryArgs, ExportHistoryResult, ListOperationsArgs, OperationRecord } from "../../../shared/types/git";
 import { buildHistoryExport } from "../../../shared/historyExport";
 import { triggerBrowserDownload } from "../../lib/transcriptExport";
@@ -667,7 +666,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // answered it, so a pin naming another machine cannot be served from this
     // adapter's single connection.
     getStatus: async (args?: unknown, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.getStatus", pin, infra);
+      const scope = resolveWebPinScope("ai.getStatus", pin, infra);
       // The host reads only these two flags. `undefined`, `{}` and the
       // all-false form are one request, so the readers that start together
       // (the AI cache, Cloud agents, the model options) share one answer of
@@ -677,7 +676,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       const force = record.force === true;
       const refreshOpenCodeInventory = record.refreshOpenCodeInventory === true;
       return await commands.call(
-        isMachineScopePin(pin) ? "ai.getMachineStatus" : "ai.getStatus",
+        scope === "machine" ? "ai.getMachineStatus" : "ai.getStatus",
         {
           ...(force ? { force: true } : {}),
           ...(refreshOpenCodeInventory ? { refreshOpenCodeInventory: true } : {}),
@@ -725,20 +724,19 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     // pinned tool status and its Download/Retry go there. Offline there is
     // nothing to report, so the card shows no download line.
     pinnedToolStatus: async (args: { provider: string; open?: boolean }, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.pinnedToolStatus", pin, infra);
+      resolveWebPinScope("ai.pinnedToolStatus", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolStatus", args, null);
     },
     // A provider page's Initial context window, built by the connected brain
     // on its own machine. There is no "Show in Finder" here: the files are on
     // that machine, not in this browser.
     getProviderContextInventory: async (args: GetProviderContextInventoryArgs, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.getProviderContextInventory", pin, infra);
       // A machine-only binding has no project folder to inventory.
-      if (isMachineScopePin(pin)) return null;
+      if (resolveWebPinScope("ai.getProviderContextInventory", pin, infra) === "machine") return null;
       return await call<ProviderContextInventory | null>("ai.getProviderContextInventory", args, null);
     },
     pinnedToolDownload: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      assertWebRuntimePinRoutable("ai.pinnedToolDownload", pin, infra);
+      resolveWebPinScope("ai.pinnedToolDownload", pin, infra);
       return await call<PinnedProviderToolStatus | null>("ai.pinnedToolDownload", args, null, false);
     },
     // Antigravity sign-in runs on the connected brain's machine; the web

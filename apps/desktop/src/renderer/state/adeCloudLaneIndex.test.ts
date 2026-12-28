@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import { ADE_CLOUD_MACHINE_ID } from "../../shared/adeCloudMachine";
+import type { ComputerRead, SignInComputer } from "../components/settings/providers/computers/computerSignInsModel";
 
 const LANES_KEY = "ade.cloudLaneComputers.v1";
 const COMPUTERS_KEY = "ade.cloudComputerIds.v1";
@@ -160,6 +161,35 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     } finally {
       replaceCloudConnectionTargets([]);
     }
+  });
+
+  it.each(["relay", "mk-new"])("holds a plain Claude link to %s until the selected computer identifies itself", async (id) => {
+    const page = await openWindow();
+    const { settingsRouteFor } = await import("../components/settings/settingsManifest");
+    const { providerComputerRoute } = await import("../components/settings/providers/providerPageModel");
+    const link = new URL(settingsRouteFor("agents.provider.claude", id), "https://example.test");
+    const target: SignInComputer = {
+      id: "relay", machineKey: "mk-new", name: "New computer", kind: "own", online: true, lastSeenAt: null, platform: "unknown",
+    };
+    const listed = [target, { ...target, id: "other", machineKey: "mk-other" }];
+    const reads = new Map<string, ComputerRead>(listed.map(({ id }) => [id, { state: "loading" }]));
+    const route = () => providerComputerRoute(link.searchParams.get("on"), "other", listed, reads);
+    const identify = (cloudComputer: boolean) => reads.set(target.id, {
+      state: "ok", instances: [],
+      status: {
+        thisComputer: { capture: "on", reason: null, message: null, label: null, lastPassAt: null, cloudComputer },
+        cloud: { enabled: true, inUse: {} }, providers: [], signIns: [], applied: null,
+      },
+    });
+
+    expect(page.laneNames()).toEqual([]);
+    expect(route()).toMatchObject({ view: "checking", picked: target, fallback: null });
+    identify(true);
+    expect(route()).toMatchObject({ view: "cloud", picked: null, fallback: "cloud", computers: [listed[1]] });
+
+    // An own computer is ready as soon as it answers, even while another is pending.
+    identify(false);
+    expect(route()).toMatchObject({ view: "machine", picked: target });
   });
 
   it.each([

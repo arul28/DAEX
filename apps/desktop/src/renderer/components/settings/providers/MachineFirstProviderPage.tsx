@@ -2,7 +2,6 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { CaretDown, Desktop } from "@phosphor-icons/react";
 import { useSearchParams } from "react-router-dom";
 import { BRAND } from "../../../../shared/brand";
-import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
 import type { UsageSnapshot } from "../../../../shared/types";
 import { providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isClaudePassAccountId } from "../../../../shared/types/providerLogins";
@@ -17,7 +16,7 @@ import { ProviderAccountsView, useMachineAccounts } from "./accounts/ProviderAcc
 import { accountSignedOut } from "./accounts/accountPresentation";
 import { subscribeProviderAccounts } from "./accounts/useProviderInstances";
 import { ComputerFace, ComputerMenuItem } from "./computers/ComputerMenus";
-import { computerLabel, computerRow, ownComputersOf, type SignInComputer } from "./computers/computerSignInsModel";
+import { computerLabel, computerRow, type SignInComputer } from "./computers/computerSignInsModel";
 import { useComputerSignIns, type ComputerSignIns } from "./computers/useComputerSignIns";
 import { CloudComputerList, useProviderCloudLanes } from "./cloud/CloudComputerList";
 import { providerDescriptor } from "./descriptors";
@@ -25,6 +24,7 @@ import { useAddAccountLink, useFocusAccountLink, useReplaceSearch, type Provider
 import { ProviderDetailsBody } from "./ProviderDetails";
 import { ProviderLogo3d } from "./ProviderHero";
 import { providerBrand, providerThemeVars } from "./providerBrand";
+import { providerComputerRoute } from "./providerPageModel";
 import { useHasActiveSignIn } from "./signInTransport";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
 import "./machineFirst.css";
@@ -114,40 +114,23 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
   const epoch = useAccountOwnedDropEpoch();
   const { machines } = useSettingsMachines();
   const signIns = useComputerSignIns({ accounts: true });
-  const computers = useMemo(() => {
-    // A just-connected cloud target may answer before the machine index catches up.
-    const own = ownComputersOf(signIns.computers).filter((computer) => {
-      const read = signIns.reads.get(computer.id);
-      return read?.state !== "ok" || !read.status.thisComputer.cloudComputer;
-    });
-    return own.sort((a, b) => Number(b.kind === "this") - Number(a.kind === "this") || a.name.localeCompare(b.name));
-  }, [signIns.computers, signIns.reads]);
   const [params] = useSearchParams();
   const replaceSearch = useReplaceSearch();
-  const raw = params.get(PROVIDER_COMPUTER_PARAM) ?? params.get("machine");
-  const read = raw ? signIns.reads.get(raw) : null;
-  const cloudTarget = raw !== THIS_MACHINE_ID && read?.state === "ok" && read.status.thisComputer.cloudComputer;
+  const tab = params.get("tab");
+  const raw = tab === "cloud" || tab === "ade-cloud" ? "cloud" : params.get(PROVIDER_COMPUTER_PARAM) ?? params.get("machine");
   const requested = raw && provider === "claude" ? claudeMachineParam(raw) : raw;
   const activeId = machines.find((entry) => entry.isActiveBinding)?.machineId;
-  const defaultComputer = computers.find((computer) => computer.kind === "this")
-    ?? computers.find((computer) => computer.id === activeId) ?? computers[0];
-  const match = computers.find((computer) => computer.id === requested);
-  // Web has no local computer. Only the local alias can fall back to the
-  // active binding. A stale link to a specific remote must never do that.
-  const missingLocal = requested === THIS_MACHINE_ID && !match;
-  const useDefault = !requested || missingLocal;
-  const cloud = cloudTarget || requested === "cloud" || params.get("tab") === "cloud" || params.get("tab") === "ade-cloud"
-    || (useDefault && !defaultComputer);
-  const picked = cloud ? null : (useDefault ? defaultComputer : match) ?? null;
+  const { computers, view, picked, fallback } = useMemo(
+    () => providerComputerRoute(requested, activeId, signIns.computers, signIns.reads),
+    [requested, activeId, signIns.computers, signIns.reads],
+  );
+  const cloud = view === "cloud";
+  const selectedId = view === "machine" ? picked.id : undefined;
   const [summary, setSummary] = useState<{ id: string; text: string } | null>(null);
-  const machine = machines.find((entry) => entry.machineId === picked?.id);
+  const machine = machines.find((entry) => entry.machineId === selectedId);
   const signingIn = useHasActiveSignIn(picked?.id);
   const lanes = useProviderCloudLanes(cloud);
-  // A newly listed target can identify itself as a Cloud computer before the
-  // index catches up. Don't lock in a fallback or run a linked action on it.
   const hasAction = params.has("add") || params.has("account");
-  const resolving = (missingLocal || hasAction) && picked != null && signIns.reads.get(picked.id)?.state === "loading";
-  const fallback = !resolving && (cloudTarget || missingLocal) ? picked?.id ?? "cloud" : null;
   useEffect(() => {
     if (!fallback && !(cloud && hasAction)) return;
     replaceSearch((next) => {
@@ -167,7 +150,6 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
     for (const name of ["machine", "from", "add", "account"]) next.delete(name);
   });
   const { askAgain, reach } = signIns;
-  const selectedId = picked?.id;
   const pinKey = selectedId ? reach(selectedId)?.pin?.key : null;
   useEffect(() => {
     if (!selectedId) return;
@@ -194,7 +176,7 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
           ? summary.text : computerSummary(provider, computer, signIns)}
         awake={lanes.awake} total={lanes.rows.length} />
       {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} />
-        : resolving ? <div className="kit-card ade-pv-machine-note">Checking computer…</div>
+        : view === "checking" ? <div className="kit-card ade-pv-machine-note">Checking computer…</div>
         : offline ? (
           <div className="kit-card ade-pv-machine-note" data-ph-mask="">
             <strong>{picked?.name} is offline{offline.gap?.detail ? ` · ${offline.gap.detail}` : ""}</strong>
