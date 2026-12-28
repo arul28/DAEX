@@ -615,8 +615,13 @@ function stableJsonValue(value: unknown): unknown {
 export function controllerCommandContext(peer: { pairingRecord: SyncPairingRecord | null }, action: string):
   Pick<SyncRemoteCommandExecutionContext, "controller" | "cliOrigin"> {
   if (!isInteractiveControllerPeer(peer)) return {};
-  if (action !== "chat.typeIntoCli" && action !== "terminal_input") return { controller: true };
+  if (action !== "chat.typeIntoCli" && action !== "terminal_input" && action !== "work.startCliSession" && action !== "chat.startLaunch") return { controller: true };
   return { controller: true, cliOrigin: peer.pairingRecord?.peerDeviceType === "browser" ? "desktop" : "mobile" };
+}
+
+function trustedCliOpening(context: SyncRemoteCommandExecutionContext) {
+  return context.controller && !context.readOnly && !context.author && context.cliOrigin
+    ? { openingSubmit: { origin: context.cliOrigin } } : undefined;
 }
 
 /** Key-order-independent JSON of a command's args. */
@@ -5381,7 +5386,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       toolType: "shell",
     });
   });
-  register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload) => {
+  register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseStartCliSessionArgs(payload);
     assertCliModelAllowed(parsed.model, parsed.modelId);
     const cols = clampCliDimension(parsed.cols, DEFAULT_CLI_COLS, 20, MAX_CLI_COLS);
@@ -5546,7 +5551,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       // so the CLI inherits ADE_LINEAR_* on the machine that owns the lane.
       ...(parsed.linearIssues?.length ? { linearIssues: parsed.linearIssues } : {}),
       ...(resumeMetadata ? { resumeMetadata } : {}),
-    });
+    }, trustedCliOpening(context));
     accountCommitted = true;
     } finally {
       if (!accountCommitted) accountReservation?.release();
@@ -6531,8 +6536,9 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // minutes later from an offline outbox would surprise everyone.
   const requireChatLaunchService = () => requireService(args.chatLaunchService, "New-lane launches are not available on this host.");
   // The lane it makes is the person's, as for `lanes.create`.
-  register("chat.startLaunch", { viewerAllowed: true }, async (payload) =>
-    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } })));
+  register("chat.startLaunch", { viewerAllowed: true }, async (payload, context) =>
+    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } }),
+      undefined, trustedCliOpening(context)?.openingSubmit));
   register("chat.getLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().get(parseChatLaunchIdArgs(payload, "chat.getLaunch")));
   register("chat.listLaunches", { viewerAllowed: true }, async () => args.chatLaunchService?.list() ?? []);

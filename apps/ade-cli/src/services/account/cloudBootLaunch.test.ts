@@ -1330,7 +1330,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         sessionId: LAUNCH, chatSessionId: LAUNCH, allowNewSessionId: true, workGroup: { id: "grp_tests", name: "Tests" },
         spawnLineage: { parentChatSessionId: "remote:device-a:lead-1", spawnKind: "subagent" },
         runtimeCliLaunch: expect.objectContaining({ initialPrompt: expect.stringMatching(/notes\.txt\n\nPasted text:\nstack trace\n\nFix it$/) }),
-      }));
+      }), { openingSubmit: { origin: "cloud", messageId: makeRequest().chat.messageId } });
       expect(reports).toContainEqual(expect.objectContaining({ state: "done", sessionId: LAUNCH }));
       expect(typed).toHaveBeenCalledWith("project-1", LAUNCH, expect.objectContaining({ text: "Test it" }));
     }

@@ -55,13 +55,16 @@ export async function pruneSponsored(env: GravityEnv, scheduledTime: number): Pr
 
 const FORMAT_WORDS: Record<CloudSponsoredFormat, string> = { below_reply: "under the reply", inline: "inline", above_prompt: "above the prompt box" };
 
-/** Which format one of Gravity's placement rows is, by its id (`ade-<surface>-<slug>`) or its type. */
+/** Prefer an identifiable placement. A bare bottom_page combines chat and CLI. */
 function formatOfPlacement(entry: Record<string, unknown>): keyof typeof PLACEMENTS | null {
-  const key = String(entry.placement_id ?? entry.slug ?? entry.placement ?? "");
-  for (const [format, slot] of Object.entries(PLACEMENTS) as [keyof typeof PLACEMENTS, (typeof PLACEMENTS)[CloudSponsoredFormat]][]) {
-    if (key === slot.placement || key === slot.slug || key.endsWith(`-${slot.slug}`)) return format;
+  const formats = Object.keys(PLACEMENTS) as (keyof typeof PLACEMENTS)[];
+  for (const key of [entry.placement_id, entry.slug, entry.placement]) {
+    if (typeof key !== "string") continue;
+    const match = formats.find((format) => key === PLACEMENTS[format].slug || key.endsWith(`-${PLACEMENTS[format].slug}`));
+    if (match) return match;
   }
-  return null;
+  const byType = formats.filter((format) => PLACEMENTS[format].placement === (entry.placement_id ?? entry.slug ?? entry.placement));
+  return byType.length === 1 ? byType[0]! : null;
 }
 
 /**

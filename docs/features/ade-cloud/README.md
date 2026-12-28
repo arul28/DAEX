@@ -1433,8 +1433,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   Desktop, web and iPhone send it under the ID the turn ends with, the one
   its first message carries, or for Codex, whose message carries none, the
   one its app server names when it starts the turn, `sentTurn`; every chat
-  provider sends it on every turn; a CLI session sends none and holds the
-  full price) and a sent message (`POST /cloud/sponsored/sent`). Each restarts
+  provider sends it on every turn) and a sent message (`POST /cloud/sponsored/sent`). Each restarts
   that computer's (or iPhone's, through `phoneId`) window. One (account, chat,
   turn or message) counts once on any number of devices (`cloud_ad_proofs`), and
   only for the caller's own computer. A DAEX Free Models chat's ad request
@@ -1442,6 +1441,14 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   `SponsoredReplySlot`, phone `WorkSponsoredCards`); on the person's own
   computer both are null. Apps send `/sent` only while the account
   state has `pricing`; a caller Pricing v3 does not reach gets a cheap 404.
+  A tracked interactive CLI on the Cloud computer uses the same proof window.
+  Its compact card floats above the terminal at `ade-<surface>-cli-top`.
+  Gravity gets generic workspace context only, with no prompt or terminal text.
+  The server counts a person's opening message once under its launch message ID.
+  Later turns need a live human submit confirmed by the provider or work indicator.
+  Reconnecting restores the latest state without a new submit. A child lane can
+  route a card to its parent CLI or chat, or the sidebar. The ? button explains
+  which lane the card supports. A private sign-in terminal never participates.
   A chat holds the iPhone when the brain that drives it names that chat
   (`cloud_phone.getStatus.chatSessionId`: the chat that started it, or the
   chat of its latest call). Desktop and web read that from a phone read alone,
@@ -1555,8 +1562,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   at the create, before its hours check and for the price from the first
   minute, with the whole window: a person's server launch (its first message,
   under the launch id), a person's message to a resting chat whose computer is
-  gone (the queue's launch, under the chat's id; not a resting CLI's, which is
-  full-price work), or the app's `POST /cloud/instances` with `adProof`.
+  gone (the queue's launch, under the saved chat or tracked CLI id), or the app's `POST /cloud/instances` with `adProof`.
   One message id counts once on any chat id, so the app's later `/sent` of it
   is a repeat, and of two creates naming one message only one gets the ad
   price (its reservation's write decides; the other is checked and made at
@@ -1586,8 +1592,8 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   that price gives the room back. On desktop, a wake for a message sent from the app's own window
   (a send, or a new chat's first message) carries that message as its proof
   (`personMessageOf`, `remoteConnectionService.ts`), and the app's early
-  refusal (`cloudLaneStartBlock`) lets a person's chat launch on a size free
-  with ads through at 0 credits, never a CLI's. The phone's early refusal
+  refusal (`cloudLaneStartBlock`) lets a person's chat or interactive CLI launch on a size free
+  with ads through at 0 credits. The phone's early refusal
   (`cloudOutOfCreditsRefusal`, `CloudAdPrice.swift`) does the same for a new
   chat, a wake by a message, the queue's new computer and the Hub composer:
   at 0 credits it lets a Small (or a size the server picks) through on a paid
@@ -1604,7 +1610,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   limit: a new lane in a DAEX Free Models chat with ads off gets none (its
   proof is the first reply's ad request), so at 0 credits such a new lane is
   refused. A
-  wake for an outside agent stays refused at 0 credits; a CLI session or an
+  wake for an outside agent stays refused at 0 credits. An untracked shell agent or an
   automation started later puts it at the full price, and the zero stop
   stops it. The credits emails (`hoursWarnings.ts`) say so on Free with ads
   on: "Small computers keep working in chats with ads: send a message to
@@ -1630,10 +1636,9 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
   account; a report naming work goes again every 10 minutes with nothing
   changed, so work already running when Pricing v3 turns on is priced within
   that time):
-  - `cli_session`: an agent CLI session is alive on the computer: any of the 13
-    providers launched by DAEX, or one started by hand in a shell and found by
-    its process name (`AGENT_CLI_PROCESS_NAMES`: claude, codex, cursor-agent,
-    agent, droid, opencode, muse). Chat CLIs (`*-chat` rows) count as their chat.
+  - `cli_session` applies to an agent started by hand in a plain shell and
+    identified by foreground process name (`AGENT_CLI_PROCESS_NAMES`).
+    Tracked DAEX CLIs, idle or active, do not set this flag.
   - `automation`: an automation's chat has work in hand.
   - `outside_agent`: an outside agent (DAEX MCP) sent a message through the
     account queue, or made the computer (a create or copy with outside-agent

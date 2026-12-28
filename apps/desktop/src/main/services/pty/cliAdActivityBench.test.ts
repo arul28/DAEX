@@ -65,12 +65,16 @@ function replay(source: typeof providers[number]) {
 }
 
 describe.each(providers)("CLI proof replay with %s", (source) => {
-  it.each(["typed", "multiline paste", "multiline edit", "mobile", "approval pause"] as const)("attributes one %s turn", (scenario) => {
+  it.each(["typed", "cursor edit", "multiline paste", "multiline edit", "mobile", "approval pause"] as const)("attributes one %s turn", (scenario) => {
     const { write, provider, events, apply } = replay(source);
     // A redraw can put a heuristic terminal in working before the prompt.
     // The later work indicator confirms it without a second phase change.
     if (scenario === "typed" && source === "heuristic") apply({ kind: "working" }, source, "redrawing…");
-    if (scenario === "multiline paste") {
+    if (scenario === "cursor edit") {
+      write("fix tests", "unstamped");
+      write("\x1b[D", "unstamped");
+      write("x\r");
+    } else if (scenario === "multiline paste") {
       write("\x1b[20", "unstamped");
       write("0~private first\r");
       write("second\nline\x1b[201~", "unstamped");
@@ -112,7 +116,7 @@ describe.each(providers)("CLI proof replay with %s", (source) => {
 
   // Even a genuine provider turn immediately after these inputs buys no proof.
   it.each([
-    "empty Enter", "Shift+Enter", "menu", "sign-in", "approval", "slash command", "paste newline",
+    "empty Enter", "Shift+Enter", "menu", "sign-in", "approval", "slash command", "edited slash", "edited agent draft", "erased draft", "paste newline",
     "agent wake", "unstamped script", "mixed draft", "reconnect replay", "spinner", "expired submit",
   ])("does not attribute %s to a person", (scenario) => {
     const { write, provider, events, apply, expire } = replay(source);
@@ -122,6 +126,9 @@ describe.each(providers)("CLI proof replay with %s", (source) => {
       case "menu": write("1\r", "desktop", "❯ 1. Yes\nEnter to confirm"); break;
       case "sign-in": write("123456\r", "desktop", "Enter your verification code"); break;
       case "approval": provider("approval"); write("y\r"); provider("resume"); break;
+      case "edited slash": write("model\x1b[H/\r"); break;
+      case "edited agent draft": write("wake", "programmatic"); write("\x1b[Dx\r"); break;
+      case "erased draft": write("x\x1b[D\x1b[3~\r"); break;
       case "slash command": write("/model\r"); break;
       case "paste newline": write("\x1b[200~part one\r"); write("part two\x1b[201~"); break;
       case "agent wake": write("continue\r", "programmatic"); break;

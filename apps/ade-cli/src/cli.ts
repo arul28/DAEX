@@ -39545,7 +39545,9 @@ async function runServe(
     for (const scope of scopeRegistry.listReady()) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
     void personalChatScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
     if (scouts) {
-      void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime, scouts.projectId)).catch(() => undefined);
+      void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime, scouts.projectId)).catch((error: unknown) => {
+        headlessProjectLogger.warn("cloud.scout_activity_watch_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
     }
   };
   if (cloudKeepAwake) {

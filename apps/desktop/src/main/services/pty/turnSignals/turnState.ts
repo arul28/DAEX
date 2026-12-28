@@ -43,7 +43,7 @@ export type CliTurnSignal =
     reason: "stop" | "failure" | "interrupted" | "quiet";
   };
 
-type HumanSubmit = { origin: "desktop" | "mobile"; submittedAt: number };
+type HumanSubmit = { origin: "desktop" | "mobile" | "cloud"; submittedAt: number; turnId?: string };
 type ConfirmedSubmit = HumanSubmit & {
   /** A random id shared by /sent and every card phase. Never derived from input. */
   turnId: string;
@@ -364,7 +364,7 @@ export function finishCliActivity(
 
 /**
  * Consume only a live, human-entered prompt corroborated by the turn tracker.
- * A replayed hook, launch, approval resume or output-only wake has no candidate.
+ * A replayed hook, unattended launch, approval resume or output-only wake has no candidate.
  * Heuristics need a work indicator too: the PTY goes running on any keystroke.
  */
 export function cliTurnActivity(
@@ -387,7 +387,7 @@ export function cliTurnActivity(
   turn.pendingSubmit = null;
   if (now < pending.submittedAt || now - pending.submittedAt > CLI_TURN_HOOK_OVERDUE_MS) return [];
   const confirmed: ConfirmedSubmit = {
-    ...pending, turnId: newId(), source: turn.source, confidence: exact ? "exact" : "heuristic",
+    ...pending, turnId: pending.turnId ?? newId(), source: turn.source, confidence: exact ? "exact" : "heuristic",
   };
   turn.activeSubmit = confirmed;
   return [{ ...confirmed, kind: "cliTurnSubmit" }, { ...confirmed, kind: "cliTurnActive", active: true }];

@@ -19108,6 +19108,9 @@ function AgentChatPaneContent({
       });
       throw abortError;
     }
+    // A foreground PTY may confirm before the pane mounts. The same id
+    // makes its live submit and this composer receipt one proof.
+    if (!isProviderSlashCommandInput(prepared.text)) noteCloudAdsSentInChat(pin, result.sessionId, result.sessionId);
     sentPromptHistory.record(prepared.text);
     return {
       sessionId: result.sessionId,

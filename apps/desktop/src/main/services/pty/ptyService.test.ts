@@ -1160,8 +1160,21 @@ describe("ptyService", () => {
       expect(sessionService.get(sessionId)).toMatchObject({ tracked: false, transcriptPath: "" });
       expect(service.listBusyFacts()).toMatchObject([{ authOnly: true, foregroundArgs: null }]);
       expect(service.getTrackedCliTurn(sessionId)).toBeNull();
-      expect(service.getCliTurnActivity(sessionId)).toBeNull();
+      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
       expect(activity).not.toHaveBeenCalled();
+    });
+
+    it.each(["person", "agent"] as const)("attributes an argv prompt only on a confirmed %s launch", async (actor) => {
+      const { service, mockPty } = createHarness();
+      const { sessionId } = await service.create({
+        laneId: "lane-1", title: "Codex CLI", cols: 80, rows: 24, tracked: true,
+        command: "codex", args: ["fix"], firstPrompt: "fix", promptSubmittedAtLaunch: true, toolType: "codex",
+      }, actor === "person" ? { openingSubmit: { origin: "cloud", messageId: "opening" } } : undefined);
+      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
+      const turn = service.getCliAdTurnSnapshot(sessionId);
+      if (actor === "person") expect(turn).toMatchObject({ turnId: "opening", active: true });
+      else expect(turn).toBeNull();
     });
 
     it("correlates stamped Codex Enter with OSC, excluding automatic writes, startup replay and the late Stop hook", async () => {
@@ -1178,13 +1191,13 @@ describe("ptyService", () => {
       service.write({ ptyId, data: "private prompt" });
       service.write({ ptyId, data: "\r", inputOrigin: { clientId: "desktop" } });
       osc("working");
-      expect(service.getCliTurnActivity(sessionId)).toMatchObject({ provider: "codex", origin: "desktop", active: true });
+      expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ origin: "desktop", active: true });
       const projected = () => service.enrichSessions([sessionService.get(sessionId)!])[0]?.cliAdTurn;
       const live = projected();
       expect(live).toEqual({ turnId: expect.any(String), submittedAt: expect.any(Number), origin: "desktop", active: true });
       osc("done");
       expect(service.reportCliTurnHookEvent({ sessionId, token, provider: "codex", payload: { hook_event_name: "Stop", last_assistant_message: "done" } })).toBe(true);
-      expect(service.getCliTurnActivity(sessionId)).toBeNull();
+      expect(service.getCliAdTurnSnapshot(sessionId)).toEqual(projected());
       expect(events).toEqual(["cliTurnSubmit", "cliTurnActive", "cliTurnEnded"]);
       expect(projected()).toEqual({ ...live, active: false, endedAt: expect.any(Number), stopped: false });
     });
@@ -1224,11 +1237,11 @@ describe("ptyService", () => {
       const hook = (hook_event_name: string) => service.reportCliTurnHookEvent({ sessionId, provider: "claude", token, payload: { hook_event_name } });
       service.write({ ptyId, data: "review this\r", inputOrigin: { clientId: "desktop" } });
       hook("UserPromptSubmit");
-      expect(service.getCliTurnActivity(sessionId)?.kind).toBe("cliTurnActive");
+      expect(service.getCliAdTurnSnapshot(sessionId)?.active).toBe(true);
       service.writeBySessionId(sessionId, "automated follow-up\r");
       hook("Stop");
       expect(service.getTrackedCliTurn(sessionId)?.phase).toBe("working");
-      expect(service.getCliTurnActivity(sessionId)).toBeNull();
+      expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ active: false, endedAt: expect.any(Number) });
     });
 
     it("takes a Claude turn hook's report only with its own launch's token", async () => {
@@ -3496,7 +3509,7 @@ describe("ptyService", () => {
         const screen = (composer: string) => `\x1b[2J\x1b[HOpenAI Codex\r\nmodel: gpt-5.4 medium\r\n› ${composer}`;
         const enters = () => vi.mocked(mockPty.write).mock.calls.filter(([data]) => data === "\r").length;
 
-        await service.create({
+        const { sessionId } = await service.create({
           laneId: "lane-1",
           title: "Codex CLI",
           cols,
@@ -3505,8 +3518,9 @@ describe("ptyService", () => {
           command: "codex",
           args: ["--no-alt-screen"],
           startupCommand: "codex --no-alt-screen",
+          firstPrompt: prompt,
           initialInput: prompt,
-        });
+        }, { openingSubmit: { origin: "mobile" } });
         mockPty._emitter.emit("data", `${screen("Ask Codex to do anything")}\x1b]7501;state=idle:app=codex\x07`);
         await vi.advanceTimersByTimeAsync(650);
         expect(mockPty.write).toHaveBeenLastCalledWith(`\x1b[200~${prompt}\x1b[201~`);
@@ -3521,6 +3535,9 @@ describe("ptyService", () => {
         await vi.advanceTimersByTimeAsync(5_000);
         expect(enters(), "the composer still holds the paste: Enter again").toBe(2);
 
+        expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+        mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
+        expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ turnId: sessionId, origin: "mobile" });
         mockPty._emitter.emit("data", screen("Ask Codex to do anything"));
         await vi.advanceTimersByTimeAsync(10_000);
         expect(enters()).toBe(2);

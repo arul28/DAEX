@@ -10295,7 +10295,9 @@ const adeBridge = {
         rememberCloudLaunch(snapshot);
         return snapshot;
       }
-      const snapshot = await callChatLaunchAction<ChatLaunchSnapshot>(pin, "startLaunch", { args: withPreset });
+      const snapshot = await callChatLaunchAction<ChatLaunchSnapshot>(pin, "startLaunch", {
+        args: args.kind === "cli" ? { ...withPreset, inputOrigin: await sessionInputOriginFor(pin) } : withPreset,
+      });
       // Not a cloud start: later calls by its id go straight to the runtime.
       if (snapshot?.launchId && !snapshot.cloud) rememberRuntimeLaunch(snapshot.launchId);
       return snapshot;
@@ -14099,13 +14101,15 @@ const adeBridge = {
   },
   pty: {
     create: async (args: PtyCreateArgs, pin?: OpenProjectBinding | null): Promise<PtyCreateResult> => {
+      const stamped = args.runtimeCliLaunch?.initialPrompt
+        ? { ...args, inputOrigin: await sessionInputOriginFor(pin) } : args;
       if (pin) {
-        return callPinnedRuntimeAction<PtyCreateResult>(pin, "pty", "create", { args });
+        return callPinnedRuntimeAction<PtyCreateResult>(pin, "pty", "create", { args: stamped });
       }
       const runtime = await callProjectRuntimeActionIfBound<PtyCreateResult>(
         "pty",
         "create",
-        { args },
+        { args: stamped },
       );
       return runtime.handled
         ? runtime.result

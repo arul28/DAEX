@@ -75,7 +75,7 @@ export type SyncTerminalBackend = {
     | "restoreDesktopSizeBySessionId"
     | "writeBySessionId"
     | "readScreenSnapshot"
-  > & Partial<Pick<ReturnType<typeof createPtyService>, "onCliTurnActivity" | "getCliTurnActivity">>;
+  > & Partial<Pick<ReturnType<typeof createPtyService>, "onCliTurnActivity" | "getCliAdTurnSnapshot">>;
   sessionService: Pick<ReturnType<typeof createSessionService>, "get">;
 };
 
@@ -594,10 +594,12 @@ export function createSyncTerminalStreams<P extends SyncTerminalStreamPeer>(ctx:
           }
         }
         snapshot ??= replacingSnapshotPayload(backend, sessionId, session, transcriptSnapshot);
+        if (ctx.inputOrigin(peer) && backend.ptyService.getCliAdTurnSnapshot) {
+          const turn = backend.ptyService.getCliAdTurnSnapshot(sessionId);
+          snapshot.cliAdTurn = turn ? { ...turn, submit: false } : null;
+        }
         if (!ctx.sendRequired(peer, "terminal_snapshot", snapshot, envelope.requestId)) break;
         barrierCompleted = true;
-        const currentTurn = backend.ptyService.getCliTurnActivity?.(sessionId);
-        if (currentTurn) deliverTurn(peer, backend, currentTurn);
         for (const event of flush.events) {
           const sent = event.kind === "data"
             ? ctx.sendRequired(peer, "terminal_data", event.payload)

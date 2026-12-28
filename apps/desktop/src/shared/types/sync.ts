@@ -2522,6 +2522,8 @@ export type SyncTerminalScreenSnapshot = {
 };
 
 export type SyncTerminalSnapshotPayload = {
+  /** Authoritative at the snapshot barrier, including a finished turn or no turn. */
+  cliAdTurn?: (NonNullable<TerminalSessionSummary["cliAdTurn"]> & { submit: false }) | null;
   sessionId: string;
   transcript: string;
   status: string | null;

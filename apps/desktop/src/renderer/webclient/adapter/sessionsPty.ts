@@ -87,6 +87,10 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       { maxBytes: LIVE_TERMINAL_SUBSCRIBE_MAX_BYTES },
       {
         snapshot: (payload) => {
+          if (payload.cliAdTurn !== undefined) {
+            invalidateSessionLists();
+            events.emit("sessionsChanged", { sessionId: payload.sessionId, reason: "meta-updated" });
+          }
           const resolvedPtyId = terminalRegistry.ptyForSession(payload.sessionId) ?? ptyId;
           if (!resolvedPtyId) return;
           terminalRegistry.register(payload.sessionId, resolvedPtyId);

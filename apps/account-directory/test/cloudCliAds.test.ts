@@ -57,7 +57,11 @@ describe("Pricing v3 for tracked CLI copies", () => {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       if (!/trygravity\./.test(url)) return inner(input as RequestInfo, init);
-      if (url.includes("/publisher-dashboard/placements")) return Response.json({ placements: [{ placement_id: "ade-desktop-cli-top", impressions: 2 }] });
+      if (url.includes("/publisher-dashboard/placements")) return Response.json({ placements: [
+        { placement_id: "ade-desktop-cli-top", impressions: 1 },
+        { placement_id: "bottom_page", slug: "cli-top", impressions: 1 },
+        { placement: "bottom_page", impressions: 50 },
+      ] });
       gravity.push(String(init?.body));
       return Response.json([{ adText: "Serverless Postgres.", title: "Neon", brandName: "Neon", cta: "Try Neon", url: "https://neon.tech",
         clickUrl: "https://api.trygravity.ai/track/click?p=1", impUrl: "https://api.trygravity.ai/ack?p=1" }]);
@@ -217,6 +221,7 @@ describe("Pricing v3 for tracked CLI copies", () => {
     for (const turnId of ["turn-1", card.key, card.key]) await request("POST", "/cloud/sponsored/hide", { chatId: "cli", turnId });
     const report = await sponsoredAbReport(harness.env, clock, 1);
     expect(report.cliTop).toMatchObject({ requests: 2, fills: 2, hides: 2, gravity: { impressions: 2 } });
+    expect(report.arms.find((arm) => arm.format === "above_prompt")?.gravity?.impressions).toBe(0);
     expect(report.arms.map(({ requests }) => requests)).toEqual([0, 0, 0]);
   });
 

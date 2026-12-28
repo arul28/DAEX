@@ -84,7 +84,7 @@ import type { TerminalShellPreferenceStore } from "./terminalShells";
 import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
 import { detectDevServersInChunk, devServerRegistry } from "../devServers/devServerRegistry";
-import { parseSessionInputOrigin, type CliHumanOrigin } from "../../../shared/sessionInputOrigin";
+import { parseSessionInputOrigin, type CliOpeningSubmit, type CliHumanOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { buildCliHelperModelCandidates, hasModelControlMarkup, isNamingMetaReply } from "../chat/sessionNaming";
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
@@ -7519,7 +7519,7 @@ export function createPtyService({
   const cliKeyAnswersMenu = (entry: PtyEntry, data: string, phase: CliTurnPhase): boolean => {
     if (!/^[0-9A-Za-z]$/.test(data)) return false;
     if (phase === "needs-input") return true;
-    if (entry.cliPromptLine || entry.cliPromptInPaste) return false;
+    if (entry.cliPromptLine || entry.cliPromptRight || entry.cliPromptInPaste) return false;
     if (phase === "working" && entry.cliTurn && isExactCliTurnSource(entry.cliTurn.source)) return false;
     const screen = entry.terminalSnapshot
       ? visiblePlainScreenText(entry.terminalSnapshot.terminal)
@@ -7655,11 +7655,15 @@ export function createPtyService({
   const publishCliActivity = (entry: PtyEntry, events: CliTurnActivity[]): void => {
     if (!entry.tracked || entry.authOnly || !events.length) return;
     entry.cliAdTurn = cliAdTurnOf(events[events.length - 1]!);
-    try { sessionService.notifyChanged(entry.sessionId); } catch { /* best effort */ }
+    try { sessionService.notifyChanged(entry.sessionId); } catch (error) {
+      logger.warn("pty.cli_turn_notify_failed", { sessionId: entry.sessionId, error: String(error) });
+    }
     for (const event of events) {
       const activity = { ...event, sessionId: entry.sessionId, laneId: entry.laneId, provider: providerFromTool(entry.toolTypeHint) };
       for (const listener of activityListeners) {
-        try { listener(activity); } catch { /* a listener's failure is its own */ }
+        try { listener(activity); } catch (error) {
+          logger.warn("pty.cli_turn_listener_failed", { sessionId: entry.sessionId, error: String(error) });
+        }
       }
     }
   };
@@ -8078,6 +8082,7 @@ export function createPtyService({
     const menuKey = typeof data === "string" && cliKeyAnswersMenu(entry, data, before);
     if (menuKey) {
       entry.cliPromptLine = "";
+      entry.cliPromptRight = "";
       entry.cliMenuKeyWrite = data;
     }
     const sentLine = menuKey ? null : noteCliPromptTyping(entry, data, inputSource);
@@ -10241,6 +10246,8 @@ export function createPtyService({
          * conversation). `resume`: the caller's resume again, as it was.
          */
         signInRelaunch?: "fresh" | "resume";
+        /** Only a verified Work composer or person-started Cloud boot supplies this. */
+        openingSubmit?: CliOpeningSubmit;
         /** Host-only origin for a wake embedded in the resume command. */
         wake?: AgentChatEventMetadata;
         /** Private sign-in PTY. Only an internal caller can set this. */
@@ -11963,6 +11970,13 @@ export function createPtyService({
       // Claude off Windows) is typed by no one, so it names the session here;
       // otherwise the person's second prompt would.
       const launchFirstPrompt = (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ?? "";
+      const noteOpeningSubmit = () => {
+        const opening = internal.openingSubmit;
+        const turn = entry.cliTurn;
+        if (!opening || !turn || existingSession || entry.cliReportOrigin || turn.activeSubmit
+          || !launchFirstPrompt || isProviderSlashCommandInput(launchFirstPrompt)) return;
+        turn.pendingSubmit = { origin: opening.origin, submittedAt: Date.now(), turnId: opening.messageId ?? sessionId };
+      };
       const argvFirstPrompt = !effectiveArgs.initialInput?.trim() ? launchFirstPrompt : "";
       if (argvFirstPrompt && !entry.cliUserTitleCommitted) {
         try {
@@ -11973,6 +11987,7 @@ export function createPtyService({
       }
       // The launch's first prompt is the person's, sent by no keystroke here.
       if (argvFirstPrompt && entry.cliTurn) {
+        noteOpeningSubmit();
         entry.cliLastSentPrompt = sanitizeTrackedCliPromptSeed(argvFirstPrompt) || null;
         showSentPromptAsPreview(entry, argvFirstPrompt);
       }
@@ -12715,7 +12730,10 @@ export function createPtyService({
                   watchFirstMessageRefusal(provider);
                   const submitted = await submitCodexPaste(entry, submittedInitialInput, () => {
                     if (entry.disposed) return false;
-                    if (!submitNoted && entry.cliTurn) noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
+                    if (!submitNoted && entry.cliTurn) {
+                      noteOpeningSubmit();
+                      noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
+                    }
                     submitNoted = true;
                     pty.write(AGENT_CLI_LINE_SUBMIT_KEY);
                     return true;
@@ -12726,12 +12744,14 @@ export function createPtyService({
                   }
                 } else {
                   await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, submittedInitialInput)));
+                  noteOpeningSubmit();
                   if (entry.cliTurn) noteCliTurnSubmit(entry.cliTurn, entry.cliTurn.phase);
                   watchFirstMessageRefusal(provider);
                   pty.write(AGENT_CLI_LINE_SUBMIT_KEY);
                 }
               }
             } else {
+              noteOpeningSubmit();
               pty.write(`\x1b[200~${normalizedInitialInput}\x1b[201~\r`);
             }
             // A CLI that reports its own turn start says so; a guess would race it.
@@ -15393,14 +15413,9 @@ export function createPtyService({
       return () => { activityListeners.delete(listener); };
     },
 
-    getCliTurnActivity(sessionId: string): TrackedCliTurnActivity | null {
-      const entry = liveEntryBySessionId(sessionId)?.[1];
-      const turn = entry?.cliTurn;
-      if (!entry || !turn?.activeSubmit) return null;
-      return {
-        ...turn.activeSubmit, kind: "cliTurnActive", active: turn.phase === "working",
-        sessionId, laneId: entry.laneId, provider: providerFromTool(entry.toolTypeHint),
-      };
+    /** The last confirmed state survives a disconnect, never a submit event. */
+    getCliAdTurnSnapshot(sessionId: string): TerminalSessionSummary["cliAdTurn"] | null {
+      return liveEntryBySessionId(sessionId)?.[1].cliAdTurn ?? null;
     },
 
     /** A tracked CLI's turn started (see TrackedCliTurnStartedEvent). */

@@ -221,6 +221,7 @@ import type {
   LaneListSnapshot,
   LanePreviewInfo,
   ListSessionsArgs,
+  PtyCreateArgs,
   PtyDisposeArgs,
   ListLanesArgs,
   UpdateSessionMetaArgs,
@@ -383,6 +384,7 @@ import {
   toRuntimeFileWatchArgs,
 } from "./actionArgs";
 import { createSessionBoardMoveActions } from "./sessionBoardMove";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { answerProjectSecretRequestWithSaved, requestProjectSecretFromUser } from "../secrets/projectSecretRequest";
 import { runWithSecrets } from "../secrets/secretExec";
@@ -1432,7 +1434,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     // New-lane launches (shared/types/chatLaunch.ts). Brain-owned end to end;
     // payloads go through the same parser as the sync `chat.startLaunch` …
     // commands (chat/chatLaunchArgs.ts), and the service auto-picks an empty model.
-    startLaunch: (args?: unknown) => launches().start(parseChatLaunchArgs(args)),
+    startLaunch: (args?: unknown) => {
+      const { inputOrigin, ...launch } = readObjectActionArg(args, "chat.startLaunch");
+      return launches().start(parseChatLaunchArgs(launch), undefined, parseSessionInputOrigin(inputOrigin) ? { origin: "desktop" } : undefined);
+    },
     getLaunch: (args?: unknown) =>
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
     listLaunches: () => runtime.chatLaunchService?.list() ?? [],
@@ -6384,6 +6389,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       }
       return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || holder.sessions?.get(chatSessionId)?.title?.trim() || null };
     },
+    isTrackedCli: async (id) => (await chatHolding(id))?.chat.isTrackedAgentCliSession?.(id) === true,
     isAutomationRun: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -7706,6 +7712,9 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
+      create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
+        return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      },
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
           ? runtime.ptyService.disposeWithExitReceipt(args)

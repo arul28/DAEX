@@ -467,7 +467,7 @@ export type TerminalSessionSummary = {
     active: boolean;
     endedAt?: number;
     stopped?: boolean;
-    origin: "desktop" | "mobile";
+    origin: "desktop" | "mobile" | "cloud";
   };
   /**
    * Settled-lifecycle columns (terminal_sessions.settled_at / status_note /

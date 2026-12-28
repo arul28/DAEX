@@ -4,7 +4,7 @@
 import Foundation
 
 /// A host-confirmed human turn. Never inferred from SwiftTerm bytes or history.
-struct TerminalCliTurn: Decodable, Equatable {
+struct TerminalCliTurn: Codable, Equatable {
   let turnId: String
   let submittedAt: Double
   let active: Bool
@@ -40,7 +40,7 @@ enum TerminalStreamEvent {
   /// `text` is SerializeAddon CSI, not the transcript window — do not page
   /// history through it.
   case hydrate(text: String, replacing: Bool, startOffset: Int?, endOffset: Int?, paintFromScreen: Bool)
-  case cliTurn(TerminalCliTurn)
+  case cliTurn(TerminalCliTurn?)
   case chunk(text: String, endOffset: Int?)
   case exit(code: Int?)
   case inputFailure(message: String)
@@ -219,6 +219,8 @@ final class TerminalStreamClient {
         paintFromScreen: snapshot.hasScreenPaint
       ))
     }
+    // Replace, even for a zero-byte delta. An older host has no active turn to restore.
+    handler?(.cliTurn(snapshot.cliAdTurn))
     if snapshot.live == false {
       // No PTY behind the session: show the ended state, not a prompt.
       handler?(.exit(code: nil))

@@ -5,6 +5,7 @@ export type CliInputSource = "desktop" | "mobile" | "unstamped" | "programmatic"
 
 export type CliPromptDraft = {
   cliPromptLine?: string | null;
+  cliPromptRight?: string;
   cliPromptInPaste?: boolean;
   cliPasteCarry?: string;
   cliProgrammaticDraft?: boolean;
@@ -30,8 +31,8 @@ export function cliScreenShowsSelectionMenu(screen: string): boolean {
 /**
  * Follows the line typed into a tracked agent CLI and returns the line an
  * Enter sent (null when none was sent, or when it cannot be known). Keys
- * that move the cursor or recall history (any escape sequence but a paste's
- * markers and focus reports) make the line unknowable until the next Enter;
+ * that recall history or move vertically make the draft unknowable until
+ * Enter. Keep text on both sides of a horizontal edit for slash detection;
  * a paste's line breaks are part of the prompt.
  */
 export function noteCliPromptTyping(entry: CliPromptDraft, data: string, inputSource: CliInputSource): string | null {
@@ -40,6 +41,7 @@ export function noteCliPromptTyping(entry: CliPromptDraft, data: string, inputSo
   data = (entry.cliPasteCarry ?? "") + data;
   entry.cliPasteCarry = "";
   let inPaste = entry.cliPromptInPaste === true;
+  let right = line == null ? "" : entry.cliPromptRight ?? "";
   let sent: string | null = null;
   let commits = 0;
   for (let index = 0; index < data.length; index += 1) {
@@ -65,6 +67,24 @@ export function noteCliPromptTyping(entry: CliPromptDraft, data: string, inputSo
         entry.cliPasteCarry = tail;
         break;
       }
+      if (!inPaste && line != null) {
+        const key = data.slice(index, index + 3);
+        if (key === "\x1b[D" || key === "\x1b[C" || key === "\x1b[H" || key === "\x1b[F") {
+          const chars = Array.from(line + right);
+          const offset = Array.from(line).length;
+          const next = key.endsWith("H") ? 0 : key.endsWith("F") ? chars.length
+            : Math.max(0, offset + (key.endsWith("D") ? -1 : 1));
+          line = chars.slice(0, next).join("");
+          right = chars.slice(next).join("");
+          index += 2;
+          continue;
+        }
+        if (data.startsWith("\x1b[3~", index)) {
+          right = Array.from(right).slice(1).join("");
+          index += 3;
+          continue;
+        }
+      }
       if (!data.startsWith("\x1b[I", index) && !data.startsWith("\x1b[O", index)) line = null;
       const sequence = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(data.slice(index, index + 32));
       index += sequence ? sequence[0].length - 1 : 0;
@@ -78,7 +98,8 @@ export function noteCliPromptTyping(entry: CliPromptDraft, data: string, inputSo
         continue;
       }
       commits++;
-      sent = line;
+      sent = line == null ? null : line + right;
+      right = "";
       entry.cliSentByProgram = entry.cliProgrammaticDraft;
       entry.cliProgrammaticDraft = inputSource === "programmatic" && index + 1 < data.length && data[index + 1] !== "\n";
       line = "";
@@ -86,15 +107,17 @@ export function noteCliPromptTyping(entry: CliPromptDraft, data: string, inputSo
     }
     if (!inPaste && (char === "\x15" || char === "\x03")) {
       line = "";
+      right = "";
       entry.cliProgrammaticDraft = false;
       continue;
     }
     if (line == null) continue;
     if (char === "\r" || char === "\n") line += " ";
     else if (char === "\x7f" || char === "\b") line = line.slice(0, -1);
-    else if (char >= " " && line.length < 4_096) line += char;
+    else if (char >= " " && line.length + right.length < 4_096) line += char;
   }
   entry.cliPromptLine = line;
+  entry.cliPromptRight = line == null ? "" : right;
   entry.cliPromptInPaste = inPaste;
   entry.cliPromptCommitted = commits > 0 && !inPaste && /\r\n?$/.test(data);
   return commits === 1 && entry.cliPromptCommitted ? sent : null;

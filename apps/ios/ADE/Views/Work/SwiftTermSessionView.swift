@@ -445,6 +445,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
 
   func handleConnectionChange(isConnected: Bool) {
     connectionServesSession = isConnected
+    if !isConnected { cliTurn = nil }
     if isConnected, let transport,
        transport.hasTerminalStream(sessionId: sessionId) {
       // The sync layer re-subscribes with sinceOffset on reconnect; we only
