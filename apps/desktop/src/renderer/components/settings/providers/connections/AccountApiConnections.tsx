@@ -40,7 +40,10 @@ function loadConnections(): Promise<ApiConnection[]> {
   if (readingList) return readingList;
   const pending = request({ action: "list" }).then(r => {
     const rows = r.connections ?? [];
-    if (pending === readingList) snapshot = { rows, at: Date.now() };
+    if (pending === readingList) {
+      snapshot = { rows, at: Date.now() };
+      refreshCloudModelCatalog(rows);
+    }
     return snapshot?.rows ?? [];
   }).finally(() => { if (pending === readingList) readingList = null; });
   readingList = pending;

@@ -1,6 +1,8 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
-import { listModelDescriptorsForProvider } from "../../shared/modelRegistry";
+import type { ApiConnection } from "../../shared/apiConnections";
+import { encodeOpenCodeRegistryId, listModelDescriptorsForProvider } from "../../shared/modelRegistry";
+import { whereAllowsMachine } from "../../shared/whereScope";
 import { rememberAccountModels } from "../components/shared/ModelPicker/modelCatalog";
 import { clearAccountModelDescriptors } from "../components/shared/ModelPicker/runtimeCatalogCache";
 import { isAdeAvailable } from "../lib/adeAvailability";
@@ -11,15 +13,13 @@ import { isWebClientMode } from "../lib/webClientMode";
 
 /**
  * The model list for a chat on ADE Cloud before any computer exists
- * (`GET /cloud/models?freeModels=1`), read once per page and kept. The same
- * for every account except the DAEX Free Models rows, which come only where
- * their switch reaches the account (the picker also checks the account
- * state). Plus the person's last pick, so the next chat starts on it.
+ * (`GET /cloud/models?freeModels=1`). Account-specific rows include shared
+ * API connections and DAEX Free Models. Keep the person's last pick too.
  */
 
 type CatalogState = { catalog: CloudModelCatalog | null; error: string | null; loading: boolean };
 
-let reloadAfterRead = false;
+let reloadAfterRead: "always" | readonly ApiConnection[] | null = null;
 let state: CatalogState = { catalog: null, error: null, loading: false };
 const listeners = new Set<() => void>();
 
@@ -29,7 +29,7 @@ function set(next: CatalogState): void {
 }
 
 registerAccountOwnedCache("cloud: model catalog", () => {
-  reloadAfterRead = false;
+  reloadAfterRead = null;
   clearAccountModelDescriptors();
   set({ catalog: null, error: null, loading: false });
 });
@@ -43,16 +43,38 @@ function catalogReader(): (() => Promise<CloudModelCatalog | null>) | null {
   return isAdeAvailable(desktop) ? desktop : null;
 }
 
-/** A connection can add or revoke models on every Cloud computer. */
-export function refreshCloudModelCatalog(): void {
-  if (!state.catalog && !state.loading) return;
-  if (state.loading) reloadAfterRead = true;
-  else void load();
+// A different device can edit these rows. Compare with the actual catalog,
+// which can predate even the first visit to Providers in this window.
+function matchesConnections(catalog: CloudModelCatalog, rows: readonly ApiConnection[]): boolean {
+  const models = catalog.providers.find(p => p.provider === "opencode")?.models ?? [];
+  const cached = new Map(models.filter(m => m.id.startsWith("opencode/daex-")).map(m => [m.id, m.displayName]));
+  for (const row of rows) {
+    if (!whereAllowsMachine(row.where, null, true)) continue;
+    for (const model of row.models) {
+      const id = encodeOpenCodeRegistryId("daex-" + row.id, model);
+      if (cached.get(id) !== row.name + " · " + model) return false;
+      cached.delete(id);
+    }
+  }
+  return cached.size === 0;
+}
+
+/** Compare after a concurrent read settles. A local write always forces a fresh read. */
+export function refreshCloudModelCatalog(rows?: readonly ApiConnection[]): void {
+  if (state.loading) {
+    if (reloadAfterRead !== "always") reloadAfterRead = rows ?? "always";
+  } else if (state.catalog && (!rows || !matchesConnections(state.catalog, rows))) {
+    void load();
+  }
 }
 
 async function load(): Promise<void> {
   const read = catalogReader();
-  if (!read || state.loading) return;
+  if (state.loading) return;
+  if (!read) {
+    set({ ...state, error: `${BRAND.CLOUD_NAME} models are unavailable.` });
+    return;
+  }
   const stamp = accountReadStamp();
   set({ ...state, loading: true, error: null });
   try {
@@ -67,8 +89,10 @@ async function load(): Promise<void> {
     set({ ...state, error: error instanceof Error ? error.message : String(error), loading: false });
   } finally {
     if (reloadAfterRead && isAccountReadCurrent(stamp)) {
-      reloadAfterRead = false;
-      void load();
+      const refresh = reloadAfterRead;
+      reloadAfterRead = null;
+      if (refresh === "always") void load();
+      else refreshCloudModelCatalog(refresh);
     }
   }
 }

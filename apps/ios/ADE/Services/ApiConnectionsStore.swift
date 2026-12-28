@@ -755,6 +755,7 @@ final class ApiConnectionsStore: ObservableObject {
         guard self.loadGeneration == gen, self.resetGeneration == resetGen, !Task.isCancelled else { return }
         self.lastLoadedAt = Date()
         self.connections = items
+        AccountCloudLaunchStore.shared.reconcileApiConnections(items, using: syncService)
         self.hasLoaded = true
         self.loadError = nil
         self.unsupported = false

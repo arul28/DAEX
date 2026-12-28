@@ -254,22 +254,40 @@ final class AccountCloudLaunchStore: ObservableObject {
     hiddenIds.contains(launchId)
   }
 
+  /// The connections list expires sooner than the catalog. A change made on
+  /// another computer should reach the picker as soon as Settings sees it.
+  func reconcileApiConnections(_ items: [ApiConnectionItem], using sync: SyncService) {
+    guard let catalog else { return }
+    var expected: [String: String] = [:]
+    for item in items where item.whereScope.allowsCloud {
+      for model in item.models {
+        let id = openCodeRegistryId(source: "daex-\(item.id)", modelId: model)
+        expected[id] = "\(item.name) · \(model)"
+      }
+    }
+    let models = catalog.providers.first { $0.provider == "opencode" }?.models ?? []
+    let saved = models.filter { $0.id.hasPrefix("opencode/daex-") }
+    guard saved.count != expected.count || saved.contains(where: { expected[$0.id] != $0.displayName }) else { return }
+    apiConnectionsChanged(using: sync, keepingModelIds: Set(expected.keys))
+  }
+
   /// Saved API connections are account-specific. A list started before the
   /// edit must never put a revoked model back in the picker, while keeping the
   /// current catalog visible during refresh.
-  func apiConnectionsChanged(using sync: SyncService, pruningConnectionId: String? = nil) {
+  func apiConnectionsChanged(using sync: SyncService, pruningConnectionId: String? = nil, keepingModelIds: Set<String>? = nil) {
     catalogRevision &+= 1
     catalogReadAt = nil
     catalogError = nil
-    if let current = catalog, let id = nonEmptyTrimmed(pruningConnectionId) {
-      let prefix = "opencode/daex-\(id)/"
+    if let current = catalog, pruningConnectionId != nil || keepingModelIds != nil {
+      let prefix = pruningConnectionId.map { "opencode/daex-\($0)/" } ?? "opencode/daex-"
+      func keep(_ id: String) -> Bool { !id.hasPrefix(prefix) || keepingModelIds?.contains(id) == true }
       var pruned = false
       let providers = current.providers.map { entry -> CloudCatalogProvider in
         guard entry.provider == "opencode" else { return entry }
-        let kept = entry.models.filter { !$0.id.hasPrefix(prefix) }
+        let kept = entry.models.filter { keep($0.id) }
         guard kept.count != entry.models.count else { return entry }
         pruned = true
-        let nextDefault = entry.defaultModelId.flatMap { $0.hasPrefix(prefix) ? kept.first?.id : $0 }
+        let nextDefault = entry.defaultModelId.flatMap { keep($0) ? $0 : kept.first?.id }
         return CloudCatalogProvider(
           provider: entry.provider,
           label: entry.label,

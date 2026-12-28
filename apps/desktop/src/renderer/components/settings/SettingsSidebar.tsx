@@ -130,14 +130,14 @@ export function moveSettingsNavFocus(event: React.KeyboardEvent<HTMLElement>): v
 export function SettingsSidebar({
   tabs,
   activeTab,
-  standalone,
+  onBackHome,
   hasProjectSidebar,
   onOpen,
 }: {
   tabs: readonly SettingsTab[];
   activeTab: SettingsTabId;
-  /** Standalone Settings carries its own Back on the page. */
-  standalone: boolean;
+  /** Outside a project, return to Home instead of the last project route. */
+  onBackHome?: () => void;
   /** The project sidebar's footer already has Help. */
   hasProjectSidebar: boolean;
   /** `machineId: null` opens the page on every computer. */
@@ -181,17 +181,15 @@ export function SettingsSidebar({
   return (
     <div className="ade-settings-nav" onKeyDown={moveSettingsNavFocus}>
       <div className="ade-settings-nav-top">
-        {standalone ? null : (
-          <button
-            type="button"
-            className="ade-settings-nav-back"
-            title="Back to where you were"
-            onClick={() => navigate(settingsReturnRoute(routeKey))}
-          >
-            <ArrowLeft size={14} />
-            Back
-          </button>
-        )}
+        <button
+          type="button"
+          className="ade-settings-nav-back"
+          title={onBackHome ? "Back to Home" : "Back to where you were"}
+          onClick={onBackHome ?? (() => navigate(settingsReturnRoute(routeKey)))}
+        >
+          <ArrowLeft size={14} />
+          {onBackHome ? "Back to Home" : "Back"}
+        </button>
         {hasProjectSidebar ? null : <HelpMenu className="ade-settings-nav-help" iconSize={14} />}
       </div>
       <label className="ade-settings-nav-search">

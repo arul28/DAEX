@@ -258,14 +258,14 @@ export function HomeCloudSlot({
   gate,
   accountNotice,
   sendHint,
-  sendHintRetries = false,
+  onRetryHint,
   onAction,
 }: {
   gate: HomeCloudGate | null;
   accountNotice: AdeCloudTrayNotice | null;
   sendHint: string | null;
   /** The hint names a failed read: its Retry runs it again. */
-  sendHintRetries?: boolean;
+  onRetryHint?: () => void;
   onAction: (action: AdeCloudTrayAction) => void;
 }) {
   if (gate?.kind === "connect") {
@@ -281,6 +281,12 @@ export function HomeCloudSlot({
       />
     );
   }
-  const notice = gate?.notice ?? accountNotice ?? (sendHint ? trayNotice("notice", sendHint, sendHint, sendHintRetries ? ["retry"] : []) : null);
-  return notice ? <AdeCloudTray notice={notice} entry="home_composer" onAction={onAction} /> : null;
+  const notice = gate?.notice ?? accountNotice;
+  if (notice) return <AdeCloudTray notice={notice} entry="home_composer" onAction={onAction} />;
+  if (!sendHint) return null;
+  return <AdeCloudTray
+    notice={trayNotice("notice", sendHint, sendHint, onRetryHint ? ["retry"] : [])}
+    entry="home_composer"
+    onAction={action => action === "retry" && onRetryHint ? onRetryHint() : onAction(action)}
+  />;
 }

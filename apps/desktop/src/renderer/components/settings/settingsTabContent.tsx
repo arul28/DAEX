@@ -195,9 +195,9 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     );
   }, [location.pathname, navigate, place, searchParams]);
 
-  // Account-wide, so it sits outside the computer's own part below and keeps
-  // its place in the page: a computer that comes or goes never closes its editor.
-  const connections = <WebSettingsSection entryIds={["agents.api-connections"]}><AccountApiConnections /></WebSettingsSection>;
+  // Each connection shows its own computer access. Keep the editor outside
+  // the machine-specific section so a disconnect cannot close it.
+  const connections = <AccountApiConnections />;
 
   const hasActiveSignIn = useHasActiveSignIn();
   const machineId = machine?.machineId ?? null;

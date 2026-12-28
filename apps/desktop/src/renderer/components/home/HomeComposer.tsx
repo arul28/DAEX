@@ -584,7 +584,8 @@ export default function HomeComposer({
   }, [selected, pickKey]);
   const github = useGithubAccountApp();
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
-  const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
+  const cloudModelRead = useCloudModelCatalog(isCloudTarget);
+  const cloudCatalog = cloudModelRead.catalog;
   const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
   const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
@@ -712,12 +713,22 @@ export default function HomeComposer({
     cloudModelIds: cloudModels,
     computerVersion,
   }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const connectionBlock = !requestedConnection || !selected ? null
-    : personal || !requestedKey || (requestedMachine ? isCloudTarget || (!isNewProject && pick !== requestedPick) : !isCloudTarget)
-      ? "Choose a project available on the computer you selected for this connection."
-      : isCloudTarget && !cloudModels.includes(requestedModelId)
-        ? cloudCatalog ? "This model is unavailable on DAEX Cloud. Check the connection’s access or select another model." : "Checking DAEX Cloud models…"
-        : null;
+  const wrongDestination = requestedConnection && selected && (personal || !requestedKey ||
+    (requestedMachine ? isCloudTarget || (!isNewProject && pick !== requestedPick) : !isCloudTarget));
+  let connectionBlock: string | null = null;
+  let retryConnection: (() => void) | undefined;
+  if (wrongDestination) {
+    connectionBlock = "Choose a project available on the computer you selected for this connection.";
+  } else if (requestedConnection && selected && isCloudTarget) {
+    if (cloudModelRead.loading || (!cloudCatalog && cloudModelRead.error == null)) {
+      connectionBlock = "Checking DAEX Cloud models…";
+    } else if (cloudModelRead.error != null || !cloudModels.includes(requestedModelId)) {
+      connectionBlock = cloudModelRead.error != null
+        ? "Couldn’t check DAEX Cloud models."
+        : "This model is unavailable on DAEX Cloud. Check the connection’s access or select another model.";
+      retryConnection = cloudModelRead.retry;
+    }
+  }
   const askedModelId = requestedConnection || (isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId)) ? requestedModelId : null;
   const effectiveModelId = modelChoice?.id ?? askedModelId ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
@@ -1233,7 +1244,14 @@ export default function HomeComposer({
             permissionModeLocked={locked}
             sendBlockedReason={connectionBlock ?? cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null)}
             aboveComposerSlot={(
-              <HomeCloudSlot gate={cloudGate} accountNotice={effectiveCloudNotice} sendHint={connectionBlock ?? sendHint} sendHintRetries={!connectionBlock && sendHint != null && sendHint === destinationsError && onRetryDestinations != null} onAction={onCloudTrayAction} />
+              <HomeCloudSlot
+                gate={cloudGate}
+                accountNotice={effectiveCloudNotice}
+                sendHint={connectionBlock ?? sendHint}
+                onRetryHint={connectionBlock ? retryConnection :
+                  sendHint != null && sendHint === destinationsError ? onRetryDestinations : undefined}
+                onAction={onCloudTrayAction}
+              />
             )}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}

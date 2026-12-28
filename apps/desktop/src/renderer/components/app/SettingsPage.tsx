@@ -615,7 +615,7 @@ export function SettingsPage({
       tabs={tabs}
       // A computer's AI tools are part of that computer's page.
       activeTab={providersPlace === "computer" ? "machines" : section}
-      standalone={standalone}
+      onBackHome={standalone ? onClose : undefined}
       hasProjectSidebar={hasProjectSidebar}
       onOpen={navigateToTab}
     />
@@ -662,10 +662,9 @@ export function SettingsPage({
           : <RemoteSettingsBanner />}
 
         <div className="ade-settings-page--column" data-measure={NARROW_TABS.has(section) ? "narrow" : undefined}>
-        {/* The top page's banner is its title; screen readers still get one.
-            Standalone Settings keeps the Back button visible so the user is never trapped. */}
+        {/* The top page's banner is its title; screen readers still get one. */}
         <header
-          className={section === "general" && !(standalone && onClose) ? "sr-only" : "ade-settings-page-header"}
+          className={section === "general" ? "sr-only" : "ade-settings-page-header"}
           style={{ marginBottom: section === "general" ? 12 : 20 }}
           data-ph-unmask=""
         >
@@ -684,8 +683,7 @@ export function SettingsPage({
             }}
           >
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, rowGap: 6, minWidth: 0, maxWidth: "100%" }}>
-              {/* One back arrow: inside a sub-page it returns to the parent;
-                  only from a top-level standalone page does it leave Settings. */}
+              {/* Back inside a sub-page returns to its parent. The sidebar leaves Settings. */}
               {subViewOpen ? (
                 <button
                   type="button"
@@ -694,16 +692,6 @@ export function SettingsPage({
                   style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
                 >
                   <ArrowLeft size={18} weight="bold" />
-                </button>
-              ) : standalone && onClose ? (
-                <button
-                  type="button"
-                  aria-label="Back to Home"
-                  onClick={onClose}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: "0 8px 0 4px", marginRight: 6, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
-                >
-                  <ArrowLeft size={16} weight="bold" />
-                  <span>Back to Home</span>
                 </button>
               ) : null}
               {headerOverride?.icon ? <span className="ade-settings-page-title-icon">{headerOverride.icon}</span> : null}
