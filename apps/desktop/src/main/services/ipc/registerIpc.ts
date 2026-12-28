@@ -14218,6 +14218,7 @@ export function registerIpc({
     // Its items in this computer's brain, also with no project here: then the
     // brain opens only those (`accountVault.call`).
     vaultBridge: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
+    gitVaultBridge: accountVaultBridge,
     // ADE Cloud's sign-in setting: the end warning names only keys that are on for ADE Cloud.
     readCloudSignInSetting: async () => {
       const result = await accountSettingsSyncService.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
