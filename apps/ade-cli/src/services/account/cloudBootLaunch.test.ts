@@ -1271,9 +1271,9 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
                 cli: { workGroup: { id: "grp_tests", name: "Tests" }, instanceId: "claude", presetId: "custom" },
                 parentGrant: { parentSessionId: "remote:device-a:lead-1", machineKey: "key-a", wakeToken: "token-token-token-token-1234", spawnKind: "subagent" },
               },
-            // Claude subscriptions launch through the CLI. Use a provider with
+            // Claude and Codex subscriptions launch through the CLI. Use a provider with
             // a Chat sign-in gate for the two SDK cases.
-            } : { chat: { ...chat, provider: "codex", modelId: "openai/gpt-5" } }),
+            } : { chat: { ...chat, provider: "grok", modelId: "grok/grok-4" } }),
             lane: { id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", name: "Fix it" },
           };
           return { launchId: LAUNCH, kind: request.kind, state, request, stages: [] };

@@ -2582,8 +2582,8 @@ private func makeProviderSignInSheet(
   syncService: SyncService,
   onDone: @escaping () -> Void
 ) -> some View {
-  if provider.id == "claude" {
-    ClaudeTerminalSignInSheet(host: syncService, machineName: machineName,
+  if provider.id == "claude" || provider.id == "codex" {
+    ClaudeTerminalSignInSheet(provider: provider.id, host: syncService, machineName: machineName,
       expectedEmail: provider.signsInAgain ? provider.liveProblem?.account : nil) { _ in onDone() }
   } else {
     ProviderSignInSheet(

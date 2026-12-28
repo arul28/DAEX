@@ -815,6 +815,10 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       assertWebMachinePinRoutable("ai.listClaudeApiKeys", pin, client);
       return commands.call("ai.listClaudeApiKeys", {}, { fallback: () => { throw new Error("Key summaries unavailable."); } });
     },
+    listProviderApiKeys: async (provider: "anthropic" | "openai", pin?: RuntimePinArg) => {
+      assertWebMachinePinRoutable("ai.listProviderApiKeys", pin, client);
+      return commands.call("ai.listProviderApiKeys", { provider }, { fallback: () => { throw new Error("Key summaries unavailable."); } });
+    },
     addProviderApiKey: async (args: ApiCredentialStoreArgs, pin?: RuntimePinArg) => {
       assertWebMachinePinRoutable("ai.addProviderApiKey", pin, client);
       const result = await commands.call<{ saved: boolean }>("ai.addProviderApiKey", asRecord(args), mutation);
@@ -830,7 +834,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
     verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      if (args.provider === "claude") {
+      if (args.provider === "claude" || args.provider === "codex") {
         assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
         return commands.call("ai.verifyProviderSignIn", args, mutation);
       }

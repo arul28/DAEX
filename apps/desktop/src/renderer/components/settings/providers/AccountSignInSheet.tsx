@@ -9,7 +9,7 @@ import { isWebClientMode } from "../../../lib/webClientMode";
 import { isUnsupportedAdeActionError } from "../../../../shared/codedError";
 import { isProviderLoginLive, type OpenProjectBinding } from "../../../../shared/types";
 import { providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider, type ProviderLoginStatus } from "../../../../shared/types/providerInstances";
-import { ClaudeTerminalSignInSheet } from "./ClaudeTerminalSignInSheet";
+import { ProviderTerminalSignInSheet } from "./ClaudeTerminalSignInSheet";
 import { accountIdentityLine } from "./accounts/accountPresentation";
 import { pinnedProviderInstances } from "./accounts/useProviderInstances";
 import { providerActionMessage } from "./providerErrorMessage";
@@ -72,7 +72,7 @@ function AccountSignInSheet({
   const queue = useContext(SignInQueueContext);
   const queued = queue != null;
   const { isCloudComputer } = useSettingsMachineScope();
-  const terminal = provider === "claude" && (isCloudComputer || !isThisMachine || isWebClientMode());
+  const terminal = (provider === "claude" || provider === "codex") && (isCloudComputer || !isThisMachine || isWebClientMode());
   const [phase, setPhase] = useState<AccountPhase>(resuming || queued || terminal ? "signing" : "form");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -151,7 +151,7 @@ function AccountSignInSheet({
   }, []);
 
   const startLogin = useCallback(async (id: string) => {
-    if (!api || (!api.loginStart && provider !== "claude")) throw new Error(`This ${BRAND.NAME} host cannot run a sign-in from Settings. Update ${BRAND.NAME} on that machine.`);
+    if (!api || (!api.loginStart && !terminal)) throw new Error(`This ${BRAND.NAME} host cannot run a sign-in from Settings. Update ${BRAND.NAME} on that machine.`);
     const seq = ++startSeqRef.current;
     // A second start (a quick "Try again") supersedes the first; stop the one
     // still running so its CLI does not linger.
@@ -391,7 +391,7 @@ function AccountSignInSheet({
   };
 
   if (terminalId) return (
-    <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={terminalId}
+    <ProviderTerminalSignInSheet provider={provider} pin={pin} machineName={machineName} instanceId={terminalId}
       expectedEmail={expectedAccount} onClose={(ok, savedKey) => {
         if (savedKey) apiKeySaved();
         if (ok) changedRef.current = true;

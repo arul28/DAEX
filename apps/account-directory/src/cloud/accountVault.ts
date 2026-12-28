@@ -212,7 +212,7 @@ async function relayGet(env: RelayEnv, authorization: string, path: string, even
 }
 
 /** How the relay's vault knows a DAEX Cloud reader, and one that understands `withheld` (`vaultCaller` in the push relay). */
-const FOR_CLOUD_HEADERS = { "x-ade-machine-kind": "cloud", "x-ade-vault-where": "1" } as const;
+export const FOR_CLOUD_HEADERS = { "x-ade-machine-kind": "cloud", "x-ade-vault-where": "1" } as const;
 
 /** `scope`: the scope that was read, for a row that does not name it (the older readers never needed it). */
 function vaultRecordOf(raw: unknown, scope?: string): VaultRecord | null {

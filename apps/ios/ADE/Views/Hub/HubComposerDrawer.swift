@@ -334,6 +334,7 @@ struct HubInlineComposer: View {
 
   var canStart: Bool {
     !busy
+      && !cloudCliBlocked
       && !pickedProjectId.isEmpty
       && (isAutoCreateLane || !selectedLaneId.isEmpty)
       && !modelId.isEmpty
@@ -541,6 +542,26 @@ struct HubInlineComposer: View {
         .padding(10)
         .background(ADEColor.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
       }
+      if cloudCodexSignInFailed {
+        WorkCloudCodexKeyRetryView {
+          cloudLaunches.signInsMayHaveChanged()
+          Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        }
+        .padding(.horizontal, 6)
+      } else if cloudClaude {
+        WorkCloudCliNoteView(
+          provider: provider == "codex" ? "codex" : "claude",
+          paused: cloudCliBlocked,
+          onSwitchToCli: { sessionMode = .cli },
+          onSwitchModel: { modelPickerPresented = true }
+        )
+        .padding(.horizontal, 6)
+        // An existing Cloud computer too: a saved key turns Chat on.
+        .task {
+          cloudLaunches.signInsMayHaveChanged()
+          await cloudLaunches.loadCatalogIfNeeded(using: syncService)
+        }
+      }
       composerCard
     }
     .frame(maxWidth: 640)
@@ -578,7 +599,14 @@ struct HubInlineComposer: View {
     .onChange(of: expanded) { _, nowExpanded in
       // The hub collapses us from the outside (tap on the list) by flipping the
       // binding — drop focus so the keyboard goes down with the panel.
-      if !nowExpanded { composerFocused = false }
+      if !nowExpanded {
+        composerFocused = false
+      } else {
+        cloudLaunches.signInsMayHaveChanged()
+        if pickedMachineIsCloud {
+          Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        }
+      }
     }
     // The keyboard can disappear while the panel is open (interactive scroll
     // dismissal). Never leave the panel expanded once the field lost focus —
@@ -612,7 +640,7 @@ struct HubInlineComposer: View {
     // free default first); the account's answer arriving (sign-ins, the model
     // list) or a start ending runs it again, as on the Work screen.
     .task(id: cloudFreeDefaultTaskKey) {
-      if pickedAccountCloud { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+      if pickedMachineIsCloud { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
       guard !Task.isCancelled else { return }
       pickCloudModelIfNeeded()
     }
@@ -621,8 +649,8 @@ struct HubInlineComposer: View {
     .onChange(of: canStartNewProject) { _, _ in reconcileDestination() }
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
-    .onChange(of: cloudClaude, initial: true) { _, required in
-      if required { sessionMode = .cli }
+    .onChange(of: cloudCliProvider, initial: true) { _, required in
+      if required != nil { sessionMode = .cli }
     }
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
@@ -1452,7 +1480,9 @@ struct HubInlineComposer: View {
             enabled: canSend && !isSending,
             sending: isSending,
             accessibilityLabelText: "Start chat",
-            disabledAccessibilityLabel: "Enter a message to start"
+            disabledAccessibilityLabel: cloudCliBlocked
+              ? "\(provider == "codex" ? "Codex" : "Claude") can only run as CLI on \(Brand.cloudName). Switch to CLI or pick another model to use Chat."
+              : "Enter a message to start"
           ) {
             dispatch()
           }
@@ -1873,17 +1903,45 @@ struct HubInlineComposer: View {
     return workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
   }
 
+  private var cloudCodexSignInFailed: Bool {
+    pickedMachineIsCloud
+      && provider == "codex"
+      && cloudCredentialId == nil
+      && cloudLaunches.accountSignIns == nil
+      && cloudLaunches.signInsError != nil
+  }
+
+  private var hasSavedCloudCodexKey: Bool {
+    cloudLaunches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
+  }
+
   var cloudClaude: Bool {
-    workCloudClaudeRequiresCli(onCloud: pickedMachineIsCloud, provider: provider, credentialId: cloudCredentialId)
+    guard !cloudCodexSignInFailed else { return false }
+    return workCloudClaudeRequiresCli(
+      onCloud: pickedMachineIsCloud,
+      provider: provider,
+      credentialId: cloudCredentialId,
+      hasSavedCloudCodexKey: hasSavedCloudCodexKey
+    )
+  }
+
+  private var cloudCliBlocked: Bool {
+    cloudClaude && sessionMode != .cli
+  }
+
+  private var cloudCliProvider: String? {
+    // Codex keeps Chat with a saved key: do not switch to CLI while a fresh sign-ins read is in flight.
+    guard cloudClaude, provider != "codex" || cloudLaunches.hasCurrentAccountSignIns else { return nil }
+    return provider == "codex" ? "codex" : "claude"
   }
 
   private var pickedMachineIsCloud: Bool {
     pickedAccountCloud || syncService.isCloudFleetKey(pickedMachineKey ?? syncService.workspaceMachineKey)
   }
 
-  /// What runs DAEX Cloud's free default again: the pick, its answer, a start ending.
+  /// What runs DAEX Cloud's free default (and existing Cloud computer sign-in refresh) again: the pick, its answer, a start ending.
   private var cloudFreeDefaultTaskKey: String {
-    "\(pickedAccountCloud)|\(cloudFreeDefaultModelId ?? "-")|\(busy)|\(sessionMode)"
+    "\(pickedAccountCloud)|\(pickedMachineIsCloud)|\(cloudFreeDefaultModelId ?? "-")|\(busy)|\(sessionMode)"
   }
 
   /// DAEX Cloud's free default for a new chat (`NewChatCloudPick.freeDefaultModelId`), while DAEX Cloud is picked.

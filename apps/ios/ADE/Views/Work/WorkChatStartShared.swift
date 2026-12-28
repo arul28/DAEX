@@ -11,8 +11,130 @@ func workLaunchCredential(_ modelId: String, option: WorkModelOption?, catalog: 
   (option?.id == modelId ? option?.credentialId : nil) ?? catalog?.models.first { $0.id == modelId }?.credentialId
 }
 
-func workCloudClaudeRequiresCli(onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil) -> Bool {
-  onCloud && provider == "claude" && credentialId == nil && presetId == nil
+func workCloudClaudeRequiresCli(
+  onCloud: Bool,
+  provider: String,
+  credentialId: String?,
+  presetId: String? = nil,
+  hasSavedCloudCodexKey: Bool = false
+) -> Bool {
+  guard onCloud, credentialId == nil, presetId == nil else { return false }
+  if provider == "claude" { return true }
+  if provider == "codex" { return !hasSavedCloudCodexKey }
+  return false
+}
+
+/// Shared single-line Cloud CLI notice strip + info popover used by both
+/// `WorkNewChatScreen` and `HubComposerDrawer` for Claude and Codex on DAEX Cloud.
+struct WorkCloudCliNoteView: View {
+  let provider: String
+  let paused: Bool
+  let onSwitchToCli: () -> Void
+  var onRunLocallyAndCloud: (() -> Void)? = nil
+  let onSwitchModel: () -> Void
+  @State private var showDetails = false
+
+  private var isCodex: Bool { provider == "codex" }
+  private var label: String { isCodex ? "Codex" : "Claude" }
+  private var tint: Color { providerTint(isCodex ? "codex" : "claude") }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 5) {
+        WorkProviderBareLogo(provider: isCodex ? "codex" : "claude", fallbackSymbol: "terminal", tint: tint, size: 13)
+        ViewThatFits(in: .horizontal) {
+          Text("\(label) can only run as CLI on \(Brand.cloudName)").fixedSize()
+          Text("\(label): CLI only on Cloud")
+        }
+        .foregroundStyle(ADEColor.textPrimary)
+        Button { showDetails = true } label: {
+          Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
+        }
+        .foregroundStyle(ADEColor.textSecondary)
+        .accessibilityLabel("Why does \(label) run as CLI on Cloud?")
+        .popover(isPresented: $showDetails) {
+          VStack(alignment: .leading, spacing: 10) {
+            Text(isCodex
+              ? "OpenAI doesn't allow ChatGPT subscriptions in hosted App Server services, so Codex runs in a CLI session on \(Brand.cloudName). You can also use an OpenAI API key or run on your own computer."
+              : "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
+            if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(ADEColor.textSecondary) }
+            if !isCodex {
+              Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
+            }
+          }
+          .font(.subheadline)
+          .lineLimit(nil)
+          .tint(ADEColor.accent)
+          .padding()
+          .frame(width: 288, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .presentationBackground(ADEColor.surfaceBackground)
+          .presentationCompactAdaptation(.popover)
+        }
+        Spacer(minLength: 0)
+      }
+      .font(.caption.weight(.medium))
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 12) { actions(showIcons: true) }.fixedSize()
+        HStack(spacing: 8) { actions(showIcons: true) }.fixedSize()
+        HStack(spacing: 4) { actions(showIcons: false) }.fixedSize()
+        VStack(alignment: .leading, spacing: 4) { actions(showIcons: true) }
+      }
+    }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
+    .modifier(WorkComposerTabSurface(tint: tint))
+  }
+
+  @ViewBuilder private func actions(showIcons: Bool) -> some View {
+    if paused {
+      actionButton("Switch to CLI", symbol: showIcons ? "terminal" : nil, primary: true, action: onSwitchToCli)
+    }
+    if let onRunLocallyAndCloud {
+      actionButton("Run locally + Cloud", symbol: showIcons ? "laptopcomputer" : nil, action: onRunLocallyAndCloud)
+    }
+    actionButton("Switch model", symbol: showIcons ? "arrow.left.arrow.right" : nil, action: onSwitchModel)
+  }
+
+  private func actionButton(_ title: String, symbol: String?, primary: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        if let symbol { Image(systemName: symbol) }
+        Text(title)
+      }
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(primary ? tint : ADEColor.textSecondary)
+      .frame(minHeight: 32)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+/// Compact inline retry notice shown when checking the account's saved Cloud OpenAI API key failed.
+struct WorkCloudCodexKeyRetryView: View {
+  let onRetry: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.caption)
+        .foregroundStyle(ADEColor.warning)
+      Text("Couldn't check your saved OpenAI API key.")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(2)
+      Spacer(minLength: 4)
+      Button("Try again", action: onRetry)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.accent)
+        .buttonStyle(.plain)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
+    .modifier(WorkComposerTabSurface(tint: ADEColor.warning))
+  }
 }
 
 // MARK: - The request

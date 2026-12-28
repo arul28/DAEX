@@ -1013,6 +1013,8 @@ private struct TerminalSignInHold: View {
   let instanceId: String?
   let onReleased: (_ signedIn: Bool) -> Void
   @State private var showingSignIn = false
+  @State private var activeTerminalHost: ProviderAccountsHost?
+  @State private var wakingCloud = false
   @State private var savedClaudeKey = false
   @State private var releasing = false
   @State private var problem: String?
@@ -1025,28 +1027,55 @@ private struct TerminalSignInHold: View {
   var body: some View {
     let machine = target.sync.chatMachineName(sessionId: target.sessionId) ?? "this computer"
     let label = workProviderSignInLabel(provider)
+    let shortLabel = provider == "codex" ? "Codex" : "Claude"
+    let isTerminalProvider = provider == "claude" || provider == "codex"
     let kind = workProviderSignInKind(provider)
     let connected = target.live && target.ownsRoute
+    let hostConnected = host?.providerAccountsConnected == true
+    let sleepingCloudId = hostConnected ? nil : target.sync.sleepingCloudInstanceId(for: host)
     let supported = target.sync.canInvokeChatRemoteAction("work.releaseSignInHold", sessionId: target.sessionId)
     let native = kind != .settings && host?.supportsProviderAccountsAction(settingsProviderSignInAction(kind)) == true
+    let safeInstanceId: String? = {
+      guard let raw = instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+      if raw.hasPrefix("claude-pass-") { return nil }
+      return raw
+    }()
     VStack(alignment: .leading, spacing: 8) {
       Label("Sign in to \(label) on \(machine)", systemImage: "person.crop.circle")
         .font(.subheadline.weight(.semibold))
-      if !connected {
-        Text("Reconnect to continue.").font(.caption)
-      } else if !supported {
+      if !connected && sleepingCloudId == nil {
+        Text("\(machine) is offline. Reconnect to continue.").font(.caption).foregroundStyle(ADEColor.textSecondary)
+      } else if connected && !supported {
         Text("Continue on \(machine) to open this session.").font(.caption)
       } else {
         if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
-        if savedClaudeKey { Text("API key saved. This terminal still needs its Claude login.").font(.caption) }
+        if savedClaudeKey { Text("API key saved. This terminal still needs its \(label) login.").font(.caption) }
         HStack {
-          if provider == "claude" {
+          if isTerminalProvider {
             if problem != nil {
               Button("Retry resume") { release(signedIn: true) }
             } else {
-              Button("Sign in to Claude") { showingSignIn = true }
-                .buttonStyle(ADEKitButtonStyle(prominent: true))
-                .disabled(host?.providerAccountsConnected != true)
+              Button(wakingCloud ? "Waking \(Brand.cloudName)…" : "Sign in to \(shortLabel)") {
+                if let sleepingCloudId {
+                  wakingCloud = true
+                  problem = nil
+                  Task {
+                    let liveHost = await target.sync.claudeAuthHost(instanceId: sleepingCloudId, wake: true)
+                    wakingCloud = false
+                    if let liveHost {
+                      activeTerminalHost = liveHost
+                      showingSignIn = true
+                    } else {
+                      problem = "Couldn’t wake \(Brand.cloudName). Try again."
+                    }
+                  }
+                } else if let host, hostConnected {
+                  activeTerminalHost = host
+                  showingSignIn = true
+                }
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(wakingCloud || (!hostConnected && sleepingCloudId == nil))
             }
           } else {
             if native {
@@ -1070,14 +1099,20 @@ private struct TerminalSignInHold: View {
     .adeKitCard()
     .padding(10)
     .sheet(isPresented: $showingSignIn) {
-      if let host {
-        if provider == "claude" {
-          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId, onKeySaved: { savedClaudeKey = true }) { _ in
+      if let activeHost = activeTerminalHost ?? host {
+        if isTerminalProvider {
+          ClaudeTerminalSignInSheet(
+            provider: provider,
+            host: activeHost,
+            machineName: machine,
+            instanceId: safeInstanceId,
+            onKeySaved: { savedClaudeKey = true }
+          ) { _ in
             release(signedIn: true)
           }
         } else {
           ProviderSignInSheet(
-            provider: provider, machineName: machine, host: host, instanceId: instanceId,
+            provider: provider, machineName: machine, host: activeHost, instanceId: safeInstanceId,
             expected: nil, readAccount: { nil }, onDone: { release(signedIn: true) }
           )
           .presentationDetents([.large])

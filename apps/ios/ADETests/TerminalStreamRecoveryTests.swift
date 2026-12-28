@@ -11,6 +11,20 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     XCTAssertEqual(claudeLoginURL(in: start + "\nPaste code here: ")?.absoluteString, start)
   }
 
+  func testCodexDeviceAuthPromptParsesURLAndCodeWithoutPartialTokens() {
+    let wrapped = "1. Open this link:\r\n   \u{1b}[36mhttps://auth.openai.com/codex/\r\ndevice\u{1b}[0m\r\n"
+    XCTAssertNil(codexDeviceAuthPrompt(in: wrapped).url)
+    XCTAssertNil(codexDeviceAuthPrompt(in: wrapped).code)
+    let partialCode = wrapped + "\r\n2. Enter this code:\r\n   ABCD-12"
+    XCTAssertEqual(codexDeviceAuthPrompt(in: partialCode).url?.absoluteString, "https://auth.openai.com/codex/device")
+    XCTAssertNil(codexDeviceAuthPrompt(in: partialCode).code)
+    let full = partialCode + "345\r\nDevice codes are a common phishing target.\r\n"
+    let parsed = codexDeviceAuthPrompt(in: full)
+    XCTAssertEqual(parsed.url?.absoluteString, "https://auth.openai.com/codex/device")
+    XCTAssertEqual(parsed.code, "ABCD-12345")
+    XCTAssertNil(codexDeviceAuthPrompt(in: "https://evil.example/codex/device\n\nWXYZ-9876\n").url)
+  }
+
   @MainActor
   private final class Session {
     let stream = TerminalStreamClient(hooks: TerminalStreamClientHooks(
@@ -140,5 +154,20 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     XCTAssertTrue(session.controller.hasExited)
     session.output("new", offset: 6)
     XCTAssertFalse(session.controller.hasExited)
+  }
+
+  func testCodexTerminalSignInErrorAndCliHelpers() {
+    let legacyErr = NSError(domain: "ADE", code: 1, userInfo: [NSLocalizedDescriptionKey: "Choose a Claude account on this computer."])
+    XCTAssertTrue(translateAuthTerminalStartError(provider: "codex", error: legacyErr, fallback: "fail").contains("older"))
+    XCTAssertEqual(
+      lastMeaningfulCliErrorLine(in: "\u{1B}[31mError: Device code auth is disabled for your workspace\u{1B}[0m\r\n"),
+      "Error: Device code auth is disabled for your workspace"
+    )
+    XCTAssertTrue(isCodexDeviceSettingsHintRelevant(failureKind: "cli-exit", message: "Error: 403 Forbidden"))
+    XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "cli-exit", message: "Error logging in: error sending request for url (https://auth.openai.com/api/accounts/deviceauth/usercode)"))
+    XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "The computer is asleep."))
+    XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "That computer runs an older DAEX"))
+    XCTAssertTrue(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: false))
+    XCTAssertFalse(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: true))
   }
 }

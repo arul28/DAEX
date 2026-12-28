@@ -352,7 +352,7 @@ export function MachineOnThisComputer({
     return SIGN_IN_PROVIDERS
       .map((provider) => ({ provider, row: computerRow(provider, computer, read, signIns.account, signIns.names, now, providerSignedIn(provider, aiStatus)) }))
       // What it has: a sign-in it uses, or one the account kept from it while it can't be asked.
-      .filter(({ provider, row }) => provider === "claude" || row.held.length > 0);
+      .filter(({ provider, row }) => provider === "claude" || provider === "codex" || row.held.length > 0);
   }, [aiStatus, computer, read, signIns.account, signIns.names]);
   const aiKnown = read.state === "ok" || (aiStatus != null && read.state !== "loading");
   // Why nothing is known (offline, unreachable, no answer): the same words for every provider.
@@ -405,7 +405,7 @@ export function MachineOnThisComputer({
           icon={<ProviderLogo family={provider} size={15} />}
           title={humanizeProvider(provider)}
           value={row.held.map((held) => held.name).filter(Boolean).join(", ") || null}
-          {...(scope.online || provider === "claude" ? {
+          {...(scope.online || provider === "claude" || provider === "codex" ? {
             side: [...new Set(row.held.map((held) => held.how))].join(" · "),
             openLabel: `Open ${humanizeProvider(provider)} on ${hereWords}`,
             onOpen: () => openMachine(scope.machineId, "agents", { provider }),

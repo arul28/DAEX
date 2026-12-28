@@ -5120,6 +5120,13 @@ export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
  */
 export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
 /**
+ * The query field a client sends on `/cloud/launches` and chat message calls when it can render
+ * the private terminal sign-in sheet for Codex (`?codexTerminal=1`). Without
+ * it, older clients receive `kind: "desktop"` instead of `kind: "terminal"`
+ * for Codex so they never show a hardcoded Claude sign-in sheet.
+ */
+export const CLOUD_LAUNCH_CODEX_TERMINAL_QUERY = "codexTerminal";
+/**
  * The reason a launch's own cleanup sends with its computer delete (every
  * desktop and CLI brain since server launches). The server refuses that delete
  * for a computer a cancel or a Retry kept (its `request_id` cleared): an app
@@ -5185,7 +5192,7 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
  * and the web show `reason`.
  */
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
-  { provider: "codex", label: "Codex", remoteSignIn: "device", reason: null, accountSignIn: "codex" },
+  { provider: "codex", label: "Codex", remoteSignIn: "terminal", reason: "Codex requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: "codex" },
   { provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", reason: null, accountSignIn: "copilot" },
   { provider: "grok", label: "Grok", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
   { provider: "kimi", label: "Kimi Code", remoteSignIn: "device", reason: null, accountSignIn: null },

@@ -118,7 +118,7 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
   const replaceSearch = useReplaceSearch();
   const tab = params.get("tab");
   const raw = tab === "cloud" || tab === "ade-cloud" ? "cloud" : params.get(PROVIDER_COMPUTER_PARAM) ?? params.get("machine");
-  const requested = raw && provider === "claude" ? claudeMachineParam(raw) : raw;
+  const requested = raw ? claudeMachineParam(raw) : raw;
   const activeId = machines.find((entry) => entry.isActiveBinding)?.machineId;
   const { computers, view, picked, fallback } = useMemo(
     () => providerComputerRoute(requested, activeId, signIns.computers, signIns.reads),
@@ -209,13 +209,14 @@ export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
   }, [check, reload, announce]);
   const logins = accounts.loading || accounts.bridgeMissing || accounts.error ? null : {
     ...machineLogins(provider, accounts.instances, accounts.snapshot),
-    // Claude can report OAuth even when an environment or saved key supplies access.
-    hasApiKey: provider === "claude" && ctx.hasKeyFor("anthropic"),
+    // Claude and Codex can report OAuth even when an environment or saved key supplies access.
+    hasApiKey: provider === "claude" ? ctx.hasKeyFor("anthropic") : ctx.hasKeyFor("openai"),
   };
   const report = useContext(ReportSummary);
   const { machineId } = useSettingsMachineScope();
-  const auth = ctx.status?.availableProviders?.claude?.auth;
-  const summary = logins?.signedIn === 0 && logins.hasApiKey && auth?.ready
+  const availability = ctx.status?.availableProviders?.[provider];
+  const authReady = typeof availability === "boolean" ? availability : availability?.auth?.ready;
+  const summary = logins?.signedIn === 0 && logins.hasApiKey && authReady
     ? "API key" : logins?.text;
   useEffect(() => {
     if (!summary || !report) return;

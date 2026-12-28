@@ -572,6 +572,9 @@ struct WorkProviderSignInCard: View {
   private let authHost: ProviderAccountsHost?
   private let authInstanceId: String?
   @State private var showTerminal = false
+  @State private var activeTerminalHost: ProviderAccountsHost?
+  @State private var wakingCloud = false
+  @State private var wakeFailed = false
   @State private var savedClaudeKey = false
   @State private var addingKey = false
   @StateObject private var controller: WorkProviderSignInController
@@ -606,8 +609,16 @@ struct WorkProviderSignInCard: View {
   private var linkHost: String? { controller.url.flatMap { URL(string: $0)?.host }.map { $0.replacingOccurrences(of: "www.", with: "") } }
 
   var body: some View {
-    if provider == "claude" {
-      ClaudeSignInCard(machineName: machineName, onClose: {
+    if provider == "claude" || provider == "codex" {
+      let shortLabel = provider == "codex" ? "Codex" : "Claude"
+      let connected = authHost?.providerAccountsConnected == true
+      let sleepingCloudId = connected ? nil : SyncMenuSafePublisher.shared.service.sleepingCloudInstanceId(for: authHost)
+      let safeInstanceId: String? = {
+        guard let raw = authInstanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("claude-pass-") { return nil }
+        return raw
+      }()
+      ClaudeSignInCard(provider: provider, machineName: machineName, onClose: {
         controller.close()
         onDismiss()
       }) {
@@ -615,14 +626,48 @@ struct WorkProviderSignInCard: View {
           Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
             .font(.caption)
         }
-        Button("Sign in to Claude") { showTerminal = true }
-          .buttonStyle(ADEKitButtonStyle(prominent: true))
-          .disabled(authHost?.providerAccountsConnected != true)
-          .sheet(isPresented: $showTerminal) {
-            if let authHost {
-              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId, onKeySaved: { savedClaudeKey = true }) { _ in onSignedIn() }
+        Button(wakingCloud ? "Waking \(Brand.cloudName)…" : "Sign in to \(shortLabel)") {
+          if let sleepingCloudId {
+            wakeFailed = false
+            wakingCloud = true
+            Task {
+              let liveHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: sleepingCloudId, wake: true)
+              wakingCloud = false
+              if let liveHost {
+                activeTerminalHost = liveHost
+                showTerminal = true
+              } else {
+                wakeFailed = true
+              }
             }
+          } else if let authHost, connected {
+            activeTerminalHost = authHost
+            showTerminal = true
           }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .disabled(wakingCloud || (!connected && sleepingCloudId == nil))
+        .sheet(isPresented: $showTerminal) {
+          if let host = activeTerminalHost ?? authHost {
+            ClaudeTerminalSignInSheet(
+              provider: provider,
+              host: host,
+              machineName: machineName,
+              instanceId: safeInstanceId,
+              fallbackToDefaultAccount: true,
+              onKeySaved: { savedClaudeKey = true }
+            ) { _ in onSignedIn() }
+          }
+        }
+        if wakeFailed {
+          Text("Couldn’t wake \(Brand.cloudName). Try again.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.dangerText)
+        } else if !connected && sleepingCloudId == nil {
+          Text("\(machineName) is offline. Reconnect it to sign in.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
         if let onUseFreeModel { freeModelOffer(onUseFreeModel) }
       }
       .onDisappear { controller.close() }

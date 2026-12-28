@@ -309,11 +309,11 @@ private struct SettingsCloudProviderRow: View {
   }
 
   private var status: (text: String, tone: ADEKitTone) {
-    if perComputer { return ("Per computer", .neutral) }
-    if provider.provider == "opencode" && !saved && !hasConnection { return ("Optional", .neutral) }
     if isCodex {
       return saved ? ("Key saved", .ok) : ("Per computer", .neutral)
     }
+    if perComputer { return ("Per computer", .neutral) }
+    if provider.provider == "opencode" && !saved && !hasConnection { return ("Optional", .neutral) }
     switch provider.remoteSignIn {
     case "desktop": return carried == true ? ("Signed in from \(Brand.name) desktop", .ok) : ("Sign in from \(Brand.name) desktop", .neutral)
     case "api_key":
@@ -325,12 +325,12 @@ private struct SettingsCloudProviderRow: View {
   }
 
   private var line: String {
-    if perComputer { return "Not shared. Sign in on each cloud computer" }
     if isCodex {
       return saved
         ? "\(signIn?.keyName ?? "OpenAI API key") saved to your account. ChatGPT sign-ins stay on each cloud computer."
         : "ChatGPT sign-ins stay on each cloud computer. Or save an OpenAI API key for API usage."
     }
+    if perComputer { return "Not shared. Sign in on each cloud computer" }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
     if provider.provider == "opencode", !saved { return "Share an API connection or add an OpenRouter key." }
     switch provider.remoteSignIn {
@@ -358,7 +358,7 @@ private struct SettingsCloudProviderRow: View {
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      if !perComputer, (provider.remoteSignIn == "api_key" || isCodex), let signIn {
+      if (!perComputer && provider.remoteSignIn == "api_key") || isCodex, let signIn {
         if editing {
           HStack(spacing: 8) {
             SecureField(signIn.keyName, text: $value)

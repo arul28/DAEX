@@ -421,9 +421,9 @@ export function ProviderDetailsBody({
     </section>
   ) : null;
 
-  const refreshClaudeKeys = descriptor.id === "claude" ? async () => {
-    await refreshStatus({ force: true, silent: true, refreshProvider: "claude" });
-  } : undefined;
+  const refreshProviderKeys = async () => {
+    await refreshStatus({ force: true, silent: true, refreshProvider: descriptor.id });
+  };
   const keys = (
     <ProviderApiKeysPanel
       provider={descriptor.id}
@@ -444,9 +444,9 @@ export function ProviderDetailsBody({
               );
               await ctx.actions.refreshStatus({ force: true, refreshOpenCodeInventory: true });
             }
-          : refreshClaudeKeys
+          : refreshProviderKeys
       }
-      onAfterRemove={refreshClaudeKeys}
+      onAfterRemove={refreshProviderKeys}
     />
   );
   const context = machineFirst && !ctx.projectPin ? null : (

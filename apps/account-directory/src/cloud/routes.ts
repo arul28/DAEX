@@ -40,7 +40,7 @@ import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
-import { routeAccountSignIns } from "./accountSignIns";
+import { hasSavedCloudSignInKey, routeAccountSignIns } from "./accountSignIns";
 import { apiConnectionPath, routeApiConnections } from "./apiConnections";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
@@ -127,6 +127,7 @@ import {
   CLOUD_NO_FREE_PLAN_WAY_OUT,
   CLOUD_COMPUTER_KEPT_CODE,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
+  CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_FAILED_COMPUTER_KEPT,
   CLOUD_LAUNCH_CLEANUP_DELETE_REASON,
   CLOUD_REPO_SNAPSHOT_METADATA,
@@ -3665,6 +3666,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
+    hasSavedCodexKey: async () => hasSavedCloudSignInKey(env, request.headers.get("authorization"), "codex"),
     wakeComputer: provider
       ? async (computer, options) => {
         const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
@@ -4175,6 +4177,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return providerCall(() => routeChatMessages(request, env, caller.userId, chatMessages.machineKey, chatMessages.chatId, chatMessages.rest, {
       now,
       waitUntil,
+      codexTerminal: url.searchParams.get(CLOUD_LAUNCH_CODEX_TERMINAL_QUERY) === "1",
       wake: chatWakeFor(request, env, caller.userId, provider, ctx, launchDepsFor(request, env, caller.userId, provider, ctx)),
     }));
   }

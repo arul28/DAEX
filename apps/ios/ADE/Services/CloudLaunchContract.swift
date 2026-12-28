@@ -433,7 +433,7 @@ struct CloudCatalogFree: Decodable, Equatable, Hashable {
 struct CloudCatalogProvider: Decodable, Equatable {
   let provider: String
   let label: String
-  /// `device`, `url_paste`, `api_key` or `desktop`.
+  /// `device`, `url_paste`, `terminal`, `api_key` or `desktop`.
   let remoteSignIn: String
   let defaultModelId: String?
   let models: [CloudCatalogModel]
@@ -556,6 +556,10 @@ extension CloudServerClient {
 
   /// The query field `CLOUD_LAUNCH_ZEN_QUERY` in the server's contract.
   static let cloudLaunchZenQuery = "zenFreeModel"
+  /// The query field `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY` in the server's contract.
+  static let cloudLaunchCodexTerminalQuery = "codexTerminal"
+  /// Chat message calls send it too: a queued message can wait on a launch's sign-in step.
+  static let codexTerminalQuery = [URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1")]
 
   /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
   /// the DAEX Free Models this app knows. The server leaves any other out.
@@ -564,10 +568,14 @@ extension CloudServerClient {
   }
 
   /// A launch call's query: every launch call says this app knows OpenCode
-  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), so the
-  /// server may offer it there, and names the DAEX Free Models it knows.
+  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows
+  /// Codex's private terminal sign-in sheet (`cloudLaunchCodexTerminalQuery`),
+  /// and names the DAEX Free Models it knows.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
-    extra + [URLQueryItem(name: cloudLaunchZenQuery, value: "1"), knownFreeModels]
+    extra + [
+      URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
+      knownFreeModels,
+    ] + codexTerminalQuery
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {

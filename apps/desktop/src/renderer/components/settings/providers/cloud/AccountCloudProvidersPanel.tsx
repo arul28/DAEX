@@ -277,8 +277,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
             const accounts = onOpenAccounts && hasComputerAccounts(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
             const action: ProviderTileAction | null = openCode && edit
               ? { kind: "button", label: saved?.saved ? "Edit OpenRouter" : "OpenRouter", aria: saved?.saved ? "Edit OpenRouter key" : "Add OpenRouter key", run: edit }
-              : accounts && edit && saved?.saved
-              // The tile opens the accounts, so the saved key needs its own way in.
+              : (accounts || descriptor.id === "codex") && edit && saved?.saved
+              // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
               ? { kind: "button", label: "Edit key", aria: `Edit your ${descriptor.label} key`, run: edit }
               : edit && !saved?.saved && tile.state !== "connected"
                 ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
@@ -295,7 +295,11 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={action}
-                onOpen={openCode && !openCodeOnly ? onOpenCode : accounts ?? (descriptor.id === "claude" ? () => navigate(settingsRouteFor("agents.provider.claude", "cloud")) : edit)}
+                onOpen={openCode && !openCodeOnly
+                  ? onOpenCode
+                  : accounts ?? (descriptor.id === "claude" || descriptor.id === "codex"
+                    ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
+                    : edit)}
                 wrapFacts
               />
             );

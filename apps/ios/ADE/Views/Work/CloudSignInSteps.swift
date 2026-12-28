@@ -6,16 +6,19 @@ import UIKit
 
 /// Shared by a pending launch, a sign-in hold and a child waiting on its Lead.
 struct ClaudeSignInCard<Content: View>: View {
+  var provider: String = "claude"
   var machineName: String = Brand.cloudName
   var showsDescription = true
   var onClose: (() -> Void)? = nil
   @ViewBuilder let content: () -> Content
 
+  private var label: String { provider == "codex" ? "Codex" : "Claude" }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 9) {
-        WorkProviderLogo(provider: "claude", tint: providerTint("claude"), size: 22)
-        Text("Sign in to Claude").font(.subheadline.weight(.semibold))
+        WorkProviderLogo(provider: provider, tint: providerTint(provider), size: 22)
+        Text("Sign in to \(label)").font(.subheadline.weight(.semibold))
         Spacer(minLength: 0)
         if let onClose {
           Button(action: onClose) {
@@ -123,7 +126,9 @@ struct CloudSignInStepDetail: View {
   @State private var showTerminal = false
   @State private var connecting = false
   @State private var verified = false
-  private var isTerminal: Bool { signIn.kind == "terminal" || signIn.provider == "claude" }
+  private var isTerminal: Bool { signIn.kind == "terminal" || signIn.provider == "claude" || signIn.provider == "codex" }
+  private var terminalProvider: String { signIn.provider == "codex" ? "codex" : "claude" }
+  private var terminalLabel: String { terminalProvider == "codex" ? "Codex" : "Claude" }
   /// Dropped on send: the keyboard would hide the answer under the field.
   @FocusState private var fieldFocused: Bool
 
@@ -157,10 +162,10 @@ struct CloudSignInStepDetail: View {
           .font(.caption).foregroundStyle(.green)
       } else if isTerminal {
         if verified {
-          Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle")
+          Label("Signed in to \(terminalLabel) · Waiting for setup…", systemImage: "checkmark.circle")
             .font(.caption).foregroundStyle(.green)
         } else {
-          ClaudeSignInCard(showsDescription: false) { terminalStep }
+          ClaudeSignInCard(provider: terminalProvider, showsDescription: false) { terminalStep }
         }
       } else if signIn.kind == "desktop" {
         line(cloudDesktopSignInSentence(label: signIn.label))
@@ -277,8 +282,9 @@ struct CloudSignInStepDetail: View {
 
   @ViewBuilder private var switchMenu: some View {
     if launchId != nil, let providers = launches.catalog?.providers {
+      let codexKeySaved = launches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
       Menu("Switch model") {
-        ForEach(providers.filter { isCli || $0.provider != "claude" }, id: \.provider) { provider in
+        ForEach(providers.filter { isCli || ($0.provider != "claude" && ($0.provider != "codex" || codexKeySaved)) }, id: \.provider) { provider in
           let models = provider.models.filter {
             $0.id != entry?.shownModelId && (!isCli || !workIsAdeFreeModel($0.id))
           }
@@ -327,7 +333,7 @@ struct CloudSignInStepDetail: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       HStack {
-        Button(connecting ? "Connecting…" : "Sign in to Claude") {
+        Button(connecting ? "Connecting…" : "Sign in to \(terminalLabel)") {
           guard let instanceId else { return }
           connecting = true
           error = nil
@@ -351,8 +357,9 @@ struct CloudSignInStepDetail: View {
     .sheet(isPresented: $showTerminal) {
       let token = attempt
       if let terminalHost {
-        ClaudeTerminalSignInSheet(host: terminalHost, machineName: Brand.cloudName,
-                                  instanceId: signIn.providerInstanceId, onKeySaved: {
+        let canUseApiKey = launchId != nil && (signIn.providerInstanceId == nil || signIn.providerInstanceId == terminalProvider)
+        ClaudeTerminalSignInSheet(provider: terminalProvider, host: terminalHost, machineName: Brand.cloudName,
+                                  instanceId: signIn.providerInstanceId, allowApiKey: canUseApiKey, onKeySaved: {
           guard token == attempt else { return }
           Task { await onDone() }
         }) { _ in

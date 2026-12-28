@@ -16,16 +16,21 @@ export function cliChildWaitRequest(childId: string, itemId: string, title: stri
 /** Only routing information travels with a child card. The live PTY, its
  * output and the browser link stay between the computer and the person. */
 export function claudeCloudSignInRequest(instanceId: string, {
-  launchId, accountId, machineKey, itemId = "claude_cloud_sign_in:" + (launchId ?? instanceId),
-}: { launchId?: string; accountId?: string | null; machineKey?: string | null; itemId?: string } = {}) {
-  const title = "Sign in to Claude";
-  const question = launchId ? "Claude needs a sign-in on the new cloud computer." : "Claude needs you to sign in again on this computer.";
+  provider = "claude",
+  launchId,
+  accountId,
+  machineKey,
+  itemId = (provider === "codex" ? "codex_cloud_sign_in:" : "claude_cloud_sign_in:") + (launchId ?? instanceId),
+}: { provider?: "claude" | "codex"; launchId?: string; accountId?: string | null; machineKey?: string | null; itemId?: string } = {}) {
+  const label = provider === "codex" ? "Codex" : "Claude";
+  const title = `Sign in to ${label}`;
+  const question = launchId ? `${label} needs a sign-in on the new cloud computer.` : `${label} needs you to sign in again on this computer.`;
   return {
     requestId: itemId, itemId, source: "ade", kind: "structured_question", title, description: question,
     questions: [{ id: "login", header: title, question, allowsFreeform: false,
       options: [{ label: title, value: "verified" }] }],
     blocking: true, allowsFreeform: false, canProceedWithoutAnswer: false, turnId: null,
-    providerMetadata: { claude_cloud_sign_in: { instanceId, launchId, accountId, machineKey } },
+    providerMetadata: { claude_cloud_sign_in: { provider, instanceId, launchId, accountId, machineKey } },
   } satisfies PendingInputRequest;
 }
 

@@ -184,9 +184,9 @@ struct ProviderAccountSignInSheet: View {
   }
 
   @ViewBuilder var body: some View {
-    if account.provider == "claude" {
+    if account.provider == "claude" || account.provider == "codex" {
       if let authHost {
-        ClaudeTerminalSignInSheet(host: authHost, machineName: machineName ?? "This computer", instanceId: account.id,
+        ClaudeTerminalSignInSheet(provider: account.provider, host: authHost, machineName: machineName ?? "This computer", instanceId: account.id,
                                   expectedEmail: account.account?.email, onSignedIn: onDone)
       } else {
         Text("Connect to this computer to sign in.")

@@ -178,6 +178,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// The whole answer of that read, for the new chat's free default
   /// (`workCloudNothingSignedIn`). Nil until read.
   @Published private(set) var accountSignIns: CloudAccountSignIns?
+  /// Error from the last failed `GET /cloud/sign-ins` read; nil when idle or succeeded.
+  @Published private(set) var signInsError: String?
 
   private var pollTask: Task<Void, Never>?
   /// Bumped for each poll loop and by `reset`: a loop clears the handle only while it is still the current one.
@@ -186,7 +188,12 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var accountGeneration = 0
   /// The account generation whose ADE Cloud sign-ins were read: a read that
   /// failed or was cancelled leaves it behind, so the next load reads again.
-  private var signInsReadGeneration: Int?
+  @Published private(set) var signInsReadGeneration: Int?
+  /// True only once `accountSignIns` reflects a completed read since the last
+  /// `signInsMayHaveChanged()` or account switch (not a stale cached value while a reload is in flight).
+  var hasCurrentAccountSignIns: Bool {
+    signInsReadGeneration == accountGeneration && accountSignIns != nil
+  }
   /// Bumped when a save's answer lands or the sign-ins may have changed: a
   /// read that started before it is older than what the store knows.
   private var signInsRevision = 0
@@ -341,9 +348,13 @@ final class AccountCloudLaunchStore: ObservableObject {
     // Whether a desktop-only sign-in (Antigravity) already reached ADE Cloud.
     guard generation == accountGeneration else { return }
     let stamp = signInsStamp()
+    signInsError = nil
     do {
       noteAccountSignIns(try await client.accountSignIns(), readAt: stamp)
     } catch {
+      if stamp == signInsStamp() {
+        signInsError = cloudServerFailureMessage(error)
+      }
       cloudLaunchLog.notice("cloud_launches read=sign_ins failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
   }
@@ -359,6 +370,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// picker's list. Reads nothing by itself.
   func signInsMayHaveChanged() {
     signInsReadGeneration = nil
+    signInsError = nil
     signInsRevision &+= 1
   }
 
@@ -386,12 +398,13 @@ final class AccountCloudLaunchStore: ObservableObject {
   private func keepSignIns(_ answer: CloudAccountSignIns) {
     carriedSignIns = answer.carried
     accountSignIns = answer
+    signInsError = nil
     signInsReadGeneration = answer.unknown ? nil : accountGeneration
   }
 
   /// The model the picker starts on: the last one used, when the list still
   /// has it, else the first provider that signs in on the computer.
-  func defaultModel(cli: Bool = false) -> (provider: String, modelId: String)? {
+  func defaultModel(cli: Bool = false, allowTerminal: Bool = true) -> (provider: String, modelId: String)? {
     guard let catalog else { return nil }
     func allowed(_ id: String) -> Bool { !cli || !workIsAdeFreeModel(id) }
     if let saved = UserDefaults.standard.dictionary(forKey: Self.lastModelKey) as? [String: String],
@@ -400,7 +413,9 @@ final class AccountCloudLaunchStore: ObservableObject {
       return (provider, modelId)
     }
     let providers = catalog.providers.filter { $0.models.contains { allowed($0.id) } }
-    let first = providers.first { $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" } ?? providers.first
+    let first = providers.first {
+      $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" || ((cli || allowTerminal) && $0.remoteSignIn == "terminal")
+    } ?? providers.first
     guard let first else { return nil }
     let modelId = first.models.contains(where: { allowed($0.id) && $0.id == first.defaultModelId }) ? first.defaultModelId : first.models.first(where: { allowed($0.id) })?.id
     return modelId.map { (first.provider, $0) }
@@ -1353,6 +1368,8 @@ final class AccountCloudLaunchStore: ObservableObject {
     pollGeneration += 1
     carriedSignIns = [:]
     accountSignIns = nil
+    signInsError = nil
+    signInsReadGeneration = nil
     accountGeneration += 1
     catalog = nil
     catalogError = nil

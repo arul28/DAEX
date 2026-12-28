@@ -340,14 +340,14 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
 
     // Valid switch updates request.chat in place and preserves original switchedFrom across subsequent switches.
     const switched = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {
-      provider: "codex",
-      modelId: "gpt-5.4",
+      provider: "cursor",
+      modelId: "cursor/composer-2",
     });
     expect(switched.status).toBe(200);
     const body = await switched.json() as { request: { chat: Row } };
     expect(body.request.chat).toMatchObject({
-      provider: "codex",
-      modelId: "gpt-5.4",
+      provider: "cursor",
+      modelId: "cursor/composer-2",
       prompt: "Ship the fix",
       switchedFrom: { provider: "claude", modelId: "claude-sonnet-5-6" },
     });

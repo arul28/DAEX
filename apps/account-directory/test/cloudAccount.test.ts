@@ -4653,7 +4653,7 @@ describe("ADE Cloud server launcher", () => {
     const MIN = 60_000;
     const milliFor = (minutes: number) => Math.round((minutes * MIN * 1000) / HOUR);
     const signIn = (at: number) => ({
-      provider: "codex", label: "Codex", kind: "device", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
+      provider: "grok", label: "Grok", kind: "device", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
       userCode: "ABCD-1234", needsPastedCode: false, signInId: null, reason: null, expiresAt: at + 15 * MIN,
     });
     const stages = (body: Row) => harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, body);

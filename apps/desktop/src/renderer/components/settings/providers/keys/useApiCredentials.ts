@@ -72,12 +72,17 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
     };
   }, []);
 
-  // Web may add, but never overwrite a stored key. Only Claude exposes summaries.
-  const webClaude = isWebClientMode() && key === "anthropic";
+  // Web may add, but never overwrite a stored key. Claude and Codex expose summaries.
+  const webProviderKey = isWebClientMode() && (key === "anthropic" || key === "openai") ? key : null;
   const reload = useCallback(async () => {
     const api = bridge();
-    const list = webClaude ? window.ade.ai.listClaudeApiKeys
-      : api ? (target: OpenProjectBinding | null) => api.list({}, target) : undefined;
+    const list = webProviderKey === "anthropic"
+      ? window.ade.ai.listClaudeApiKeys
+      : webProviderKey === "openai"
+        ? (window.ade.ai.listProviderApiKeys
+            ? (target: OpenProjectBinding | null) => window.ade.ai.listProviderApiKeys!("openai", target)
+            : undefined)
+        : api ? (target: OpenProjectBinding | null) => api.list({}, target) : undefined;
     if (!list) {
       setBridgeMissing(true);
       setLoading(false);
@@ -94,7 +99,7 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
     } finally {
       if (aliveRef.current) setLoading(false);
     }
-  }, [pinKey, wanted, webClaude]);
+  }, [pinKey, wanted, webProviderKey]);
 
   useEffect(() => {
     setLoading(true);
@@ -103,11 +108,11 @@ export function useApiCredentials(providers: readonly string[]): ApiCredentialsS
 
   const store = useCallback(async (args: ApiCredentialStoreArgs) => {
     const api = bridge();
-    if (webClaude && window.ade.ai.addProviderApiKey) await window.ade.ai.addProviderApiKey(args, pin);
+    if (webProviderKey && window.ade.ai.addProviderApiKey) await window.ade.ai.addProviderApiKey(args, pin);
     else if (api) await api.store(args, pin);
     else throw new Error("This window cannot save API keys.");
     await reload();
-  }, [pin, reload, webClaude]);
+  }, [pin, reload, webProviderKey]);
 
   const remove = useCallback(async (provider: string, credentialId: string) => {
     const api = bridge();

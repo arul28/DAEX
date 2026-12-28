@@ -35,7 +35,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { launchOriginOf, ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { addLaunchMessage, cancelLaunchMessageStatement, LAUNCH_MESSAGE_ID, launchMessageOf } from "./launchMessages";
 import { noteLaunchComputerUse } from "./launchComputerUse";
-import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
+import { activeContinueLaunch, adaptSignInForClient, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
 import { chatWakeFailed, type WakeStage } from "../operationalFailures";
@@ -335,7 +335,7 @@ function stateFromLaunch(message: CloudLaunchMessage): CloudChatMessageState {
   return message.state;
 }
 
-async function messageOf(env: CloudEnv, keys: UserKeys, row: ChatMessageRow, opened?: MessageBody): Promise<CloudChatQueuedMessage> {
+async function messageOf(env: CloudEnv, keys: UserKeys, row: ChatMessageRow, codexTerminal: boolean, opened?: MessageBody): Promise<CloudChatQueuedMessage> {
   const body = opened ?? await openBody(keys, row);
   let state = row.state;
   let error = row.error;
@@ -375,7 +375,7 @@ async function messageOf(env: CloudEnv, keys: UserKeys, row: ChatMessageRow, ope
     attachments: body.attachments,
     provider: row.provider,
     modelId: row.model_id,
-    signIn,
+    signIn: signIn && adaptSignInForClient(signIn, codexTerminal),
     error,
     launchId: row.launch_id,
     createdAt: row.created_at,
@@ -432,6 +432,8 @@ export type ChatMessageDeps = {
   now: number;
   waitUntil?: (promise: Promise<unknown>) => void;
   wake: ChatWake | null;
+  /** The client draws Codex's private terminal sign-in (`CLOUD_LAUNCH_CODEX_TERMINAL_QUERY`). */
+  codexTerminal: boolean;
 };
 
 /* ---- Person routes: /cloud/chats/:m/:c/messages[/:msg] ---- */
@@ -772,7 +774,7 @@ export async function routeChatMessages(
   deps: ChatMessageDeps,
 ): Promise<Response> {
   if (rest.length === 0) {
-    if (request.method === "GET") return await handleList(env, userId, machineKey, chatId, deps.now);
+    if (request.method === "GET") return await handleList(env, userId, machineKey, chatId, deps);
     if (request.method === "POST") return await handleSend(request, env, userId, machineKey, chatId, deps);
     return notFound();
   }
@@ -786,7 +788,7 @@ export async function routeChatMessages(
   return notFound();
 }
 
-async function handleList(env: CloudEnv, userId: string, machineKey: string, chatId: string, now: number): Promise<Response> {
+async function handleList(env: CloudEnv, userId: string, machineKey: string, chatId: string, { now, codexTerminal }: ChatMessageDeps): Promise<Response> {
   const chat = await resolveTarget(env, userId, machineKey, chatId);
   if (!chat) return notFound();
   const keys = await userKeys(env, userId, now);
@@ -803,7 +805,7 @@ async function handleList(env: CloudEnv, userId: string, machineKey: string, cha
     const body = await openBody(keys, row);
     // Internal remote child wakes are drained by the computer and never shown as user chat bubbles.
     if (body.remoteWake) continue;
-    visible.push(await messageOf(env, keys, row, body));
+    visible.push(await messageOf(env, keys, row, codexTerminal, body));
   }
   return json({ messages: visible });
 }
@@ -1054,7 +1056,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
         : { state: routed?.computer && routed.computer.status === "running" ? "awake" : "waking" };
     const stored = await openBody(keys, repeat);
     return json({
-      message: await messageOf(env, keys, repeat, stored),
+      message: await messageOf(env, keys, repeat, deps.codexTerminal, stored),
       wake,
       ...controlsKeptOf(stored),
     } satisfies CloudChatMessageAddResult, 200);
@@ -1137,7 +1139,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     const wake: CloudWakeOutcome = { state: held && askTo ? "awake" : checked.state };
     logCloud("cloud.chat_message_queued", { userId, instanceId: computer.instance_id, wake: wake.state });
     // Another request with the same id may have stored the message first: the answer is about the stored one.
-    return json({ message: await messageOf(env, keys, row), wake, ...controlsKeptOf(created ? input : await openBody(keys, row)) } satisfies CloudChatMessageAddResult, created ? 201 : 200);
+    return json({ message: await messageOf(env, keys, row, deps.codexTerminal), wake, ...controlsKeptOf(created ? input : await openBody(keys, row)) } satisfies CloudChatMessageAddResult, created ? 201 : 200);
   }
   // A scout's computer is gone (idle cleanup, plan cleanup, manual delete, provider removal): never start a lane launch.
   if (input.botAsk || await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) {
@@ -1178,7 +1180,7 @@ async function handleSendWake(request: Request, env: CloudEnv, userId: string, m
       : routed?.held
         ? { state: "moving" }
         : { state: routed?.computer && routed.computer.status === "running" ? "awake" : "waking" };
-    return json({ message: await messageOf(env, keys, repeat), wake } satisfies CloudChatMessageAddResult, 200);
+    return json({ message: await messageOf(env, keys, repeat, deps.codexTerminal), wake } satisfies CloudChatMessageAddResult, 200);
   }
 
   const capped = await capsRefusal(env, userId, chat, now);
@@ -1221,7 +1223,7 @@ async function handleSendWake(request: Request, env: CloudEnv, userId: string, m
   }
   const wake: CloudWakeOutcome = { state: held && askTo ? "awake" : checked.state };
   logCloud("cloud.chat_remote_wake_queued", { userId, instanceId: computer.instance_id, wake: wake.state });
-  return json({ message: await messageOf(env, keys, row), wake } satisfies CloudChatMessageAddResult, created ? 201 : 200);
+  return json({ message: await messageOf(env, keys, row, deps.codexTerminal), wake } satisfies CloudChatMessageAddResult, created ? 201 : 200);
 }
 
 /**
@@ -1261,7 +1263,7 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   if (running) {
     // A launch's later messages carry no settings: a changed access level would not go with this one.
     if (controlsRequired) return fail("controls_need_computer", CONTROLS_MOVING_MESSAGE, 409);
-    return await addToLaunch(env, keys, userId, chat, input, running, now);
+    return await addToLaunch(env, keys, userId, chat, input, running, deps);
   }
 
   const [lane, facts] = await Promise.all([
@@ -1338,23 +1340,24 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
     // Its later messages carry no settings, as with a launch found running above.
     if (controlsRequired) return fail("controls_need_computer", CONTROLS_MOVING_MESSAGE, 409);
     const latest = await env.DB.prepare("select * from cloud_launches where launch_id = ?").bind(record.launchId).first<LaunchRow>();
-    if (latest) return await addToLaunch(env, keys, userId, chat, input, latest, now);
+    if (latest) return await addToLaunch(env, keys, userId, chat, input, latest, deps);
   }
   const { row, created } = await insertRow(env, keys, userId, chat, input, { instanceId: null, launchId: record.launchId, viaLaunch: true }, now);
   logCloud("cloud.chat_message_launch", { userId, launchId: record.launchId });
   return json({
-    message: await messageOf(env, keys, row),
+    message: await messageOf(env, keys, row, deps.codexTerminal),
     wake: { state: "launching", launchId: record.launchId },
     ...controlsKeptOf(created ? input : await openBody(keys, row)),
   } satisfies CloudChatMessageAddResult, 201);
 }
 
-async function addToLaunch(env: CloudEnv, keys: UserKeys, userId: string, chat: QueueTarget, input: SendInput, launch: LaunchRow, now: number): Promise<Response> {
+async function addToLaunch(env: CloudEnv, keys: UserKeys, userId: string, chat: QueueTarget, input: SendInput, launch: LaunchRow, deps: ChatMessageDeps): Promise<Response> {
   if (input.attachments.length) return badRequest("Files can't be added while the chat moves to its new computer. Send them once it is ready.");
+  const { now } = deps;
   const added = await addLaunchMessage(env, launch, input.messageId, input.text, now);
   if (added instanceof Response) return added;
   const { row, created } = await insertRow(env, keys, userId, chat, input, { instanceId: null, launchId: launch.launch_id, viaLaunch: true }, now);
-  return json({ message: await messageOf(env, keys, row), wake: { state: "launching", launchId: launch.launch_id } } satisfies CloudChatMessageAddResult, created ? 201 : 200);
+  return json({ message: await messageOf(env, keys, row, deps.codexTerminal), wake: { state: "launching", launchId: launch.launch_id } } satisfies CloudChatMessageAddResult, created ? 201 : 200);
 }
 
 type LaneShape = { type: string; cpu: number; memory_gb: number };
@@ -1405,7 +1408,7 @@ async function handleCancel(env: CloudEnv, userId: string, machineKey: string, c
       return fail("message_taken", "This message is already on its way to the chat.", 409, { state: latest.state });
     }
   }
-  return json(await messageOf(env, keys, (await readRow(env, userId, chat.machine_key, chat.chat_id, messageId))!));
+  return json(await messageOf(env, keys, (await readRow(env, userId, chat.machine_key, chat.chat_id, messageId))!, deps.codexTerminal));
 }
 
 /* ---- Computer routes: /cloud/instances/:id/messages[/:msg[/claim]] ---- */
@@ -1415,7 +1418,7 @@ async function computerMessageOf(env: CloudEnv, keys: UserKeys, row: ChatMessage
   const facts = target ? await target.facts(keys) : null;
   const body = opened ?? await openBody(keys, row);
   return {
-    ...(await messageOf(env, keys, row, body)),
+    ...(await messageOf(env, keys, row, true, body)),
     ...(body.settings ? { settings: body.settings } : {}),
     projectId: facts?.projectId ?? null,
     laneId: target?.lane_id ?? null,
