@@ -21,6 +21,7 @@ import {
   GitFork,
   Globe,
   Hash,
+  Info,
   Lightning,
   Link,
   LinkSimple,
@@ -187,6 +188,7 @@ export type SessionContextMenuState = (SessionContextMenuExtras & {
 
 type SessionContextMenuProps = {
   menu: SessionContextMenuState;
+  onSessionInfo: (session: TerminalSessionSummary, anchor: DOMRect, binding: OpenProjectBinding | null) => void;
   /**
    * Title of the chat that started this one, when it is known here. The
    * report items and the "Open" item name it; without it they say "the chat
@@ -367,6 +369,7 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
 
 function SessionContextMenuPanel({
   menu,
+  onSessionInfo,
   onClose,
   onStopRuntime,
   onStopAndDelete,
@@ -766,11 +769,12 @@ function SessionContextMenuPanel({
 
   const metadataActions = SESSION_METADATA_GENERATION_ACTIONS.filter((action) => {
     const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
+    if (isAgentCli) return canRename && fields.length === 1 && fields[0] === "title";
     return canRename || !fields.includes("title");
   });
   const offersTag = canSetTag && Boolean(onSetChatTag);
   const offersMetadata = Boolean(onRegenerateMetadata) && metadataActions.length > 0;
-  const showNameStatusSubmenu = isLiveChat && (offersMetadata || offersTag);
+  const showNameStatusSubmenu = (isLiveChat || isAgentCli) && (offersMetadata || offersTag);
   const renderNameStatusContent = (): ReactNode => {
     // The inline fields replace the rows inside the open submenu, so the menu
     // itself never changes size under the pointer.
@@ -798,7 +802,7 @@ function SessionContextMenuPanel({
           <>
             {canRename || offersTag ? <MenuSeparator /> : null}
             {metadataActions.map((action) => {
-              const label = isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
+              const label = isAgentCli ? "Generate title" : isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
               const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
               const disabled = isRegeneratingMetadata || (action.laneNameOnly === true && isPrimaryLane);
               return (
@@ -838,11 +842,11 @@ function SessionContextMenuPanel({
       return (
         <MenuSubmenu
           role="menuitem"
-          label={canRename ? "Name & status" : "Status"}
+          label={isAgentCli ? "Name" : canRename ? "Name & status" : "Status"}
           icon={<MenuRowIcon icon={TextT} />}
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-name-status"
-          title={canRename ? "Rename this chat or refresh its visible metadata with AI" : "Refresh status metadata; rename this agent on cursor.com"}
+          title={isAgentCli ? "Rename or generate a title" : canRename ? "Rename this chat or refresh its visible metadata with AI" : "Refresh status metadata; rename this agent on cursor.com"}
         >
           {renderNameStatusContent()}
         </MenuSubmenu>
@@ -1282,7 +1286,7 @@ function SessionContextMenuPanel({
         {openInWebItem}
         {copyItems}
         <MenuSeparator />
-        {cloud.rest === "asleep" && isLiveChat ? restartItem : null}
+        {cloud.rest === "asleep" && (isLiveChat || isAgentCli) ? restartItem : null}
         {deleteItem}
       </ContextMenuSurface>
     );
@@ -1362,6 +1366,20 @@ function SessionContextMenuPanel({
       className={MENU_ITEM_CLASS}
       data-testid="session-menu-session"
     >
+      {!isChat ? (
+        <button
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          onClick={(event) => {
+            onSessionInfo(session, event.currentTarget.getBoundingClientRect(), binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={Info} />
+          Session info
+        </button>
+      ) : null}
       {/* A fresh chat here, one of your other machines, or a rule that fires
           on limit/failure/end: the destinations of Chat actions → Handoff. */}
       {isLiveChat ? (
@@ -1526,7 +1544,7 @@ function SessionContextMenuPanel({
           Archive
         </button>
       ) : null}
-      {isLiveChat ? restartItem : null}
+      {isLiveChat || isAgentCli ? restartItem : null}
     </MenuSubmenu>
   );
 

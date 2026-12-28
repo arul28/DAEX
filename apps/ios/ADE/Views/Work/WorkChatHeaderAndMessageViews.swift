@@ -38,6 +38,7 @@ struct WorkChatHeaderMenuModel: Equatable {
   var showsRename: Bool = true
   /// The host has `chat.restartSession`.
   var showsRestartAgent: Bool = false
+  var terminalDeleteLabel: String? = nil
   /// The lane tools running now (the same set the pills show), for Tools ▸.
   var tools: [WorkChatToolMenuItem] = []
   /// The chat's machine advertises the ADE Cloud iPhone.
@@ -165,7 +166,10 @@ struct WorkChatActionsMenuItems: View {
       }
     }
     if let provider, let session {
-      WorkSessionActionsMenuContent(row: row(provider, session), includesSelect: false)
+      WorkSessionActionsMenuContent(
+        row: row(provider, session), includesSelect: false,
+        onRestartCli: !isChatSession(session) && model.showsRestartAgent ? onRestartAgent : nil
+      )
     } else {
       let goesToLane = model.showsLaneActions && model.laneAvailable
       if goesToLane || shareTarget != nil {
@@ -203,6 +207,7 @@ struct WorkChatActionsMenuItems: View {
     let delete = onDelete
     row.onRename = { _ in rename() }
     row.onDelete = { _ in delete() }
+    row.onDeleteSession = { _ in delete() }
     // The Lead's chat is gone once it is a scout: this chat asks, so it can leave.
     if row.leadMenu?.onSaveAsScout != nil, let makeScout {
       row.leadMenu?.onSaveAsScout = { _ in makeScout() }
@@ -544,7 +549,7 @@ struct WorkChatSessionMenuItems: View {
 
   private var deleteButton: some View {
     Button(role: .destructive, action: onDelete) {
-      Label(model.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
+      Label(model.terminalDeleteLabel ?? (model.isLead ? "Delete Lead" : "Delete chat"), systemImage: "trash")
     }
   }
 }

@@ -1487,7 +1487,7 @@ struct WorkStructuredQuestionCard: View {
   /// Resolved asking provider: the parsed question source, else the session
   /// fallback. Drives the header verb, logo, and per-provider accent.
   private var resolvedProvider: String? {
-    workCardAskerProvider(source: question.source, fallbackProvider: fallbackProvider)
+    workCardAskerProvider(source: question.askerSource, fallbackProvider: fallbackProvider)
   }
 
   /// The asking agent's color, or a scout's. The card is dark in either theme.
@@ -1602,6 +1602,7 @@ struct WorkStructuredQuestionCard: View {
       } else if let planCard = question.applePlanCard {
         WorkApplePlanCard(
           card: planCard,
+          provider: resolvedProvider,
           busy: busy,
           maxCardHeight: maxCardHeight,
           onAnswer: { answers in await onSubmitAll(answers, nil) },

@@ -1909,11 +1909,13 @@ extension WorkSessionDestinationContent {
           title: trimmedTitle,
           manuallyNamed: true
         )
-        _ = try? await syncService.updateChatSession(
-          sessionId: sessionId,
-          title: trimmedTitle,
-          manuallyNamed: true
-        )
+        if !isTerminalSession {
+          _ = try? await syncService.updateChatSession(
+            sessionId: sessionId,
+            title: trimmedTitle,
+            manuallyNamed: true
+          )
+        }
       }
       if var currentSession = session {
         currentSession.title = trimmedTitle
@@ -2060,7 +2062,11 @@ extension WorkSessionDestinationContent {
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      if isTerminalSession {
+        try await syncService.deleteWorkSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      } else {
+        try await syncService.deleteChatSession(sessionId: sessionId, at: place, permanent: confirmed && isDeletedCopy)
+      }
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
@@ -2147,7 +2153,7 @@ extension WorkSessionDestinationContent {
         currentSession.pinned = nextPinned
         session = currentSession
       }
-      await refreshSessionRowFromLocalStore()
+      if !isRemoteOnlyChat { await refreshSessionRowFromLocalStore() }
       errorMessage = nil
     } catch {
       ADEHaptics.error()
@@ -2598,6 +2604,12 @@ extension WorkSessionDestinationContent {
   func restartAgentSession(stopFirst: Bool) async {
     do {
       _ = try await syncService.restartChatSession(sessionId: sessionId, stopFirst: stopFirst)
+      if isTerminalSession {
+        terminalHeader.relaunchRevision += 1
+        errorMessage = nil
+        ADEHaptics.success()
+        return
+      }
       ADEHaptics.success()
       errorMessage = nil
       await refreshChatStateAfterAction(forceRemote: true)

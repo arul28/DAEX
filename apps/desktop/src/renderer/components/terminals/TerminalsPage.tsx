@@ -51,6 +51,7 @@ import type {
   AgentChatSession,
   OpenProjectBinding,
   PtyResumeSessionResult,
+  AgentChatLocalFileRef,
   TerminalResumeLaunchConfig,
   TerminalSessionSummary,
 } from "../../../shared/types";
@@ -625,17 +626,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       handleSelectSession(session.id, undefined, undefined, binding);
     },
     [handleSelectSession, machineRouter],
-  );
-
-  const handleInfoClick = useLatestCallback(
-    (session: TerminalSessionSummary, e: React.MouseEvent) => {
-      const r = e.currentTarget.getBoundingClientRect();
-      setInfoPopover({
-        session,
-        anchor: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
-        runtimePin: resolveSessionRuntimePin(session),
-      });
-    },
   );
 
   /**
@@ -1508,10 +1498,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   );
 
   const handleContinueCliSession = useLatestCallback(
-    async (session: TerminalSessionSummary, text: string, launch: TerminalResumeLaunchConfig | null) => {
+    async (session: TerminalSessionSummary, text: string, launch: TerminalResumeLaunchConfig | null, attachments: AgentChatLocalFileRef[]) => {
       const args = {
         sessionId: session.id,
         text,
+        expandMentions: true,
+        ...(attachments.length ? { attachments } : {}),
         cols: 100,
         rows: 30,
         ...buildPtyContinuationLaunchFields(launch),
@@ -1838,7 +1830,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         terminalPaneOpen={terminalPaneOpen}
         onToggleTerminalPane={toggleTerminalPane}
         onOpenTerminalPane={openTerminalPane}
-        onInfoClick={handleInfoClick}
         onStopRunningSession={handleStopRunningSession}
         onGoToLane={handleGoToLaneById}
         gridSets={work.gridSets}
@@ -1881,7 +1872,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       handleContinueCliSession,
       handleResumeCliSession,
       handleContextMenu,
-      handleInfoClick,
       handleStopRunningSession,
       handleGoToLaneById,
     ],
@@ -1946,8 +1936,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
         pageActive={active}
         terminalVisible
+        onStopRunningSession={handleStopRunningSession}
         onContextMenu={handleContextMenu}
-        onInfoClick={handleInfoClick}
         onOpenChatSession={handleOpenChatSession}
         onContinueCliSession={handleContinueCliSession}
         onResumeCliSession={handleResumeCliSession}
@@ -2308,6 +2298,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       <SessionContextMenu
         menu={contextMenu}
         parentSessionTitle={contextMenuParentTitle}
+        onSessionInfo={(session, anchor, runtimePin) => setInfoPopover({ session, anchor, runtimePin })}
         onClose={() => setContextMenu(null)}
         onStopRuntime={({ ptyId, sessionId }, runtimePin) => {
           const stop = runtimePin

@@ -1,6 +1,55 @@
 import Combine
+import Observation
 import SwiftUI
 import UIKit
+
+/// Shared between the chat chrome and the terminal. Keep PTY output and
+/// draft edits out of the destination's observation graph.
+@MainActor @Observable
+final class TerminalHeaderState {
+  var statusColor = ADEColor.textMuted
+  var flashing = false
+  var hasExited = false
+  var relaunchRevision = 0
+}
+
+func terminalIsAgentCli(_ session: TerminalSessionSummary) -> Bool {
+  session.tracked && !isChatSession(session) && isWorkAgentToolType(session.toolType)
+}
+
+struct TerminalStatusDot: View {
+  let header: TerminalHeaderState
+
+  var body: some View {
+    Circle()
+      .fill(header.statusColor)
+      .frame(width: 7, height: 7)
+      .scaleEffect(header.flashing ? 1.6 : 1)
+      .accessibilityHidden(true)
+  }
+}
+
+struct TerminalMessageToggle: View {
+  let header: TerminalHeaderState
+  var inToolbar = false
+  @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = true
+
+  var body: some View {
+    if !header.hasExited {
+      let symbol = messageBarOn ? "text.bubble.fill" : "text.bubble"
+      let label = messageBarOn ? "Hide message bar and type in terminal" : "Show message bar"
+      Button { messageBarOn.toggle() } label: {
+        if inToolbar {
+          Label(label, systemImage: symbol)
+        } else {
+          WorkChatGlassCircleLabel(systemName: symbol, tint: messageBarOn ? ADEColor.accent : ADEColor.textPrimary)
+        }
+      }
+      .accessibilityLabel(label)
+      .accessibilityIdentifier("Work.Terminal.MessageBarToggle")
+    }
+  }
+}
 
 /// Full-bleed native terminal for a CLI session: SwiftTerm emulation, offset
 /// streamed PTY output, tap-to-focus keyboard input, on-demand scrollback
@@ -8,20 +57,15 @@ import UIKit
 struct TerminalSessionScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
-  @State private var dismiss = SteadyDismiss()
-
   let session: TerminalSessionSummary
-  /// The lane's shown name (`workSessionLaneDisplayName`): "Main checkout",
-  /// never the stored "Primary".
-  let laneName: String
-  /// The top bar's leading control: Back (the pushed screen), or, as the
-  /// Duo's detail column beside the sessions list, the way back to the list
-  /// while it is away and nothing while it shows (a column has no stack to
-  /// pop, so a Back there did nothing).
-  var leading: TerminalLeadingControl = .back
-  /// Set for another machine's session: it opens over that machine's light
-  /// link, and every terminal action goes to that machine.
-  var remoteTerminal: WorkRemoteTerminalContext? = nil
+  let header: TerminalHeaderState
+  let remoteTerminal: WorkRemoteTerminalContext?
+  @Binding var actionError: String?
+  @Environment(\.scenePhase) private var scenePhase
+  #if DEBUG
+  @Environment(\.cliPreview) private var cliPreview
+  #endif
+  @State private var liveTurn: Bool?
 
   @StateObject private var controller = TerminalSessionController()
   /// The session's machine, fixed when the screen opens. Nil for an older
@@ -35,42 +79,33 @@ struct TerminalSessionScreen: View {
   @State private var linkResuming = false
   /// The remote terminal's controller is active on the machine's light link.
   @State private var remoteTerminalActivated = false
-  /// See `noteOpen`.
-  @State private var isNotedOpen = false
-  @State private var keyboardVisible = false
   @State private var pasteboardHasStrings = false
   @State private var showReconnectingCaption = false
-  @State private var statusDotFlash = false
-  /// The message bar for an agent CLI: write a whole message and send it,
-  /// instead of typing key by key. One choice for every CLI; off by default.
-  @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = false
-  /// The bar's draft. Held here so the text outlives the bar (the toggle, a
-  /// resume), but only the bar observes it: a key press re-renders the bar,
-  /// never this screen. Deliberately `@State`, not `@StateObject`: a state
-  /// object makes this screen observe the draft, and then every key press
-  /// rebuilds the whole terminal tree.
+  @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = true
+  /// The draft outlives the bar. Only the bar reads its observable fields,
+  /// keeping keystrokes out of the terminal's rendering path.
   @State private var messageDraft = TerminalMessageDraft()
   @State private var messageBarFocusRequest = 0
+  @State private var inputHeight: CGFloat = 0
+  @State private var pendingInputs: [WorkPendingInputItem] = []
 
   private var bottomIgnoredEdges: Edge.Set {
-    // The resume bar renders without the keyboard; it needs the bottom safe
-    // area so it doesn't sit under the home indicator.
-    (keyboardVisible || controller.hasExited) ? [] : [.bottom]
+    // The glass composer supplies its own bottom gap. Keep the keyboard
+    // safe area and the native insets for the raw key row and resume bar.
+    if controller.hasExited { return [] }
+    if isAgentCli && messageBarOn { return .bottom }
+    return controller.hasKeyboardFocus || isAgentCli ? [] : .bottom
   }
 
-  private let keyboardShowPublisher: NotificationCenter.Publisher =
-    NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)
-  private let keyboardHidePublisher: NotificationCenter.Publisher =
-    NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)
   private let pasteboardPublisher: NotificationCenter.Publisher =
     NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)
 
   var body: some View {
     lifecycleDecorated
-      .fills(dismiss)
       .adeAnalyticsScreen(.terminal)
-      .onReceive(keyboardShowPublisher) { _ in handleKeyboardWillShow() }
-      .onReceive(keyboardHidePublisher) { _ in keyboardVisible = false }
+      .onChange(of: controller.hasKeyboardFocus) { _, focused in
+        if focused { refreshPasteboardState() }
+      }
       .onReceive(pasteboardPublisher) { _ in refreshPasteboardState() }
       // An agent CLI on an ADE Cloud computer, on screen: the Index may
       // answer that agent (it says "Sponsored" in its own reply). A terminal
@@ -87,9 +122,19 @@ struct TerminalSessionScreen: View {
   private var lifecycleDecorated: some View {
     chromeDecorated
       .task(id: session.id) { handleAppear() }
-      .onAppear { noteOpen(true) }
+      .onChange(of: statusColor, initial: true) { _, color in header.statusColor = color }
+      .onChange(of: controller.hasExited, initial: true) { _, exited in header.hasExited = exited }
+      .onChange(of: header.relaunchRevision) { _, _ in controller.reattachAfterRestart() }
+      .onChange(of: messageBarOn) { _, visible in
+        guard isAgentCli, !controller.hasExited else { return }
+        if visible {
+          controller.dismissKeyboard()
+          messageBarFocusRequest += 1
+        } else {
+          controller.focusKeyboard()
+        }
+      }
       .onDisappear {
-        noteOpen(false)
         controller.deactivate()
         remoteTerminalActivated = false
       }
@@ -109,36 +154,62 @@ struct TerminalSessionScreen: View {
   }
 
   private var chromeDecorated: some View {
-    terminalStack
-      .background(Color.black.ignoresSafeArea())
-      .safeAreaInset(edge: .bottom, spacing: 0) {
-        if controller.hasExited {
-          resumeBar
-        } else if messageBarOn && isAgentCli {
-          // Equatable: terminal output re-renders this screen many times a
-          // second, and the field must not re-render with it while someone
-          // types.
-          TerminalMessageBar(
-            draft: messageDraft,
-            runtimeLabel: runtimeLabel,
-            focusRequest: messageBarFocusRequest,
-            send: { text, clientMessageId in await sendMessage(text, clientMessageId: clientMessageId) }
-          )
-          .equatable()
-        } else if keyboardVisible {
-          keyBarStack
+    GeometryReader { surface in
+      let target = TerminalAgentTarget(
+        sync: syncService, sessionId: session.id, machineKey: sessionMachineKey,
+        projectId: remoteTerminal?.projectId, live: linkLive
+      )
+      let hidePrompt = isAgentCli && messageBarOn && workChatComposerBlocksFreeformInput(pendingInputs)
+      let visibleHeight = hidePrompt ? 0 : inputHeight
+      terminalStack
+        .background(Color.black.ignoresSafeArea())
+        // Only the bottom controls reserve space. A blocking request covers
+        // the mounted bar without changing SwiftTerm's row count.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+          VStack(spacing: 0) {
+            if controller.hasExited {
+              resumeBar
+            } else if isAgentCli && messageBarOn {
+              TerminalMessageBar(
+                draft: messageDraft, target: target, runtimeLabel: session.resumeMetadata?.provider ?? runtimeLabel,
+                blocked: hidePrompt, focusRequest: messageBarFocusRequest, busy: liveTurn ?? terminalTurnRunning(session),
+                send: { text, refs, id in await sendMessage(text, attachments: refs, clientMessageId: id) }
+              )
+              .equatable()
+              .workComposerHidden(hidePrompt, reserveSpace: true)
+            } else if controller.hasKeyboardFocus {
+              keyBarStack
+            }
+          }
+          .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { inputHeight = $0 }
         }
-      }
-      .ignoresSafeArea(.container, edges: bottomIgnoredEdges)
-      .navigationTitle("")
-      .toolbar(.hidden, for: .navigationBar)
-      .toolbar(.hidden, for: .tabBar)
-      .adeRootTabBarHidden()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottom) {
+          VStack(spacing: 6) {
+            if let actionError {
+              HStack {
+                Text(actionError).font(.caption).foregroundStyle(ADEColor.warningText)
+                Spacer()
+                Button("Dismiss") { self.actionError = nil }
+              }
+              .padding(.horizontal, 12)
+            }
+            if isAgentCli && !controller.hasExited {
+              TerminalCliInputs(
+                target: target, provider: runtimeLabel, active: scenePhase == .active,
+                height: surface.size.height, inputHeight: visibleHeight,
+                liveTurn: $liveTurn, actionError: $actionError, pending: $pendingInputs
+              )
+            }
+          }
+          .padding(.bottom, visibleHeight > 0 ? visibleHeight + 6 : workChatComposerBottomGap)
+        }
+    }
+    .ignoresSafeArea(.container, edges: bottomIgnoredEdges)
   }
 
   private var terminalStack: some View {
     VStack(spacing: 0) {
-      topBar
       SwiftTermSessionView(controller: controller)
         .adeReplayMasked()
         // A little air between the text and the screen's (or the column's)
@@ -214,20 +285,14 @@ struct TerminalSessionScreen: View {
     }
   }
 
-  /// Counts another machine's terminal among the open chats, as the chat
-  /// screen does for its own. Its stream ends only when this screen goes, so
-  /// the tabs must not stay mounted with it under the Hub.
-  private func noteOpen(_ open: Bool) {
-    guard remoteTerminal != nil, isNotedOpen != open else { return }
-    isNotedOpen = open
-    if open {
-      syncService.noteChatDestinationAppeared(sessionId: session.id)
-    } else {
-      syncService.noteChatDestinationDisappeared(sessionId: session.id)
-    }
-  }
-
   private func handleAppear() {
+    #if DEBUG
+    if let cliPreview {
+      controller.showPreview(cliPreview.transcript)
+      if cliPreview == .active { messageDraft.text = "Include the test results, too." }
+      return
+    }
+    #endif
     activateTerminal()
     pasteboardHasStrings = controller.pasteboardHasStrings
     refreshLinkLive()
@@ -296,13 +361,11 @@ struct TerminalSessionScreen: View {
 
   /// The state of the connection this terminal streams over, as it is drawn.
   private var terminalConnectionState: RemoteConnectionState {
+    #if DEBUG
+    if cliPreview != nil { return .connected }
+    #endif
     guard remoteTerminal != nil || sessionMachineKey != nil else { return syncService.presentedConnectionState }
     return linkLive ? .connected : .disconnected
-  }
-
-  private func handleKeyboardWillShow() {
-    keyboardVisible = true
-    pasteboardHasStrings = controller.pasteboardHasStrings
   }
 
   private func refreshPasteboardState() {
@@ -317,86 +380,13 @@ struct TerminalSessionScreen: View {
   }
 
   private func flashStatusDot() {
-    statusDotFlash = true
+    header.flashing = true
     Task { @MainActor in
       try? await Task.sleep(nanoseconds: 140_000_000)
       withAnimation(.easeOut(duration: 0.4)) {
-        statusDotFlash = false
+        header.flashing = false
       }
     }
-  }
-
-  // MARK: - Top bar
-
-  private var topBar: some View {
-    HStack(spacing: 10) {
-      switch leading {
-      case .back:
-        leadingButton(symbol: "chevron.left", label: "Back") { dismiss() }
-      case .showChats(let action):
-        leadingButton(symbol: "sidebar.left", label: "Show chats", action: action)
-          .accessibilityIdentifier("Duo.Work.SidebarToggle")
-      case .none:
-        // Keeps the title clear of the column's edge.
-        Color.clear.frame(width: 2, height: 36)
-      }
-
-      Circle()
-        .fill(statusColor)
-        .frame(width: 7, height: 7)
-        .scaleEffect(statusDotFlash ? 1.6 : 1)
-
-      Text(titleText)
-        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-        .truncationMode(.middle)
-
-      Spacer(minLength: 0)
-
-      // The session's DAEX Cloud computer: asleep, waking or awake, as a chat's
-      // header shows it. Nothing on the person's own machines.
-      CloudLaneHeaderStateButton(fleetKey: sessionMachineKey, inTerminal: true, chatId: session.id)
-
-      if isAgentCli && !controller.hasExited {
-        Button {
-          messageBarOn.toggle()
-          if messageBarOn { messageBarFocusRequest += 1 }
-        } label: {
-          Image(systemName: messageBarOn ? "text.bubble.fill" : "text.bubble")
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(messageBarOn ? ADEColor.accent : ADEColor.textPrimary)
-            .frame(width: 36, height: 36)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(messageBarOn ? "Type in the terminal" : "Write a message")
-        .accessibilityIdentifier("Work.Terminal.MessageBarToggle")
-      }
-    }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 4)
-    .background {
-      ADEColor.pageBackground
-        .opacity(0.98)
-        .ignoresSafeArea(edges: .top)
-    }
-  }
-
-  private func leadingButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 16, weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .frame(width: 36, height: 36)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(label)
-  }
-
-  private var titleText: String {
-    "\(runtimeLabel) · \(laneName)"
   }
 
   private var runtimeLabel: String {
@@ -510,16 +500,8 @@ struct TerminalSessionScreen: View {
 
   // MARK: - Message bar
 
-  /// A tracked agent CLI (Claude Code, Codex, ...): its computer can tell when
-  /// its prompt is free, so a whole message can be typed there for you.
-  private var isAgentCli: Bool {
-    let raw = session.toolType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-    return session.tracked && !raw.isEmpty && raw != "shell" && !raw.hasSuffix("-chat") && !raw.hasSuffix("-orchestrated")
-  }
+  private var isAgentCli: Bool { terminalIsAgentCli(session) }
 
-  /// An agent CLI a person can watch for the Index (desktop's
-  /// `isTrackedAgentCliToolType`): like `isAgentCli`, but an orchestrated CLI
-  /// (`claude-orchestrated`, ...) counts too.
   private var isWatchedAgentCli: Bool {
     let raw = session.toolType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     return session.tracked && !raw.isEmpty && raw != "shell" && !raw.hasSuffix("-chat")
@@ -528,7 +510,7 @@ struct TerminalSessionScreen: View {
   /// Sends the message to the session's own computer, which types it at the
   /// CLI's prompt only once that prompt is free. The bar keeps the text unless
   /// the computer has it.
-  private func sendMessage(_ text: String, clientMessageId: String) async -> TerminalMessageSendResult {
+  private func sendMessage(_ text: String, attachments: [AgentChatFileRef], clientMessageId: String) async -> TerminalMessageSendResult {
     do {
       let outcome: WorkCliTypeOutcome
       if remoteTerminal != nil {
@@ -536,14 +518,14 @@ struct TerminalSessionScreen: View {
         guard let connection = remoteConnection, connection.presentedLink.showsLive else {
           return .kept("That computer isn't connected. Your message stays here; send it once it reconnects.")
         }
-        outcome = try await connection.typeIntoCli(sessionId: session.id, text: text, clientMessageId: clientMessageId)
+        outcome = try await connection.typeIntoCli(sessionId: session.id, text: text, attachments: attachments, clientMessageId: clientMessageId)
       } else {
         // Connected to a different computer than this session's: a send would
         // reach the wrong one.
         if sessionMachineKey != nil, syncService.connectionState == .connected, !linkLive {
           return .kept("This session's computer isn't the one connected now. Switch back to it to send.")
         }
-        outcome = try await syncService.typeIntoCli(sessionId: session.id, text: text, clientMessageId: clientMessageId)
+        outcome = try await syncService.typeIntoCli(sessionId: session.id, text: text, attachments: attachments, clientMessageId: clientMessageId)
       }
       switch outcome {
       case .delivered:
@@ -553,13 +535,14 @@ struct TerminalSessionScreen: View {
       case .heldUntilFree:
         // Held for the next free prompt: a turn still running, a menu the CLI
         // is showing, or an earlier queued message going first.
-        return .sent("Queued. It's typed when \(runtimeLabel) is free.")
+        return .queued("Queued for the next free prompt")
       case .queuedOffline:
-        return .sent("\(syncService.focusedMachineDisplayName) is offline. What you send goes out when it reconnects.")
+        return .queued("Queued until \(syncService.focusedMachineDisplayName) reconnects")
       case .ended:
         return .kept("This CLI has ended. Resume it to continue.")
       }
     } catch {
+      CrashReporting.capture(error, context: ["area": "cli.type"], withText: false)
       return .kept(error.localizedDescription)
     }
   }
@@ -765,34 +748,27 @@ private struct TerminalHistoryShimmer: View {
   }
 }
 
-/// The terminal top bar's leading control.
-enum TerminalLeadingControl {
-  /// Pops the pushed screen.
-  case back
-  /// Brings the sessions list back beside the terminal.
-  case showChats(() -> Void)
-  /// Nothing: the list is already beside it.
-  case none
-}
-
 /// What the screen did with a message from the bar.
 enum TerminalMessageSendResult {
   /// The computer has the message (typed, held for the prompt, or queued while
   /// offline). The bar clears the text and shows the notice, if any.
   case sent(String?)
+  case queued(String)
   /// Nothing was sent, or it is unknown. The bar keeps the text.
   case kept(String)
 }
 
 /// The text of the agent CLI message bar, the send in flight, and the last
 /// notice.
-@MainActor
-final class TerminalMessageDraft: ObservableObject {
+@MainActor @Observable
+final class TerminalMessageDraft {
   /// Every write counts as an edit, including one that leaves the same words:
   /// a draft cleared and retyped with the same text is still a new draft.
-  @Published var text = "" { didSet { editRevision += 1 } }
-  @Published var sending = false
-  @Published var notice: String?
+  var text = "" { didSet { editRevision += 1 } }
+  var attachments: [WorkChatInputAttachment] = []
+  var sending = false
+  var notice: String?
+  var queueReceipt: String?
   private var editRevision = 0
   private var messageId = UUID().uuidString
   private var messageIdText: String?
@@ -822,99 +798,489 @@ final class TerminalMessageDraft: ObservableObject {
   }
 }
 
-/// The agent CLI message bar. It owns its rendering: a key press re-renders
-/// only the bar, and the screen's many re-renders while output streams skip it
-/// (`Equatable`), so typing stays at local speed on a busy or slow link.
-struct TerminalMessageBar: View, Equatable {
-  @ObservedObject var draft: TerminalMessageDraft
-  let runtimeLabel: String
-  /// Raised when the bar is turned on; the field takes focus as it appears.
-  let focusRequest: Int
-  let send: @MainActor (_ text: String, _ clientMessageId: String) async -> TerminalMessageSendResult
-  @FocusState private var focused: Bool
+/// Keep the session's owner fixed even if focus changes during a file upload.
+/// The destination registers the remote command scope before the PTY opens.
+private struct TerminalAgentTarget: Equatable {
+  let sync: SyncService
+  let sessionId: String
+  let machineKey: String?
+  let projectId: String?
+  let live: Bool
 
-  nonisolated static func == (lhs: TerminalMessageBar, rhs: TerminalMessageBar) -> Bool {
-    lhs.draft === rhs.draft && lhs.runtimeLabel == rhs.runtimeLabel && lhs.focusRequest == rhs.focusRequest
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.sync === rhs.sync && lhs.sessionId == rhs.sessionId && lhs.machineKey == rhs.machineKey
+      && lhs.projectId == rhs.projectId && lhs.live == rhs.live
+  }
+
+  @MainActor var ownsRoute: Bool {
+    if let remote = sync.routedRemoteMachineChat(sessionId) {
+      return remote.machineKey == machineKey && remote.projectId == projectId
+    }
+    guard machineKey == sync.focusedMachineKey else { return false }
+    if let machineKey, sync.connectionState == .connected, sync.focusedSocketMachineKey != machineKey {
+      return false
+    }
+    if let projectId { return sync.chatCommandScope(for: sessionId).projectId == projectId }
+    return true
+  }
+
+  @MainActor func requireLive() throws {
+    guard live, ownsRoute, sync.chatHostHasLink(sessionId: sessionId) else {
+      throw NSError(domain: "ADE", code: 15, userInfo: [
+        NSLocalizedDescriptionKey: "Reconnect to this session’s computer and try again."
+      ])
+    }
+  }
+
+  @MainActor func read(_ action: String) async throws -> Any {
+    try requireLive()
+    let scope = sync.chatCommandScope(for: sessionId)
+    return try await sync.sendCommand(
+      action: action, args: ["sessionId": sessionId], disconnectOnTimeout: false,
+      targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath, queueWhenOffline: false
+    )
+  }
+}
+
+private func terminalTurnRunning(_ session: TerminalSessionSummary) -> Bool {
+  guard session.awaitingFirstPrompt != true else { return false }
+  return ["active", "awaiting-input"].contains(normalizedWorkChatSessionStatus(session: session, summary: nil))
+}
+
+/// Only edits, route changes and turn transitions should redraw the input.
+/// Streaming PTY output and scrollback updates never enter this comparison.
+private struct TerminalMessageBar: View, Equatable {
+  let draft: TerminalMessageDraft
+  let target: TerminalAgentTarget
+  let runtimeLabel: String
+  let blocked: Bool
+  let focusRequest: Int
+  let busy: Bool
+  let send: @MainActor (String, [AgentChatFileRef], String) async -> TerminalMessageSendResult
+  @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = true
+  @FocusState private var focused: Bool
+  @State private var picker: WorkComposerPicker?
+  @State private var interrupting = false
+  @State private var folded = false
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.draft === rhs.draft && lhs.target == rhs.target && lhs.runtimeLabel == rhs.runtimeLabel
+      && lhs.blocked == rhs.blocked && lhs.focusRequest == rhs.focusRequest && lhs.busy == rhs.busy
   }
 
   private var canSend: Bool {
-    !draft.sending && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    workChatInputCanSend(
+      text: draft.text, attachments: draft.attachments,
+      baseEnabled: !blocked && !draft.sending && !interrupting, canUploadAttachments: target.live
+    )
   }
 
   var body: some View {
+    @Bindable var draft = draft
     VStack(spacing: 6) {
-      if let notice = draft.notice {
-        Text(notice)
-          .font(.caption2.weight(.medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(2)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 14)
-      }
-      HStack(alignment: .bottom, spacing: 8) {
-        TextField("Message \(runtimeLabel)…", text: $draft.text, axis: .vertical)
-          .lineLimit(1...5)
-          .font(.system(size: 15))
-          .foregroundStyle(ADEColor.textPrimary)
-          .focused($focused)
-          .padding(.horizontal, 12)
-          .padding(.vertical, 8)
-          .background(ADEColor.textPrimary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-          .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-              .stroke(ADEColor.border.opacity(0.28), lineWidth: 0.6)
-          )
-          .accessibilityIdentifier("Work.Terminal.MessageField")
-        Button {
-          Task { await submit() }
-        } label: {
-          Group {
-            if draft.sending {
-              ProgressView().controlSize(.small).tint(.white)
-            } else {
-              Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
-            }
-          }
-          .foregroundStyle(.white)
-          .frame(width: 34, height: 34)
-          .background(canSend ? ADEColor.accent : ADEColor.textMuted.opacity(0.35), in: Circle())
+      if let receipt = draft.queueReceipt {
+        HStack(spacing: 8) {
+          Label(receipt, systemImage: "clock")
+            .lineLimit(2)
+          Spacer(minLength: 0)
+          Button("Dismiss receipt", systemImage: "xmark") { draft.queueReceipt = nil }
+            .labelStyle(.iconOnly)
         }
-        .buttonStyle(.plain)
-        .disabled(!canSend)
-        .accessibilityLabel("Send")
-        .accessibilityIdentifier("Work.Terminal.MessageSend")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 34)
+        .workChatGlass(in: Capsule())
+        .accessibilityIdentifier("Work.Terminal.QueueReceipt")
       }
-      .padding(.horizontal, 10)
+      if let notice = draft.notice {
+        HStack {
+          Text(notice).font(.caption.weight(.medium)).lineLimit(3)
+          Spacer()
+          Button("Dismiss", systemImage: "xmark") { draft.notice = nil }
+            .labelStyle(.iconOnly)
+        }
+        .foregroundStyle(ADEColor.textSecondary)
+        .padding(.horizontal, 8)
+      }
+      ADEGlassComposerCard(
+        collapsed: folded,
+        onFold: { intent in
+          folded = intent == .collapse
+          focused = !folded
+        },
+        accessory: {
+          if !draft.attachments.isEmpty {
+            WorkChatInputAttachmentTray(
+              attachments: $draft.attachments, compact: folded,
+              onExpand: { folded = false }, chatSessionId: target.sessionId
+            )
+            .disabled(draft.sending)
+          }
+        },
+        field: {
+          TextField(readsFreePrompt ? "Message \(providerLabel(runtimeLabel))…" : "Type into CLI now…", text: $draft.text, axis: .vertical)
+            .lineLimit(1...(folded ? 1 : 5))
+            .font(.body)
+            .foregroundStyle(ADEColor.textPrimary)
+            .focused($focused)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
+            .accessibilityIdentifier("Work.Terminal.MessageField")
+        },
+        menu: { attachmentsMenu },
+        controls: {
+          Button { messageBarOn = false } label: {
+            Label("Terminal", systemImage: "keyboard")
+              .font(.caption.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(minHeight: 34)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Hide message bar and type in terminal")
+          .accessibilityIdentifier("Work.Terminal.RawKeyboard")
+        },
+        trailing: { sendControls }
+      )
     }
-    .padding(.top, 8)
-    .padding(.bottom, 8)
-    .background(ADEColor.recessedBackground.opacity(0.92))
-    .overlay(alignment: .top) {
-      Rectangle().fill(ADEColor.glassBorder).frame(height: 0.5)
+    .padding(.horizontal, 12)
+    .padding(.bottom, workChatComposerBottomGap)
+    .frame(maxWidth: workChatBodyWidth)
+    .adeReplayMasked()
+    .workChatAttachmentPicker(
+      isPresented: $picker.isPresenting(.photos), attachments: $draft.attachments, onDismiss: { folded = false }
+    )
+    .workChatFileAttachmentPickers(
+      presentedPicker: $picker, attachments: $draft.attachments, onDismiss: { folded = false }
+    )
+    .onAppear { if !blocked && focusRequest > 0 { focused = true } }
+    .onChange(of: focusRequest) { _, _ in focused = !blocked }
+    .onChange(of: blocked) { _, hidden in if hidden { focused = false } }
+    .onChange(of: focused) { _, value in if value { folded = false } }
+    .task(id: draft.queueReceipt) {
+      // The host acknowledges a hold, but doesn't publish a queue count.
+      // Keep this a receipt, never a stale claim that a message still waits.
+      guard draft.queueReceipt != nil else { return }
+      do { try await Task.sleep(for: .seconds(6)) } catch { return }
+      draft.queueReceipt = nil
     }
-    // The field's text line is its only hit area, and the terminal runs on
-    // under the bar: a tap on the bubble's padding focused the terminal, and
-    // the keys went to the CLI one by one over the link. Any tap on the bar
-    // focuses the field.
-    .contentShape(Rectangle())
-    .onTapGesture { focused = true }
-    .onAppear {
-      if focusRequest > 0 { focused = true }
-    }
-    .onChange(of: focusRequest) { (_, _: Int) in focused = true }
   }
 
-  private func submit() async {
+  private var attachmentsMenu: some View {
+    ADEMenu {
+      Button("Photos", systemImage: "photo") { picker = .photos }
+      Button("Files", systemImage: "folder") { picker = .files }
+    } label: {
+      Image(systemName: "plus")
+        .font(.system(size: 17, weight: .medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .frame(width: 34, height: 34)
+        .background(ADEColor.textPrimary.opacity(0.08), in: Circle())
+    }
+    .disabled(draft.sending || draft.attachments.count >= workChatInputAttachmentLimit)
+    .accessibilityLabel("Attach photos or files")
+    .accessibilityIdentifier("Work.Terminal.Attach")
+  }
+
+  // Match agentCliReadsFreePrompt on the host. Other CLIs take a line immediately.
+  private var readsFreePrompt: Bool {
+    ["claude", "codex", "cursor", "droid", "opencode", "pi", "muse"].contains(providerFamilyKey(runtimeLabel))
+  }
+
+  @ViewBuilder
+  private var sendControls: some View {
+    if busy {
+      WorkComposerStopButton(
+        interruptInFlight: interrupting, title: interrupting ? "Interrupting turn" : "Stop turn",
+        interrupt: interrupt
+      )
+      .disabled(!target.live || draft.sending)
+      .accessibilityIdentifier("Work.Terminal.Stop")
+    }
+    if busy && readsFreePrompt && (canSend || draft.sending) {
+      ADEMenu {
+        Button("Queue for next turn", systemImage: "text.badge.plus") { Task { await submit(steer: false) } }
+        Button("Steer now", systemImage: "arrow.turn.up.right") { Task { await submit(steer: true) } }
+          .disabled(!target.live)
+      } label: {
+        ADEComposerSendLabel(enabled: canSend, sending: draft.sending)
+      }
+      .disabled(!canSend)
+      .accessibilityLabel("Queue or steer")
+      .accessibilityIdentifier("Work.Terminal.MessageSend")
+    } else if !busy || !readsFreePrompt {
+      ADEComposerSendButton(enabled: canSend, sending: draft.sending, minimumTapTargetSize: 34, diameter: 34) {
+        Task { await submit(steer: false) }
+      }
+      .accessibilityIdentifier("Work.Terminal.MessageSend")
+    }
+  }
+
+  private func interrupt() async {
+    guard !interrupting else { return }
+    interrupting = true
+    defer { interrupting = false }
+    do {
+      try target.requireLive()
+      try await target.sync.interruptChatSession(sessionId: target.sessionId)
+      draft.notice = nil
+      draft.queueReceipt = nil
+    } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.interrupt"], withText: false)
+      }
+      draft.notice = error.localizedDescription
+    }
+  }
+
+  private func submit(steer: Bool) async {
+    guard canSend else { return }
     let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !draft.sending else { return }
-    let clientMessageId = draft.clientMessageId(for: text)
+    // Capture the revision before staging. Edits made while uploading belong
+    // to the next message, even when the text happens to be identical.
+    let attachmentKey = draft.attachments.map { $0.cacheToken.uuidString }.joined(separator: ",")
+    let id = draft.clientMessageId(for: attachmentKey + "\n" + text)
     draft.sending = true
     defer { draft.sending = false }
-    switch await send(text, clientMessageId) {
-    case .sent(let notice):
-      draft.markSent(notice: notice)
-    case .kept(let notice):
-      draft.notice = notice
+    do {
+      let attachments = draft.attachments
+      if !attachments.isEmpty { try target.requireLive() }
+      let scope = target.sync.chatCommandScope(for: target.sessionId)
+      let refs = try await workChatSaveInputAttachments(
+        attachments, syncService: target.sync, chatSessionId: target.sessionId,
+        targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath
+      )
+      // Reuse staged paths on retry after an uncertain delivery.
+      for (attachment, ref) in zip(attachments, refs) {
+        if let index = draft.attachments.firstIndex(where: { $0.cacheToken == attachment.cacheToken }) {
+          draft.attachments[index].hostRef = ref
+        }
+      }
+      let message = text.isEmpty && !refs.isEmpty ? "Please review the attached files." : text
+      guard target.ownsRoute else {
+        draft.notice = "Switch back to this session’s computer to send."
+        return
+      }
+      let result: TerminalMessageSendResult
+      if steer {
+        try target.requireLive()
+        switch try await target.sync.steerChatSession(sessionId: target.sessionId, text: message, attachments: refs.isEmpty ? nil : refs) {
+        case .sent: result = .sent(nil)
+        case .queued, .heldByServer: result = .queued("Queued for the next turn")
+        case .dropped: result = .kept("The queue is full. Try again when the turn ends.")
+        }
+      } else {
+        result = await send(message, refs, id)
+      }
+      switch result {
+      case .kept(let notice):
+        draft.notice = notice
+        return
+      case .queued(let receipt):
+        draft.queueReceipt = receipt
+        draft.markSent(notice: nil)
+      case .sent(let notice):
+        draft.queueReceipt = nil
+        draft.markSent(notice: notice)
+      }
+      let sent = Set(attachments.map(\.cacheToken))
+      draft.attachments.removeAll { sent.contains($0.cacheToken) }
+    } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.submit"], withText: false)
+      }
+      draft.notice = error.localizedDescription
+    }
+  }
+}
+
+/// CLIs have no transcript subscription. Ask the owning computer for its
+/// current cards while this screen is visible, independently of PTY traffic.
+private struct TerminalCliInputs: View {
+  let target: TerminalAgentTarget
+  let provider: String
+  let active: Bool
+  let height: CGFloat
+  let inputHeight: CGFloat
+  @Binding var liveTurn: Bool?
+  @Binding var actionError: String?
+  #if DEBUG
+  @Environment(\.cliPreview) private var cliPreview
+  #endif
+  @Binding var pending: [WorkPendingInputItem]
+  @State private var strip = WorkPendingStripState()
+  @State private var answering = false
+  @State private var answerRevision = 0
+  @State private var problem: String?
+  @State private var drafts = WorkPendingDrafts()
+
+  private var sections: WorkPendingSections { WorkPendingSections(pending, identity: \.id) }
+
+  private func occurrence(_ id: String) -> String { target.sessionId + ":" + id }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if !pending.isEmpty {
+        let connected = target.live && target.ownsRoute
+        if let notice = connected ? problem : "Reconnect to answer." {
+          Text(notice).font(.caption).foregroundStyle(ADEColor.warningText)
+        }
+        WorkPendingInputStrip(
+          pendingInputs: pending, pendingStrip: $strip, pendingDrafts: drafts,
+          identity: \.id, occurrence: { occurrence($0) },
+          sessionId: target.sessionId, provider: providerFamilyKey(provider),
+          busy: answering || !connected,
+          maxHeight: workPendingCardBudget(
+            pending, identity: \.id, strip: strip, height: height, composerHeight: inputHeight,
+            bottomGap: 0, hasPillRow: false
+          ).cardMaxHeight,
+          machineName: target.sync.chatMachineName(sessionId: target.sessionId), errorMessage: problem,
+          respond: respondToStrip,
+          agentCardAnswerHandler: { id in { decision, answers, text in
+            _ = await answer(id, decision, answers, text)
+          } },
+          applePlanRefreshHandler: { id in { plan in await refreshPlan(id, plan) } },
+          cardCloseHandler: { id in { await answer(id, .cancel) } },
+          catalogMachine: target.sync.remoteChatConnection(for: target.sessionId).map { .host($0) } ?? .automatic
+        )
+        .padding(.horizontal, 12)
+        .frame(maxWidth: workChatBodyWidth)
+        .adeReplayMasked()
+      }
+    }
+    .onChange(of: sections, initial: true) { _, queue in
+      strip = strip.resolved(for: queue)
+    }
+    .onChange(of: strip.selected) { _, _ in problem = nil }
+    .task(id: active && target.live && target.ownsRoute ? target : nil) {
+      #if DEBUG
+      if let cliPreview {
+        pending = cliPreview.requests
+        return
+      }
+      #endif
+      guard active, target.live, target.ownsRoute else { return }
+      await watch()
+    }
+  }
+
+  private func watch() async {
+    // Keep the last good snapshot across disconnects. Report a bad response
+    // only once per subscription and never include terminal or card text.
+    var reported = Set<String>()
+    @MainActor func read<T>(_ action: String, decode: (Any) throws -> T) async -> T? {
+      do {
+        let raw = try await target.read(action)
+        return try decode(raw)
+      } catch {
+        if !Task.isCancelled, target.live, target.ownsRoute, reported.insert(action).inserted {
+          CrashReporting.capture(error, context: ["area": "cli." + action], withText: false)
+        }
+        return nil
+      }
+    }
+    while !Task.isCancelled {
+      let revision = answerRevision
+      if !answering, target.sync.canInvokeChatRemoteAction("chat.listPendingInputs", sessionId: target.sessionId),
+         let response = await read("chat.listPendingInputs", decode: { $0 }),
+         let requests = (response as? [String: Any])?["requests"] as? [[String: Any]],
+         !Task.isCancelled, !answering, revision == answerRevision {
+        let next = cliCards(requests)
+        if pending != next {
+          pending = next
+          drafts.retain(next.map { occurrence($0.itemId) })
+        }
+      }
+      // A remote roster row is a launch snapshot. A live session read is
+      // also needed when a turn starts from the raw terminal or another device.
+      if !Task.isCancelled, target.sync.canInvokeChatRemoteAction("work.getSession", sessionId: target.sessionId),
+         let row = await read("work.getSession", decode: { try target.sync.decode($0, as: TerminalSessionSummary.self) }),
+         row.id == target.sessionId, !Task.isCancelled {
+        let running = terminalTurnRunning(row)
+        if liveTurn != running { liveTurn = running }
+      }
+      let interval = target.sync.prefersReducedSyncLoad ? 6 : 3
+      do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+    }
+  }
+
+  /// Feed the same request envelope through the chat fold, preserving
+  /// providerMetadata (Apple plan, Cloud credits, connect and secret fields).
+  /// The synthetic cli-prompt is the provider's own interactive PTY menu.
+  private func cliCards(_ requests: [[String: Any]]) -> [WorkPendingInputItem] {
+    let envelopes = requests.enumerated().compactMap { index, request -> WorkChatEnvelope? in
+      guard let id = (request["itemId"] ?? request["requestId"]) as? String, id != "cli-prompt",
+            let data = try? JSONSerialization.data(withJSONObject: ["request": request], options: .sortedKeys),
+            let detail = String(data: data, encoding: .utf8) else { return nil }
+      let description = request["description"] as? String ?? request["title"] as? String ?? ""
+      return WorkChatEnvelope(
+        sessionId: target.sessionId, timestamp: "", sequence: index + 1,
+        event: .approvalRequest(description: description, detail: detail, itemId: id, turnId: nil)
+      )
+    }
+    return derivePendingWorkInputs(from: envelopes)
+  }
+
+  @discardableResult
+  private func answer(
+    _ id: String, _ decision: AgentChatApprovalDecision,
+    _ answers: [String: AgentChatInputAnswerValue]? = nil, _ text: String? = nil
+  ) async -> Bool {
+    guard !answering, pending.contains(where: { $0.itemId == id }) else { return false }
+    answering = true
+    problem = nil
+    defer { answering = false }
+    do {
+      try target.requireLive()
+      let filtered = answers.map(workFilteredQuestionAnswersForSubmit)
+      try await target.sync.respondToCliInput(AgentChatRespondToInputRequest(
+        sessionId: target.sessionId, itemId: id, decision: decision,
+        answers: filtered?.isEmpty == true ? nil : filtered, responseText: text, planAction: nil
+      ))
+      answerRevision += 1
+      drafts.remove(occurrence(id))
+      pending.removeAll { $0.itemId == id }
+      return true
+    } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.answer"], withText: false)
+      }
+      problem = error.localizedDescription
+      return false
+    }
+  }
+
+  private func respondToStrip(_ id: String, _ response: WorkPendingInputStrip.Response) async -> Bool {
+    switch response {
+    case .approval(let decision, let feedback): return await answer(id, decision, nil, feedback)
+    case .permission(let decision): return await answer(id, decision)
+    case .option(let questionId, let value, let text):
+      return await answer(id, .accept, [questionId: .string(value)], text)
+    case .answers(let answers, let text): return await answer(id, .accept, answers, text)
+    case .decline: return await answer(id, .decline)
+    }
+  }
+
+  private func refreshPlan(_ id: String, _ plan: WorkApplePlanCardModel) async -> Bool {
+    guard await answer(id, .decline) else { return false }
+    do {
+      try target.requireLive()
+      let delivery = try await target.sync.steerChatSession(
+        sessionId: target.sessionId, text: WorkApplePlanWords.refreshRequest(plan)
+      )
+      if case .dropped = delivery {
+        actionError = "The queue is full. Ask for the options again after this turn."
+        return false
+      }
+      return true
+    } catch {
+      if target.live && target.ownsRoute {
+        CrashReporting.capture(error, context: ["area": "cli.refresh_plan"], withText: false)
+      }
+      actionError = error.localizedDescription
+      return false
     }
   }
 }

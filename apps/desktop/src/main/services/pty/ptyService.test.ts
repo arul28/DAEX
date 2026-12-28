@@ -5739,13 +5739,14 @@ describe("ptyService", () => {
       const notifyParentOfCliChildSpawn = vi.fn();
       const wakes = createAgentCliWakes({
         ...common, logger, notifyParentOfCliChildSpawn,
+        hasBlockingCliCard: () => false,
         messageSession: async () => { throw new Error("Unexpected chat send"); },
       });
       const arm = vi.fn();
       const { typeIntoAgentCliWhenFree } = createAgentCliTyping({
         ...common,
         getChatWaits: () => ({ arm, list: async () => [], hasCliTextsInFlight: () => false }) as never,
-        expandMentions: async ({ text }) => ({ text }),
+        preparePrompt: async (_row, { text }) => text,
         deliverWakeToSession: wakes.deliverWakeToSession,
         agentCliTypingDeferred: wakes.agentCliTypingDeferred,
       });
