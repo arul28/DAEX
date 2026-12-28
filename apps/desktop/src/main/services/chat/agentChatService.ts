@@ -763,6 +763,7 @@ import {
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import {
   noteLiveClaudeRateLimit,
+  noteLiveCodexRateLimit,
   reportProviderAccountAuthFailure,
   reportProviderAccountAuthRestored,
 } from "../usage/usageTrackingService";
@@ -4525,6 +4526,9 @@ type CodexRuntime = {
    * or the one the startup `account/read` implies. Undefined until either says.
    */
   authMode?: string | null;
+  /** Fixed when this app-server launched. Keyed routes have no local quota. */
+  quotaInstanceId?: string;
+  quotaLoginGeneration?: number;
   /** The startup account read also tells discovery when Codex is listing its bundled models after a refused login. */
   accountRead?: Promise<"recognized" | "refused" | null>;
   /** ChatGPT plan (`plus`, `pro`, ...) from the startup `account/read`. */
@@ -55582,6 +55586,18 @@ export function createAgentChatService(args: {
   ): void => {
     const record = asRecord(payload);
     const rateLimits = normalizeCodexRateLimits(record?.rateLimits ?? payload);
+    // Both the initial read and sparse pushes can race the startup account
+    // read. Only a confirmed subscription on this runtime may update usage.
+    const instanceId = runtime.quotaInstanceId;
+    if (instanceId) {
+      const recordUsage = () => {
+        if (runtime.quotaLoginGeneration !== providerLoginGeneration("codex")) return;
+        if (runtime.authMode !== "chatgpt" && runtime.authMode !== "chatgptAuthTokens") return;
+        noteLiveCodexRateLimit(instanceId, payload);
+      };
+      if (runtime.authMode === undefined && runtime.accountRead) void runtime.accountRead.then(recordUsage);
+      else recordUsage();
+    }
     // A rolling update is sparse: one that carries no windows keeps the last
     // reset; one that does says what is used up now, nothing included.
     const snapshot = asRecord(record?.rateLimits ?? payload);
@@ -62982,8 +62998,17 @@ export function createAgentChatService(args: {
     /** Set at the limit: a send that goes on after it starts nothing on this runtime. */
     let stoppedAtLimit: StorageNotAnsweringError | null = null;
 
+    // Presets can override the session's home. Fail closed if the actual
+    // process and the selected account disagree or resolution fell back.
+    const quotaId = managed.session.presetId || managed.session.credentialId
+      ? resolveSessionLaunchPlan(managed)?.instanceId
+      : resolvedInstanceIdOf(managed) ?? defaultProviderInstanceId("codex");
+    const quotaAccount = quotaId ? turnUsageAccounts.lookupInstance("codex", quotaId) : null;
     const runtime: CodexRuntime = {
       kind: "codex",
+      quotaInstanceId: quotaAccount && quotaAccount.id === quotaId
+        && pathsEqual(quotaAccount.configHome, codexConfigHome({ env: processEnv })) ? quotaId : undefined,
+      quotaLoginGeneration: providerLoginGeneration("codex"),
       agentSkillRoots,
       skillCatalogSettle: null,
       serverVersion: null,

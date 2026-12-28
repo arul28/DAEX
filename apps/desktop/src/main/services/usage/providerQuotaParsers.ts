@@ -10,16 +10,6 @@ export function computeResetsInMs(resetsAt: string): number {
   return Math.max(0, target - Date.now());
 }
 
-function usagePercent(bucket: Record<string, unknown> | null | undefined): number {
-  if (!bucket) return 0;
-  if (typeof bucket.percent_used === "number") return bucket.percent_used;
-  if (typeof bucket.used_percent === "number") return bucket.used_percent;
-  if (typeof bucket.percentUsed === "number") return bucket.percentUsed;
-  if (typeof bucket.usedPercent === "number") return bucket.usedPercent;
-  if (typeof bucket.utilization === "number") return bucket.utilization;
-  return 0;
-}
-
 function codexResetAt(value: unknown): string {
   if (typeof value === "string" && value.trim()) return value;
   const seconds = finiteNumberOrNull(value);
@@ -544,68 +534,43 @@ export type CodexRateLimitSnapshot = {
 
 export function parseCodexRateLimitSnapshot(data: Record<string, unknown>): CodexRateLimitSnapshot {
   const windows: UsageWindow[] = [];
-  const snakeRateLimit = isRecord(data.rate_limit) ? data.rate_limit : null;
-  const camelRateLimits = isRecord(data.rateLimits) ? data.rateLimits : null;
-  const seen = new Set<string>();
+  // The historical bucket and the keyed view usually repeat the same
+  // account. A model-specific bucket must never replace the account's limit.
+  const byId = asRecord(data.rateLimitsByLimitId ?? data.rate_limits_by_limit_id);
+  const direct = asRecord(data.rateLimits ?? data.rate_limits ?? data.rate_limit) ?? data;
+  const limits = asRecord(byId?.codex) ?? asRecord(direct.codex) ?? direct;
+  if (limits.limitId && limits.limitId !== "codex") return { windows };
+  const seen = new Set<UsageWindow["windowType"]>();
 
   const addWindow = (
     bucket: Record<string, unknown> | null,
     fallbackWindowType: UsageWindow["windowType"],
-    limitId?: string | null,
   ): void => {
     if (!bucket) return;
-    const resetsAt = codexResetAt(bucket.reset_at ?? bucket.resets_at ?? bucket.resetsAt);
+    const percentUsed = finiteNumberOrNull(bucket.usedPercent ?? bucket.used_percent ?? bucket.percentUsed ?? bucket.percent_used);
+    if (percentUsed === null || percentUsed < 0 || percentUsed > 100) return;
+    const reset = bucket.resetsAt ?? bucket.reset_at ?? bucket.resets_at;
+    const resetsAt = codexResetAt(reset);
+    if (reset != null && !Number.isFinite(Date.parse(resetsAt))) return;
     const windowDurationMins = codexWindowDurationMins(bucket);
     const windowDurationMs = codexWindowDurationMs(windowDurationMins);
     const windowType = codexWindowTypeFromDuration(windowDurationMins) ?? fallbackWindowType;
-    const key = `${windowType}:${resetsAt}:${limitId ?? ""}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    if (seen.has(windowType)) return;
+    seen.add(windowType);
     windows.push({
       provider: "codex",
       windowType,
-      percentUsed: usagePercent(bucket),
+      percentUsed,
       resetsAt,
       resetsInMs: computeResetsInMs(resetsAt),
       ...(windowDurationMs ? { windowDurationMs } : {}),
     });
   };
 
-  for (const [key, windowType] of [["primary", "five_hour"], ["secondary", "weekly"]] as const) {
-    const snakeKey = key === "primary" ? "primary_window" : "secondary_window";
-    const snakeBucket = snakeRateLimit && isRecord(snakeRateLimit[snakeKey]) ? snakeRateLimit[snakeKey] : null;
-    const camelBucket = camelRateLimits && isRecord(camelRateLimits[key]) ? camelRateLimits[key] : null;
-    const directBucket = isRecord(data[snakeKey]) ? data[snakeKey] : isRecord(data[key]) ? data[key] : null;
-    addWindow(snakeBucket ?? camelBucket ?? directBucket, windowType);
-  }
-
-  const limitSnapshots = [
-    isRecord(data.rateLimits) ? data.rateLimits : null,
-    isRecord(data.rate_limits) ? data.rate_limits : null,
-    isRecord(data.rateLimitsByLimitId) ? data.rateLimitsByLimitId : null,
-    isRecord(data.rate_limits_by_limit_id) ? data.rate_limits_by_limit_id : null,
-  ].filter((entry): entry is Record<string, unknown> => entry != null);
-
-  for (const snapshots of limitSnapshots) {
-    for (const [limitId, rawSnapshot] of Object.entries(snapshots)) {
-      if (!isRecord(rawSnapshot)) continue;
-      for (const [field, fallbackType] of [["primary", "five_hour"], ["secondary", "weekly"]] as const) {
-        const bucket = isRecord(rawSnapshot[field]) ? rawSnapshot[field] : null;
-        if (bucket) addWindow(bucket, fallbackType, limitId);
-      }
-    }
-  }
-
-  const spendControlReached = [
-    data,
-    camelRateLimits,
-    isRecord(data.rate_limits) ? data.rate_limits : null,
-    snakeRateLimit,
-  ].flatMap((snapshot) => {
-    if (!snapshot) return [];
-    const value = snapshot.spendControlReached ?? snapshot.spend_control_reached;
-    return typeof value === "boolean" ? [value] : [];
-  })[0];
+  addWindow(asRecord(limits.primary ?? limits.primary_window), "five_hour");
+  addWindow(asRecord(limits.secondary ?? limits.secondary_window), "weekly");
+  const spendControlReached = limits.spendControlReached ?? limits.spend_control_reached
+    ?? direct.spendControlReached ?? data.spendControlReached ?? data.spend_control_reached;
 
   return {
     windows,
@@ -658,15 +623,11 @@ export function parseCodexResetCredits(payload: unknown): CodexResetCredits | nu
     if (!Number.isFinite(parsed)) continue;
     if (nextExpiresAt == null || parsed < Date.parse(nextExpiresAt)) nextExpiresAt = expiresAt;
   }
-  // `availableCount` on the container is the server's own tally. Trusted when
-  // the array is absent (the server may omit it), but the array wins when both
-  // are present — it is the one that can be filtered by status.
-  const reported = typeof container.availableCount === "number"
-    ? Math.max(0, Math.floor(container.availableCount))
-    : typeof container.available_count === "number"
-      ? Math.max(0, Math.floor(container.available_count))
-      : null;
-  const resolvedCount = credits.length ? availableCount : reported ?? 0;
+  // The native summary may omit or cap the details. Older versions only
+  // supplied the detail rows, so count available rows as a fallback.
+  const reported = finiteNumberOrNull(container.availableCount ?? container.available_count);
+  const resolvedCount = reported !== null && Number.isSafeInteger(reported) && reported >= 0 ? reported : availableCount;
+  if (!resolvedCount) nextExpiresAt = null;
   return {
     availableCount: resolvedCount,
     ...(nextExpiresAt ? { nextExpiresAt } : {}),

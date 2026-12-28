@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,7 +39,7 @@ vi.mock("../ai/codexExecutable", () => ({
 
 import { adeProviderUsageHomes } from "./providerUsageHomes";
 import { ingestClaudeStatusLineUsage } from "./claudeStatusLineUsage";
-import { noteLiveClaudeRateLimit, createUsageTrackingService, isAccountRollupFetchResult, recheckSignedOutLogins, reportProviderAccountAuthFailure, reportProviderAccountAuthRestored, _testing } from "./usageTrackingService";
+import { noteLiveCodexRateLimit, noteLiveClaudeRateLimit, createUsageTrackingService, isAccountRollupFetchResult, recheckSignedOutLogins, reportProviderAccountAuthFailure, reportProviderAccountAuthRestored, _testing } from "./usageTrackingService";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import type { AdeUsageRollup, UsageSnapshot } from "../../../shared/types/usage";
@@ -59,9 +59,7 @@ import type { AdeTurnUsageRecord } from "../../../shared/types";
 
 const {
   calculatePacing,
-  isCodexTokenStale,
   buildProviderWindows,
-  fetchJsonWithRetry,
   pollCodexUsage,
   pollCodexViaCliRpc,
   scanClaudeLogs,
@@ -238,27 +236,6 @@ describe("per-account rate-limit ladder", () => {
   });
 });
 
-// ── isCodexTokenStale ────────────────────────────────────────────
-
-describe("isCodexTokenStale", () => {
-  it("returns false when no lastRefresh", () => {
-    expect(isCodexTokenStale({ accessToken: "tok" })).toBe(false);
-  });
-
-  it("returns false when token is fresh", () => {
-    expect(
-      isCodexTokenStale({ accessToken: "tok", lastRefresh: Date.now() - 1000 })
-    ).toBe(false);
-  });
-
-  it("returns true when token is older than 8 days", () => {
-    const nineDaysAgo = Date.now() - 9 * 24 * 60 * 60 * 1000;
-    expect(
-      isCodexTokenStale({ accessToken: "tok", lastRefresh: nineDaysAgo })
-    ).toBe(true);
-  });
-});
-
 describe("pollCodexViaCliRpc", () => {
   const originalPlatform = process.platform;
   const originalComSpec = process.env.ComSpec;
@@ -360,14 +337,12 @@ describe("pollCodexViaCliRpc", () => {
     const stdinEmitter = new EventEmitter() as any;
     let replyDelivered = false;
     let stdinEndedBeforeReply = false;
-    let replyTimer: ReturnType<typeof setTimeout> | null = null;
 
     stdinEmitter.write = vi.fn(() => true);
     stdinEmitter.end = vi.fn(() => {
       if (!replyDelivered) {
         // A real app-server aborts the in-flight request and exits on EOF.
         stdinEndedBeforeReply = true;
-        if (replyTimer) clearTimeout(replyTimer);
         child.emit("close", 0);
       }
     });
@@ -388,7 +363,8 @@ describe("pollCodexViaCliRpc", () => {
       "data",
       Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: 0, result: {} })}\n`),
     );
-    replyTimer = setTimeout(() => {
+    stdoutEmitter.emit("data", Buffer.from('{"id":2,"result":{"account":{"type":"chatgpt"}}}\n'));
+    queueMicrotask(() => {
       replyDelivered = true;
       stdoutEmitter.emit(
         "data",
@@ -404,7 +380,7 @@ describe("pollCodexViaCliRpc", () => {
         })}\n`),
       );
       child.emit("close", 0);
-    }, 20);
+    });
 
     const result = await pending;
 
@@ -428,11 +404,8 @@ describe("pollCodexViaCliRpc", () => {
     const result = await pollCodexViaCliRpc(logger as any);
 
     expect(result.windows).toEqual([]);
-    expect(result.errors[0]).toContain("codex: CLI RPC error:");
-    expect(logger.warn).toHaveBeenCalledWith(
-      "usage.poll.codex_cli_rpc_stdin_failed",
-      expect.objectContaining({ error: "EPIPE" }),
-    );
+    expect(result.errorKind).toBe("unavailable");
+    expect(fake.child.kill).toHaveBeenCalledWith("SIGKILL");
   });
 
   it("logs non-zero exits after parsing close output", async () => {
@@ -453,245 +426,48 @@ describe("pollCodexViaCliRpc", () => {
     expect(result.errors).toContain("codex: CLI RPC exited with non-zero code");
     expect(logger.warn).toHaveBeenCalledWith(
       "usage.poll.codex_cli_rpc_non_zero_exit",
-      expect.objectContaining({ exitCode: 1, stderr: "codex said no\n" }),
+      { exitCode: 1 },
     );
   });
 
-  it("preserves Codex HTTP auth failures when CLI fallback cannot return windows", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "expired-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: false,
-      status: 401,
-      json: async () => ({}),
-    }));
-    const fake = createFakeCodexChild({
-      closeCode: 1,
-      stderr: "rpc unavailable\n",
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({
-      path: "codex.exe",
-      source: "tools-cache",
-    });
-    mockState.spawn.mockReturnValue(fake.child);
-
+  it("aborts a real stalled child when its last caller leaves", async () => {
+    setPlatform(originalPlatform);
+    const { spawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { detached: originalPlatform !== "win32" });
+    const exited = once(child, "exit");
+    mockState.spawn.mockReturnValue(child);
+    mockState.resolveCodexExecutable.mockReturnValue({ path: process.execPath, source: "path" });
+    const first = new AbortController();
+    const second = new AbortController();
+    const instances = [{ id: "work", label: "Work", isDefault: true, configHome: "/work" }];
+    const poll = (signal: AbortSignal) => pollCodexUsage(createLogger() as any, { reason: "user", signal }, instances);
     try {
-      const logger = createLogger();
-      const result = await pollCodexUsage(logger as any);
-
-      expect(result.windows).toEqual([]);
-      expect(result.errors).toContain("codex: API returned 401");
-      expect(result.errors).toContain("codex: CLI RPC exited with non-zero code");
-    } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it.each([403, 409, 429] as const)("does not spawn the CLI fallback for Codex HTTP %s", async (status) => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "rate-limited-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: false,
-      status,
-      json: async () => ({}),
-    }));
-
-    try {
-      const logger = createLogger();
-      const result = await pollCodexUsage(logger as any);
-
-      expect(result.windows).toEqual([]);
-      expect(result.errors).toEqual([`codex: API returned ${status}`]);
-      expect(result.errorKind).toBe(status === 403 ? "forbidden" : status === 409 ? "conflict" : "rate_limited");
-      expect(mockState.spawn).not.toHaveBeenCalled();
-    } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to Codex RPC after retryable HTTP server errors", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "ok-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 503,
-      json: async () => ({}),
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const fake = createFakeCodexChild({
-      stdout: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: {
-          rateLimits: {
-            primary: { usedPercent: 17, resetsAt: 1773446952 },
-            secondary: { usedPercent: 64, resetsAt: 1773853354 },
-          },
-        },
-      })}\n`,
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
-    mockState.spawn.mockReturnValue(fake.child);
-
-    try {
-      const result = await pollCodexUsage(createLogger() as any);
-
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(result.windows).toHaveLength(2);
-      expect(result.source).toBe("cli");
-      expect(result.errors).toEqual([]);
+      const pending = Promise.all([poll(first.signal), poll(second.signal)]);
+      first.abort();
+      expect(child.killed).toBe(false);
+      second.abort();
+      expect((await pending).map((answer) => answer.disposition)).toEqual(["preserve_previous", "preserve_previous"]);
+      await exited;
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
       expect(mockState.spawn).toHaveBeenCalledTimes(1);
     } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
   });
 
-  it("falls back to the Codex RPC when a successful HTTP response drifts", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "ok-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ renamed_rate_limit: {} }),
-    }));
-    const fake = createFakeCodexChild({
-      stdout: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: {
-          rateLimits: {
-            primary: { usedPercent: 17, resetsAt: 1773446952 },
-            secondary: { usedPercent: 64, resetsAt: 1773853354 },
-          },
-        },
-      })}\n`,
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
-    mockState.spawn.mockReturnValue(fake.child);
-
+  it("kills a hung app-server at the deadline", async () => {
+    vi.useFakeTimers();
     try {
-      const result = await pollCodexUsage(createLogger() as any);
-
-      expect(result.windows).toHaveLength(2);
-      expect(result.source).toBe("cli");
-      expect(mockState.spawn).toHaveBeenCalledTimes(1);
+      const fake = createFakeCodexChild({});
+      fake.stdinEmitter.write.mockImplementation(() => true);
+      mockState.spawn.mockReturnValue(fake.child);
+      mockState.resolveCodexExecutable.mockReturnValue({ path: "codex.exe", source: "tools-cache" });
+      const pending = pollCodexViaCliRpc(createLogger() as any);
+      await vi.advanceTimersByTimeAsync(10_001);
+      expect((await pending).errorKind).toBe("timeout");
+      expect(fake.child.kill).toHaveBeenCalledWith("SIGKILL");
     } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not launch app-server when HTTP returns complete rate-limit windows", async () => {
-    const tmpDir = makeTmpDir();
-    const originalCodexHome = process.env.CODEX_HOME;
-    fs.writeFileSync(path.join(tmpDir, "auth.json"), JSON.stringify({
-      tokens: { access_token: "ok-token" },
-    }));
-    process.env.CODEX_HOME = tmpDir;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        rate_limit: {
-          spend_control_reached: true,
-          primary_window: { used_percent: 15, reset_at: 1773446952 },
-          secondary_window: { used_percent: 63, reset_at: 1773853354 },
-        },
-      }),
-    }));
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const fake = createFakeCodexChild({
-      stdout: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          result: {
-            dailyUsageBuckets: [
-              { startDate: today.toISOString(), tokens: 123 },
-            ],
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 3,
-          result: {
-            messages: [
-              {
-                messageId: "msg-1",
-                messageType: "headline",
-                messageBody: "Native usage ready",
-                createdAt: 1773446952,
-              },
-            ],
-          },
-        }),
-      ].join("\n") + "\n",
-    });
-    mockState.resolveCodexExecutable.mockReturnValue({
-      path: "codex.exe",
-      source: "tools-cache",
-    });
-    mockState.spawn.mockReturnValue(fake.child);
-
-    try {
-      const logger = createLogger();
-      const result = await pollCodexUsage(logger as any);
-
-      expect(result.errors).toEqual([]);
-      expect(result.windows).toHaveLength(2);
-      expect(result.source).toBe("http");
-      expect(result.spendControlReached).toBe(true);
-      expect(result.dailyUsage7d).toBeUndefined();
-      expect(result.providerMessages).toBeUndefined();
-      expect(mockState.spawn).not.toHaveBeenCalled();
-    } finally {
-      if (originalCodexHome === undefined) {
-        delete process.env.CODEX_HOME;
-      } else {
-        process.env.CODEX_HOME = originalCodexHome;
-      }
-      vi.unstubAllGlobals();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      vi.useRealTimers();
     }
   });
 });
@@ -2313,93 +2089,6 @@ describe("usage reliability: non-destructive merge", () => {
   });
 });
 
-describe("fetchJsonWithRetry", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("retries a transient 5xx and then succeeds", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ five_hour: { percent_used: 5 } }) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.ok).toBe(true);
-    expect(res.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("retries a network/timeout abort and then succeeds", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("The operation was aborted"))
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.ok).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("does NOT retry a 429 — backs off instead of amplifying the throttle", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 429, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.status).toBe(429);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("preserves Retry-After metadata for provider backoff", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 429,
-      headers: { get: (name: string) => name.toLowerCase() === "retry-after" ? "120" : null },
-      json: async () => ({}),
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.retryAfterMs).toBe(120_000);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not retry a 429 with an empty or non-JSON body", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 429,
-      json: async () => {
-        throw new SyntaxError("Unexpected end of JSON input");
-      },
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res).toEqual({ ok: false, status: 429, data: null });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not retry a 409 conflict", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.status).toBe(409);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not retry a non-transient 401 (defers to the refresh path)", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const res = await fetchJsonWithRetry("https://example.test/usage", {}, { attempts: 2, backoffMs: 0 });
-    expect(res.status).toBe(401);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe("ADE database usage aggregation", () => {
   const roots: string[] = [];
   const databases: AdeDb[] = [];
@@ -2618,6 +2307,122 @@ describe("per-account quota attribution", () => {
     clearProviderAccountCache();
     vi.unstubAllGlobals();
     fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  function codexChild(account: unknown, result: unknown, error?: unknown) {
+    mockState.resolveCodexExecutable.mockReturnValue({ path: "/ade-test/tools/codex", source: "path" });
+    const fake = createFakeCodexChild({
+      stdout: [
+        JSON.stringify({ id: 2, result: { account, requiresOpenaiAuth: true } }),
+        JSON.stringify({ id: 1, result, error }),
+      ].join("\n") + "\n",
+    });
+    mockState.spawn.mockReturnValueOnce(fake.child);
+    return fake;
+  }
+
+  const chatgpt = { type: "chatgpt", email: "scoped@example.com", planType: "pro" };
+  const limits = { primary: { usedPercent: 28 }, secondary: { usedPercent: 62 } };
+
+  it("shares native reads, isolates a promoted keyring account and keeps its reset summary across sparse updates", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const baseHome = path.join(tempHome, "custom", "base");
+    vi.stubEnv("CODEX_HOME", baseHome);
+    vi.stubEnv("OPENAI_API_KEY", "fixture");
+    const base = { ...defaultInstance(), id: "codex", isDefault: false };
+    const work = { ...workInstance(), isDefault: true, configHome: path.join(tempHome, "provider-homes", "codex", "work") };
+    const instances = [base, work];
+    codexChild({ type: "apiKey" }, { rateLimits: limits });
+    const scoped = codexChild(chatgpt, {
+      rateLimits: { ...limits, spendControlReached: true },
+      rateLimitsByLimitId: { codex: limits, other: { primary: { usedPercent: 99 } } },
+      rateLimitResetCredits: { availableCount: 3, credits: [{ status: "available", expiresAt: 4102444800 }] },
+    });
+    const service = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? instances : [] },
+    });
+    try {
+      const [result, concurrent] = await Promise.all([
+        pollCodexUsage(logger, { reason: "automatic" }, instances),
+        pollCodexUsage(logger, { reason: "remote" }, instances),
+      ]);
+      expect(result.windows).toEqual(concurrent.windows);
+      expect(result.absentAccounts).toEqual([{ accountId: "codex:codex", isDefault: false }]);
+      expect(mockState.spawn.mock.calls.map(([, , { env }]) => [env.CODEX_HOME, env.OPENAI_API_KEY]))
+        .toEqual([[baseHome, "fixture"], [work.configHome, undefined]]);
+      expect(process.env.CODEX_HOME).toBe(baseHome);
+      expect(scoped.written[0]).toContain("account/rateLimits/read");
+      const snapshot = await service.poll();
+      expect(snapshot.providerStatus?.codex).toMatchObject({ source: "cli", accountEmail: chatgpt.email, accountPlan: "ChatGPT Pro" });
+      expect(snapshot.spendControlReached).toBe(true);
+      expect(snapshot.accounts?.filter((a) => a.provider === "codex")).toMatchObject([
+        { id: "codex:work", login: "ok", resetCredits: { availableCount: 3 } },
+      ]);
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 47 } } })).toBe(true);
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { secondary: { usedPercent: null } } })).toBe(false);
+      const live = service.getOwnLiveQuota();
+      expect(live.windows.map((w) => [w.accountId, w.percentUsed])).toEqual([["codex:work", 47], ["codex:work", 62]]);
+      expect(live.accounts.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(3);
+      expect(mockState.spawn).toHaveBeenCalledTimes(2);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("refreshes stale siblings and honors manual checks without overwriting a newer turn", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.now();
+      const poll = (reason: UsageProviderPollContext["reason"]) =>
+        pollCodexUsage(logger, { reason, pollIntervalMs: 60_000 }, [workInstance()]);
+      noteLiveCodexRateLimit("work", { rateLimits: limits });
+      expect((await poll("automatic")).windows.map((w) => w.percentUsed)).toEqual([28, 62]);
+      expect(mockState.spawn).not.toHaveBeenCalled();
+      vi.setSystemTime(start + 60_001);
+      noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 32 } } });
+      codexChild(chatgpt, { rateLimits: { ...limits, secondary: { usedPercent: 71 } } });
+      const pending = poll("automatic");
+      noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 49 } } });
+      expect((await pending).windows.map((w) => w.percentUsed)).toEqual([49, 71]);
+      codexChild(chatgpt, { rateLimits: limits });
+      expect((await poll("user")).windows.map((w) => w.percentUsed)).toEqual([28, 62]);
+      // A weekly-only plan is complete, but a stale weekly window never is.
+      codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 15, windowDurationMins: 10080 } } });
+      await poll("user");
+      expect((await poll("remote")).windows).toMatchObject([{ windowType: "weekly", percentUsed: 15 }]);
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an unused login absent, carries a throttled sibling and drops its throttle on auth recovery", async () => {
+    const instances = [{ ...defaultInstance(), id: "codex" }, { ...workInstance(), signedIn: true }];
+    const poll = (previousSnapshot?: UsageSnapshot) => pollCodexUsage(logger, { reason: "user", previousSnapshot }, instances);
+    codexChild(null, undefined, { message: "authentication required" });
+    codexChild(chatgpt, { rateLimits: limits });
+    const previous = await poll();
+    expect(previous.absentAccounts).toEqual([{ accountId: "codex:codex", isDefault: true }]);
+    const snapshot: UsageSnapshot = {
+      windows: previous.windows, pacing: calculatePacing(previous.windows), lastPolledAt: new Date().toISOString(),
+      extraUsage: [], costs: [], errors: [],
+    };
+    codexChild(null, undefined);
+    codexChild(chatgpt, undefined, { code: 429, message: "sensitive" });
+    const throttled = await poll(snapshot);
+    expect(throttled.errorKind).toBe("rate_limited");
+    expect(JSON.stringify(throttled)).not.toContain("sensitive");
+    codexChild(chatgpt, { rateLimits: limits });
+    const carried = await poll(snapshot);
+    expect(carried.windows.map((w) => w.accountId)).toEqual(["codex:codex", "codex:codex", "codex:work", "codex:work"]);
+    expect(carried).toMatchObject({ freshWindowCount: 2 });
+    reportProviderAccountAuthFailure("codex", "work");
+    reportProviderAccountAuthRestored("codex", "work");
+    codexChild(null, undefined);
+    codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 88 } } });
+    expect((await poll(snapshot)).windows[0]).toMatchObject({ accountId: "codex:work", percentUsed: 88 });
   });
 
   it("keeps an unused default absent across polls but marks the loss of a previously metered login", async () => {
@@ -2986,7 +2791,7 @@ describe("per-account quota attribution", () => {
     const result = _testing.mergeInstancePollResults("codex", [
       {
         instance: { ...defaultInstance(), id: "codex" },
-        result: { windows: [], errors: ["codex: API returned 500"], errorKind: "network" },
+        result: { windows: [], errors: ["codex: usage unavailable"], errorKind: "network" },
       },
       { instance: { ...workInstance() }, result: null },
     ], previous);
@@ -3024,7 +2829,7 @@ describe("per-account quota attribution", () => {
         instance: { ...workInstance() },
         result: {
           windows: [],
-          errors: ["codex: API returned 503"],
+          errors: ["codex: usage unavailable"],
           errorKind: "network",
         },
       },
@@ -3034,7 +2839,7 @@ describe("per-account quota attribution", () => {
       ["codex:codex", 18],
       ["codex:work", 42],
     ]);
-    expect(result.errors).toEqual(["codex: API returned 503"]);
+    expect(result.errors).toEqual(["codex: usage unavailable"]);
   });
 
   /**
