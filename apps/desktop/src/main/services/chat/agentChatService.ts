@@ -50,7 +50,7 @@ import { formatContinuityConversation, isAdeAuthored } from "./continuityConvers
 import { droidSessionInPlanMode, museSessionInPlanMode, nativeModeBesideWord, settleDroidPlanMode, syncPermissionWordAfterNativeUpdate } from "./sessionPermissionControls";
 import { probeClaudeKeychainLogin } from "../ai/providerCredentialSources";
 import { noteProviderModelsChanged, providerLoginGeneration, providerModelsGeneration } from "../ai/providerLoginChanged";
-import { providerLoginGate, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
+import { codexLoginGeneration, providerLoginGate, type ProviderLoginRestartOptions } from "../providerLogins/providerLoginHooks";
 import { claudePromptCacheTtlOfWrites, normalizeClaudePromptCache, type ClaudePromptCache } from "../../../shared/claudePromptCache";
 import { claudeCompactionSettings, claudeCompactWindow, claudeEstimatedCompactAt, codexAutoCompactTokenLimit, compactionIdleModeDefault, compactionRuntimeSignature, normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { withClaudeSubagentCompactWindow } from "../../../shared/claudeBuiltinAgentPrompts";
@@ -763,6 +763,7 @@ import {
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import {
   noteLiveClaudeRateLimit,
+  noteLiveCodexRateLimit,
   reportProviderAccountAuthFailure,
   reportProviderAccountAuthRestored,
 } from "../usage/usageTrackingService";
@@ -4525,6 +4526,11 @@ type CodexRuntime = {
    * or the one the startup `account/read` implies. Undefined until either says.
    */
   authMode?: string | null;
+  /** Fixed when this app-server launched. Keyed routes have no local quota. */
+  quotaInstanceId?: string;
+  quotaLoginGeneration?: number;
+  /** Payloads buffered while startup `account/read` confirms the subscription. */
+  pendingQuotaPayloads?: unknown[];
   /** The startup account read also tells discovery when Codex is listing its bundled models after a refused login. */
   accountRead?: Promise<"recognized" | "refused" | null>;
   /** ChatGPT plan (`plus`, `pro`, ...) from the startup `account/read`. */
@@ -55574,6 +55580,20 @@ export function createAgentChatService(args: {
     });
   };
 
+  const recordCodexQuotaPayload = (runtime: CodexRuntime, payload: unknown): void => {
+    const instanceId = runtime.quotaInstanceId;
+    if (!instanceId || runtime.quotaLoginGeneration !== codexLoginGeneration(instanceId)) return;
+    if (runtime.authMode !== "chatgpt" && runtime.authMode !== "chatgptAuthTokens") return;
+    noteLiveCodexRateLimit(instanceId, payload);
+  };
+
+  const flushCodexQuotaPayloads = (runtime: CodexRuntime): void => {
+    const pending = runtime.pendingQuotaPayloads;
+    if (!pending?.length) return;
+    runtime.pendingQuotaPayloads = undefined;
+    for (const item of pending) recordCodexQuotaPayload(runtime, item);
+  };
+
   const applyCodexRateLimitPayload = (
     managed: ManagedChatSession,
     runtime: CodexRuntime,
@@ -55582,6 +55602,20 @@ export function createAgentChatService(args: {
   ): void => {
     const record = asRecord(payload);
     const rateLimits = normalizeCodexRateLimits(record?.rateLimits ?? payload);
+    // Both the initial read and sparse pushes can race the startup account
+    // read. Buffer in arrival order and only apply once confirmed as a subscription.
+    if (runtime.quotaInstanceId) {
+      if (runtime.authMode === undefined && runtime.accountRead) {
+        if (runtime.pendingQuotaPayloads) runtime.pendingQuotaPayloads.push(payload);
+        else {
+          runtime.pendingQuotaPayloads = [payload];
+          void runtime.accountRead.then(() => flushCodexQuotaPayloads(runtime));
+        }
+      } else {
+        flushCodexQuotaPayloads(runtime);
+        recordCodexQuotaPayload(runtime, payload);
+      }
+    }
     // A rolling update is sparse: one that carries no windows keeps the last
     // reset; one that does says what is used up now, nothing included.
     const snapshot = asRecord(record?.rateLimits ?? payload);
@@ -62191,6 +62225,7 @@ export function createAgentChatService(args: {
         runtime.authMode = authMode;
         runtime.accountPlanType = planType;
       }
+      if (runtime.authMode !== undefined) flushCodexQuotaPayloads(runtime);
       logger.info("agent_chat.codex_account_updated", {
         sessionId: managed.session.id,
         ...(authMode ? { authMode } : {}),
@@ -62982,8 +63017,17 @@ export function createAgentChatService(args: {
     /** Set at the limit: a send that goes on after it starts nothing on this runtime. */
     let stoppedAtLimit: StorageNotAnsweringError | null = null;
 
+    // Presets can override the session's home. Fail closed if the actual
+    // process and the selected account disagree or resolution fell back.
+    const quotaId = managed.session.presetId || managed.session.credentialId
+      ? resolveSessionLaunchPlan(managed)?.instanceId
+      : resolvedInstanceIdOf(managed) ?? defaultProviderInstanceId("codex");
+    const quotaAccount = quotaId ? turnUsageAccounts.lookupInstance("codex", quotaId) : null;
     const runtime: CodexRuntime = {
       kind: "codex",
+      quotaInstanceId: quotaAccount && quotaAccount.id === quotaId
+        && pathsEqual(quotaAccount.configHome, codexConfigHome({ env: processEnv, homeDir: os.homedir() })) ? quotaId : undefined,
+      quotaLoginGeneration: quotaId ? codexLoginGeneration(quotaId) : undefined,
       agentSkillRoots,
       skillCatalogSettle: null,
       serverVersion: null,
