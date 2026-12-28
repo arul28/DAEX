@@ -1134,9 +1134,9 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    provider's settings, compaction, API keys and the starting context, about
    one of the person's own computers (never DAEX Cloud; its page is
    `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
-   it starts with that computer's account choice: **New chats use** and,
-   for Claude only, **Smart balance**
-   (`ComputerAccountSettings.tsx`).
+   it starts with that computer's account choice: **New chats use** and, for
+   Claude only, **Smart balance** (`ComputerAccountSettings.tsx`; Codex smart
+   balance and Auto-start 5-hour windows are retired).
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
    `part="details"`), so nothing they do lands on This computer; an offline one
@@ -1254,11 +1254,11 @@ keeps the Claude chat on your computer and lets it offload work.
   list|add|remove|default`.
 - **Removing** signs the account out first and forgets it; its folder stays.
   The machine's own login and the current default refuse removal.
-- **Per-provider settings** (`smartBalance`, `autoStartWindows`) live in the
-  same file, default off. Smart balance picks the account with the most weekly
-  room relative to its reset, gated on five-hour room
-  (`main/services/usage/accountBalance.ts`). A running chat stays on its
-  account; at a usage limit it moves.
+- **Per-provider settings** (`smartBalance`) live in the same file, default off.
+  Smart balance is Claude-only (retired for Codex; `autoStartWindows` is retired
+  for all providers) and picks the account with the most weekly room relative to
+  its reset, gated on five-hour room (`main/services/usage/accountBalance.ts`).
+  A running chat stays on its account; at a usage limit it moves.
 - **Per-account settings** (... menu): auto-compact override, Claude's subagent
   and main prompt cache TTL (`claudeAccountPromptCacheEnv` sets
   `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` / `CLAUDE_CODE_PROMPT_CACHE_TTL`; not
@@ -1284,10 +1284,9 @@ keeps the Claude chat on your computer and lets it offload work.
   login there changed. A different login in that home is listed as usual.
   **Use again** (one line under that computer's Accounts list,
   `restoreOwnLogin`) undoes it and drops the empty account if it is still
-  empty. For Codex, the account setting `providerLogins.removedOwn` (codes
-  only) keeps any computer from copying it into the account, the origin's old
-  copy leaves by the absence rule, and copies the sync down wrote on other
-  computers are removed.
+  empty. DAEX never copies Codex logins to the account vault
+  (`retireCodexCopies` removes legacy vault copies only); local Codex accounts
+  stay on their own computer.
 - **Add account** creates the account and runs `provider_instances.loginStart`;
   the sheet polls `loginStatus`. For another machine and hosted web, Codex
   uses `--device-auth` so the browser need not reach a localhost port.
