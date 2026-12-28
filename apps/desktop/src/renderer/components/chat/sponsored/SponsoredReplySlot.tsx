@@ -185,12 +185,17 @@ registerAccountOwnedCache("sponsored: reply slot state", () => {
   for (const listener of sentAskListeners) listener();
 });
 
-function askOnce(key: string, ask: () => Promise<CloudSponsoredAdAnswer>): Promise<CloudSponsoredAdAnswer> {
+function askOnce(key: string, freeModel: boolean, ask: () => Promise<CloudSponsoredAdAnswer>): Promise<CloudSponsoredAdAnswer> {
   const known = answers.get(key);
   if (known) return known;
+  const generation = cloudAccountGeneration();
   const pending = ask()
     .catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }))
-    .then((answer) => {
+    .then((answer): CloudSponsoredAdAnswer => {
+      if (generation !== cloudAccountGeneration() || (freeModel && cloudAccountNow()?.freeModels?.consent !== "granted")) {
+        if (answers.get(key) === pending) answers.delete(key);
+        return { ad: null, reason: "consent" };
+      }
       // A failed ask (Gravity down, offline) is not the turn's answer: the
       // server freed the turn, so the next look asks again.
       if (answer.reason === "unavailable" && answers.get(key) === pending) answers.delete(key);
@@ -656,7 +661,8 @@ function SponsoredReplySlotOn({
     const hydrateFormat = turnKey ? shownFormat : (askedFormats.get(hydrateKey) ?? "above_prompt");
     const ready = getReadyAd(hydrateKey, hydrateFormat);
     if (ready) {
-      if (!turnKey && !holdSponsoredPlace(slotId, { card: hydrateKey })) return;
+      // Only the showing effect takes the placement, once the card is in state.
+      if (!turnKey && !sponsoredPlaceFreeNow(slotId)) return;
       setAd((current) => (current?.key === hydrateKey ? current : { key: hydrateKey, turnId: turn?.turnId ?? runningSent?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad }));
       if (!turnKey) setLastTurnKey(hydrateKey);
     }
@@ -714,7 +720,7 @@ function SponsoredReplySlotOn({
     };
     // Asked at the reply's end as before, asked at the send/prefetch or not: this ask is the reply's ad price
     // proof and marks `shown_by` (returning in ~30 ms from D1 cache when pre-fetched, with zero Gravity call).
-    void askOnce(turnKey, () => askAd(input))
+    void askOnce(turnKey, pausedRecovery, () => askAd(input))
       .then((answer) => {
         // A free-model chat's ad request resets the account's no-ads meter on the server:
         // read the account again so a slowed or paused note goes at once, not at the next refresh.
@@ -868,6 +874,7 @@ function SponsoredReplySlotOn({
     const askAd = window.ade?.cloud?.sponsoredAd;
     if (!askAd) return;
     const generation = cloudAccountGeneration();
+    const consentHolds = () => !pausedRecovery || cloudAccountNow()?.freeModels?.consent === "granted";
     const blockDetails = getSponsoredAdBlockDetails();
     void recheckSponsoredAdBlock(async () => {
       const probeFormat: CloudSponsoredFormat = dock && format !== "inline" ? "above_prompt" : shownFormat;
@@ -900,7 +907,7 @@ function SponsoredReplySlotOn({
       // probe clears the warning, but cannot claim a card for stale chat text.
       const live = latestPlacement.current;
       if (!mountedRef.current || !live.visible || document.hidden || live.turnKey !== turnKey
-        || live.activeSentKey !== activeSentKey || (pausedRecovery && cloudAccountNow()?.freeModels?.consent !== "granted")) return true;
+        || live.activeSentKey !== activeSentKey || !consentHolds()) return true;
       const wasPaused = freeModelsThrottle === "paused" || cloudAccountNow()?.freeModels?.throttle === "paused";
       if (wasPaused) {
         if (turn?.turnId) {
@@ -908,7 +915,7 @@ function SponsoredReplySlotOn({
           if (!answers.has(realKey) && sponsoredPlaceFreeNow(slotId)) {
             const realFormat = askedFormats.get(realKey) ?? probeFormat;
             noteAsked(realKey, realFormat);
-            const answer = await askOnce(realKey, () => askAd({
+            const answer = await askOnce(realKey, pausedRecovery, () => askAd({
               instanceId,
               ...(phoneId ? { phoneId } : {}),
               ...(turn.startedAt > 0 ? { turnStartedAt: turn.startedAt } : {}),
@@ -922,7 +929,9 @@ function SponsoredReplySlotOn({
               renderer: "web1",
             }));
             if (cloudAccountGeneration() !== generation) return false;
-            if (mountedRef.current && answer.ad && isGravityUrl(answer.ad.clickUrl) && !hiddenSponsoredKeys.has(realKey)) {
+            if (!consentHolds()) return true;
+            if (mountedRef.current && latestPlacement.current.turnKey === realKey
+              && answer.ad && isGravityUrl(answer.ad.clickUrl) && !hiddenSponsoredKeys.has(realKey)) {
               rememberReadyAd(realKey, { turnId: turn.turnId, format: realFormat, ad: answer.ad });
               setAd({ key: realKey, turnId: turn.turnId, format: realFormat, ad: answer.ad });
               setLastTurnKey(realKey);
@@ -950,6 +959,10 @@ function SponsoredReplySlotOn({
               renderer: "web1",
             }).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));
             if (cloudAccountGeneration() !== generation) return false;
+            if (!consentHolds()) {
+              noteSentAsk(realKey, false);
+              return true;
+            }
             settleSend(sessionId, runningSent.turnId, canDisplay, answer);
           }
         }
