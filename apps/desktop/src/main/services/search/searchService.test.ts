@@ -233,18 +233,10 @@ describe("searchService", () => {
     const chat = makeSession({ id: "chat-gz", title: "Compressed chat" });
     const terminalPath = path.join(root, "transcripts", "terminal-gz.log");
     const terminal = makeSession({
-      id: "terminal-gz",
-      title: "Compressed terminal",
-      toolType: "shell",
-      status: "completed",
-      transcriptPath: terminalPath,
+      id: "terminal-gz", title: "Compressed terminal", toolType: "shell", status: "completed", transcriptPath: terminalPath,
     });
     sessions.push(chat, terminal);
-    writeChatLine(
-      chat.id,
-      { type: "user_message", text: "compressed quasar chat" },
-      "2026-07-05T10:00:00.000Z",
-    );
+    writeChatLine(chat.id, { type: "user_message", text: "compressed quasar chat" }, "2026-07-05T10:00:00.000Z");
     writeTerminalOutput(terminal.id, "compressed nebula terminal\n");
     const chatPath = path.join(root, "transcripts", "chat", `${chat.id}.jsonl`);
     fs.writeFileSync(`${chatPath}.gz`, gzipSync(fs.readFileSync(chatPath)));
@@ -258,6 +250,13 @@ describe("searchService", () => {
 
     expect((await service.query({ query: "quasar" })).results.some((result) => result.kind === "chat")).toBe(true);
     expect((await service.query({ query: "nebula" })).results.some((result) => result.kind === "terminal")).toBe(true);
+    // A terminal recognized as a tracked CLI after indexing must keep
+    // searchable scrollback without having to re-read the archive.
+    terminal.toolType = "codex-orchestrated";
+    service.notifyTerminalData(terminal.id);
+    await service.processPendingNow();
+    expect((await service.query({ query: "kind:chat nebula" })).results.some((result) =>
+      result.sessionId === terminal.id && result.kind === "chat")).toBe(true);
   });
 
   it("streams a large compressed terminal transcript without sync reads and skips unchanged archives on re-index", async () => {

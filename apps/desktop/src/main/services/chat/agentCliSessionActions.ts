@@ -265,13 +265,13 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       const stopped = await requirePty().interruptAgentCli?.(sessionId);
       if (!stopped) throw new Error(`This ${BRAND.NAME} runtime cannot interrupt a CLI session.`);
       if (!(await waitUntilReady(sessionId, CLI_INTERRUPT_SEND_READY_WAIT_MS))) return await queue();
-      const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto" });
+      const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata });
       if (delivered === "deferred") return await queue();
       return { ...base, routedAction: "interrupt-replace", delivery: "sent" };
     }
     // Texts already queued for this CLI go first: a new send waits behind them.
     if (isTypingBusy(row) || awaitingInputBefore || await deps.hasQueuedSends(sessionId)) return await queue();
-    const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto" });
+    const delivered = await deps.deliverWakeToSession({ sessionId, text, kind: "auto", metadata: args.metadata });
     if (delivered === "deferred") return await queue();
     return { ...base, routedAction: "sendMessage", delivery: "sent" };
   };
@@ -389,7 +389,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   ): Promise<TerminalSessionSummary> => {
     const sessionId = row.id;
     const supported = new Set([
-      "sessionId", "runtimeActor", "spawnKind", "title", "manuallyNamed", "pinned", "model", "modelId",
+      "sessionId", "runtimeActor", "title", "manuallyNamed", "pinned", "model", "modelId",
       "reasoningEffort", "fastMode", "codexFastMode", "permissionMode", "codexApprovalPolicy", "codexSandbox",
       "codexConfigSource",
     ]);
@@ -401,24 +401,6 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
         `A CLI session cannot change ${unsupported.join(", ")}: those are chat settings. `
           + "A CLI session takes --title, --pin, --model, --effort, --fast and --permission-mode.",
       );
-    }
-    if (args.spawnKind !== undefined) {
-      if (args.runtimeActor || (args.spawnKind !== "peer" && args.spawnKind !== "subagent")) {
-        throw new Error("Only the user can change CLI reporting.");
-      }
-      const metadata = row.resumeMetadata;
-      const parentId = row.orchestrationParentSessionId ?? metadata?.orchestrationParentSessionId;
-      if (!metadata || !parentId || parentId === row.id || !(row.spawnKind ?? metadata.spawnKind)) {
-        throw new Error("This CLI has no reporting parent.");
-      }
-      if (Object.keys(args).some((key) => key !== "sessionId" && key !== "spawnKind" && key !== "runtimeActor")) {
-        throw new Error("Change CLI reporting separately from launch settings.");
-      }
-      assertRunsHere(sessionId, "change reporting for");
-      return sessionService.updateMeta({
-        sessionId,
-        resumeMetadata: { ...metadata, orchestrationParentSessionId: parentId, spawnKind: args.spawnKind },
-      }) ?? row;
     }
     const model = (typeof args.model === "string" && args.model.trim()) || (typeof args.modelId === "string" && args.modelId.trim()) || undefined;
     const fastMode = args.fastMode ?? args.codexFastMode;
@@ -570,6 +552,8 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
   const respondToInput = async (row: TerminalSessionSummary, args: AgentChatRespondToInputArgs): Promise<void> => {
     const sessionId = row.id;
     assertRunsHere(sessionId, "answer");
+    // A stale DAEX card must never answer an unrelated terminal permission prompt.
+    if (args.itemId && args.itemId !== CLI_PROMPT_ITEM_ID) throw new Error("This card was already answered or closed.");
     if (!awaitingPrompt(row)) {
       throw new Error(`The CLI in '${sessionId}' is not waiting on a prompt DAEX can see. Look at its terminal, or read it with \`daex terminal read ${sessionId}\`.`);
     }
@@ -590,7 +574,7 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
       throw new Error(`${providerName(row)} has no "allow for this session" answer DAEX can press. Use --approve or --deny.`);
     }
     const pty = requirePty();
-    if (!pty.writeBySessionId?.(sessionId, key)) {
+    if (!pty.writeBySessionId?.(sessionId, key, "host")) {
       throw new Error(`Terminal session '${sessionId}' is not running, so its prompt cannot be answered.`);
     }
     logger.info("agent_chat.cli_prompt_answered", { sessionId, provider, decision });

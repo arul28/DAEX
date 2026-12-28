@@ -46,7 +46,9 @@ function expectLinked(result: CloudLaunchParentLinkResult | CloudLaunchParentLin
  * the machine bridge does.
  */
 const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const PARENT = "lead-1";
+const thisMachine = async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" });
 const FOREIGN_PARENT = `remote:device-here:${PARENT}`;
 
 let dir: string;
@@ -88,7 +90,6 @@ function brain(name: string, chatId: string, deps: Partial<CrossScopeChatsDeps>)
 
 /** The parent's brain and the new computer's, each reaching the other by account machine key. */
 function machines() {
-  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   const refused: string[] = [];
   const here = brain("here", PARENT, {
     thisMachineKey: () => "key-here",
@@ -100,19 +101,13 @@ function machines() {
     return answer;
   };
   const cloud = brain("cloud", LAUNCH, { thisMachineKey: () => "key-cloud", deliverRemote: toHere, deliverRemoteCard: toHere });
-  const parents = createCloudLaunchParents({
-    chats: here.service,
-    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
-  });
+  const parents = createCloudLaunchParents({ chats: here.service, thisMachine });
   return { here, cloud, parents, refused };
 }
 
 const launchArgs = (): ChatLaunchArgs => ({
-  kind: "chat",
-  mode: "background",
-  launchId: LAUNCH,
-  prompt: "Fix the restore",
-  laneName: "Fix the restore",
+  kind: "chat", mode: "background", launchId: LAUNCH,
+  prompt: "Fix the restore", laneName: "Fix the restore",
   cloud: { sizeId: "small" },
   chat: {
     create: { provider: "codex", model: "gpt-5.6-sol", orchestrationParentSessionId: PARENT, spawnKind: "subagent" },
@@ -120,10 +115,10 @@ const launchArgs = (): ChatLaunchArgs => ({
   },
 } as unknown as ChatLaunchArgs);
 
-async function linkedPair() {
+async function linkedPair(args = launchArgs()) {
   const pair = machines();
-  const link = expectLinked(await pair.parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() }));
-  link.started({ launchId: LAUNCH, laneId: "lane-1", laneName: "Fix the restore", title: "Fix the restore", phase: "running" } as never);
+  const link = expectLinked(await pair.parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args }));
+  link.started({ kind: args.kind, launchId: LAUNCH, laneId: "lane-1", laneName: "Fix the restore", title: "Fix the restore", phase: "running" } as never);
   // What the new computer's brain records from the launch (`cloudBootLaunch.ts`).
   rememberExternalChat(FOREIGN_PARENT, { scope: null, machineKey: link.grant.machineKey, machineName: "MacBook", permissionLevel: "auto-edit" });
   rememberChildWakeToken(LAUNCH, link.grant.wakeToken);
@@ -131,13 +126,9 @@ async function linkedPair() {
 }
 
 const report = (): ExternalParentWake => ({
-  parentSessionId: FOREIGN_PARENT,
-  childSessionId: LAUNCH,
-  childTitle: "Fix the restore",
-  childProvider: "codex",
-  spawnKind: "subagent",
-  resultStatus: "completed",
-  summary: "done",
+  parentSessionId: FOREIGN_PARENT, childSessionId: LAUNCH,
+  childTitle: "Fix the restore", childProvider: "codex",
+  spawnKind: "subagent", resultStatus: "completed", summary: "done",
   spawnCompletion: { childSessionId: LAUNCH, childTitle: "Fix the restore", spawnKind: "subagent", status: "completed", childTurnId: "turn-1" },
   wakeText: "Your subagent finished",
   childProjectRoot: "/projects/cloud",
@@ -161,17 +152,31 @@ it("a chat started on a computer that did not exist yet reports to its parent, a
   expect(kept).toEqual([expect.objectContaining({ childSessionId: LAUNCH, machineKey: "key-cloud", cloud: true })]);
 });
 
+it("links a Cloud CLI without chat arguments and shows its parent the child and a safe sign-in jump", async () => {
+  const cli = { spawnKind: "subagent", model: "opus", reasoningEffort: "high" } as const;
+  const args = { ...launchArgs(), chat: undefined, kind: "cli" as const, provider: "claude", cli };
+  const { here, parents, link } = await linkedPair(args);
+  expect(link.grant).toMatchObject({ parentSessionId: FOREIGN_PARENT, spawnKind: cli.spawnKind, wakeToken: expect.any(String) });
+  expect(here.chat.notifyRemoteChildSpawned).toHaveBeenCalledWith(expect.objectContaining({
+    parentSessionId: PARENT, childSessionId: LAUNCH, provider: args.provider, ...cli,
+  }));
+  const launch = { launchId: LAUNCH, kind: "cli", phase: "running", laneName: "Fix", agentStarted: false };
+  parents.launchChanged({ ...launch, cloud: { signIn: { userCode: "PRIVATE-LOGIN-CODE" } } } as never, false);
+  const waiting = here.service.router.collectExternalChildPendingInputs!(PARENT);
+  expect(waiting).toMatchObject([{ request: { providerMetadata: { cliWaitSessionId: LAUNCH } } }]);
+  expect(JSON.stringify(waiting)).not.toContain("PRIVATE-LOGIN-CODE");
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(1));
+  parents.launchChanged({ ...launch, cloud: { signIn: null } } as never, false);
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(2));
+});
+
 it("a question on the cloud computer opens in the parent, is answered there, and closes there", async () => {
   const { here, cloud, refused } = await linkedPair();
   const card: ExternalChildPendingInputEvent = {
-    kind: "open",
-    parentSessionId: FOREIGN_PARENT,
-    childSessionId: LAUNCH,
-    childProjectRoot: "/projects/cloud",
-    childItemId: "ask-1",
-    childTurnId: "turn-2",
-    eventKind: "tool_call",
-    description: "Which branch?",
+    kind: "open", parentSessionId: FOREIGN_PARENT, childSessionId: LAUNCH,
+    childProjectRoot: "/projects/cloud", childItemId: "ask-1", childTurnId: "turn-2",
+    eventKind: "tool_call", description: "Which branch?",
     request: {
       requestId: "ask-1", source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
       questions: [{ id: "q", question: "Which branch?" }],
@@ -359,14 +364,9 @@ it("leaves no durable phantom working child when start() fails preflight, and re
 it("deterministically closes a remote mirrored card after child restart/sleep on delivered answer (redacting secrets) or forward turn end while keeping pending answers open", async () => {
   const { here, cloud } = await linkedPair();
   const openCard = (childItemId: string, childTurnId: string): ExternalChildPendingInputEvent => ({
-    kind: "open",
-    parentSessionId: FOREIGN_PARENT,
-    childSessionId: LAUNCH,
-    childProjectRoot: "/projects/cloud",
-    childItemId,
-    childTurnId,
-    eventKind: "tool_call",
-    description: "Proceed?",
+    kind: "open", parentSessionId: FOREIGN_PARENT, childSessionId: LAUNCH,
+    childProjectRoot: "/projects/cloud", childItemId, childTurnId,
+    eventKind: "tool_call", description: "Proceed?",
     request: {
       requestId: childItemId, source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
       questions: [
@@ -463,7 +463,6 @@ it("deterministically closes a remote mirrored card after child restart/sleep on
   // Case 3: Child machine restarts (empty remoteCardSender state) and resolves a card still open on the remote parent.
   cloud.service.router.mirrorChildPendingInput!(openCard("ask-post-restart", "turn-restart"));
   await vi.waitFor(() => expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toHaveLength(1));
-  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   const restartedCloud = brain("cloud-restarted", LAUNCH, {
     thisMachineKey: () => "key-cloud",
     deliverRemoteCard: async (machineKey, payload) =>
@@ -485,7 +484,6 @@ it("deterministically closes a remote mirrored card after child restart/sleep on
 });
 
 it("suppresses repeat pushes for live Leads and CTO/Scouts when accepted, and re-emits when cold/non-coordinator or after restart", async () => {
-  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   let acceptsCards = false;
   // Raw `sessionService.get()` rows never carry `identityKey`; suppression must follow
   // `receiveExternalChildPendingInput`'s boolean return value, not `row.identityKey`.
@@ -522,10 +520,7 @@ it("suppresses repeat pushes for live Leads and CTO/Scouts when accepted, and re
     stateDir,
     thisMachineKey: () => "key-here",
   });
-  const parents = createCloudLaunchParents({
-    chats: hereService,
-    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
-  });
+  const parents = createCloudLaunchParents({ chats: hereService, thisMachine });
   const link = expectLinked(await parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() }));
   link.started({ launchId: LAUNCH, laneId: "lane-1", laneName: "Fix the restore", title: "Fix the restore", phase: "running" } as never);
 

@@ -1,5 +1,13 @@
 import { reportCliPromptFailure } from "./cliPromptFailure";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { AdeCardPayload } from "../../../shared/adeCard";
+import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
+import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
+import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
+import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
+import { SponsoredPickCard } from "../chat/sponsored/SponsoredPickCard";
+import { ToolHandoffCard } from "../chat/ToolHandoffCard";
+import { McpRefreshChip } from "../chat/McpRefreshChip";
 import { TreeStructure } from "@phosphor-icons/react";
 import type {
   AgentChatApprovalDecision,
@@ -25,7 +33,7 @@ import { ScoutTextingComposer } from "../chat/ScoutTextingCard";
 import { ChatSubagentsPanel } from "../chat/ChatSubagentsPanel";
 import { ChatComputerUsePanel } from "../chat/ChatComputerUsePanel";
 import { ChatActionsDrawerPanel } from "../chat/ChatActionsDrawerPanel";
-import { AskQuestionComposer, keepAnswersUntilSent } from "../chat/AskQuestionComposer";
+import { AskQuestionComposer, keepAnswersUntilSent, OpenChildSessionCard } from "../chat/AskQuestionComposer";
 import type { AskQuestionDraftState } from "../chat/closingPendingInputs";
 import {
   ProjectSecretRequestComposer,
@@ -169,7 +177,7 @@ function cardId(request: PendingInputRequest): string {
 
 /** ADE's own cards only: the CLI's permission prompt is answered in its terminal. */
 function isAdeCard(request: PendingInputRequest): boolean {
-  return readNativeInputCard(request) !== null || request.questions.length > 0;
+  return readNativeInputCard(request) !== null || request.questions.length > 0 || Boolean(request.subagent || request.providerMetadata?.cliCard);
 }
 
 function CliActionsStateProvider({
@@ -223,6 +231,14 @@ function CliActionsStateProvider({
         });
       });
   }, [sessionId, settleRead]);
+  useEffect(() => {
+    const pin = pinRef.current;
+    if (!pin || session.status !== "running") return;
+    return window.ade.agentChat.onEvent(({ event }) => {
+      if (event.type === "ade_card" || event.type === "session_meta_updated" || event.type === "approval_request"
+        || event.type === "structured_question" || event.type === "pending_input_resolved") readCards();
+    }, pin, { sessionIds: [sessionId] });
+  }, [pinKey, readCards, session.status, sessionId]);
   const readCardsRef = useRef(readCards);
   readCardsRef.current = readCards;
   // A card raises the row's hand and lowers it when it closes; those row
@@ -548,7 +564,7 @@ export function CliTerminalRegion({ children }: { children: ReactNode }) {
 function CliCardsOverlay() {
   const state = useContext(CliActionsContext);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  if (!state || (!state.cards.length && !state.problem)) return null;
+  if (!state) return null;
 
   const { cards, problem } = state;
   const entries = cards.map((request) => ({ itemId: cardId(request), request }));
@@ -559,9 +575,16 @@ function CliCardsOverlay() {
   return (
     <div className="pointer-events-none absolute inset-0 z-10 flex items-end px-3">
       <div
-        className="pointer-events-auto mx-auto mb-3 max-h-[calc(100%-24px)] w-full max-w-[var(--chat-column,52rem)] overflow-y-auto overscroll-contain rounded-[var(--chat-radius-shell,18px)] bg-card shadow-2xl"
+        className="pointer-events-auto mx-auto mb-3 empty:hidden max-h-[calc(100%-24px)] w-full max-w-[var(--chat-column,52rem)] overflow-y-auto overscroll-contain rounded-[var(--chat-radius-shell,18px)] bg-card shadow-2xl"
         data-testid="cli-cards-overlay"
       >
+        <McpRefreshChip
+          cli
+          sessionId={state.sessionId}
+          runtimePin={state.runtimePin}
+          turnActive={state.account?.busy ?? false}
+          pendingInputItemId={active?.itemId ?? null}
+        />
         {problem ? (
           <Banner
             layout="inline"
@@ -595,7 +618,8 @@ function CliCardsOverlay() {
 }
 
 export function CliPromptDock({ children }: { children: (blocked: boolean) => ReactNode }) {
-  const blocked = useCliPromptBlocked();
+  const state = useContext(CliActionsContext);
+  const blocked = state?.promptBlocked ?? false;
   const theme = useAppStore((s) => s.theme);
   return (
     <div className="relative isolate flex max-h-[80%] min-h-0 shrink-0 flex-col border-t border-fg/[0.08]">
@@ -607,6 +631,7 @@ export function CliPromptDock({ children }: { children: (blocked: boolean) => Re
       {/* Preserve the draft and its exact measured height while the card takes its place. */}
       <div
         className={cn("min-h-0 overflow-y-auto overscroll-contain", blocked && "invisible pointer-events-none")}
+        data-cli-draft-session={state?.sessionId}
         {...(blocked ? INERT_ATTR : null)}
       >
         {children(blocked)}
@@ -638,6 +663,11 @@ function CliCard({
   const nativeCard = readNativeInputCard(request);
   const [answerFailed, setAnswerFailed] = useState(false);
   const decline = () => { void onAnswer(request, "decline"); };
+  const card = request.providerMetadata?.cliCard as AdeCardPayload | undefined;
+  if (card?.variant === CLOUD_TIER_REQUEST_CARD_VARIANT) return <CloudTierRequestCard card={card} sessionId={sessionId} />;
+  if (card?.variant === SPONSORED_PICK_CARD_VARIANT) return <SponsoredPickCard card={card} />;
+  if (card?.toolHold || card?.variant === TOOL_HANDOFF_CARD_VARIANT) return <ToolHandoffCard card={card} sessionId={sessionId} />;
+  if (card) return <div className="text-sm">{card.fallbackText}</div>;
   if (nativeCard?.kind === "secret") {
     const card = nativeCard.card;
     return (
@@ -778,6 +808,10 @@ function CliCard({
         onDecline={decline}
       />
     );
+  }
+  // A provider approval without a form needs the child's own controls.
+  if (request.subagent && !request.questions.length) {
+    return <OpenChildSessionCard child={request.subagent} reason={request.title || request.description || "Needs you"} />;
   }
   const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>, picked?: AskQuestionDraftState) => {
     setAnswerFailed(false);

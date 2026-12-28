@@ -434,7 +434,11 @@ export function setCliInputRoute(sessionId: string, route: CliInputRoute): void 
   const runner = runners.get(sessionId);
   if (runner) {
     const cameOnline = runner.route.offline && !route.offline;
-    runner.route = route;
+    // The Tools pane supplies only a pin and connectivity. Keep the live
+    // composer's turn/card holds and delivery callback on that same machine.
+    runner.route = route.pin && route.pin.key === runner.route.pin?.key
+      ? { ...runner.route, ...route }
+      : route;
     if (cameOnline) {
       const queue = getQueue(sessionId);
       // Back on line: the texts that waited for it go back in line, in order.
