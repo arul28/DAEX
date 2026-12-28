@@ -12,6 +12,9 @@ import {
   resetCliCrashReopenCount,
   takeCliSessionsToReopen,
 } from "./cliReopenAfterRestart";
+import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getAdeActionDomainServices } from "../adeActions/registry";
+import { scopeAutomationAdeActionArgs } from "../automations/automationService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createSessionService } from "../sessions/sessionService";
 import { cliHookConversationSummary } from "./cliTurnSignals";
@@ -341,6 +344,10 @@ describe("tracked CLI conversations", () => {
 
   it("does not park an automation prompt for later delivery when a Codex resume needs sign-in", async () => {
     const { sessionService, makeService, spawn } = await terminal("codex");
+    // A custom endpoint permits unattended use but still needs a login.
+    vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example.invalid/v1");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("CODEX_API_KEY", "");
     const service = makeService();
     try {
       const { sessionId, ptyId } = await service.create({
@@ -359,6 +366,41 @@ describe("tracked CLI conversations", () => {
       expect(service.getSignInNeed(sessionId)?.holdsFirstMessage).toBeFalsy();
       expect((await service.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
       expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("checks live automation input against the spawned Codex route, independent of the Settings default", async () => {
+    const { makeService } = await terminal("codex");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("OPENAI_BASE_URL", "");
+    const store = getMachineProviderInstanceStore();
+    const keyed = store.create({ provider: "codex", label: "Key" }).instance;
+    fs.mkdirSync(keyed.configHome, { recursive: true });
+    fs.writeFileSync(path.join(keyed.configHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "test-key" }));
+    store.setDefault(keyed.id);
+    const service = makeService();
+    const args = { laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex" as const, command: "codex" };
+    try {
+      await expect(service.create({ ...args, automationId: "rule" })).rejects.toThrow(/Codex subscription/);
+      const live = await service.create(args);
+      const actions = getAdeActionDomainServices({
+        ptyService: service, agentChatService: { typeIntoAgentCliWhenFree: vi.fn() },
+      } as never);
+      for (const [domain, action, payload] of [
+        ["chat", "typeIntoCli", { sessionId: live.sessionId, text: "check" }],
+        ["pty", "write", { ptyId: live.ptyId, data: "check\r" }],
+        ["terminal", "write", { terminalId: live.sessionId, data: "check\r" }],
+      ] as const) {
+        scopeAutomationAdeActionArgs(domain, payload, "rule", action);
+        const method = (actions[domain] as Record<string, (input: unknown) => Promise<unknown>>)[action]!;
+        await expect(method(payload)).rejects.toThrow(/Codex subscription/);
+      }
+      expect(service.write({ ptyId: live.ptyId, data: "interactive" })).toBe(true);
+      const allowed = await service.create({ ...args, automationId: "rule", env: { OPENAI_API_KEY: "explicit" } });
+      const sent = await service.sendToSession({ sessionId: allowed.sessionId, automationId: "rule", text: "check" });
+      expect(sent.reusedExistingRuntime).toBe(true);
     } finally {
       service.disposeAll();
     }

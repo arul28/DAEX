@@ -572,6 +572,7 @@ struct WorkProviderSignInCard: View {
   private let authHost: ProviderAccountsHost?
   private let authInstanceId: String?
   @State private var showTerminal = false
+  @State private var savedClaudeKey = false
   @State private var addingKey = false
   @StateObject private var controller: WorkProviderSignInController
   @Environment(\.scenePhase) private var scenePhase
@@ -610,12 +611,16 @@ struct WorkProviderSignInCard: View {
         controller.close()
         onDismiss()
       }) {
+        if savedClaudeKey {
+          Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
+            .font(.caption)
+        }
         Button("Sign in to Claude") { showTerminal = true }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled(authHost?.providerAccountsConnected != true)
           .sheet(isPresented: $showTerminal) {
             if let authHost {
-              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId) { _ in onSignedIn() }
+              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId, onKeySaved: { savedClaudeKey = true }) { _ in onSignedIn() }
             }
           }
         if let onUseFreeModel { freeModelOffer(onUseFreeModel) }

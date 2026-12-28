@@ -2249,3 +2249,8 @@ export function isAutomationAllowedAdeAction(
     // check, so it may not save the config at all.
     && !(domain === "project_config" && action === "save");
 }
+
+/** Actions that create an unattended agent session, including a new lane's agent stage. */
+export const AUTOMATION_AGENT_LAUNCHES = new Set([
+  "chat.createSession", "chat.createSessionAndSend", "chat.launchHeadless", "chat.launchCli", "chat.startLaunch", "chat.handoffSession", "cloud.lane_launch",
+]);

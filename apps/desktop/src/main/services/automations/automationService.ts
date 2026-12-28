@@ -114,7 +114,7 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
+import { defaultUnattendedModelId, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
 import { automationChatAction, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
@@ -138,7 +138,7 @@ import { BRAND } from "../../../shared/brand";
 import { cloudSizeFieldsOf } from "../../../shared/cloudTiers";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
-import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME_PATTERN, isAtOwnPlace, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 
 const execFileAsync = promisify(execFile);
 
@@ -991,14 +991,29 @@ export function scopeAutomationAdeActionArgs(
   runChatSessionId?: string | null,
   /** False for a rule last saved by an agent: it does not get unattended cloud spend trust. */
   personSaved = true,
+  runId?: string,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  if ((domain === "pty" && (action === "create" || action === "sendToSession" || action === "write"))
+    || (domain === "terminal" && action === "write") || (domain === "chat" && action === "typeIntoCli")) {
+    const input = candidates[0];
+    if (isRecord(input)) {
+      const origin = { automationId: ruleId, automationRunId: runId, surface: "automation" };
+      Object.assign(input, origin);
+      if (isRecord(input.runtimeCliLaunch)) Object.assign(input.runtimeCliLaunch, origin);
+    }
+  }
   const chat = automationChatAction(domain, action ?? "", resolvedArgs);
   if (chat) {
     delete chat.create.lead;
-    chat.create.automationId = ruleId;
+    if (chat.cli && chat.launch !== chat.create) chat.launch.cli = chat.create;
+    for (const target of new Set([chat.create, chat.launch])) {
+      target.automationId = ruleId;
+      target.surface = "automation";
+      if (runId) target.automationRunId = runId;
+      else delete target.automationRunId;
+    }
     if (chat.cloud) chat.create.inheritedUnattended = true;
-    delete chat.create.automationRunId;
   }
   if (domain === "chat" || domain === "cloud") {
     // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
@@ -3681,6 +3696,11 @@ export function createAutomationService({
     }
   };
 
+  const automationSource = (sessionId: string) =>
+    db.get<{ laneId: string; toolType: string | null }>(
+      "select lane_id as laneId, tool_type as toolType from terminal_sessions where id = ? limit 1", [sessionId],
+    ) ?? null;
+
   /** The chat that started a chat, from its saved session row; null when unknown. */
   const parentLookupWarnThrottle = createPerKeyThrottle(10 * 60_000);
   const parentSessionOf = (sessionId: string): string | null => {
@@ -4162,15 +4182,14 @@ export function createAutomationService({
 
     try {
       const personSaved = findRule(ruleId)?.savedBy !== "agent";
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
-      const chat = automationChatAction(domain, actionName, resolvedArgs);
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved, runId);
+      const chat = automationChatAction(domain, actionName, resolvedArgs, automationSource);
       if (chat) {
-        chat.create.automationRunId = runId;
         // A Cloud launch uses the executing computer's key store and turn gate.
-        if (!chat.cloud) {
-          const route = resolveAutomationModelRoute(chat.config);
+        if (!chat.cloud && !chat.fork) {
+          const route = resolveAutomationModelRoute(chat.config, chat.cliProvider);
           const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
-          await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null, chat.instanceId);
+          await checkAutomationRoute(chat.cliProvider || (descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider), route, chat.laneId || null, chat.instanceId);
         }
       }
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
@@ -4371,12 +4390,6 @@ export function createAutomationService({
       }
       const rendered = resolvePlaceholders(action.promptTemplate ?? "", trigger);
       const handoffNote = typeof rendered === "string" ? rendered.trim() : "";
-      // A brief or a prompted fork sends a turn in a new Work chat. Check
-      // before creating the lane, including rules saved by older clients.
-      if (mode === "brief" || handoffNote) {
-        const refusal = await unattendedSubscriptionModelRefusal(targetModelId, projectRoot);
-        if (refusal) throw new AdeExpectedError(refusal, "user");
-      }
       let targetLaneId: string | null = null;
       let createdLaneName: string | null = null;
       // Only set when THIS branch created the lane, so the compensating delete
@@ -4428,9 +4441,14 @@ export function createAutomationService({
         targetLaneId = trimToNull(trigger.laneId);
       }
       try {
+        if (mode === "brief" && (usesClaudeCode(targetModelId) || usesCodex(targetModelId))) {
+          const laneId = targetLaneId || automationSource(sourceSessionId)?.laneId
+            || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
+          const refusal = await unattendedSubscriptionModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
+          if (refusal) throw new AdeExpectedError(refusal, "user");
+        }
         const result = await agentChatServiceRef.handoffSession({
-          automationId: rule.id,
-          automationRunId: runId,
+          automationId: rule.id, automationRunId: runId, surface: "automation",
           sourceSessionId,
           targetModelId: targetModelId as ModelId,
           mode,
@@ -4477,7 +4495,13 @@ export function createAutomationService({
           trigger.laneName = triggerLaneBeforeCreate.laneName;
           trigger.branch = triggerLaneBeforeCreate.branch;
           try {
-            await laneService.delete({ laneId: createdLaneId });
+            const checkout = laneService.getLaneWorktreePath(createdLaneId);
+            // Missing checkouts only need their lane record removed. A redirected
+            // checkout (including a dangling symlink) must never be followed.
+            if (fs.lstatSync(checkout, { throwIfNoEntry: false }) && !isAtOwnPlace(projectRoot, checkout)) {
+              throw new Error("The handoff checkout is no longer at its original location.");
+            }
+            await laneService.delete({ laneId: createdLaneId }, { automatic: true });
           } catch (cleanupError) {
             // A failed cleanup must not replace the real failure below: the
             // handoff error is what the user needs to see. Record the orphan
@@ -6761,6 +6785,8 @@ export function createAutomationService({
           : null,
       };
     },
+
+    automationSource,
 
     /**
      * Why an `ade-action` step cannot run on this machine, or null. Checked

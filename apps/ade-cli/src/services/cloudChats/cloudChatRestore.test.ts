@@ -315,7 +315,7 @@ describe("a queued message for a chat that is not here", () => {
         await restoreCloudChat(restore, { fromMachineKey: machineKey, chatId, laneId: laneId!, modelId: null, prompt: "", clientMessageId: "m", kind: "chat" });
         return { projectId: "p1", rootPath: adeHome };
       },
-      chatProvider: async () => "claude",
+      chatRoute: async () => ({ provider: "claude" }),
       waitForChatIdle: async () => true,
       sendChatMessage: async (_project, sessionId, { text }) => { steps.push(`send ${text} to ${sessionId}`); },
     });
@@ -373,7 +373,7 @@ it.each(["ready", "cancel", "timeout", "deferred", "held_for_sign_in", "settled"
     const start = () => createCloudChatMessageQueue({
       instanceId: "computer", adeHome, logger: { info: () => {}, warn: () => {} }, api: async () => api as never,
       locateChat: async () => ({ projectId: "project", rootPath: adeHome }),
-      sessionKind: async () => "cli", chatProvider: async () => "claude",
+      sessionKind: async () => "cli", chatRoute: async () => ({ provider: "claude" }),
       waitForChatIdle: async () => true, sendChatMessage: async () => { throw new Error("unexpected chat"); },
       typeIntoCli: async (_, __, { text, onSignInSettled }) => {
         typed.push(text);

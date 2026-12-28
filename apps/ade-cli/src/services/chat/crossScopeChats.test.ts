@@ -753,7 +753,7 @@ describe("cross-scope chat wakes", () => {
         },
       }) as never,
       locateChat: async () => null,
-      chatProvider: async () => null,
+      chatRoute: async () => null,
       waitForChatIdle: async () => true,
       sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
       acceptRemoteWake,
@@ -839,7 +839,7 @@ describe("cross-scope chat wakes", () => {
         },
       }) as never,
       locateChat: async () => null,
-      chatProvider: async () => null,
+      chatRoute: async () => null,
       waitForChatIdle: async () => true,
       sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
       acceptRemoteWake,
@@ -925,9 +925,9 @@ describe("cross-scope chat wakes", () => {
       locateChat: async () => (hostedChatId
         ? { projectId: "daex-bots-scope", rootPath: queueHome, chatId: hostedChatId }
         : { wait: true }),
-      chatProvider: async (projectId, sessionId) => {
+      chatRoute: async (projectId, sessionId) => {
         providerCalls.push({ projectId, sessionId });
-        return "codex";
+        return { provider: "codex" };
       },
       waitForChatIdle: async () => true,
       sendChatMessage: async (projectId, sessionId, message) => {

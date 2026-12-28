@@ -6,6 +6,7 @@ import {
   CLOUD_SIGN_IN_VAULT_SCOPE,
   LEGACY_CLAUDE_SIGN_IN_KEY,
   CLAUDE_PASS_RETIRED,
+  isRetiredClaudeSignIn,
   cleanCloudCloudKey,
   cloudSignInVaultKey,
   encodeCloudSignIn,
@@ -15,7 +16,7 @@ import {
   type CloudKeyApiStore,
   type CloudSignInId,
 } from "../../../desktop/src/shared/cloudSignIns";
-import { CLAUDE_PASS_KEY_PREFIX, isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
+import { isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting, type ProviderLoginsCloudSetting } from "../../../desktop/src/shared/providerLoginsCloudSetting";
 import { reportOperationalFailure } from "../operationalFailures";
 import type { CloudAccountSignIn, CloudAccountSignInId, CloudAccountSignInsWithCarried, CloudCarriedSignIns, CloudCarriedSignInsOn } from "./contract";
@@ -306,7 +307,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       const listed = await readVaultKeyList(env, authorization, SCOPE, PASS_KIND);
       const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
       if (!items) return unavailable();
-      const keys = items.flatMap((item) => (item.kind === PASS_KIND && typeof item.key === "string" && item.key.startsWith(CLAUDE_PASS_KEY_PREFIX) ? [item.key] : []));
+      const keys = items.flatMap((item) => (item.kind === PASS_KIND && typeof item.key === "string" && isRetiredClaudeSignIn(item.kind, item.key) ? [item.key] : []));
       for (const key of keys) if (!await deleteItem(env, authorization, PASS_KIND, key)) return unavailable();
       if (!await deleteItem(env, authorization, KEY_KIND, LEGACY_CLAUDE_SIGN_IN_KEY)) return unavailable();
     } else {

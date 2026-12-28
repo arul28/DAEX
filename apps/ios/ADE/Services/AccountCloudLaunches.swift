@@ -35,7 +35,13 @@ struct AccountSignInsStamp: Equatable {
 final class AccountCloudLaunchStore: ObservableObject {
   static let shared = AccountCloudLaunchStore()
 
+  struct PendingSwitch: Equatable {
+    let label: String
+    let startedAt = Date()
+  }
+
   struct Entry: Identifiable, Equatable {
+    var pendingSwitch: PendingSwitch?
     var id: String { launchId }
     let launchId: String
     /// `github.com/owner/repo`, lowercased.
@@ -463,6 +469,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     provider: String,
     modelId: String,
     cli: Bool = false,
+    credentialId: String? = nil,
     effort: String? = nil,
     fast: Bool = false,
     runtimeMode: String? = nil,
@@ -533,8 +540,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     // The app's launch args (`cloudLaunchAppArgs`), which the computer lays
     // under the facts above (`launchPayloadOf`): the provider's own access
     // fields and the message's shown text. The first message's text travels
-    // once, in `chat.prompt`. Ids into one machine's stores (a provider
-    // account, a preset, a stored key) stay out, as on the web.
+    // once, in `chat.prompt`. Only the selected key's id travels.
+    var create = permission.create
+    if let credentialId { create["credentialId"] = .string(credentialId) }
     var message: [String: RemoteJSONValue] = ["text": .string("")]
     if let displayText = displayText.flatMap({ nonEmptyTrimmed($0) }), displayText != prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
       message["displayText"] = .string(displayText)
@@ -550,7 +558,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       ? launchFiles.map { file -> String? in file.intent == "user_prompt" ? "user_prompt" : nil }
       : nil
     guard let appArgs = cloudLaunchAppArgs(
-      create: permission.create,
+      create: create,
       message: message,
       cloudFileIntents: cloudFileIntents
     ) else {
@@ -577,6 +585,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         "fastMode": .bool(fast)
       ]
       controls["reasoningEffort"] = chat["effort"]
+      if let credentialId { controls["credentialId"] = .string(credentialId) }
       if let mode = wire.claudePermissionMode { controls["claudePermissionMode"] = .string(mode) }
       if let policy = wire.codexApprovalPolicy { controls["codexApprovalPolicy"] = .string(policy) }
       if let sandbox = wire.codexSandbox { controls["codexSandbox"] = .string(sandbox) }
@@ -921,14 +930,19 @@ final class AccountCloudLaunchStore: ObservableObject {
     case failed(String)
   }
 
-  func switchModel(_ launchId: String, provider: String, modelId: String, using sync: SyncService) async throws {
+  func switchModel(_ launchId: String, provider: String, modelId: String, label: String, using sync: SyncService) async throws {
+    let previous = entries.first { $0.launchId == launchId }?.record
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { throw URLError(.notConnectedToInternet) }
     let record = try await client.switchLaunchModel(launchId, provider: provider, modelId: modelId)
     guard generation == accountGeneration else { return }
     patch(launchId) { entry in
       // A poll may already have seen this launch advance past the wait.
-      guard entry.record?.state == "waiting_for_sign_in" else { return }
+      guard entry.record?.state == "waiting_for_sign_in", entry.record?.instanceId == previous?.instanceId,
+            entry.record?.signIn?.attemptIdentity == previous?.signIn?.attemptIdentity else { return }
+      entry.pendingSwitch = PendingSwitch(label: label)
+      entry.modelId = modelId
+      entry.provider = provider
       Self.take(record, into: &entry)
       // Retry should also use the switched request when the server returned it.
       if record.request != nil { entry.body = nil }
@@ -940,12 +954,16 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// "Start with … instead" on a launch waiting on a sign-in: the server
   /// starts its chat on the offered DAEX Free Model, on the same computer.
   func startOnFreeModel(_ launchId: String, freeModel: CloudLaunchSignIn.FreeModel, using sync: SyncService) async -> FreeModelAnswer {
+    let previous = entries.first { $0.launchId == launchId }?.record
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { return .failed("Sign in to \(Brand.name) again, then try again.") }
     do {
       let record = try await client.startLaunchOnFreeModel(launchId)
       guard generation == accountGeneration else { return .started }
       patch(launchId) {
+        guard $0.record?.state == "waiting_for_sign_in", $0.record?.instanceId == previous?.instanceId,
+              $0.record?.signIn?.attemptIdentity == previous?.signIn?.attemptIdentity else { return }
+        $0.pendingSwitch = PendingSwitch(label: freeModel.label)
         Self.take(record, into: &$0)
         Self.moveToFreeModel(freeModel, into: &$0)
       }
@@ -1210,6 +1228,13 @@ final class AccountCloudLaunchStore: ObservableObject {
         if UIApplication.shared.applicationState != .active { delay = 10; continue }
         let open = self.entries.filter { $0.awaitsChat && !self.hiddenIds.contains($0.launchId) }
         if open.isEmpty { break }
+        // The computer may keep returning the same record, or stop responding.
+        let now = Date()
+        for entry in open where entry.pendingSwitch != nil {
+          var updated = entry
+          Self.expirePendingSwitch(in: &updated, now: now)
+          if updated.pendingSwitch == nil { self.patch(entry.launchId) { $0.pendingSwitch = nil } }
+        }
         guard let client = await sync.cloudServerClient() else { break }
         var changed = false
         for entry in open {
@@ -1250,6 +1275,12 @@ final class AccountCloudLaunchStore: ObservableObject {
     }
   }
 
+  static func expirePendingSwitch(in entry: inout Entry, now: Date = Date()) {
+    if let pending = entry.pendingSwitch, now.timeIntervalSince(pending.startedAt) >= 60 {
+      entry.pendingSwitch = nil
+    }
+  }
+
   /// A launch read from the server. Following a lost answer, a launch back in
   /// `draft` (a start with files the server refused with a 5xx) ends with the
   /// kept error and Retry; any other state goes on as a normal start.
@@ -1258,6 +1289,14 @@ final class AccountCloudLaunchStore: ObservableObject {
     if let earlier = entry.record?.instanceId, earlier != record.instanceId {
       entry.startError = nil
       entry.startGitHubAction = nil
+    }
+    // A switch updates the request before the computer replaces its old sign-in.
+    // Restore the controls on a stalled switch, including a same-provider switch.
+    expirePendingSwitch(in: &entry)
+    if record.state != "waiting_for_sign_in"
+        || record.instanceId != entry.record?.instanceId
+        || record.signIn?.attemptIdentity != entry.record?.signIn?.attemptIdentity {
+      entry.pendingSwitch = nil
     }
     entry.expired = false
     entry.record = record

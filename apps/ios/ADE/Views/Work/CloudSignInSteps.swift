@@ -109,6 +109,16 @@ struct CloudSignInStepDetail: View {
   @State private var freeModelBusy = false
   @State private var freeModelError: String?
   @State private var consentOpen = false
+  @State private var attempt = UUID()
+  private struct Choice {
+    let provider: String
+    let modelId: String
+    let label: String
+  }
+  @State private var consentChoice: Choice?
+  private var entry: AccountCloudLaunchStore.Entry? {
+    launches.entries.first { $0.launchId == launchId }
+  }
   @State private var terminalHost: ProviderAccountsHost?
   @State private var showTerminal = false
   @State private var connecting = false
@@ -142,7 +152,10 @@ struct CloudSignInStepDetail: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if isTerminal {
+      if let pending = entry?.pendingSwitch {
+        Label("Switched to \(pending.label)", systemImage: "checkmark.circle")
+          .font(.caption).foregroundStyle(.green)
+      } else if isTerminal {
         if verified {
           Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle")
             .font(.caption).foregroundStyle(.green)
@@ -215,25 +228,89 @@ struct CloudSignInStepDetail: View {
         }
         waysOut
       }
+      if entry?.pendingSwitch == nil {
+        if !isTerminal { switchMenu }
+        if let freeModelError { line(freeModelError, tone: ADEColor.danger) }
+      }
+    }
+    .task(id: launchId) {
+      if launchId != nil { await launches.loadCatalogIfNeeded(using: syncService) }
     }
     // A new link, job or code from the computer: the last code's result is over.
-    .onChange(of: "\(signIn.jobId ?? "")|\(signIn.url ?? "")|\(signIn.userCode ?? "")") { _, _ in
-      if codeState != .checking { codeState = .idle }
+    .onChange(of: [launchId, instanceId] + signIn.attemptIdentity) { _, _ in
+      attempt = UUID()
+      codeState = .idle
+      error = nil
+      value = ""
+      freeModelBusy = false
+      freeModelError = nil
+      consentOpen = false
+      consentChoice = nil
+      verified = false
+      showTerminal = false
+      terminalHost = nil
+      connecting = false
     }
     .sheet(isPresented: $consentOpen) {
-      if let freeModel = signIn.freeModel {
-        WorkFreeModelsGateSheet(modelId: freeModel.modelId, modelName: freeModel.label) {
+      let token = attempt
+      if let modelId = consentChoice?.modelId ?? signIn.freeModel?.modelId,
+         let label = consentChoice?.label ?? signIn.freeModel?.label {
+        WorkFreeModelsGateSheet(modelId: modelId, modelName: label) {
           if let failure = await cloudSaveFreeModelsAnswer(CloudSponsoredState.granted) { return failure }
-          consentOpen = false
-          startOnFreeModel(afterConsent: true)
+          resumeAfterConsent(token)
           return nil
         } onReady: {
-          guard consentOpen else { return }
-          consentOpen = false
-          startOnFreeModel(afterConsent: true)
+          resumeAfterConsent(token)
         } onClose: {
-          consentOpen = false
+          if token == attempt { consentOpen = false }
         }
+      }
+    }
+  }
+
+  private func resumeAfterConsent(_ token: UUID) {
+    guard token == attempt, consentOpen else { return }
+    consentOpen = false
+    if let consentChoice { switchModel(consentChoice, afterConsent: true) }
+    else { startOnFreeModel(afterConsent: true) }
+  }
+
+  @ViewBuilder private var switchMenu: some View {
+    if launchId != nil, let providers = launches.catalog?.providers {
+      Menu("Switch model") {
+        ForEach(providers.filter { isCli || $0.provider != "claude" }, id: \.provider) { provider in
+          let models = provider.models.filter {
+            $0.id != entry?.shownModelId && (!isCli || !workIsAdeFreeModel($0.id))
+          }
+          if !models.isEmpty {
+            Menu(provider.label) {
+              ForEach(models, id: \.id) { model in
+                Button(model.displayName) {
+                  switchModel(Choice(provider: provider.provider, modelId: model.id, label: model.displayName))
+                }
+              }
+            }
+          }
+        }
+      }.font(.footnote).disabled(busy || freeModelBusy || connecting)
+    }
+  }
+
+  private func switchModel(_ choice: Choice, afterConsent: Bool = false) {
+    guard let launchId, !freeModelBusy else { return }
+    let token = attempt
+    freeModelBusy = true
+    freeModelError = nil
+    Task {
+      defer { if token == attempt { freeModelBusy = false } }
+      do {
+        try await launches.switchModel(launchId, provider: choice.provider, modelId: choice.modelId, label: choice.label, using: syncService)
+      } catch CloudServerClient.Failure.refused(let code, _, _) where code == "free_models_consent" && !afterConsent {
+        guard token == attempt else { return }
+        consentChoice = choice
+        consentOpen = true
+      } catch {
+        if token == attempt { freeModelError = cloudServerFailureMessage(error) }
       }
     }
   }
@@ -254,42 +331,32 @@ struct CloudSignInStepDetail: View {
           guard let instanceId else { return }
           connecting = true
           error = nil
+          let token = attempt
           Task {
-            defer { connecting = false }
-            terminalHost = await syncService.claudeAuthHost(instanceId: instanceId)
+            let host = await syncService.claudeAuthHost(instanceId: instanceId)
+            guard token == attempt else { return }
+            connecting = false
+            terminalHost = host
             if terminalHost == nil { error = "Waiting for the cloud computer to connect. Try again shortly." }
             else { showTerminal = true }
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .disabled(connecting || instanceId == nil)
+        .disabled(connecting || freeModelBusy || instanceId == nil)
         Spacer(minLength: 4)
-        if let launchId, let providers = launches.catalog?.providers {
-          Menu("Switch model") {
-            ForEach(providers.filter { $0.provider != "claude" }, id: \.provider) { provider in
-              let models = provider.models.filter { !isCli || !workIsAdeFreeModel($0.id) }
-              if !models.isEmpty {
-                Menu(provider.label) {
-                  ForEach(models, id: \.id) { model in
-                    Button(model.displayName) {
-                      Task {
-                        do {
-                          try await launches.switchModel(launchId, provider: provider.provider, modelId: model.id, using: syncService)
-                        } catch { self.error = "Couldn’t switch models. Try again." }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }.font(.footnote)
-        }
+        switchMenu
       }
       if let error { line(error, tone: ADEColor.danger) }
     }
     .sheet(isPresented: $showTerminal) {
+      let token = attempt
       if let terminalHost {
-        ClaudeTerminalSignInSheet(host: terminalHost, machineName: Brand.cloudName) { _ in
+        ClaudeTerminalSignInSheet(host: terminalHost, machineName: Brand.cloudName,
+                                  instanceId: signIn.providerInstanceId, onKeySaved: {
+          guard token == attempt else { return }
+          Task { await onDone() }
+        }) { _ in
+          guard token == attempt else { return }
           verified = true
           Task { await onDone() }
         }
@@ -333,9 +400,6 @@ struct CloudSignInStepDetail: View {
         .disabled(freeModelBusy)
         // The server names a DAEX Free Model (ads) or OpenCode Zen's (none): `cloudSignInStepWords`.
         line(workIsAdeFreeModel(freeModel.modelId) ? Self.daexFreeModelNote : Self.zenFreeModelNote, muted: true)
-        if let freeModelError {
-          line(freeModelError, tone: ADEColor.danger)
-        }
       }
       .padding(.top, 2)
     }
@@ -361,9 +425,13 @@ struct CloudSignInStepDetail: View {
     guard let launchId, let freeModel = signIn.freeModel, !freeModelBusy else { return }
     freeModelBusy = true
     freeModelError = nil
+    consentChoice = nil
+    let token = attempt
     Task {
-      defer { freeModelBusy = false }
-      switch await launches.startOnFreeModel(launchId, freeModel: freeModel, using: syncService) {
+      defer { if token == attempt { freeModelBusy = false } }
+      let answer = await launches.startOnFreeModel(launchId, freeModel: freeModel, using: syncService)
+      guard token == attempt else { return }
+      switch answer {
       case .started: break
       case .failed(let message): freeModelError = message
       case .needsConsent(let message):
@@ -373,6 +441,7 @@ struct CloudSignInStepDetail: View {
         if let client = await syncService.cloudServerClient(), let owner = AccountService.shared.currentPairingAuthorization {
           await AccountCloudStore.shared.refresh(client: client, owner: owner)
         }
+        guard token == attempt else { return }
         guard let state = AccountCloudStore.shared.account?.freeModels, state.lists(freeModel.modelId) else {
           freeModelError = "\(Brand.name) Free Models aren't open for this account right now."
           return
@@ -389,8 +458,11 @@ struct CloudSignInStepDetail: View {
     codeState = .checking
     error = nil
     fieldFocused = false
+    let token = attempt
     Task {
-      guard let client = await syncService.cloudServerClient() else {
+      let client = await syncService.cloudServerClient()
+      guard token == attempt else { return }
+      guard let client else {
         codeState = .unavailable("Sign in to \(Brand.name) again, then try again.")
         return
       }
@@ -401,13 +473,16 @@ struct CloudSignInStepDetail: View {
             return
           }
           _ = try await client.saveAccountSignIn(signInId, key: text)
+          guard token == attempt else { return }
           codeState = .sent
         } else {
           guard let instanceId, let jobId = signIn.jobId else {
             codeState = .unavailable("The computer isn't ready for the code yet. Try again in a moment.")
             return
           }
-          switch try await client.sendSignInCode(instanceId: instanceId, jobId: jobId, code: text) {
+          let answer = try await client.sendSignInCode(instanceId: instanceId, jobId: jobId, code: text)
+          guard token == attempt else { return }
+          switch answer {
           case .refused(let reason):
             codeState = .refused(reason)
             return
@@ -418,6 +493,7 @@ struct CloudSignInStepDetail: View {
         value = ""
         await onDone()
       } catch {
+        guard token == attempt else { return }
         codeState = .idle
         self.error = cloudServerFailureMessage(error)
       }

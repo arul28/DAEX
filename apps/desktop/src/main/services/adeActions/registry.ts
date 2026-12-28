@@ -1747,8 +1747,11 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       if (typeof agentChatService.typeIntoAgentCliWhenFree !== "function") {
         throw new Error("Typing into a CLI session is not available in this runtime.");
       }
+      const automationId = typeof record.automationId === "string" ? record.automationId : undefined;
+      if (automationId) await requireService(runtime.ptyService, "Terminal service not available.").checkAutomationInput({ sessionId });
       noteSessionInputOrigin(sessionId, inputOrigin);
       return agentChatService.typeIntoAgentCliWhenFree({
+        ...(automationId ? { automationId, automationRunId: typeof record.automationRunId === "string" ? record.automationRunId : undefined } : {}),
         sessionId,
         text,
         attachments: parseAgentChatFileRefs(record.attachments),
@@ -7754,6 +7757,10 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
+      async write(args: Parameters<typeof runtime.ptyService.write>[0] & { automationId?: string }) {
+        if (args.automationId) await runtime.ptyService.checkAutomationInput({ ptyId: args.ptyId });
+        return runtime.ptyService.write(args);
+      },
       create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
         return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
       },

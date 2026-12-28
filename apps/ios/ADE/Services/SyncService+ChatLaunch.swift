@@ -154,6 +154,7 @@ extension SyncService {
       requestedCwd: nil,
       presetId: request.chat.presetId,
       instanceId: request.chat.instanceId,
+      credentialId: request.chat.credentialId,
       lead: request.chat.lead
     )
     chatLaunchStore.updateLocal(launchId: request.launchId) { state in

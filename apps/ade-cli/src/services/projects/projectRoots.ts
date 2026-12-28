@@ -60,6 +60,11 @@ function dbFileStamp(stat: fs.BigIntStats): { stamp: string; changedAtMs: number
   };
 }
 
+/** A completed move supersedes any async realpath check, even on a case-only rename. */
+export function forgetProjectRealpath(root: string): void {
+  realpathMemo.delete(pathKey(path.resolve(root)));
+}
+
 export function realpathIfExists(value: string): string {
   const resolved = path.resolve(value);
   const key = pathKey(resolved);

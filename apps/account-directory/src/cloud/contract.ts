@@ -4436,6 +4436,8 @@ export type CloudLaunchRecord = {
   laneId: string | null;
   laneName: string | null;
   instanceId: string | null;
+  /** Already joined, while waiting for provider sign-in. */
+  machineKey?: string | null;
   /** The launch's facts, for the caller and the computer (null on a draft). */
   request: CloudServerLaunchRequest | null;
   /** While `needs_approval`: the page to open, and the code a signed-in ADE app approves with `/device/approve`. */
@@ -4894,6 +4896,8 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
  * - `desktop`: this provider signs in only in ADE desktop (`reason` says why).
  */
 export type CloudLaunchSignIn = {
+  /** Named provider account on the target computer, distinct from the Cloud instance. */
+  providerInstanceId?: string;
   provider: string;
   label: string;
   kind: CloudRemoteSignInKind;

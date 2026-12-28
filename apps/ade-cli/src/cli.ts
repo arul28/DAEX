@@ -41038,13 +41038,9 @@ async function runServe(
         }
         return launchSetsUp ? { wait: true } : null;
       },
-      chatProvider: async (projectId, sessionId) => {
+      chatRoute: async (projectId, sessionId) => {
         const chat = (await cloudChatRuntime(projectId)).agentChatService;
-        return (await chat?.getSessionSummary(sessionId).catch(() => null))?.provider ?? null;
-      },
-      chatModelId: async (projectId, sessionId) => {
-        const chat = (await cloudChatRuntime(projectId)).agentChatService;
-        return (await chat?.getSessionSummary(sessionId).catch(() => null))?.modelId ?? null;
+        return await chat?.getSessionSummary(sessionId) ?? null;
       },
       waitForChatIdle: waitCloudChatIdle,
       sendChatMessage: sendCloudChatMessage,

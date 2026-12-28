@@ -173,6 +173,9 @@ struct SettingsCloudProviderAccess: View {
   @ObservedObject private var apiConnections = ApiConnectionsStore.shared
   @State private var signIns: CloudAccountSignIns?
   @State private var signInsError: String?
+  @State private var saveGeneration = 0
+  @State private var savesOut = 0
+  @State private var savesOverlapped = false
   #if DEBUG
   /// Fixture screens show these sign-ins and read nothing.
   var fixtureSignIns: CloudAccountSignIns?
@@ -206,9 +209,8 @@ struct SettingsCloudProviderAccess: View {
           signIn: keys?.signIns.first { $0.providers.contains(provider.provider) },
           vaultUnknown: keys == nil || keys?.unknown == true,
           carried: keys?.carried[provider.provider],
-          onSave: { reply, stamp in
-            launches.noteAccountSignIns(reply, savedAt: stamp)
-          }
+          beginSave: beginSave,
+          finishSave: finishSave
         )
       }
     }
@@ -229,20 +231,54 @@ struct SettingsCloudProviderAccess: View {
     }
   }
 
+  private func beginSave() -> SettingsCloudKeySave {
+    saveGeneration += 1
+    savesOut += 1
+    if savesOut > 1 { savesOverlapped = true }
+    return SettingsCloudKeySave(generation: saveGeneration, stamp: launches.signInsStamp(), owner: AccountService.shared.currentPairingAuthorization)
+  }
+
+  private func finishSave(_ reply: CloudAccountSignIns?, save: SettingsCloudKeySave) {
+    savesOut -= 1
+    if let reply, save.generation == saveGeneration, save.owner == AccountService.shared.currentPairingAuthorization {
+      signInsError = nil
+      // The new chat's free default reads the same answer (`workCloudNothingSignedIn`).
+      launches.noteAccountSignIns(reply, savedAt: save.stamp)
+    }
+    guard savesOut == 0, savesOverlapped else { return }
+    savesOverlapped = false
+    Task { await loadSignIns() }
+  }
+
   private func loadSignIns() async {
     let stamp = launches.signInsStamp()
+    let owner = AccountService.shared.currentPairingAuthorization
+    let generation = saveGeneration
+    func current() -> Bool {
+      owner == AccountService.shared.currentPairingAuthorization && stamp == launches.signInsStamp() && generation == saveGeneration
+    }
     guard let client = await syncService.cloudServerClient() else {
+      guard current() else { return }
       signInsError = "Sign in to \(Brand.name) again to see your saved keys."
       return
     }
     do {
       let read = try await client.accountSignIns()
+      guard current() else { return }
       launches.noteAccountSignIns(read, readAt: stamp)
       signInsError = nil
     } catch {
+      guard current() else { return }
       signInsError = cloudServerFailureMessage(error)
     }
   }
+}
+
+/// One key save: the view's save counter and the store's sign-in stamp when it started.
+private struct SettingsCloudKeySave {
+  let generation: Int
+  let stamp: AccountSignInsStamp
+  let owner: AccountPairingAuthorization?
 }
 
 private struct SettingsCloudProviderRow: View {
@@ -253,7 +289,8 @@ private struct SettingsCloudProviderRow: View {
   let vaultUnknown: Bool
   /// Whether ADE desktop's sign-in reached ADE Cloud (a `desktop` provider); nil when unknown.
   let carried: Bool?
-  let onSave: (CloudAccountSignIns, AccountSignInsStamp) -> Void
+  let beginSave: () -> SettingsCloudKeySave
+  let finishSave: (CloudAccountSignIns?, _ save: SettingsCloudKeySave) -> Void
   @Environment(\.openURL) private var openURL
   @State private var editing = false
   @State private var value = ""
@@ -392,16 +429,20 @@ private struct SettingsCloudProviderRow: View {
     busy = true
     error = nil
     fieldFocused = false
-    let stamp = AccountCloudLaunchStore.shared.signInsStamp()
+    let ticket = beginSave()
     Task {
-      defer { busy = false }
-      guard let client = await syncService.cloudServerClient() else {
+      var reply: CloudAccountSignIns?
+      defer {
+        busy = false
+        finishSave(reply, ticket)
+      }
+      guard let client = await syncService.cloudServerClient(),
+            ticket.owner == AccountService.shared.currentPairingAuthorization else {
         error = "Sign in to \(Brand.name) again, then try again."
         return
       }
       do {
-        let reply = try await call(client)
-        onSave(reply, stamp)
+        reply = try await call(client)
         done()
       } catch {
         self.error = cloudServerFailureMessage(error)

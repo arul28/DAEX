@@ -5,11 +5,18 @@ import { describe, expect, it, vi } from "vitest";
 import { freezeCloudComputerForSleep, liftCloudSleepFreeze } from "./cloudDeleteFreeze";
 import { createCloudComputerRest } from "../cloudChats/cloudComputerRest";
 import * as rules from "./cloudKeepAwake";
+import { isSyncMachineWork } from "./cloudMoveMark";
 import { createSyncRemoteUse } from "./syncRemoteUse";
 
 const { cloudKeepAwakePaths, createCloudKeepAwake } = rules;
 
 describe("cloud busy-state freshness & live RPC", () => {
+  it.each(["createAuthTerminal", "authTerminal"])("keeps pty.%s outside paid use and the sync freeze", (action) => {
+    const args = { verify: true, data: "code" };
+    expect(rules.cloudRemoteUseKind("pty", action, args)).toBeNull();
+    expect(isSyncMachineWork(`pty.${action}`, args)).toBe(false);
+  });
+
   it("persists keep-awake.json before maintenance awaits and refreshes updatedAt on steady ticks", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-write-order-"));
     const paths = cloudKeepAwakePaths(home);
@@ -343,6 +350,8 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
   const settled = () => new Promise((resolve) => setImmediate(resolve));
 
   rest.noteSignInWait(true);
+  use.onRemoteUse({ action: "pty.createAuthTerminal", args: { provider: "claude" } });
+  use.onRemoteUse({ action: "pty.authTerminal", args: { verify: true } });
   use.onRemoteUse({ action: "git.getChanges", args: {} });
   use.onRemoteUse({ action: "chat.prewarmDraft", args: {} });
   use.onRemoteUse({ action: "workTools.noteWatching", args: { tool: "files" } });

@@ -1036,6 +1036,9 @@ const NON_WAKING_CLOUD_DOMAINS = new Set<string>([
  * ever wake a sleeping DAEX Cloud computer or reset an awake computer's idle clock.
  */
 const NON_WAKING_CLOUD_WRITES = new Set<string>([
+  // The launch holds provider_sign_in. Opening, writing or polling its private PTY is never billable work.
+  "pty.createAuthTerminal",
+  "pty.authTerminal",
   // Account & auth status / cancellation
   "account.status",
   "account.pollLogin",
