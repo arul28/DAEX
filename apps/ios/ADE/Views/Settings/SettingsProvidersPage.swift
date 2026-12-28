@@ -1,21 +1,7 @@
 import SwiftUI
 
-/// Settings › Providers: your accounts, on every computer.
-///
-/// Provider-first, as the desktop shows it (`EverywhereGrid` in
-/// `settings/providers/ProviderList.tsx`, `computers/computerSignInsModel.ts`,
-/// `ProviderDetailPage.tsx`): one list in which each coding agent appears
-/// once, with the computers it is signed in on as chips beside it. There is no
-/// computer strip at the top. A machine-first strip asked the person to pick a
-/// computer before it told them anything, and one Claude signed in on three
-/// computers read as three separate facts.
-///
-/// A row opens that provider's one page, which holds every computer's state
-/// for it, the sign-in this phone can run, the logins of Claude and Codex with
-/// their smart switching, and the account's sign-ins.
-///
-/// Below the list: the cloud place, whose chats use the account's sign-ins,
-/// and the Agent presets the account saved from the desktop.
+/// One provider list across project, account-only and offline connections.
+/// The Cloud catalog and live computer reads contribute to the same rows.
 struct SettingsProvidersPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -23,10 +9,7 @@ struct SettingsProvidersPage: View {
   @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var logins: ProviderLoginsModel
   @StateObject private var model: SettingsEverywhereProvidersModel
-  /// Latched once this page has mounted a live machine's provider list so a
-  /// brief WebSocket reconnect (e.g. >10 s in Safari mid-sign-in) never
-  /// replaces the list or destroys an open `ProviderSignInSheet`.
-  @State private var keepLiveProvidersMounted = false
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @State private var toast: ADEToastMessage?
 
   /// The id the cloud place carries: the reserved id every ADE picker uses for
@@ -49,77 +32,55 @@ struct SettingsProvidersPage: View {
     "\(AccountService.shared.identity?.userId ?? "-")|\(sync.settingsScope)"
   }
 
-  /// For drawing: a link that only dials again after a return to the app
-  /// keeps the list as it was.
-  private var showsConnected: Bool { syncService.presentedLink.showsLive }
   private var connected: Bool { syncService.connectionState == .connected }
   private var machine: String { syncService.machineDisplayName }
-  /// The cloud place is offered only to an account with access, on a machine
-  /// that can say.
-  private var cloudOffered: Bool { syncService.cloudAvailable && syncService.cloudSupported && logins.supported }
+  private var cloudOffered: Bool {
+    guard account.identity != nil else { return false }
+    return syncService.cloudSettingsOffered || !syncService.accountHasOwnComputer(account.machines)
+  }
 
   var body: some View {
     let computers = self.computers
-    let canShowLiveList = showsConnected && syncService.supportsRemoteAction("ai.getStatus")
-    let showLiveList = canShowLiveList || (keepLiveProvidersMounted && syncService.hasPairedHost)
     ADESettingsPage(route: .providers) {
-      // Keep a single editor mounted while the focused computer connects or sleeps.
       if let userId = account.identity?.userId {
         SettingsApiConnectionsCard(syncService: syncService, context: .providers, onToast: { toast = $0 })
           .id(userId)
       }
-      if showLiveList {
-        if !showsConnected {
-          ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
-        }
-        SettingsEverywhereProvidersList(
-          syncService: syncService,
-          computers: computers,
-          model: model,
-          logins: logins,
-          cloudOffered: cloudOffered,
-          onToast: { toast = $0 }
+      if connected && !syncService.supportsRemoteAction("ai.getStatus") {
+        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine), tone: .neutral)
+      } else if !connected && account.identity == nil {
+        ADESettingsNotice(message: SettingsPageCopy.connectMachine, tone: .neutral)
+      }
+
+      SettingsEverywhereProvidersList(
+        syncService: syncService,
+        computers: computers,
+        model: model,
+        logins: logins,
+        cloudOffered: cloudOffered,
+        onToast: { toast = $0 }
+      )
+      .id(account.identity?.userId)
+
+      if cloudOffered, let error = launches.catalogError {
+        ADESettingsNotice(
+          message: "Couldn't check \(Brand.cloudName). \(error)", tone: .warn,
+          actionTitle: "Retry", action: { Task { await launches.loadCatalogIfNeeded(using: syncService) } }
         )
-      } else if !showsConnected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
-        // No computer of the person's own: the providers on the cloud and saved API connections.
-        SettingsCloudAccountProviders(syncService: syncService)
-      } else if !showsConnected {
-        // Account-level providers and API connections need no computer connected.
-        if account.identity != nil && syncService.cloudSettingsOffered {
-          ADESettingsNotice(message: "Connect a machine to change its own providers.", tone: .neutral)
-          SettingsCloudAccountProviders(syncService: syncService)
-        } else if account.identity != nil {
-          ADESettingsNotice(message: "Connect a machine to change its own providers.", tone: .neutral)
-        } else {
-          ADEEmptyStateView(symbol: "desktopcomputer", title: "No computer connected", message: SettingsPageCopy.connectMachine)
-        }
-      } else {
-        ADEEmptyStateView(symbol: "arrow.down.circle", title: "Update \(Brand.name)", message: SettingsPageCopy.updateADE(on: machine))
       }
     }
     .adeToast($toast)
-    .onAppear {
-      if canShowLiveList { keepLiveProvidersMounted = true }
+    .task(id: cloudOffered ? account.identity?.userId : nil) {
+      guard cloudOffered else { return }
+      #if DEBUG
+      if account.isPreviewSeeded { return }
+      #endif
+      await launches.loadCatalogIfNeeded(using: syncService)
     }
-    .onChange(of: canShowLiveList) { _, live in
-      if live { keepLiveProvidersMounted = true }
-    }
-    .onChange(of: syncService.hasPairedHost) { _, paired in
-      if !paired { keepLiveProvidersMounted = false }
-    }
-    .onChange(of: syncService.workspaceMachineKey) { _, _ in
-      keepLiveProvidersMounted = canShowLiveList
-    }
-    .task(id: connected) {
-      guard connected else { return }
-      await logins.load()
-    }
-    // One read per live computer when the list opens, and again when the link
-    // comes back or a computer joins the fleet. `.task(id:)` cancels the last
-    // set's reads, so a computer that drops off cannot leave its answer under
-    // another computer's name.
     .task(id: readKey(computers)) {
-      guard connected else { return }
+      if connected { await logins.load() }
+    }
+    .task(id: readKey(computers)) {
       await model.load(computers: computers, syncService: syncService, fleet: fleet)
     }
   }
@@ -154,21 +115,23 @@ struct SettingsProvidersPage: View {
       if let value = row?.displayName.lowercased() { seenNames.insert(value) }
     }
 
-    let workspaceRow = account.machine(forFleetKey: workspaceLinkKey)
-    let workspaceOwnerName = workspaceRow?.rowComputerName ?? machine
-    result.append(SettingsProviderComputer(
-      id: workspaceLinkKey ?? "open-checkout",
-      name: workspaceOwnerName,
-      symbol: settingsProviderComputerSymbol(
-        deviceType: workspaceRow?.deviceType,
-        platform: workspaceRow?.platform
-      ),
-      kind: .projectLink,
-      fleetKey: workspaceLinkKey,
-      inventory: workspaceRow?.inventory,
-      colorKey: account.accountMachineKey(forFleetKey: workspaceLinkKey)
-    ))
-    remember(fleetKey: workspaceLinkKey, row: workspaceRow, name: workspaceOwnerName)
+    if connected, syncService.supportsRemoteAction("ai.getStatus"), !syncService.isCloudFleetKey(workspaceLinkKey) {
+      let workspaceRow = account.machine(forFleetKey: workspaceLinkKey)
+      let workspaceOwnerName = workspaceRow?.rowComputerName ?? machine
+      result.append(SettingsProviderComputer(
+        id: workspaceLinkKey ?? "open-checkout",
+        name: workspaceOwnerName,
+        symbol: settingsProviderComputerSymbol(
+          deviceType: workspaceRow?.deviceType,
+          platform: workspaceRow?.platform
+        ),
+        kind: .projectLink,
+        fleetKey: workspaceLinkKey,
+        inventory: workspaceRow?.inventory,
+        colorKey: account.accountMachineKey(forFleetKey: workspaceLinkKey)
+      ))
+      remember(fleetKey: workspaceLinkKey, row: workspaceRow, name: workspaceOwnerName)
+    }
 
     for other in fleet.machines where other.machineKey != workspaceLinkKey {
       guard other.state == .live, !syncService.isCloudFleetKey(other.machineKey) else { continue }
@@ -197,7 +160,7 @@ struct SettingsProvidersPage: View {
       seenIdentities.insert(identity)
       seenNames.insert(row.displayName.lowercased())
       result.append(SettingsProviderComputer(
-        id: "account-\(row.machineKey)",
+        id: row.deviceId.map { HiddenMachineStore.fleetKey(deviceId: $0) } ?? "account-\(row.machineKey)",
         name: row.rowComputerName,
         symbol: settingsProviderComputerSymbol(deviceType: row.deviceType, platform: row.platform),
         kind: .offline,
@@ -363,6 +326,11 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
     let live = computers.filter(\.isLive)
     let key = live.map(\.id).joined(separator: "|")
     // Drop answers for computers that are no longer live before checking cache.
+    if !live.contains(where: { $0.kind == .projectLink }) {
+      disabledLoaded = false
+      disabled = []
+      inventoryProviderCounts = [:]
+    }
     reads = reads.filter { entry in live.contains { $0.id == entry.key } }
     // Only treat a live computer's cached read as satisfied when it succeeded;
     // failed reads and reconnects always re-read automatically.
@@ -384,6 +352,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
           self.take(read, for: computer.id, asked: reprobe)
         }
       }
+      guard live.contains(where: { $0.kind == .projectLink }) else { return }
       group.addTask { @MainActor [weak self] in
         await self?.loadDisabled(syncService: syncService, generation: gen)
       }
@@ -523,6 +492,10 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   /// The runtime version a live computer reports, the workspace owner's first.
   var runtimeVersion: String? = nil
 
+  /// Cloud can advertise models and login options even with no live computer.
+  var catalog: CloudCatalogProvider? = nil
+  var cloudDetail: String? = nil
+
   /// The computers it works on, the cloud included.
   var signedInPlaces: [Place] { places.filter { $0.state == .connected } }
 
@@ -534,6 +507,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
   var liveProblem: Place? {
+    guard ProviderAccountProvider(rawValue: id) == nil else { return nil }
     let problems = places.filter {
       $0.computer.isLive && !$0.lastKnown
         && ($0.state == .signIn || $0.state == .attention || $0.state == .unknown)
@@ -552,7 +526,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   /// Nothing is signed in anywhere and no computer that answered has the tool.
   /// Folded away under "Not set up".
   var isUnset: Bool {
-    guard answeredLive > 0, signedInPlaces.isEmpty, liveProblem == nil else { return false }
+    guard catalog == nil, signedInPlaces.isEmpty, liveProblem == nil else { return false }
+    if answeredLive == 0 { return checking.isEmpty && unchecked.isEmpty }
     let answered = places.filter { $0.computer.isLive && !$0.lastKnown }
     return !answered.isEmpty && answered.allSatisfy { $0.state.isUnset }
   }
@@ -576,6 +551,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   /// The amber line under the name: what the person has to do, and where.
   var problemLine: (text: String, tone: ADEKitTone)? {
+    if ProviderAccountProvider(rawValue: id) != nil || (cloudDetail != nil && liveProblem == nil) { return nil }
     if let problem = liveProblem {
       let word = signsInAgain ? "Sign in again on" : "Sign in on"
       return ("\(word) \(problem.computer.name)", problem.state == .attention ? .crit : .warn)
@@ -603,16 +579,33 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   static func build(
     computers: [SettingsProviderComputer],
     model: SettingsEverywhereProvidersModel,
-    cloudStatus: ProviderLoginsPhoneStatus?
+    cloudStatus: ProviderLoginsPhoneStatus?,
+    catalog: [CloudCatalogProvider] = [],
+    signIns: CloudAccountSignIns? = nil,
+    hasConnection: Bool? = nil
   ) -> [SettingsEverywhereProvider] {
-    let built = SettingsProviderRow.catalogueEntries.enumerated().map { offset, entry in
-      (order: offset, provider: one(
-        id: entry.id,
-        label: entry.label,
-        computers: computers,
-        model: model,
-        cloudStatus: cloudStatus
-      ))
+    var entries = SettingsProviderRow.catalogueEntries
+    for item in catalog where !entries.contains(where: { $0.id == item.provider }) {
+      entries.append((id: item.provider, label: item.label))
+    }
+    let built = entries.enumerated().map { offset, entry in
+      var provider = one(id: entry.id, label: entry.label, computers: computers, model: model, cloudStatus: cloudStatus)
+      if let item = catalog.first(where: { $0.provider == entry.id }) {
+        provider.catalog = item
+        let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) } == true
+        let connected = entry.id == "opencode" && (hasConnection ?? item.models.contains { $0.id.hasPrefix("opencode/daex-") })
+        let count = item.models.count
+        let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil
+        let fact: String?
+        if connected { fact = "API connected" }
+        else if saved { fact = "Key saved" }
+        else if item.remoteSignIn == "terminal" || ProviderAccountProvider(rawValue: entry.id) != nil { fact = "Per computer" }
+        else if item.remoteSignIn == "desktop" { fact = "Desktop sign-in" }
+        else if item.remoteSignIn == "api_key" { fact = "API key" }
+        else { fact = nil }
+        provider.cloudDetail = [models, fact].compactMap { $0 }.joined(separator: " · ")
+      }
+      return (order: offset, provider: provider)
     }
     return built
       .sorted { lhs, rhs in
@@ -753,6 +746,8 @@ struct SettingsEverywhereProvidersList: View {
   @ObservedObject var model: SettingsEverywhereProvidersModel
   @ObservedObject var logins: ProviderLoginsModel
   let cloudOffered: Bool
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @ObservedObject private var connections = ApiConnectionsStore.shared
   var onToast: ((ADEToastMessage) -> Void)? = nil
   @EnvironmentObject private var fleet: MachineFleet
   @Environment(\.duoLayout) private var duo
@@ -780,28 +775,34 @@ struct SettingsEverywhereProvidersList: View {
     let providers = SettingsEverywhereProvider.build(
       computers: computers,
       model: model,
-      cloudStatus: cloudOffered ? logins.status : nil
+      cloudStatus: cloudOffered && logins.supported ? logins.status : nil,
+      catalog: cloudOffered ? launches.catalog?.providers ?? [] : [],
+      signIns: cloudOffered ? launches.accountSignIns : nil,
+      hasConnection: connections.hasLoaded && connections.loadError == nil
+        ? connections.connections.contains { $0.whereScope.allowsCloud } : nil
     )
-    let set = providers.filter { !$0.isUnset }
-    let unset = providers.filter(\.isUnset)
+    // With no computer inventory, keep the account catalog in the same list.
+    // Other providers may still be configured on computers that are offline.
+    let foldOthers = providers.contains { $0.catalog != nil || $0.answeredLive > 0 || !$0.places.isEmpty }
+    let set = providers.filter { !foldOthers || !$0.isUnset }
+    let unset = foldOthers ? providers.filter(\.isUnset) : []
     let unchecked = settingsProviderUncheckedNames(providers)
 
     // The catalogue exists before any computer answers. Keep last-known
     // sign-ins visible, but avoid a spinner for every unanswered provider.
     let hasResults = providers.contains { $0.answeredLive > 0 || !$0.places.isEmpty }
-    let checking = providers.contains { !$0.checking.isEmpty }
     if let computer = projectLink, let error = model.read(for: computer.id)?.error {
       SettingsReadErrorCard(title: "Couldn't read the providers on \(computer.name).", message: error, retry: reload)
     }
-    if !hasResults && checking {
-      ADELoadingStateView(title: "Checking your computers…").adeKitCard(padding: nil)
-    } else if !set.isEmpty {
+    if !set.isEmpty {
       ADESettingsSection {
         if showsGrid {
           grid(set)
         } else {
-          ADESettingsRows {
-            ForEach(set) { provider in row(provider) }
+          VStack(spacing: 9) {
+            ForEach(set) { provider in
+              row(provider).adeKitCard(padding: nil, radius: 16)
+            }
           }
         }
       }
@@ -838,21 +839,27 @@ struct SettingsEverywhereProvidersList: View {
       ADESettingsNotice(message: settingsProviderUncheckedNote(unchecked), tone: .neutral)
     }
 
-    if cloudOffered {
-      ADESettingsSection {
+    Group {
+      if projectLink != nil, cloudOffered, logins.supported, let status = logins.status {
         ADESettingsRows {
-          NavigationLink {
-            SettingsCloudProvidersPage(syncService: syncService, model: logins)
-          } label: {
-            SettingsCloudProvidersRow()
-          }
-          .buttonStyle(ADEKitRowButtonStyle())
+          ADESettingsToggleRow(
+            title: "Share sign-ins with \(Brand.cloudName)",
+            hint: "Applies to providers that support sharing.",
+            isOn: Binding(
+              get: { logins.pendingAll ?? status.cloud.enabled },
+              set: { next in Task { await logins.setAll(next) } }
+            ),
+            tint: ADEColor.accent, disabled: !logins.canWrite || logins.pendingAll != nil
+          )
+        }
+        if let error = logins.error {
+          ADESettingsNotice(message: error, tone: .crit, dismiss: { logins.error = nil })
         }
       }
+      if projectLink != nil || model.presets?.isEmpty == false {
+        SettingsCustomProvidersSection(model: model, retry: reload)
+      }
     }
-
-
-    SettingsCustomProvidersSection(model: model, retry: reload)
       .sheet(item: $signingIn) { provider in
         makeProviderSignInSheet(
           provider: provider,
@@ -958,7 +965,7 @@ struct SettingsEverywhereProvidersList: View {
   /// and that computer is the one asking for it.
   private func canSignIn(_ provider: SettingsEverywhereProvider) -> Bool {
     let kind = workProviderSignInKind(provider.id)
-    guard kind != .settings,
+    guard ProviderAccountProvider(rawValue: provider.id) == nil, kind != .settings,
           syncService.canInvokeRemoteAction(settingsProviderSignInAction(kind)),
           let computer = projectLink,
           let place = provider.places.first(where: { $0.computer.id == computer.id }),
@@ -1098,8 +1105,13 @@ private struct SettingsProviderStateLine: View {
         .foregroundStyle(line.tone.textColor)
         .lineLimit(2)
         .fixedSize(horizontal: false, vertical: true)
+    } else if let detail = provider.cloudDetail, !detail.isEmpty, provider.signedInPlaces.isEmpty {
+      Text(detail)
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
     } else if provider.isUnset {
-      Text("Not on your computers")
+      Text("Requires a computer")
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
@@ -1192,6 +1204,7 @@ private func settingsProviderAccessibilityText(_ provider: SettingsEverywherePro
   if provider.preview { parts.append("preview") }
   if let word = provider.accountWord { parts.append(word) }
   if let line = provider.problemLine { parts.append(line.text) }
+  else if let detail = provider.cloudDetail, provider.signedInPlaces.isEmpty { parts.append(detail) }
   let names = provider.signedInPlaces.map(\.computer.name)
   if !names.isEmpty { parts.append("Signed in on \(names.joined(separator: ", "))") }
   return parts.joined(separator: ", ")
@@ -1313,52 +1326,6 @@ struct SettingsMachineIdentityTile: View {
   }
 }
 
-// MARK: - The cloud as a page
-
-/// The row below the provider list that opens the cloud's own sign-ins.
-struct SettingsCloudProvidersRow: View {
-  var body: some View {
-    HStack(spacing: 12) {
-      SettingsMachineIdentityTile(colorKey: SettingsProvidersPage.cloudScopeId, symbol: "cloud", size: 36, isCloud: true)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(Brand.cloudName)
-          .font(.system(size: 15, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-        Text("The accounts its chats use")
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(2)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .layoutPriority(1)
-      Spacer(minLength: 8)
-      ADESettingsChevron()
-    }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 12)
-    .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(Brand.cloudName), the accounts its chats use")
-  }
-}
-
-/// The cloud's own providers, under its own title. `ProviderCloudPlace` stays
-/// an embeddable view, so the cloud dashboard cards keep using it as they are.
-struct SettingsCloudProvidersPage: View {
-  let syncService: SyncService
-  @ObservedObject var model: ProviderLoginsModel
-
-  var body: some View {
-    ADESettingsPage(title: Brand.cloudName) {
-      ProviderCloudPlace(syncService: syncService, model: model)
-    }
-    .task {
-      if model.status == nil { await model.load() }
-    }
-  }
-}
-
 // MARK: - Agent presets
 
 /// The Custom harnesses the account saved: any harness on a model the person
@@ -1457,8 +1424,10 @@ struct SettingsProviderDetailPage: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var directory = ProviderAccountsMachineDirectory()
-  /// Which computer's logins the Accounts section shows. Nil takes the first.
+  /// Pin the chosen target. A disconnect must never move account actions
+  /// to the first available computer.
   @State private var accountsComputerId: String?
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @State private var signingIn = false
   @State private var usage: SettingsProviderHeroUsage?
   @State private var modelsExpanded = false
@@ -1476,7 +1445,8 @@ struct SettingsProviderDetailPage: View {
   private var workspaceOwnerName: String { projectLink?.name ?? syncService.machineDisplayName }
   /// The phone can start this provider's sign-in on the computer it drives.
   private var canSignIn: Bool {
-    kind != .settings && syncService.canInvokeRemoteAction(settingsProviderSignInAction(kind))
+    projectLink?.id == (syncService.workspaceMachineKey ?? "open-checkout") &&
+      kind != .settings && syncService.canInvokeRemoteAction(settingsProviderSignInAction(kind))
   }
   /// Claude and Codex keep several logins on one computer, with one of them
   /// taking new chats. Every other provider has one.
@@ -1487,50 +1457,32 @@ struct SettingsProviderDetailPage: View {
     // The banner carries the name, so the bar shows none: no second, plain
     // copy of it above the banner. VoiceOver and the back button keep it.
     ADESettingsPage(title: provider.label, showsBarTitle: false) {
-      hero
-
-      ADESettingsSection(
-        "On your computers",
-        hint: "Logins live on each computer. A running chat keeps the one it started on.",
-        symbol: "desktopcomputer",
-        tint: .blue,
-        trailing: { recheckButton }
-      ) {
-        ADESettingsRows {
-          if provider.places.isEmpty, provider.unchecked.isEmpty {
-            ADELoadingStateView(title: "Checking your computers…")
-          }
-          ForEach(provider.places) { place in placeRow(place) }
-          ForEach(provider.unchecked) { computer in uncheckedRow(computer) }
+      if let account = multiAccount {
+        machineDetails(account)
+      } else {
+        hero
+        if provider.id == "opencode" {
+          SettingsApiConnectionsCard(syncService: syncService, context: .openCode, onToast: { toast = $0 })
         }
-      }
-
-      accountsSection
-      projectSection
-      modelsSection
-
-      if provider.id == "opencode" {
-        SettingsApiConnectionsCard(syncService: syncService, context: .openCode, onToast: { toast = $0 })
-      }
-      ProviderMachineSignIns(
-        model: logins,
-        provider: provider.id,
-        machineName: workspaceOwnerName,
-        cloudOn: syncService.cloudAvailable && syncService.cloudSupported
-      )
-
-      if kind == .settings {
-        ADESettingsNotice(
-          message: provider.id == "opencode"
-            ? "Add API connections above, or configure additional OpenCode sub-providers in Settings › Providers on your computer."
-            : "\(provider.label) signs in with a key or a sub-provider, in Settings › Providers on the computer itself.",
-          tone: .neutral
-        )
+        if cloudOffered, let item = provider.catalog {
+          SettingsCloudProviderAccess(syncService: syncService, provider: item)
+        }
+        computerStatus
+        projectSection
+        modelsSection(models: provider.models.isEmpty ? catalogModels : provider.models)
+        if projectLink != nil {
+          ProviderMachineSignIns(
+            model: logins, provider: provider.id, machineName: workspaceOwnerName,
+            cloudOn: syncService.cloudAvailable && syncService.cloudSupported
+          )
+        }
       }
     }
     .tint(brand.accent)
     .adeToast($toast)
-    .task(id: provider.id) { await loadUsage() }
+    .task(id: provider.id) {
+      if projectLink != nil && multiAccount == nil { await loadUsage() }
+    }
     .sheet(isPresented: $signingIn) {
       makeProviderSignInSheet(
         provider: provider,
@@ -1541,6 +1493,39 @@ struct SettingsProviderDetailPage: View {
     }
   }
 
+  @ViewBuilder
+  private var computerStatus: some View {
+    if computers.contains(where: { $0.kind != .cloud }) {
+      ADESettingsSection("On your computers", trailing: { recheckButton }) {
+        ADESettingsRows {
+          ForEach(provider.places.filter { $0.computer.kind != .cloud }) { place in placeRow(place) }
+          ForEach(provider.unchecked) { computer in uncheckedRow(computer) }
+          ForEach(provider.checking.filter { checking in !provider.places.contains { $0.id == checking.id } }) { computer in
+            ADESettingsLoadingRow(title: "Checking \(computer.name)…")
+          }
+        }
+      }
+    } else if provider.catalog == nil && provider.id != "opencode" {
+      ADESettingsNotice(message: "Connect a computer to set up \(provider.label).", tone: .neutral)
+    }
+    if cloudOffered, logins.supported, let status = logins.status,
+       status.provider(provider.id)?.carry == "carried" {
+      ADESettingsRows {
+        NavigationLink {
+          ProviderCloudProviderPage(model: logins, provider: provider.id)
+        } label: {
+          ProviderCloudProviderRow(tile: providerCloudTile(provider.id, status: status))
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+      }
+    }
+  }
+
+  private var catalogModels: [SettingsAiStatus.ModelDescriptor] {
+    guard let item = provider.catalog else { return [] }
+    return item.models.map { .init(id: $0.id, label: $0.displayName, isDefault: $0.id == item.defaultModelId) }
+  }
+
   // MARK: Hero
 
   private var hero: some View {
@@ -1548,9 +1533,9 @@ struct SettingsProviderDetailPage: View {
       providerId: provider.id,
       title: provider.label,
       preview: provider.preview,
-      status: heroStatus,
+      status: provider.answeredLive == 0 ? nil : heroStatus,
       chips: [provider.runtimeVersion.map(settingsProviderVersionLabel)].compactMap { $0 },
-      summary: summaryLine,
+      summary: provider.answeredLive == 0 && provider.signedInPlaces.isEmpty ? provider.cloudDetail : summaryLine,
       usage: usage,
       dimmed: provider.isUnset || offForProject,
       action: heroAction
@@ -1647,7 +1632,8 @@ struct SettingsProviderDetailPage: View {
   /// across projects on that computer) plus the open project's compaction rule.
   @ViewBuilder
   private var projectSection: some View {
-    if syncService.activeProjectId != nil,
+    if let projectLink, projectLink.id == (syncService.workspaceMachineKey ?? "open-checkout"),
+       syncService.connectionState == .connected, syncService.activeProjectId != nil,
        syncService.supportsRemoteAction("ai.updateConfig"),
        model.disabledLoaded {
       ADESettingsSection("Preferences", symbol: "slider.horizontal.3", tint: .teal) {
@@ -1768,8 +1754,7 @@ struct SettingsProviderDetailPage: View {
   /// list folds to its first few, with a search once it is open, so a
   /// provider with 80 models never turns the page into a list of them.
   @ViewBuilder
-  private var modelsSection: some View {
-    let models = provider.models
+  private func modelsSection(models: [SettingsAiStatus.ModelDescriptor]) -> some View {
     if !models.isEmpty {
       let folds = models.count > Self.modelsFolded
       let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1869,28 +1854,7 @@ struct SettingsProviderDetailPage: View {
   @ViewBuilder
   private func placeRow(_ place: SettingsEverywhereProvider.Place) -> some View {
     let line = placeLine(place)
-    if place.computer.kind == .cloud {
-      NavigationLink {
-        ProviderCloudProviderPage(model: logins, provider: provider.id)
-      } label: {
-        computerRow(place.computer, line: line, showsChevron: true) { EmptyView() }
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
-    } else if accountHosts.contains(where: { $0.computer.id == place.computer.id }) {
-      let picked = pickedAccountHost?.computer.id == place.computer.id
-      Button {
-        accountsComputerId = place.computer.id
-      } label: {
-        computerRow(place.computer, line: line, showsChevron: false) {
-          if picked {
-            Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Color.accentColor)
-          }
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
-      .accessibilityAddTraits(picked ? .isSelected : [])
-    } else if place.computer.kind == .projectLink, canSignIn, !place.state.isUnset, !place.lastKnown {
+    if place.computer.kind == .projectLink, canSignIn, !place.state.isUnset, !place.lastKnown {
       computerRow(place.computer, line: line, showsChevron: false) {
         Button(place.state == .connected ? "Sign in again" : "Sign in") { signingIn = true }
           .buttonStyle(ADEKitButtonStyle())
@@ -1976,71 +1940,127 @@ struct SettingsProviderDetailPage: View {
 
   // MARK: Accounts and smart switching
 
-  /// The live computers that can list this provider's logins. Claude and Codex
-  /// only: every other provider has one login per computer.
-  private var accountHosts: [(computer: SettingsProviderComputer, host: ProviderAccountsHost)] {
-    guard multiAccount != nil else { return [] }
-    return provider.places.compactMap { place in
-      guard place.computer.isLive, !place.lastKnown else { return nil }
-      let host: ProviderAccountsHost? = place.computer.kind == .projectLink
-        ? syncService
-        : place.computer.fleetKey.flatMap { fleet.connection(for: $0) }
-      guard let host, host.supportsProviderAccounts else { return nil }
-      return (place.computer, host)
-    }
+  private var choices: [SettingsProviderComputer] {
+    computers.filter { $0.kind != .cloud || cloudOffered }
   }
 
-  private var pickedAccountHost: (computer: SettingsProviderComputer, host: ProviderAccountsHost)? {
-    let hosts = accountHosts
-    return hosts.first { $0.computer.id == accountsComputerId } ?? hosts.first
+  private var selectedId: String? {
+    accountsComputerId ?? choices.first(where: \.isLive)?.id
+      ?? choices.first(where: { $0.kind == .cloud })?.id ?? choices.first?.id
+  }
+
+  private func accountHost(for computer: SettingsProviderComputer) -> ProviderAccountsHost? {
+    guard computer.isLive else { return nil }
+    if computer.kind == .projectLink {
+      guard computer.id == (syncService.workspaceMachineKey ?? "open-checkout"),
+            syncService.providerAccountsConnected else { return nil }
+      return syncService
+    }
+    guard let key = computer.fleetKey, let link = fleet.connection(for: key),
+          link.providerAccountsConnected else { return nil }
+    return link
   }
 
   @ViewBuilder
-  private var accountsSection: some View {
-    let hosts = accountHosts
-    if let account = multiAccount, let picked = pickedAccountHost {
-      VStack(alignment: .leading, spacing: 12) {
-        if hosts.count > 1 {
-          ADESettingsRows {
-            SettingsIconRow(title: "Accounts on", symbol: "desktopcomputer", tint: .blue) {
-              ADEMenu {
-                ForEach(hosts, id: \.computer.id) { entry in
-                  Button {
-                    accountsComputerId = entry.computer.id
-                  } label: {
-                    Text(entry.computer.name)
-                    Image(systemName: entry.computer.id == picked.computer.id ? "checkmark" : entry.computer.symbol)
-                  }
-                }
-              } label: {
-                ADESettingsMenuLabel(text: picked.computer.name)
-              }
-              .accessibilityLabel("Accounts on \(picked.computer.name)")
+  private func machineDetails(_ account: ProviderAccountProvider) -> some View {
+    let selected = choices.first { $0.id == selectedId }
+    SettingsProviderHeroBanner(
+      providerId: provider.id, title: provider.label, subtitle: selected?.name ?? "Choose a computer"
+    )
+    .onAppear { if accountsComputerId == nil { accountsComputerId = selected?.id } }
+
+    if choices.count > 1 || selected == nil && !choices.isEmpty {
+      machineBar
+    }
+    if let selected, selected.kind == .cloud {
+      SettingsProviderCloudComputers(syncService: syncService, provider: account)
+      if let item = provider.catalog, item.provider == "codex" {
+        SettingsCloudProviderAccess(syncService: syncService, provider: item)
+      }
+      modelsSection(models: catalogModels)
+    } else if let selected {
+      if let host = accountHost(for: selected), host.supportsProviderAccounts {
+        let machine = directory.machine(id: selected.id, name: selected.name, host: host)
+        ProviderAccountsInlineSection(
+          provider: account, machine: machine, store: machine.store(for: account),
+          machineName: selected.name, canChange: host.canChangeProviderAccounts
+        )
+        .id(selected.id)
+      } else if selected.isLive, let place = provider.places.first(where: { $0.id == selected.id }) {
+        ADESettingsRows { placeRow(place) }
+      } else {
+        ADESettingsNotice(message: "\(selected.name) is offline. Accounts will be available when it reconnects.", tone: .neutral)
+      }
+      if selected.kind == .projectLink { projectSection }
+      if selected.isLive, let status = model.read(for: selected.id)?.status {
+        modelsSection(models: status.models?[provider.id] ?? [])
+      }
+    } else {
+      ADESettingsNotice(message: choices.isEmpty
+        ? "Connect a computer to manage \(provider.label) accounts."
+        : "This computer is unavailable. Choose another computer above.", tone: .neutral)
+    }
+  }
+
+  private var machineBar: some View {
+    let own = choices.filter { $0.kind != .cloud }
+    let selected = own.first { $0.id == selectedId }
+    return HStack(spacing: 8) {
+      if !own.isEmpty {
+        ADEMenu {
+          ForEach(own) { computer in
+            Button { accountsComputerId = computer.id } label: {
+              Label(computer.name, systemImage: computer.id == selectedId ? "checkmark" : computer.symbol)
+              Text(machineSummary(computer))
             }
           }
+        } label: {
+          choiceLabel(selected, cloud: false)
         }
-        inlineAccounts(account, picked)
+        .accessibilityLabel("Choose computer")
+      }
+      if let cloud = choices.first(where: { $0.kind == .cloud }) {
+        Button { accountsComputerId = cloud.id } label: {
+          choiceLabel(cloud, cloud: true)
+        }
+        .buttonStyle(.plain)
       }
     }
   }
 
-  private func inlineAccounts(
-    _ account: ProviderAccountProvider,
-    _ picked: (computer: SettingsProviderComputer, host: ProviderAccountsHost)
-  ) -> some View {
-    let machine = directory.machine(
-      id: picked.computer.id,
-      name: picked.computer.name,
-      host: picked.host
-    )
-    return ProviderAccountsInlineSection(
-      provider: account,
-      machine: machine,
-      store: machine.store(for: account),
-      machineName: picked.computer.name,
-      canChange: picked.host.canChangeProviderAccounts
-    )
-    .id(machine.id)
+  private func machineSummary(_ computer: SettingsProviderComputer) -> String {
+    guard computer.isLive else { return "Offline" }
+    guard let place = provider.places.first(where: { $0.id == computer.id }) else { return "Checking…" }
+    if place.state == .attention { return "Sign-in expired" }
+    if let count = place.inventoryAccounts, count > 0 { return count == 1 ? "1 account" : "\(count) accounts" }
+    return place.state == .connected ? "Signed in" : "No accounts"
+  }
+
+  private func choiceLabel(_ computer: SettingsProviderComputer?, cloud: Bool) -> some View {
+    let active = computer != nil && computer?.id == selectedId
+    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    return HStack(spacing: 7) {
+      if cloud { CloudLogo(size: 16) }
+      else if let computer {
+        SettingsMachineIdentityTile(colorKey: computer.identityColorKey, symbol: computer.symbol, size: 24)
+      } else {
+        Image(systemName: "desktopcomputer")
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        Text(computer?.name ?? "Choose computer").font(.subheadline.weight(.semibold)).lineLimit(2)
+        if !cloud, let computer {
+          Text(machineSummary(computer)).font(.caption).foregroundStyle(ADEColor.textSecondary)
+        }
+      }
+      if !cloud { Image(systemName: "chevron.down").font(.caption2.bold()) }
+    }
+    .frame(maxWidth: .infinity, minHeight: 42)
+    .padding(7)
+    .foregroundStyle(ADEColor.textPrimary)
+    .background(active ? brand.accent.opacity(0.14) : ADEColor.recessedBackground, in: shape)
+    .overlay(shape.stroke(active ? brand.accent : ADEKit.edge, lineWidth: 1))
+    .contentShape(shape)
+    .accessibilityAddTraits(active ? .isSelected : [])
   }
 }
 

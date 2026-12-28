@@ -1457,18 +1457,7 @@ struct WorkTrackingOffRecoverySheet: View {
     .sheet(isPresented: $providerSignInOpen) {
       NavigationStack {
         let sync = SyncMenuSafePublisher.shared.service
-        if sync.presentedLink.showsLive {
-          SettingsProviderAccountsPage(syncService: sync)
-        } else {
-          ScrollView {
-            SettingsCloudAccountProviders(syncService: sync)
-              .padding(16)
-          }
-          .scrollIndicators(.hidden)
-          .adeScreenBackground()
-          .navigationTitle("Providers")
-          .navigationBarTitleDisplayMode(.inline)
-        }
+        SettingsProvidersPage(syncService: sync)
       }
     }
   }

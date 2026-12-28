@@ -865,11 +865,14 @@ private struct CloudSettingsDirectFixture: View {
   var body: some View {
     NavigationStack {
       ScrollView {
-        SettingsCloudAccountProviders(
-          syncService: SyncService.shared ?? SyncService(),
-          fixtureSignIns: CloudAtRestPreviews.Data.signIns
-        )
-        .padding(.vertical, 12)
+        ForEach(CloudNoComputerFixtureData.catalog.providers.filter { ["qwen", "antigravity"].contains($0.provider) }, id: \.provider) { item in
+          SettingsCloudProviderAccess(
+            syncService: SyncService.shared ?? SyncService(),
+            provider: item,
+            fixtureSignIns: CloudAtRestPreviews.Data.signIns
+          )
+          .padding(.vertical, 12)
+        }
       }
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle(Brand.cloudName)

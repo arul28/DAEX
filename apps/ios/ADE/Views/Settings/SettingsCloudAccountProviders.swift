@@ -1,21 +1,154 @@
 import SwiftUI
 
-/// Settings › Providers for a person with no computer of their own: what
-/// each coding agent needs on ADE Cloud, from the account server
-/// (`GET /cloud/models`, `GET /cloud/sign-ins`). API keys save to the account
-/// vault (`PUT /cloud/sign-ins/:id`), and every later cloud computer reads
-/// them. The web shows the same list (`AccountCloudProvidersPanel.tsx`).
-struct SettingsCloudAccountProviders: View {
+/// Counterpart of CloudComputerList. Opening a provider reads the account
+/// directory only. Only an explicit tap on an awake row can connect a host.
+struct SettingsProviderCloudComputers: View {
   let syncService: SyncService
+  let provider: ProviderAccountProvider
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @EnvironmentObject private var fleet: MachineFleet
+  @StateObject private var directory = ProviderAccountsMachineDirectory()
+  @State private var selected: String?
+  @State private var reading = true
+  @State private var failed = false
+  @State private var refresh = 0
+  @State private var attempt = 0
+  @State private var connecting = false
+
+  private var computers: [CloudServerInstance] {
+    #if DEBUG
+    if ApiConnectionsStore.shared.previewing {
+      return [
+        CloudServerInstance(id: "preview-1", name: "Website", status: "sleeping", pastDue: false, metadata: [:]),
+        CloudServerInstance(id: "preview-2", name: "Mobile app", status: "sleeping", pastDue: false, metadata: [:])
+      ]
+    }
+    #endif
+    return syncService.cloudServerInstances.filter { !$0.isGone && !$0.isBorrowed && $0.botId == nil }
+      .sorted { $0.isAwake && !$1.isAwake }
+  }
+
+  private func available(_ computer: CloudServerInstance) -> Bool {
+    computer.isAwake && computer.machineKey != nil && computer.unavailable == nil &&
+      !computer.signedOut && !computer.pastDue && !computer.isUpdating && !computer.macStopping
+  }
+
+  private func status(_ computer: CloudServerInstance) -> String {
+    if let message = computer.unavailable { return message }
+    if computer.signedOut { return "Signed out of \(Brand.name)" }
+    if computer.pastDue { return "Payment required" }
+    if computer.macStopping || computer.idleSaving || computer.isStopping { return "Going to sleep" }
+    if computer.isUpdating { return "Updating" }
+    if computer.isComingUp { return "Starting" }
+    if computer.status == "failed" { return "Unavailable" }
+    if computer.isResting { return "Sleeping" }
+    return available(computer) ? "Awake" : "Connecting"
+  }
+
+  var body: some View {
+    let rows = computers
+    let picked = rows.first { $0.id == selected && available($0) }
+    ADESettingsSection(
+      "Cloud computers",
+      hint: "Sign in to \(provider.title) separately on each computer.",
+      trailing: {
+        Button { refresh += 1 } label: { Image(systemName: "arrow.clockwise") }
+          .buttonStyle(ADEKitButtonStyle())
+          .accessibilityLabel("Refresh cloud computers")
+          .disabled(reading)
+      }
+    ) {
+      if failed {
+        ADESettingsNotice(message: "Couldn't check your cloud computers. Refresh to try again.", tone: .warn)
+      }
+      ADESettingsRows {
+        if rows.isEmpty && reading {
+          ADESettingsLoadingRow(title: "Checking cloud computers…")
+        } else if rows.isEmpty && !failed {
+          ADESettingsRow("Your cloud computers will appear here when you start a Cloud chat.")
+        }
+        ForEach(rows, id: \.id) { computer in
+          let name = computer.laneName ?? computer.name ?? Brand.cloudName
+          let expanded = picked?.id == computer.id
+          if available(computer) && !failed {
+            Button { selected = expanded ? nil : computer.id } label: {
+              ADESettingsRow(title: name, hint: status(computer), symbol: "cloud.fill", tint: .violet) {
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                  .font(.caption.bold()).foregroundStyle(ADEColor.textMuted)
+              }
+            }
+            .buttonStyle(ADEKitRowButtonStyle())
+          } else {
+            ADESettingsRow(title: name, hint: status(computer), symbol: computer.isResting ? "moon.fill" : "cloud.fill") {
+              EmptyView()
+            }
+          }
+        }
+      }
+      if !failed, let computer = picked {
+        accountControls(computer)
+      }
+    }
+    .task(id: refresh) {
+      #if DEBUG
+      if ApiConnectionsStore.shared.previewing { reading = false; return }
+      #endif
+      reading = true
+      syncService.refreshCloudServerIfStale(force: refresh > 0)
+      await syncService.cloudServerReadTask?.value
+      guard !Task.isCancelled else { return }
+      failed = syncService.cloudServerLastReadFailed
+      reading = false
+    }
+    .task(id: "\(picked?.id ?? "")|\(attempt)") {
+      guard let computer = picked, !failed, liveHost(computer) == nil else { connecting = false; return }
+      connecting = true
+      _ = await syncService.connectLaunchedCloudComputer(
+        instanceId: computer.id, chatId: nil, origin: nil, wake: false
+      )
+      if !Task.isCancelled { connecting = false }
+    }
+  }
+
+  private func liveHost(_ computer: CloudServerInstance) -> ProviderAccountsHost? {
+    guard available(computer), let key = computer.machineKey,
+          let current = syncService.cloudServerInstances.first(where: { $0.id == computer.id }),
+          current.machineKey == key, available(current),
+          let host = syncService.connectedProviderHost(instanceId: computer.id),
+          host.providerAccountsConnected else { return nil }
+    return host
+  }
+
+  @ViewBuilder private func accountControls(_ computer: CloudServerInstance) -> some View {
+    if let host = liveHost(computer), let key = computer.machineKey {
+      let name = computer.laneName ?? computer.name ?? Brand.cloudName
+      if host.supportsProviderAccounts {
+        let machine = directory.machine(id: key, name: name, host: host)
+        ProviderAccountsInlineSection(
+          provider: provider, machine: machine, store: machine.store(for: provider),
+          machineName: name, canChange: host.canChangeProviderAccounts
+        )
+        .id(key)
+      } else {
+        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: name), tone: .neutral)
+      }
+    } else if connecting {
+      ADESettingsLoadingRow(title: "Connecting…")
+    } else {
+      ADESettingsNotice(message: "This computer isn't connected.", tone: .neutral,
+                        actionTitle: "Retry", action: { attempt += 1 })
+    }
+  }
+}
+
+/// Account keys belong on their provider's detail page and work without a live computer.
+struct SettingsCloudProviderAccess: View {
+  let syncService: SyncService
+  let provider: CloudCatalogProvider
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var apiConnections = ApiConnectionsStore.shared
   @State private var signIns: CloudAccountSignIns?
   @State private var signInsError: String?
-  /// Saves from several rows at once: only the newest reply lands, and the
-  /// list reads again once every overlapping save has ended.
-  @State private var saveGeneration = 0
-  @State private var savesOut = 0
-  @State private var savesOverlapped = false
   #if DEBUG
   /// Fixture screens show these sign-ins and read nothing.
   var fixtureSignIns: CloudAccountSignIns?
@@ -24,17 +157,7 @@ struct SettingsCloudAccountProviders: View {
   var body: some View {
     let hasSharedConnection: Bool? = apiConnections.hasLoaded && apiConnections.loadError == nil
       ? apiConnections.connections.contains { $0.whereScope.allowsCloud } : nil
-    ADESettingsSection("Providers on \(Brand.cloudName)", hint: "Sign-ins and keys available to your cloud computers.") {
-      if let error = launches.catalogError, launches.catalog == nil {
-        ADESettingsNotice(
-          message: "Couldn't load the providers. \(error)",
-          tone: .crit,
-          actionTitle: "Try again",
-          // Labelled: an unlabelled trailing closure binds to `dismiss`, so
-          // the Try again button did nothing and an × ran the retry.
-          action: { Task { await launches.loadCatalogIfNeeded(using: syncService) } }
-        )
-      }
+    ADESettingsSection("\(Brand.cloudName) access") {
       if let signInsError {
         ADESettingsNotice(
           message: "Couldn't read your saved keys. \(signInsError)",
@@ -43,25 +166,19 @@ struct SettingsCloudAccountProviders: View {
           action: { Task { await loadSignIns() } }
         )
       }
-      if let catalog = launches.catalog {
-        ADESettingsRows {
-          ForEach(catalog.providers, id: \.provider) { provider in
-            SettingsCloudProviderRow(
-              syncService: syncService,
-              provider: provider,
-              hasSharedConnection: hasSharedConnection,
-              signIn: signIns?.signIns.first { $0.providers.contains(provider.provider) },
-              vaultUnknown: signIns?.unknown == true,
-              carried: signIns?.carried[provider.provider],
-              beginSave: beginSave,
-              finishSave: finishSave
-            )
+      let keys = signIns ?? launches.accountSignIns
+      ADESettingsRows {
+        SettingsCloudProviderRow(
+          syncService: syncService,
+          provider: provider,
+          hasSharedConnection: hasSharedConnection,
+          signIn: keys?.signIns.first { $0.providers.contains(provider.provider) },
+          vaultUnknown: keys == nil || keys?.unknown == true,
+          carried: keys?.carried[provider.provider],
+          onSave: { reply, stamp in
+            launches.noteAccountSignIns(reply, savedAt: stamp)
           }
-        }
-      } else if launches.catalogError == nil {
-        ADESettingsRows {
-          ADESettingsLoadingRow(title: "Loading the providers…")
-        }
+        )
       }
     }
     .task {
@@ -75,29 +192,8 @@ struct SettingsCloudAccountProviders: View {
         return
       }
       #endif
-      async let catalog: Void = launches.loadCatalogIfNeeded(using: syncService)
-      async let keys: Void = loadSignIns()
-      _ = await (catalog, keys)
+      if launches.accountSignIns == nil { await loadSignIns() }
     }
-  }
-
-  private func beginSave() -> SettingsCloudKeySave {
-    saveGeneration += 1
-    savesOut += 1
-    if savesOut > 1 { savesOverlapped = true }
-    return SettingsCloudKeySave(generation: saveGeneration, stamp: launches.signInsStamp())
-  }
-
-  private func finishSave(_ reply: CloudAccountSignIns?, save: SettingsCloudKeySave) {
-    savesOut -= 1
-    if let reply, save.generation == saveGeneration {
-      signIns = reply
-      // The new chat's free default reads the same answer (`workCloudNothingSignedIn`).
-      launches.noteAccountSignIns(reply, savedAt: save.stamp)
-    }
-    guard savesOut == 0, savesOverlapped else { return }
-    savesOverlapped = false
-    Task { await loadSignIns() }
   }
 
   private func loadSignIns() async {
@@ -108,19 +204,12 @@ struct SettingsCloudAccountProviders: View {
     }
     do {
       let read = try await client.accountSignIns()
-      signIns = read
       launches.noteAccountSignIns(read, readAt: stamp)
       signInsError = nil
     } catch {
       signInsError = cloudServerFailureMessage(error)
     }
   }
-}
-
-/// One key save: the view's save counter and the store's sign-in stamp when it started.
-private struct SettingsCloudKeySave {
-  let generation: Int
-  let stamp: AccountSignInsStamp
 }
 
 private struct SettingsCloudProviderRow: View {
@@ -131,8 +220,7 @@ private struct SettingsCloudProviderRow: View {
   let vaultUnknown: Bool
   /// Whether ADE desktop's sign-in reached ADE Cloud (a `desktop` provider); nil when unknown.
   let carried: Bool?
-  let beginSave: () -> SettingsCloudKeySave
-  let finishSave: (CloudAccountSignIns?, _ save: SettingsCloudKeySave) -> Void
+  let onSave: (CloudAccountSignIns, AccountSignInsStamp) -> Void
   @Environment(\.openURL) private var openURL
   @State private var editing = false
   @State private var value = ""
@@ -152,6 +240,7 @@ private struct SettingsCloudProviderRow: View {
 
   private var status: (text: String, tone: ADEKitTone) {
     if perComputer { return ("Per computer", .neutral) }
+    if provider.provider == "opencode" && !saved && !hasConnection { return ("Optional", .neutral) }
     if isCodex {
       return saved ? ("Key saved", .ok) : ("Per computer", .neutral)
     }
@@ -173,7 +262,7 @@ private struct SettingsCloudProviderRow: View {
         : "ChatGPT sign-ins stay on each cloud computer. Or save an OpenAI API key for API usage."
     }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
-    if provider.provider == "opencode", !saved { return "Share an API connection above or add an OpenRouter key." }
+    if provider.provider == "opencode", !saved { return "Share an API connection or add an OpenRouter key." }
     switch provider.remoteSignIn {
     case "desktop":
       return carried == true
@@ -188,7 +277,7 @@ private struct SettingsCloudProviderRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .center, spacing: 8) {
-        Text(provider.label)
+        Text(provider.provider == "opencode" ? "OpenRouter" : provider.label)
           .font(.system(size: 15, weight: .medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
@@ -270,19 +359,16 @@ private struct SettingsCloudProviderRow: View {
     busy = true
     error = nil
     fieldFocused = false
-    let ticket = beginSave()
+    let stamp = AccountCloudLaunchStore.shared.signInsStamp()
     Task {
-      var reply: CloudAccountSignIns?
-      defer {
-        busy = false
-        finishSave(reply, ticket)
-      }
+      defer { busy = false }
       guard let client = await syncService.cloudServerClient() else {
         error = "Sign in to \(Brand.name) again, then try again."
         return
       }
       do {
-        reply = try await call(client)
+        let reply = try await call(client)
+        onSave(reply, stamp)
         done()
       } catch {
         self.error = cloudServerFailureMessage(error)

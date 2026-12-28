@@ -75,7 +75,16 @@ struct CloudDashboardScreen: View {
         CloudGitHubSignInRow(syncService: store.syncService, status: nil)
       }
       .id("cloud-sign-ins")
-      SettingsCloudAccountProviders(syncService: store.syncService)
+      ADESettingsRows {
+        NavigationLink {
+          SettingsProvidersPage(syncService: store.syncService)
+        } label: {
+          ADESettingsRow(title: "Providers", hint: "Accounts and API connections", symbol: "key.fill", tint: .violet) {
+            ADESettingsChevron()
+          }
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+      }
     } else {
       CloudSignInsCard(store: store)
     }
