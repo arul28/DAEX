@@ -1457,7 +1457,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    *
    * - `defaultId`: the pass for new chats, or null. Null moves the default
    *   back to the base account only when the default was a pass.
-   * - `smartBalance`: the account's ADE Cloud switch; null leaves the setting.
+   * - The old cloud smartBalance argument is ignored. Only local settings change it.
    * - `preserveLocalDefault`: a person's own computer. A pass never replaces a
    *   default account that is not a pass; when the default was a pass that
    *   leaves, it moves to the working account of the same email signed in
@@ -1466,7 +1466,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function syncCloudPasses(args: {
     passes: readonly CloudPassAccount[];
     defaultId: string | null;
-    smartBalance: boolean | null;
+    smartBalance?: boolean | null;
     preserveLocalDefault?: boolean;
   }): { added: string[]; removed: string[]; changed: string[]; wrote: boolean } {
     const result = { added: [] as string[], removed: [] as string[], changed: [] as string[], wrote: false };
@@ -1533,13 +1533,6 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     } else if (currentDefault && (isClaudePassAccountId(currentDefault) || !kept.some((entry) => entry.id === currentDefault))) {
       delete file.defaults.claude;
       dirty = true;
-    }
-    if (args.smartBalance != null) {
-      const current = { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings.claude ?? {}) };
-      if (current.smartBalance !== args.smartBalance) {
-        file.settings.claude = { ...current, smartBalance: args.smartBalance };
-        dirty = true;
-      }
     }
     if (!dirty) return result;
     writeFile(file);

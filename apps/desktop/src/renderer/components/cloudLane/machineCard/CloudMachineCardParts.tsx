@@ -397,6 +397,7 @@ export function DuskPill({
   os,
   borrowed = false,
   multi = false,
+  pulseWhenWaking,
   stateWord,
   power,
   alert,
@@ -411,6 +412,7 @@ export function DuskPill({
   borrowed?: boolean;
   /** True when two or more cloud pills sit side by side in the header. */
   multi?: boolean;
+  pulseWhenWaking?: boolean;
   stateWord: string;
   power: CloudLanePower | "warn";
   alert?: "warn" | "crit";
@@ -431,6 +433,7 @@ export function DuskPill({
       }}
       type="button"
       className="adecm-pill"
+      data-wake-pulse={(pulseWhenWaking && power === "waking") || undefined}
       data-power={power}
       data-alert={alert}
       data-size={size}

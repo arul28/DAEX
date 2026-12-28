@@ -460,32 +460,28 @@ export const isRoutineLeadMilestoneTurn = (args: {
   const analyzed = analyzeTurnUserMessages(args.history, args.turnId);
   if (analyzed.messages.length === 0) return false;
   if (analyzed.messages.some(({ event }) => isHumanChildMessage(event))) return false;
-  if (analyzed.messages.some(({ event }) => event.metadata?.prWatchWake && !isRoutinePrWatchWake(event.metadata.prWatchWake))) {
-    return false;
-  }
   const initialDelegationOnly = analyzed.isFirstTurn
     && analyzed.messages.length === 1
     && !analyzed.messages[0]!.steered
     && isParentDirectMessage(analyzed.messages[0]!.event);
-  const continuationWakeOnly = analyzed.messages.every(({ event }) => Boolean(
-    (event.metadata?.prWatchWake && isRoutinePrWatchWake(event.metadata.prWatchWake))
-    || event.metadata?.scheduledWake
-    || event.metadata?.hostContinuation,
-  ));
-  if (
-    (initialDelegationOnly || continuationWakeOnly)
-    && didTurnArmNewContinuation(args.continuationsAtStart, args.continuationsAtEnd)
-  ) {
-    return true;
-  }
-  const onlyRoutinePrWatch = analyzed.messages.every(
-    ({ event }) => Boolean(event.metadata?.prWatchWake && isRoutinePrWatchWake(event.metadata.prWatchWake)),
-  );
-  if (!onlyRoutinePrWatch) return false;
-  return analyzed.messages.every(
-    ({ event }) => Boolean(event.metadata?.prWatchWake && isSpecificPrWatchActive(event.metadata.prWatchWake, args.continuationsAtEnd.prWatches)),
+  return isRoutineLeadMilestoneProgress(
+    initialDelegationOnly, analyzed.messages.map(({ event }) => event.metadata),
+    args.continuationsAtStart, args.continuationsAtEnd,
   );
 };
+
+/** Shared after each host has ruled out human input and mixed turns. */
+export function isRoutineLeadMilestoneProgress(
+  initialDelegationOnly: boolean,
+  messages: readonly (AgentChatEventMetadata | null | undefined)[],
+  start: ReportContinuationSnapshot,
+  end: ReportContinuationSnapshot,
+): boolean {
+  if (messages.some((m) => m?.prWatchWake && !isRoutinePrWatchWake(m.prWatchWake))) return false;
+  const onlyWakes = messages.length > 0 && messages.every((m) => m?.prWatchWake || m?.scheduledWake || m?.hostContinuation);
+  if ((initialDelegationOnly || onlyWakes) && didTurnArmNewContinuation(start, end)) return true;
+  return onlyWakes && messages.every((m) => m?.prWatchWake && isSpecificPrWatchActive(m.prWatchWake, end.prWatches));
+}
 
 export const formatHumanChildMessageAnnotation = (count: number): string | null => {
   if (count <= 0) return null;

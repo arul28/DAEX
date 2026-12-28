@@ -1,3 +1,4 @@
+import type { AdeCardPayload } from "../../../shared/adeCard";
 import type {
   AgentChatApprovalDecision,
   AgentChatRespondToInputArgs,
@@ -177,5 +178,23 @@ export function createCliCardInputs(deps: CliCardInputsDeps) {
     }
   };
 
-  return { ask, list, respond, cancelAll, has: (sessionId: string) => bySession.has(sessionId.trim()) };
+  // Display cards have their own person-only actions. They must never
+  // accept a generic answer or send a key to the underlying terminal.
+  const display = (cards: AdeCardPayload[]): PendingInputRequest[] => cards
+    .filter((card) => card.state === "live")
+    .map((card) => ({
+      requestId: `cli-card:${card.cardId}`,
+      itemId: `cli-card:${card.cardId}`,
+      source: "ade",
+      kind: "structured_question",
+      title: card.title,
+      description: card.fallbackText,
+      blocking: false,
+      allowsFreeform: false,
+      canProceedWithoutAnswer: true,
+      questions: [],
+      providerMetadata: { cliCard: card },
+    }));
+
+  return { ask, list, display, respond, cancelAll, has: (sessionId: string) => bySession.has(sessionId.trim()) };
 }

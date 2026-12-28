@@ -31,11 +31,14 @@ import {
   ACP_PROVIDER_METADATA,
   type AcpProviderId,
 } from "../../../shared/acpProviderMetadata";
-import { claudeConfigHome, codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
+import { codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
+import { claudeApiKeyHelperConfigured } from "./claudeApiKeyHelper";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isLiveLockTimeout, pinnedToolForProvider, pinnedToolState } from "./pinnedProviderTools";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
+
+export { claudeApiKeyHelperConfigured };
 
 /**
  * Why a provider's runtime is not on this machine: the reason the CLI status
@@ -207,55 +210,6 @@ export async function savedSignInPresent(provider: "claude" | "codex", env: Node
   if (provider === "codex") return Boolean(await readCodexCredentials(codexConfigHome({ env }))) || await codexAuthFilePresent(env);
   if (CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(env[key]?.trim())) || await readClaudeCredentials()) return true;
   return process.platform === "darwin" && (await probeClaudeKeychainLogin()) === "present";
-}
-
-/** A settings file is a few kilobytes; anything far larger is not one to parse. */
-const CLAUDE_SETTINGS_MAX_BYTES = 1024 * 1024;
-
-/**
- * The Claude Code settings files that can set `apiKeyHelper`: the managed
- * file, the user's, and the project's shared and local ones. Chats load
- * user, project and local, and the managed file applies to every run.
- */
-function claudeSettingsFiles(env: NodeJS.ProcessEnv, projectRoot: string | null | undefined): string[] {
-  const managed = process.platform === "darwin"
-    ? ["/Library/Application Support/ClaudeCode/managed-settings.json"]
-    : process.platform === "win32"
-      ? [
-          path.join(env.ProgramFiles?.trim() || "C:\\Program Files", "ClaudeCode", "managed-settings.json"),
-          path.join(env.ProgramData?.trim() || "C:\\ProgramData", "ClaudeCode", "managed-settings.json"),
-        ]
-      : ["/etc/claude-code/managed-settings.json"];
-  const root = projectRoot?.trim();
-  return [
-    ...managed,
-    path.join(claudeConfigHome({ env }), "settings.json"),
-    ...(root ? [path.join(root, ".claude", "settings.json"), path.join(root, ".claude", "settings.local.json")] : []),
-  ];
-}
-
-/**
- * Whether a Claude Code settings file names an `apiKeyHelper`. Claude then
- * gets its key from that command, so no saved login is needed, but whether
- * the key works is known only when the command runs. This reads the files;
- * it never runs the command. Only the key's presence is kept.
- */
-export async function claudeApiKeyHelperConfigured(
-  env: NodeJS.ProcessEnv,
-  projectRoot: string | null | undefined,
-): Promise<boolean> {
-  for (const file of claudeSettingsFiles(env, projectRoot)) {
-    try {
-      const stat = await fs.promises.stat(file);
-      if (!stat.isFile() || stat.size === 0 || stat.size > CLAUDE_SETTINGS_MAX_BYTES) continue;
-      const parsed: unknown = JSON.parse(await fs.promises.readFile(file, "utf8"));
-      const helper = parsed && typeof parsed === "object" ? (parsed as { apiKeyHelper?: unknown }).apiKeyHelper : undefined;
-      if (typeof helper === "string" && helper.trim()) return true;
-    } catch {
-      // Missing, unreadable or not JSON: this file names no helper.
-    }
-  }
-  return false;
 }
 
 /** The sign-in word a tile shows, from what this read saw. Runtime health is applied after. */

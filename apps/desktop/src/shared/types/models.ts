@@ -24,6 +24,9 @@ export type ModelConfig = {
   provider?: ModelProvider;
   /** Canonical registry model id (for example: anthropic/claude-sonnet-5, openai/gpt-5.3-codex). */
   modelId: string;
+  /** The selected launch route. Only its id is stored, never its environment. */
+  presetId?: string;
+  credentialId?: string;
   thinkingLevel?: ThinkingLevel;
 };
 

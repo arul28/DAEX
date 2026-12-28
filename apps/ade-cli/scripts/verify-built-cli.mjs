@@ -301,8 +301,8 @@ async function assertPackagedResolutionCliHelp() {
  *
  * `assertPackagedResolutionCliHelp` only exercises module-scope requires on
  * `--help`; a lazy `await import("node-pty")` inside `captureClaudeCliUsage`
- * bypasses `NODE_PATH` and only fails when an expired Claude login triggers
- * the CLI fallback inside the packaged brain (observed in v1.2.139-beta.5).
+ * bypasses `NODE_PATH` and only fails when an older Claude Code build
+ * needs the CLI fallback inside the packaged brain.
  */
 async function assertPackagedResolutionClaudeUsageFallback({
   appDir,
@@ -315,7 +315,7 @@ async function assertPackagedResolutionClaudeUsageFallback({
 }) {
   const isoHome = path.join(tempRoot, "h");
   const daexHome = path.join(isoHome, ".daex");
-  const acctHome = path.join(daexHome, "provider-homes", "claude", "exp-acct");
+  const acctHome = path.join(daexHome, "provider-homes", "claude", "pty-acct");
   const isoProj = path.join(tempRoot, "p");
   await fs.mkdir(acctHome, { recursive: true });
   await fs.mkdir(isoProj, { recursive: true });
@@ -349,9 +349,9 @@ async function assertPackagedResolutionClaudeUsageFallback({
       version: 1,
       instances: [
         {
-          id: "exp-acct",
+          id: "pty-acct",
           provider: "claude",
-          label: "Expired Acct",
+          label: "PTY Account",
           configHome: acctHome,
           createdAt: "2026-12-01T00:00:00.000Z",
           account: { email: "verify.claude@example.com" },
@@ -365,21 +365,9 @@ async function assertPackagedResolutionClaudeUsageFallback({
     JSON.stringify({ oauthAccount: { emailAddress: "verify.claude@example.com" } }),
     "utf8",
   );
-  // Expired synthetic token forces `pollClaudeInstance` onto the CLI PTY fallback
-  // without ever touching the real Anthropic OAuth endpoint or any live account.
-  await fs.writeFile(
-    path.join(acctHome, ".credentials.json"),
-    JSON.stringify({
-      claudeAiOauth: {
-        accessToken: "synthetic-expired-token",
-        refreshToken: "synthetic-refresh-token",
-        expiresAt: 1_700_000_000_000,
-      },
-    }),
-    "utf8",
-  );
-
   const fakeScript = path.join(tempRoot, "fake-claude.cjs");
+  // The SDK uses pipes. Simulate a signed-out base login and a scoped login
+  // whose CLI understands initialize but lacks the get_usage control request.
   // Emit usage windows only after receiving `/usage` on stdin so the verifier
   // proves the full PTY write -> read round-trip instead of an eager exit.
   // It draws a prompt first, as Claude Code's TUI does: the probe types
@@ -388,9 +376,28 @@ async function assertPackagedResolutionClaudeUsageFallback({
   await fs.writeFile(
     fakeScript,
     [
+      "const timer = setTimeout(() => process.exit(1), 10000);",
+      "if (!process.stdin.isTTY) {",
+      "  const scoped = Boolean(process.env.CLAUDE_CONFIG_DIR);",
+      '  const lines = require("node:readline").createInterface({ input: process.stdin });',
+      '  lines.on("line", (line) => {',
+      "    const { type, request_id, request } = JSON.parse(line);",
+      '    if (type !== "control_request") return;',
+      '    const response = { subtype: "success", request_id };',
+      '    if (request.subtype === "initialize") {',
+      '      response.response = { account: scoped ? { email: "verify.claude@example.com" } : { tokenSource: "none" } };',
+      '    } else if (request.subtype === "get_usage" && scoped) {',
+      '      response.subtype = "error";',
+      '      response.error = "Unknown control request: get_usage";',
+      '    } else if (request.subtype === "get_usage") {',
+      "      response.response = { rate_limits_available: false, rate_limits: null };",
+      "    }",
+      '    console.log(JSON.stringify({ type: "control_response", response }));',
+      "  });",
+      "  return;",
+      "}",
       'let buf = "";',
       "let responded = false;",
-      "const timer = setTimeout(() => process.exit(1), 10000);",
       "process.stdout.write('Claude Code\\r\\n> ');",
       'process.stdin.setEncoding("utf8");',
       "process.stdin.resume();",
@@ -511,7 +518,7 @@ async function assertPackagedResolutionClaudeUsageFallback({
       { cwd: isoProj, env: cleanEnv, timeout: 25_000, windowsHide: true },
     );
     const parsed = JSON.parse(stdout);
-    const claudeWindows = (parsed.windows ?? []).filter((w) => w.provider === "claude");
+    const claudeWindows = (parsed.windows ?? []).filter((w) => w.provider === "claude" && w.accountId === "claude:pty-acct");
     const fiveHour = claudeWindows.find((w) => w.windowType === "five_hour");
     const weekly = claudeWindows.find((w) => w.windowType === "weekly");
     if (!fiveHour || !weekly || fiveHour.percentUsed !== 14 || weekly.percentUsed !== 28 || parsed.providerStatus?.claude?.state !== "ok") {
@@ -525,6 +532,7 @@ async function assertPackagedResolutionClaudeUsageFallback({
           }),
       );
     }
+    console.log("[ade-cli:build] verified packaged Claude /usage PTY fallback (14% session, 28% weekly)");
   } catch (error) {
     probeError = error;
     throw error;

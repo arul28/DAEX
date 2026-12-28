@@ -48,13 +48,11 @@ import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachin
 import { checkProviderSignIn } from "../../../../lib/providerSignInCheck";
 import { providerActionMessage } from "../providerErrorMessage";
 import { CompactionSettings } from "../CompactionSettings";
-import { AdeCloudPassLink, LocalPassLine, passAccountLine, passAccountTitle, useComputerPassRows } from "../cloud/passAccounts";
-import { claudePassKeyOfAccountId, isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
+import { isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
 import { BRAND } from "../../../../../shared/brand";
 import { AccountPlaces, AccountRows, AskComputersButton, choosesComputers, type AccountsWhere } from "../computers/AccountPlaces";
 import { AddAccountMenu } from "../computers/ComputerMenus";
 import { picksComputers } from "../computers/AccountComputersMenu";
-import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
 import { pageRemoveLoginTarget, removeLoginTargets, removeOwnLoginFlow, type RemoveLoginTarget } from "../computers/removeOwnLogin";
 import { accountOfInstance, countedAccounts, linkedAccountTarget, ownComputersOf, signsInOnEach, type AccountCardRef, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
@@ -136,8 +134,13 @@ export function ProviderAccountsPanel({
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const place = useProvidersPlace();
-  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } =
+  const { instances: reported, settings, loading, bridgeMissing, error, reload, saveSettings, announce } =
     useProviderInstances(provider);
+  // Older computers can still report retired pass accounts.
+  const instances = useMemo(
+    () => provider === "claude" ? reported.filter((entry) => !isClaudePassAccountId(entry.id)) : reported,
+    [provider, reported],
+  );
   // The usage numbers come from the same machine as the accounts.
   const { snapshot } = useUsageSnapshot({ pin });
   /** The computers an account can be put on, when there is more than one. */
@@ -183,17 +186,6 @@ export function ProviderAccountsPanel({
   const loginCount = countProviderLogins(instances);
   const shown = routingSwitchesShown(provider, instances, settings, snapshot);
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
-  // A cloud computer holds each Claude pass as an account, and so does one of the person's own computers that
-  // chose to use a pass; their state comes from its own status, read only then.
-  const hasPassAccounts = provider === "claude" && instances.some((instance) => isClaudePassAccountId(instance.id));
-  const { rows: passRows, cloudComputer } = useComputerPassRows(hasPassAccounts, pin);
-  // The computers list only ever names the person's own computers as the page's.
-  const passMode: "local" | "cloud" | "loading" = where != null || cloudComputer === false
-    ? "local"
-    : cloudComputer === true
-      ? "cloud"
-      : "loading";
-
   /** A checked computer signs in right here when the login can't be copied to it. */
   const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
     const read = where?.signIns.reads.get(computer.id);
@@ -462,55 +454,6 @@ export function ProviderAccountsPanel({
   /** Usage is kept per email, so two accounts with one email have none to show apart. */
   const usageEmail = (title: string) => (title.includes("@") && titles.filter((entry) => entry === title).length === 1 ? title : null);
 
-  /** Stops the pass on the page's computer only: the pass stays in the account and on DAEX Cloud. */
-  const stopPassHere = (instance: ProviderInstance, passKey: string) => {
-    const bridge = window.ade?.providerLogins;
-    if (!bridge?.setOnComputer) return;
-    const there = isThisMachine ? "this computer" : machineName;
-    const who = accountPhrase(instance, true);
-    void confirmStopClaudePass({ who, where: there, isThisComputer: isThisMachine }).then((ok) => {
-      if (!ok) return;
-      void run(async () => {
-        const done = await answerChange(
-          {
-            title: `Stop using Claude pass on ${there}?`,
-            providerLabel,
-            where: there,
-            Who: who,
-            inUseConfirmLabel: STOP_CLAUDE_PASS_IN_USE_LABEL,
-          },
-          (more) => bridge.setOnComputer({ provider: "claude", key: passKey, on: false, machineKey: null, ...more }, pin),
-        );
-        if (done?.result === "failed" || done?.result === "in_use" || done?.result === "other_account") throw new Error(done.message);
-        where?.refresh();
-      });
-    });
-  };
-
-  /** A pass account's card: DAEX Cloud's on a cloud computer, the person's choice on their own one. */
-  const passCard = (instance: ProviderInstance) => {
-    const passKey = claudePassKeyOfAccountId(instance.id);
-    if (!passKey) return null;
-    const row = passRows.get(passKey);
-    const state = passAccountLine(row, nowMs);
-    if (passMode === "cloud") return { title: passAccountTitle(row, nowMs), line: <AdeCloudPassLink state={state} /> };
-    if (passMode === "loading") {
-      return {
-        title: passAccountTitle(row, nowMs),
-        line: <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>{state.text}</span>,
-      };
-    }
-    const email = instance.account?.email?.trim() || (row && !row.unreadable ? row.email : null);
-    const passPlace: "here" | "there" = isThisMachine ? "here" : "there";
-    // A real sign-in for the same account; the pass steps aside once it works.
-    const onSignInHere = () => openSheet({ existing: null, ...(email ? { email } : {}) });
-    return {
-      title: passAccountTitle(row, nowMs),
-      line: <LocalPassLine state={state} place={passPlace} onSignInHere={onSignInHere} />,
-      local: { place: passPlace, onSignInHere, onStopHere: () => stopPassHere(instance, passKey) },
-    };
-  };
-
   const runRemoveLogin = (email: string, targets: RemoveLoginTarget[]) => void removeOwnLoginFlow({
     provider,
     email,
@@ -683,7 +626,6 @@ export function ProviderAccountsPanel({
                 places={state.kind !== "copy" && whereOf.has(instance.id)
                   ? <AccountPlaces provider={provider} account={providerAccountName(instance)} places={whereOf.get(instance.id)!.places} choose={chooseFor(whereOf.get(instance.id)!)} />
                   : null}
-                pass={passCard(instance)}
               />
             );
           })}

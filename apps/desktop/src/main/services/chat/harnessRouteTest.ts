@@ -30,6 +30,7 @@ import {
   type RouteProtocol,
 } from "../../../shared/harnessRoutes";
 import {
+  CLAUDE_NATIVE_ONLY,
   isHarnessPresetAccountProvider,
   isHarnessPresetBody,
   isHarnessPresetSubscriptionProvider,
@@ -94,6 +95,9 @@ async function testLentLogin(args: {
   }
   if (decided.kind === "impossible") {
     return { ok: false, protocol: null, latencyMs: null, route: null, error: decided.reason };
+  }
+  if (!isHarnessPresetSubscriptionProvider(args.source.provider)) {
+    return { ok: false, protocol: null, latencyMs: null, route: null, error: CLAUDE_NATIVE_ONLY };
   }
   const instanceId = args.source.kind === "account" ? args.source.instanceId : null;
   const read = defaultReadProxyConnection(args.adeHome);

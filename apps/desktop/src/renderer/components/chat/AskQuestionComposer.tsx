@@ -30,6 +30,7 @@ import {
 import { areActions, ToolMark, useOptionGlyph } from "./questionOptionGlyph";
 import { OptionPictureView } from "./questionOptionPicture";
 import { QuestionPictureDialog } from "./QuestionPictureDialog";
+import { navigateToSpawnedChat } from "./spawnNavigation";
 import { agentCardColors, PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
 import "./askQuestionCard.css";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
@@ -313,7 +314,33 @@ const ANSWER_FIELD = ".ade-pq-field :is(textarea, input, [contenteditable='true'
 /** Where a number already means something else. */
 const KEEPS_ITS_NUMBERS = "input, textarea, select, [contenteditable='true'], [role='menu'], [role='listbox'], [role='grid'], [role='application'], .xterm, iframe";
 
-export function AskQuestionComposer({
+export function OpenChildSessionCard({ child, reason }: {
+  child: NonNullable<PendingInputRequest["subagent"]>;
+  reason: string;
+}) {
+  return (
+    <div className="ade-pc flex flex-wrap items-center gap-3 px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-semibold" title={child.name}>{child.name}</div>
+        <div className="break-words text-[color:var(--pc-dim)]">{reason}</div>
+      </div>
+      <button type="button" className="ade-pc-btn shrink-0" data-kind="primary" onClick={() => navigateToSpawnedChat(child.key)}>
+        Open session
+      </button>
+    </div>
+  );
+}
+
+export function AskQuestionComposer(props: Parameters<typeof EditableQuestionComposer>[0]) {
+  const { request } = props;
+  const childId = request.providerMetadata?.cliWaitSessionId;
+  if (typeof childId === "string" && request.subagent?.key === childId) {
+    return <OpenChildSessionCard child={request.subagent} reason={request.title || request.description || "Needs you"} />;
+  }
+  return <EditableQuestionComposer {...props} />;
+}
+
+function EditableQuestionComposer({
   chatId,
   request,
   responding = false,

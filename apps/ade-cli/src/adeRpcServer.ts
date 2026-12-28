@@ -1,5 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
+import { assertCliModelAllowed } from "../../desktop/src/shared/adeFreeModels";
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import { resolveCodeHostKindForCwd } from "../../desktop/src/main/services/ai/tools/systemPrompt";
 import {
   attachVerifiedRemoteTerminalWatcher,
   readVerifiedRemoteTerminalWatcher,
@@ -2104,7 +2106,7 @@ async function scenePreviewData(runtime: AdeRuntime, source: string): Promise<Sc
   const payload: SceneDataPayload = { at: new Date().toISOString() };
   try {
     if (wanted.has("lanes")) payload.lanes = projectSceneLanes(await runtime.laneService.list({ includeStatus: true }));
-    if (wanted.has("sessions")) payload.sessions = projectSceneSessions(await Promise.resolve(runtime.sessionService.list({ limit: SCENE_DATA_MAX_SESSIONS })));
+    if (wanted.has("sessions")) payload.sessions = projectSceneSessions((await Promise.resolve(runtime.sessionService.list({ limit: SCENE_DATA_MAX_SESSIONS }))).filter((row) => !row.authOnly));
     if (wanted.has("prs")) payload.prs = projectScenePrs(runtime.prService?.listAll() ?? []);
   } catch {
     // A preview without data still checks the layout; the empty state shows.
@@ -4632,7 +4634,22 @@ function authorizedPtyLaneIds(runtime: AdeRuntime, session: SessionState): Set<s
   return laneIds;
 }
 
+/** Private login PTYs are outside every agent scope, including CTO callers. */
+function rejectAuthOnlyTerminal(runtime: AdeRuntime, session: SessionState, method: string, input: unknown): void {
+  const args = isRecord(input) ? input : { sessionId: input };
+  if (args.authOnly) ptyAccessDenied(method, session);
+  for (const raw of [args.sessionId, args.terminalId, args.ptyId, args.chatSessionId]) {
+    const id = asOptionalTrimmedString(raw);
+    if (!id) continue;
+    if (runtime.ptyService?.isAuthOnlyTerminal?.(id) || getPtySessionForAuthorization(runtime, id)?.authOnly
+      || ((raw === args.ptyId || raw === args.terminalId) && !runtime.ptyService?.isAuthOnlyTerminal && findPtySessionByPtyId(runtime, id)?.authOnly)) {
+      ptyAccessDenied(method, session);
+    }
+  }
+}
+
 function isPtySessionAuthorized(runtime: AdeRuntime, session: SessionState, target: TerminalSessionSummary): boolean {
+  if (target.authOnly) return false;
   if (callerHasRoleAtLeast(session.identity.role, "cto")) return true;
   const targetSessionId = asOptionalTrimmedString(target.id);
   const targetLaneId = asOptionalTrimmedString(target.laneId);
@@ -4708,7 +4725,7 @@ function listAuthorizedPtySessions(
   ptyArgs: Record<string, unknown>,
 ): TerminalSessionSummary[] {
   if (callerHasRoleAtLeast(session.identity.role, "cto")) {
-    return runtime.ptyService.list(ptyArgs as Parameters<typeof runtime.ptyService.list>[0]);
+    return runtime.ptyService.list(ptyArgs as Parameters<typeof runtime.ptyService.list>[0]).filter((row) => !row.authOnly);
   }
 
   const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
@@ -8386,6 +8403,10 @@ async function runTool(args: {
     }
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
+    if (domain === "terminal" || domain === "pty" || domain === "session" || (domain === "chat" && action === "typeIntoCli")) {
+      const input = firstDispatchedAdeActionArg({ argsList, hasScalarArg, scalarArg: toolArgs.arg, objectArgs: rawObjectArgs });
+      rejectAuthOnlyTerminal(runtime, session, `run_ade_action:${domain}.${action}`, input);
+    }
     // `localCaller` (may name an Apple folder outside its lane) is set only by
     // the agent scoping below (`withAppleAgentCaller`), never by any caller:
     // not a person's client, not an outside AI app at the cto role.
@@ -9722,6 +9743,10 @@ async function runTool(args: {
     }
     // Any model-driven caller, whatever its role (a CTO, a run, an outside AI
     // app on ADE MCP), reads the screen as text; a person's client keeps the grid.
+    if (domain === "terminal" || domain === "pty" || domain === "session" || (domain === "chat" && action === "listCliChildSessions")) {
+      if (Array.isArray(result)) result = result.filter((row) => !isRecord(row) || !row.authOnly);
+      else if (isRecord(result) && result.authOnly) ptyAccessDenied(action, session);
+    }
     if (domain === "terminal" && action === "preview" && activityCaller(session) === "agent") result = agentTerminalPreview(result);
     if (domain === "pty" && (action === "resumeSession" || action === "sendToSession") && isRecord(result) && result.resumed === true) {
       const sessionId = typeof result.sessionId === "string"
@@ -9939,6 +9964,7 @@ async function runTool(args: {
     const rows = clampInteger(toolArgs.rows, DEFAULT_PTY_ROWS, 4, 200);
     const initialInput = asOptionalTrimmedString(toolArgs.initialInput)?.slice(0, 20_000) ?? null;
     const model = asOptionalTrimmedString(toolArgs.model) ?? asOptionalTrimmedString(toolArgs.modelId);
+    assertCliModelAllowed(model, asOptionalTrimmedString(toolArgs.modelId));
     if (!mayUseUserOnlyActions(session)) {
       assertCliLaunchModelNamed(model, provider);
       assertFullModelName(model, provider);
@@ -9986,6 +10012,7 @@ async function runTool(args: {
         : null;
       await prepareHarnessLaunch({ provider, presetId, credentialId });
       const trackedPreset = resolveTrackedCliPreset(provider, { presetId, credentialId });
+      assertCliModelAllowed(trackedPreset?.model);
       const launchPreset = trackedPreset?.preset;
       if (trackedPreset?.gateReason) {
         runtime.logger?.info?.("start_cli_session.preset_gated", {
@@ -10062,6 +10089,7 @@ async function runTool(args: {
             }
             : {}),
           machineGuidance: cloudMacCliGuidance(),
+          codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
         });
       })();
       const toolType = LAUNCH_PROFILE_TOOL_TYPE[provider];
@@ -10084,6 +10112,10 @@ async function runTool(args: {
             ...(spawnKind ? { spawnKind } : {}),
           }
         : null;
+      const groupParent = orchestrationParentSessionId || launchedBySessionId;
+      const plan = groupParent && isCliProvider(provider) && toolArgs.tracked !== false
+        ? runtime.agentChatService?.planAutoWorkGroupForParent?.(groupParent, { allowCreateForCrossLane: true, childLaneId: laneId })
+        : null;
       created = await ptyService.create({
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
@@ -10098,11 +10130,17 @@ async function runTool(args: {
         ...(asOptionalTrimmedString(toolArgs.cwd) ? { cwd: asOptionalTrimmedString(toolArgs.cwd)! } : {}),
         ...(requestedChatSessionId ? { chatSessionId: requestedChatSessionId } : {}),
         ...launchFields,
+        ...(plan ? { env: { ...launchFields.env, ADE_WORK_GROUP_ID: plan.group.id, ADE_WORK_GROUP_NAME: plan.group.name } } : {}),
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
       accountCommitted = true;
       cliSpawnReservation?.commit();
+      if (plan && groupParent) {
+        const group = runtime.sessionService.get(groupParent)?.workGroup ?? plan.group;
+        if (plan.createdForParent && group === plan.group) runtime.sessionService.setWorkGroup(groupParent, group);
+        runtime.sessionService.setWorkGroup(created.sessionId, group);
+      }
     } finally {
       if (!accountCommitted) accountReservation?.release();
       cliSpawnReservation?.release();
@@ -10138,7 +10176,7 @@ async function runTool(args: {
 
     // A parented agent CLI is a PTY session, not a chat, so the chat create
     // path never tells the parent. Land the same spawn chip + subagent card a
-    // chat child gets; the child's PTY exit closes that card later. After the
+    // chat child gets; the child's turn or exit closes that card. After the
     // title/goal patch above, so the card is named like the sidebar row.
     if (isCliProvider(provider) && orchestrationParentSessionId) {
       try {
@@ -10162,7 +10200,7 @@ async function runTool(args: {
       droidPermissionMode: droidPermissionMode ?? null,
       musePermissionMode: musePermissionMode ?? null,
       ...(provider === "devin" ? { devinPermissionMode: devinPermissionMode ?? null } : {}),
-      model: provider === "claude" ? model ?? null : null,
+      model: enrichedSession?.resumeMetadata?.launch?.model ?? model ?? null,
       ptyId: created.ptyId,
       sessionId: created.sessionId,
       startupCommand: launchFields.startupCommand ?? null,
@@ -10175,6 +10213,7 @@ async function runTool(args: {
   if (name === "send_to_session") {
     const sessionId = assertNonEmptyString(toolArgs.sessionId, "sessionId");
     const text = assertNonEmptyString(toolArgs.text, "text");
+    rejectAuthOnlyTerminal(runtime, session, name, toolArgs);
     const result = await runtime.ptyService.sendToSession({
       sessionId,
       text,
@@ -12534,6 +12573,7 @@ export function createAdeRpcRequestHandler(args: {
       if (isCtoOnlyAdeAction("pty", ptyAction) && !callerHasRoleAtLeast(session.identity.role, "cto")) {
         throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported PTY method: ${method}`);
       }
+      rejectAuthOnlyTerminal(runtime, session, method, ptyArgs);
       if (method === "pty.create") {
         ensurePtyCreateAuthorized(runtime, session, method, ptyArgs);
         const result = await runtime.ptyService.create(ptyArgs as Parameters<typeof runtime.ptyService.create>[0]);

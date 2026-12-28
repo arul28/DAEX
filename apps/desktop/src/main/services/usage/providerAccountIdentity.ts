@@ -236,11 +236,6 @@ export function claudeAccountCandidatePaths(home: string = os.homedir(), configH
     : [path.join(home, ".claude.json"), path.join(home, ".claude", ".claude.json")];
 }
 
-export function claudeCredentialPath(home: string = os.homedir(), configHome?: string): string {
-  const configDir = configHome?.trim() || process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude");
-  return path.join(configDir, ".credentials.json");
-}
-
 /** Claude's signed-in account, from the CLI's own config. */
 export async function readClaudeAccount(
   home: string = os.homedir(),
@@ -260,23 +255,11 @@ export async function readClaudeAccount(
     if (email || plan) {
       return {
         ...(email ? { email } : {}),
-        ...(plan ? { plan } : { ...(await claudeCredentialPlan(home, configHome)) }),
+        ...(plan ? { plan } : {}),
       };
     }
   }
-  return { ...(await claudeCredentialPlan(home, configHome)) };
-}
-
-/**
- * The tier recorded next to the OAuth credentials, used when the CLI config has
- * no account block. Only `subscriptionType`/`rateLimitTier` are read — the
- * tokens in that file are never touched.
- */
-async function claudeCredentialPlan(home: string, configHome?: string): Promise<ProviderAccountIdentity> {
-  const parsed = await readJsonFile(claudeCredentialPath(home, configHome));
-  const oauth = parsed && isRecord(parsed.claudeAiOauth) ? parsed.claudeAiOauth : null;
-  const plan = formatClaudePlan(oauth?.subscriptionType ?? oauth?.rateLimitTier);
-  return plan ? { plan } : {};
+  return {};
 }
 
 /**
@@ -343,7 +326,7 @@ export async function resolveProviderAccounts(
     {
       provider: "claude",
       read: readClaudeAccount,
-      sources: [...claudeAccountCandidatePaths(), claudeCredentialPath()],
+      sources: claudeAccountCandidatePaths(),
     },
     { provider: "codex", read: readCodexAccount, sources: [codexAuthPath()] },
   ];

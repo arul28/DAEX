@@ -432,6 +432,7 @@ struct HubInlineComposer: View {
         currentReasoningEffort: reasoningEffort,
         currentCodexFastMode: codexFastMode,
         cursorAvailabilityMode: sessionMode == .cli ? .cli : .chat,
+        onSwitchToChat: { pickStart(.chat) },
         lanes: lanesForPickedProject.map { $0.asLaneSummary() },
         // The Hub can have no open project: the models come from the picked one.
         catalogProject: pickedMachineKey == nil
@@ -623,6 +624,14 @@ struct HubInlineComposer: View {
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
       guard mode == .cli else { return }
+      if workIsAdeFreeModel(modelId) {
+        useCloudModel(provider: provider, modelId: "")
+        if pickedAccountCloud {
+          pickCloudModelIfNeeded()
+        } else if let pick = workDefaultModelIdForAvailabilityMode(preferredProvider: provider, mode: .cli) {
+          useCloudModel(provider: pick.provider, modelId: pick.modelId)
+        }
+      }
       launchIssues.removeAll { $0.githubRef != nil }
     }
     // A start that failed, here or in the layout before this one: its message
@@ -1062,16 +1071,18 @@ struct HubInlineComposer: View {
     WorkStartChoice(mode: sessionMode, isLead: picksLead && leadStartAvailable)
   }
 
+  private func pickStart(_ choice: WorkStartChoice) {
+    sessionMode = choice.mode
+    picksLead = choice == .lead
+    if choice != .lead { WorkNewSessionModePreferences.save(choice.mode, projectId: pickedProjectId) }
+  }
+
   private var startModeMenu: WorkStartModeMenu {
     WorkStartModeMenu(
       mode: startChoice,
       leadAvailable: leadStartAvailable,
       disabled: isSending,
-      onSelect: { choice in
-        sessionMode = choice.mode
-        picksLead = choice == .lead
-        if choice != .lead { WorkNewSessionModePreferences.save(choice.mode, projectId: pickedProjectId) }
-      },
+      onSelect: pickStart,
       shell: .init(
         blocked: pickedAccountCloud ? "Pick a computer first" : isAutoCreateLane || selectedLaneId.isEmpty ? "Pick a lane first" : nil,
         action: { startShellOnPickedComputer() }
@@ -1888,7 +1899,7 @@ struct HubInlineComposer: View {
     }
     guard pickedAccountCloud, !busy,
           cloudLaunches.catalog?.providers.first(where: { $0.provider == provider })?.models.contains(where: { $0.id == modelId }) != true,
-          let pick = cloudLaunches.defaultModel()
+          let pick = cloudLaunches.defaultModel(cli: sessionMode == .cli)
     else { return }
     useCloudModel(provider: pick.provider, modelId: pick.modelId)
   }

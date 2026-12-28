@@ -6298,7 +6298,7 @@ async function resolveChatHolding(
   here: CloudCardChatTarget | null,
   logger?: AccountDomainRuntime["logger"],
 ): Promise<CloudCardChatTarget | null> {
-  if (here && here.chat.permissionLevelOf?.(chatSessionId) != null) return here;
+  if (here && (here.chat.permissionLevelOf?.(chatSessionId) != null || here.chat.isTrackedAgentCliSession?.(chatSessionId))) return here;
   if (!cloudCardChatLocator) return here;
   try {
     return normalizeChatTarget(await cloudCardChatLocator(chatSessionId)) ?? here;
@@ -6381,7 +6381,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
         const fallbackName = !explicitBotId && projectDirName ? `${projectDirName} CTO` : null;
         return { kind: "scout", id: canonicalId, label: bot?.name?.trim() || fallbackName };
       }
-      return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || null };
+      return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || holder.sessions?.get(chatSessionId)?.title?.trim() || null };
     },
     isAutomationRun: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
@@ -6395,7 +6395,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
-      return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
+      return Boolean(holder.chat.getSessionOrchestrationParentId?.(chatSessionId) || (await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
     },
     planWorkGroup: async (chatSessionId, { originUrl }) => {
       const holder = await chatHolding(chatSessionId);
@@ -7160,6 +7160,14 @@ function buildUsageDomainService(runtime: AdeRuntime): OpaqueService | null {
   // off and says why in the log, and the limits still come back.
   const chatAccount = async (chatSessionId: string): Promise<{ provider: string; instanceId: string } | null> => {
     try {
+      const row = runtime.sessionService?.get(chatSessionId);
+      if (row?.tracked && isTrackedAgentCliToolType(row.toolType)) {
+        const meta = row.resumeMetadata;
+        if (meta?.presetId || meta?.launch?.presetId || meta?.launch?.routeHomeId || meta?.credentialId || meta?.launch?.credentialId) return null;
+        const provider = meta?.provider ?? row.toolType.replace(/-orchestrated$/, "");
+        const instanceId = resolveChatInstanceId(provider, meta?.launch?.instanceId ?? meta?.instanceId);
+        return instanceId ? { provider, instanceId } : null;
+      }
       const summary = await runtime.agentChatService?.getSessionSummary(chatSessionId);
       const instanceId = summary ? resolveChatInstanceId(summary.provider, summary.instanceId) : null;
       return summary && instanceId ? { provider: summary.provider, instanceId } : null;

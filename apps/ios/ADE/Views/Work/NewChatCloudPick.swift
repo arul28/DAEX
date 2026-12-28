@@ -57,9 +57,7 @@ struct NewChatCloudPick {
     }
     if !isCloud {
       sendRefusal = nil
-    } else if cli {
-      sendRefusal = "On \(Brand.cloudName), start a CLI from the desktop app."
-    } else if let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
+    } else if !cli, let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
       sendRefusal = cloudDesktopSignInSentence(label: entry.label)
     } else {
       sendRefusal = nil

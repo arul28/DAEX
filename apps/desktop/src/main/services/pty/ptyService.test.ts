@@ -7,7 +7,9 @@ import type { IPty } from "node-pty";
 import type * as TerminalSessionSignals from "../../utils/terminalSessionSignals";
 import { canonicalSessionState } from "../../../shared/sessionCanonicalState";
 import { parseCommandLine } from "../../../shared/shell";
-import { isPtySendPreDeliveryError } from "../../../shared/types";
+import { createAgentCliTyping } from "../chat/agentCliTyping";
+import { createAgentCliWakes } from "../chat/agentCliWakes";
+import { isPtySendPreDeliveryError, isTrackedAgentCliToolType } from "../../../shared/types";
 import { expectNoJargon } from "../../../test/jargonGuard";
 import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { buildCliStatusRequest, cliStatusScreenTextFromOutputTail } from "./cliStatusInspector";
@@ -783,6 +785,37 @@ function codexUserMessageRecord(text: string): unknown {
     type: "response_item",
     payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
   };
+}
+
+function createEndedCodexSession(
+  sessionService: ReturnType<typeof createHarness>["sessionService"],
+  sessionId: string,
+  targetId: string,
+  permissionMode: "default" | "plan",
+): void {
+  sessionService.create({
+    sessionId,
+    laneId: "lane-1",
+    ptyId: null,
+    tracked: true,
+    title: "Codex CLI",
+    startedAt: "2026-04-09T12:00:00.000Z",
+    transcriptPath: `/tmp/transcripts/${sessionId}.log`,
+    toolType: "codex",
+    resumeCommand: `codex resume ${targetId}`,
+    resumeMetadata: {
+      provider: "codex",
+      targetKind: "thread",
+      targetId,
+      launch: { permissionMode },
+    },
+  });
+  sessionService.end({
+    sessionId,
+    endedAt: "2026-04-09T12:30:00.000Z",
+    exitCode: 0,
+    status: "completed",
+  });
 }
 
 function createDetachedResumableSession(
@@ -5397,22 +5430,16 @@ describe("ptyService", () => {
     ] as const)("sendToSession writes to a live %s PTY without spawning another runtime", async (toolType, endKey, typed) => {
       const { service, mockPty, loadPty } = createHarness();
       const created = await service.create({
-        sessionId: "session-live-send",
-        allowNewSessionId: true,
-        laneId: "lane-1",
+        sessionId: "session-live-send", allowNewSessionId: true, laneId: "lane-1", tracked: true,
         title: `${toolType} CLI`,
-        cols: 80,
-        rows: 24,
-        toolType,
-        startupCommand: toolType,
+        cols: 80, rows: 24, toolType, startupCommand: toolType,
       });
       (mockPty.write as unknown as { mockClear(): void }).mockClear();
       loadPty.mockClear();
 
-      const result = await service.sendToSession({
-        sessionId: created.sessionId,
-        text: "keep going",
-      });
+      const submitted: string[] = [];
+      service.onTrackedCliPersonSubmit((id) => submitted.push(id));
+      const result = await service.sendToSession({ sessionId: created.sessionId, text: "keep going" });
 
       expect(result).toEqual(expect.objectContaining({
         sessionId: "session-live-send",
@@ -5425,6 +5452,12 @@ describe("ptyService", () => {
       expect(mockPty.write).toHaveBeenNthCalledWith(3, typed);
       expect(mockPty.write).toHaveBeenNthCalledWith(4, "\r");
       expect(loadPty).not.toHaveBeenCalled();
+      expect(submitted).toEqual([]);
+      service.write({ ptyId: created.ptyId, data: "draft" });
+      expect(submitted).toEqual([]);
+      service.write({ ptyId: created.ptyId, data: "\r" });
+      service.writeBySessionId(created.sessionId, "web\r");
+      expect(submitted).toEqual([created.sessionId, created.sessionId]);
     });
 
     it("accepts scheduled CLI turns only at a visible provider composer boundary", async () => {
@@ -5689,35 +5722,61 @@ describe("ptyService", () => {
       }
     });
 
+    it.each(["claude", "codex"])("delivers a queued Cloud message once through the saved %s CLI after a cold restart", async (provider) => {
+      const { service, sessionService, loadPty, logger } = createHarness();
+      const sessionId = "cloud-queued-cli";
+      if (provider === "claude") createDetachedResumableSession(sessionService, { sessionId });
+      else createEndedCodexSession(sessionService, sessionId, "thread-queued", "default");
+      const common = {
+        sessionService,
+        ptyService: service,
+        isDisposed: () => false,
+        isTrackedAgentCliSession: (id: string) => {
+          const row = sessionService.get(id);
+          return Boolean(row?.tracked && isTrackedAgentCliToolType(row.toolType));
+        },
+      };
+      const notifyParentOfCliChildSpawn = vi.fn();
+      const wakes = createAgentCliWakes({
+        ...common, logger, notifyParentOfCliChildSpawn,
+        messageSession: async () => { throw new Error("Unexpected chat send"); },
+      });
+      const arm = vi.fn();
+      const { typeIntoAgentCliWhenFree } = createAgentCliTyping({
+        ...common,
+        getChatWaits: () => ({ arm, list: async () => [], hasCliTextsInFlight: () => false }) as never,
+        expandMentions: async ({ text }) => ({ text }),
+        deliverWakeToSession: wakes.deliverWakeToSession,
+        agentCliTypingDeferred: wakes.agentCliTypingDeferred,
+      });
+      const message = { sessionId, text: "check the upload", holdUntilFree: true, clientMessageId: "queued-1" };
+      expect(service.hasLivePty(sessionId)).toBe(false);
+      // Ordinary input cannot restart a closed terminal. The Cloud queue can.
+      expect(await typeIntoAgentCliWhenFree(message)).toEqual({ outcome: "ended" });
+      expect(loadPty).not.toHaveBeenCalled();
+      const deliver = () => typeIntoAgentCliWhenFree(message, { resumeIfEnded: true });
+      expect((await Promise.all([deliver(), deliver()])).map((result) => result.outcome)).toEqual(["delivered", "delivered"]);
+      expect(service.hasLivePty(sessionId)).toBe(true);
+      const spawn = loadPty.mock.results[0]!.value.spawn;
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const command = spawn.mock.calls[0][1].join(" ");
+      expect(command).toContain(provider === "claude" ? "--resume claude-session-123" : "resume thread-queued");
+      expect(command).toContain(message.text);
+      const late = { ...message, text: "also lint", clientMessageId: "queued-2" };
+      expect(await typeIntoAgentCliWhenFree(late, { resumeIfEnded: true })).toEqual({ outcome: "held" });
+      expect(arm).toHaveBeenCalledWith(expect.objectContaining({ text: late.text, sendToSessionId: sessionId }));
+      expect(wakes.agentCliTypingDeferred(sessionId)).toBe(true);
+      expect(notifyParentOfCliChildSpawn).toHaveBeenCalledWith(sessionId, { resumed: true });
+    });
+
     it("sendToSession resumes an ended tracked CLI session with the message in the launch command", async () => {
       const { service, sessionService, mockPty, loadPty } = createHarness();
-      sessionService.create({
-        sessionId: "session-ended-send",
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: "Codex CLI",
-        startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-ended-send.log",
-        toolType: "codex",
-        resumeCommand: "codex resume thread-ended",
-        resumeMetadata: {
-          provider: "codex",
-          targetKind: "thread",
-          targetId: "thread-ended",
-          launch: { permissionMode: "plan" },
-        },
-      });
-      sessionService.end({
-        sessionId: "session-ended-send",
-        endedAt: "2026-04-09T12:30:00.000Z",
-        exitCode: 0,
-        status: "completed",
-      });
+      createEndedCodexSession(sessionService, "session-ended-send", "thread-ended", "plan");
       sessionService.settleSession("session-ended-send", {
         settledAt: "2026-04-09T12:31:00.000Z",
       });
 
+      const wake = { scheduledWake: { scheduleId: "job", kind: "wakeup" as const, firedAt: new Date().toISOString() } };
       const pending = service.sendToSession({
         sessionId: "session-ended-send",
         text: "fix failing tests",
@@ -5730,9 +5789,9 @@ describe("ptyService", () => {
         codexApprovalPolicy: "on-request",
         codexSandbox: "danger-full-access",
         codexConfigSource: "flags",
-      });
-      await Promise.resolve();
+      }, wake);
       const result = await pending;
+      expect(service.cliReportOrigin(result.sessionId)).toEqual(wake);
 
       expect(result).toEqual(expect.objectContaining({
         sessionId: "session-ended-send",
@@ -5911,29 +5970,7 @@ describe("ptyService", () => {
 
     it("resumeSession relaunches an ended tracked CLI session without writing a prompt", async () => {
       const { service, sessionService, mockPty, loadPty } = createHarness();
-      sessionService.create({
-        sessionId: "session-ended-resume-only",
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: "Codex CLI",
-        startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-ended-resume-only.log",
-        toolType: "codex",
-        resumeCommand: "codex resume thread-resume-only",
-        resumeMetadata: {
-          provider: "codex",
-          targetKind: "thread",
-          targetId: "thread-resume-only",
-          launch: { permissionMode: "plan" },
-        },
-      });
-      sessionService.end({
-        sessionId: "session-ended-resume-only",
-        endedAt: "2026-04-09T12:30:00.000Z",
-        exitCode: 0,
-        status: "completed",
-      });
+      createEndedCodexSession(sessionService, "session-ended-resume-only", "thread-resume-only", "plan");
 
       const result = await service.resumeSession({
         sessionId: "session-ended-resume-only",
@@ -5963,29 +6000,7 @@ describe("ptyService", () => {
         args: ["mcp"],
         enabled: true,
       });
-      sessionService.create({
-        sessionId: "session-codex-computer-use",
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: "Codex CLI",
-        startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-codex-computer-use.log",
-        toolType: "codex",
-        resumeCommand: "codex resume thread-computer-use",
-        resumeMetadata: {
-          provider: "codex",
-          targetKind: "thread",
-          targetId: "thread-computer-use",
-          launch: { permissionMode: "default" },
-        },
-      });
-      sessionService.end({
-        sessionId: "session-codex-computer-use",
-        endedAt: "2026-04-09T12:30:00.000Z",
-        exitCode: 0,
-        status: "completed",
-      });
+      createEndedCodexSession(sessionService, "session-codex-computer-use", "thread-computer-use", "default");
 
       await service.resumeSession({
         sessionId: "session-codex-computer-use",
@@ -6489,29 +6504,7 @@ describe("ptyService", () => {
 
     it("sendToSession single-flights concurrent resumes for the same session", async () => {
       const { service, sessionService, mockPty, loadPty } = createHarness();
-      sessionService.create({
-        sessionId: "session-concurrent-send",
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: "Codex CLI",
-        startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-concurrent-send.log",
-        toolType: "codex",
-        resumeCommand: "codex resume thread-concurrent",
-        resumeMetadata: {
-          provider: "codex",
-          targetKind: "thread",
-          targetId: "thread-concurrent",
-          launch: { permissionMode: "default" },
-        },
-      });
-      sessionService.end({
-        sessionId: "session-concurrent-send",
-        endedAt: "2026-04-09T12:30:00.000Z",
-        exitCode: 0,
-        status: "completed",
-      });
+      createEndedCodexSession(sessionService, "session-concurrent-send", "thread-concurrent", "default");
 
       const pending = Promise.all([
         service.sendToSession({ sessionId: "session-concurrent-send", text: "first" }),
@@ -7638,8 +7631,10 @@ describe("ptyService", () => {
         const { service, mockPty } = createHarness();
         const { ptyId, sessionId } = await service.create({ laneId: "lane-1", title: "d", cols: 80, rows: 24 });
         mockPty._emitter.emit("data", "parsed before dispose\r\n");
-        // Let the headless mirror parse the output; the debounce is still pending.
+        mockPty._emitter.emit("data", "\x1b[32mfinal paint\x1b[0m\r\n");
+        const cloud = service.readCloudTerminalSnapshot(sessionId, 2048);
         await vi.advanceTimersByTimeAsync(100);
+        expect(await cloud).toContain("\x1b[32mfinal paint");
         const snapshotCalls = () => mocks.writeFileSync.mock.calls
           .filter(([filePath]) => String(filePath).includes(`terminal-snapshots${path.sep}${sessionId}.json`));
         const snapshotWrites = () => snapshotCalls().map(([, data]) => String(data));

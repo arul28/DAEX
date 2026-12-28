@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import { loadHeadlessXterm, serializeCloudTerminal, type HeadlessTerminalCtor, type SerializeAddonCtor } from "./cloudTerminalSnapshot";
 import { applyDaexEnvAliases, withDaexEnvAliases } from "../../../shared/envAliases";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
+import { externalChatContext } from "../chat/externalChats";
+import { resolveCodeHostKindForCwd } from "../ai/tools/systemPrompt";
 import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
@@ -14,13 +17,9 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { createGunzip, gunzip } from "node:zlib";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import type * as ptyNs from "node-pty";
-import type * as HeadlessXterm from "@xterm/headless";
 import type { IBufferCell } from "@xterm/headless";
-import type * as XtermSerialize from "@xterm/addon-serialize";
 import type { Logger } from "../logging/logger";
 import type { JevService } from "../jev/jevService";
 import type { createLaneService } from "../lanes/laneService";
@@ -50,8 +49,7 @@ import {
 import { runGit } from "../git/git";
 import { signalProcessGroup } from "../shared/utils";
 import { attachOpenCodeTerminal, listAdeOpenCodeSessions } from "../opencode/openCodeTerminal";
-import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import type { OpenCodeServerLease } from "../opencode/openCodeServer";
 import { SESSION_ACTIVITY_SESSION_ID_ENV } from "../../../shared/sessionActivity";
 import {
@@ -83,6 +81,7 @@ import {
 import { isReallyInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, withAdeTerminalIdentityEnv } from "../shared/hostRuntimeEnv";
 import type { TerminalShellPreferenceStore } from "./terminalShells";
+import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
 import { detectDevServersInChunk, devServerRegistry } from "../devServers/devServerRegistry";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
@@ -352,26 +351,6 @@ import { BRAND } from "../../../shared/brand";
 import { qwenExecutionSandboxRefusal } from "../../../shared/chatErrorPresentation";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 
-type HeadlessXtermModule = typeof HeadlessXterm;
-type XtermSerializeModule = typeof XtermSerialize;
-type HeadlessTerminalCtor = HeadlessXtermModule["Terminal"];
-type SerializeAddonCtor = XtermSerializeModule["SerializeAddon"];
-
-let cachedHeadlessXterm: { HeadlessTerminal: HeadlessTerminalCtor; SerializeAddon: SerializeAddonCtor } | null = null;
-function loadHeadlessXterm(): { HeadlessTerminal: HeadlessTerminalCtor; SerializeAddon: SerializeAddonCtor } {
-  if (!cachedHeadlessXterm) {
-    const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
-    const rawHeadless = req("@xterm/headless") as HeadlessXtermModule & { default?: HeadlessXtermModule };
-    const rawSerialize = req("@xterm/addon-serialize") as XtermSerializeModule & { default?: XtermSerializeModule };
-    const headlessMod = rawHeadless.default ?? rawHeadless;
-    const serializeMod = rawSerialize.default ?? rawSerialize;
-    cachedHeadlessXterm = {
-      HeadlessTerminal: headlessMod.Terminal,
-      SerializeAddon: serializeMod.SerializeAddon,
-    };
-  }
-  return cachedHeadlessXterm;
-}
 
 /** Delay before auto-generating a title from CLI output; keep in sync with tests. */
 export const PTY_AI_TITLE_DEBOUNCE_MS = 6000;
@@ -416,10 +395,12 @@ export function materializeRuntimeCliLaunch(
     presetId: runtimeCliLaunch.presetId ?? null,
     credentialId: runtimeCliLaunch.credentialId ?? null,
   });
+  assertCliModelAllowed(runtimeCliLaunch.model, trackedPreset?.model);
   return buildTrackedCliLaunchCommand({
     ...runtimeCliLaunch,
     provider,
     laneWorktreePath,
+    codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
     ...(sessionId ? { sessionId } : {}),
     ...(instance ? { instance } : {}),
     ...(trackedPreset?.preset
@@ -920,6 +901,10 @@ function withAdeTerminalContextEnv(env: NodeJS.ProcessEnv, args: {
     next.ADE_WORKSPACE_ROOT = args.workCopy.path;
     for (const key of WORK_COPY_FOREIGN_IDENTITY_ENV_KEYS) delete next[key];
   }
+  for (const key of ["PARENT_MACHINE", "WORK_GROUP_ID", "WORK_GROUP_NAME"]) {
+    delete next[`ADE_${key}`];
+    delete next[`DAEX_${key}`];
+  }
   const terminalOwnerSessionId = args.chatSessionId ?? args.ownerSessionId ?? null;
   if (terminalOwnerSessionId) {
     next.ADE_CHAT_SESSION_ID = terminalOwnerSessionId;
@@ -929,6 +914,8 @@ function withAdeTerminalContextEnv(env: NodeJS.ProcessEnv, args: {
   if (args.spawnLineage) {
     next.ADE_PARENT_CHAT_SESSION_ID = args.spawnLineage.parentChatSessionId;
     next.ADE_SPAWN_KIND = args.spawnLineage.spawnKind ?? "";
+    const machine = externalChatContext(args.spawnLineage.parentChatSessionId)?.machineName;
+    if (machine) next.ADE_PARENT_MACHINE = machine;
   } else {
     // The daemon itself may run inside a spawned agent shell that inherited
     // these; without lineage they must not leak into unrelated terminals.
@@ -1070,6 +1057,8 @@ type PtySignInHold = {
 };
 
 type PtyEntry = {
+  /** Set only by the private login path, never caller-supplied PtyCreateArgs. */
+  authOnly?: boolean;
   pty: IPty;
   laneId: string;
   laneWorktreePath: string;
@@ -1238,6 +1227,9 @@ type PtyEntry = {
   aiTitleTimer: ReturnType<typeof setTimeout> | null;
   /** Retry timer for the open-handle resume-target capture; cleared on close. */
   sessionHandleCaptureTimer: ReturnType<typeof setTimeout> | null;
+  firstMessageGuidance?: string;
+  /** Host-known origin of a pure turn. Cleared by every subsequent input. */
+  cliReportOrigin?: "delegation" | AgentChatEventMetadata;
   startupTimer: ReturnType<typeof setTimeout> | null;
   initialInputTimer: ReturnType<typeof setTimeout> | null;
   /** Cancels a readiness wait that is not a plain timer (Pi's quiescence wait). */
@@ -7711,6 +7703,7 @@ export function createPtyService({
 
   // --- Tracked agent CLI turns (cliTurnSignals.ts) ---------------------------
 
+  const cliPersonSubmitListeners = new Set<(sessionId: string) => void>();
   const cliTurnStartedListeners = new Set<(event: TrackedCliTurnStartedEvent) => void>();
   /** A stopped CLI's process id until it has exited, for `stopAndWaitForExit` retries. */
   const pendingAgentCliExitPids = new Map<string, number>();
@@ -7748,6 +7741,7 @@ export function createPtyService({
     for (const listener of cliTurnEndedListeners) {
       try { listener(event); } catch { /* a listener's failure is its own */ }
     }
+    if (event.outcome !== "needs-input") entry.cliReportOrigin = undefined;
   };
 
   /** Raise the Work row's hand for what the CLI said it waits on; an agent's own ask is left alone. */
@@ -8486,11 +8480,16 @@ export function createPtyService({
   // Bound on the first Copilot terminal that gets the hooks; idle otherwise.
   const cliHookHttp = createCliHookHttpServer(applyCopilotHookReport);
 
+  const publicTerminals = (rows: TerminalSessionSummary[]) => {
+    const privateIds = new Set(Array.from(ptys.values()).filter((entry) => entry.authOnly).map((entry) => entry.sessionId));
+    return rows.filter((row) => !row.authOnly && !privateIds.has(row.id));
+  };
+
   const isChatCliRoutingEntry = (entry: PtyEntry): boolean =>
-    isPersistedChatToolType(entry.toolTypeHint);
+    !entry.authOnly && isPersistedChatToolType(entry.toolTypeHint);
 
   const isAuxiliaryRoutingEntry = (entry: PtyEntry): boolean =>
-    !isChatCliRoutingEntry(entry);
+    !entry.authOnly && !isChatCliRoutingEntry(entry);
 
   const liveChatCliEntriesFor = (chatSessionId: string): PtyEntry[] =>
     Array.from(ptys.values())
@@ -9946,6 +9945,7 @@ export function createPtyService({
     args: Pick<PtySendToSessionArgs, "cols" | "rows">,
     promptAtLaunch = false,
     neverPrompted = false,
+    wake?: AgentChatEventMetadata,
   ): { flight: Promise<PtyCreateResult>; created: boolean } => {
     let flight = resumeRuntimeFlights.get(session.id);
     if (flight) return { flight, created: false };
@@ -9976,7 +9976,7 @@ export function createPtyService({
       // same text through `writeSubmittedText`, which reports delivery failure
       // to the user instead of logging and moving on. Forwarding it here would
       // write the prompt twice.
-    });
+    }, { wake: promptAtLaunch ? wake : undefined });
     resumeRuntimeFlights.set(session.id, flight);
     void flight
       .finally(() => {
@@ -10037,6 +10037,7 @@ export function createPtyService({
       anchorTurnStart(entry.sessionId);
     }
     entry.lastUserInputAt = Date.now();
+    entry.cliReportOrigin = undefined;
     entry.userInputGeneration += 1;
     entry.initialInputUserKey?.(entry.userInputGeneration - 1);
     if (submitted) {
@@ -10081,12 +10082,17 @@ export function createPtyService({
     }
   };
 
-  const clearCommittedCliActivity = (entry: PtyEntry, data: string): void => {
+  const clearCommittedCliActivity = (entry: PtyEntry, data: string, fromPerson: boolean): void => {
     if (
       entry.tracked
       && isTrackedAgentCliToolType(entry.toolTypeHint)
       && isTurnSubmitWrite(data)
     ) {
+      // Only successful person submissions count for a pending Cloud choice.
+      // Never expose the text of the line to subscribers.
+      if (fromPerson) {
+        for (const listener of cliPersonSubmitListeners) listener(entry.sessionId);
+      }
       sessionService.clearSessionActivity(entry.sessionId);
     }
   };
@@ -10117,6 +10123,30 @@ export function createPtyService({
     },
   });
 
+  // Run inside the terminal's serialized input flight. Keep instructions and
+  // Cloud notices pending through slash commands and failed submissions.
+  const withCliNotes = async (
+    entry: PtyEntry, text: string, send: (line: string) => Promise<boolean>,
+  ): Promise<boolean> => {
+    if (!text.trim() || text.trimStart().startsWith("/")) return send(text);
+    const note = sessionService.cliNote?.(entry.sessionId);
+    const extra = [entry.firstMessageGuidance, note].filter(Boolean).join("\n\n");
+    if (!extra) return send(text);
+    const sent = await send([text, "---", extra.replace(/\r\n?/g, "\n").replace(/\x1b/g, "\u241b")].join("\n\n"));
+    if (sent) {
+      entry.firstMessageGuidance = undefined;
+      if (note) {
+        try {
+          sessionService.clearCliNote(entry.sessionId, note);
+        } catch (error) {
+          // The Enter landed. Retrying would also repeat the person's task.
+          logger.warn("pty.cli_note_clear_failed", { sessionId: entry.sessionId, error: String(error) });
+        }
+      }
+    }
+    return sent;
+  };
+
   /**
    * A line typed at once (`chat.typeIntoCli` with `when: "now"`, from older
    * desktops): its text into the CLI's input, then Enter after the CLI's
@@ -10135,8 +10165,8 @@ export function createPtyService({
     const live = liveEntryBySessionId(sessionId);
     if (!live) return false;
     const [ptyId, entry] = live;
-    const line = text.replace(/\r\n?/g, "\n").replace(/\x1b/g, "\u241b");
-    if (!line.trim()) return false;
+    const clean = text.replace(/\r\n?/g, "\n").replace(/\x1b/g, "\u241b");
+    if (!clean.trim()) return false;
     const session = sessionService.get(entry.sessionId);
     const toolType = session?.toolType ?? entry.toolTypeHint;
     // A line is a CLI prompt, never a shell command: an ordinary shell would
@@ -10145,11 +10175,11 @@ export function createPtyService({
     const provider = session?.resumeMetadata?.provider ?? providerFromTool(toolType);
     // A pasted tab is text, not the CLI's completion key, and a line break must
     // stay one message: both go as a bracketed paste.
-    const needsPaste = line.includes("\n") || line.includes("\t");
     const previous = submitInputFlights.get(entry.sessionId) ?? Promise.resolve(true);
     const flight = previous
       .catch(() => true)
-      .then(async () => {
+      .then(() => withCliNotes(entry, clean, async (line) => {
+        const needsPaste = line.includes("\n") || line.includes("\t");
         if (entry.disposed) return false;
         const written = await writeAgentCliText((data) => {
           if (entry.disposed) return false;
@@ -10165,7 +10195,7 @@ export function createPtyService({
         await delay(agentCliSubmitDelayMs(provider, needsPaste));
         if (entry.disposed) return false;
         return service.write({ ptyId, data: AGENT_CLI_LINE_SUBMIT_KEY, inputOrigin });
-      });
+      }));
     submitInputFlights.set(entry.sessionId, flight);
     try {
       return await flight;
@@ -10235,6 +10265,8 @@ export function createPtyService({
          * conversation). `resume`: the caller's resume again, as it was.
          */
         signInRelaunch?: "fresh" | "resume";
+        /** Host-only origin for a wake embedded in the resume command. */
+        wake?: AgentChatEventMetadata;
       } = {},
     ): Promise<PtyCreateResult> {
       const signInRelaunch = internal.signInRelaunch ?? null;
@@ -10257,7 +10289,7 @@ export function createPtyService({
       const { laneWorktreePath: worktreePath, cwd } = launchContext;
       const { cols, rows } = clampDims(args.cols, args.rows);
       // ADE Free Models are paid for by sponsored cards a terminal can't show.
-      if (isAdeFreeModelId(args.runtimeCliLaunch?.model)) throw new Error(ADE_FREE_MODELS_CHAT_ONLY_MESSAGE);
+      assertCliModelAllowed(args.runtimeCliLaunch?.model, args.resumeMetadata?.launch?.model);
       let runtimeCliLaunch = withNewCliSessionAccount(args);
       // Claude Code exits at once when told to skip permissions as root. A
       // launch nobody could be asked about (an agent's, a batch's) starts in
@@ -10497,6 +10529,15 @@ export function createPtyService({
       // Passive lineage rides on whichever record the launch resolved, so the
       // command-parsed launch fields (Codex sandbox, Claude permission mode)
       // are kept rather than replaced by a launcher-only record.
+      // Keep the parent on the terminal row as well as in the process
+      // environment. Merge after parsing so provider resume flags survive.
+      if (!existingSession && args.spawnLineage && initialResumeMetadata) {
+        initialResumeMetadata = {
+          ...initialResumeMetadata,
+          orchestrationParentSessionId: args.spawnLineage.parentChatSessionId,
+          ...(args.spawnLineage.spawnKind ? { spawnKind: args.spawnLineage.spawnKind } : {}),
+        };
+      }
       const launchedBySessionId = args.launchedBySessionId?.trim();
       if (launchedBySessionId && initialResumeMetadata && !existingSession && !initialResumeMetadata.launchedBySessionId) {
         initialResumeMetadata = { ...initialResumeMetadata, launchedBySessionId };
@@ -10517,6 +10558,7 @@ export function createPtyService({
         || parseTrackedCliLaunchConfig(requestedStartupCommand, toolTypeHint)?.model?.trim()
         || parseTrackedCliLaunchConfig(launchArgvLine, toolTypeHint)?.model?.trim()
         || "";
+      assertCliModelAllowed(runtimeLaunchModel, initialResumeMetadata?.launch?.model);
       if (runtimeLaunchModel && initialResumeMetadata && !String(initialResumeMetadata.launch?.model ?? "").trim()) {
         initialResumeMetadata = {
           ...initialResumeMetadata,
@@ -10705,6 +10747,7 @@ export function createPtyService({
           ownerPid,
           ownerProcessStartedAt,
         });
+        if (args.workGroup) sessionService.setWorkGroup(sessionId, args.workGroup);
         // Listed as starting, not ended, until its terminal is registered below.
         launchingSessions.set(sessionId, Date.now());
         setRuntimeState(sessionId, "running");
@@ -10820,6 +10863,16 @@ export function createPtyService({
         spawnLineage: effectiveSpawnLineage,
         workCopy: workCopyOwnerId ? { laneId: remoteWorkLaneIdFor(workCopyOwnerId), path: cwd } : null,
       });
+      if (tracked && isTrackedAgentCliToolType(toolTypeHint)) {
+        delete contextLaunchEnv.DAEX_WORKSPACE_ROOT;
+        contextLaunchEnv.ADE_WORKSPACE_ROOT = workCopyOwnerId ? cwd : worktreePath;
+        const group = sessionService.get(sessionId)?.workGroup ?? (effectiveArgs.env?.ADE_WORK_GROUP_ID && effectiveArgs.env.ADE_WORK_GROUP_NAME
+          ? { id: effectiveArgs.env.ADE_WORK_GROUP_ID, name: effectiveArgs.env.ADE_WORK_GROUP_NAME } : null);
+        if (group) {
+          contextLaunchEnv.ADE_WORK_GROUP_ID = group.id;
+          contextLaunchEnv.ADE_WORK_GROUP_NAME = group.name;
+        }
+      }
       let launchEnv = withInteractiveTerminalColorEnv(
         getAdeCliAgentEnv?.(contextLaunchEnv) ?? contextLaunchEnv,
         { preserveNoColor: explicitNoColor },
@@ -10999,6 +11052,7 @@ export function createPtyService({
         setPathEnvValue(launchEnv, getPathEnvValue(await withResolvedCliLaunchPath({ ...launchEnv, SHELL: chosenShell })) ?? "");
       }
       let launchedDirectCommand = false;
+      let shellInstructions: { flag: string; suffix: boolean } | undefined;
       // Set when the launch names a provider CLI: its pinned copy runs, and a
       // caller's per-shell Windows lines (bare words) no longer apply.
       let pinnedCliApplied = false;
@@ -11643,6 +11697,26 @@ export function createPtyService({
           }
         }
         if (!created && (!directCommand || startupCommand)) {
+          // The compact typed line omits multiline guidance (cmd rewrites
+          // it). Pass it as one quoted environment expansion in shells that
+          // support that, keeping the original prompt off the environment.
+          if (opts.env && tracked && isTrackedAgentCliToolType(toolTypeHint) && !startupCommand.includes("## DAEX")) {
+            const original = effectiveArgs.args ?? [];
+            const position = original.findIndex((arg) => arg.includes("## DAEX"));
+            const flag = original[position - 1];
+            const value = original[position];
+            if (flag && value && (flag === "--append-system-prompt" || flag === "--rules"
+              || (flag === "-c" && value.startsWith("developer_instructions=")))) {
+              opts.env.DAEX_CLI_INSTRUCTIONS = value;
+              shellInstructions = { flag, suffix: false };
+            } else if (value && (flag === "-i" || flag === "--") && (toolTypeHint === "devin" || toolTypeHint === "antigravity")) {
+              const offset = value.indexOf("\n\n---\n\nDAEX session guidance");
+              if (offset >= 0) {
+                opts.env.DAEX_CLI_INSTRUCTIONS = value.slice(offset);
+                shellInstructions = { flag, suffix: true };
+              }
+            }
+          }
           for (const shell of shellCandidates) {
             try {
               created = await spawnPtyWhenReady(() => ptyLib.spawn(shell.file, shell.args, {
@@ -11847,6 +11921,7 @@ export function createPtyService({
         runtimeWindowTitleAdopted: false,
         aiTitleTimer: null,
         sessionHandleCaptureTimer: null,
+        firstMessageGuidance: tracked ? effectiveArgs.env?.DAEX_CLI_GUIDANCE : undefined,
         startupTimer: null,
         initialInputTimer: null,
         initialInputCancel: null,
@@ -11874,6 +11949,8 @@ export function createPtyService({
         // A reopened session already ran turns; its idle row is Done. Not one
         // whose conversation holds none (it never got a prompt): that is Ready.
         cliTurnRan: priorEndState != null && effectiveArgs.reopenNeverPrompted !== true,
+        cliReportOrigin: !existingSession && effectiveSpawnLineage?.spawnKind === "subagent"
+          && (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ? "delegation" : internal.wake,
         cliTurnSeenThisLaunch: false,
         cliPromptLine: "",
         cliPromptInPaste: false,
@@ -12348,7 +12425,26 @@ export function createPtyService({
       if (selectedStartupCommand && !launchedDirectCommand && selectedShell) {
         const callerLine = Boolean(selectedWindowsShellKind && !pinnedCliApplied
           && effectiveArgs.windowsStartupCommands?.[selectedWindowsShellKind]);
-        if (callerLine || !cmdRefusesLaunchLine(startupCommand)) scheduleStartupLine(selectedStartupCommand);
+        let line = selectedStartupCommand;
+        if (shellInstructions && !callerLine && selectedWindowsShellKind !== "cmd") {
+          const launch = resolveCanonicalCommandLineLaunch(startupCommand);
+          if (launch && !launch.env) {
+            const render = (parts: string[]) => renderForSelectedShell(commandArrayToLine(parts, { platform: "linux" }));
+            const variable = selectedWindowsShellKind ? '"$env:DAEX_CLI_INSTRUCTIONS"' : '"$DAEX_CLI_INSTRUCTIONS"';
+            if (shellInstructions.suffix && launch.args.at(-2) === shellInstructions.flag) {
+              // In PowerShell concatenation requires an expression.
+              const prefix = render([launch.command, ...launch.args.slice(0, -1)]);
+              if (!selectedWindowsShellKind) line += variable;
+              else if (line.startsWith(prefix + " ")) line = prefix + " (" + line.slice(prefix.length + 1) + " + " + variable + ")";
+            } else if (!shellInstructions.suffix) {
+              const command = render([launch.command]);
+              if (line.startsWith(command + " ") || line === command) {
+                line = command + " " + shellInstructions.flag + " " + variable + line.slice(command.length);
+              }
+            }
+          }
+        }
+        if (callerLine || !cmdRefusesLaunchLine(startupCommand)) scheduleStartupLine(line);
       }
       // Sign-in (cliSignInGate.ts): what a relaunch after a sign-in needs, and
       // the watch for a CLI that opens signed out though the disk said yes.
@@ -12910,7 +13006,10 @@ export function createPtyService({
       const normalizedSessionId = sessionId.trim();
       const live = normalizedSessionId ? liveEntryBySessionId(normalizedSessionId) : undefined;
       const turn = live?.[1].cliTurn;
-      if (turn && isExactCliTurnSource(turn.source) && turn.phase === "needs-input") return false;
+      // The old prompt can remain visible through a submit and while a
+      // provider is thinking. A quiet grid cannot override its turn signal.
+      if (turn && isExactCliTurnSource(turn.source) && (turn.phase !== "idle"
+        || (turn.awaitingHookSince != null && !cliTurnHooksOverdue(turn, Date.now())))) return false;
       // Never into a launch dialog (folder trust, Antigravity's first-run
       // consent): the Enter after the text would answer it for the person.
       const dialogProvider = live ? providerFromTool(live[1].toolTypeHint) : null;
@@ -12931,7 +13030,7 @@ export function createPtyService({
         && agentCliMainTurnEndedAndSettled(live[1]);
     },
 
-    async sendToSession(args: PtySendToSessionArgs): Promise<PtySendToSessionResult> {
+    async sendToSession(args: PtySendToSessionArgs, wake?: AgentChatEventMetadata): Promise<PtySendToSessionResult> {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       const text = typeof args.text === "string" ? args.text.trim() : "";
       if (!sessionId) throw new Error("Session id is required.");
@@ -12976,20 +13075,35 @@ export function createPtyService({
               );
               if (!ready) return false;
             }
-            const textWritten = await writeAgentCliInput(
-              (data) => service.writeBySessionId(targetSessionId, data),
-              inputText,
-              provider,
-            );
-            if (!textWritten) return false;
-            if (provider === "codex") {
-              const codexEntry = liveEntryBySessionId(targetSessionId)?.[1];
-              if (!codexEntry) return false;
-              return await submitCodexPaste(codexEntry, inputText, () =>
-                service.writeBySessionId(targetSessionId, submitKey));
-            }
-            await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, inputText)));
-            return service.writeBySessionId(targetSessionId, submitKey);
+            const entry = liveEntryBySessionId(targetSessionId)?.[1];
+            if (!entry || entry.disposed) return false;
+            return withCliNotes(entry, inputText, async (line) => {
+              // Only the host passes wake metadata. Interleaved input or a
+              // steer into a running turn makes the report wake by default.
+              let pureWake = wake && !cliTurnInProgress(entry) ? wake : undefined;
+              let generation = entry.userInputGeneration;
+              const write = (data: string) => {
+                if (entry.userInputGeneration !== generation) pureWake = undefined;
+                const ok = service.writeBySessionId(targetSessionId, data, "host");
+                generation = entry.userInputGeneration;
+                if (ok && data === submitKey) entry.cliReportOrigin = pureWake;
+                return ok;
+              };
+              const textWritten = await writeAgentCliInput(
+                write,
+                line,
+                provider,
+              );
+              if (!textWritten) return false;
+              if (provider === "codex") {
+                const codexEntry = liveEntryBySessionId(targetSessionId)?.[1];
+                if (!codexEntry) return false;
+                return await submitCodexPaste(codexEntry, line, () =>
+                  write(submitKey));
+              }
+              await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, line)));
+              return write(submitKey);
+            });
           });
         submitInputFlights.set(targetSessionId, flight);
         try {
@@ -13107,6 +13221,7 @@ export function createPtyService({
         args,
         promptAtLaunch,
         builtResume.neverPrompted,
+        wake,
       );
       const created = await flight;
       // Held from launch: an exit removes the entry from the map, and the
@@ -13560,7 +13675,7 @@ export function createPtyService({
         // The bytes are out. What follows is bookkeeping, and a database or
         // title failure here must not report the user's line as not sent.
         try {
-          clearCommittedCliActivity(entry, data);
+          clearCommittedCliActivity(entry, data, true);
           tryCliUserTitleFromWrite(entry, data);
           setRuntimeState(entry.sessionId, "running");
           scheduleIdleTransition(entry.sessionId);
@@ -13581,6 +13696,10 @@ export function createPtyService({
     readCliReplyText(sessionId: string): string | null {
       const live = liveEntryBySessionId(sessionId);
       return live?.[1].cliReplyText ?? null;
+    },
+
+    cliReportOrigin(sessionId: string): PtyEntry["cliReportOrigin"] {
+      return liveEntryBySessionId(sessionId)?.[1].cliReportOrigin;
     },
 
     /**
@@ -13633,7 +13752,7 @@ export function createPtyService({
       const ownRows = chatSessionId
         ? sessionService.list({ ...windowArgs, chatSessionId }).filter((row) => !inWindow.has(row.id))
         : [];
-      const summaries = service.enrichSessions([...windowRows, ...ownRows]);
+      const summaries = service.enrichSessions(publicTerminals([...windowRows, ...ownRows]));
       return summaries
         .filter((summary) => !isPersistedChatToolType(summary.toolType))
         .filter((summary) => includeArchived || !summary.archivedAt)
@@ -13662,7 +13781,7 @@ export function createPtyService({
       const chatCli = activeChatCliEntryFor(chatSessionId);
       if (chatCli) {
         const session = sessionService.get(chatCli.sessionId);
-        if (session) {
+        if (session && !session.authOnly) {
           promoteActiveChatCliTerminal(chatSessionId, chatCli.sessionId, session.toolType);
           return terminalSessionFromSummary(session);
         }
@@ -13670,7 +13789,7 @@ export function createPtyService({
       const auxiliary = activeAuxiliaryEntryFor(chatSessionId);
       if (!auxiliary) return null;
       const session = sessionService.get(auxiliary.sessionId);
-      return session ? terminalSessionFromSummary(session) : null;
+      return session && !session.authOnly ? terminalSessionFromSummary(session) : null;
     },
 
     async reattachChatCli(args: ChatTerminalReattachArgs): Promise<ChatTerminalReattachResult> {
@@ -14096,7 +14215,7 @@ export function createPtyService({
           markPtyUserInput(target, data);
           if (args.fromUser === true) claimAgentShellForUser(target, data);
           target.pty.write(data);
-          clearCommittedCliActivity(target, data);
+          clearCommittedCliActivity(target, data, args.fromUser === true);
           tryCliUserTitleFromWrite(target, data);
           setRuntimeState(target.sessionId, "running");
           scheduleIdleTransition(target.sessionId);
@@ -14216,7 +14335,7 @@ export function createPtyService({
      * (e.g. iOS attached after the host process exited — the caller should
      * surface a "session inactive" hint and skip the write).
      */
-    writeBySessionId(sessionId: string, data: string): boolean {
+    writeBySessionId(sessionId: string, data: string, source: "person" | "host" = "person"): boolean {
       if (!sessionId || typeof data !== "string") return false;
       const live = liveEntryBySessionId(sessionId);
       if (!live) return false;
@@ -14231,7 +14350,7 @@ export function createPtyService({
         markPtyUserInput(entry, data);
         claimAgentShellForUser(entry, data);
         entry.pty.write(data);
-        clearCommittedCliActivity(entry, data);
+        clearCommittedCliActivity(entry, data, source === "person");
         tryCliUserTitleFromWrite(entry, data);
         setRuntimeState(entry.sessionId, "running");
         scheduleIdleTransition(entry.sessionId);
@@ -14250,7 +14369,7 @@ export function createPtyService({
     listBusyFacts(): CloudBusyTerminalFacts[] {
       const facts: CloudBusyTerminalFacts[] = [];
       for (const entry of ptys.values()) {
-        if (entry.disposed || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
+        if (entry.disposed || entry.authOnly || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
         const runtime = runtimeStates.get(entry.sessionId);
         const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
@@ -14376,8 +14495,14 @@ export function createPtyService({
       return isOwnedByLivePeerRuntime(session);
     },
 
+    isAuthOnlyTerminal(id: string): boolean {
+      const live = ptys.get(id);
+      return live?.authOnly === true || liveEntryBySessionId(id)?.[1].authOnly === true
+        || (live != null && sessionService.get(live.sessionId)?.authOnly === true);
+    },
+
     list(args: Parameters<typeof sessionService.list>[0] = {}): TerminalSessionSummary[] {
-      return service.enrichSessions(sessionService.list(args));
+      return service.enrichSessions(publicTerminals(sessionService.list(args)));
     },
 
     /**
@@ -14421,6 +14546,19 @@ export function createPtyService({
       const live = liveEntry ? readRecentOutputTail(liveEntry) : "";
       const merged = mergeTranscriptTailWithLiveOutput(diskTail, live, maxBytes);
       return args.raw ? merged : stripAnsi(merged);
+    },
+
+    /** Fence the parser, not just the disk debounce. Do not change the live reconnect snapshot. */
+    async readCloudTerminalSnapshot(sessionId: string, maxBytes: number): Promise<string | null> {
+      const entry = liveEntryBySessionId(sessionId)?.[1];
+      const mirror = entry?.terminalSnapshot;
+      if (!entry?.tracked || !mirror || entry.authOnly || sessionService.get(sessionId)?.authOnly) return null;
+      drainTerminalSnapshotFeed(entry);
+      if (mirror.pendingWrites > 0) {
+        await new Promise<void>((resolve) => mirror.terminal.write("", resolve));
+      }
+      if (entry.disposed || entry.terminalSnapshot !== mirror || entry.authOnly) return null;
+      return serializeCloudTerminal(mirror.serializeAddon, maxBytes);
     },
 
     /** The file that holds a session's last screen (its terminal snapshot); it may not exist. */
@@ -15246,6 +15384,12 @@ export function createPtyService({
         turnStartedAt: turn.turnStartedAt != null ? new Date(turn.turnStartedAt).toISOString() : null,
         backgroundAgentCount: entry.cliSubagents?.live.size ?? 0,
       };
+    },
+
+    /** A person submitted a line in a tracked terminal. No input text leaves the PTY. */
+    onTrackedCliPersonSubmit(listener: (sessionId: string) => void): () => void {
+      cliPersonSubmitListeners.add(listener);
+      return () => { cliPersonSubmitListeners.delete(listener); };
     },
 
     /** A tracked CLI's turn started (see TrackedCliTurnStartedEvent). */

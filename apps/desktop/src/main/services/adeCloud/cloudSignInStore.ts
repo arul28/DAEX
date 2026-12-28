@@ -2,9 +2,7 @@
  * The person's sign-ins for cloud machines, as the account vault keeps them.
  * A new cloud machine never gets them in its env (the Worker and the host
  * would see them): its brain reads them from the vault
- * (providerLogins/providerLoginApplyPass.ts, claudePass/claudePassSync.ts).
- * No terminal and no Electron here, so the desktop and the brain both read it. Claude's sign-in
- * that makes its token is cloudClaudeSignIn.ts.
+ * (providerLogins/providerLoginApplyPass.ts). Old Claude records are read for removal only.
  *
  * One vault item per sign-in, so two windows saving different keys never
  * overwrite each other. A value is never logged or returned to a window.
@@ -81,6 +79,7 @@ export async function saveCloudSignIn(
   token: string,
   logger?: Logger,
 ): Promise<boolean> {
+  if (id === "claude") return false;
   const vault = vaults(cloudSignInVaultKey(id));
   if (!vault) return false;
   const ok = await vault.set(encodeCloudSignIn(token, Date.now())).catch(() => {
@@ -89,7 +88,7 @@ export async function saveCloudSignIn(
   });
   if (!ok) logger?.warn?.("cloud.cloud_sign_in_save_failed", { id });
   // Best effort: the `cloud-key-<id>` item stays the copy older cloud computers read, so a failed mirror loses nothing.
-  else if (id !== "claude" && !(await mirrorCloudKeyToApiStore(apiStoreOf(vaults, id, logger), id, token))) {
+  else if (!(await mirrorCloudKeyToApiStore(apiStoreOf(vaults, id, logger), id, token))) {
     logger?.warn?.("cloud.cloud_key_mirror_failed", { id });
   }
   return ok;

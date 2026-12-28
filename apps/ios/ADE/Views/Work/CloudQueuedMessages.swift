@@ -25,11 +25,8 @@ func cloudHeldMessageFailure(_ error: String, canPutBack: Bool) -> String {
   return "The new \(Brand.cloudName) computer for this chat was deleted before it finished. \(again)"
 }
 
-/// The messages ADE Cloud holds for a CLI copy whose computer was deleted,
-/// above its composer, read from the server so a send from another device
-/// shows too. Each one says where it is; one waiting on a provider sign-in
-/// shows that step. A chat draws its held messages in its thread instead
-/// (`CloudHeldMessageRow`).
+/// Only the rows that need attention. The CLI composer shows queued
+/// and sending messages in its normal staged-message strip.
 struct CloudQueuedMessagesView: View {
   /// The account machine key the chat is saved under, and the chat id.
   let accountMachineKey: String
@@ -39,18 +36,22 @@ struct CloudQueuedMessagesView: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   private var syncService: SyncService { syncPublishes.service }
-  @State private var cancelling: String?
-  /// Why the last Cancel did not work, by message id (the server's sentence).
-  @State private var cancelError: (messageId: String, message: String)?
-
   var body: some View {
     let messages = store.visibleMessages(machineKey: accountMachineKey, chatId: chatId)
+      .filter { $0.state == "failed" || $0.state == "waiting_for_sign_in" }
     if !messages.isEmpty {
-      VStack(alignment: .trailing, spacing: 8) {
+      let rows = VStack(alignment: .trailing, spacing: 8) {
         ForEach(messages, id: \.messageId) { message in
-          row(message, heldBySignIn: cloudQueuedHeldBySignIn(message, in: messages))
+          row(message)
         }
       }
+      // Long prompts and multiple sends must leave room for the composer.
+      ViewThatFits(in: .vertical) {
+        rows.fixedSize(horizontal: false, vertical: true)
+        ScrollView { rows }.defaultScrollAnchor(.bottom)
+      }
+      .frame(maxHeight: 160)
+      .fixedSize(horizontal: false, vertical: true)
       .padding(.horizontal, 12)
       .padding(.vertical, 6)
       // The transcript scrolls under this inset: keep the rows readable.
@@ -59,7 +60,7 @@ struct CloudQueuedMessagesView: View {
     }
   }
 
-  private func row(_ message: CloudChatQueuedMessage, heldBySignIn: Bool) -> some View {
+  private func row(_ message: CloudChatQueuedMessage) -> some View {
     VStack(alignment: .trailing, spacing: 6) {
       if let text = message.text, !text.isEmpty {
         Text(text)
@@ -71,31 +72,10 @@ struct CloudQueuedMessagesView: View {
           .frame(maxWidth: .infinity, alignment: .trailing)
       }
       HStack(spacing: 6) {
-        if message.state == "queued" || message.state == "sending" {
-          ProgressView().controlSize(.mini)
-        }
-        Text(statusText(message, heldBySignIn: heldBySignIn))
+        Text(statusText(message))
           .font(.caption)
           .foregroundStyle(message.state == "failed" ? ADEColor.danger : ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
-        if message.state == "queued" {
-          Button(cancelling == message.messageId ? "Cancelling…" : "Cancel") {
-            cancelling = message.messageId
-            cancelError = nil
-            Task {
-              if let failure = await store.cancelQueued(machineKey: accountMachineKey, chatId: chatId, messageId: message.messageId, using: syncService) {
-                cancelError = (message.messageId, failure)
-                // The computer may have taken it meanwhile: show its state now.
-                await store.reconcile(machineKey: accountMachineKey, chatId: chatId, using: syncService)
-              }
-              cancelling = nil
-            }
-          }
-          .font(.caption.weight(.semibold))
-          .buttonStyle(.borderless)
-          .tint(ADEColor.accent)
-          .disabled(cancelling != nil)
-        }
         if message.state == "failed" {
           if let onPutBack, let text = message.text, !text.isEmpty {
             Button("Put back") {
@@ -114,12 +94,6 @@ struct CloudQueuedMessagesView: View {
             .adeInspectable("CloudLane.Queued.Dismiss")
         }
       }
-      if let cancelError, cancelError.messageId == message.messageId {
-        Text(cancelError.message)
-          .font(.caption)
-          .foregroundStyle(ADEColor.danger)
-          .fixedSize(horizontal: false, vertical: true)
-      }
       if message.state == "waiting_for_sign_in", let signIn = message.signIn {
         CloudSignInStepDetail(signIn: signIn, instanceId: syncService.cloudServerInstances.first { $0.machineKey?.lowercased() == accountMachineKey.lowercased() }?.id) {
           await store.reconcile(machineKey: accountMachineKey, chatId: chatId, using: syncService)
@@ -130,21 +104,10 @@ struct CloudQueuedMessagesView: View {
     }
   }
 
-  private func statusText(_ message: CloudChatQueuedMessage, heldBySignIn: Bool) -> String {
-    switch message.state {
-    case "queued":
-      if heldBySignIn { return "Queued · waits for a sign-in on the computer" }
-      let updating = syncService.cloudServerInstances.first { $0.machineKey?.lowercased() == accountMachineKey.lowercased() }?.isUpdating == true
-      return updating
-        ? "Queued · updating and waking your \(Brand.cloudName) computer…"
-        : "Queued · waking your \(Brand.cloudName) computer…"
-    case "sending": return "Sending to the agent…"
-    case "waiting_for_sign_in": return "Waiting for a sign-in"
-    case "failed":
-      guard let error = message.error else { return "Not sent. \(Brand.cloudName) didn't say why." }
-      return cloudHeldMessageFailure(error, canPutBack: onPutBack != nil && nonEmptyTrimmed(message.text) != nil)
-    default: return "Waiting"
-    }
+  private func statusText(_ message: CloudChatQueuedMessage) -> String {
+    if message.state == "waiting_for_sign_in" { return "Waiting for a sign-in" }
+    guard let error = message.error else { return "Not sent. \(Brand.cloudName) didn't say why." }
+    return cloudHeldMessageFailure(error, canPutBack: onPutBack != nil && nonEmptyTrimmed(message.text) != nil)
   }
 }
 

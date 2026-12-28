@@ -1,4 +1,6 @@
 import { useEffect, useRef } from "react";
+import { launchMayOpenItsSession } from "../../lib/draftLaunchJobs";
+import type { ImportedSessionOwner } from "./importSessions/contract";
 import type { ChatLaunchSnapshot } from "../../../shared/types";
 import {
   applyChatLaunchSnapshot,
@@ -12,26 +14,18 @@ import type { WorkPtyLaunchArgs, WorkPtyLaunchResult } from "./cliLaunch";
 import { noChatMachineError } from "../chat/chatMachinePin";
 
 /**
- * Starts the PTY for this window's new-lane CLI launches.
- *
- * The brain sets up the lane and then parks a CLI launch at `awaiting-client`:
- * the terminal is a renderer concern (xterm, the Work tab it opens in), so the
- * launching window starts it through the same `launchPtySession` path every
- * other Work CLI launch uses, then reports the session with `completeClient`.
- *
- * Mounted at the Work page level next to `useWorkSessions` — not in the draft
- * pane — so a launch still completes after the user navigates away from the
- * draft or the pane unmounts.
- *
- * An ADE Cloud launch parks the same way on its new computer's brain after
- * the hand-off: the terminal starts there, through the computer's pin
- * (`snapshot.cloud.binding`), never on the machine the launch came from.
+ * Compatibility with older brains that still park a CLI launch at
+ * `awaiting-client`. Current brains own their PTYs and publish a session id
+ * directly. Only the originating window may satisfy a legacy request.
  */
 
 // Launches whose PTY start is in flight. Module-level so a Work remount cannot
 // start the same launch twice; an id leaves as soon as the launch leaves
 // `awaiting-client`, so a retried launch can be started again.
 const inFlight = new Set<string>();
+// Local records disappear with their drafts. Remember which ones already
+// opened a tab, including those started by the legacy fallback.
+const opened = new WeakSet<object>();
 
 const sameString = (a: string, b: string) => a === b;
 
@@ -40,9 +34,27 @@ const LOST_LAUNCH_MESSAGE =
 
 export function useChatLaunchCliDriver(
   launchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>,
+  openSession: (ref: { kind: "cli"; sessionId: string }, source: ImportedSessionOwner) => void,
 ): void {
   const launchRef = useRef(launchPtySession);
   launchRef.current = launchPtySession;
+
+  const ready = useChatLaunchSelector((state) => Object.values(state.entries)
+    .filter(({ snapshot }) => snapshot.kind === "cli" && snapshot.agentStarted && snapshot.sessionId
+      && (!snapshot.cloud || (snapshot.cloud.binding && !snapshot.cloud.computerGone)))
+    .map(({ launchId }) => launchId).join("\n"), sameString);
+  useEffect(() => {
+    if (!ready) return;
+    for (const id of ready.split("\n")) {
+      const record = getChatLaunchLocalRecord(id);
+      const snapshot = getChatLaunchEntry(id)?.snapshot;
+      if (!record || opened.has(record) || record.args.mode !== "foreground" || !snapshot?.sessionId) continue;
+      opened.add(record);
+      if (snapshot.phase !== "cancelled" && launchMayOpenItsSession(record.newDraftMarkAtSend)) {
+        openSession({ kind: "cli", sessionId: snapshot.sessionId }, { binding: snapshot.cloud?.binding ?? record.pin });
+      }
+    }
+  }, [ready, openSession]);
 
   const awaitingSignature = useChatLaunchSelector((state) => {
     const originClientId = getChatLaunchOriginClientId();
@@ -81,6 +93,7 @@ export function useChatLaunchCliDriver(
       }
       const snapshot = entry.snapshot;
       // The lane lives where the launch set it up: on ADE Cloud, the new computer.
+      opened.add(record);
       const ptyPin = snapshot.cloud?.binding ?? record.pin;
       // The lane template's background steps still run: the CLI agent can read
       // it from its env and wait with `daex lanes setup wait` before builds.

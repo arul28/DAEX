@@ -680,6 +680,8 @@ final class AccountCloudStore: ObservableObject {
   /// Reads one chat's held messages from the server.
   func reconcile(machineKey: String, chatId: String, using sync: SyncService) async {
     let generation = accountGeneration
+    let key = Self.chatKey(machineKey: machineKey, chatId: chatId)
+    let before = queued[key]
     guard let client = await sync.cloudServerClient() else { return }
     let messages: [CloudChatQueuedMessage]
     do {
@@ -692,7 +694,8 @@ final class AccountCloudStore: ObservableObject {
       accountCloudLog.notice("cloud_store read=queued_messages failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return
     }
-    guard generation == accountGeneration else { return }
+    // A send or cancellation that landed during this read takes precedence.
+    guard generation == accountGeneration, queued[key] == before else { return }
     applyQueuedRead(messages, machineKey: machineKey, chatId: chatId)
   }
 
@@ -806,7 +809,7 @@ final class AccountCloudStore: ObservableObject {
     } else {
       list.append(message)
     }
-    queued[key] = list
+    queued[key] = list.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
   }
 
   // MARK: Saved proof

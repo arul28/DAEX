@@ -206,9 +206,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex proxy stop --text",
     },
     signIn: {
-      description: "Sign in one Claude or Codex subscription for use in other harnesses (Custom providers, --via); DAEX opens the provider's sign-in page and waits for completion.",
-      input: "object { provider: \"claude\" | \"codex\" }",
-      example: "daex actions run proxy.signIn --input-json '{\"provider\":\"claude\"}'",
+      description: "Sign in one Codex subscription for use in other harnesses (Custom providers, --via); DAEX opens the provider's sign-in page and waits for completion.",
+      input: "object { provider: \"codex\" }",
+      example: "daex actions run proxy.signIn --input-json '{\"provider\":\"codex\"}'",
     },
     signOut: {
       description: "Remove one subscription sign-in from this machine.",

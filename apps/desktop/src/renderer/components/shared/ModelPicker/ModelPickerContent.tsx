@@ -11,7 +11,8 @@ import {
 import { useHarnessPresets } from "../../settings/harnesses/useHarnessPresets";
 import { harnessPresetMatchesQuery, type HarnessPresetBody } from "../../../../shared/harnessPresets";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowClockwise, MagnifyingGlass } from "@phosphor-icons/react";
+import { ArrowClockwise, ChatCircleDots, MagnifyingGlass } from "@phosphor-icons/react";
+import { BRAND } from "../../../../shared/brand";
 import {
   MODEL_REGISTRY,
   getModelById,
@@ -300,6 +301,7 @@ export type ModelPickerContentProps = {
    * every machine; every other ADE Free Models row is left out.
    */
   adeFreeModelIds?: readonly string[];
+  onSwitchToChat?: () => void;
   /** DAEX Free Models that do not draw from the daily bar under normal use. */
   adeFreeNoBarModelIds?: readonly string[];
   /** Paid-plan DAEX Free Models shown to Free accounts under "Included with Plus". */
@@ -350,6 +352,7 @@ const HARNESS_PICKER_FAMILY: Record<HarnessPresetBody, ProviderFamily> = {
   cursor: "cursor",
 };
 
+const ADE_FREE_TAB_KEY = `free:${ADE_FREE_MODELS_SOURCE_ID}`;
 const NO_ADE_FREE_MODELS: readonly string[] = [];
 
 export const ModelPickerContent = memo(function ModelPickerContent({
@@ -392,6 +395,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   onCopilotContextTierChange,
   runtimePin = null,
   adeFreeModelIds = NO_ADE_FREE_MODELS,
+  onSwitchToChat,
   adeFreeNoBarModelIds = NO_ADE_FREE_MODELS,
   adeFreeUpgradeModelIds = NO_ADE_FREE_MODELS,
   adeFreeLock = null,
@@ -544,11 +548,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       .concat([...set].filter((family) => !families.includes(family)));
   }, [expandedModels]);
 
-  // A picker narrowed to the caller's own list shows the Free page only when
-  // that list has a free model; the others can always get one.
+  // A CLI draft can still offer the switch when its machine has no free CLI models.
   const showsFreeEntry = useMemo(
-    () => allowRegistryExpansion || expandedModels.some(isFreeModel),
-    [allowRegistryExpansion, expandedModels],
+    () => allowRegistryExpansion || Boolean(onSwitchToChat) || expandedModels.some(isFreeModel),
+    [allowRegistryExpansion, expandedModels, onSwitchToChat],
   );
   const railEntries = useMemo<RailEntry[]>(() => {
     // Free models come first, so they are the first thing a person sees.
@@ -803,6 +806,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   const activeProviderFamily = searchActive ? null : railSelectionFamily(selection);
   const freeActive = !searchActive && selection === "free";
+  const showChatSwitch = freeActive && onSwitchToChat != null;
   // The family whose catalog the open page shows: the provider page's own,
   // or OpenCode's for the Free page.
   const activeCatalogFamily = searchActive ? null : railSelectionCatalogFamily(selection);
@@ -857,8 +861,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       }
       // DAEX Free Models lead (and so open selected) whenever the account
       // offers them; otherwise their tab is absent and the order is unchanged.
-      const adeFreeKey = `free:${ADE_FREE_MODELS_SOURCE_ID}`;
-      return [...bySource.values()].sort((a, b) => Number(b.key === adeFreeKey) - Number(a.key === adeFreeKey));
+      return [...bySource.values()].sort((a, b) => Number(b.key === ADE_FREE_TAB_KEY) - Number(a.key === ADE_FREE_TAB_KEY));
     }
     if (!activeProviderFamily) return [];
     const byKey = new Map<string, { key: string; label: string; models: ModelDescriptor[]; hasAvailable: boolean }>();
@@ -900,7 +903,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   // The Free page on DAEX Free Models: their tab, or the whole page when they are its only source.
   const showAdeFreeBar = freeActive
-    && (providerTabs.length > 1 ? activeProviderTabKey : providerTabs[0]?.key) === `free:${ADE_FREE_MODELS_SOURCE_ID}`;
+    && (providerTabs.length > 1 ? activeProviderTabKey : providerTabs[0]?.key) === ADE_FREE_TAB_KEY;
 
   const adeFreeNoBarSet = useMemo(() => new Set(adeFreeNoBarModelIds), [adeFreeNoBarModelIds]);
   const adeFreeUsageNowState = adeFreeUsage ? adeFreeUsageNow(adeFreeUsage, Date.now()) : null;
@@ -1575,6 +1578,30 @@ export const ModelPickerContent = memo(function ModelPickerContent({
             </div>
           ) : null}
 
+          {showChatSwitch ? (
+            <div className={cn("flex shrink-0 flex-col gap-2.5 px-3.5 py-2.5", !isEmpty && "border-b border-fg/[0.06]")}>
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold text-fg">{BRAND.NAME} Free Models</div>
+                  <div className="truncate text-[11px] leading-4 text-muted-fg">Available in Chats only, not CLI</div>
+                </div>
+                <button
+                  type="button"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-fg/[0.07] px-2.5 py-1.5 text-[11px] font-medium text-fg transition-colors hover:bg-fg/[0.12] focus-visible:ring-1 focus-visible:ring-fg/40"
+                  onClick={() => {
+                    setActiveProviderTabKey(ADE_FREE_TAB_KEY);
+                    onSwitchToChat();
+                    searchRef.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  <ChatCircleDots size={14} aria-hidden />
+                  Switch to Chat
+                </button>
+              </div>
+              {adeFreeUsage ? <FreeModelsDayBar usage={adeFreeUsage} hasNoBarModels={adeFreeNoBarSet.size > 0} /> : null}
+            </div>
+          ) : null}
+
           {showAdeFreeBar && adeFreeUsage ? (
             <div className="flex shrink-0 flex-col gap-1 px-3.5 pb-1.5 pt-1">
               <FreeModelsDayBar usage={adeFreeUsage} hasNoBarModels={adeFreeNoBarSet.size > 0} />
@@ -1655,7 +1682,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               <div role="status" className="flex h-full min-h-[120px] items-center justify-center text-[11px] text-muted-fg/60">
                 Loading models…
               </div>
-            ) : isEmpty && freeActive ? (
+            ) : isEmpty && showChatSwitch ? null : isEmpty && freeActive ? (
               <FreeModelsEmptyState
                 // One instance per machine: its re-read belongs to one machine.
                 key={runtimePin?.key ?? "tab"}
@@ -1856,7 +1883,7 @@ const ProviderTabLogo = memo(function ProviderTabLogo({
   model: ModelDescriptor | undefined;
 }) {
   // A free-model source mixes makers too, so it wears its host's mark.
-  if (tabKey === `free:${ADE_FREE_MODELS_SOURCE_ID}`) return <ProviderLogo family={ADE_FREE_OPENCODE_PROVIDER_ID} size={12} className="shrink-0" />;
+  if (tabKey === ADE_FREE_TAB_KEY) return <ProviderLogo family={ADE_FREE_OPENCODE_PROVIDER_ID} size={12} className="shrink-0" />;
   if (tabKey === "free:opencode-zen") return <ProviderLogo family="opencode" size={12} className="shrink-0" />;
   if (!model || /(^|[:/])other$/i.test(tabKey) || tabKey.startsWith("free:")) return null;
   if (isPiRoutedModel(model) && model.piProviderId) {

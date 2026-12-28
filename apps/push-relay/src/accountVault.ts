@@ -58,6 +58,7 @@ import {
   type AttentionRelayEnv,
 } from "./attentionShared";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
+import { CLAUDE_PASS_RETIRED, isRetiredClaudeSignIn } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
 
 /**
@@ -348,6 +349,7 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (!kind || !ITEM_KINDS.has(kind)) return { ok: false, reason: "unknown kind" };
   const key = parseItemKey(value.key);
   if (!key) return { ok: false, reason: "invalid key" };
+  if (isRetiredClaudeSignIn(kind, key)) return { ok: false, reason: CLAUDE_PASS_RETIRED };
   const plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
   if (plaintext.length > (MAX_VALUE_CHARS_BY_KIND.get(kind) ?? MAX_VALUE_CHARS)) {

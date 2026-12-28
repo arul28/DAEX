@@ -37,11 +37,13 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
  */
 export function McpRefreshChip({
   sessionId,
+  cli = false,
   runtimePin = null,
   turnActive,
   pendingInputItemId,
 }: {
   sessionId: string;
+  cli?: boolean;
   /** The chat's machine; null for the tab's own. */
   runtimePin?: OpenProjectBinding | null;
   turnActive: boolean;
@@ -52,7 +54,7 @@ export function McpRefreshChip({
   const status = answer?.sessionId === sessionId ? answer : null;
   const hidden = useBannerDismissals();
   const { signingIn, signIn } = useMcpSignIn({
-    signedIn: "Sign-in saved for this connection. Check whether the chat needs a refresh.",
+    signedIn: cli ? "Signed in. Relaunch the CLI to load this connection." : "Sign-in saved for this connection. Check whether the chat needs a refresh.",
   });
   const [settingsTick, setSettingsTick] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
@@ -122,6 +124,14 @@ export function McpRefreshChip({
     />
   ) : null;
   if (!added.length && !changed.length && !removed.length) return signInChip;
+  if (cli) return <>{signInChip}<StatusChip
+    tone="accent"
+    icon={<Plugs size={10} weight="bold" />}
+    label={`MCP unavailable · ${added.length}`}
+    help={`This CLI could not load ${added.join(", ")}. Check MCP servers in Settings and relaunch the CLI.`}
+    actions={[]}
+    hide={{ id: "mcp-refresh", content: JSON.stringify(added) }}
+  /></>;
   const help = [
     added.length ? `New: ${nameList(added)}.` : "",
     changed.length ? `Changed: ${nameList(changed)}.` : "",

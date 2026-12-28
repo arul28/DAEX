@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentPermissionMode } from "./agentExecutor";
 import type { DetectedAuth } from "./authDetector";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
 import { claudeFallForwardNotice, handleClaudeVersionRejection } from "./claudeFallForward";
 import { resolveClaudeCliModel } from "./claudeModelUtils";
@@ -24,7 +25,7 @@ import { parseStructuredOutput } from "./utils";
 import { runOpenCodeTextPrompt } from "../opencode/openCodeSession";
 import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
+
 import { assertCursorSdkSupportedOnThisPlatform } from "./cursorSdkLoader";
 import { runCursorSdkLocalPrompt } from "../chat/cursorSdkPool";
 import { resolveCursorSdkModelSelectionParams } from "../chat/cursorModelSelection";
@@ -286,14 +287,21 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
   }
   cliArgs.push("-p");
 
-  const resolved = await requirePinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
-  // The whole env, so a Claude pass account gets its token at the spawn.
-  const baseEnv = withClaudePassEnv({
+  const baseEnv: NodeJS.ProcessEnv = {
     ...userProcessEnv(),
     ...providerSelfUpdateEnv("claude"),
     ...args.accountEnv,
     ...(backgroundUtility ? claudeBackgroundUtilityEnv() : {}),
-  });
+  };
+  // A new Cloud computer can have the CLI before the person has signed in.
+  // Let naming try its next provider without starting a print-mode login.
+  if (backgroundUtility && isAdeCloudComputer() && !args.accountEnv?.CLAUDE_CONFIG_DIR
+    && !baseEnv.ANTHROPIC_API_KEY && !baseEnv.ANTHROPIC_AUTH_TOKEN && !baseEnv.ANTHROPIC_BASE_URL
+    && !baseEnv.CLAUDE_CODE_OAUTH_TOKEN && !baseEnv.CLAUDE_CODE_USE_BEDROCK && !baseEnv.CLAUDE_CODE_USE_VERTEX
+    && args.auth?.some((entry) => entry.type === "cli-subscription" && entry.cli === "claude" && entry.verified && !entry.authenticated)) {
+    throw new Error("Claude Code is not logged in on this computer.");
+  }
+  const resolved = await requirePinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
   const run = (command: string) => runCommand({
     command,
     argv: cliArgs,

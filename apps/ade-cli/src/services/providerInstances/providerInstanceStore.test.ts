@@ -712,6 +712,10 @@ describe("providerInstanceStore", () => {
 
     // A pass that comes back never takes "New chats" from that login and clears its removed mark.
     store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: true, preserveLocalDefault: true });
+    expect(store.getProviderSettings("claude").smartBalance).toBe(false);
+    store.setProviderSettings("claude", { smartBalance: true });
+    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: false, preserveLocalDefault: true });
+    expect(store.getProviderSettings("claude").smartBalance).toBe(true);
     expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
     expect(store.removedAccount("claude", pass.id)).toBeNull();
   });

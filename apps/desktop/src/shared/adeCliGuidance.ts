@@ -296,9 +296,9 @@ export function buildCliSpawnReportGuidance(
     return `DAEX chat ${parent} started you. Nobody waits for your result. If that chat needs it, report it with \`daex chat message\`. ${ADE_PARENT_REPORT_COMMAND_GUIDANCE}`;
   }
   return [
-    `You are a subagent of DAEX chat ${parent} ($ADE_PARENT_CHAT_SESSION_ID). That chat cannot see this terminal, so report to it yourself:`,
-    "- When you finish a task, send a report: what you did, what you checked, and anything left open. Send one for each task you finish, not only when you exit.",
-    "- When you need a decision, put the question and your recommendation in a report and wait; do not ask the user. That chat asks them when it cannot decide.",
+    `You report to DAEX session ${parent} ($ADE_PARENT_CHAT_SESSION_ID). DAEX forwards your final reply on detected turn ends and on exit. Include what you did, what you checked and anything left open.`,
+    "For routine progress with a live watch or scheduled wake, use daex chat note --quiet-report. To wake a Lead for a blocker, use daex chat note --alert-parent with the reason.",
+    "For mid-turn decisions or failed delivery, send your parent a message with your recommendation. Leave user-only approvals to the person.",
     `- ${ADE_PARENT_REPORT_COMMAND_GUIDANCE}`,
   ].join("\n");
 }
@@ -312,11 +312,12 @@ export function buildAdeCliSessionGuidance(
   skillRoots: readonly string[] = getAdeAgentSkillRootsForPrompt(),
   spawnLineage?: AgentSpawnLineage | null,
   machineGuidance?: string | null,
+  codeHostKind?: CodeHostKind,
 ): string {
   const report = buildCliSpawnReportGuidance(spawnLineage);
   const machine = machineGuidance?.trim();
   return [
-    buildAdeCliAgentGuidance(skillRoots),
+    buildAdeCliAgentGuidance(skillRoots, { codeHostKind, terminal: true }),
     "",
     ...(machine ? [machine, ""] : []),
     ADE_CLI_SESSION_SCREEN_RULES,
@@ -356,6 +357,7 @@ export type AdeBootstrapGuidanceOptions = {
    * non-GitHub storage, finish, and publish-to-GitHub guidance.
    */
   codeHostKind?: CodeHostKind;
+  terminal?: boolean;
 };
 
 /** Discrete 109-word storage guidance for DAEX-hosted projects. */
@@ -407,16 +409,20 @@ export function buildAdeBootstrapGuidance(
         formatAdeAgentSkillRootsForPrompt(skillRoots),
         "No native skills? `daex skill list --text`, then `daex skill show <name> --text`.",
       ]),
-    // The one scene line every agent sees. Without it the skill was opened only
-    // when a model happened to read the index, so scenes almost never appeared.
-    "Visuals: for a chart, a comparison or a choice, add a ```scene block; run `daex scene guide` first.",
-    // The one proof line every agent sees. Chat shows a picture only from the
-    // project's own files or the proof store; an agent that linked a screenshot
-    // it saved to /tmp left the user a chip saying "Outside this project".
-    // Naming the case ("an existing image file") matters: without it agents
-    // opened the browser skill for "put this screenshot in your answer". Do
-    // not add "a chart" here; it pulls chart requests away from scenes.
-    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (a picture or video attaches from any folder; copy a log or other file into `.ade/tmp/` first, never one from a credential, secret, settings or private agent-data folder); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    ...(options.terminal ? [
+      "Proof: run `daex proof attach <file>` for a picture or video and give the person its path. Copy logs or other files into `.ade/tmp/` first. Never attach credentials, secrets, settings or private agent data.",
+    ] : [
+      // The one scene line every agent sees. Without it the skill was opened only
+      // when a model happened to read the index, so scenes almost never appeared.
+      "Visuals: for a chart, a comparison or a choice, add a ```scene block; run `daex scene guide` first.",
+      // The one proof line every agent sees. Chat shows a picture only from the
+      // project's own files or the proof store; an agent that linked a screenshot
+      // it saved to /tmp left the user a chip saying "Outside this project".
+      // Naming the case ("an existing image file") matters: without it agents
+      // opened the browser skill for "put this screenshot in your answer". Do
+      // not add "a chart" here; it pulls chart requests away from scenes.
+      "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (a picture or video attaches from any folder; copy a log or other file into `.ade/tmp/` first, never one from a credential, secret, settings or private agent-data folder); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    ]),
     // Agents opened about two thirds of recent PRs with `gh`, and rewrote the
     // text of the rest with `gh pr edit`, which drops ADE's footer and leaves
     // cited proof as links GitHub cannot show. For non-GitHub projects, replace

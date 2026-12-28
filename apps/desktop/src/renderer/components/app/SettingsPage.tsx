@@ -36,6 +36,7 @@ import {
   isThisComputerOnlyTab,
   legacyTabAnchor,
   settingsEntryById,
+  settingsRouteFor,
   settingsTabForRoute,
 } from "../settings/settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -117,7 +118,10 @@ export function SettingsPage({
   // Machines pages exist once per machine; `?machine=<id>` picks which. Absent
   // means This computer. The hosted web client has no "This computer", so it
   // keeps the single bound-machine view it always had.
-  const machineParam = searchParams.get("machine");
+  const requestedMachine = searchParams.get("machine");
+  const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
+  const legacyCloudClaude = requestedMachine === ADE_CLOUD_PLACE_ID && openProvider === "claude";
+  const machineParam = legacyCloudClaude ? null : requestedMachine;
   const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
@@ -223,7 +227,6 @@ export function SettingsPage({
   // The machine the open page is about. Providers and Machines follow
   // `?machine=`; This computer's own pages (General, Appearance, Browser,
   // Apple devices, Advanced) are always This computer, whatever it says.
-  const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
   // One provider's page is about every computer, and its scope is This
   // computer's: a `?machine=` on it (an older link) is the computer its
   // Details show, rewritten to `?on=` below, never the page's own machine.
@@ -296,6 +299,11 @@ export function SettingsPage({
     nextParams.set("machine", THIS_MACHINE_ID);
     navigate({ pathname: location.pathname, search: `?${nextParams.toString()}`, hash: location.hash }, { replace: true });
   }, [active, linkedToMachinePage, location.hash, location.pathname, navigate, searchParams, section]);
+
+  // Claude signs in per computer. Older Cloud links, including ones without a tab, open its provider settings.
+  useEffect(() => {
+    if (active && legacyCloudClaude) navigate(settingsRouteFor("agents.provider.claude"), { replace: true });
+  }, [active, legacyCloudClaude, navigate]);
 
   // ADE Cloud was an Integrations page (`?integration=cloud`); it is its own tab now. Kept for old links from outside the app.
   useEffect(() => {

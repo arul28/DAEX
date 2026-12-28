@@ -13,7 +13,7 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/git";
 import type { PrSummary } from "../../../shared/types/prs";
-import type { TerminalSessionSummary } from "../../../shared/types/sessions";
+import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../../shared/types/sessions";
 import type {
   SearchDocKind,
   SearchIndexStatus,
@@ -167,6 +167,12 @@ function isChatToolType(toolType: string | null | undefined): boolean {
   // Cursor SDK chats are recorded as plain "cursor" (the CLI variant is
   // "cursor-cli"); every other chat provider uses a "-chat" suffix.
   return normalized === "cursor" || normalized.endsWith("-chat");
+}
+
+// A tracked agent CLI is searchable with chats, but retains the raw
+// terminal reader, byte offsets, source cursor and stable document ids.
+function isAgentCli(session: TerminalSessionSummary): boolean {
+  return session.tracked && isTrackedAgentCliToolType(session.toolType);
 }
 
 function clampBody(text: string): string {
@@ -719,7 +725,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     deepLink: string,
     precomputed?: ReturnType<typeof sessionMetaFields>
   ): void => {
-    const prefix = kind === "chat" ? "chat" : "term";
+    const prefix = kind === "chat" && !isAgentCli(session) ? "chat" : "term";
     const fields = precomputed ?? sessionMetaFields(session, kind, deepLink);
     upsertDoc({
       docId: `${prefix}:${session.id}:meta`,
@@ -863,7 +869,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     const isInvalidated = (): boolean => disposed || ingestionToken.invalidated;
 
     try {
-      const prefix = kind === "chat" ? "chat" : "term";
+      const prefix = kind === "chat" && !isAgentCli(session) ? "chat" : "term";
       const metaDocId = `${prefix}:${session.id}:meta`;
       const metaFields = sessionMetaFields(session, kind, baseLink);
 
@@ -873,7 +879,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       let metaTimestampDirty = !metaDirty && priorState?.metaUpdatedAt !== metaFields.updatedAt;
       let pendingResetBeforeFirstWrite = false;
       const priorHistory = priorState?.history ?? 1;
-      const history = kind === "chat" ? deps.chatHistoryGeneration?.(session.id) ?? priorHistory : 1;
+      const history = sourceKind === "chat-session" ? deps.chatHistoryGeneration?.(session.id) ?? priorHistory : 1;
       const sameArchive = filePath?.endsWith(".gz") === true && priorState?.path === filePath;
       if (history !== priorHistory && source.cursor > 0 && !sameArchive) {
         // The transcript was rewritten: the cursor is no place in it any more. An archive never is.
@@ -898,6 +904,11 @@ export function createSearchService(deps: SearchServiceDeps) {
           pendingResetBeforeFirstWrite = false;
         }
         if (metaDirty) {
+          if (sourceKind === "terminal-session" && source.exists) {
+            // Migrate older indexed scrollback without re-reading its file.
+            ensureDb().prepare("UPDATE docs SET kind = ? WHERE session_id = ? AND kind <> ? AND doc_id LIKE 'term:%'")
+              .run(kind, session.id, kind);
+          }
           upsertSessionMetaDoc(session, kind, baseLink, metaFields);
           metaDirty = false;
           metaTimestampDirty = false;
@@ -1266,6 +1277,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // legacy value like "other" — never index it as a terminal.
     if (isChatSession(session)) return;
     const sourceId = `term:${sessionId}`;
+    const kind = isAgentCli(session) ? "chat" : "terminal";
     const baseLink = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
     const filePath = terminalTranscriptPathFor(session);
 
@@ -1289,7 +1301,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           if (!chunk.text) continue;
           upsertDoc({
             docId: `term:${sessionId}:${seq}`,
-            kind: "terminal",
+            kind,
             laneId: session.laneId || null,
             laneName: session.laneName || null,
             sessionId,
@@ -1310,7 +1322,7 @@ export function createSearchService(deps: SearchServiceDeps) {
 
     await indexSessionTranscript({
       session,
-      kind: "terminal",
+      kind,
       sourceKind: "terminal-session",
       sourceId,
       filePath,
@@ -2044,7 +2056,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (parsed.sessionId && matchAll && !excludeSessionContent) {
       const session = await resolveSession(parsed.sessionId);
       if (session) {
-        const kind: "chat" | "terminal" = isChatSession(session) ? "chat" : "terminal";
+        const kind: "chat" | "terminal" = isChatSession(session) || isAgentCli(session) ? "chat" : "terminal";
         const scopeAllowsSession = !scopeChatSessionId
           || session.id === scopeChatSessionId
           || session.chatSessionId === scopeChatSessionId;
@@ -2053,7 +2065,7 @@ export function createSearchService(deps: SearchServiceDeps) {
         const sinceMatches = !parsed.sinceIso || sessionUpdatedAt(session) >= parsed.sinceIso;
         if (scopeAllowsSession && laneMatches && kindMatches && sinceMatches) {
           delegated.push({
-            docId: `${kind === "chat" ? "chat" : "term"}:${session.id}:meta`,
+            docId: `${kind === "chat" && !isAgentCli(session) ? "chat" : "term"}:${session.id}:meta`,
             kind,
             title: session.title,
             rankTitle: session.title,
