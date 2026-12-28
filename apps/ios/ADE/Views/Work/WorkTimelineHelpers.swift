@@ -2259,7 +2259,10 @@ func assembleWorkTimeline(
   folded = workFoldStaleSpawnCompletionEntries(folded)
   folded = collapseConsecutiveWorkToolEntries(folded, isLead: isLead)
   folded = collapseConsecutiveWorkActivityEntries(folded)
-  folded = collapseActivityPhaseTimelineEntries(folded)
+  // A Lead's hidden tools feed the per-turn steps list. The ordinary
+  // reasoning fold would merge adjacent groups across a hidden wake and
+  // assign both to the first turn, which may have been interrupted.
+  if !isLead { folded = collapseActivityPhaseTimelineEntries(folded) }
   if !artifacts.isEmpty { folded = workCollapsingInlineProof(folded) }
   return folded
 }

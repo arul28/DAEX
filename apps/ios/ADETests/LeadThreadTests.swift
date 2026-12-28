@@ -122,7 +122,8 @@ final class LeadThreadTests: XCTestCase {
         )
         let activity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
         let lead = WorkLeadConversation(snapshot: snapshot, isStreaming: true)
-        if count == 4 { XCTAssertEqual(activity.active?.members.count, 1) }
+        let steps = count == 4 ? activity.active : activity.completedByTurnId["wake"]
+        XCTAssertEqual(steps?.members.map(\.id), ["tool:step"])
         return lead.rows(in: snapshot.timeline, toolActivity: activity).map { entry in
           switch entry.payload {
           case .message(let message): return message.markdown
