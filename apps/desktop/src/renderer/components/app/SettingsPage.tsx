@@ -17,6 +17,7 @@ import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { chatSettingsMachineId } from "../chat/chatDeeplinks";
 import {
   availableSettingsTabs,
+  claudeMachineParam,
   resolveSettingsHash,
   resolveSettingsLink,
   resolveSettingsTab,
@@ -120,7 +121,11 @@ export function SettingsPage({
   // keeps the single bound-machine view it always had.
   const requestedMachine = searchParams.get("machine");
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
-  const legacyCloudClaude = openProvider === "claude" && (requestedMachine === ADE_CLOUD_PLACE_ID || tabParam === "cloud" || tabParam === "ade-cloud");
+  const onComputer = searchParams.get(PROVIDER_COMPUTER_PARAM);
+  const requestedComputer = onComputer ?? requestedMachine;
+  const providerComputer = openProvider === "claude" && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
+  const legacyCloudClaude = openProvider === "claude" && (tabParam === "cloud" || tabParam === "ade-cloud"
+    || (providerComputer === "cloud" && (onComputer !== "cloud" || requestedMachine != null || tabParam !== "agents")));
   const machineParam = legacyCloudClaude ? null : requestedMachine;
   const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
@@ -177,7 +182,7 @@ export function SettingsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [machineBound, githubRepo, accountProviders, standalone, cloudEnabled],
   );
-  const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? searchParams.get(PROVIDER_COMPUTER_PARAM) ?? machineParam : null;
+  const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? providerComputer : null;
   let linkMachine: SettingsLinkMachine = "here";
   if (linkMachineId && !(openProvider === "claude" && linkMachineId === "cloud") && linkMachineId !== THIS_MACHINE_ID && linkMachineId !== ADE_CLOUD_PLACE_ID && !isAdeCloudComputer({ targetId: linkMachineId })) {
     if (!machinesEnabled && !webClaude) linkMachine = !machineBound || linkMachineId === chatSettingsMachineId({ pin: null }) ? "here" : "other";
@@ -479,9 +484,11 @@ export function SettingsPage({
       : oneMachine ? "only" : machineNamed ? "computer" : "everywhere";
   // The machines are still being read: the page waits for the one it names,
   // and for the first list, so "one computer" is never a guess.
-  const machinePending = machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
-    && ((section === "agents" && oneMachine && !machinesListed)
-      || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
+  const machinePending = webClaude
+    ? !legacyCloudClaude && providerComputer !== "cloud" && !machinesListed
+    : machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
+      && ((section === "agents" && oneMachine && !machinesListed)
+        || (!machinesSettled && pageMachineParam != null && pageMachineParam !== ADE_CLOUD_PLACE_ID && !machineNamed));
 
   // An older link to one computer's page of a provider (`?machine=Y&provider=X`,
   // from other screens and saved routes) opens the provider's one page with Y
@@ -490,15 +497,15 @@ export function SettingsPage({
   // with no other computer to go back from (the top bar's, the chat's) goes
   // back to the Providers list.
   useEffect(() => {
-    if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID) return;
+    if (!active || section !== "agents" || !openProvider || !machineParam || machineParam === ADE_CLOUD_PLACE_ID || !providerComputer) return;
     // "One computer" before the first list is a guess: Back would lose the computer's page.
     if (machinesEnabled && oneMachine && !machinesListed) return;
     const next = new URLSearchParams(searchParams);
     const from = next.get("from");
     const backToMachine = from !== "provider" && (!oneMachine || machineParam !== THIS_MACHINE_ID);
-    openProviderOn(next, next.get(PROVIDER_COMPUTER_PARAM) ?? machineParam, from === "tools" ? "tools" : backToMachine ? "machine" : null);
+    openProviderOn(next, providerComputer, from === "tools" ? "tools" : backToMachine ? "machine" : null);
     navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash }, { replace: true });
-  }, [active, location.hash, location.pathname, machineParam, machinesEnabled, machinesListed, navigate, oneMachine, openProvider, searchParams, section]);
+  }, [active, location.hash, location.pathname, machineParam, machinesEnabled, machinesListed, navigate, oneMachine, openProvider, providerComputer, searchParams, section]);
 
   const hasProjectSidebar = useHasProjectSidebar();
 

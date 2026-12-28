@@ -16,7 +16,7 @@ import { COLORS, SANS_FONT, outlineButton } from "../../lanes/laneDesignTokens";
 import { settingsRouteFor } from "../settingsManifest";
 import { CopyReportButton, PathLine, ProviderErrorRow, normalizeProviderVersion, providerStatusColor } from "./providerUi";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "./providerSignInView";
-import type { AiProviderSignInCheck } from "../../../../shared/types";
+import type { AiClaudeAvailability, AiProviderSignInCheck } from "../../../../shared/types";
 import { ProviderContextPanel } from "./ProviderContextPanel";
 import { providerStatusFor } from "./descriptors";
 import { ComputerAccountSettings } from "./accounts/ComputerAccountSettings";
@@ -324,12 +324,19 @@ export function ProviderSignInControls({ descriptor, ctx }: { descriptor: Provid
   );
 }
 
-/** Preserve runtime states (disabled, downloading, unavailable) and never name one login for the entire computer. */
-function computerStatus(reported: ProviderStatusView, count: number | null): ProviderStatusView {
+type MachineAccounts = { signedIn: number; broken: number };
+
+/** The account registry doesn't include API keys, environment credentials or cloud roles. */
+function computerStatus(reported: ProviderStatusView, accounts: MachineAccounts | null, auth?: AiClaudeAvailability["auth"]): ProviderStatusView {
   const status = { ...reported, account: undefined };
-  if (count == null || (status.state !== "connected" && status.state !== "sign-in")) return status;
+  if (!accounts || (status.state !== "connected" && status.state !== "sign-in")) return status;
+  const count = accounts.signedIn;
   if (count > 0) return { ...status, state: "connected", label: `Signed in · ${count} ${count === 1 ? "account" : "accounts"}` };
-  return { ...status, state: "sign-in", label: NOT_SIGNED_IN_LABEL, message: "" };
+  if (status.state === "connected" && auth?.mode === "api_key") return { ...status, label: "Connected · API key" };
+  if (accounts.broken && status.state === "connected" && auth?.mode === "oauth") {
+    return { ...status, state: "sign-in", label: NOT_SIGNED_IN_LABEL, message: "Sign in again to use this account." };
+  }
+  return status;
 }
 
 /**
@@ -346,14 +353,15 @@ export function ProviderDetailsBody({
 }: {
   descriptor: ProviderDescriptor;
   ctx: ProvidersViewContext;
-  /** On a machine-first page the cards are authoritative. Null until the registry answers. */
-  machineAccounts?: number | null;
+  /** On a machine-first page, the logins on this computer. Null until the registry answers. */
+  machineAccounts?: MachineAccounts | null;
 }) {
   const machineFirst = machineAccounts !== undefined;
   const { machineId, pin, isThisMachine, machineName } = useSettingsMachineScope();
   const page = useProviderComputers();
   const reported = providerStatusFor(descriptor, ctx);
-  const status = machineAccounts === undefined ? reported : computerStatus(reported, machineAccounts);
+  const status = machineAccounts === undefined ? reported : computerStatus(reported, machineAccounts,
+    descriptor.id === "claude" ? ctx.status?.availableProviders?.claude?.auth : undefined);
   const version = normalizeProviderVersion(descriptor.version?.(ctx));
   const facts = descriptor.facts?.(ctx) ?? [];
   const AuthActions = descriptor.AuthActions;
@@ -376,7 +384,7 @@ export function ProviderDetailsBody({
   const runtimeReady = pinnedRuntimeReady(descriptor.id, ctx);
   // The pinned line says why a not-downloaded provider is not ready, and says
   // it better; the status sentence would only repeat it.
-  const showStatusMessage = !connected && Boolean(status.message)
+  const showStatusMessage = (!connected || machineAccounts?.signedIn === 0) && Boolean(status.message)
     && !(status.state === "not-installed" && pinnedTool.status);
 
   // The CLI's own facts (version, config home) start its CLI, so they are
@@ -452,7 +460,7 @@ export function ProviderDetailsBody({
       }
     />
   );
-  const context = (
+  const context = machineFirst && !ctx.projectPin ? null : (
     <ProviderContextPanel collapsible={machineFirst} providerId={descriptor.id} providerLabel={descriptor.label} providerLogo={descriptor.logo(14)} pin={ctx.projectPin ?? pin}
       canReveal={isThisMachine && (!pin || pin.kind === "local") && !isWebClientMode()} />
   );

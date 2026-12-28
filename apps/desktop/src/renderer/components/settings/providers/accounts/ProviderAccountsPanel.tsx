@@ -598,7 +598,7 @@ export function ProviderAccountsView({
           }}
         >
           {machineFirst && !cards.length && !loading && !shownError && !settings.ownLoginRemoved ? (
-            <span className="text-xs text-muted-fg">Not signed in</span>
+            <span className="text-xs text-muted-fg">No accounts added on this computer.</span>
           ) : null}
           {cards.map((instance) => {
             const signedOut = signedOutById.get(instance.id) === true;

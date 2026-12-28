@@ -70,7 +70,8 @@ function AccountSignInSheet({
   const [terminalId, setTerminalId] = useState<string | null>(null);
   /** One of several computers: the person already said where, so nothing is asked first. */
   const queued = useContext(SignInQueueContext) != null;
-  const terminal = provider === "claude" && (!isThisMachine || isWebClientMode());
+  const { isCloudComputer } = useSettingsMachineScope();
+  const terminal = provider === "claude" && (isCloudComputer || !isThisMachine || isWebClientMode());
   const [phase, setPhase] = useState<AccountPhase>(resuming || queued || terminal ? "signing" : "form");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

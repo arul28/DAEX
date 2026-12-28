@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { CaretDown } from "@phosphor-icons/react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { CaretDown, Desktop } from "@phosphor-icons/react";
 import { useSearchParams } from "react-router-dom";
 import { BRAND } from "../../../../shared/brand";
-import { countProviderLogins, providerInstanceHasAccount, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { THIS_MACHINE_ID } from "../../../../shared/machineIdentity";
+import type { UsageSnapshot } from "../../../../shared/types";
+import { providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import { isClaudePassAccountId } from "../../../../shared/types/providerLogins";
 import { useAccountOwnedDropEpoch } from "../../../state/accountOwnedCaches";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useMenuKeys } from "../../ui/useMenuKeys";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
-import { PROVIDER_COMPUTER_PARAM } from "../SettingsMachineScope";
+import { claudeMachineParam } from "../settingsManifest";
+import { PROVIDER_COMPUTER_PARAM, useSettingsMachineScope } from "../SettingsMachineScope";
 import { ProviderAccountsView, useMachineAccounts } from "./accounts/ProviderAccountsPanel";
 import { accountSignedOut } from "./accounts/accountPresentation";
 import { subscribeProviderAccounts } from "./accounts/useProviderInstances";
@@ -26,14 +29,26 @@ import { useHasActiveSignIn } from "./signInTransport";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
 import "./machineFirst.css";
 
+// The selected computer also has a live usage snapshot. Keep the strip and
+// Status in sync when the poller detects a broken login before the registry.
+const ReportSummary = createContext<((summary: { id: string; text: string } | null) => void) | null>(null);
+
+function machineLogins(provider: ProviderInstanceProvider, instances: readonly ProviderInstance[], snapshot: UsageSnapshot | null) {
+  const accounts = instances.filter((entry) => entry.provider === provider && !entry.sameLoginAs
+    && !(provider === "claude" && isClaudePassAccountId(entry.id)) && providerInstanceHasAccount(entry));
+  const signedIn = accounts.filter((entry) => !accountSignedOut(snapshot, provider, entry)).length;
+  const broken = accounts.length - signedIn;
+  // The registry can't tell whether an API key or the environment supplies credentials.
+  const text = signedIn ? `${signedIn} ${signedIn === 1 ? "account" : "accounts"}` : broken ? "Sign-in expired" : "No accounts";
+  return { signedIn, broken, text };
+}
+
 function computerSummary(provider: ProviderInstanceProvider, computer: SignInComputer, signIns: ComputerSignIns) {
   if (!computer.online) return "Offline";
   const read = signIns.reads.get(computer.id);
   if (!read || read.state === "loading") return "Checking…";
   if (read.state !== "ok" || !read.instances) return "Online";
-  const count = countProviderLogins(read.instances.filter((entry) =>
-    entry.provider === provider && !isClaudePassAccountId(entry.id) && providerInstanceHasAccount(entry)));
-  return count === 0 ? "Not signed in" : count === 1 ? "1 account" : `${count} accounts`;
+  return machineLogins(provider, read.instances, null).text;
 }
 
 function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }: {
@@ -57,7 +72,7 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
       </span>
     </>
   );
-  const primary = picked ?? computers[0];
+  const cloudLabel = total > 0 ? `${BRAND.CLOUD_NAME}, ${awake} of ${total} awake` : BRAND.CLOUD_NAME;
   return (
     <div className="ade-pv-computers" role="group" aria-label="Computer" data-many={computers.length >= 5 || undefined}>
       {computers.length < 5 && computers.map((computer) => (
@@ -66,11 +81,11 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
           {face(computer)}
         </button>
       ))}
-      {primary ? (
+      {computers.length > 0 ? (
         <>
           <button type="button" className="ade-pv-computer-picker" ref={anchor} aria-haspopup="menu" aria-expanded={open}
             aria-pressed={!!picked} onClick={() => setOpen(!open)}>
-            {face(primary)}
+            {picked ? face(picked) : <><Desktop aria-hidden size={20} /><strong>Choose computer</strong></>}
             <CaretDown size={13} />
           </button>
           <AnchoredMenu open={open} anchorRef={anchor} onClose={() => setOpen(false)} placement="bottom-start"
@@ -83,7 +98,7 @@ function ComputerBar({ computers, picked, cloud, onPick, summary, awake, total }
           <span className="ade-pv-computer-rule" aria-hidden />
         </>
       ) : null}
-      <button type="button" className="ade-pv-cloud-choice" aria-label={BRAND.CLOUD_NAME} aria-pressed={cloud} onClick={() => onPick("cloud")}>
+      <button type="button" className="ade-pv-cloud-choice" aria-label={cloudLabel} aria-pressed={cloud} onClick={() => onPick("cloud")}>
         <CloudLogo size={18} />
         <strong>{BRAND.CLOUD_NAME}</strong>
         {total > 0 ? <span title={`${awake} of ${total} awake`}>{awake}/{total}</span> : null}
@@ -109,17 +124,44 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
   }, [signIns.computers, signIns.reads]);
   const [params] = useSearchParams();
   const replaceSearch = useReplaceSearch();
-  const requested = params.get(PROVIDER_COMPUTER_PARAM) ?? params.get("machine");
-  const cloud = requested === "cloud" || requested === "ade-cloud"
-    || params.get("tab") === "cloud" || params.get("tab") === "ade-cloud"
-    || (!requested && !computers.length);
+  const raw = params.get(PROVIDER_COMPUTER_PARAM) ?? params.get("machine");
+  const read = raw ? signIns.reads.get(raw) : null;
+  const cloudTarget = raw !== THIS_MACHINE_ID && read?.state === "ok" && read.status.thisComputer.cloudComputer;
+  const requested = raw && provider === "claude" ? claudeMachineParam(raw) : raw;
   const activeId = machines.find((entry) => entry.isActiveBinding)?.machineId;
   const defaultComputer = computers.find((computer) => computer.kind === "this")
     ?? computers.find((computer) => computer.id === activeId) ?? computers[0];
-  const picked = cloud ? null : (requested ? computers.find((computer) => computer.id === requested) : defaultComputer) ?? null;
+  const match = computers.find((computer) => computer.id === requested);
+  // Web has no local computer. Only the local alias can fall back to the
+  // active binding. A stale link to a specific remote must never do that.
+  const missingLocal = requested === THIS_MACHINE_ID && !match;
+  const useDefault = !requested || missingLocal;
+  const cloud = cloudTarget || requested === "cloud" || params.get("tab") === "cloud" || params.get("tab") === "ade-cloud"
+    || (useDefault && !defaultComputer);
+  const picked = cloud ? null : (useDefault ? defaultComputer : match) ?? null;
+  const [summary, setSummary] = useState<{ id: string; text: string } | null>(null);
   const machine = machines.find((entry) => entry.machineId === picked?.id);
   const signingIn = useHasActiveSignIn(picked?.id);
   const lanes = useProviderCloudLanes(cloud);
+  // A newly listed target can identify itself as a Cloud computer before the
+  // index catches up. Don't lock in a fallback or run a linked action on it.
+  const hasAction = params.has("add") || params.has("account");
+  const resolving = (missingLocal || hasAction) && picked != null && signIns.reads.get(picked.id)?.state === "loading";
+  const fallback = !resolving && (cloudTarget || missingLocal) ? picked?.id ?? "cloud" : null;
+  useEffect(() => {
+    if (!fallback && !(cloud && hasAction)) return;
+    replaceSearch((next) => {
+      if (fallback) {
+        next.set(PROVIDER_COMPUTER_PARAM, fallback);
+        next.delete("machine");
+        next.delete("from");
+      }
+      if (cloud) {
+        next.delete("add");
+        next.delete("account");
+      }
+    });
+  }, [cloud, fallback, hasAction, replaceSearch]);
   const pick = (id: string) => replaceSearch((next) => {
     next.set(PROVIDER_COMPUTER_PARAM, id);
     for (const name of ["machine", "from", "add", "account"]) next.delete(name);
@@ -147,17 +189,23 @@ export function MachineFirstProviderPage({ provider, OnComputer }: { provider: P
         </div>
         {brand.bannerArt ? <img src={brand.bannerArt.src} alt="" draggable={false} /> : null}
       </div>
-      <ComputerBar computers={computers} picked={picked} cloud={cloud} onPick={pick} summary={(computer) => computerSummary(provider, computer, signIns)}
+      <ComputerBar computers={computers} picked={picked} cloud={cloud} onPick={pick}
+        summary={(computer) => computer.online && computer.id === picked?.id && summary?.id === computer.id
+          ? summary.text : computerSummary(provider, computer, signIns)}
         awake={lanes.awake} total={lanes.rows.length} />
       {cloud ? <CloudComputerList provider={provider} label={descriptor.label} lanes={lanes} />
+        : resolving ? <div className="kit-card ade-pv-machine-note">Checking computer…</div>
         : offline ? (
           <div className="kit-card ade-pv-machine-note" data-ph-mask="">
             <strong>{picked?.name} is offline{offline.gap?.detail ? ` · ${offline.gap.detail}` : ""}</strong>
             {seen ? <span>Last signed in with {seen}</span> : null}
             Accounts and settings will be available when this computer is back online.
           </div>
-        ) : machine ? <OnComputer key={machine.machineId} providerId={provider} machine={machine} part="machine" />
-          : <div className="kit-card ade-pv-machine-note">This computer isn’t available. Choose another computer above.</div>}
+        ) : machine ? (
+          <ReportSummary.Provider value={setSummary}>
+            <OnComputer key={machine.machineId} providerId={provider} machine={machine} part="machine" />
+          </ReportSummary.Provider>
+        ) : <div className="kit-card ade-pv-machine-note">This computer isn’t available. Choose another computer above.</div>}
     </div>
   );
 }
@@ -177,14 +225,24 @@ export function MachineProviderBody({ descriptor, ctx }: { descriptor: ProviderD
       announce();
     }
   }, [check, reload, announce]);
-  const count = accounts.loading || accounts.bridgeMissing || accounts.error ? null : accounts.instances.filter((entry) =>
-    !entry.sameLoginAs && !accountSignedOut(accounts.snapshot, provider, entry)).length;
+  const logins = accounts.loading || accounts.bridgeMissing || accounts.error ? null
+    : machineLogins(provider, accounts.instances, accounts.snapshot);
+  const report = useContext(ReportSummary);
+  const { machineId } = useSettingsMachineScope();
+  const auth = ctx.status?.availableProviders?.claude?.auth;
+  const summary = provider === "claude" && logins?.signedIn === 0 && auth?.ready && auth.mode === "api_key"
+    ? "API key" : logins?.text;
+  useEffect(() => {
+    if (!summary || !report) return;
+    report({ id: machineId, text: summary });
+    return () => report(null);
+  }, [machineId, report, summary]);
   return (
     <>
       <ProviderAccountsView provider={provider} providerLabel={descriptor.label} accounts={accounts} machineFirst
         onSignInChanged={() => void ctx.actions.refreshStatus({ force: true, silent: true, refreshProvider: provider })}
         onAddOpened={onAddOpened} focusInstanceId={focus?.instanceId} onFocusHandled={focus?.onHandled} />
-      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={count} />
+      <ProviderDetailsBody descriptor={descriptor} ctx={ctx} machineAccounts={logins} />
     </>
   );
 }

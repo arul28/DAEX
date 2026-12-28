@@ -139,6 +139,29 @@ describe("the ADE Cloud lane index across accounts", () => {
 // before the account computer list loads, while keeping ADE_CLOUD_MACHINE_ID
 // selectable as a new-lane destination.
 describe("cross-machine DAEX Cloud fold predicates", () => {
+  it("routes Claude links for Cloud aliases, saved chats and live lane computers to one Cloud tab", async () => {
+    const page = await openWindow();
+    const { settingsRouteFor } = await import("../components/settings/settingsManifest");
+    const { settingsRouteFor: sharedRoute } = await import("../../shared/settingsManifest");
+    const { replaceCloudConnectionTargets } = await import("./cloudSavedChats");
+    const cloudRoute = "/settings?tab=agents&on=cloud#ai-provider-claude";
+    const provider = "agents.provider.claude";
+    for (const id of ["cloud", "ade-cloud", ADE_CLOUD_MACHINE_ID, "cloud-saved:mk-a", "cloud-saved:mk-a#checkout:two"]) {
+      expect(sharedRoute(provider, id)).toBe(cloudRoute);
+    }
+    page.note([laneMachine("a", "Cloud lane")]);
+    replaceCloudConnectionTargets([["relay", "mk-a"]]);
+    try {
+      for (const id of ["mk-a", "relay", "relay#checkout:two"]) {
+        expect(settingsRouteFor(provider, id)).toBe(cloudRoute);
+      }
+      expect(settingsRouteFor(provider, "studio")).toBe("/settings?tab=agents&on=studio#ai-provider-claude");
+      expect(settingsRouteFor("agents.provider.codex", "relay")).toBe("/settings?tab=agents&machine=relay#ai-provider-codex");
+    } finally {
+      replaceCloudConnectionTargets([]);
+    }
+  });
+
   it.each([
     {
       label: "relay connection target registered via replaceCloudConnectionTargets before the index loads",

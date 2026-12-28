@@ -11,6 +11,9 @@
 import {
   SETTINGS_ENTRIES,
   SETTINGS_TABS,
+  claudeMachineParam as sharedClaudeMachineParam,
+  settingsEntryPath as sharedSettingsEntryPath,
+  settingsRouteFor as sharedSettingsRouteFor,
   isAdeCloudSettingEntry,
   settingsEntryById,
   type SettingEntry,
@@ -22,12 +25,18 @@ import {
 } from "../../../shared/settingsManifest";
 import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../shared/adeCloudMachine";
 import { adeCloudEnabled } from "../../state/cloudAccess";
+import { isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { isMacPlatform } from "../../lib/platform";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 import { searchSettings } from "../../../shared/settingsSearch";
 
 export * from "../../../shared/settingsManifest";
+
+// Include the live account index when resolving both incoming links and in-app routes.
+export const claudeMachineParam = (id: string) => sharedClaudeMachineParam(id, isAdeCloudComputer);
+export const settingsEntryPath = (entry: SettingEntry, machineId?: string) => sharedSettingsEntryPath(entry, machineId, isAdeCloudComputer);
+export const settingsRouteFor = (entryId: string, machineId?: string) => sharedSettingsRouteFor(entryId, machineId, isAdeCloudComputer);
 
 /**
  * Whether a setting is reachable from the renderer we are running in. Every

@@ -1,17 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import { CaretDown, Moon } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
+import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../../../shared/adeCloudMachine";
+import { CLOUD_COMPUTER_SIGNED_OUT_CONNECT } from "../../../../../shared/cloudMac";
 import type { CloudLaneMachine } from "../../../../../shared/cloudLaneLaunch";
 import { laneDisplayName } from "../../../../../shared/laneDisplayName";
-import { sameMachineKey } from "../../../../../shared/machineAddress";
+import { MachineConnectError, sameMachineKey } from "../../../../../shared/machineAddress";
+import { THIS_MACHINE_ID } from "../../../../../shared/machineIdentity";
 import { machineScopePin } from "../../../../../shared/machineScope";
 import { providerAccountCanTakeChats, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { connectMachine } from "../../../../lib/machineConnect";
+import { plainErrorText } from "../../../../lib/plainError";
+import { isWebClientMode } from "../../../../lib/webClientMode";
 import { useAdeCloudEnabled } from "../../../../state/cloudAccess";
 import { cloudLaneLifeAvailable } from "../../../cloudLane/cloudLaneActions";
 import { useCloudLanesWithoutComputer } from "../../../cloudLane/cloudLaneStores";
 import { useCloudMachines } from "../../../remoteTargets/useCloudMachines";
-import { dashLanes, STATE_LABEL, type DashLane } from "../../cloudDashboard/cloudDashboardModel";
+import { dashLanes, removedReasonText, STATE_LABEL, type DashLane } from "../../cloudDashboard/cloudDashboardModel";
 import { settingsMachineScope, SettingsMachineScopeProvider, type SettingsMachineScope } from "../../SettingsMachineScope";
 import { ProviderAccountsView, useMachineAccounts } from "../accounts/ProviderAccountsPanel";
 
@@ -21,15 +26,16 @@ export function useProviderCloudLanes(selected: boolean) {
   const { result, loadError, loading, refresh } = useCloudMachines(enabled, { settle: selected });
   const without = useCloudLanesWithoutComputer(enabled && cloudLaneLifeAvailable());
   const rows = useMemo(() => {
-    if (result?.state !== "ok" || result.computersUnread) return [];
+    if (!enabled || result?.state !== "ok" || result.computersUnread) return [];
     return dashLanes({
       machines: result.machines as CloudLaneMachine[], account: result.account, without: without.lanes, now: Date.now(),
     }).sort((a, b) => Number(b.state === "awake") - Number(a.state === "awake"));
-  }, [result, without.lanes]);
+  }, [enabled, result, without.lanes]);
+  const unread = loadError || result?.computersUnread || (result != null && result.state !== "ok");
   return {
-    rows, awake: rows.filter((row) => row.state === "awake").length, refresh,
+    enabled, rows, awake: rows.filter((row) => row.state === "awake").length, refresh,
     loading: enabled && !rows.length && (loading || without.loading),
-    unread: !!loadError || result?.computersUnread || (result != null && result.state !== "ok"),
+    error: unread ? loadError || result?.message || "Cloud computers are unavailable right now." : null,
   };
 }
 
@@ -39,13 +45,14 @@ type LaneProps = Provider & { lane: DashLane; expanded: boolean; toggle: () => v
 export function CloudComputerList({ provider, label, lanes }: Provider & { lanes: ReturnType<typeof useProviderCloudLanes> }) {
   const name = provider === "claude" ? "Claude" : label;
   const [selected, setSelected] = useState<string | null>(null);
+  if (!lanes.enabled) return <div className="kit-card ade-pv-machine-note">{ADE_CLOUD_SIGNED_OUT_SENTENCE}</div>;
   return (
     <div className="ade-pv-cloud-lanes">
       <p>{name} runs as a CLI session on {BRAND.CLOUD_NAME}. Each cloud computer signs in individually when started.</p>
       {!lanes.rows.length ? (
         <div className="kit-card ade-pv-machine-note">
-          {lanes.loading ? "Checking cloud computers…" : lanes.unread ? (
-            <>Cloud computers are unavailable right now. <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
+          {lanes.loading ? "Checking cloud computers…" : lanes.error ? (
+            <>{lanes.error} <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
           ) : `When you start a ${name} CLI lane on ${BRAND.CLOUD_NAME}, you’ll sign in directly on that cloud computer.`}
         </div>
       ) : null}
@@ -62,8 +69,22 @@ export function CloudComputerList({ provider, label, lanes }: Provider & { lanes
   );
 }
 
-function LaneRow({ lane, summary, expanded, toggle }: { lane: DashLane; summary?: string; expanded?: boolean; toggle?: () => void }) {
-  const sleeping = lane.state === "asleep" || lane.state === "none";
+function laneStatus(lane: DashLane, summary?: string) {
+  if (lane.unavailable) return lane.unavailable;
+  if (lane.machine?.signedOut) return CLOUD_COMPUTER_SIGNED_OUT_CONNECT;
+  if (lane.state === "none") return removedReasonText(lane) ?? STATE_LABEL.none;
+  if (lane.state === "asleep") return "Sleeping · signs in when started";
+  if (lane.state === "failed" && lane.machine?.failure) return lane.machine.failure;
+  if (lane.state === "awake" && lane.machine?.state === "running") {
+    return `Awake · ${summary ?? "Waiting for a machine connection"}`;
+  }
+  return lane.mac?.label ?? STATE_LABEL[lane.state];
+}
+
+function LaneRow({ lane, summary, expanded, toggle, retry }: {
+  lane: DashLane; summary?: string; expanded?: boolean; toggle?: () => void; retry?: () => void;
+}) {
+  const sleeping = lane.state === "asleep";
   const os = lane.isMac ? "Mac" : lane.tier ? `Linux · ${lane.tier.label}` : "Linux";
   const content = (
     <>
@@ -73,9 +94,9 @@ function LaneRow({ lane, summary, expanded, toggle }: { lane: DashLane; summary?
         <span className="kit-tag">{os}</span>
       </span>
       <span className="ade-pv-lane-auth" data-ph-mask="">
-        {sleeping ? "Sleeping · signs in when started" : lane.state === "awake"
-          ? `Awake · ${summary ?? "Accounts unavailable"}` : STATE_LABEL[lane.state]}
+        {laneStatus(lane, summary)}
       </span>
+      {retry ? <button type="button" className="kit-btn" onClick={retry}>Retry connection</button> : null}
       {toggle ? <CaretDown size={14} weight="bold" /> : null}
     </>
   );
@@ -85,36 +106,47 @@ function LaneRow({ lane, summary, expanded, toggle }: { lane: DashLane; summary?
 }
 
 function AwakeLane({ machineKey, ...props }: LaneProps & { machineKey: string }) {
-  const [scope, setScope] = useState<SettingsMachineScope | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [connection, setConnection] = useState<SettingsMachineScope | { message: string; retryable: boolean } | null>(null);
   const [retry, setRetry] = useState(0);
   const name = laneDisplayName(props.lane);
   useEffect(() => {
     let current = true;
-    setFailed(false);
+    setConnection(null);
     // Background is essential even for a running box. It may fall asleep after the list was read.
     void connectMachine(machineKey, { background: true }).then((address) => {
       if (!current) return;
-      if (address.kind !== "remote" || !sameMachineKey(machineKey, address.machineKey)) {
-        setFailed(true);
+      // A desktop running on the lane can reach itself. A browser can never use a local pin.
+      const local = address.kind === "this";
+      const verifyKey = !local || address.machineKey != null;
+      if ((local && isWebClientMode()) || (verifyKey && !sameMachineKey(machineKey, address.machineKey))) {
+        setConnection({ message: "The connection doesn’t match this cloud computer.", retryable: false });
         return;
       }
-      const binding = machineScopePin({ kind: "remote", targetId: address.targetId, name });
-      setScope(settingsMachineScope({
-        machineId: address.targetId, machineName: name, isThisMachine: false, isActiveBinding: false,
+      const binding = machineScopePin(local ? { kind: "this", name } : { kind: "remote", targetId: address.targetId, name });
+      setConnection(settingsMachineScope({
+        machineId: local ? THIS_MACHINE_ID : address.targetId, machineName: name, isThisMachine: local, isActiveBinding: false,
+        isCloudComputer: true,
         online: true, target: { kind: "pinned", binding },
       }));
-    }, () => { if (current) setFailed(true); });
+    }, (error: unknown) => {
+      if (!current) return;
+      // A background connection deliberately respects a manual disconnect.
+      // A foreground retry could wake a machine that has since gone to sleep.
+      const refusal = error instanceof MachineConnectError ? error.failure : null;
+      setConnection({
+        message: refusal?.message || plainErrorText(error, "Couldn’t connect to this cloud computer."),
+        retryable: !refusal || refusal.reason === "unreachable" || refusal.reason === "no_room",
+      });
+    });
     return () => { current = false; };
   }, [machineKey, name, retry]);
-  if (!scope && !failed) return <LaneRow lane={props.lane} summary="Checking accounts…" />;
-  if (!scope) return (
-    <div className="kit-card">
-      <LaneRow lane={props.lane} summary="Retry connection" toggle={() => setRetry((value) => value + 1)} />
-    </div>
+  if (!connection) return <LaneRow lane={props.lane} summary="Checking accounts…" />;
+  if ("message" in connection) return (
+    <LaneRow lane={props.lane} summary={connection.message}
+      retry={connection.retryable ? () => setRetry((value) => value + 1) : undefined} />
   );
   return (
-    <SettingsMachineScopeProvider key={scope.pin?.key} scope={scope}>
+    <SettingsMachineScopeProvider key={connection.pin?.key} scope={connection}>
       <CloudAccounts {...props} />
     </SettingsMachineScopeProvider>
   );

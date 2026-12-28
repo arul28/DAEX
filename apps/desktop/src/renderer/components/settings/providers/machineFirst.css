@@ -54,8 +54,8 @@ button.ade-pv-lane-row:hover,
 .ade-pv-machine-hero span[data-ph-mask],
 .ade-pv-login-email,
 .ade-pv-computers strong,
-.ade-pv-lane-id strong,
-.ade-pv-lane-auth { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ade-pv-lane-id strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ade-pv-lane-auth { max-width: 60%; overflow-wrap: anywhere; }
 .ade-pv-computers strong, .ade-pv-lane-id strong { font-size: 13px; font-weight: 550; color: var(--color-fg); }
 .ade-pv-computer-copy small, .ade-pv-login-email { font-size: 11.5px; color: var(--kit-text-2); }
 .ade-pv-computer-rule { width: 1px; height: 28px; margin: 0 6px; background: var(--kit-card-edge); }
@@ -69,7 +69,8 @@ button.ade-pv-lane-row:hover,
   color: var(--kit-text-2);
 }
 .ade-pv-computers .ade-pv-computer-picker { display: none; }
-.ade-pv-computer-picker > svg { margin-left: auto; flex: none; }
+.ade-pv-computer-picker > svg { flex: none; }
+.ade-pv-computer-picker > svg:last-child { margin-left: auto; }
 .ade-pv-computers[data-many] .ade-pv-computer-picker { display: flex; }
 
 .ade-pv-machine .usage-account-head:not(:has(.usage-account-id, .usage-account-marks > *)) { display: none; }
@@ -143,5 +144,5 @@ button.ade-pv-lane-row:hover,
   .ade-pv-computers button { padding: 6px; gap: 6px; }
   .ade-pv-machine .ade-pv-details-pickacct { max-width: 100%; flex-wrap: wrap; }
   .ade-pv-cloud-lanes .ade-pv-lane-row { flex-wrap: wrap; gap: 6px; }
-  .ade-pv-lane-auth { order: 2; width: 100%; padding-left: 23px; }
+  .ade-pv-lane-auth { order: 2; width: 100%; max-width: none; padding-left: 23px; }
 }
