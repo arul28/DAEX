@@ -1,11 +1,12 @@
 import type { ReactNode } from "react";
-import { ArrowRight, Bot, Gauge, Gift, KeyRound, Layers, RefreshCw, UserRound } from "lucide-react";
+import { ArrowRight, Bot, Gift, Infinity as InfinityIcon, KeyRound, Layers, RefreshCw, UserRound } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useDocumentTitle } from "../../../lib/useDocumentTitle";
 import { Container, Sheet } from "../../../components/dx/Section";
 import { Reveal } from "../../../components/dx/Reveal";
 import { cn } from "../../../lib/cn";
-import { ALL_PLAN_MODELS, FREE_MODEL_LOGOS, FREE_MODELS } from "../../../lib/freeModels";
+import { ALL_PLAN_MODELS, DAILY_FREE_MODELS, FREE_MODEL_LOGOS, FREE_MODELS, UNLIMITED_FREE_MODELS } from "../../../lib/freeModels";
+import { FREE_RULES } from "../../../lib/cloudPricing";
 import { AGENTS, MODEL_SOURCES, OPENCODE_PROVIDERS, ProviderMark, providerById, type Provider } from "../../../components/home/providers";
 import { BRAND } from "../../../../../desktop/src/shared/brand";
 import { DownloadCtas, DownloadFinal, PHONE, PRODUCT } from "./common";
@@ -70,9 +71,9 @@ function Stats() {
 
 /** The free section's three facts, beside the real picker capture. */
 const FREE_FACTS: Array<{ title: string; line: string; Icon: typeof Bot }> = [
-  { title: "A fresh allowance every day", line: "Connect GitHub or add a card (no charge) for the full amount.", Icon: RefreshCw },
-  { title: "Cheaper models last longer", line: "GLM and DeepSeek use the least.", Icon: Gauge },
-  { title: "Free to use", line: "Available in the US, Canada, the UK and Australia.", Icon: Gift },
+  { title: `${UNLIMITED_FREE_MODELS.length} unlimited hosted models`, line: "GLM 5.3 Flash and DeepSeek V4.1 Flash don’t drain your daily bar under the hosted cap.", Icon: InfinityIcon },
+  { title: `${DAILY_FREE_MODELS.length} daily-allowance models`, line: `Fresh allowance every day at midnight UTC. Connect GitHub (${FREE_RULES.githubMinAgeDays}+ days) or add a card (no charge) to raise the initial limit.`, Icon: RefreshCw },
+  { title: "Free to use", line: "Available in the US, Canada, the UK and Australia, supported by ads.", Icon: Gift },
 ];
 
 function FreeModelList() {
@@ -86,6 +87,9 @@ function FreeModelList() {
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-2 text-[15px] font-semibold tracking-[-0.01em]">
             <span className="truncate">{model.name}</span>
+            {model.unlimited && (
+              <span className="shrink-0 rounded-full bg-emerald-600/12 px-2 py-0.5 text-[11.5px] font-semibold text-emerald-800 ring-1 ring-emerald-700/20">Unlimited</span>
+            )}
             {model.paidOnly && (
               <span className="shrink-0 rounded-full bg-[color:var(--dx-violet)] px-2 py-0.5 text-[12px] font-bold text-white">Plus</span>
             )}
@@ -201,13 +205,16 @@ export function ModelsPage() {
               lines={["No AI account, no key.", "Free Models."]}
               line={
                 <>
-                  <span>GPT-6, DeepSeek and GLM.</span>
+                  <span>{ALL_PLAN_MODELS.length} models on every plan — {UNLIMITED_FREE_MODELS.length} unlimited.</span>
                   <span>Start coding right away.</span>
                 </>
               }
             />
             <FreeModelList />
             <FreeFacts />
+            <Link to="/free" className="group inline-flex w-fit items-center gap-1.5 text-[15px] font-semibold text-[color:var(--dx-violet-ink)] hover:text-[color:var(--dx-violet)]">
+              See everything included free <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+            </Link>
           </div>
           {/* Real DAEX model picker: the free models under today's bar. */}
           <ScrollTilt>
