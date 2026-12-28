@@ -82,6 +82,7 @@ class FakeSyncClient {
     };
   });
   removeEnvironment = vi.fn(async () => undefined);
+  removeEnvironmentIfMatching = vi.fn(async (): Promise<"removed" | "changed" | "absent"> => "removed");
   sendCommand = vi.fn(async () => ({
     operationId: "op-1",
     ok: true,
@@ -618,7 +619,16 @@ describe("WebMachineSessionManager", () => {
     await manager.connectEnvironment(first.envId);
     const activeKey = manager.getLastActiveMachineKey();
     const failure = new AdeSyncError("original", outcome === "missing" ? "unknown_environment" : "not_connected");
-    const replace = () => manager.replaceEnvironments([first, refreshed]);
+    const invalidate = vi.fn();
+    manager.subscribeEnvironmentInvalidation(invalidate);
+    const replace = () => {
+      manager.replaceEnvironments([first, refreshed]);
+      if (stage !== "refresh") {
+        // A push and auth failure can precede settlement of the old request.
+        client.emitProjectCatalog([{ id: "stale" }]);
+        client.failAuthentication();
+      }
+    };
     if (stage === "admission") {
       // The admission notification runs before the caller resumes to start its dial.
       const unsubscribe = manager.subscribe((snapshot) => {
@@ -646,6 +656,7 @@ describe("WebMachineSessionManager", () => {
     const error = await manager.connectEnvironment(saved.envId).catch((reason: unknown) => reason);
     if (outcome === "reject") expect(error).toBe(failure);
     else expect(expectedErrorKind(error)).toBe("environment");
+    expect(invalidate).not.toHaveBeenCalled();
     expect(client.connect).toHaveBeenCalledTimes(stage === "admission" ? 0 : 1);
     expect(client.getProjectCatalog).toHaveBeenCalledTimes(stage === "catalog" ? 1 : 0);
     expect(client.disconnect).toHaveBeenCalledOnce();
@@ -794,18 +805,92 @@ describe("WebMachineSessionManager", () => {
     }
   });
 
-  it("removes stale browser trust after terminal authentication failure", async () => {
+  it.each([
+    { pairedDeviceId: "new-device" },
+    { hostDeviceId: "new-host" },
+    { accountOwnerUserId: "new-owner" },
+  ])("keeps a rename live but detaches the old pairing and its callbacks on %o", async (change) => {
+    const client = new FakeSyncClient();
+    const accountEvents = vi.spyOn(client, "onAccountProjectsChanged");
+    const catalogs = vi.spyOn(client, "onProjectCatalog");
+    const statuses = vi.spyOn(client, "subscribe");
+    const invalidate = vi.fn();
+    const changed = vi.fn();
+    const manager = new WebMachineSessionManager(client.asClient(), accountClient);
+    manager.subscribeEnvironmentInvalidation(invalidate);
+    manager.subscribeAccountProjectsChanged(changed);
+    const saved = environment(1);
+    manager.replaceEnvironments([saved]);
+    await manager.connectEnvironment(saved.envId);
+    const renamed = { ...saved, machineName: "Renamed" };
+    manager.replaceEnvironments([renamed]);
+    expect(manager.getSession(saved.envId)).toMatchObject({ state: "live", environment: renamed });
+    expect(client.disconnect).not.toHaveBeenCalled();
+    accountEvents.mock.calls[0][0]();
+    expect(changed).toHaveBeenCalledOnce();
+    const before = manager.listCatalogs();
+    const oldCatalog = await client.getProjectCatalog();
+    manager.replaceEnvironments([{ ...renamed, ...change }]);
+    expect(client.disconnect).toHaveBeenCalledOnce();
+    expect(manager.getSession(saved.envId)).toBeNull();
+    // Even notifications queued before unsubscription cannot act on the new record.
+    client.failAuthentication();
+    statuses.mock.calls[0][0](client.getStatus());
+    catalogs.mock.calls[0][0]({ projects: oldCatalog.projects.slice(1) });
+    accountEvents.mock.calls[0][0]();
+    expect(manager.listCatalogs()).toEqual(before);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(changed).toHaveBeenCalledOnce();
+    await manager.connectEnvironment(saved.envId);
+    expect(client.connect).toHaveBeenCalledTimes(2);
+    await manager.forgetEnvironment(saved.envId);
+    expect(client.removeEnvironment).toHaveBeenCalledWith(saved.envId);
+    expect(client.removeEnvironmentIfMatching).not.toHaveBeenCalled();
+    expect(manager.listEnvironments()).toEqual([]);
+  });
+
+  it.each(["removed", "absent", "changed"] as const)("handles terminal authentication failure with %s storage", async (result) => {
+    const client = new FakeSyncClient();
+    client.removeEnvironmentIfMatching.mockResolvedValueOnce(result);
+    const manager = new WebMachineSessionManager(client.asClient(), accountClient);
+    const saved = environment(1);
+    manager.replaceEnvironments([saved]);
+    await manager.connectEnvironment(saved.envId);
+    const cleanup = vi.spyOn(manager, "forgetInvalidatedEnvironment");
+    client.failAuthentication();
+    await expect(cleanup.mock.results[0].value).resolves.toBe(result !== "changed");
+    expect(client.removeEnvironmentIfMatching).toHaveBeenCalledWith(saved.envId, {
+      hostDeviceId: saved.hostDeviceId, pairedDeviceId: saved.pairedDeviceId, accountOwnerUserId: null,
+    });
+    expect(manager.listEnvironments()).toEqual(result === "changed" ? [saved] : []);
+    if (result !== "changed") expect(manager.getSession(saved.envId)).toBeNull();
+    expect(client.removeEnvironment).not.toHaveBeenCalled();
+  });
+
+  it("leaves a new pairing and session alone when a previous rejection finishes", async () => {
     const client = new FakeSyncClient();
     const manager = new WebMachineSessionManager(client.asClient(), accountClient);
-    manager.replaceEnvironments([environment(1)]);
-    await manager.connectEnvironment("machine-1");
-
-    client.failAuthentication();
-
-    await vi.waitFor(() => {
-      expect(client.removeEnvironment).toHaveBeenCalledWith("machine-1");
-      expect(manager.getSession("machine-1")).toBeNull();
+    const saved = environment(1);
+    const replacement = { ...saved, pairedDeviceId: "new-pairing" };
+    manager.replaceEnvironments([saved]);
+    await manager.connectEnvironment(saved.envId);
+    let finish!: () => void;
+    client.removeEnvironmentIfMatching.mockImplementationOnce(() => new Promise<"removed">((resolve) => {
+      finish = () => resolve("removed");
+    }));
+    const cleanup = vi.spyOn(manager, "forgetInvalidatedEnvironment");
+    manager.subscribeEnvironmentInvalidation(async (event) => {
+      await manager.forgetInvalidatedEnvironment(event);
     });
+    client.failAuthentication();
+    expect(Object.keys(cleanup.mock.calls[0][0].pairing).sort()).toEqual(["accountOwnerUserId", "hostDeviceId", "pairedDeviceId"]);
+    manager.replaceEnvironments([replacement]);
+    await manager.connectEnvironment(saved.envId);
+    finish();
+    await expect(cleanup.mock.results[0].value).resolves.toBe(false);
+    expect(manager.getSession(saved.envId)).toMatchObject({ state: "live", environment: replacement });
+    expect(manager.getActiveTargetId()).toBe(saved.envId);
+    expect(client.disconnect).toHaveBeenCalledOnce();
   });
 
   it("reads a cloud computer that announced its rest as asleep at once, and finds it again when the sleep was refused", async () => {

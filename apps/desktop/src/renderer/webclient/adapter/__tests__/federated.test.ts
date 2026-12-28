@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type { BrowserAccountClient } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
-import type { WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
+import type { WebMachineEnvironmentInvalidation, WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
 import { createFederatedWebAdapter } from "../federated";
 import { getWebHostCapabilities } from "../hostCapabilities";
 import { createReconnectHold } from "../reconnectHold";
@@ -145,10 +145,8 @@ function managerFixture() {
     activeProjectId: `project-${targetId}`,
   }));
   const listeners = new Set<(snapshot: { sessions: typeof sessions }) => void>();
-  const invalidationListeners = new Set<(event: {
-    targetId: string;
-    reason: "auth_failed";
-  }) => void | Promise<void>>();
+  const invalidationListeners = new Set<(event: WebMachineEnvironmentInvalidation) => void | Promise<void>>();
+  const environments: Array<{ envId: string }> = [];
   const manager = {
     subscribe: vi.fn((listener: (snapshot: { sessions: typeof sessions }) => void) => {
       listeners.add(listener);
@@ -182,17 +180,16 @@ function managerFixture() {
     park: vi.fn(async () => undefined),
     forgetEnvironment: vi.fn(async () => undefined),
     setProtectedTargetId: vi.fn(),
-    subscribeEnvironmentInvalidation: vi.fn((listener: (event: {
-      targetId: string;
-      reason: "auth_failed";
-    }) => void | Promise<void>) => {
+    forgetInvalidatedEnvironment: vi.fn(async () => true),
+    subscribeEnvironmentInvalidation: vi.fn((listener: (event: WebMachineEnvironmentInvalidation) => void | Promise<void>) => {
       invalidationListeners.add(listener);
       return () => invalidationListeners.delete(listener);
     }),
-    listEnvironments: vi.fn(() => []),
+    listEnvironments: vi.fn(() => environments),
   } as unknown as WebMachineSessionManager;
   return {
     manager,
+    environments,
     fallbackClient,
     fallback,
     clientA,
@@ -225,6 +222,7 @@ function managerFixture() {
       await Promise.all([...invalidationListeners].map((listener) => listener({
         targetId,
         reason: "auth_failed",
+        pairing: { hostDeviceId: "host", pairedDeviceId: "browser", accountOwnerUserId: null },
       })));
     },
   };
@@ -653,10 +651,36 @@ describe("createFederatedWebAdapter", () => {
 
     await fixture.emitInvalidation("machine-a");
 
-    expect(fixture.manager.forgetEnvironment).toHaveBeenCalledWith("machine-a");
+    expect(fixture.manager.forgetInvalidatedEnvironment).toHaveBeenCalledWith({
+      targetId: "machine-a", reason: "auth_failed",
+      pairing: { hostDeviceId: "host", pairedDeviceId: "browser", accountOwnerUserId: null },
+    });
+    expect(fixture.manager.forgetEnvironment).not.toHaveBeenCalled();
     expect(federated.getOpenBindings()).toEqual([]);
     expect(federated.getActiveBinding()).toBeNull();
     expect(fixture.targetA.adapter.dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each(["stale", "replaced"])("preserves the active tab when automatic cleanup is %s", async (state) => {
+    const fixture = managerFixture();
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient,
+      accountKey: "retained-binding",
+      fallbackClient: fixture.fallbackClient,
+    });
+    const binding = await federated.openProject("machine-a", "project-machine-a");
+    vi.mocked(fixture.manager.forgetInvalidatedEnvironment).mockImplementationOnce(async () => {
+      if (state === "stale") return false;
+      fixture.environments.push({ envId: "machine-a" });
+      return true;
+    });
+    await fixture.emitInvalidation("machine-a");
+    expect(fixture.manager.forgetEnvironment).not.toHaveBeenCalled();
+    expect(federated.getOpenBindings()).toEqual([binding]);
+    expect(federated.getActiveBinding()).toEqual(binding);
+    expect(fixture.targetA.adapter.dispose).not.toHaveBeenCalled();
+    federated.dispose();
   });
 
   it("leaves the other tab's machine binding untouched when a tab is activated", async () => {

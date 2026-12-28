@@ -75,6 +75,7 @@ import {
   sharedDefaultIndexedDbStorage,
   WebClientEnvStore,
   type WebClientEnvironmentRecord,
+  type WebClientPairing,
   type WebClientEnvironmentPruneResult,
   type WebClientStorage,
 } from "./envStore";
@@ -529,8 +530,8 @@ export class AdeSyncClient {
       });
       this.beginRestoration(payload);
     });
-    this.connection.on("pairingRejected", ({ envId }) => {
-      void this.removeEnvironment(envId).catch((error: unknown) => {
+    this.connection.on("pairingRejected", ({ envId, ...pairing }) => {
+      void this.removeEnvironmentIfMatching(envId, pairing).catch((error: unknown) => {
         captureError(error, { fingerprint: ["web-sync", "remove-rejected-pairing"] });
       });
     });
@@ -965,6 +966,20 @@ export class AdeSyncClient {
 
   async listEnvironments(): Promise<WebClientEnvironmentRecord[]> {
     return await this.envStore.listEnvironments();
+  }
+
+  async removeEnvironmentIfMatching(envId: string, expected: WebClientPairing) {
+    const generation = this.clientGeneration;
+    await this.drainEnvironmentPersistence();
+    const result = await this.envStore.removeEnvironmentIfMatching(envId, expected);
+    // The manager can reuse a released client while storage is busy.
+    if (result !== "changed" && generation === this.clientGeneration && this.selectedEnvId === envId) {
+      this.disconnect();
+      this.selectedEnvId = null;
+      this.activeProjectId = null;
+      this.emitStatus();
+    }
+    return result;
   }
 
   async removeEnvironment(envId: string): Promise<void> {
