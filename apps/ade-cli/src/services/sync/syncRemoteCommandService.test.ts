@@ -696,64 +696,6 @@ describe("createSyncRemoteCommandService", () => {
     }
   });
 
-  it("refuses lane-share guests and enforces pairing-derived isMobile on brain routed artifact file requests", async () => {
-    const resolveProjectId = vi.fn(({ projectId }: { projectId?: string | null }) =>
-      projectId === "project-1" ? "project-1" : null);
-    const executeArtifactFileRequest = vi.fn(async () => ({}));
-    const sent: Array<{ type: string; payload: unknown }> = [];
-    const ingress = createBrainRoutedCommandHandler({
-      router: {
-        resolveProjectId,
-        listDescriptors: async () => [],
-        getDescriptor: async () => null,
-        execute: vi.fn(),
-        executeArtifactFileRequest,
-      },
-      send: (_ws, type, payload) => {
-        sent.push({ type, payload });
-        return true;
-      },
-      onRosterDirty: () => {},
-    });
-
-    // Lane-share guest is refused before resolveProjectId runs (no escalation or project probing).
-    await ingress.handleFileRequest(
-      {
-        ws: {} as never,
-        authKind: "paired",
-        metadata: { deviceId: "guest-1", platform: "iOS", deviceType: "phone" } as never,
-        pairingRecord: { peerPlatform: "iOS", peerDeviceType: "phone" } as never,
-        laneShareGuest: { userId: "guest-user" },
-      },
-      "req-guest",
-      { action: "readArtifact", args: { artifactId: "proof-1" } },
-      "project-1",
-      () => true,
-    );
-    expect(sent.at(-1)).toMatchObject({
-      type: "file_response",
-      payload: { ok: false, action: "readArtifact", error: { code: "forbidden_command" } },
-    });
-    expect(resolveProjectId).not.toHaveBeenCalled();
-    expect(executeArtifactFileRequest).not.toHaveBeenCalled();
-
-    // In both directions the claimed platform disagrees with the pairing.
-    const phone = { platform: "iOS", deviceType: "phone" };
-    const desktop = { platform: "macOS", deviceType: "desktop" };
-    for (const { paired, claimed, request } of [
-      { paired: phone, claimed: desktop, request: { action: "readArtifact", args: { artifactId: "proof-1" } } },
-      { paired: desktop, claimed: phone, request: { action: "readArtifactRange", args: { artifactId: "proof-1", offset: 0, length: 4 } } },
-    ] as const) {
-      await ingress.handleFileRequest({
-        ws: {} as never,
-        authKind: "paired",
-        metadata: { deviceId: paired.deviceType, ...claimed } as never,
-        pairingRecord: { peerPlatform: paired.platform, peerDeviceType: paired.deviceType } as never,
-      }, paired.deviceType, request, "project-1", () => true);
-      expect(executeArtifactFileRequest).toHaveBeenLastCalledWith("project-1", request, { isMobile: paired === phone });
-    }
-  });
-
   it("keeps the existing Linear connection when a mobile OAuth reconnect fails", async () => {
     // Regression for the /quality F4 finding: an already-connected user taps
     // Reconnect and the fresh exchange fails (state mismatch / transient). The

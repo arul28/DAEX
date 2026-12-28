@@ -1008,6 +1008,10 @@ final class PrMergeMergeStateTests: XCTestCase {
     let overlapping = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
     defer { overlapping.cancel() }
     let overlappingId = try await nextListId(5)
+    // Another list requested during this refresh must use the signature
+    // of the rows committed by it, even when the lane reply is still pending.
+    let following = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
+    defer { following.cancel() }
     var other = prDict(id: "pr-overlap", number: 7, state: "open")
     other["laneId"] = "lane-overlap"
     service.completeCapturedRequestForTesting(requestId: overlappingId, result: [
@@ -1024,7 +1028,13 @@ final class PrMergeMergeStateTests: XCTestCase {
     try await overlapping.value
     XCTAssertTrue(database.fetchActivePullRequestIds().contains("pr-overlap"))
     XCTAssertEqual(prCommandIds("lanes.refreshSnapshots").count, 2)
-    XCTAssertEqual(prCommandIds("prs.list").count, 6)
+    let followingId = try await nextListId(6)
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: followingId)?["ifNoneMatch"] as? String, "active-sig-3")
+    service.completeCapturedRequestForTesting(requestId: followingId, result: [
+      "signature": "active-sig-3", "notModified": true,
+    ])
+    try await following.value
+    XCTAssertEqual(prCommandIds("prs.list").count, 7)
     XCTAssertTrue(prCommandIds("prs.refresh").isEmpty)
   }
 

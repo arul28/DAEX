@@ -5245,7 +5245,7 @@ private struct ActivityFleetSignature: Equatable {
   let savedWork: [RemoteRosterProject]
 }
 
-private struct SyncHydrationProjectScope: Equatable {
+private struct SyncHydrationProjectScope: Hashable {
   let projectId: String
   let rootPath: String?
   let projectSelectionGeneration: UInt64
@@ -6817,6 +6817,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     scope: SyncHydrationProjectScope, recovery: Bool, waiters: [CheckedContinuation<Void, Never>]
   )] = [:]
   private var unresolvedPrLanes: (scope: SyncHydrationProjectScope, ids: Set<String>)?
+  private var prReadWaiters: [SyncHydrationProjectScope: [CheckedContinuation<Void, Never>]] = [:]
   private var latestRemoteDbVersion = 0
   private var outboundLocalDbVersion = 0
   private var outboundCursorPersistTask: Task<Void, Never>?
@@ -15243,9 +15244,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
          payload.lanes.contains(where: { pending.ids.contains($0.id) }) {
         // A previously absent lane became available. Reapply the PR list
         // even if the host sends no further changes to pull_requests.
-        unresolvedPrLanes?.ids.subtract(payload.lanes.map(\.id))
-        dirtyPrCacheIncludesChatLinks = true
-        revalidateCache(.prs, scope: scope)
+        let arrived = pending.ids.intersection(payload.lanes.map(\.id))
+        unresolvedPrLanes?.ids.subtract(arrived)
+        if !arrived.isSubset(of: recoveringPrLaneIds) {
+          dirtyPrCacheIncludesChatLinks = true
+          revalidateCache(.prs, scope: scope)
+        }
       }
       if let signature = payload.signature {
         saveLaneSnapshotSignature(signature, signatureKey: signatureKey, laneIdsDigest: laneIdsDigest)
@@ -16707,14 +16711,42 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       missing = await missingIds()
       try requireCurrentHydrationProjectScope(scope)
     }
-    if unresolvedPrLanes?.scope == scope { missing.subtract(unresolvedPrLanes?.ids ?? []) }
     guard !missing.isEmpty else { return }
+    if let pending = unresolvedPrLanes, pending.scope == scope, missing.isSubset(of: pending.ids) { return }
     // Recover identities only. A signature left by a previous lane read
     // cannot stand in for records that are absent from this database.
     try await refreshLaneSnapshots(
       includeStatus: false, includeDecorations: false, expectedScope: scope, recoveringPrLaneIds: missing
     )
     try requireCurrentHydrationProjectScope(scope)
+  }
+
+  // A lane read can suspend a PR write. Keep each request and its SQLite
+  // commit together so a newer list cannot be pruned by an older reply.
+  // Release between batches and before requesting history or another list.
+  private func beginPrRead(_ scope: SyncHydrationProjectScope) async throws {
+    try requireCurrentHydrationProjectScope(scope)
+    if prReadWaiters[scope] == nil {
+      prReadWaiters[scope] = []
+      return
+    }
+    await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+      prReadWaiters[scope, default: []].append(waiter)
+    }
+    do {
+      try requireCurrentHydrationProjectScope(scope)
+    } catch {
+      endPrRead(scope)
+      throw error
+    }
+  }
+
+  private func endPrRead(_ scope: SyncHydrationProjectScope) {
+    if prReadWaiters[scope]?.isEmpty == false {
+      prReadWaiters[scope]?.removeFirst().resume()
+    } else {
+      prReadWaiters[scope] = nil
+    }
   }
 
   /// PR hydration that stays small on every brain, including ones that
@@ -16739,90 +16771,98 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if consumedDirtyChatLinks { dirtyPrCacheIncludesChatLinks = false }
     if consumedDeferredHistory { deferredPrHistoryProjectId = nil }
     do {
-      var listArgs: [String: Any] = ["conditional": true, "omitNullFields": true]
-      // A filtered list has its own signature. Never use it to prune history.
-      if activeOnly { listArgs["activeOnly"] = true }
-      if let cached = prListsByActiveOnly[activeOnly], cached.key == cacheKey {
-        listArgs["ifNoneMatch"] = cached.signature
-      }
-      let listRaw = try await sendCommand(
-        action: "prs.list",
-        args: listArgs,
-        targetProjectId: scope.projectId,
-        targetProjectRootPath: scope.rootPath,
-        fallbackToActiveProjectScope: false
-      )
-      try requireCurrentHydrationProjectScope(scope)
       let prs: [PrSummary]
-      if let conditional = listRaw as? [String: Any] {
-        let signature = conditional["signature"] as? String
-        if conditional["notModified"] as? Bool == true,
-           let cached = prListsByActiveOnly[activeOnly],
-           cached.key == cacheKey,
-           cached.signature == signature {
-          await awaitEarlierHydrationDecodes()
-          // An earlier full list may have landed during the wait; the newest
-          // cached list for this key wins over the one this reply named.
-          if let current = prListsByActiveOnly[activeOnly], current.key == cacheKey {
-            prs = current.prs
-          } else {
-            prs = cached.prs
-          }
-        } else if conditional["notModified"] as? Bool == true {
-          // "Not modified" for a list this app no longer holds: ask in full.
-          prListsByActiveOnly[activeOnly] = nil
-          listArgs.removeValue(forKey: "ifNoneMatch")
-          let fullRaw = try await sendCommand(
-            action: "prs.list",
-            args: listArgs,
-            targetProjectId: scope.projectId,
-            targetProjectRootPath: scope.rootPath,
-            fallbackToActiveProjectScope: false
-          )
-          try requireCurrentHydrationProjectScope(scope)
-          let fullObject = fullRaw as? [String: Any]
-          prs = try await decodeHydrationPayloadOffMain(fullObject?["prs"] ?? fullRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
-          try requireCurrentHydrationProjectScope(scope)
-          prListsByActiveOnly[activeOnly] = (fullObject?["signature"] as? String).map { (key: cacheKey, signature: $0, prs: prs) }
-        } else {
-          prs = try await decodeHydrationPayloadOffMain(conditional["prs"] ?? listRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
-          try requireCurrentHydrationProjectScope(scope)
-          prListsByActiveOnly[activeOnly] = signature.map { (key: cacheKey, signature: $0, prs: prs) }
+      let authoritativeActiveOnly: Bool
+      let liveLaneIds: Set<String>
+      let missingActivePrIds: [String]
+      do {
+        let serialize = usesMobileCache
+        if serialize { try await beginPrRead(scope) }
+        defer { if serialize { endPrRead(scope) } }
+        var listArgs: [String: Any] = ["conditional": true, "omitNullFields": true]
+        // A filtered list has its own signature. Never use it to prune history.
+        if activeOnly { listArgs["activeOnly"] = true }
+        if let cached = prListsByActiveOnly[activeOnly], cached.key == cacheKey {
+          listArgs["ifNoneMatch"] = cached.signature
         }
-      } else {
-        prs = try await decodeHydrationPayloadOffMain(listRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
-        try requireCurrentHydrationProjectScope(scope)
-        prListsByActiveOnly[activeOnly] = nil
-      }
-      try requireCurrentHydrationProjectScope(scope)
-      // List only: "none" tells hydration it carries no snapshot information,
-      // so no cached snapshot is cleared here. Every database write in PR
-      // hydration runs off the main actor: a stale-row prune behind a changeset
-      // apply hung the app on the main thread.
-      try await ensurePullRequestLanes(prs, scope: scope)
-      let listPayload = PullRequestRefreshPayload(refreshedCount: prs.count, prs: prs, snapshots: [], snapshotScope: "none")
-      // A list of the open PRs only says nothing about the others: keep them.
-      let authoritativeActiveOnly = activeOnly && (listRaw is [String: Any])
-      let pruneStale = !authoritativeActiveOnly
-      let persistChatLinks = usesMobileCache
-      let (liveLaneIds, missingActivePrIds) = try await performDatabaseOffMain { database in
-        try database.replacePullRequestHydration(
-          listPayload,
-          pruneStale: pruneStale,
-          expectedProjectId: scope.projectId,
-          persistChatLinks: persistChatLinks
+        let listRaw = try await sendCommand(
+          action: "prs.list",
+          args: listArgs,
+          targetProjectId: scope.projectId,
+          targetProjectRootPath: scope.rootPath,
+          fallbackToActiveProjectScope: false
         )
-        let missing: [String]
-        if persistChatLinks && authoritativeActiveOnly {
-          let returnedIds = Set(prs.map(\.id))
-          missing = database.fetchActivePullRequestIds().filter { !returnedIds.contains($0) }
+        try requireCurrentHydrationProjectScope(scope)
+        if let conditional = listRaw as? [String: Any] {
+          let signature = conditional["signature"] as? String
+          if conditional["notModified"] as? Bool == true,
+             let cached = prListsByActiveOnly[activeOnly],
+             cached.key == cacheKey,
+             cached.signature == signature {
+            await awaitEarlierHydrationDecodes()
+            // An earlier full list may have landed during the wait; the newest
+            // cached list for this key wins over the one this reply named.
+            if let current = prListsByActiveOnly[activeOnly], current.key == cacheKey {
+              prs = current.prs
+            } else {
+              prs = cached.prs
+            }
+          } else if conditional["notModified"] as? Bool == true {
+            // "Not modified" for a list this app no longer holds: ask in full.
+            prListsByActiveOnly[activeOnly] = nil
+            listArgs.removeValue(forKey: "ifNoneMatch")
+            let fullRaw = try await sendCommand(
+              action: "prs.list",
+              args: listArgs,
+              targetProjectId: scope.projectId,
+              targetProjectRootPath: scope.rootPath,
+              fallbackToActiveProjectScope: false
+            )
+            try requireCurrentHydrationProjectScope(scope)
+            let fullObject = fullRaw as? [String: Any]
+            prs = try await decodeHydrationPayloadOffMain(fullObject?["prs"] ?? fullRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
+            try requireCurrentHydrationProjectScope(scope)
+            prListsByActiveOnly[activeOnly] = (fullObject?["signature"] as? String).map { (key: cacheKey, signature: $0, prs: prs) }
+          } else {
+            prs = try await decodeHydrationPayloadOffMain(conditional["prs"] ?? listRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
+            try requireCurrentHydrationProjectScope(scope)
+            prListsByActiveOnly[activeOnly] = signature.map { (key: cacheKey, signature: $0, prs: prs) }
+          }
         } else {
-          missing = []
+          prs = try await decodeHydrationPayloadOffMain(listRaw, as: [PrSummary].self, domainLabel: "pull request", decoder: decoder)
+          try requireCurrentHydrationProjectScope(scope)
+          prListsByActiveOnly[activeOnly] = nil
         }
-        let live = skipSnapshots ? [] : database.fetchLanes(includeArchived: false).map(\.id)
-        return (Set(live), missing)
+        try requireCurrentHydrationProjectScope(scope)
+        // List only: "none" tells hydration it carries no snapshot information,
+        // so no cached snapshot is cleared here. Every database write in PR
+        // hydration runs off the main actor: a stale-row prune behind a changeset
+        // apply hung the app on the main thread.
+        try await ensurePullRequestLanes(prs, scope: scope)
+        let listPayload = PullRequestRefreshPayload(refreshedCount: prs.count, prs: prs, snapshots: [], snapshotScope: "none")
+        // A list of the open PRs only says nothing about the others: keep them.
+        authoritativeActiveOnly = activeOnly && (listRaw is [String: Any])
+        let pruneStale = !authoritativeActiveOnly
+        let persistChatLinks = usesMobileCache
+        (liveLaneIds, missingActivePrIds) = try await performDatabaseOffMain { database in
+          try database.replacePullRequestHydration(
+            listPayload,
+            pruneStale: pruneStale,
+            expectedProjectId: scope.projectId,
+            persistChatLinks: persistChatLinks
+          )
+          let missing: [String]
+          if persistChatLinks && authoritativeActiveOnly {
+            let returnedIds = Set(prs.map(\.id))
+            missing = database.fetchActivePullRequestIds().filter { !returnedIds.contains($0) }
+          } else {
+            missing = []
+          }
+          let live = skipSnapshots ? [] : database.fetchLanes(includeArchived: false).map(\.id)
+          return (Set(live), missing)
+        }
+        try requireCurrentHydrationProjectScope(scope)
       }
-      try requireCurrentHydrationProjectScope(scope)
       if authoritativeActiveOnly && !missingActivePrIds.isEmpty {
         // Previously open/draft PRs disappeared from an authoritative active
         // list (merged, closed, or deleted). Reconcile via host-local full
@@ -16837,6 +16877,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         // ("Couldn't load your pull requests — Retry"), because `PrDetailView`
         // loads live detail on demand via `prs.getMobileGithubDetail`.
         do {
+          let serialize = usesMobileCache
+          if serialize { try await beginPrRead(scope) }
+          defer { if serialize { endPrRead(scope) } }
           let raw = try await sendCommand(
             action: "prs.refresh",
             args: ["prIds": batch, "includeSnapshots": "active"],
@@ -17002,6 +17045,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           }
         }
       } else {
+        let serialize = usesMobileCache
+        if serialize { try await beginPrRead(scope) }
+        defer { if serialize { endPrRead(scope) } }
         let pruneStale = prId == nil
         let consumedDirtyChatLinks = pruneStale && dirtyPrCacheIncludesChatLinks
         let consumedDeferredHistory = pruneStale && deferredPrHistoryProjectId == scope.projectId
