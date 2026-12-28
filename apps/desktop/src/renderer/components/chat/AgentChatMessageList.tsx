@@ -3647,12 +3647,8 @@ function renderEvent(
           // attachments are marked to skip.
           data-chat-find-text=""
         >
-          {/* Frosted so the actions stay legible over a long first line or a
-              brief's heading, instead of printing on top of the words. The
-              blur comes with the hover that shows them: a backdrop-filter on
-              the page, even an invisible one, makes Chromium on macOS redraw
-              the whole window for every change. */}
-          <div data-ade-find-skip="" className="absolute right-1.5 top-1.5 z-10 flex items-center gap-1 rounded-md bg-black/30 px-1 py-0.5 opacity-0 transition-opacity duration-200 group-hover/user-card:opacity-100 group-hover/user-card:backdrop-blur-md focus-within:opacity-100 focus-within:backdrop-blur-md">
+          {/* On macOS the actions use a solid backing over long first lines. */}
+          <div data-ade-find-skip="" className="ade-chat-user-actions absolute right-1.5 top-1.5 z-10 flex items-center gap-1 rounded-md bg-black/30 px-1 py-0.5 opacity-0 transition-opacity duration-200 group-hover/user-card:opacity-100 group-hover/user-card:backdrop-blur-md focus-within:opacity-100 focus-within:backdrop-blur-md">
             {/* When the person sent it: a send held while its computer woke
                 carries that time (`sentAt`); the row's own is when it got there. */}
             {envelope.timestampSynthetic === true && !event.sentAt
@@ -7652,8 +7648,7 @@ function AgentChatMessageListMain({
    * (clamped and rounded). That position is what the write's own scroll event
    * is matched against, and where the reader's next move is measured from.
    */
-  const writeListScrollTop = useCallback((el: HTMLElement, top: number): number => {
-    const before = el.scrollTop;
+  const writeListScrollTop = useCallback((el: HTMLElement, top: number, before = el.scrollTop): number => {
     el.scrollTop = top;
     const landed = el.scrollTop;
     if (landed !== before) {
@@ -9555,15 +9550,21 @@ function AgentChatMessageListMain({
     if (foldId && !openTurnFolds.has(foldId)) return foldId;
     return thoughtRunKeyByMember.get(forkHistoryDividerLogicalKey) ?? forkHistoryDividerLogicalKey;
   }, [foldIdByHiddenRowKey, forkHistoryDividerLogicalKey, openTurnFolds, thoughtRunKeyByMember]);
-  // Measured heights are kept for every LOGICAL row (plus fold rows), not just
-  // the drawn ones: a row hidden by a closed fold keeps its height, so opening
-  // the fold again lays out on real heights instead of estimates.
-  const prevMeasuredKeySourcesRef = useRef<{ keys: readonly string[]; folds: readonly unknown[] } | null>(null);
+  // Keep heights for folded-away rows and for rows added when drawing the list
+  // (e.g. "New since" and wake chains). Dropping a mounted divider's height
+  // leaves a gap that switches sides when the reader scrolls off the bottom.
+  const prevMeasuredKeySourcesRef = useRef<{
+    presented: readonly string[];
+    grouped: readonly string[];
+    folds: readonly unknown[];
+  } | null>(null);
   if (
-    prevMeasuredKeySourcesRef.current?.keys !== presentedRowKeys
+    prevMeasuredKeySourcesRef.current?.presented !== presentedRowKeys
+    || prevMeasuredKeySourcesRef.current?.grouped !== groupedRowKeys
     || prevMeasuredKeySourcesRef.current?.folds !== turnFolds
   ) {
     const liveKeys = new Set(presentedRowKeys);
+    for (const key of groupedRowKeys) liveKeys.add(key);
     for (const fold of turnFolds) liveKeys.add(fold.foldId);
     for (const key of measuredHeights.current.keys()) {
       if (liveKeys.has(key)) continue;
@@ -9573,7 +9574,7 @@ function AgentChatMessageListMain({
     for (const key of rowEstimatesRef.current.byKey.keys()) {
       if (!liveKeys.has(key)) rowEstimatesRef.current.byKey.delete(key);
     }
-    prevMeasuredKeySourcesRef.current = { keys: presentedRowKeys, folds: turnFolds };
+    prevMeasuredKeySourcesRef.current = { presented: presentedRowKeys, grouped: groupedRowKeys, folds: turnFolds };
   }
   // Streaming-text paint smoothness (perf runs only). `showStreamingIndicator`
   // is the same turn-active signal that drives the WorkingIndicator, so the rAF
@@ -9715,9 +9716,12 @@ function AgentChatMessageListMain({
   }, [stickToBottom]);
 
   const pinScrollToBottomNow = useCallback((el: HTMLElement) => {
-    const pinTarget = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (Math.abs(el.scrollTop - pinTarget) < 1) return;
-    commitPinnedScrollTop(writeListScrollTop(el, pinTarget));
+    // scrollHeight and clientHeight round independently to CSS pixels.
+    // Their difference can leave a pinned reply a device pixel short on
+    // Retina. Let the browser clamp to the actual end, including fractions.
+    const before = el.scrollTop;
+    const landed = writeListScrollTop(el, el.scrollHeight, before);
+    if (landed !== before) commitPinnedScrollTop(landed);
   }, [commitPinnedScrollTop, writeListScrollTop]);
 
   // The composer floats over the bottom of this list (see ChatSurfaceShell
