@@ -135,8 +135,11 @@ export function CloudSignIns() {
     }));
   }, [account, cloud, descriptors, keyringIsThisComputer, saved]);
   const ready = rows.filter((row) => row.tile.state === "connected");
-  const perComputer = rows.find((row) => row.descriptor.id === "claude");
-  const rest = rows.filter((row) => row.tile.state !== "connected" && row !== perComputer);
+  const perComputer = rows.filter(
+    (row) => row.tile.state !== "connected" && (row.descriptor.id === "claude" || row.descriptor.id === "codex"),
+  );
+  const perComputerSet = new Set(perComputer);
+  const rest = rows.filter((row) => row.tile.state !== "connected" && !perComputerSet.has(row));
   const on = cloudSignInsOn(account);
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;
@@ -255,15 +258,27 @@ export function CloudSignIns() {
                   </button>
                 </li>
               ))}
-              {perComputer ? (
-                <li key={perComputer.descriptor.id} className="adecd-signin">
-                  <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(perComputer.descriptor, 22)}</span>
-                  <span className="adecd-signin-text">
-                    <b>{perComputer.descriptor.label}</b>
-                    <span className="adecd-signin-wrap">{perComputer.tile.chipLabel}</span>
-                  </span>
-                </li>
-              ) : null}
+              {perComputer.map(({ descriptor, tile }) => (
+                descriptor.id === "codex" ? (
+                  <li key={descriptor.id}>
+                    <button type="button" className="adecd-signin" onClick={() => open(descriptor.id)}>
+                      <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
+                      <span className="adecd-signin-text">
+                        <b>{descriptor.label}</b>
+                        <span className="adecd-signin-wrap">{tile.chipLabel} · Optional OpenAI API key</span>
+                      </span>
+                    </button>
+                  </li>
+                ) : (
+                  <li key={descriptor.id} className="adecd-signin">
+                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
+                    <span className="adecd-signin-text">
+                      <b>{descriptor.label}</b>
+                      <span className="adecd-signin-wrap">{tile.chipLabel}</span>
+                    </span>
+                  </li>
+                )
+              ))}
             </ul>
             {rest.length ? (
               <div className="adecd-signin-rest">

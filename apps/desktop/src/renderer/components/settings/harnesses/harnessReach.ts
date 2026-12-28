@@ -34,10 +34,8 @@ import {
 } from "../../../../shared/harnessPresets";
 import {
   encodeRoutePresetId,
-  harnessAcceptsRoutes,
   harnessRouteBlockedReason,
   launchModelIdFor,
-  resolveHarnessRoute,
   routeForListedModel,
   ROUTABLE_HARNESSES,
   type HarnessRoute,
@@ -267,36 +265,7 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
     });
   }
 
-  // 3 — only accounts that the subscription proxy can use.
-  if (harnessAcceptsRoutes(harness)) {
-    for (const account of inputs.accounts) {
-      if (account.provider === harness || !isHarnessPresetSubscriptionProvider(account.provider)) continue;
-      const source: HarnessPresetSource = { kind: "account", provider: account.provider, instanceId: account.instanceId };
-      const key = `account:${account.instanceId}`;
-      const models = inputs.nativeModels[account.provider].map((model) =>
-        nativeRow(key, model, resolveHarnessRoute({ harness, source, modelId: model.id })),
-      );
-      if (models.length === 0) continue;
-      const providerLabel = harnessAccountProviderLabel(account.provider);
-      groups.push({
-        key,
-        kind: "subscription",
-        label: `${providerLabel} · ${account.label}`,
-        detail: account.signedIn && !account.loginBroken
-          ? "Your sign-in, no extra login"
-          : `Signed out · sign in to ${providerLabel} under Providers to use it here`,
-        logoProvider: account.provider,
-        source,
-        models,
-        unreachable: [],
-        accountLabel: account.label,
-        plan: account.plan ?? null,
-        ...(!account.signedIn || account.loginBroken ? { signedOut: true } : {}),
-        // The launch lends an old `subscription` preset the user's default account.
-        ...(account.isDefault ? { defaultAccount: true } : {}),
-      });
-    }
-  }
+  // 3 — Claude and Codex accounts stay native only and are never lent through the proxy.
 
   return groups;
 }
@@ -320,11 +289,7 @@ export function reachableKeyFor(
   const id = model.trim();
   if (!id) return null;
   for (const group of groups) {
-    const legacySubscription = source.kind === "subscription"
-      && group.defaultAccount === true
-      && group.source.kind === "account"
-      && group.source.provider === source.provider;
-    if (!sameSource(group.source, source) && !legacySubscription) continue;
+    if (!sameSource(group.source, source)) continue;
     const row = group.models.find((entry) => entry.id === id || entry.launchModelId === id);
     if (row) return row.key;
   }

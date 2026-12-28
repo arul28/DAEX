@@ -115,8 +115,9 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
-import { resolveAutomationModelRoute } from "./automationModelRoute";
-import { unattendedClaudeModelRefusal, unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
+import { resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
+import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
@@ -4356,7 +4357,7 @@ export function createAutomationService({
       // A brief or a prompted fork sends a turn in a new Work chat. Check
       // before creating the lane, including rules saved by older clients.
       if (mode === "brief" || handoffNote) {
-        const refusal = unattendedClaudeModelRefusal(targetModelId, projectRoot);
+        const refusal = unattendedSubscriptionModelRefusal(targetModelId, projectRoot);
         if (refusal) throw new AdeExpectedError(refusal, "user");
       }
       let targetLaneId: string | null = null;
@@ -5027,11 +5028,12 @@ export function createAutomationService({
     route: ReturnType<typeof resolveAutomationModelRoute>,
     laneId: string | null,
   ) => {
-    if (provider !== "claude") return;
-    const refusal = await unattendedClaudeTurnRefusal(
+    if (provider !== "claude" && provider !== "codex") return;
+    const refusal = await unattendedSubscriptionTurnRefusal(
       provider,
-      { ...process.env, ...route?.env },
+      harnessPreflightEnv(provider, route?.env),
       laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
+      { codexConfigToml: route?.codexConfigToml },
     );
     if (refusal) throw new AdeExpectedError(refusal, "user");
   };

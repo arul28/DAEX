@@ -1,16 +1,13 @@
 /** Lend only access tokens of supported subscriptions. Their own CLIs retain
- * the refresh tokens and handle renewals. Claude Code always signs in natively. */
+ * the refresh tokens and handle renewals. Claude Code and Codex always sign in natively. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { resolveCodexExecutable } from "../../../../desktop/src/main/services/ai/codexExecutable";
-import { readCodexKeyringAuth } from "../../../../desktop/src/main/services/ai/codexKeyringAuth";
 import { resolveGrokExecutable } from "../../../../desktop/src/main/services/ai/acpExecutables";
 import {
-  codexConfigHome,
   devinCredentialFiles,
   grokConfigHome,
   kimiCodeConfigHome,
@@ -24,7 +21,7 @@ import {
   type OffThreadChild,
 } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
 import { terminateProcessTree } from "../../../../desktop/src/main/services/shared/processExecution";
-import { CODEX_APP_SERVER_STARTUP_ARGS, providerSelfUpdateEnv } from "../../../../desktop/src/shared/pinnedToolSpawnEnv";
+import { providerSelfUpdateEnv } from "../../../../desktop/src/shared/pinnedToolSpawnEnv";
 import {
   HARNESS_PRESET_SUBSCRIPTION_PROVIDERS,
   type HarnessPresetSubscriptionProvider,
@@ -51,9 +48,6 @@ type CliLogin = {
   accessToken: string;
   expiresAtMs: number | null;
   email: string | null;
-  /** Codex only: the proxy sends these as the ChatGPT account headers. */
-  idToken?: string;
-  accountId?: string;
   /** Provider-specific fields the proxy's executor reads (Kimi's device id, Muse's key form). */
   extra?: Record<string, string>;
 };
@@ -66,7 +60,6 @@ export type BorrowedLoginOutcome = {
 
 const BORROWED_FILE_PREFIX = "ade-borrow-";
 export const BORROW_RENEW_AHEAD_MS: Record<BorrowableProvider, number> = {
-  codex: 24 * 60 * 60_000,
   // Grok CLI 1.0.46 renews its 6-hour token only near expiry (yes at 240 s
   // left, no at 1200 s).
   grok: 200_000,
@@ -80,7 +73,6 @@ export const BORROW_RENEW_AHEAD_MS: Record<BorrowableProvider, number> = {
 
 /** The proxy's own name for each provider's auth file `type` (CLIProxyAPI 8.0.48). */
 const PROXY_AUTH_TYPE: Record<BorrowableProvider, string> = {
-  codex: "codex",
   grok: "xai",
   kimi: "kimi",
   devin: "devin",
@@ -123,64 +115,9 @@ function borrowedLoginFileProvider(name: string): BorrowableProvider | null {
   return BORROWABLE_PROVIDERS.find((provider) => rest.startsWith(`${provider}-`)) ?? null;
 }
 
-function jwtClaims(token: string | undefined): Record<string, unknown> | null {
-  const payload = token?.split(".")[1];
-  if (!payload) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
 function stringField(record: Record<string, unknown> | null | undefined, key: string): string | undefined {
   const value = record?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-/**
- * The machine's own login: the account whose id is the provider slug. It reads
- * and renews with no config-home variable, exactly as ADE launches it
- * (`isBaseProviderInstance`). Not `isDefault`, which is the account the user
- * picked for new chats and can be any of them.
- */
-function isBaseLogin(account: BorrowableAccount): boolean {
-  return account.id === account.provider;
-}
-
-/** The base Codex account follows `CODEX_HOME`, as the Codex reader does. */
-function codexHomeFor(account: BorrowableAccount, env: NodeJS.ProcessEnv): string {
-  return isBaseLogin(account) ? codexConfigHome({ env }) : path.resolve(account.configHome);
-}
-
-async function readCodexLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv, fresh = false): Promise<CliLogin | null> {
-  const codexHome = codexHomeFor(account, env);
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(fs.readFileSync(path.join(codexHome, "auth.json"), "utf8")) as Record<string, unknown>;
-  } catch {
-    // Codex set to keep its login in the OS keyring has no `auth.json`.
-    const fromKeyring = await readCodexKeyringAuth(codexHome, { fresh });
-    if (!fromKeyring) return null;
-    try {
-      parsed = JSON.parse(fromKeyring) as Record<string, unknown>;
-    } catch {
-      return null;
-    }
-  }
-  const tokens = parsed.tokens && typeof parsed.tokens === "object" ? parsed.tokens as Record<string, unknown> : null;
-  const accessToken = stringField(tokens, "access_token");
-  if (!accessToken) return null;
-  const idToken = stringField(tokens, "id_token");
-  const exp = jwtClaims(accessToken)?.exp;
-  return {
-    accessToken,
-    expiresAtMs: typeof exp === "number" ? exp * 1000 : null,
-    email: stringField(jwtClaims(idToken), "email") ?? null,
-    ...(idToken ? { idToken } : {}),
-    ...(stringField(tokens, "account_id") ? { accountId: stringField(tokens, "account_id") } : {}),
-  };
 }
 
 /** Grok's `auth.json` keys one login per issuer; its `key` is the bearer. */
@@ -283,9 +220,8 @@ function kimiLoginUsable(env: NodeJS.ProcessEnv): boolean {
   return login !== null && (login.expiresAtMs == null || login.expiresAtMs - Date.now() >= BORROW_MIN_REMAINING_MS);
 }
 
-function readLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv, fresh = false): Promise<CliLogin | null> {
+function readLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise<CliLogin | null> {
   switch (account.provider) {
-    case "codex": return readCodexLogin(account, env, fresh);
     case "grok": return Promise.resolve(readGrokLogin(account));
     case "kimi": return Promise.resolve(readKimiLogin(env));
     case "devin": return Promise.resolve(readDevinLogin(env));
@@ -351,22 +287,6 @@ function exchange(args: {
   });
 }
 
-function renewCodexLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise<boolean> {
-  const executable = resolveCodexExecutable({ env });
-  if (!executable.path) return Promise.resolve(false);
-  return exchange({
-    command: executable.path,
-    argv: [...CODEX_APP_SERVER_STARTUP_ARGS, "app-server"],
-    env: { ...env, ...providerSelfUpdateEnv("codex"), CODEX_HOME: codexHomeFor(account, env) },
-    writes: [
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "ade-login-lender", version: "1" }, capabilities: {} } }),
-      JSON.stringify({ jsonrpc: "2.0", method: "initialized" }),
-      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/read", params: { refreshToken: true } }),
-    ],
-    done: (stdout) => /"id"\s*:\s*2\b/.test(stdout),
-  });
-}
-
 function renewGrokLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise<boolean> {
   const executable = resolveGrokExecutable({ env });
   if (!executable.path) return Promise.resolve(false);
@@ -392,7 +312,6 @@ export function renewProviderLogin(account: BorrowableAccount, env: NodeJS.Proce
 
 function renewLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise<boolean> {
   switch (account.provider) {
-    case "codex": return renewCodexLogin(account, env);
     case "grok": return renewGrokLogin(account, env);
     // No headless renew (Kimi), or nothing that expires (Devin, Muse).
     default: return Promise.resolve(false);
@@ -419,8 +338,6 @@ function borrowedFileBody(account: BorrowableAccount, login: CliLogin, now: numb
     prefix: borrowedLoginPrefix(account.provider, account.id),
     ...(login.email ? { email: login.email } : {}),
     access_token: login.accessToken,
-    ...(login.idToken ? { id_token: login.idToken } : {}),
-    ...(login.accountId ? { account_id: login.accountId } : {}),
     ...(expired ? { expired } : {}),
     ...login.extra,
     last_refresh: new Date(now).toISOString(),
@@ -542,7 +459,7 @@ export async function syncBorrowedLogins(args: {
     if (login && args.renew && nearExpiry(login)) {
       const ok = await withRenewLock(args.authDir, () => renew(account, env));
       if (ok) {
-        const after = await readLogin(account, env, true);
+        const after = await readLogin(account, env);
         renewed = Boolean(after && after.accessToken !== login.accessToken);
         login = after ?? login;
       }
@@ -573,7 +490,6 @@ export async function syncBorrowedLogins(args: {
     outcomes.push({ provider: account.provider, instanceId: account.id, status: renewed ? "renewed" : "lent" });
   }
 
-  // Preserve Codex files if the registry could not be read.
   const listed = new Set<string>([...CLI_LOGIN_PROVIDERS, ...args.accounts.map((account) => account.provider)]);
   let entries: string[] = [];
   try {
@@ -582,8 +498,8 @@ export async function syncBorrowedLogins(args: {
     entries = [];
   }
   for (const name of entries) {
-    // Remove only DAEX's obsolete copies, even on a failed registry read.
-    if (isBorrowedLoginFileName(name) && name.startsWith("ade-borrow-claude-")) {
+    // Remove only DAEX's obsolete copies (retired Claude and Codex borrowed files).
+    if (isBorrowedLoginFileName(name) && (name.startsWith("ade-borrow-claude-") || name.startsWith("ade-borrow-codex-"))) {
       removeQuietly(path.join(args.authDir, name));
       continue;
     }
@@ -605,7 +521,7 @@ export type BorrowedModel = { id: string; label: string };
  * under its upstream owner, belongs to that provider.
  */
 export function writeBorrowedModelCache(proxyDir: string, listed: ReadonlyArray<{ id?: unknown; owned_by?: unknown }>): void {
-  const ownerProvider: Record<string, BorrowableProvider> = { openai: "codex", xai: "grok", moonshot: "kimi", meta: "muse" };
+  const ownerProvider: Record<string, BorrowableProvider> = { xai: "grok", moonshot: "kimi", meta: "muse" };
   const byProvider: Partial<Record<BorrowableProvider, BorrowedModel[]>> = {};
   for (const entry of listed) {
     const rawId = typeof entry.id === "string" ? entry.id.trim() : "";

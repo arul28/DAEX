@@ -288,7 +288,8 @@ export function AdeCloudProvidersView({
         <div className="ade-pvl-grid">
           {tiles.map(({ descriptor, tile }) => {
             const brand = providerBrand(descriptor.id);
-            const perComputer = descriptor.id === "claude";
+            const claudeOnly = descriptor.id === "claude";
+            const perComputer = claudeOnly || (descriptor.id === "codex" && tile.state !== "connected");
             return (
               <ProviderTileView
                 key={descriptor.id}
@@ -301,7 +302,7 @@ export function AdeCloudProvidersView({
                 action={tileAction(descriptor, tile)}
                 row={tile.row}
                 wrapFacts
-                onOpen={!perComputer && onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
+                onOpen={!claudeOnly && onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
               />
             );
           })}

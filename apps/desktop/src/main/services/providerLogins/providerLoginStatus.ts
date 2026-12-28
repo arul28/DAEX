@@ -96,7 +96,7 @@ export function createStatus(s: SyncShared) {
       signIns,
       providers,
       offHere: jobs.offHereStatus(accountUserId, vault).filter((entry) => !provider || entry.provider === provider),
-      ...(!provider || provider === "codex" ? { codexAccounts: jobs.codexAccounts?.status(accountUserId, vault) ?? [] } : {}),
+      ...(!provider || provider === "codex" ? { codexAccounts: [] } : {}),
       ...(!provider ? { gitHub: vault && accountUserId ? accountGithubVaultSummary(vault) : { ghCli: false, pat: false } } : {}),
       applied: deps.cloudComputer && !deps.staticOff ? appliedStatus(provider ?? null) : null,
     };

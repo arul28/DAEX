@@ -44,9 +44,9 @@ export function RoutingSwitch({
 }
 
 /**
- * Which routing switches mean something: Smart balance with two logins of
- * their own (a copy of another account's login adds no room), and also while
- * it is on, so it can be turned off; Auto-start for Codex only.
+ * Which routing switches mean something: Smart balance for Claude with two logins
+ * of their own (a copy of another account's login adds no room), and also while
+ * it is on, so it can be turned off. Codex does not offer Smart balance or Auto-start.
  */
 export function routingSwitchesShown(
   provider: ProviderInstanceProvider,
@@ -55,8 +55,8 @@ export function routingSwitchesShown(
   snapshot: UsageSnapshot | null,
 ): { smartBalance: boolean; autoStart: boolean } {
   return {
-    smartBalance: countProviderLogins(instances) >= 2 || settings.smartBalance === true,
-    autoStart: provider === "codex" && providerOffersAutoStart(snapshot, provider),
+    smartBalance: provider !== "codex" && (countProviderLogins(instances) >= 2 || settings.smartBalance === true),
+    autoStart: providerOffersAutoStart(snapshot, provider),
   };
 }
 

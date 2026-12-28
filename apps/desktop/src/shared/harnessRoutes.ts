@@ -23,6 +23,7 @@ import { encodeOpenCodeRegistryId, getModelById } from "./modelRegistry";
 import { isOpenCodeHouseProvider } from "./opencodeProviders";
 import {
   CLAUDE_NATIVE_ONLY,
+  CODEX_NATIVE_ONLY,
   HARNESS_PRESET_BODIES,
   type HarnessPresetBody,
   type HarnessPresetSource,
@@ -259,7 +260,7 @@ export type HarnessSourceSignInKind = "key" | "oauth" | "external";
  */
 const OPENCODE_SUBSCRIPTION_ONLY_REASONS: Readonly<Record<string, string>> = {
   openai:
-    "The OpenAI sign-in inside OpenCode is a ChatGPT subscription; it only answers inside OpenCode. Use an OpenAI API key, or pick your Codex account's ChatGPT sign-in instead: it works in any harness with no extra login.",
+    "The OpenAI sign-in inside OpenCode is a ChatGPT subscription; it only answers inside OpenCode. Use an OpenAI API key to run OpenAI models in another harness.",
 };
 
 /** Why an OpenCode sign-in cannot leave OpenCode, or null when it can. */
@@ -326,11 +327,8 @@ export const NON_ROUTABLE_KEY_PROVIDERS: ReadonlySet<string> = new Set([
   // Antigravity's Gemini and Agent Platform keys are read only by its own agent.
   "antigravity-gemini", "antigravity-agent-platform",
 ]);
-/** The protocol the proxy speaks upstream for a lent login
- (every other provider: OpenAI chat). */
-const LENT_UPSTREAM_PROTOCOL: Partial<Record<string, RouteProtocol>> = {
-  codex: "openai-responses",
-};
+/** The protocol the proxy speaks upstream for a lent login (OpenAI chat). */
+const LENT_UPSTREAM_PROTOCOL: Partial<Record<string, RouteProtocol>> = {};
 
 /**
  * The route for one harness + source + model.
@@ -367,7 +365,9 @@ export function resolveHarnessRoute(args: {
     if (reason) return { kind: "impossible", reason };
   }
   if (source.kind === "subscription" || source.kind === "account") {
-    if (!isHarnessPresetSubscriptionProvider(source.provider)) return { kind: "impossible", reason: CLAUDE_NATIVE_ONLY };
+    if (!isHarnessPresetSubscriptionProvider(source.provider)) {
+      return { kind: "impossible", reason: source.provider === "claude" ? CLAUDE_NATIVE_ONLY : CODEX_NATIVE_ONLY };
+    }
     // A subscription in another harness runs through the proxy on the login the
     // provider's own CLI already has, lent to it. The harness talks to the
     // proxy in its own protocol.
