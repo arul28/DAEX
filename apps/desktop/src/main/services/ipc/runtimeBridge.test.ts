@@ -3796,6 +3796,7 @@ describe("registerIpc sync bridge", () => {
   });
 
   it("gives long-running cloud, pairing, browser-login, and bot IPC channels headroom above 30s", () => {
+    expect(ipcInvokeTimeoutMs(IPC.cloudComputerStatus)).toBe(65_000);
     expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsList)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsRead)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.cloudSavedChatsReadProof)).toBeGreaterThan(30_000);

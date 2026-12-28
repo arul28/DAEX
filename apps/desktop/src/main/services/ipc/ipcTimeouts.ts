@@ -477,6 +477,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return 90_000;
     case IPC.cloudListMachines:
       return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+    // A cold status read checks account access before requesting the computer's status.
+    case IPC.cloudComputerStatus:
+      return LANE_ACCOUNT_IPC_TIMEOUT_MS;
     case IPC.cloudSavedChatsList:
     case IPC.cloudSavedChatsRead:
     case IPC.cloudSavedChatsReadProof:
