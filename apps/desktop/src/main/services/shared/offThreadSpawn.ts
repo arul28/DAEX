@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { windowsTaskkillCommand } from "./processExecution";
 
@@ -88,10 +88,7 @@ export type OffThreadSpawnOptions = {
 
 class OffThreadStream extends PassThrough {}
 
-class OffThreadStdin extends EventEmitter {
-  private ended = false;
-  private isDestroyed = false;
-
+class OffThreadStdin extends Writable {
   constructor(
     private readonly send: (text: string, end: boolean) => void,
     private readonly isFinished: () => boolean,
@@ -99,34 +96,18 @@ class OffThreadStdin extends EventEmitter {
     super();
   }
 
-  get destroyed(): boolean {
-    return this.isDestroyed;
+  override _write(
+    chunk: Buffer | string,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ): void {
+    if (!this.isFinished()) this.send(typeof chunk === "string" ? chunk : chunk.toString("utf8"), false);
+    callback();
   }
 
-  get writable(): boolean {
-    return !this.ended && !this.isDestroyed && !this.isFinished();
-  }
-
-  get writableEnded(): boolean {
-    return this.ended;
-  }
-
-  write(text: string): boolean {
-    if (!this.writable) return false;
-    this.send(text, false);
-    return true;
-  }
-
-  end(text?: string): void {
-    if (this.ended || this.isDestroyed || this.isFinished()) return;
-    this.ended = true;
-    this.send(text ?? "", true);
-  }
-
-  destroy(): this {
-    this.isDestroyed = true;
-    this.ended = true;
-    return this;
+  override _final(callback: (error?: Error | null) => void): void {
+    if (!this.isFinished()) this.send("", true);
+    callback();
   }
 }
 
@@ -141,6 +122,12 @@ export class OffThreadChild extends EventEmitter {
   private exited = false;
   /** Set once the worker has reported the process closed (or never started). */
   private finished = false;
+  /** Mirrors ChildProcess.killed: a kill signal was accepted. */
+  private killedFlag = false;
+
+  get killed(): boolean {
+    return this.killedFlag;
+  }
 
   constructor(
     private readonly killHandler: (signal: NodeJS.Signals, tree: boolean) => boolean,
@@ -153,7 +140,9 @@ export class OffThreadChild extends EventEmitter {
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     if (this.exited || this.finished) return false;
-    return this.killHandler(signal, false);
+    const killed = this.killHandler(signal, false);
+    if (killed) this.killedFlag = true;
+    return killed;
   }
 
   /** @internal */
@@ -178,6 +167,7 @@ export class OffThreadChild extends EventEmitter {
         this.finished = true;
         if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
         if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
+        this.stdin.destroy();
         const error = new Error(message.message) as NodeJS.ErrnoException;
         if (message.code) error.code = message.code;
         this.emit("error", error);
@@ -188,6 +178,7 @@ export class OffThreadChild extends EventEmitter {
         this.exited = true;
         this.exitCode = message.code;
         this.signalCode = message.signal;
+        this.stdin.destroy();
         this.emit("exit", message.code, message.signal);
         return;
       case "close":
@@ -196,6 +187,7 @@ export class OffThreadChild extends EventEmitter {
         if (this.signalCode === null) this.signalCode = message.signal;
         if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
         if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
+        this.stdin.destroy();
         if (!this.exited) {
           this.exited = true;
           this.emit("exit", message.code, message.signal);
@@ -208,7 +200,9 @@ export class OffThreadChild extends EventEmitter {
   /** @internal Tree kill, run in the worker against the live child. */
   killTree(signal: NodeJS.Signals): boolean {
     if (this.exited || this.finished) return false;
-    return this.killHandler(signal, true);
+    const killed = this.killHandler(signal, true);
+    if (killed) this.killedFlag = true;
+    return killed;
   }
 }
 

@@ -194,6 +194,7 @@ describe("Claude Code usage control channel", () => {
   });
 
   it("uses the off-thread worker when enabled and terminates its child before close", async () => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "0");
     const originalPlatform = process.platform;
     Object.defineProperty(process, "platform", { value: "win32", configurable: true });
     const resolveInvocation = vi.spyOn(processExecution, "resolveCliSpawnInvocation").mockReturnValue({

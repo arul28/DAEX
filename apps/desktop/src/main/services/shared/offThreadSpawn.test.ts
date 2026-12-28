@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import readline from "node:readline";
 import { describe, expect, it } from "vitest";
 import { execFileOffThread, offThreadSpawnEnabled, spawnOffThread, terminateOffThreadChildTree } from "./offThreadSpawn";
@@ -39,6 +40,27 @@ describe("offThreadSpawn contracts", () => {
     expect(Buffer.concat(stdout).toString("utf8")).toBe(stdin);
   });
 
+  it("provides Writable stdin callbacks and finish for interactive children", async () => {
+    const child = spawnOffThread(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { keepStdinOpen: true });
+    const stdout: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const finished = once(child.stdin, "finish");
+    await new Promise<void>((resolve, reject) => {
+      child.stdin.write("first\n", (error) => (error ? reject(error) : resolve()));
+    });
+    await new Promise<void>((resolve) => {
+      child.stdin.end("second\n", () => resolve());
+    });
+    await finished;
+    expect(child.stdin.writableEnded).toBe(true);
+    expect(await closed).toBe(0);
+    expect(Buffer.concat(stdout).toString("utf8")).toBe("first\nsecond\n");
+  });
+
   it.runIf(process.platform !== "win32")(
     "signals the detached process group so a grandchild receives tree termination",
     async () => {
@@ -72,6 +94,7 @@ describe("offThreadSpawn contracts", () => {
       });
       await Promise.race([ready, closed]);
       expect(terminateOffThreadChildTree(child, "SIGTERM")).toBe(true);
+      expect(child.killed).toBe(true);
       await closed;
       expect(output).toContain("grandchild-term");
     },
@@ -114,6 +137,7 @@ describe("offThreadSpawn contracts", () => {
     });
 
     expect(child.kill("SIGTERM")).toBe(true);
+    expect(child.killed).toBe(true);
     const result = await closed;
     expect(result.code).toBeNull();
     expect(result.signal).toBe("SIGTERM");
