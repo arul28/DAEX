@@ -45,6 +45,7 @@ import { createDevicePickStore } from "./devicePickStore";
 
 const SELF = "5e1f000000000000";
 const STUDIO = "57d1000000000000";
+const OTHER_STUDIO = "57d2000000000000";
 
 let dir: string;
 let db: Awaited<ReturnType<typeof openFreshKvDb>>;
@@ -107,8 +108,8 @@ function setUp(options: {
         },
       },
       ...(state.otherMac ? [{
-        place: "machine:abcdef1234567890", priceKey: null,
-        option: { ...base, id: "machine:abcdef1234567890", machineKey: "abcdef1234567890", label: state.otherMac },
+        place: `machine:${OTHER_STUDIO}`, priceKey: null,
+        option: { ...base, id: `machine:${OTHER_STUDIO}`, machineKey: OTHER_STUDIO, label: state.otherMac },
       }] : []),
       { place: "cloud-iphone", priceKey: applePlanPriceKey(price()), option: { ...base, id: "cloud-iphone", label: "DAEX Cloud iPhone", costKind: "credits", costBadge: price().label, requiresSpendConsent: true } },
     ];
