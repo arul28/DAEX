@@ -74956,6 +74956,9 @@ export function createAgentChatService(args: {
         }
         if (schedule.reason != null) assertPortableText(schedule.reason, 500, "scheduled job reason", { allowEmpty: true });
         if (schedule.cron != null) assertPortableText(schedule.cron, 500, "scheduled cron", { allowEmpty: true });
+        if (schedule.timeZone !== undefined && !isKnownTimeZone(schedule.timeZone)) {
+          throw new Error("The handoff capsule has an invalid scheduled time zone.");
+        }
         if (schedule.runAt != null && !Number.isFinite(Date.parse(schedule.runAt))) throw new Error("The handoff capsule has an invalid scheduled run time.");
         if (schedule.expiresAt != null && !Number.isFinite(Date.parse(schedule.expiresAt))) throw new Error("The handoff capsule has an invalid scheduled expiry.");
         if (schedule.paused != null && typeof schedule.paused !== "boolean") throw new Error("The handoff capsule has an invalid scheduled job pause state.");
@@ -75537,6 +75540,7 @@ export function createAgentChatService(args: {
         prompt,
         ...(item.reason ? { reason: portableText(item.reason).slice(0, 500) } : {}),
         ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
+        ...(item.kind === "cron" && item.timeZone ? { timeZone: item.timeZone } : {}),
         ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
         ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
         // DAEX's own pause on an ADE Free Model stays here: the destination makes its own at the next wake.

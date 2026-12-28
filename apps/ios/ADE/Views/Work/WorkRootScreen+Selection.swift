@@ -23,9 +23,22 @@ extension WorkRootListScreen {
     }.count
   }
 
-  /// Deleting a Lead takes its threads along, so the question says so.
+  func confirmBulkDelete() {
+    let targets = bulkTargets()
+    bulkDeleteTargets = targets
+    // If a computer disappears after the question opens, the account must
+    // refuse to delete its last copy until the person confirms again.
+    bulkPermanentDeleteIds = Set(targets.compactMap {
+      syncService.cloudSessionRest(for: $0.session) == .deleted ? $0.id : nil
+    })
+    bulkDeleteConfirmPresented = true
+  }
+
   var bulkDeleteMessage: String {
-    let base = "This removes the saved session history from \(Brand.name)."
+    var base = "This removes the saved session history from \(Brand.name)."
+    if !bulkPermanentDeleteIds.isEmpty {
+      base += " For sessions whose cloud computer was deleted, this permanently deletes the only saved copy. This can’t be undone."
+    }
     let threads = bulkDeleteTargets.compactMap { leadDeletePlan(for: $0.session, at: $0.place)?.threadCount }.reduce(0, +)
     guard threads > 0 else { return base }
     return "\(base) The \(threads) chat\(threads == 1 ? "" : "s") your selected Leads manage go too."
@@ -211,7 +224,9 @@ extension WorkRootListScreen {
   @MainActor
   func performBulkDelete() async {
     let targets = bulkDeleteTargets
+    let permanentIds = bulkPermanentDeleteIds
     bulkDeleteTargets = []
+    bulkPermanentDeleteIds = []
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
@@ -221,8 +236,7 @@ extension WorkRootListScreen {
       for target in targets {
         group.addTask {
           do {
-            // The question before this said it is permanent.
-            try await syncService.deleteChatSession(sessionId: target.id, at: target.place, permanent: true)
+            try await syncService.deleteChatSession(sessionId: target.id, at: target.place, permanent: permanentIds.contains(target.id))
             return (target.id, true)
           } catch {
             return (target.id, false)

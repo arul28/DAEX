@@ -1218,6 +1218,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var bulkDeleteConfirmPresented: Bool = false
   /// What the bulk delete question is about, taken when it opens.
   @State var bulkDeleteTargets: [WorkSessionTarget] = []
+  @State var bulkPermanentDeleteIds: Set<String> = []
   @State var navigationMutationPending = false
   /// Coalesces expensive per-lane `listChatSessions` refreshes when the work projection bumps during CRDT sync.
   @State var lastCoalescedChatSummaryRefresh = Date.distantPast
@@ -3637,8 +3638,7 @@ struct WorkRootListScreen: View, Equatable {
             onArchive: { Task { await performBulkArchive() } },
             onRestore: { Task { await performBulkRestore() } },
             onDelete: {
-              bulkDeleteTargets = bulkTargets()
-              bulkDeleteConfirmPresented = true
+              confirmBulkDelete()
             },
             onExport: performBulkExport
           )

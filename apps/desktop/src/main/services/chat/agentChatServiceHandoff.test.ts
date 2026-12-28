@@ -25,6 +25,7 @@ import {
   runGit,
   spawn,
   stableStringify,
+  storedWakeup,
   streamText,
   tmpHomeRoot,
   tmpRoot,
@@ -4395,22 +4396,34 @@ describe("createAgentChatService", () => {
       const sessionId = "cli-to-move";
       source.sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
       source.sessionService.end({ sessionId, status: "completed" });
-      const job = { sessionId, cron: "0 9 * * *", prompt: "Check the build" };
+      const job = { sessionId, cron: "0 9 * * *", timeZone: "America/New_York", prompt: "Check the build" };
       const { item } = await source.service.createScheduledWork(job);
       const move = await source.service.prepareCrossMachineHandoff({
         sourceSessionId: sessionId, handoffId: "cli-scheduled-move", mode: "brief", targetModelId: "openai/gpt-5.4",
       });
-      const destinationDb = createScheduledWorkDb();
+      // Returning to a previous computer finds its cancelled copy under the original id.
+      const destinationDb = createScheduledWorkDb({
+        version: 1, pausedSessionIds: [],
+        schedules: [storedWakeup("earlier-cli", {
+          id: item.id, kind: "cron", cron: job.cron, status: "cancelled", terminalAt: Date.now(), pausedFlag: true,
+        })],
+      });
       const destination = createService({
         db: destinationDb.db,
         ptyService: { create: async (args: unknown) => destination.sessionService.create(args) },
       });
       const accepted = await destination.service.acceptCrossMachineHandoff(move);
       expect(accepted.scheduledWorkIds).toEqual([item.id]);
-      await destination.service.acceptCrossMachineHandoff(move);
       expect(destinationDb.readState()?.schedules).toMatchObject([
-        { ...job, sessionId: accepted.session.id, id: item.id, status: "scheduled" },
+        { ...job, sessionId: accepted.session.id, id: item.id, status: "scheduled", pausedFlag: false },
       ]);
+      await destination.service.cancelScheduledWork({ sessionId: accepted.session.id, scheduleId: item.id });
+      await destination.service.acceptCrossMachineHandoff(move);
+      expect(destinationDb.readState()?.schedules).toMatchObject([{ id: item.id, status: "cancelled" }]);
+      const invalid = structuredClone(move.capsule);
+      invalid.scheduledWork![0]!.timeZone = "Unknown/Zone";
+      const capsuleFingerprint = createHash("sha256").update(stableStringify(invalid)).digest("hex");
+      await expect(destination.service.acceptCrossMachineHandoff({ capsule: invalid, capsuleFingerprint })).rejects.toThrow(/time zone/i);
       seedContinuedCrossMachineMove(values, sessionId, accepted.session.id);
       await expect(source.service.createScheduledWork(job)).rejects.toMatchObject({ name: "MovedAwayChatError" });
       source.service.forceDisposeAll();
