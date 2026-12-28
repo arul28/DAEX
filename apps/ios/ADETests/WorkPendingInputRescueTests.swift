@@ -258,10 +258,20 @@ final class WorkPendingInputRescueTests: XCTestCase {
 
     for height in [CGFloat(240), 320, 568] {
       for budget in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
-        let compact = budget(height, 44)
+        let compact = budget(height, 44, false)
         XCTAssertGreaterThanOrEqual(compact, 140)
-        XCTAssertLessThan(compact, budget(height, 0))
+        XCTAssertLessThan(compact, budget(height, 0, false))
         XCTAssertLessThan(compact + 44, height)
+      }
+    }
+
+    // Both section headers, locked composer and its one-line notice.
+    let nonCardHeight: CGFloat = 40 + 44 + 70 + 40
+    for height in [CGFloat(343), 350, 375, 413, 568] {
+      for budget in [workPendingInputMaxHeight, workApplePlanMaxHeight] {
+        let card = budget(height, 44, true)
+        XCTAssertGreaterThanOrEqual(card, 140)
+        XCTAssertLessThanOrEqual(card + nonCardHeight, height)
       }
     }
   }

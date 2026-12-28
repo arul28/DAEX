@@ -1351,8 +1351,8 @@ private struct WorkPendingCardContentHeightKey: PreferenceKey {
 ///
 /// Short cards are unaffected: the content is measured and the frame follows it
 /// exactly, so there is no dead space and no scroll indicator until the cap is
-/// actually hit. `WorkStructuredQuestionCard` does its own budgeting (it needs
-/// to keep its footer pinned outside the scroll region) and is not wrapped.
+/// actually hit. Standard questions scroll their options first, keeping the
+/// footer pinned until the banner and controls themselves run out of room.
 struct WorkPendingInputHeightBoundedCard<Content: View>: View {
   /// Placeholder height for the frames before the content reports its own.
   ///
@@ -1529,11 +1529,8 @@ struct WorkStructuredQuestionCard: View {
   private var bodyMaxHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 320
     let chrome = topChromeHeight + bottomChromeHeight + Self.cardFixedInsets
-    // Floor at 64pt — roughly one option row. On a small phone with the keyboard
-    // up the fixed chrome alone can exceed the budget; collapsing the option
-    // list to nothing would be worse than overflowing slightly, and the overflow
-    // is absorbed by the transcript rather than by the footer (see
-    // `pendingInputMaxHeight`).
+    // Keep one option row usable. The outer scroll view handles any overflow
+    // when the banner and controls leave less room than that.
     return max(64, budget - chrome)
   }
 
@@ -1609,7 +1606,11 @@ struct WorkStructuredQuestionCard: View {
       } else if question.connectCard?.offersLinearSignIn == true, let linearSignInChatId {
         WorkLinearConnectCard(card: self, chatId: linearSignInChatId)
       } else {
-        standardQuestionBody
+        // Keep the field in the same view hierarchy as the keyboard changes
+        // the budget. Even text-only pages can outgrow it without an option list.
+        WorkPendingInputHeightBoundedCard(maxHeight: maxCardHeight) {
+          standardQuestionBody
+        }
       }
     }
     .sheet(isPresented: $showingAlwaysAllowed) {
@@ -1876,7 +1877,7 @@ struct WorkStructuredQuestionCard: View {
     }
   }
 
-  /// Pinned below the scroll region so Send/Decline are always reachable.
+  /// Stays below the independently scrolling options.
   @ViewBuilder
   private var bottomChrome: some View {
     if repliesOnOneRow {
@@ -2101,6 +2102,15 @@ struct WorkStructuredQuestionCard: View {
         Spacer(minLength: 0)
         submitButton(wide: false)
       }
+      if isTight {
+        // Done stays on the keyboard toolbar. Keep the other actions on one
+        // line if the full Back label and duplicate dismissal control don't fit.
+        HStack(spacing: 8) {
+          notNowButton
+          Spacer(minLength: 0)
+          submitButton(wide: false, compactBack: true)
+        }
+      }
       VStack(spacing: 8) {
         submitButton(wide: true)
         HStack(spacing: 10) {
@@ -2115,13 +2125,13 @@ struct WorkStructuredQuestionCard: View {
   /// Back, and Next until the last question, where it sends. Next never needs
   /// an answer: a skipped question is asked for at the end.
   @ViewBuilder
-  private func submitButton(wide: Bool) -> some View {
+  private func submitButton(wide: Bool, compactBack: Bool = false) -> some View {
     HStack(spacing: 8) {
       if isPaged || onBack != nil {
         Button { if let onBack { onBack() } else { show(currentPage - 1) } } label: {
           HStack(spacing: 5) {
             Image(systemName: "chevron.left").font(.footnote.weight(.bold))
-            Text("Back")
+            if !compactBack { Text("Back") }
           }
         }
         .buttonStyle(WorkPromptButtonStyle())
@@ -2172,8 +2182,7 @@ struct WorkStructuredQuestionCard: View {
 
   @ViewBuilder
   private var footerSideButtons: some View {
-    // Second, always-visible way down from the keyboard — the footer is now
-    // pinned, so this stays reachable even with a long answer typed.
+    // Extra dismissal control when the footer has room for it.
     if freeformFocused {
       Button {
         freeformFocused = false

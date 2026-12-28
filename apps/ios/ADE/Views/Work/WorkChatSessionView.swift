@@ -2586,11 +2586,19 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var pendingInputMaxHeight: CGFloat {
-    workPendingInputMaxHeight(chatSurfaceHeight: chatSurfaceHeight, secondaryHeaderReserve: secondaryHeaderReserve)
+    workPendingInputMaxHeight(
+      chatSurfaceHeight: chatSurfaceHeight,
+      secondaryHeaderReserve: secondaryHeaderReserve,
+      showsBlockedNotice: composerBlockedNotice != nil
+    )
   }
 
   var applePlanMaxHeight: CGFloat {
-    workApplePlanMaxHeight(chatSurfaceHeight: chatSurfaceHeight, secondaryHeaderReserve: secondaryHeaderReserve)
+    workApplePlanMaxHeight(
+      chatSurfaceHeight: chatSurfaceHeight,
+      secondaryHeaderReserve: secondaryHeaderReserve,
+      showsBlockedNotice: composerBlockedNotice != nil
+    )
   }
 
   /// Open approval / permission gates that "Accept all" can sweep. Question,
@@ -5653,39 +5661,42 @@ func workLaneListRenderSignature(_ lanes: [LaneSummary]) -> Int {
   return hasher.finalize()
 }
 
-/// Hard ceiling for a pending-input card, given the height available to the
-/// whole chat surface. Always leaves room for the composer plus a slice of
-/// transcript — a gate that covers the entire screen reads as a modal takeover
-/// and hides the Send button. Long content scrolls inside the card instead of
-/// growing it.
-///
-/// If a card's irreducible chrome still exceeds this on a small phone with the
-/// keyboard up, the overflow is absorbed by the transcript, not the composer:
-/// the composer inset is `fixedSize(vertical:)` and the transcript scroll view
-/// is the flexible sibling, so Send/Decline stay on screen either way. That
-/// ordering is the actual guarantee — this number just keeps the common case
-/// from getting there.
-///
-/// A free function rather than a view property so previews exercise the same
-/// arithmetic the app uses; the numbers had drifted into three hand-copied
-/// literals otherwise.
-func workPendingInputMaxHeight(chatSurfaceHeight: CGFloat, secondaryHeaderReserve: CGFloat = 0) -> CGFloat {
-  // Roughly the composer card's own height in its resting single-line state.
-  // Measuring it for real is not an option: the measured composer band includes the
-  // strip we are sizing, so reading it here would be circular.
-  let composerReserve: CGFloat = 110
-  let available = max(0, chatSurfaceHeight - composerReserve - secondaryHeaderReserve)
+/// The composer and expanded header (36 + 4) share 110 pt. A collapsed
+/// second header adds 36 + 8. Measuring the entire composer stack here
+/// would feed the card's own height back into its budget.
+private func workPendingCardRoom(_ height: CGFloat, secondaryHeaderReserve: CGFloat) -> CGFloat {
+  max(0, height - 110 - secondaryHeaderReserve)
+}
+
+/// The blocked notice takes up to 30 pt on one line plus a 10 pt stack gap.
+/// Spend spare transcript space first, keeping the normal card size when it fits.
+private func workPendingCardLimit(_ preferred: CGFloat, room: CGFloat, showsBlockedNotice: Bool) -> CGFloat {
+  showsBlockedNotice ? min(preferred, max(1, room - 40)) : preferred
+}
+
+func workPendingInputMaxHeight(
+  chatSurfaceHeight: CGFloat,
+  secondaryHeaderReserve: CGFloat = 0,
+  showsBlockedNotice: Bool = false
+) -> CGFloat {
+  let available = workPendingCardRoom(chatSurfaceHeight, secondaryHeaderReserve: secondaryHeaderReserve)
   let floor: CGFloat = secondaryHeaderReserve > 0 ? 140 : 160
-  return max(floor, min(available * 0.82, chatSurfaceHeight * 0.62 - secondaryHeaderReserve))
+  let preferred = max(floor, min(available * 0.82, chatSurfaceHeight * 0.62 - secondaryHeaderReserve))
+  return workPendingCardLimit(preferred, room: available, showsBlockedNotice: showsBlockedNotice)
 }
 
 /// Budget for the Apple plan card in the strip: about three quarters of the
 /// screen, so a ship card's first build choice shows without scrolling. The
 /// composer keeps its reserve below it.
-func workApplePlanMaxHeight(chatSurfaceHeight: CGFloat, secondaryHeaderReserve: CGFloat = 0) -> CGFloat {
-  let available = max(0, chatSurfaceHeight - 110 - secondaryHeaderReserve)
+func workApplePlanMaxHeight(
+  chatSurfaceHeight: CGFloat,
+  secondaryHeaderReserve: CGFloat = 0,
+  showsBlockedNotice: Bool = false
+) -> CGFloat {
+  let available = workPendingCardRoom(chatSurfaceHeight, secondaryHeaderReserve: secondaryHeaderReserve)
   let floor: CGFloat = secondaryHeaderReserve > 0 ? 140 : 160
-  return max(floor, min(available - 8, chatSurfaceHeight * 0.85 - secondaryHeaderReserve))
+  let preferred = max(floor, min(available - 8, chatSurfaceHeight * 0.85 - secondaryHeaderReserve))
+  return workPendingCardLimit(preferred, room: available, showsBlockedNotice: showsBlockedNotice)
 }
 
 /// Budget for the inline-in-transcript question card, which is bounded by the
