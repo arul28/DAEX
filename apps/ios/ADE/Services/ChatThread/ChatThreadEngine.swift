@@ -926,7 +926,10 @@ actor ChatThreadEngine {
       ? snapshot.latestMessageAssistantId
       : nil
 
-    let presented = workPresentedTimelineEntries(
+    // A Lead keeps its tools in the activity index, but draws only the conversation.
+    // A change in the host's live hint can reveal a short answer without a new event.
+    let lead = summary.isLead ? WorkLeadConversation(liveAssistantId: isStreaming ? snapshot.latestMessageAssistantId : nil) : nil
+    let presented = summary.isLead ? snapshot.timeline : workPresentedTimelineEntries(
       snapshot.timeline,
       provider: summary.effectiveProvider,
       toolActivity: toolActivity,
@@ -938,6 +941,7 @@ actor ChatThreadEngine {
       visibleCount: visibleTimelineCount,
       assistantPreviewCache: assistantPreviewCache,
       streamingAssistantMessageId: streamingAssistantMessageId,
+      lead: lead,
       expandedTurnIds: overlays.expandedTurnIds,
       toolActivity: toolActivity,
       windowStart: windowStart
@@ -960,6 +964,7 @@ actor ChatThreadEngine {
         visibleCount: visibleTimelineCount,
         assistantPreviewCache: assistantPreviewCache,
         streamingAssistantMessageId: streamingAssistantMessageId,
+        lead: lead,
         expandedTurnIds: overlays.expandedTurnIds,
         toolActivity: toolActivity,
         windowStart: windowStart

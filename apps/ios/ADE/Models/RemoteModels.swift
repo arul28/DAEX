@@ -6855,7 +6855,10 @@ extension AgentChatEvent {
       // A PR Watch / Ship wake: ADE wrote this message, not the user. It shows
       // as its card, with the exact text the agent read folded underneath.
       let wakeContainer = try? container.decodeIfPresent(AgentChatPrWatchWakeContainer.self, forKey: .metadata)
-      if let wakeCard = wakeContainer?.prWatchWake?.card ?? wakeContainer?.terminalWatchWake?.card {
+      if var wakeCard = wakeContainer?.prWatchWake?.card ?? wakeContainer?.terminalWatchWake?.card {
+        // The enclosing message identifies the turn that this watch woke.
+        // Keep it when converting to a card, as the saved transcript does.
+        wakeCard.turnId = eventTurnId ?? wakeCard.turnId
         var card = makeWorkAdeCardModel(from: wakeCard)
         card.wakeText = text
         self = .adeCard(card: card)

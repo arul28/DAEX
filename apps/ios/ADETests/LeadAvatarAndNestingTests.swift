@@ -510,7 +510,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
 
   // MARK: - Lead thread
 
-  func testLeadThreadHidesCrewTrafficAndQuietTurnsOnly() {
+  func testLeadThreadKeepsConversationAcrossReplayAndLiveWakes() {
     let transcript = parseWorkChatTranscript(leadThreadJSONL)
     func texts(isLead: Bool) -> [String] {
       buildWorkChatTimelineSnapshot(
@@ -551,8 +551,8 @@ final class LeadAvatarAndNestingTests: XCTestCase {
 
   func testCompletedLeadUserUpdateIsNotTaggedStreamingDuringSubsequentQuietWake() {
     let subsequentWake = """
-      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:00.000Z","sequence":14,"event":{"type":"status","turnStatus":"started","turnId":"t3"}}
-      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:01.000Z","sequence":15,"event":{"type":"tool_call","tool":"Bash","args":{"command":"git status"},"itemId":"i3","turnId":"t3"}}
+      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:00.000Z","sequence":15,"event":{"type":"status","turnStatus":"started","turnId":"t3"}}
+      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:01.000Z","sequence":16,"event":{"type":"tool_call","tool":"Bash","args":{"command":"git status"},"itemId":"i3","turnId":"t3"}}
       """
     let transcript = parseWorkChatTranscript(leadThreadJSONL + "\n" + subsequentWake)
     let full = buildWorkChatTimelineSnapshot(
@@ -1234,6 +1234,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       #"{"type":"text","text":"Checking the build log","turnId":"t2"}"#,
       #"{"type":"text","text":"Noted, nothing for the person","turnId":"t2","metadata":{"leadInternal":true}}"#,
       #"{"type":"text","text":"The release is out","turnId":"t2","metadata":{"leadUserUpdate":true}}"#,
+      #"{"type":"turn_diagnostics","turnId":"t2","moderationChecks":1}"#,
       #"{"type":"done","turnId":"t2","status":"completed","quiet":true}"#,
     ]
     return events.enumerated().map { index, event in
