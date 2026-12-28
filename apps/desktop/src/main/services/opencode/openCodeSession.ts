@@ -139,6 +139,13 @@ export function isOpenCodeTaggedError(error: unknown, tag: string): boolean {
   return record._tag === tag || record.name === tag;
 }
 
+/** Only a matching provider error proves a particular rewind point is gone. */
+export function isMissingOpenCodeMessage(error: unknown, sessionId: string, messageId: string): boolean {
+  if (!isOpenCodeTaggedError(error, "MessageNotFoundError")) return false;
+  const missing = error as { sessionID?: unknown; messageID?: unknown };
+  return missing.sessionID === sessionId && missing.messageID === messageId;
+}
+
 export function isOpenCodeNotFoundError(error: unknown): boolean {
   return isOpenCodeTaggedError(error, "SessionNotFoundError");
 }
