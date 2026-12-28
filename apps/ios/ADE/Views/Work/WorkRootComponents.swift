@@ -669,15 +669,12 @@ struct WorkSessionLaneMenuActions {
   var isColorAvailable: ((LaneSummary) -> Bool)? = nil
   var isManageAvailable: ((LaneSummary) -> Bool)? = nil
   /// Per lane: it lives on an ADE Cloud computer that is asleep. Such a lane
-  /// has no colour row (it needs the computer), and "Manage lane" becomes
-  /// "Manage computer" (account actions, no wake).
+  /// has no colour row (it needs the computer); Manage lane works from the
+  /// account, with no wake.
   var restsOnCloud: (LaneSummary) -> Bool = { _ in false }
   /// Per lane: its ADE Cloud computer still exists (a saved-only lane's was
   /// deleted, so it has nothing to manage).
   var hasCloudComputer: (LaneSummary) -> Bool = { _ in false }
-  /// Per lane: it has its own DAEX Cloud computer, so the account can delete
-  /// it, awake or asleep.
-  var canDelete: (LaneSummary) -> Bool = { _ in false }
   /// Per lane: its computer renames branches.
   var canRenameBranch: (LaneSummary) -> Bool = { _ in false }
   /// The lane's share target, or nil when the phone can't share it now.
@@ -694,7 +691,10 @@ struct WorkSessionLaneMenuActions {
   var onRenameBranch: (LaneSummary) -> Void = { _ in }
   var onManage: (LaneSummary) -> Void = { _ in }
   var onWakeComputer: (LaneSummary) -> Void = { _ in }
-  var onDelete: (LaneSummary) -> Void = { _ in }
+
+  func canManage(_ lane: LaneSummary) -> Bool {
+    restsOnCloud(lane) || (isManageAvailable?(lane) ?? manageAvailable)
+  }
 }
 
 /// "Wake computer", first in the menu of a lane or a chat whose DAEX Cloud
@@ -791,28 +791,11 @@ struct WorkLaneContextMenuContent: View {
         Label("Rename branch…", systemImage: "arrow.triangle.branch")
       }
     }
-    if resting {
-      if actions.hasCloudComputer(lane) {
-        Button {
-          actions.onManage(lane)
-        } label: {
-          Label("Manage computer", systemImage: "slider.horizontal.3")
-        }
-      }
-    } else if actions.isManageAvailable?(lane) ?? actions.manageAvailable {
+    if actions.canManage(lane) {
       Button {
         actions.onManage(lane)
       } label: {
         Label("Manage lane", systemImage: "slider.horizontal.3")
-      }
-    }
-    if actions.canDelete(lane) {
-      Section {
-        Button(role: .destructive) {
-          actions.onDelete(lane)
-        } label: {
-          Label("Delete lane", systemImage: "trash")
-        }
       }
     }
   }
@@ -1738,15 +1721,7 @@ struct WorkSessionListRow: View {
         LaneShareMenuButton(target: shareTarget)
       }
       if let lane, let laneMenu {
-        if laneMenu.restsOnCloud(lane) {
-          if laneMenu.hasCloudComputer(lane) {
-            Button {
-              laneMenu.onManage(lane)
-            } label: {
-              Label("Manage computer", systemImage: "slider.horizontal.3")
-            }
-          }
-        } else if laneMenu.manageAvailable {
+        if laneMenu.canManage(lane) {
           Button {
             laneMenu.onManage(lane)
           } label: {

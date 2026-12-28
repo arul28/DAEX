@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { captureError } from "../../../../shared/sentry/capture";
 import { usePrRuntimePin } from "../state/prMachines";
 
@@ -31,16 +31,20 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
   const refreshLanes = useAppStore((state) => state.refreshLanes);
   // The lane lives where the PR's runtime pin says; archive/delete run there.
   const runtimePin = usePrRuntimePin();
+  const runtimePinKey = runtimePin?.key ?? null;
+  const runtimePinRef = useRef(runtimePin);
+  runtimePinRef.current = runtimePin;
   // A pinned lane is resolved (parent, stack, children) against its own
   // machine's lanes only; the tab machine may hold a same-id lane.
   const ownerLanes = useLanesForPin(runtimePin);
   const dialogLanes = ownerLanes ?? lanes;
   const refreshOwnerLanes = useCallback(() => {
-    if (runtimePin) requestCrossMachineLanesForMachine(unionSlotIdForBinding(runtimePin));
+    const currentPin = runtimePinRef.current;
+    if (currentPin) requestCrossMachineLanesForMachine(unionSlotIdForBinding(currentPin));
     else void refreshLanes({ includeStatus: false }).catch((error: unknown) => {
       captureError(error, { fingerprint: ["pr", "refresh-owner-lanes"] });
     });
-  }, [refreshLanes, runtimePin]);
+  }, [refreshLanes, runtimePinKey]);
 
   const [laneActionBusy, setLaneActionBusy] = useState(false);
   const [laneActionStatus, setLaneActionStatus] = useState<string | null>(null);
@@ -56,7 +60,8 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
     try {
       await fn();
       // Another machine's lane list lives in the union, not this tab's store.
-      if (runtimePin) requestCrossMachineLanesForMachine(unionSlotIdForBinding(runtimePin));
+      const currentPin = runtimePinRef.current;
+      if (currentPin) requestCrossMachineLanesForMachine(unionSlotIdForBinding(currentPin));
       else await refreshLanes({ includeStatus: false });
       onOpenChange(false);
       return true;
@@ -67,26 +72,25 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
       setLaneActionBusy(false);
       setLaneActionStatus(null);
     }
-  }, [onOpenChange, refreshLanes, runtimePin]);
+  }, [onOpenChange, refreshLanes, runtimePinKey]);
 
   const handleArchive = useCallback(async () => {
     if (!lane || lane.laneType === "primary") return false;
     return await runLaneAction(async () => {
-      await archiveLane(lane.id, requirePin(runtimePin));
+      await archiveLane(lane.id, requirePin(runtimePinRef.current));
     }, "Archiving lane…");
-  }, [lane, runLaneAction, runtimePin]);
+  }, [lane, runLaneAction, runtimePinKey]);
 
   const cloud = useCloudLaneDelete();
   const deleteTargets = useLaneDeleteTargets(lane, runtimePin);
   const runDelete = useLaneDeleteRun();
-  const handleDelete = useCallback((picks: LaneDeletePick[]) => {
-    onOpenChange(false);
-    void runDelete(picks);
-  }, [onOpenChange, runDelete]);
+  const handleDelete = useCallback(async (picks: LaneDeletePick[]) => {
+    return await runDelete(picks, undefined, { preflight: true, inlineFailures: true });
+  }, [runDelete]);
 
   const cloudLaneIds = useMemo(
-    () => (lane && cloud.isCloudLane(runtimePin, lane.id) ? new Set([lane.id]) : null),
-    [cloud, lane, runtimePin],
+    () => (lane && cloud.isCloudLane(runtimePinRef.current, lane.id) ? new Set([lane.id]) : null),
+    [cloud, lane, runtimePinKey],
   );
 
   if (!open || !lane) return null;

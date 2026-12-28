@@ -36,6 +36,7 @@ import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useLaneDeleteRun } from "./laneDelete/LaneDeleteDialog";
 import type { LaneDeletePick } from "./laneDelete/laneDeletePlan";
 import { laneDeleteTarget, useLaneDeleteTargets } from "./laneDelete/laneDeleteTargets";
+import { readMachineRowsForPin } from "../../state/crossMachineLanes";
 import { isLaneDeleteHere } from "../app/toast/laneDeletesHere";
 import {
   ManageLaneDialog,
@@ -816,19 +817,24 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     return resolveLaneTarget(key);
   }, [foreignRowByKey, isRestingCloudLane, resolveLaneTarget]);
   const { computers: cloudLaneComputers } = useAdeCloudLaneComputers();
+  const sessionsCacheByProject = useAppStore((state) => state.sessionsCacheByProject);
   const managedDeleteTargets = useMemo(() => {
     const targets = managedLanes.length > 0 ? managedLanes : managedLane && managedLane.laneType !== "primary" ? [managedLane] : [];
+    const tabState = appStore.getState();
     return targets.map((lane) => {
       const target = resolveManagedLane(lane.id);
+      const pin = target.ok ? target.pin : null;
+      const sessions = pin ? readMachineRowsForPin(tabState, pin).sessions : null;
       return laneDeleteTarget({
         lane: target.ok ? { ...lane, id: target.laneId } : lane,
         // An unreachable one says so itself: nothing is sent without a pin.
-        pin: target.ok ? target.pin : null,
+        pin,
         key: lane.id,
         machineName: foreignRowByKey.get(lane.id)?.machineName,
+        sessions,
       }, cloudLaneComputers);
     });
-  }, [cloudLaneComputers, foreignRowByKey, managedLane, managedLanes, resolveManagedLane]);
+  }, [appStore, cloudLaneComputers, foreignRowByKey, managedLane, managedLanes, resolveManagedLane, sessionsCacheByProject]);
   const managedCloudLaneIds = useMemo(() => {
     const ids = managedDeleteTargets.flatMap((target) => (target.place.kind === "cloud" ? [target.key] : []));
     return ids.length ? new Set(ids) : null;
@@ -1577,22 +1583,32 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   }, [active, activeProjectRoot, appStore, moveAwayFromDeletingLanes, queueLaneDeleteRefresh, setDeleteProgressByLaneId]);
 
   const runLaneDelete = useLaneDeleteRun();
-  const deleteLanes = (picks: LaneDeletePick[]) => {
-    // Close the dialog before any async work: each lane's row shows that it goes, a toast says how it
-    // ended, and the person can leave the page meanwhile.
-    setManageOpen(false);
-    setForeignManageKey(null);
-    setLaneActionBusy(false);
-    setLaneActionStatus(null);
+  const deleteLanes = async (picks: LaneDeletePick[]) => {
     setLaneActionError(null);
-    setMultiSelectedLaneIds(EMPTY_LANE_ID_SET);
     const laneIds = picks.map((pick) => pick.target.key);
     completedLaneDeleteRefreshesRef.current = new Set(
       Array.from(completedLaneDeleteRefreshesRef.current).filter((laneId) => !laneIds.includes(laneId)),
     );
     laneDeleteWarningMessagesRef.current.clear();
-    moveAwayFromDeletingLanes(laneIds);
-    void runLaneDelete(picks);
+    const result = await runLaneDelete(picks, undefined, { preflight: true, inlineFailures: true });
+    const deletedKeys = result.outcomes.filter((outcome) => outcome.deleted).map((outcome) => outcome.pick.target.key);
+    if (deletedKeys.length) {
+      moveAwayFromDeletingLanes(deletedKeys);
+      setMultiSelectedLaneIds((prev) => {
+        if (!prev.size) return prev;
+        const next = new Set(prev);
+        for (const key of deletedKeys) next.delete(key);
+        return next.size ? next : EMPTY_LANE_ID_SET;
+      });
+    }
+    if (result.done) {
+      setManageOpen(false);
+      setForeignManageKey(null);
+      setLaneActionBusy(false);
+      setLaneActionStatus(null);
+      setMultiSelectedLaneIds(EMPTY_LANE_ID_SET);
+    }
+    return result;
   };
 
   // Why a bulk action leaves a lane out, or null when it acts on it: lanes must

@@ -18,9 +18,234 @@ enum CloudBorrowedPreviews {
       return screen(lane: lanes[1]) {
         LaneBatchManageSheet(snapshots: [lanes[1], lanes[2]], onComplete: {})
       }
+    case "duo-delete-ux-single-lane":
+      let target = lanes[1]
+      let risk = LaneDeleteRisk(
+        branchRef: "refs/heads/\(target.lane.branchRef)",
+        dirty: true,
+        changedFileCount: 2,
+        changedFiles: ["apps/ios/ADE/Services/SyncService.swift", "apps/ios/ADE/Views/Lanes/LaneManageSheet.swift"],
+        unpushedCommitCount: 2,
+        remoteBranchExists: true,
+        activeChatCount: 1,
+        relatedBranches: [
+          LaneDeleteBranchInfo(
+            name: target.lane.branchRef,
+            isLaneBranch: true,
+            isCheckedOut: true,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/\(target.lane.branchRef)"
+          ),
+        ],
+        repoGithubUrl: "https://github.com/acme/daex",
+        remoteHostKind: .github
+      )
+      let previewChats = [
+        previewChat(id: "dux-chat-1", lane: target.lane, title: "Fix sync retry loop", toolType: "codex-chat", running: true),
+        previewChat(id: "dux-chat-2", lane: target.lane, title: "Review reconnect backoff", toolType: "claude-chat", running: false),
+      ]
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneManageSheet(
+              previewSnapshot: target,
+              allLaneSnapshots: lanes,
+              previewRisk: risk,
+              previewChats: previewChats,
+              previewComputerName: "MacBook Pro"
+            )
+          }
+      )
+    case "duo-delete-ux-batch-lanes":
+      let syncLane = lanes[1]
+      let otherLane = lanes[2]
+      let syncRisk = LaneDeleteRisk(
+        branchRef: "refs/heads/\(syncLane.lane.branchRef)",
+        dirty: true,
+        changedFileCount: 2,
+        changedFiles: ["apps/ios/ADE/Services/SyncService.swift", "apps/ios/ADE/Views/Lanes/LaneBatchManageSheet.swift"],
+        checkedOutBranchRef: "feat/hotfix-sync",
+        branchMismatch: true,
+        unpushedCommitCount: 1,
+        remoteBranchExists: true,
+        relatedBranches: [
+          LaneDeleteBranchInfo(
+            name: "feat/hotfix-sync",
+            isLaneBranch: false,
+            isCheckedOut: true,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/feat/hotfix-sync"
+          ),
+          LaneDeleteBranchInfo(
+            name: syncLane.lane.branchRef,
+            isLaneBranch: true,
+            isCheckedOut: false,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/\(syncLane.lane.branchRef)"
+          ),
+          LaneDeleteBranchInfo(
+            name: "feat/shared-sync",
+            isLaneBranch: false,
+            isCheckedOut: false,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: ["iphone-leads"],
+            githubUrl: "https://github.com/acme/daex/tree/feat/shared-sync"
+          ),
+        ],
+        repoGithubUrl: "https://github.com/acme/daex",
+        remoteHostKind: .github
+      )
+      let cleanRisk = LaneDeleteRisk(
+        branchRef: "refs/heads/\(otherLane.lane.branchRef)",
+        dirty: false,
+        unpushedCommitCount: 0,
+        remoteBranchExists: true,
+        relatedBranches: [
+          LaneDeleteBranchInfo(
+            name: otherLane.lane.branchRef,
+            isLaneBranch: true,
+            isCheckedOut: true,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/\(otherLane.lane.branchRef)"
+          ),
+        ],
+        repoGithubUrl: "https://github.com/acme/daex",
+        remoteHostKind: .github
+      )
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneBatchManageSheet(
+              previewSnapshots: [syncLane, otherLane],
+              previewRisksByLaneId: [syncLane.lane.id: syncRisk, otherLane.lane.id: cleanRisk],
+              previewExpandedIds: [syncLane.lane.id]
+            )
+          }
+      )
+    case "duo-delete-ux-cloud-asleep":
+      let cloudSnap = previewCloudLaneSnapshot(id: "cloud-lane-asleep", name: "cloud-billing-fix", branch: "daex/cloud-billing-fix")
+      let opened = CloudLaneDeleteOpenedRead(unpushed: true, restedAt: 1_767_000_000_000, asleep: true, keepsCopy: true)
+      let previewChats = [
+        previewChat(id: "cloud-chat-1", lane: cloudSnap.lane, title: "Fix invoice retry loop", toolType: "codex-chat", running: false),
+        previewChat(id: "cloud-chat-2", lane: cloudSnap.lane, title: "Verify webhook idempotency", toolType: "claude-chat", running: false),
+      ]
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneManageSheet(
+              previewCloudSnapshot: cloudSnap,
+              previewCloudOpened: opened,
+              previewCloudComputerId: "cloud-inst-asleep",
+              previewChats: previewChats,
+              previewTab: .delete
+            )
+          }
+      )
+    case "duo-delete-ux-cloud-awake":
+      let cloudSnap = previewCloudLaneSnapshot(id: "cloud-lane-awake", name: "cloud-auth-refresh", branch: "daex/cloud-auth-refresh")
+      let opened = CloudLaneDeleteOpenedRead(unpushed: false, restedAt: nil, asleep: false, keepsCopy: true)
+      let previewChats = [
+        previewChat(id: "cloud-chat-3", lane: cloudSnap.lane, title: "Rotate token signing key", toolType: "claude-chat", running: true),
+      ]
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneManageSheet(
+              previewCloudSnapshot: cloudSnap,
+              previewCloudOpened: opened,
+              previewCloudComputerId: "cloud-inst-awake",
+              previewChats: previewChats,
+              previewTab: .delete
+            )
+          }
+      )
     default:
       return nil
     }
+  }
+
+  private static func previewCloudLaneSnapshot(id: String, name: String, branch: String) -> LaneListSnapshot {
+    let lane = LaneSummary(
+      id: id,
+      name: name,
+      description: nil,
+      laneType: "worktree",
+      baseRef: "main",
+      branchRef: branch,
+      worktreePath: "/workspace/\(name)",
+      attachedRootPath: nil,
+      isEditProtected: false,
+      status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false),
+      color: "#5b8def",
+      icon: nil,
+      tags: [],
+      folder: nil,
+      createdAt: DuoSplitFixtureData.iso(3600),
+      archivedAt: nil,
+      devicesOpen: nil,
+      createdBy: nil
+    )
+    return LaneListSnapshot(
+      lane: lane,
+      runtime: LaneRuntimeSummary(
+        bucket: "none",
+        runningCount: 0,
+        awaitingInputCount: 0,
+        endedCount: 2,
+        sessionCount: 2
+      )
+    )
+  }
+
+  private static func previewChat(
+    id: String,
+    lane: LaneSummary,
+    title: String,
+    toolType: String,
+    running: Bool
+  ) -> TerminalSessionSummary {
+    TerminalSessionSummary(
+      id: id,
+      laneId: lane.id,
+      laneName: lane.name,
+      ptyId: nil,
+      tracked: false,
+      pinned: false,
+      manuallyNamed: false,
+      goal: nil,
+      toolType: toolType,
+      title: title,
+      status: running ? "running" : "idle",
+      startedAt: DuoSplitFixtureData.iso(1800),
+      endedAt: nil,
+      lastActivityAt: DuoSplitFixtureData.iso(running ? 15 : 600),
+      archivedAt: nil,
+      settledAt: nil,
+      exitCode: nil,
+      transcriptPath: "",
+      headShaStart: nil,
+      headShaEnd: nil,
+      lastOutputPreview: nil,
+      summary: nil,
+      runtimeState: running ? "running" : "idle",
+      resumeCommand: nil,
+      resumeMetadata: nil,
+      chatIdleSinceAt: nil,
+      chatSessionId: nil,
+      pendingInputItemId: nil,
+      orchestrationParentSessionId: nil,
+      spawnKind: nil,
+      lead: nil
+    )
   }
 
   @MainActor
