@@ -93,7 +93,9 @@ building, running and testing (`shared/devicePicks.ts`,
   a Stop it waits for the person's next message).
 - **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
   the person pressed Change. Restarts and lower prices don't ask. Closing the
-  card leaves it unanswered. **No** holds until the person asks to retry or names a new choice.
+  card leaves it unanswered. An existing choice still works for the same
+  computer when no new charge is needed. **No** suspends that choice until
+  the person asks to retry or names a new choice.
   After a restart or the 30-minute answer window, you can still name a computer
   from the card or give an explicit order to use a newly available one. DAEX
   checks its current identity and availability. An offered Expo Go choice applies

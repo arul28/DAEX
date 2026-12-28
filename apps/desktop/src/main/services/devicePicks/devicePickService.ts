@@ -579,11 +579,13 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const restoredCard = activeAsk ? null : openCard(root, kind);
     const pick = store.resolve(input);
     // Expo Go on the person's phone is a preview; the work behind it stays where it is.
-    const binding = !held && pick && pick.place !== DEVICE_PLACE_EXPO_GO ? pick : null;
+    // Closing a change card leaves the existing choice intact. Only that
+    // same place can be reused without a new charge while the card is closed.
+    const binding = held?.state !== "no" && pick && pick.place !== DEVICE_PLACE_EXPO_GO ? pick : null;
     let cachedAlwaysAllowed: Awaited<ReturnType<NonNullable<typeof input.alwaysAllowed>>> | undefined;
     let savedSuperseded = false;
     let notice: string | null = null;
-    if (!held && !activeAsk && !restoredCard) {
+    if (!activeAsk && !restoredCard) {
       if (binding && sameDevicePlace(binding.place, target) && !input.paid) {
         if (input.alwaysAllowed && !input.approved) {
           const decision = await input.alwaysAllowed();
@@ -609,7 +611,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
           return { picked: true };
         }
       }
-      if (!binding && (input.approved || sameDevicePlace(target, DEVICE_PLACE_HERE))) return { picked: false };
+      if (!held && !binding && (input.approved || sameDevicePlace(target, DEVICE_PLACE_HERE))) return { picked: false };
     }
     if (await chats.isAutomationRun(chatSessionId).catch(() => false)) return { picked: false };
     if (held && !held.reopen) throw refusal(heldOutcome(kind, held.state));
@@ -882,11 +884,11 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
     const held = await awaitHold(root, kind);
-    if (held && !held.reopen) return heldOutcome(kind, held.state);
-    const before = held ? null : store.resolve(target);
+    const before = held?.state === "no" ? null : store.resolve(target);
     const answer = (pick: ResolvedDevicePick, message: string): DevicePickAskResult =>
       ({ state: "picked", message, pick: { place: pick.place, label: pick.label, scope: pick.scope } });
     if (before && !change) return answer(before, devicePickSavedMessage(before, kind, chats.canTell(sessionId)));
+    if (held && !held.reopen) return heldOutcome(kind, held.state);
     if (before && !why?.trim()) throw new AdeExpectedError(`Say why ${before.label} can't do it: --why "<reason>".`, "user");
     if (before && settled.has(key)) return answer(before, devicePickSettledMessage(before, kind));
     const places = await deps.places(target, { fresh: true });
@@ -1006,8 +1008,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     persistHold(root, kind, { state: "no", until: null, choices: held.choices, reopen: held.reopen });
   };
 
-  const hasHold = async (sessionId: string, kind: DevicePickKind) =>
-    Boolean(await awaitHold(store.rootOf(sessionId), kind));
+  const getHoldState = async (sessionId: string, kind: DevicePickKind) =>
+    (await awaitHold(store.rootOf(sessionId), kind))?.state ?? null;
 
   /** Match first, act only when the message answers one question. */
   const afterRefusal = (
@@ -1204,7 +1206,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     refuseAgainstPick,
   };
 
-  return { ask, authorize, askInstead, noteUse, host, priceHolds, hasHold, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };
+  return { ask, authorize, askInstead, noteUse, host, priceHolds, getHoldState, resolve: store.resolve, isAutomationRun: chats.isAutomationRun };
 }
 
 export type DevicePickService = ReturnType<typeof createDevicePickService>;

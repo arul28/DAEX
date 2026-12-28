@@ -204,12 +204,14 @@ final class LeadThreadTests: XCTestCase {
     }
   }
 
-  func testPartialTailStaleToolCannotDisplaceKnownLiveWake() throws {
+  func testPartialTailLateActivityCannotDisplaceOrReviveALiveWake() throws {
     let events = [
       #"{"type":"user_message","text":"Check issues","turnId":"wake","metadata":{"scheduledWake":{"kind":"cron","scheduleId":"check"}}}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
       #"{"type":"text","text":"Checking","turnId":"wake","itemId":"interim"}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"pwd"},"itemId":"late","turnId":"cut-off"}"#,
+      #"{"type":"status","turnStatus":"active","turnId":"cut-off"}"#,
+      #"{"type":"status","turnStatus":"started","turnId":"older"}"#,
     ]
     for transcript in try transcriptsFromWire(events) {
       let snapshot = buildWorkChatTimelineSnapshot(
@@ -225,12 +227,27 @@ final class LeadThreadTests: XCTestCase {
     let finished = events + [
       #"{"type":"done","status":"completed","turnId":"wake"}"#,
       #"{"type":"tool_call","tool":"Bash","args":{},"itemId":"late-again","turnId":"cut-off"}"#,
+      #"{"type":"status","turnStatus":"started","turnId":"cut-off"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{},"itemId":"late-new","turnId":"unseen"}"#,
+      #"{"type":"status","turnStatus":"running","turnId":"another"}"#,
     ]
     for transcript in try transcriptsFromWire(finished) {
       let snapshot = buildWorkChatTimelineSnapshot(
         transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true, hasOlderHistory: true
       )
       XCTAssertNil(snapshot.leadTurns?.liveCandidate)
+    }
+    let next = finished + [
+      #"{"type":"status","turnStatus":"started","turnId":"next"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{},"itemId":"next-step","turnId":"next"}"#,
+    ]
+    for transcript in try transcriptsFromWire(next) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true, hasOlderHistory: true
+      )
+      XCTAssertEqual(snapshot.leadTurns?.liveCandidate, "next")
+      let activity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
+      XCTAssertEqual(activity.active?.members.map(\.id), ["tool:next-step"])
     }
     let toolsOnly = [
       #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,

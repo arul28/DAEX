@@ -218,7 +218,7 @@ export type ApplePlanResolverDeps = {
    * a test follows it and asks through it, so both share one card and one
    * pick with everything else that uses an iPhone.
    */
-  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun" | "hasHold"> | null;
+  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun" | "getHoldState"> | null;
   requestChatInput?: CardRequestChatInput | null;
   /** Tells the chat's agent something in DAEX's words (a pick made after it moved on). */
   tellAgent?: ((chatSessionId: string, text: string) => Promise<void>) | null;
@@ -3159,7 +3159,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // or a request to reopen the card takes precedence over a lane default.
     // Inventory probes run inside that answer's lookup and never select
     // a destination. Waiting on their own pending answer would deadlock.
-    const held = where && chatSessionId && !retry?.anyApp && await where.hasHold(chatSessionId, "ios");
+    const hold = where && chatSessionId && !retry?.anyApp ? await where.getHoldState(chatSessionId, "ios") : null;
     const prefState = deps.prefs.getPreferences({ projectId: deps.projectId, laneId });
     const pick = where?.resolve({ kind: "ios", chatSessionId, laneId }) ?? null;
     if (where) {
@@ -3554,7 +3554,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       laneId,
       cloudSupportsTests: cloudSnap.value.supportsTests,
       eligibility: cloudSnap.value.eligibility,
-      change: rawArgs.change === true || Boolean(held),
+      // A dismissal keeps a saved choice eligible for the usual checks.
+      // Without one, don't substitute an automatic destination.
+      change: rawArgs.change === true || hold === "no" || (hold === "closed" && !pick),
       ask: rawArgs.ask === true,
       automation,
       targetPreference: rawArgs.targetPreference,

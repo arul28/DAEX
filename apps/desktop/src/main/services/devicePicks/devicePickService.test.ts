@@ -413,9 +413,19 @@ describe("the person's device pick", () => {
     const first = at.use("main", "cloud-iphone");
     await (await at.card()).answer(pick("cloud-iphone", "lane", true));
     await expect(first).resolves.toBe("runs");
-    const change = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
+    const changeDevice = () => at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
+    const dismiss = changeDevice();
+    (await at.card()).close();
+    await expect(dismiss).resolves.toMatchObject({ state: "closed" });
+    await expect(at.service.host.askNow({ sessionId: "main", kind: "ios" })).resolves.toMatchObject({ state: "picked" });
+    await expect(at.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("runs");
+    await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_closed");
+    await expect(at.use("helper", "here")).resolves.toBe("device_pick_closed");
+    at.service.host.onPersonMessage("main", "Change the device");
+    const change = changeDevice();
     await (await at.card()).answer(null);
     await expect(change).resolves.toMatchObject({ state: "no" });
+    await expect(at.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("device_pick_no");
     for (const reply of ["Go ahead.", "Proceed.", "Try again.", "Ask me again.", "Show the card.", "Use @mac:1111111111111111"]) {
       at.service.host.onPersonMessage("main", reply, "Should I retry deleting the old tests?");
       await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
@@ -596,25 +606,27 @@ describe("the person's device pick", () => {
       await expect(plan).resolves.toMatchObject({ mode: "auto", targetPreference: "here", chosen: { optionId: "local-mac", source: "user-card" } });
       expect(model()).toBe(saved);
     }
-    // Picked: the next preview runs with no card.
-    await expect(resolver.plan({ intent: "preview", ask: true, laneId: "L1", chatSessionId: "next" })).resolves.toMatchObject({ mode: "auto" });
+    const preview = (change = false, ask = true) => resolver.plan({ intent: "preview", ask, change, laneId: "L1", chatSessionId: "next" });
+    await expect(preview()).resolves.toMatchObject({ mode: "auto" });
     expect(at.cards).toHaveLength(2);
-
-    // A change request declined over a saved option suspends even the
-    // planner's auto path. Reopening must produce a fresh card, just once.
-    const preview = (change = false) => resolver.plan({ intent: "preview", ask: true, change, laneId: "L1", chatSessionId: "next" });
+    const dismiss = preview(true);
+    (await at.card("next")).close();
+    await expect(dismiss).resolves.toMatchObject({ answerWait: { state: "closed" } });
+    await expect(preview()).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac", source: "saved-pref" } });
+    await expect(preview(false, false)).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac" } });
+    at.service.host.onPersonMessage("next", "Change the device");
+    // Only a refusal suspends the saved option. Reopening produces one fresh card.
     const change = preview(true);
     await (await at.card("next")).answer(null);
     await expect(change).resolves.toMatchObject({ chosen: { declined: true } });
     await expect(preview()).resolves.toMatchObject({ chosen: { declined: true } });
-    await expect(resolver.plan({ intent: "preview", ask: false, laneId: "L1", chatSessionId: "next" }))
-      .resolves.toMatchObject({ mode: "ask", chosen: null });
+    await expect(preview(false, false)).resolves.toMatchObject({ mode: "ask", chosen: null });
     at.service.host.onPersonMessage("next", "Show the iPhone picker.");
     const retry = preview();
     await (await at.card("next")).answer(pick("local-mac", "chat"));
     await expect(retry).resolves.toMatchObject({ mode: "auto", chosen: { optionId: "local-mac" } });
     await expect(preview()).resolves.toMatchObject({ mode: "auto" });
-    expect(at.cards).toHaveLength(4);
+    expect(at.cards).toHaveLength(5);
 
     // An offered Expo Go preview survives restart even though the generic
     // computer inventory omits it. This choice cannot grant Mac access.
@@ -1098,7 +1110,7 @@ describe("the person's device pick", () => {
         }),
         where: {
           resolve: () => currentPick,
-          hasHold: async () => false,
+          getHoldState: async () => null,
           ask: async () => ({ state: "no" as const, message: "declined" }),
           noteUse: () => undefined,
           isAutomationRun: async () => false,

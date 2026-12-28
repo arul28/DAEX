@@ -2631,7 +2631,7 @@ struct WorkLeadTurns: Equatable {
   init(_ transcript: [WorkChatEnvelope], hasOlderHistory: Bool = false) {
     var personal = Set<String>()
     var seen = Set<String>()
-    var deferredTools = Set<String>()
+    var deferredActivity = Set<String>()
     for envelope in sortedWorkChatEnvelopes(transcript) {
       let id: String?
       if case .subagentResult = envelope.event {
@@ -2668,17 +2668,23 @@ struct WorkLeadTurns: Equatable {
         if case .assistantText(let text, _, _) = envelope.event, !text.allSatisfy(\.isWhitespace) {
           if hidden { internalTextTails.insert(id) } else { internalTextTails.remove(id) }
         }
-      case .status(let status, _, _):
-        guard envelope.statusSilentTurn != true,
-              ["started", "active", "running", "inprogress", "in_progress", "in-progress"].contains(status.lowercased()) else { continue }
-      case .toolCall:
-        // A tail can start below an old turn's opening event. Do not let
-        // its tools claim the live slot, even after the current turn ends.
-        // A real opener for this id can still claim the slot later.
-        if hasOlderHistory, let current = liveCandidate, current != id {
-          deferredTools.insert(id)
+      case .status, .toolCall:
+        var started = false
+        if case .status(let status, _, _) = envelope.event {
+          let value = status.lowercased()
+          guard envelope.statusSilentTurn != true,
+                ["started", "active", "running", "inprogress", "in_progress", "in-progress"].contains(value) else { continue }
+          started = value == "started"
         }
-        if deferredTools.contains(id) { continue }
+        if hasOlderHistory {
+          // Tools and progress can identify a turn at the start of a partial
+          // history. They cannot replace a known wake or revive it after done.
+          if let current = liveCandidate, current != id {
+            deferredActivity.insert(id)
+            continue
+          }
+          if deferredActivity.contains(id) || (!started && !ended.isEmpty) { continue }
+        }
       default:
         continue
       }
