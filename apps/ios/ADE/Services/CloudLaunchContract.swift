@@ -197,13 +197,17 @@ struct CloudLaunchRecord: Decodable, Equatable {
       let attachments: [File]?
     }
     let chat: Chat?
+    let cli: Chat?
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     launchId = try c.decode(String.self, forKey: .launchId)
     state = c.lenient(String.self, forKey: .state) ?? "making"
-    kind = c.lenient(String.self, forKey: .kind)
+    let launch = c.lenient(Request.self, forKey: .request)
+    let wireKind = c.lenient(String.self, forKey: .kind)
+    let summaryProvider = c.lenient(String.self, forKey: .provider)
+    kind = launch?.cli != nil || (wireKind == "lane" && summaryProvider != nil) ? "cli" : wireKind
     botId = c.lenient(BotRef.self, forKey: .bot)?.botId.flatMap { nonEmptyTrimmed($0) }
     projectOrigin = c.lenient(String.self, forKey: .projectOrigin)
     laneId = c.lenient(String.self, forKey: .laneId)
@@ -214,11 +218,11 @@ struct CloudLaunchRecord: Decodable, Equatable {
     error = c.lenient(String.self, forKey: .error)
     signIn = c.lenient(CloudLaunchSignIn.self, forKey: .signIn)
     // `request` twice: its chat fields for the row, and all of it, as sent, for a Retry.
-    let chatRequest = c.lenient(Request.self, forKey: .request)
-    provider = c.lenient(String.self, forKey: .provider) ?? chatRequest?.chat?.provider
-    modelId = c.lenient(String.self, forKey: .modelId) ?? chatRequest?.chat?.modelId
-    prompt = chatRequest?.chat?.prompt
-    requestFiles = (chatRequest?.chat?.attachments ?? []).compactMap { file in
+    let opening = launch?.chat ?? launch?.cli
+    provider = summaryProvider ?? opening?.provider
+    modelId = c.lenient(String.self, forKey: .modelId) ?? opening?.modelId
+    prompt = opening?.prompt
+    requestFiles = (opening?.attachments ?? []).compactMap { file in
       file.name.flatMap { nonEmptyTrimmed($0) }.map { AgentChatFileRef(path: $0, type: "file") }
     }
     request = c.lenient(RemoteJSONValue.self, forKey: .request)

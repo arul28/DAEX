@@ -500,7 +500,7 @@ describe("createAgentChatService", () => {
       expect(sendToSession).toHaveBeenCalledWith({
         sessionId: "cli-scheduled",
         text: "Check CI and report the result.",
-      });
+      }, { scheduledWake: expect.objectContaining({ kind: "wakeup", scheduleId: created.item.id }) });
       expect(logger.info).toHaveBeenCalledWith(
         "agent_chat.cli_child_spawn_parent_gone",
         expect.objectContaining({

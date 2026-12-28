@@ -4662,7 +4662,6 @@ describe("ADE Cloud server launcher", () => {
     const signedIn = () => stages({ state: "joined", stages: [{ id: "computer", status: "done" }, { id: "clone", status: "done" }, { id: "sign_in", status: "done" }] });
     /** A brain that restarted mid-wait reports its setup again (`cloudBootLaunch.ts`), before its new wait. */
     const restarted = () => stages({ state: "joined", stages: [{ id: "computer", status: "done" }, { id: "join", status: "done" }, { id: "clone", status: "running" }] });
-    /** The scheduled sweep deletes a launch's computer once the launch failed (`failUnjoinedLaunches`). */
     const endFailed = async () => {
       await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
       expect(computer(harness, MADE).deleted_at).toBe(clock);
@@ -4670,13 +4669,17 @@ describe("ADE Cloud server launcher", () => {
     /** A cancel; `confirmed`: the person saw that someone used the computer and chose to delete it too. */
     const cancel = async (confirmed = false) => expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}${confirmed ? `?${CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER}` : ""}`)).status).toBe(200);
     const read = async () => (await (await harness.send(OWNER, "GET", `/cloud/launches/${LAUNCH}`)).json()) as { signIn: { charge: unknown; freeModel: unknown } | null; endNote: string | null };
-    /** The computer started at NOW; its join and clone took 3 minutes, then it waits. */
+    const activity = (report: Row) => harness.send(OWNER, "POST", `/cloud/instances/${MADE}/activity`, { busy: true, idleSince: null, sleepsAt: null, runningAgents: 0, reportedAt: clock, ...report });
     const startWaiting = async () => {
       harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active', included_milli = 300000 where user_id = ?", OWNER);
       expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, sizeId: "medium" })).status).toBe(201);
       at(3);
-      // The computer reports its sign-in step as a stage (`SIGN_IN_STAGE` in ade-cli).
       expect((await stages({ state: "waiting_for_sign_in", signIn: signIn(clock), stages: [{ id: "computer", status: "done" }, { id: "clone", status: "done" }, { id: "sign_in", status: "running" }] })).status).toBe(200);
+    };
+    const expire = async (error: string) => {
+      at(33);
+      expect((await stages({ state: "failed", error })).status).toBe(200);
+      await endFailed();
     };
     const freeModelsOn = () => {
       Object.assign(harness.env, { GRAVITY_API_KEY: "gravity-key", GRAVITY_INFERENCE_KEY: "gr_inf_test", GRAVITY_INFERENCE: "all" });
@@ -4691,16 +4694,8 @@ describe("ADE Cloud server launcher", () => {
     };
 
     it.each<[string, () => void, () => Promise<void>, number]>([
-      ["the computer's own timeout, then its delete, is free", () => {}, async () => {
-        at(33);
-        expect((await stages({ state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT })).status).toBe(200);
-        await endFailed();
-      }, 0],
-      ["a released computer's timeout in the earlier words, then its delete, is free", () => {}, async () => {
-        at(33);
-        expect((await stages({ state: "failed", error: LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT })).status).toBe(200);
-        await endFailed();
-      }, 0],
+      ["the computer's own timeout, then its delete, is free", () => {}, () => expire(CLOUD_LAUNCH_SIGN_IN_TIMED_OUT), 0],
+      ["an older computer's timeout, then its delete, is free", () => {}, () => expire(LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT), 0],
       ["a cancel is free", () => {}, async () => { at(10); await cancel(); }, 0],
       ["a brain restart mid-wait starts its own clock again: the step stays, the first end holds, and the sweep ends the wait there, free", () => {}, async () => {
         at(15);
@@ -4769,18 +4764,15 @@ describe("ADE Cloud server launcher", () => {
         await cancel();
       }, milliFor(13)],
       ["a fourth wait the same day is charged", () => opensToday(3), async () => { at(10); await cancel(); }, milliFor(10)],
-      ["the first remote work during the wait (`/use`) charges from that moment", () => {}, async () => {
-        at(12);
-        expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
-        at(20);
-        await cancel(true);
-      }, milliFor(8)],
-      ["a terminal in the brain's activity report charges from that report", () => {}, async () => {
-        at(12);
-        expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/activity`, { busy: true, idleSince: null, sleepsAt: null, runningAgents: 0, reportedAt: clock, openTerminals: 1 })).status).toBe(200);
-        at(20);
-        await cancel(true);
-      }, milliFor(8)],
+      ...(["use", "activity"] as const).map((route): [string, () => void, () => Promise<void>, number] => [
+        `a terminal reported through /${route} charges from that moment`, () => {}, async () => {
+          at(12);
+          const response = route === "use" ? await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {}) : await activity({ openTerminals: 1 });
+          expect(response.status).toBe(200);
+          at(20);
+          await cancel(true);
+        }, milliFor(8),
+      ]),
       ["work during the wait, then a finished sign-in, charges the whole wait once", () => {}, async () => {
         at(12);
         expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
@@ -4811,11 +4803,12 @@ describe("ADE Cloud server launcher", () => {
       at(34);
       await sweep();
     };
-    const activity = (report: Row) => harness.send(OWNER, "POST", `/cloud/instances/${MADE}/activity`, { busy: true, idleSince: null, sleepsAt: null, runningAgents: 0, reportedAt: clock, ...report });
     it.each<[string, () => Promise<unknown>, () => Promise<void>, boolean]>([
       ["no other use: the server's timeout deletes it", async () => {}, serverTimeout, false],
       ["no other use: the computer's own timeout, then the sweep, deletes it", async () => {}, ownTimeout, false],
       ["a terminal (`/use`) on the day's fourth wait", () => harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {}), serverTimeout, true],
+      ["only a private sign-in terminal", () => activity({ openTerminals: 1, authOnlyTerminals: 1 }), ownTimeout, false],
+      ["a shell alongside a private sign-in terminal", () => activity({ openTerminals: 2, authOnlyTerminals: 1 }), ownTimeout, true],
       ["a terminal in an activity report, then the computer's own timeout", () => activity({ openTerminals: 1 }), ownTimeout, true],
       ["another chat's agent in an activity report", () => activity({ runningAgents: 1 }), serverTimeout, true],
       ["another chat's ad proof on it", async () => harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "other-chat", turn_id: "msg:m1", kind: "sent", instance_id: MADE, at: clock }), serverTimeout, true],
@@ -5703,6 +5696,11 @@ describe("ADE Cloud account data and event wakes", () => {
     // What was carried reads the same whatever the switch says.
     expect(body.carried).toEqual({ codex: true, antigravity: true });
     expect(body.carriedOn).toEqual(carriedOn);
+  });
+
+  it("rejects retired Claude sign-ins before contacting the vault", async () => {
+    seedAccount(harness, OWNER);
+    expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/claude", {})).status).toBe(410);
   });
 
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {
@@ -14805,8 +14803,13 @@ describe("Pricing v3's ad price", () => {
   // `consent`: "v2", a yes from before Pricing v3 with no notice seen yet; "none", never asked.
   // `firstTry`: the same message's first try, which the provider refused (400, its reservation released) or failed (500, kept until a tick closes it).
   // `v3`: from an app that sends `X-ADE-Pricing: 3` (the rest are an older app's); `california`: from a place that asks first.
-  type FirstCase = { path: "launch" | "create" | "create-old" | "resting"; plan?: "pro"; size?: "medium"; zero?: boolean; madeBy?: Row; adsOff?: boolean; v3Off?: boolean; consent?: "v2" | "none"; firstTry?: 400 | 500; v3?: boolean; california?: boolean };
+  type FirstCase = { cli?: boolean; continueCli?: boolean; path: "launch" | "create" | "create-old" | "resting"; plan?: "pro"; size?: "medium"; zero?: boolean; madeBy?: Row; adsOff?: boolean; v3Off?: boolean; consent?: "v2" | "none"; firstTry?: 400 | 500; v3?: boolean; california?: boolean };
   it.each<[string, FirstCase, number, { rate: number; adFull: number | null } | null, boolean]>([
+    ["a person starts a CLI on Small at 0 credits", { path: "launch", cli: true, zero: true }, 201, { rate: 0, adFull: 500 }, true],
+    ["a person continues a CLI on Small at 0 credits", { path: "launch", continueCli: true, zero: true }, 201, { rate: 0, adFull: 500 }, true],
+    ["a CLI on Medium still needs credits", { path: "launch", cli: true, size: "medium", zero: true }, 402, null, false],
+    ["a CLI with ads off still needs credits", { path: "launch", cli: true, adsOff: true, zero: true }, 402, null, false],
+    ["a parent CLI does not claim a person's proof", { path: "launch", madeBy: { kind: "agent", agent: "cli", chatSessionId: "parent-cli" } }, 201, { rate: 500, adFull: null }, false],
     ["a launch, Free with ads on, credits left", { path: "launch" }, 201, { rate: 0, adFull: 500 }, true],
     ["a launch, Free with ads on, 0 credits", { path: "launch", zero: true }, 201, { rate: 0, adFull: 500 }, true],
     ["the app's create with adProof, Free with ads on, credits left", { path: "create" }, 201, { rate: 0, adFull: 500 }, true],
@@ -14865,9 +14868,10 @@ describe("Pricing v3's ad price", () => {
       ? await send("POST", "/cloud/chats/key-gone/c1/messages", { messageId: "first-1", text: "Go on.", ...(c.madeBy ?? {}) })
       : c.path === "launch"
       ? await send("POST", "/cloud/launches", {
-        launchId: LAUNCH_ID, kind: "chat", sizeId: c.size ?? "small", project: { origin: "https://github.com/Acme/Widgets.git" },
+        launchId: LAUNCH_ID, kind: c.cli ? "cli" : "chat", sizeId: c.size ?? "small", project: { origin: "https://github.com/Acme/Widgets.git" },
         lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-        chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+        [c.cli ? "cli" : "chat"]: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+        ...(c.continueCli ? { continueChat: { kind: "cli", machineKey: "key-gone", chatId: "c1" } } : {}),
         ...(c.madeBy ? { madeBy: c.madeBy } : {}),
       })
       : await send("POST", "/cloud/instances", { type: "default", resources, metadata: {}, ...(c.path === "create" ? { adProof: { chatId: "chat-new", messageId: "first-1" } } : {}) });
@@ -14883,13 +14887,14 @@ describe("Pricing v3's ad price", () => {
         expect(harness.rows("select state from cloud_launches")).toEqual([{ state: "failed" }]);
       }
     }
-    if (c.madeBy?.kind === "automation") openFreeGate();
+    if (c.madeBy?.kind === "automation" || c.madeBy?.agent === "cli") openFreeGate();
     const answer = await firstMessage();
     expect(answer.status).toBe(status);
+    if (c.madeBy?.agent === "cli") expect(await answer.clone().json()).toMatchObject({ request: { madeBy: c.madeBy } });
     const made = harness.rows("select instance_id, multiplier_milli, ad_full_milli from cloud_computers where deleted_at is null and instance_id not like 'pending:%'");
     expect(made.map((row) => ({ rate: row.multiplier_milli, adFull: row.ad_full_milli }))[0] ?? null).toEqual(price);
     expect(harness.rows("select chat_id, turn_id, instance_id from cloud_ad_proofs"))
-      .toEqual(proved ? [{ chat_id: c.path === "launch" ? LAUNCH_ID : c.path === "resting" ? "c1" : "chat-new", turn_id: "msg:first-1", instance_id: made[0]!.instance_id }] : []);
+      .toEqual(proved ? [{ chat_id: c.path === "launch" && !c.continueCli ? LAUNCH_ID : c.path === "resting" || c.continueCli ? "c1" : "chat-new", turn_id: "msg:first-1", instance_id: made[0]!.instance_id }] : []);
     // The app's later `/sent` of the same message, under its own chat's id, is a repeat.
     if (proved) {
       saveChat("chat-app", String(made[0]!.instance_id));

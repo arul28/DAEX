@@ -5262,6 +5262,7 @@ export async function createAdeRuntime(args: {
     const chatLaunchService = agentChatService
       ? createChatLaunchService({
         launchesDir: path.join(paths.cacheDir, "chat-launches"),
+        ptyService,
         logger,
         laneService,
         projectRoot,
@@ -6010,6 +6011,9 @@ export async function createAdeRuntime(args: {
               chatSessionId: session.chatSessionId ?? null,
               status: session.status,
               runtimeState: session.runtimeState ?? null,
+              attentionSource: session.attentionSource,
+              attentionRequestedAt: session.attentionRequestedAt,
+              attentionMessage: session.attentionMessage,
               settledAt: session.settledAt ?? null,
               settleOverride: session.settleOverride ?? null,
             };

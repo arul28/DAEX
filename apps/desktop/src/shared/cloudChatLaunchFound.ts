@@ -13,10 +13,8 @@ export function foundLaunchSnapshot(server: CloudLaunchRecord): CloudChatLaunchS
   const projectOrigin = normalizeGitRemoteIdentity(server.projectOrigin);
   if (!request || !laneId || !projectOrigin) return null;
   const app = (request.launch && typeof request.launch === "object" ? request.launch : {}) as Partial<ChatLaunchArgs>;
-  // A CLI session is started by the window that launched it.
-  if (app.kind === "cli") return null;
-  const kind = server.kind === "chat" ? "chat" as const : "lane" as const;
-  const facts = request.chat;
+  const kind = server.kind === "chat" ? "chat" : request.cli || app.kind === "cli" ? "cli" : "lane";
+  const facts = request.chat ?? request.cli;
   const prompt = facts?.prompt ?? app.prompt ?? "";
   const attachments: AgentChatFileRef[] = [
     ...(app.chat?.message?.attachments ?? app.attachments ?? []),
@@ -29,17 +27,18 @@ export function foundLaunchSnapshot(server: CloudLaunchRecord): CloudChatLaunchS
       mode: app.mode ?? "foreground",
       launchId: server.launchId,
       prompt,
+      ...(request.cli ? { provider: request.cli.provider } : {}),
       modelId: facts?.modelId ?? app.modelId ?? null,
       attachments,
-      ...(kind === "chat" && facts
+      ...(kind === "chat" && request.chat
         ? {
           chat: {
             create: app.chat?.create ?? {
-              provider: facts.provider,
-              model: facts.modelId,
-              modelId: facts.modelId,
-              ...(facts.effort ? { reasoningEffort: facts.effort } : {}),
-              ...(facts.fast ? { fastMode: true } : {}),
+              provider: request.chat.provider,
+              model: request.chat.modelId,
+              modelId: request.chat.modelId,
+              ...(request.chat.effort ? { reasoningEffort: request.chat.effort } : {}),
+              ...(request.chat.fast ? { fastMode: true } : {}),
             } as NonNullable<ChatLaunchArgs["chat"]>["create"],
             message: { ...app.chat?.message, text: prompt, attachments },
           },

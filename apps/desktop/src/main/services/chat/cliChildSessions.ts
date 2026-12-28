@@ -49,7 +49,7 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
     } catch {
       return null;
     }
-    if (!row || options.isChatToolType(row.toolType) || !isTrackedAgentCliToolType(row.toolType ?? null)) return null;
+    if (!row || row.tracked === false || options.isChatToolType(row.toolType) || !isTrackedAgentCliToolType(row.toolType ?? null)) return null;
     return { row, lineage: cliChildLineageFromRow(row) };
   };
 
@@ -147,6 +147,7 @@ export function createCliChildSessionAccess(options: CliChildSessionAccessOption
       enriched = rows;
     }
     return enriched.flatMap((row) => {
+      if (row.tracked === false) return [];
       const lineage = cliChildLineageFromRow(row);
       if (!lineage || (parentFilter && lineage.parentSessionId !== parentFilter)) return [];
       if (!includeArchived && row.archivedAt) return [];

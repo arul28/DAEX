@@ -32,6 +32,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  CLAUDE_NATIVE_ONLY,
+  isHarnessPresetSubscriptionProvider,
   harnessBodyLabel,
   harnessSubagentInheritNote,
   harnessSubagentSameAsMain,
@@ -482,13 +484,15 @@ export function resolveHarnessPresetPlan(
       unsupported: "The account this preset signs in with is no longer on this machine.",
     };
   }
-  // A Claude or Codex account in another harness runs on that account's own
-  // login, which ADE's proxy borrows (borrowedLogins.ts) in the branch below.
-  const borrowedAccount = accountInstance && accountInstance.provider !== harness
-    ? { provider: accountInstance.provider, instanceId: accountInstance.id }
-    : null;
+  // A saved route from an older client may still name a retired subscription.
+  const proxyProvider = accountInstance && accountInstance.provider !== harness
+    ? accountInstance.provider
+    : preset.source.kind === "subscription" ? preset.source.provider : null;
+  if (proxyProvider && !isHarnessPresetSubscriptionProvider(proxyProvider)) {
+    return { status: "unsupported", presetId: preset.id, provider: harness, unsupported: CLAUDE_NATIVE_ONLY };
+  }
 
-  if (accountInstance && !borrowedAccount) {
+  if (accountInstance && !proxyProvider) {
     const extras = claudeExtras();
     /* A Codex account preset runs in that account's own CODEX_HOME, which ADE
        does not own: an `[agents]` block written there would follow the user
@@ -521,13 +525,9 @@ export function resolveHarnessPresetPlan(
     };
   }
 
-  // The login the proxy runs this preset on: another provider's account, or a
-  // subscription (an old Claude/Codex one runs on that provider's default account).
-  const lent: { provider: ProxySubscriptionProvider; instanceId: string | null } | null = borrowedAccount
-    ?? (preset.source.kind === "subscription" ? { provider: preset.source.provider, instanceId: null } : null);
-  if (lent) {
-    const subscriptionProvider = lent.provider;
-    const borrowedInstanceId = lent.instanceId;
+  if (proxyProvider) {
+    const subscriptionProvider = proxyProvider;
+    const borrowedInstanceId = accountInstance?.id ?? null;
     // macOS only: elsewhere ADE reads Codex's keyring copy (codexKeyringAuth.ts).
     const codexKeyringBlocksLending = (): boolean => {
       if (subscriptionProvider !== "codex" || process.platform !== "darwin") return false;

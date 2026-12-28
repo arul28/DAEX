@@ -3,21 +3,22 @@ import UIKit
 
 // Work rows of an ADE Cloud lane whose computer is not awake: the saved
 // copy of a CLI or shell session (read-only), and a chat move from a
-// computer that sleeps or was deleted. Reading never wakes a computer; only
-// the buttons that say so do.
+// computer that sleeps or was deleted. Only a send or an explicit wake
+// starts a resting computer.
 
 // MARK: - Saved CLI and shell copies
 
-/// The saved copy of one CLI or shell session, read from the account server.
-/// The person reads what the session showed when its computer went to
-/// sleep. "Wake to use it" is the one action, and it wakes. A CLI whose
-/// computer was deleted gets a composer instead: the message goes to ADE
-/// Cloud's queue, and the server continues the CLI on a new computer. A
-/// shell takes no messages.
+/// Saved terminal output stays read-only. A CLI takes queued messages on
+/// wake or restoration. Only a sleeping computer can wake a shell.
 struct CloudSessionCopyScreen: View {
   let row: CloudSessionRow
   /// The fleet key of the session's computer, for the wake.
   let fleetKey: String?
+  var resolveLiveSession: (() -> TerminalSessionSummary?)? = nil
+  var onOpenLiveSession: ((TerminalSessionSummary) -> Void)? = nil
+  @State private var closed = false
+  @State private var editDrafts: [String: String] = [:]
+  @State private var cancellingID: String?
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -27,9 +28,11 @@ struct CloudSessionCopyScreen: View {
   @State private var waking = false
   @State private var wakeError: String?
   @State private var draft = ""
-  /// The send id of the message being sent: the same id again on a retry,
-  /// so the server keeps one message.
-  @State private var sendId: String?
+  private struct PendingPrompt {
+    let id = "ios-" + UUID().uuidString.lowercased()
+    let text: String
+  }
+  @State private var pending: [PendingPrompt] = []
   @State private var sending = false
   @State private var sendError: String?
   #if DEBUG
@@ -37,49 +40,67 @@ struct CloudSessionCopyScreen: View {
   var fixtureCopy: CloudSessionCopy?
   #endif
 
-  private func scrollToNewest(_ proxy: ScrollViewProxy) {
-    let count = lines.count
-    guard count > 0 else { return }
-    proxy.scrollTo(count - 1, anchor: .bottomLeading)
-  }
-
   /// The session's computer was deleted: it can't wake. A message continues a CLI.
   private var computerDeleted: Bool {
     if let fleetKey, case .deleted? = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: cloudStore) { return true }
     return false
   }
 
-  private var acceptsMessages: Bool { computerDeleted && !row.isShell }
+  private var acceptsMessages: Bool { !row.isShell }
 
   /// Why a message can't make the new computer now (the chat line's sentence); nil when it can.
   private var newComputerProblem: String? {
-    acceptsMessages ? cloudLaneNewComputerProblem(fleetKey: fleetKey, sync: syncService, store: cloudStore) : nil
+    computerDeleted && acceptsMessages ? cloudLaneNewComputerProblem(fleetKey: fleetKey, sync: syncService, store: cloudStore) : nil
   }
 
   private var movingQueuedCount: Int {
     cloudStore.movingMessageCount(machineKey: row.machineKey, chatId: row.sessionId)
   }
 
-  private var lines: [String] {
-    guard case .loaded(let copy) = copy else { return [] }
-    return cloudSessionCopyLines(copy.text, format: copy.format)
+  // Stay on the copy while a send is unresolved or the person is editing.
+  // The roster can become reachable before the queue response comes back.
+  private var liveSession: TerminalSessionSummary? {
+    #if DEBUG
+    if fixtureCopy != nil { return nil }
+    #endif
+    guard acceptsMessages, !closed, !sending, pending.isEmpty, cancellingID == nil, editDrafts.isEmpty, nonEmptyTrimmed(draft) == nil,
+          scenePhase == .active, cloudLaneState(fleetKey: fleetKey, sync: syncService, store: cloudStore) == .awake
+    else { return nil }
+    return resolveLiveSession?()
   }
 
   var body: some View {
     NavigationStack {
       content
-        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(nonEmptyTrimmed(row.title) ?? (row.isShell ? "Shell" : "CLI session"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) {
-            Button("Done") { dismiss() }
+            Button("Done") { closed = true; dismiss() }
+          }
+          if acceptsMessages {
+            ToolbarItem(placement: .topBarTrailing) {
+              CloudLaneHeaderStateButton(fleetKey: fleetKey, inToolbar: true, inTerminal: true, chatId: row.sessionId)
+            }
           }
         }
-        .safeAreaInset(edge: .top, spacing: 0) { header }
+        .safeAreaInset(edge: .top, spacing: 0) {
+          if row.isShell { header }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
     }
-    .task { await load() }
+    .preferredColorScheme(.dark)
+    .onChange(of: liveSession?.id, initial: true) {
+      guard let session = liveSession else { return }
+      closed = true
+      onOpenLiveSession?(session)
+    }
+    .task(id: row.id) {
+      if case .loaded(let snapshot) = copy, snapshot.session.id == row.id { return }
+      copy = nil
+      await load()
+    }
     // While a message waits for the new computer, follow it (the app in front only).
     .task(id: "\(acceptsMessages)|\(movingQueuedCount)|\(scenePhase == .active)") {
       guard acceptsMessages, scenePhase == .active else { return }
@@ -90,6 +111,15 @@ struct CloudSessionCopyScreen: View {
       await AccountCloudStore.shared.followQueue(machineKey: row.machineKey, chatId: row.sessionId, using: sync) {
         // The CLI continues on a new computer: its live row comes with the next read.
         sync.refreshCloudServerIfStale(force: true)
+        await sync.cloudServerReadTask?.value
+        // A send wakes through the account. Reconnect to a confirmed
+        // awake machine without asking for a second wake.
+        guard !closed, let fleetKey, sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true else { return }
+        if fleetKey == sync.focusedMachineKey {
+          await sync.dialFocusedLinkForPerson()
+        } else if sync.machineFleet?.hasLink(fleetKey) == false {
+          _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(20), wake: false)
+        }
       }
     }
     .adeInspectable("Work.CloudSessionCopy")
@@ -123,13 +153,10 @@ struct CloudSessionCopyScreen: View {
 
   private var headerDetail: String {
     let saved = Date(timeIntervalSince1970: row.updatedAt / 1000).formatted(.relative(presentation: .named))
-    let what = row.isShell ? "this shell" : "this CLI"
     if computerDeleted {
-      return row.isShell
-        ? "What \(what) showed before its computer was deleted, saved \(saved). A shell can't continue on a new computer."
-        : "What \(what) showed before its computer was deleted, saved \(saved). A message continues it on a new \(Brand.cloudName) computer."
+      return "Saved \(saved). A shell can't continue on a new computer."
     }
-    return "What \(what) showed when its computer went to sleep, saved \(saved). You can't type here."
+    return "Saved \(saved). Wake the computer to use this shell."
   }
 
   @ViewBuilder
@@ -147,34 +174,17 @@ struct CloudSessionCopyScreen: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     case .failed(let message)?:
       ADEEmptyStateView(symbol: "exclamationmark.triangle", title: "Couldn't load the copy", message: message) {
-        Button("Try again") { Task { await load(force: true) } }
+        Button("Try again") { Task { await load() } }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-    case .loaded?:
-      ScrollViewReader { proxy in
-        ScrollView([.vertical, .horizontal]) {
-          LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-              Text(line.isEmpty ? " " : line)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .id(index)
-            }
-          }
-          .padding(12)
-          .textSelection(.enabled)
-        }
-        // Long lines stop at the side controls (iPhone Duo closed), not under them.
+    case .loaded(let snapshot)?:
+      SavedSwiftTermView(text: snapshot.text, format: snapshot.format)
+        .id(snapshot.text)
+        .id(snapshot.format)
+        .id(row.sessionId)
+        .padding(.horizontal, 8)
         .clipped()
-        // The newest output is at the bottom, as in a terminal: when the
-        // screen opens, and when the copy arrives after it. The line starts
-        // stay in view (a 2D scroll anchored at `.bottom` centers each line).
-        .onAppear { scrollToNewest(proxy) }
-        .onChange(of: lines.count) { _, _ in scrollToNewest(proxy) }
-      }
     }
   }
 
@@ -182,21 +192,84 @@ struct CloudSessionCopyScreen: View {
   private var footer: some View {
     if acceptsMessages {
       composer
-    } else if computerDeleted {
-      // A shell on a deleted computer: nothing can wake or continue it.
-      EmptyView()
-    } else {
+    } else if !computerDeleted {
       wakeFooter
     }
   }
 
-  /// A message for a CLI whose computer was deleted, with the messages ADE
-  /// Cloud holds for it above (as in a chat).
+  private var queuedPrompts: [CloudChatQueuedMessage] {
+    cloudStore.visibleMessages(machineKey: row.machineKey, chatId: row.sessionId)
+      .filter { $0.state == "queued" || $0.state == "sending" }
+  }
+
+  private func putBack(_ text: String) {
+    draft = nonEmptyTrimmed(draft).map { "\($0)\n\(text)" } ?? text
+  }
+
+  private func cancelPrompt(_ id: String, replacement: String? = nil) async {
+    guard cancellingID == nil else { return }
+    #if DEBUG
+    if fixtureCopy != nil { return }
+    #endif
+    cancellingID = id
+    defer { cancellingID = nil }
+    if let failure = await cloudStore.cancelQueued(machineKey: row.machineKey, chatId: row.sessionId, messageId: id, using: syncService) {
+      sendError = failure
+      await cloudStore.reconcile(machineKey: row.machineKey, chatId: row.sessionId, using: syncService)
+      if let edit = editDrafts.removeValue(forKey: id) { putBack(edit) }
+      return
+    }
+    editDrafts[id] = nil
+    if let replacement {
+      // Use the same ordered, retryable send path as a new prompt.
+      pending.append(PendingPrompt(text: replacement))
+      await flush()
+    }
+  }
+
+  @ViewBuilder
+  private var queuedStrip: some View {
+    let messages = queuedPrompts
+    if !messages.isEmpty {
+      let strip = WorkQueuedSteerStrip(
+        steers: messages.map { message in
+          WorkPendingSteerModel(id: message.messageId, text: message.text ?? "", turnId: nil,
+                                timestamp: message.createdAt.map { Date(timeIntervalSince1970: $0 / 1000).ISO8601Format() } ?? "")
+        },
+        drafts: $editDrafts,
+        busy: cancellingID != nil,
+        isLive: true,
+        capability: WorkActiveSendCapability(modes: [.queue], agentLabel: "CLI", interruptContinues: false),
+        turnActive: true,
+        onCancel: { await cancelPrompt($0) },
+        onSaveEdit: { await cancelPrompt($0, replacement: $1) },
+        onDispatchInline: nil,
+        onDispatchInterrupt: nil,
+        cloudSendingIDs: Set(messages.filter { $0.state == "sending" }.map(\.messageId))
+      )
+      ViewThatFits(in: .vertical) {
+        strip.fixedSize(horizontal: false, vertical: true)
+        ScrollView { strip }.defaultScrollAnchor(.bottom)
+      }
+      .frame(maxHeight: 200)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.horizontal, 12)
+    }
+  }
+
+  /// The CLI’s queued messages and the next message to send on wake or restoration.
   private var composer: some View {
     VStack(spacing: 0) {
-      CloudQueuedMessagesView(accountMachineKey: row.machineKey, chatId: row.sessionId) { text in
-        draft = nonEmptyTrimmed(draft).map { "\($0)\n\(text)" } ?? text
-      }
+      CloudQueuedMessagesView(accountMachineKey: row.machineKey, chatId: row.sessionId, onPutBack: putBack)
+      queuedStrip
+        .onChange(of: queuedPrompts.filter { $0.state == "queued" }.map(\.messageId)) { _, ids in
+          // Another client or the computer can take the row mid-edit.
+          for (id, text) in editDrafts where id != cancellingID && !ids.contains(id) {
+            editDrafts[id] = nil
+            putBack(text)
+            sendError = "The queued message changed. Your edit is in the composer."
+          }
+        }
       if let sendError = newComputerProblem ?? sendError {
         Text(sendError)
           .font(.caption)
@@ -206,19 +279,36 @@ struct CloudSessionCopyScreen: View {
           .padding(.horizontal, 18)
           .padding(.top, 6)
       }
+      if !sending, let first = pending.first {
+        HStack {
+          Text(first.text).lineLimit(1)
+          Spacer()
+          Button("Retry") { Task { await flush() } }
+          Button("Put back") {
+            draft = (pending.map(\.text) + [draft]).joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            pending.removeAll()
+            sendError = nil
+          }
+        }
+        .font(.caption)
+        .padding(.horizontal, 18)
+      }
       HStack(alignment: .bottom, spacing: 8) {
-        TextField("Message \(nonEmptyTrimmed(row.title) ?? "the CLI")", text: $draft, axis: .vertical)
+        TextField("Message the CLI…", text: $draft, axis: .vertical)
           .lineLimit(1...5)
-          .font(.body)
-          .padding(.horizontal, 14)
-          .padding(.vertical, 10)
-          .disabled(sending)
+          .font(.system(size: 15))
+          .foregroundStyle(ADEColor.textPrimary)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 9)
           .adeInspectable("Work.CloudSessionCopy.Composer")
         Button {
-          Task { await send() }
+          guard let text = nonEmptyTrimmed(draft) else { return }
+          pending.append(PendingPrompt(text: text))
+          draft = ""
+          Task { await flush() }
         } label: {
           Group {
-            if sending {
+            if sending && !canSend {
               ProgressView().controlSize(.small).tint(.white)
             } else {
               Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
@@ -241,40 +331,34 @@ struct CloudSessionCopyScreen: View {
   }
 
   private var canSend: Bool {
-    !sending && newComputerProblem == nil && nonEmptyTrimmed(draft) != nil
+    newComputerProblem == nil && nonEmptyTrimmed(draft) != nil
   }
 
-  /// Hands the message to ADE Cloud's queue. The server makes a new computer
-  /// for the lane and continues this CLI there, then types the message.
-  private func send() async {
-    guard let text = nonEmptyTrimmed(draft), !sending else { return }
-    let messageId = sendId ?? "ios-\(UUID().uuidString.lowercased())"
-    sendId = messageId
-    sending = true
-    sendError = nil
-    defer { sending = false }
+  /// Serialize rapid submits without disabling the next draft. A retry
+  /// keeps each prompt's id, including after an ambiguous network failure.
+  private func flush() async {
+    guard !sending else { return }
     #if DEBUG
     if fixtureCopy != nil { return }
     #endif
-    switch await AccountCloudStore.shared.queueSend(
-      machineKey: row.machineKey, chatId: row.sessionId, messageId: messageId, text: text, using: syncService
-    ) {
-    case .queued:
-      draft = ""
-      sendId = nil
-      ADEHaptics.success()
-    case .routeMissing, .botComputerGone:
-      // An older server takes no messages for a CLI copy.
-      sendError = "\(Brand.cloudName) can't continue this CLI yet. Continue it from \(Brand.name) on a computer."
-    case .refused(let message):
-      // Nothing was kept: the next send is a new message.
-      sendId = nil
-      sendError = message
-      ADEHaptics.error()
-    case .failed(let message):
-      // The server may hold it: a retry sends the same id.
-      sendError = message
-      ADEHaptics.error()
+    sending = true
+    sendError = nil
+    defer { sending = false }
+    while let first = pending.first {
+      switch await cloudStore.queueSend(
+        machineKey: row.machineKey, chatId: row.sessionId, messageId: first.id, text: first.text, using: syncService
+      ) {
+      case .queued:
+        pending.removeFirst()
+        ADEHaptics.success()
+      case .routeMissing, .botComputerGone:
+        sendError = "\(Brand.cloudName) can't continue this CLI yet. Continue it from \(Brand.name) on a computer."
+        return
+      case .refused(let message), .failed(let message):
+        sendError = message
+        ADEHaptics.error()
+        return
+      }
     }
   }
 
@@ -300,11 +384,11 @@ struct CloudSessionCopyScreen: View {
       } label: {
         HStack(spacing: 6) {
           if waking { ProgressView().controlSize(.small).tint(.white) }
-          Text(signedOut ? (waking ? "Signing in the computer…" : CloudMacWords.signInLabel) : instance?.macStopping == true ? "Stopping the Mac…" : waking ? (onMac ? "Starting the lane's Mac…" : "Waking the lane's computer…") : (onMac ? "Start to use it" : "Wake to use it"))
+          Text(signedOut ? (waking ? "Signing in…" : CloudMacWords.signInLabel) : instance?.macStopping == true ? "Stopping the Mac…" : waking ? (onMac ? "Starting…" : "Waking…") : (onMac ? "Start the Mac" : "Wake now"))
         }
-        .frame(maxWidth: .infinity)
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true))
+      .buttonStyle(.bordered)
+      .controlSize(.small)
       .disabled(waking || fleetKey == nil || instance?.unavailable != nil || instance?.macStopping == true || instance?.macDriveLost == true)
       .adeInspectable("Work.CloudSessionCopy.Wake")
     }
@@ -313,23 +397,27 @@ struct CloudSessionCopyScreen: View {
     .background(ADEColor.pageBackground.opacity(0.96))
   }
 
-  private func load(force: Bool = false) async {
+  private func load() async {
     #if DEBUG
     if let fixtureCopy {
       copy = .loaded(fixtureCopy)
       return
     }
     #endif
-    if !force, copy != nil { return }
     guard let client = await syncService.cloudServerClient() else {
+      guard !Task.isCancelled else { return }
       copy = .failed("Sign in to \(Brand.name) to read this copy.")
       return
     }
     do {
-      copy = .loaded(try await client.sessionCopy(machineKey: row.machineKey, sessionId: row.sessionId))
+      let snapshot = try await client.sessionCopy(machineKey: row.machineKey, sessionId: row.sessionId)
+      guard !Task.isCancelled else { return }
+      copy = .loaded(snapshot)
     } catch CloudServerClient.Failure.noAccess {
+      guard !Task.isCancelled else { return }
       copy = .missing
     } catch {
+      guard !Task.isCancelled else { return }
       copy = .failed(cloudServerFailureMessage(error))
     }
   }
@@ -351,29 +439,6 @@ struct CloudSessionCopyScreen: View {
     } else {
       wakeError = syncService.cloudWakeFailure(fleetKey: fleetKey) ?? "The lane's computer didn't come up. Try again."
     }
-  }
-}
-
-/// The lines of a saved copy, with terminal escape codes removed. An
-/// `xterm` copy is a serialized screen; the phone shows its text. Pure.
-func cloudSessionCopyLines(_ text: String, format: String) -> [String] {
-  var plain = text
-  if format == "xterm" || plain.contains("\u{1B}") {
-    let patterns = [
-      "\u{1B}\\][^\u{07}\u{1B}]*(\u{07}|\u{1B}\\\\)", // OSC … BEL / ST
-      "\u{1B}\\[[0-9;?<=>]*[ -/]*[@-~]",              // CSI
-      "\u{1B}[()*+][A-Za-z0-9]",                       // character sets
-      "\u{1B}[=>78cDEHMNOZ\\\\]",                      // single-character codes
-    ]
-    for pattern in patterns {
-      plain = plain.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
-    }
-  }
-  plain = plain.replacingOccurrences(of: "\r\n", with: "\n")
-  return plain.split(separator: "\n", omittingEmptySubsequences: false).map { line in
-    // A carriage return inside a line redraws it: the last part is what shows.
-    let drawn = line.split(separator: "\r", omittingEmptySubsequences: false).last.map(String.init) ?? ""
-    return drawn.replacingOccurrences(of: "\t", with: "    ")
   }
 }
 

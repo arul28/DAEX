@@ -32,22 +32,16 @@ import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/serv
 import { userMessageReactionKey, type AgentChatEvent, type AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
 
-const originalCodexExecutable = process.env.CODEX_EXECUTABLE;
 beforeEach(() => {
-  // Chat launch tests use the fake app-server transport; pin the CLI resolver
-  // to a stable test executable instead of inheriting the host's tools cache.
-  process.env.CODEX_EXECUTABLE = "/ade-test/tools/codex";
+  vi.stubEnv("CODEX_EXECUTABLE", "/ade-test/tools/codex");
+  vi.stubEnv("ANTHROPIC_API_KEY", "test-identity-key");
+  vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
 });
-afterEach(() => {
-  if (originalCodexExecutable === undefined) delete process.env.CODEX_EXECUTABLE;
-  else process.env.CODEX_EXECUTABLE = originalCodexExecutable;
-});
+afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("createAgentChatService", () => {
   describe("lane launch directives", () => {
-
-
-
     it("starts Codex sessions without ADE-owned tool server injection", async () => {
       const laneRootPath = path.join(tmpRoot, "lane-2");
       fs.mkdirSync(laneRootPath, { recursive: true });

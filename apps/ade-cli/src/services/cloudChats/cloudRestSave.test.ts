@@ -11,6 +11,7 @@ import { createComputerUseArtifactBrokerService } from "../../../../desktop/src/
 import { openFreshKvDb } from "../../../../desktop/src/test/freshKvDb";
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
+import { replayCloudTerminal } from "../../../../desktop/src/main/services/pty/cloudTerminalSnapshot";
 import { createCloudRestSave, eventWakeSubscriptions, splitCapsule } from "./cloudRestSave";
 import { ROUTINE_EVENT_FILTERS_PER_TOPIC, ROUTINE_EVENT_NUMBERS_MAX, type RoutineEventFilter } from "../../../../desktop/src/shared/routineEventFilter";
 import type { PrWatchRestSnapshot } from "../../../../desktop/src/main/services/prs/prWatchService";
@@ -1046,6 +1047,18 @@ describe("createCloudRestSave PR wakes", () => {
     ]);
   });
 
+  it("fits long CLI history to the byte budget while preserving the active TUI, colors and whole characters", async () => {
+    const history = "first line\r\n" + "\x1b[36mhistory ✓\x1b[0m\r\n".repeat(1500);
+    const alt = "\x1b[?1049h\x1b[H\x1b[?1003h\x1b[?2004h\x1b[32mcurrent ✓\x1b[0m";
+    const saved = await replayCloudTerminal(history + alt, 2048, 80, 24);
+    expect(Buffer.byteLength(saved)).toBeLessThanOrEqual(2048);
+    expect(saved).not.toContain("first line");
+    expect(saved).toContain("history ✓");
+    expect(saved).toContain("\x1b[32mcurrent ✓");
+    expect(saved).not.toContain("\x1b[?");
+    expect(saved).not.toContain("\uFFFD");
+  });
+
   it("uploads spawnKind and chatSessionId on saved CLI subagents and attached shells and re-saves when lineage changes", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-nesting-"));
     try {
@@ -1082,11 +1095,12 @@ describe("createCloudRestSave PR wakes", () => {
           chatSessionId: "chat-parent-1",
         },
       ];
+      let live: string | null = null;
       const runtime = {
         projectId: "project-1",
         projectRoot: dir,
         sessionService: {
-          list: () => sessions,
+          list: () => [...sessions, { ...sessions[1], id: "private-login", authOnly: true }],
           get: (id: string) => sessions.find((entry) => entry.id === id) ?? null,
         },
         laneService: {
@@ -1095,14 +1109,17 @@ describe("createCloudRestSave PR wakes", () => {
         ptyService: {
           getTranscriptWindow: () => ({ endOffset: 12 }),
           terminalSnapshotPath: (id: string) => path.join(dir, `${id}.snap.json`),
-          readTranscriptTail: async () => "finished cleanly\n",
+          readCloudTerminalSnapshot: async () => live,
+          readTranscriptTail: async ({ raw }: { raw: boolean }) => raw
+            ? "old progress\r\x1b[K\x1b[32mfinished cleanly\x1b[0m\r\n\x1b[31mBearer abcdefghijklmnop\x1b[0m"
+            : "finished cleanly\n",
         },
       } as unknown as AdeRuntime;
 
-      const uploads: Array<{ sessionId: string; row: Record<string, unknown> }> = [];
+      const uploads: Array<{ sessionId: string; row: Record<string, unknown>; text: string; format: string }> = [];
       const api = {
-        putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: { row: Record<string, unknown> }) => {
-          uploads.push({ sessionId, row: payload.row });
+        putSessionCopy: vi.fn(async (_machine: string, sessionId: string, payload: Omit<typeof uploads[number], "sessionId">) => {
+          uploads.push({ sessionId, ...payload });
           return { ok: true };
         }),
       } as unknown as CloudApiClient;
@@ -1123,6 +1140,12 @@ describe("createCloudRestSave PR wakes", () => {
       const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
       await run();
       expect(uploads).toHaveLength(2);
+      const cold = uploads.find((u) => u.sessionId === "cli-sub-1")!;
+      expect(cold.format).toBe("xterm");
+      expect(cold.text).toContain("\x1b[32mfinished cleanly");
+      expect(cold.text).toContain("\x1b[31m[REDACTED]");
+      expect(cold.text).not.toMatch(/old progress|abcdefghijklmnop/);
+      expect(uploads.some((u) => u.sessionId === "private-login")).toBe(false);
       expect(uploads.find((u) => u.sessionId === "cli-sub-1")?.row).toMatchObject({
         kind: "cli",
         parentChatId: "chat-parent-1",
@@ -1167,6 +1190,21 @@ describe("createCloudRestSave PR wakes", () => {
       await run();
       await run();
       expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }]);
+
+      // A checkpoint from an older brain may contain interactive modes and a
+      // credential split across SGR boundaries. No transcript offset changes.
+      uploads.length = 0;
+      fs.writeFileSync(path.join(dir, "cli-sub-1.snap.json"), JSON.stringify({
+        serialized: "\x1b[36mcheckpoint\x1b[0m\r\nBearer abcde\x1b[31mfghijklmnop\x1b[0m" +
+          "\x1b]52;c;clipboard\x07\x1b[6n\x1b[c\x1b[>c" +
+          [1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004].map((n) => "\x1b[?" + n + "h").join(""),
+      }));
+      await run();
+      expect(uploads[0]?.text).toBe("\x1b[36mcheckpoint\x1b[0m\r\n\x1b[0m[REDACTED]");
+      live = "\x1b[32mnewest paint\x1b[0m";
+      await run();
+      await run();
+      expect(uploads.slice(1)).toMatchObject([{ format: "xterm", text: live }]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

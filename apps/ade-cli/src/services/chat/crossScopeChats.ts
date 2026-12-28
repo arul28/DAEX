@@ -4825,6 +4825,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       } else {
         deleteMirroredCard(cardKey);
       }
+      // A Cloud login can start on this machine before the remote CLI has
+      // any external chat context. The committed parent grant knows its scope.
+      const linked = remoteChild(event.childSessionId);
+      if (linked?.cloud && linked.parentChatSessionId === trimmedParentId && event.childItemId === "cli-cloud-sign-in") {
+        void showMirroredCard(event, linked.parentScope);
+        return;
+      }
       withBootedParentRuntime(event.parentSessionId, "cross_scope_chats.mirror_child_card_failed", {
         childSessionId: event.childSessionId,
         kind: event.kind,

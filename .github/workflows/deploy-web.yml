@@ -218,6 +218,9 @@ jobs:
               - "apps/worker-common/**"
               - "scripts/ci/worker-upload.mjs"
               - "apps/account-directory/src/whereScope.ts"
+              - "apps/desktop/src/shared/brand.ts"
+              - "apps/desktop/src/shared/cloudSignIns.ts"
+              - "apps/desktop/src/shared/types/providerLogins.ts"
               - "package-lock.json"
             password-key-service:
               - "apps/password-key-service/**"

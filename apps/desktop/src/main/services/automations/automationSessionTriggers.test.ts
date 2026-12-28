@@ -1,5 +1,9 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import * as apiKeys from "../ai/apiKeyStore";
+import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { createRequire } from "node:module";
 import initSqlJs from "sql.js";
 import type { Database, SqlJsStatic } from "sql.js";
@@ -11,7 +15,9 @@ import {
   triggerMatches,
 } from "./automationService";
 import type { AutomationRuleInput, TriggerContext } from "./automationService";
-import type { AutomationAction } from "../../../shared/types";
+import type { AutomationAction, AutomationRuleDraft } from "../../../shared/types";
+import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
+import { createAutomationPlannerService } from "./automationPlannerService";
 import { MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 
 type SqlValue = string | number | null | Uint8Array;
@@ -393,6 +399,110 @@ describe("webhook request placeholders", () => {
     const session: TriggerContext = { triggerType: "session.failed", session: { sessionId: "chat-1" } };
     expect(resolvePlaceholders("[{{trigger.body.action}}]", session)).toBe("[]");
     expect(resolvePlaceholders("{{trigger.session.sessionId}}", session)).toBe("chat-1");
+  });
+});
+
+describe("unattended session approval", () => {
+  it("starts agent steps on the selected key or custom route without authorizing a native Claude subscription", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "automation-claude-"));
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "host-subscription");
+    vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
+    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
+    const summary = vi.spyOn(apiKeys, "getApiCredentialSummary").mockReturnValue({
+      provider: "anthropic", credentialId: "work", label: "Work", source: "store",
+      createdAt: "", updatedAt: "", baseUrl: "https://gateway.example/v1", protocol: "anthropic",
+    });
+    const key = vi.spyOn(apiKeys, "getApiCredentialKey").mockReturnValue("test-api-key");
+    const presetId = encodeRoutePresetId({
+      harness: "claude", model: "custom-model",
+      source: { kind: "key", provider: "anthropic", credentialId: "work", label: "Work" },
+    });
+    const rule = (id: string, modelConfig: AutomationAction["modelConfig"]) => makeRule({
+      id, execution: { kind: "built-in", builtIn: { actions: [{ type: "agent-session", prompt: "Review", modelConfig }] } },
+    });
+    const createSession = vi.fn(async () => ({ id: "chat" }));
+    const { service } = createService({
+      rules: [
+        rule("native", { modelId: "anthropic/claude-sonnet-5" }),
+        rule("key", { modelId: "claude:work:custom-model", credentialId: "work" }),
+        rule("custom", { modelId: "custom-model", presetId }),
+      ],
+      agentChatService: { createSession, runSessionTurn: async () => ({ status: "completed" }) },
+    });
+    try {
+      await service.triggerManually({ id: "native", laneId: "lane-1" });
+      expect(createSession).not.toHaveBeenCalled();
+      for (const id of ["key", "custom"]) {
+        await service.triggerManually({ id, laneId: "lane-1" });
+        expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({
+          provider: "claude", model: "custom-model", ...(id === "key" ? { credentialId: "work" } : { presetId }),
+        }));
+      }
+      expect(JSON.stringify(createSession.mock.calls)).not.toContain("test-api-key");
+    } finally {
+      service.dispose();
+      summary.mockRestore();
+      key.mockRestore();
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "automation-helper-"));
+    const planner = createAutomationPlannerService({
+      logger: createLogger(),
+      projectRoot,
+      projectConfigService: { get: () => ({ effective: { testSuites: [] } }) } as never,
+      laneService: {} as never,
+      automationService: { list: () => [], syncFromConfig: vi.fn() },
+    });
+    const draft: AutomationRuleDraft = {
+      name: "Review changes", enabled: true, mode: "review",
+      trigger: { type: "manual" }, triggers: [{ type: "manual" }],
+      execution: { kind: "agent-session", session: {} }, executor: { mode: "automation-bot" },
+      prompt: "Review changes", modelConfig: { modelId: "anthropic/claude-sonnet-5" },
+      reviewProfile: "quick", toolPalette: ["repo"], contextSources: [], guardrails: {},
+      outputs: { disposition: "comment-only" }, verification: { verifyBeforePublish: false, mode: "intervention" },
+      billingCode: "auto:review", actions: [],
+    };
+    const chain: AutomationRuleDraft = {
+      ...draft, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }],
+    };
+    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
+    vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
+    try {
+      const handoff = { type: "handoff", targetModelId: draft.modelConfig!.modelId } as const;
+      for (const rule of [draft, { ...draft, home: "ade-cloud" as const }, chain, { ...chain, actions: [handoff] }]) {
+        expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CLAUDE_NOTICE);
+      }
+      expect(planner.validateDraft({ draft: {
+        ...chain, actions: [{ ...handoff, handoffMode: "fork" }],
+      } }).ok).toBe(true);
+      expect(planner.validateDraft({ draft: {
+        ...draft, execution: { kind: "agent-session", session: { chatSessionId: "existing" } },
+      } }).ok).toBe(true);
+      expect(planner.validateDraft({ draft: {
+        ...chain, actions: [{ type: "agent-session", modelConfig: { modelId: "openai/gpt-6.3-astra" } }],
+      } }).ok).toBe(true);
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+      vi.stubEnv("ANTHROPIC_API_KEY", "api-key");
+      expect(planner.validateDraft({ draft }).ok).toBe(true);
+      vi.stubEnv("ANTHROPIC_API_KEY", "");
+      vi.stubEnv("ANTHROPIC_BASE_URL", "");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(projectRoot, "user-config"));
+      fs.mkdirSync(path.join(projectRoot, ".claude"));
+      fs.writeFileSync(path.join(projectRoot, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "get-work-key" }));
+      expect(planner.validateDraft({ draft }).ok).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 });
 

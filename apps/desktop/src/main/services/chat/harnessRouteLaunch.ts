@@ -441,6 +441,8 @@ function buildHarnessEndpointEnv(args: {
       const env: Record<string, string> = {
         ANTHROPIC_BASE_URL: stripTrailingV1(baseUrl),
         ANTHROPIC_AUTH_TOKEN: token,
+        // This route brings its own authentication. Never inherit a subscription.
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         // Emptied, never inherited: a shell ANTHROPIC_API_KEY would otherwise
         // ride along as `x-api-key` to a different vendor, and OpenRouter
         // rejects a request that carries both.

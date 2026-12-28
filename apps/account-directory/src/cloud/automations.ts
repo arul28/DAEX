@@ -774,6 +774,9 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
       // The first message's id is the run's (the launch id), as a client that leaves it out gets.
       messageId: run.run_id,
     },
+    // Preserve the run identity through boot so the receiving computer checks
+    // its own credentials, including for rules saved by older clients.
+    launch: { chat: { create: { automationId: rule.rule_id, automationRunId: run.run_id } } },
     madeBy: { kind: "automation", ruleId: rule.rule_id },
     // The registering ADE's track: a Beta ADE's rule runs on the Beta image, which knows the join.
     channel: spec.channel === "beta" ? "beta" : "stable",

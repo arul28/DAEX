@@ -592,12 +592,42 @@ export function issueChatLaunchArgs(args: {
   };
 }
 
+function issueCliLaunchArgs(issue: LaunchIssue, config: BatchLaunchIssueConfig) {
+  const nativeControls = config.nativeControls ?? defaultNativeControls();
+  const presetLaunch = config.presetLaunch ?? null;
+  const presetId = presetLaunch?.presetId ?? null;
+  const { provider, model } = presetLaunch
+    ? { provider: presetLaunch.harness as AgentChatCliLaunchProvider, model: presetLaunch.model }
+    : resolveCliLaunchProviderAndModel(config.modelId, {
+      reasoningEffort: config.reasoningEffort,
+      fastMode: config.fastMode,
+    });
+  return {
+    provider,
+    model,
+    reasoningEffort: config.reasoningEffort,
+    ...(batchLaunchSupportsFastMode(config.modelId) ? { fastMode: config.fastMode } : {}),
+    permissionMode: config.permissionMode ?? cliPermissionModeFromNativeControls(config.modelId, nativeControls),
+    // The provider's own mode, as the Work CLI launch sends it: the word
+    // alone starts Droid AGI as auto-medium and Devin Ask as Plan. The
+    // form shows the controls of `config.modelId`'s provider, so its mode
+    // goes only when that provider is the one that starts. A Custom pick
+    // can run another harness, whose own mode the form never showed; its
+    // stale default (Droid auto-high) would beat a narrower word.
+    ...(config.permissionMode == null && resolveChatRuntimeProvider(config.modelId) === provider
+      ? cliNativeModeFields(provider, nativeControls)
+      : {}),
+    kickoffPrompt: cliIssueKickoffPrompt(issue, config.kickoffPrompt),
+    ...("linearIssue" in issue.createLaneLink ? { linearIssues: [issue.createLaneLink.linearIssue] } : {}),
+    ...(presetId ? { presetId } : {}),
+  };
+}
+
 /**
  * One issue of a batch as an ADE Cloud launch: the lane alone (`lane`), or
  * the lane with its chat (`chat`). The lane gets the issue's name and branch,
  * and the chat gets the issue as its context, as on any other machine. Main
- * makes a new computer for each. A CLI session can't start from a batch on
- * ADE Cloud (the window that starts it after the hand-off is the composer's).
+ * makes a new computer for each.
  *
  * `patternNamesBranch`: the project's branch pattern has custom variables, so
  * the lane's computer names the branch with it (as a local batch does) and
@@ -625,6 +655,10 @@ export function issueAdeCloudLaunchArgs(
     laneConfig,
   };
   if (config.laneOnly) return { ...common, kind: "lane", prompt: "" };
+  if (config.sessionType === "cli") {
+    const { provider, kickoffPrompt, linearIssues: _issues, ...cli } = issueCliLaunchArgs(issue, config);
+    return { ...common, kind: "cli", provider, modelId: config.modelId, prompt: kickoffPrompt, cli };
+  }
   const kickoffText = config.kickoffPrompt.trim() || defaultIssueKickoffPrompt(issue);
   const {
     laneId: _laneId,
@@ -744,34 +778,7 @@ export async function runBatchLaunch(
         if (!deps.launchCli) {
           throw new Error("CLI session launch requested but no launchCli dependency was provided.");
         }
-        const presetLaunch = config.presetLaunch ?? null;
-        const presetId = presetLaunch?.presetId ?? null;
-        const { provider, model } = presetLaunch
-          ? { provider: presetLaunch.harness as AgentChatCliLaunchProvider, model: presetLaunch.model }
-          : resolveCliLaunchProviderAndModel(config.modelId, {
-            reasoningEffort: config.reasoningEffort,
-            fastMode: config.fastMode,
-          });
-        const session = await deps.launchCli({
-          laneId,
-          provider,
-          model,
-          reasoningEffort: config.reasoningEffort,
-          ...(batchLaunchSupportsFastMode(config.modelId) ? { fastMode: config.fastMode } : {}),
-          permissionMode: config.permissionMode ?? cliPermissionModeFromNativeControls(config.modelId, nativeControls),
-          // The provider's own mode, as the Work CLI launch sends it: the word
-          // alone starts Droid AGI as auto-medium and Devin Ask as Plan. The
-          // form shows the controls of `config.modelId`'s provider, so its mode
-          // goes only when that provider is the one that starts. A Custom pick
-          // can run another harness, whose own mode the form never showed; its
-          // stale default (Droid auto-high) would beat a narrower word.
-          ...(config.permissionMode == null && resolveChatRuntimeProvider(config.modelId) === provider
-            ? cliNativeModeFields(provider, nativeControls)
-            : {}),
-          kickoffPrompt: cliIssueKickoffPrompt(issue, config.kickoffPrompt),
-          ...("linearIssue" in issue.createLaneLink ? { linearIssues: [issue.createLaneLink.linearIssue] } : {}),
-          ...(presetId ? { presetId } : {}),
-        });
+        const session = await deps.launchCli({ laneId, ...issueCliLaunchArgs(issue, config) });
         result.createdSessionIds.push(session.sessionId);
         options.onItem(issueIdentity, { sessionId: session.sessionId, status: "done" });
         return;

@@ -190,7 +190,12 @@ export function parseActivityReport(body: Record<string, unknown> | null, now: n
   const work = Array.isArray(body.fullPriceWork) ? { fullPriceWork: readFullPriceWork(body.fullPriceWork) } : {};
   // The terminals open now (a launch's free sign-in wait ends at the first); an older brain sends none.
   const terminals = typeof body.openTerminals === "number" && Number.isInteger(body.openTerminals) && body.openTerminals >= 0 && body.openTerminals <= 10_000
-    ? { openTerminals: body.openTerminals }
+    ? {
+      openTerminals: body.openTerminals,
+      ...(typeof body.authOnlyTerminals === "number" && Number.isInteger(body.authOnlyTerminals)
+        && body.authOnlyTerminals > 0 && body.authOnlyTerminals <= body.openTerminals
+        ? { authOnlyTerminals: body.authOnlyTerminals } : {}),
+    }
     : {};
   // A Mac's drive now; a Linux computer and an older brain send none. One that can't be read is left out, never the report.
   const drive = driveReportOf(body.drive);

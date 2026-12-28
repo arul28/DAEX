@@ -6,16 +6,9 @@
  * a change in this one file.
  *
  * The rows are the P7 design's state table: T1–T12 for carried providers,
- * F1–F5 for fallback providers, C1–C9 for Claude.
+ * F1–F5 for fallback providers, C1 for Claude.
  */
 import {
-  newerClaudePassUse,
-  type ClaudePassCheck,
-  type ClaudePassState,
-  type ClaudePassUpload,
-  type ClaudePassUseSource,
-  type ClaudePassUseView,
-  type ClaudePassUseWindow,
   type CloudSignInStatus,
   cloudSignInKeyFor,
 } from "../../../../../shared/cloudSignIns";
@@ -35,8 +28,7 @@ import {
 } from "../../../../../shared/types/providerLogins";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
 import type { ProviderTileFact } from "../ProviderTileView";
-import { isRecord } from "../../../../../shared/agentObservationNormalizers";
-import { DAY_MS, endsInDaysText, parseTime, shortDate } from "./adeCloudTime";
+import { DAY_MS, parseTime, shortDate } from "./adeCloudTime";
 import { BRAND } from "../../../../../shared/brand";
 import { loginUsability } from "../../../../../shared/savedLoginUsability";
 
@@ -79,168 +71,6 @@ export function keyringWords(store: KeyringStore) {
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
-
-// ── The Claude pass rows, read through one guard ─────────────────────────
-
-/** One `claudePasses` entry: only the fields the ADE Cloud place reads. */
-export type CloudPassRow =
-  | { key: string; unreadable: true }
-  | {
-    key: string;
-    unreadable: false;
-    label: string;
-    email: string | null;
-    check: ClaudePassCheck;
-    on: boolean;
-    newChats: boolean;
-    madeOnLabel: string | null;
-    createdAt: number;
-    renewedAt: number | null;
-    expiresAt: number | null;
-    expiresAtSource: "estimate" | "claude";
-    endsInDays: number;
-    state: ClaudePassState;
-    endedAt: number | null;
-    upload: ClaudePassUpload;
-    smartBalance: boolean;
-    /** The use this brain saw (a cloud computer: the pass's own turns). Null when the shape is not known. */
-    use: ClaudePassUseView | null;
-  };
-
-export type ReadableCloudPassRow = Extract<CloudPassRow, { unreadable: false }>;
-
-/** A pass's name: its account, or "Claude pass from Nov 3" when the account is not known. */
-export function passTitle(pass: { email: string | null; createdAt: number }, now: number): string {
-  return pass.email ?? `Claude pass from ${shortDate(pass.createdAt, now)}`;
-}
-
-const PASS_STATES = new Set(["active", "ending_soon", "estimate_passed", "ended"]);
-const PASS_UPLOADS = new Set(["account", "pending", "refused"]);
-const PASS_CHECKS = new Set(["match", "kept_other", "unchecked"]);
-const WINDOW_STATUSES = new Set(["allowed", "allowed_warning", "rejected"]);
-
-function finiteOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function readUseSource(value: unknown): ClaudePassUseSource | null {
-  if (!isRecord(value)) return null;
-  const kind = value.kind;
-  if (kind !== "pass_turn" && kind !== "account_here") return null;
-  return { kind, label: typeof value.label === "string" && value.label.trim() ? value.label : null };
-}
-
-function readUseWindow(value: unknown): ClaudePassUseWindow | null {
-  if (!isRecord(value)) return null;
-  const seenAt = finiteOrNull(value.seenAt);
-  const from = readUseSource(value.from);
-  if (seenAt == null || !from) return null;
-  return {
-    usedPct: finiteOrNull(value.usedPct),
-    resetsAt: finiteOrNull(value.resetsAt),
-    // The account's own reading gives no status: never "limit reached" from it.
-    status: from.kind === "pass_turn" && typeof value.status === "string" && WINDOW_STATUSES.has(value.status)
-      ? value.status as ClaudePassUseWindow["status"]
-      : null,
-    seenAt,
-    resetSinceSeen: value.resetSinceSeen === true,
-    from,
-  };
-}
-
-/** A pass's use through the guard, as `ClaudePassUseView`; null when the shape is not one ADE knows. */
-function readPassUse(value: unknown): ClaudePassUseView | null {
-  if (!isRecord(value)) return null;
-  if (value.state === "none_seen") return { state: "none_seen" };
-  if (value.state !== "seen") return null;
-  const models: Partial<Record<"opus" | "sonnet", ClaudePassUseWindow>> = {};
-  if (isRecord(value.models)) {
-    for (const family of ["opus", "sonnet"] as const) {
-      const window = readUseWindow(value.models[family]);
-      if (window) models[family] = window;
-    }
-  }
-  const fiveHour = readUseWindow(value.fiveHour);
-  const weekly = readUseWindow(value.weekly);
-  const windows = [fiveHour, weekly, models.opus, models.sonnet].filter((window): window is ClaudePassUseWindow => Boolean(window));
-  if (windows.length === 0) return { state: "none_seen" };
-  const newest = windows.reduce((best, window) => (window.seenAt > best.seenAt ? window : best));
-  return { state: "seen", lastSeenAt: newest.seenAt, fiveHour, weekly, models, from: { ...newest.from, seenAt: newest.seenAt } };
-}
-
-/**
- * `claudePasses` from a status read, through one guard. The shared type is
- * `ClaudePassStatusEntry[]`, but the cloud part comes from a cloud computer's
- * brain, which can run an older or newer runtime than this app and send
- * another shape. An entry with a missing or wrong field is skipped, never
- * guessed.
- */
-export function readClaudePasses(status: ProviderLoginStatus | null | undefined): CloudPassRow[] {
-  const rows: CloudPassRow[] = [];
-  for (const entry of (status?.claudePasses ?? []) as unknown[]) {
-    if (!isRecord(entry) || typeof entry.key !== "string") continue;
-    if (entry.unreadable === true) {
-      rows.push({ key: entry.key, unreadable: true });
-      continue;
-    }
-    if (
-      typeof entry.label !== "string"
-      || typeof entry.on !== "boolean"
-      || typeof entry.newChats !== "boolean"
-      || typeof entry.createdAt !== "number"
-      || typeof entry.endsInDays !== "number"
-      || typeof entry.state !== "string" || !PASS_STATES.has(entry.state)
-    ) continue;
-    rows.push({
-      key: entry.key,
-      unreadable: false,
-      label: entry.label,
-      email: typeof entry.email === "string" && entry.email.trim() ? entry.email : null,
-      check: typeof entry.check === "string" && PASS_CHECKS.has(entry.check) ? entry.check as ClaudePassCheck : "match",
-      on: entry.on,
-      newChats: entry.newChats,
-      madeOnLabel: typeof entry.madeOnLabel === "string" && entry.madeOnLabel.trim() ? entry.madeOnLabel : null,
-      createdAt: entry.createdAt,
-      renewedAt: finiteOrNull(entry.renewedAt),
-      expiresAt: finiteOrNull(entry.expiresAt),
-      expiresAtSource: entry.expiresAtSource === "claude" ? "claude" : "estimate",
-      endsInDays: entry.endsInDays,
-      state: entry.state as ClaudePassState,
-      endedAt: finiteOrNull(entry.endedAt),
-      upload: typeof entry.upload === "string" && PASS_UPLOADS.has(entry.upload) ? entry.upload as ClaudePassUpload : "account",
-      smartBalance: entry.smartBalance === true,
-      use: readPassUse(entry.use),
-    });
-  }
-  return rows;
-}
-
-/**
- * The account side's use of each pass (`cloudSignInStatus().passes[].use`):
- * the limits of the Claude account with the same email that one of the
- * person's computers tracks. By pass key; through the same guard.
- */
-export function accountPassUse(passes: CloudSignInStatus["passes"] | null | undefined): ReadonlyMap<string, ClaudePassUseView> {
-  const byKey = new Map<string, ClaudePassUseView>();
-  for (const pass of (passes ?? []) as unknown[]) {
-    if (!isRecord(pass) || typeof pass.key !== "string" || pass.unreadable === true) continue;
-    const use = readPassUse(pass.use);
-    if (use) byKey.set(pass.key, use);
-  }
-  return byKey;
-}
-
-/**
- * One pass's use from both reads: per window the newer reading, and one from
- * before its reset loses to a current one (`newerClaudePassUse`). The cloud
- * computer's own turns (`pass_turn`) and the account's numbers on a computer
- * (`account_here`) each keep their source, so the card can say where a
- * number comes from.
- */
-export function joinedPassUse(cloudRow: CloudPassRow | undefined, accountUse: ClaudePassUseView | undefined): ClaudePassUseView {
-  const cloudUse = cloudRow && !cloudRow.unreadable ? cloudRow.use : null;
-  return newerClaudePassUse(cloudUse, accountUse ?? null);
-}
 
 // ── The two parts ────────────────────────────────────────────────────────
 
@@ -326,9 +156,7 @@ export type AdeCloudTileAction =
   /** Copy Antigravity's sign-in from this computer's OS keyring. */
   | { kind: "allow-keychain" }
   /** Sign in on the reporting cloud computer (fallback providers). */
-  | { kind: "sign-in-cloud" }
-  /** Approve a Claude pass, or renew one. */
-  | { kind: "claude-pass"; renewKey: string | null };
+  | { kind: "sign-in-cloud" };
 
 export type AdeCloudTile = {
   provider: ProviderLoginProvider;
@@ -351,8 +179,6 @@ export type AdeCloudTileInput = {
   saved: CloudSignInStatus["saved"] | null;
   /** The account read reached the computer in front of the person, so its OS keyring state is this computer's. */
   keyringIsThisComputer: boolean;
-  /** The account side's use of each pass (`accountPassUse`); empty before the read. */
-  passUse?: ReadonlyMap<string, ClaudePassUseView>;
   now: number;
 };
 
@@ -562,75 +388,17 @@ function fallbackTile(input: AdeCloudTileInput): Omit<AdeCloudTile, "provider"> 
   }
 }
 
-/** A window's share as words, or null when there is no current number. */
-function sharePct(window: ClaudePassUseWindow | null): string | null {
-  return window && window.usedPct != null && !window.resetSinceSeen ? `${Math.round(window.usedPct)} %` : null;
-}
-
-/**
- * The use line of the Claude tile (U1–U3): the weekly share first, since the
- * weekly limit is the one a pass runs out of. Numbers from the same account
- * on a computer say which computer.
- */
-function passUseLine(use: ClaudePassUseView): string {
-  if (use.state !== "seen") return "No use seen yet";
-  const weekly = sharePct(use.weekly);
-  const fiveHour = sharePct(use.fiveHour);
-  const lead = weekly ? use.weekly : fiveHour ? use.fiveHour : null;
-  if (!lead) return "No use seen yet";
-  const parts: string[] = [];
-  if (weekly) parts.push(`Weekly ${weekly}`);
-  // Both shares only when both come from the pass's own turns; else the lead and where it is from.
-  const bothFromTurns = use.weekly?.from.kind === "pass_turn" && use.fiveHour?.from.kind === "pass_turn";
-  if (fiveHour && (!weekly || bothFromTurns)) parts.push(`5-hour ${fiveHour}`);
-  if (lead.from.kind === "account_here") parts.push(`From ${lead.from.label ?? "this computer"}`);
-  return parts.join(" · ");
-}
-
-function claudeTile(input: AdeCloudTileInput): Omit<AdeCloudTile, "provider"> {
-  const { account, cloud, now } = input;
-  if (account.state !== "ok") return CHECKING_TILE;
-  const passes = readClaudePasses(account.status);
-  const cloudPasses = cloud.state === "ok" ? readClaudePasses(cloud.status) : [];
-  const readable = passes.filter((pass): pass is ReadableCloudPassRow => !pass.unreadable);
-  if (passes.length === 0) return notSignedIn("C1", `Approve a Claude pass for ${BRAND.CLOUD_NAME}`, { kind: "claude-pass", renewKey: null });
-  if (readable.length === 0) return unknown("C7", "Couldn't read your Claude pass");
-  if (readable.every((pass) => pass.state === "ended")) {
-    const newest = readable.reduce((best, pass) => ((pass.endedAt ?? 0) > (best.endedAt ?? 0) ? pass : best));
-    const when = newest.endedAt != null ? ` on ${shortDate(newest.endedAt, now)}` : "";
-    return notSignedIn("C5", `Claude ended your pass${when}`, { kind: "claude-pass", renewKey: newest.key }, "crit");
-  }
-  const on = readable.filter((pass) => pass.on && pass.state !== "ended");
-  if (on.length === 0) return notSignedIn("C6", `Off for ${BRAND.CLOUD_NAME}`);
-  const current = on.find((pass) => pass.newChats) ?? on[0]!;
-  const label = passTitle(current, now);
-  const more = on.length > 1 ? ` · ${on.length} passes` : "";
-  const useLine: ProviderTileFact = { text: passUseLine(joinedPassUse(cloudPasses.find((pass) => pass.key === current.key), input.passUse?.get(current.key))) };
-  if (current.upload !== "account") return signedIn("C9", [{ text: `${label} · Kept on this computer for now${more}` }, useLine]);
-  if (current.state === "ending_soon") {
-    return signedIn(
-      on.length > 1 ? "C8" : "C3",
-      [{ text: `${label} · Cloud pass · Ends in ${endsInDaysText(current.endsInDays)}${more}`, tone: "warn" }, useLine],
-      { kind: "claude-pass", renewKey: current.key },
-    );
-  }
-  if (current.state === "estimate_passed") {
-    return signedIn(
-      on.length > 1 ? "C8" : "C4",
-      [{ text: `${label} · Its expected end date has passed${more}`, tone: "warn" }, useLine],
-      { kind: "claude-pass", renewKey: current.key },
-    );
-  }
-  return signedIn(on.length > 1 ? "C8" : "C2", [{ text: `${label} · Cloud pass${more}` }, useLine]);
-}
+export const CLAUDE_CLOUD_SIGN_IN = "Signs in on each cloud computer";
 
 /** One provider's tile on ADE Cloud. */
 export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
   const { provider, account } = input;
   const decide = (): Omit<AdeCloudTile, "provider"> => {
+    if (provider === "claude") {
+      return { row: "C1", state: "unknown", chipLabel: CLAUDE_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
+    }
     if (!cloudSignInsOn(account)) return notSignedIn("T1", `Sign-ins are off for ${BRAND.CLOUD_NAME}`);
     if (accountUnreadable(account)) return unknown("T2", `Couldn't read your ${BRAND.NAME} account`);
-    if (provider === "claude") return claudeTile(input);
     if (account.state !== "ok") return CHECKING_TILE;
     const row = providerRow(account, provider);
     return row?.carry === "carried" ? carriedTile(input, row) : fallbackTile(input);

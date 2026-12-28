@@ -996,6 +996,8 @@ export type CloudComputerActivityReport = {
    * An older brain leaves it out.
    */
   openTerminals?: number;
+  /** Private provider sign-in PTYs included in openTerminals. */
+  authOnlyTerminals?: number;
   /**
    * A DAEX Cloud Mac's drive (`~/drive`) now, in bytes, read with a statfs,
    * and the NoMac session the brain runs in (`ADE_CLOUD_MAC_SESSION`, from
@@ -4282,6 +4284,15 @@ export type CloudServerLaunchRequest = {
      */
     color?: string | null;
   };
+  /** A tracked CLI on a lane. Kept as kind "lane" for older readers. */
+  cli?: {
+    provider: string;
+    modelId: string;
+    prompt: string;
+    messageId?: string;
+    attachments?: CloudLaunchAttachment[];
+    switchedFrom?: { provider: string; modelId: string };
+  };
   chat?: {
     provider: string;
     modelId: string;
@@ -4318,7 +4329,7 @@ export type CloudServerLaunchRequest = {
      * `ade_made_by_agent` and `ade_made_by_chat`, so the app's own agent
      * limits count it.
      */
-    | { kind: "agent"; agent: "chat" | "automation" | "mcp"; chatSessionId?: string | null };
+    | { kind: "agent"; agent: "chat" | "cli" | "automation" | "mcp"; chatSessionId?: string | null };
   /** The app's update track; left out is `beta` (the web and the phone send none; see `parseLaunchRequest`). */
   channel?: CloudUpdateChannel;
   /**
