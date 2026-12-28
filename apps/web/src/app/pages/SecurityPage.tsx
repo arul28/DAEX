@@ -3,6 +3,7 @@ import { CLOUD_BACKUP_ABOUT_SENTENCES } from "../../../../account-directory/src/
 import { Container } from "../../components/Container";
 import { Page } from "../../components/Page";
 import { Reveal } from "../../components/Reveal";
+import { LINKS } from "../../lib/links";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { CONTACT_EMAIL } from "./PrivacyPage";
 
@@ -99,6 +100,32 @@ export function SecurityPage() {
               </Link>
               .
             </p>
+            <div className="mt-6 rounded-[22px] border border-border bg-card/60 p-6 shadow-glass-sm">
+              <h2 className="text-sm font-semibold text-fg">Open source &amp; who builds DAEX</h2>
+              <p className="mt-3 text-sm leading-relaxed text-muted-fg">
+                DAEX is built by{" "}
+                <a
+                  className="focus-ring rounded-md text-fg underline underline-offset-2"
+                  href="https://github.com/arul28"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Arul Sharma
+                </a>{" "}
+                and published as open-source software (AGPL-3.0) on{" "}
+                <a
+                  className="focus-ring rounded-md text-fg underline underline-offset-2"
+                  href={LINKS.github}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  GitHub ({LINKS.repo})
+                </a>
+                . You can inspect the desktop app, CLI, cloud workers and relay directly in the repository. When you sign in
+                to providers like Claude, Codex, Copilot or GitHub, DAEX connects directly to those providers using your
+                account — it does not resell or proxy your paid subscriptions.
+              </p>
+            </div>
           </Reveal>
 
           <div className="mt-10 grid gap-6">
