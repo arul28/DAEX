@@ -77,6 +77,20 @@ describe("daily project usage on disk", () => {
     });
   });
 
+  it("releases a rollback-journal database without scanning and retries once WAL is available", async () => {
+    const read = () => collectAdeDatabaseUsageStatsAsync(db, range, {
+      dbPath, projectId: "p", signal: new AbortController().signal,
+    });
+    expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode = DELETE")[0]?.journal_mode).toBe("delete");
+    await expect(read()).rejects.toThrow();
+    expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
+    expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode")[0]?.journal_mode).toBe("delete");
+    db.run(`insert into usage_events(id, project_id, client_surface, action, feature, occurred_at)
+            values ('after', 'p', 'desktop', 'chat.send', 'chat', ?)`, [at(8)]);
+    expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode = WAL")[0]?.journal_mode).toBe("wal");
+    expect((await read())?.summary.totalInteractions).toBe(1);
+  });
+
   it("cancels reads before startup and during worker startup", async () => {
     const controller = new AbortController();
     const read = () => collectAdeDatabaseUsageStatsAsync(db, range, { dbPath, projectId: "p", signal: controller.signal });

@@ -32,6 +32,12 @@ try {
   if (!db.prepare("SELECT 1 FROM projects WHERE id = ?").get(workerData.projectId)) {
     throw new Error("Unexpected project database");
   }
+  // Startup can defer WAL conversion. With a rollback journal, a writer
+  // on the main thread could block waiting for this snapshot while we wait
+  // for that same thread to send the next query.
+  if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+    throw new Error("Daily usage reads require WAL");
+  }
   parentPort.on("message", ({ mode, sql, params }) => {
     if (mode === "close") return close();
     try {
