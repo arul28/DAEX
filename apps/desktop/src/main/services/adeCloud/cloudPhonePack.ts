@@ -122,6 +122,18 @@ type ProjectFiles = {
   modes: Map<string, string>;
 };
 
+function submoduleCheckedOut(gitPath: string, relisting: boolean): boolean {
+  if (!relisting) return fs.existsSync(gitPath);
+  // On retry, only a missing .git means we can omit the submodule.
+  try {
+    fs.statSync(gitPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
  * The files a build needs: what git tracks or would track (its ignores kept),
  * minus NoMac's skip list, and those that go up with LF where this checkout
@@ -135,6 +147,7 @@ async function projectFiles(
   prefix = "",
   into: ProjectFiles = { files: [], stats: new Map(), lf: new Set(), modes: new Map() },
   scratchGitDir: string | null = null,
+  relisting = false,
 ): Promise<ProjectFiles> {
   const cwd = prefix ? path.join(root, prefix) : root;
   const git = scratchGitDir ? ["--git-dir", scratchGitDir, "--work-tree", cwd] : [];
@@ -153,7 +166,7 @@ async function projectFiles(
     try {
       const made = await run("git", ["init", "-q", "--bare", scratch], { cwd: root });
       if (made.code !== 0) throw new CloudPhoneError(`Could not list the project's files: ${made.stderr.trim() || "git failed"}.`, "pack_failed");
-      return await projectFiles(root, "", into, scratch);
+      return await projectFiles(root, "", into, scratch, relisting);
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }
@@ -173,7 +186,9 @@ async function projectFiles(
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(path.join(root, relative));
-    } catch {
+    } catch (error) {
+      // A replan must never mistake a permission or I/O failure for a deletion.
+      if (relisting && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       continue; // Tracked but deleted here.
     }
     if (!stat.isDirectory()) {
@@ -187,7 +202,9 @@ async function projectFiles(
     }
     // A submodule that is checked out; one that isn't has no files to send.
     // Outside a repository, a repository inside the folder is someone else's: not sent.
-    else if (!scratchGitDir && fs.existsSync(path.join(root, relative, ".git"))) await projectFiles(root, relative, into);
+    else if (!scratchGitDir && submoduleCheckedOut(path.join(root, relative, ".git"), relisting)) {
+      await projectFiles(root, relative, into, null, relisting);
+    }
   }
   return into;
 }
@@ -710,7 +727,7 @@ export async function planProject(root: string, requested?: string): Promise<{ s
   const { files } = project;
   if (!files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
   const { sub, expo } = cloudPhoneBuildFolder(files, requested, root);
-  return { sub, expo, pack: () => packPlanned(root, project, sub, expo) };
+  return { sub, expo, pack: () => packPlanned(root, project, sub, expo, requested) };
 }
 
 export type NomacManifestEntry = {
@@ -1076,23 +1093,74 @@ export async function packProject(root: string, requested?: string): Promise<Pac
   return (await planProject(root, requested)).pack();
 }
 
-async function packPlanned(root: string, project: ProjectFiles, sub: string | undefined, expo: boolean): Promise<PackedProject> {
-  // Hash BEFORE and AFTER packing (never concurrently via Promise.all) so a mid-pack edit can never
-  // poison build reuse under a mismatched content digest (#23). If the tree changed during packing,
-  // re-pack once from a fresh snapshot; if still mutating, mark fingerprint volatile (non-reusable).
-  let currentProject = project;
-  let preFingerprint = await sourceContentFingerprint(root, currentProject);
-  let packed = await packProjectFiles(root, currentProject);
-  let postFingerprint = await sourceContentFingerprint(root, currentProject);
-  if (preFingerprint !== postFingerprint) {
-    fs.rmSync(packed.file, { force: true });
-    currentProject = await projectFiles(root);
-    preFingerprint = await sourceContentFingerprint(root, currentProject);
-    packed = await packProjectFiles(root, currentProject);
-    postFingerprint = await sourceContentFingerprint(root, currentProject);
+/** Only retry reads of listed inputs or their parent directories, never tool or staging failures. */
+function vanishedProjectSource(error: unknown, root: string, files: readonly string[]): boolean {
+  if (!error || error instanceof CloudPhoneError) return false;
+  const { code, syscall, path: missing } = error as NodeJS.ErrnoException & { path?: string };
+  if (code !== "ENOENT" || typeof missing !== "string" || !missing || !["lstat", "open", "readlink"].includes(syscall ?? "")) return false;
+  const target = path.resolve(missing);
+  const folder = path.resolve(root);
+  return isPathInside(target, folder) && !pathsEqual(target, folder)
+    && files.some((file) => isPathInside(path.resolve(folder, file), target));
+}
+
+// Replacing the only Xcode project with another can leave the selected folder unchanged.
+function buildMarkers(files: readonly string[], sub: string | undefined, expo: boolean): string {
+  const prefix = sub ? sub + "/" : "";
+  // Retain an explicitly selected bundle's name so its inner workspace isn't a separate target.
+  const start = sub && /\.(xcodeproj|xcworkspace)$/i.test(sub) ? sub.lastIndexOf("/") + 1 : prefix.length;
+  const markers = new Set<string>();
+  for (const file of files) {
+    if (!file.startsWith(prefix)) continue;
+    const relative = file.slice(start);
+    const ios = expo && relative.startsWith("ios/") ? "ios/" : "";
+    const name = relative.slice(ios.length);
+    const bundle = name.split("/", 1)[0]!;
+    const definition = /\.xcodeproj$/i.test(bundle) ? "project.pbxproj"
+      : /\.xcworkspace$/i.test(bundle) ? "contents.xcworkspacedata" : null;
+    if (definition) {
+      markers.add(ios + bundle);
+      // Sibling metadata can survive the loss of the build definition.
+      if (name === bundle + "/" + definition) markers.add(relative);
+    } else if (name === "project.yml" || name === "Package.swift") {
+      markers.add(relative);
+    }
   }
-  const fingerprint = preFingerprint === postFingerprint ? postFingerprint : `volatile-${randomUUID()}`;
-  const { files } = currentProject;
+  return [...markers].sort().join("\0");
+}
+
+async function packPlanned(root: string, project: ProjectFiles, sub: string | undefined, expo: boolean, requested?: string): Promise<PackedProject> {
+  // One fresh listing for either a disappearing source or a content change. A second
+  // change can still be sent without build reuse, but a missing input must fail.
+  let current = project;
+  for (let attempt = 0; ; attempt++) {
+    let packed: Packed | undefined;
+    let keep = false;
+    try {
+      const before = await sourceContentFingerprint(root, current);
+      packed = await packProjectFiles(root, current);
+      const after = await sourceContentFingerprint(root, current);
+      if (before === after || attempt > 0) {
+        const fingerprint = before === after ? after : `volatile-${randomUUID()}`;
+        const result = packedProjectDetails(packed, current.files, sub, expo, fingerprint);
+        keep = true;
+        return result;
+      }
+    } catch (error) {
+      if (attempt > 0 || !vanishedProjectSource(error, root, current.files)) throw error;
+    } finally {
+      if (packed && !keep) fs.rmSync(packed.file, { force: true });
+    }
+    current = await projectFiles(root, "", undefined, null, true);
+    if (!current.files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
+    const next = cloudPhoneBuildFolder(current.files, requested, root);
+    if (next.sub !== sub || next.expo !== expo || buildMarkers(project.files, sub, expo) !== buildMarkers(current.files, sub, expo)) {
+      throw new CloudPhoneError("The project's build target changed while it was being packed. Try again.", "pack_failed");
+    }
+  }
+}
+
+function packedProjectDetails(packed: Packed, files: readonly string[], sub: string | undefined, expo: boolean, fingerprint: string): PackedProject {
   // The project's own shaders (a Swift package's show only when it builds: `metalProjects` keeps those).
   const inside = sub ? `${sub.replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]+\.(xcodeproj|xcworkspace)$/i, "")}/` : "";
   const metal = files.some((file) => file.startsWith(inside) && /\.metal$/i.test(file));

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { crc32, gunzipSync, inflateRawSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
-import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject, prepareNomacDeltaSync } from "./cloudPhonePack";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject, planProject, prepareNomacDeltaSync } from "./cloudPhonePack";
 
 /** One archive member: its type (`file` or `link`), mode bits, bytes, or a link's target. */
 type Member = { type: "file" | "link"; mode: number; data: Buffer; link: string };
@@ -326,5 +326,178 @@ describe("packApp: what goes up runs on the phone", () => {
     // Adding an untracked file must disable /sync/git despite status.showUntrackedFiles=no.
     fs.writeFileSync(path.join(repo, "NewFile.swift"), "struct NewFile {}\n");
     expect(await detectCleanGitRemote(repo)).toBeNull();
+  });
+});
+
+describe("planProject: vanished sources, cleanup, and target drift", () => {
+  const cleanup: string[] = [];
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const file of cleanup.splice(0)) fs.rmSync(file, { recursive: true, force: true });
+  });
+
+  async function fixture(bundlePath = "App.xcodeproj", requested?: string, metadata?: string) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-replan-"));
+    cleanup.push(dir);
+    git(dir, "init", "-q");
+    git(dir, "config", "core.autocrlf", "false");
+    const bundle = path.join(dir, bundlePath);
+    const note = path.join(dir, "note.txt");
+    const keep = path.join(dir, "keep.txt");
+    fs.mkdirSync(bundle, { recursive: true });
+    const definition = path.join(bundle, bundlePath.endsWith(".xcworkspace") ? "contents.xcworkspacedata" : "project.pbxproj");
+    fs.writeFileSync(definition, "project\n");
+    if (metadata) {
+      fs.mkdirSync(path.dirname(path.join(bundle, metadata)), { recursive: true });
+      fs.writeFileSync(path.join(bundle, metadata), "metadata\n");
+    }
+    if (bundlePath.startsWith("ios/")) fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    fs.writeFileSync(note, "transient\n");
+    fs.writeFileSync(keep, "keep\n");
+    git(dir, "add", "-A");
+    const plan = await planProject(dir, requested);
+    const archives: string[] = [];
+    const read = fs.createReadStream;
+    vi.spyOn(fs, "createReadStream").mockImplementation((file, options) => {
+      if (typeof file === "string" && /^ade-cloud-phone-[\da-f-]+\.tar\.gz$/.test(path.basename(file))) {
+        archives.push(file);
+        cleanup.push(file);
+      }
+      return read(file, options);
+    });
+    return { dir, bundle, definition, note, keep, plan, archives };
+  }
+
+  function onRead(action: (file: string) => void) {
+    const lstat = fs.promises.lstat;
+    vi.spyOn(fs.promises, "lstat").mockImplementation((async (file: fs.PathLike) => {
+      action(String(file));
+      return lstat(file);
+    }) as typeof fs.promises.lstat);
+  }
+
+  it.each(["before", "during", "after"])("replans when a file disappears %s packing and discards stale archives", async (phase) => {
+    const { note, plan, archives } = await fixture();
+    let reads = 0;
+    if (phase === "before") fs.rmSync(note);
+    onRead((file) => {
+      if (file !== note) return;
+      // The pre-hash classifies and verifies the file before the packer classifies it again.
+      if ((phase === "during" && ++reads === 3) || (phase === "after" && archives.length === 1)) fs.rmSync(note);
+    });
+    const packed = await plan.pack();
+    expect(archives).toHaveLength(phase === "after" ? 2 : 1);
+    expect(archives.filter((file) => fs.existsSync(file))).toEqual([packed.file]);
+    expect(packed.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect([...membersOf(packed.file).keys()].filter((file) => !path.basename(file).startsWith("._")).sort())
+      .toEqual(["App.xcodeproj/project.pbxproj", "keep.txt"]);
+  });
+
+  it("shares one retry between edits and missing sources and removes both rejected archives", async () => {
+    const { note, keep, plan, archives } = await fixture();
+    let edited = false;
+    onRead((file) => {
+      if (!edited && file === keep && archives.length === 1) {
+        edited = true;
+        fs.writeFileSync(keep, "changed\n");
+      }
+      if (file === note && archives.length === 2) fs.rmSync(note);
+    });
+    await expect(plan.pack()).rejects.toMatchObject({ code: "ENOENT", path: note });
+    expect(archives).toHaveLength(2);
+    expect(archives.every((file) => !fs.existsSync(file))).toBe(true);
+  });
+
+  it("keeps the second snapshot volatile if its content changes after a disappearance", async () => {
+    const { note, keep, plan, archives } = await fixture();
+    fs.rmSync(note);
+    let edited = false;
+    onRead((file) => {
+      if (!edited && file === keep && archives.length === 1) {
+        edited = true;
+        fs.writeFileSync(keep, "changed\n");
+      }
+    });
+    expect((await plan.pack()).fingerprint).toMatch(/^volatile-/);
+    expect(archives).toHaveLength(1);
+  });
+
+  it("refuses a renamed Xcode project in the same build folder", async () => {
+    const { dir, bundle, plan, archives } = await fixture();
+    fs.renameSync(bundle, path.join(dir, "Other.xcodeproj"));
+    await expect(plan.pack()).rejects.toMatchObject({ code: "pack_failed" });
+    expect(archives).toHaveLength(0);
+  });
+
+  it.each([
+    ["App.xcodeproj", undefined],
+    ["apps/mobile/App.xcodeproj", "apps/mobile/App.xcodeproj"],
+    ["ios/App.xcodeproj", undefined],
+    ["App.xcworkspace", undefined],
+    ["App.xcworkspace", "App.xcworkspace"],
+  ])("refuses a missing definition despite surviving metadata in %s (path %s)", async (bundlePath, requested) => {
+    const { definition, plan, archives } = await fixture(bundlePath, requested, "xcshareddata/IDEWorkspaceChecks.plist");
+    fs.rmSync(definition);
+    await expect(plan.pack()).rejects.toMatchObject({ code: "pack_failed" });
+    expect(archives).toHaveLength(0);
+  });
+
+  it("keeps the selected project when only its inner workspace disappears", async () => {
+    const metadata = "project.xcworkspace/contents.xcworkspacedata";
+    const { bundle, plan } = await fixture("App.xcodeproj", "App.xcodeproj", metadata);
+    fs.rmSync(path.join(bundle, metadata));
+    const members = membersOf((await plan.pack()).file);
+    expect(members.has("App.xcodeproj/project.pbxproj")).toBe(true);
+    expect(members.has("App.xcodeproj/" + metadata)).toBe(false);
+  });
+
+  it("never omits a submodule when its checkout cannot be verified on retry", async () => {
+    const { dir, note, archives } = await fixture();
+    const lib = path.join(dir, "vendor", "Lib");
+    fs.mkdirSync(lib, { recursive: true });
+    git(lib, "init", "-q");
+    fs.writeFileSync(path.join(lib, "Lib.swift"), "struct Lib {}\n");
+    git(lib, "add", "Lib.swift");
+    git(lib, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init");
+    git(dir, "add", "vendor/Lib");
+    const plan = await planProject(dir);
+    fs.rmSync(note);
+    const denied = Object.assign(new Error("denied"), { code: "EACCES" });
+    const stat = fs.statSync;
+    vi.spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (file === path.join(lib, ".git")) throw denied;
+      return stat(file, options);
+    }) as typeof fs.statSync);
+    await expect(plan.pack()).rejects.toBe(denied);
+    expect(archives).toHaveLength(0);
+  });
+
+  it("never omits an unreadable file when listing again", async () => {
+    const { note, keep, plan } = await fixture();
+    fs.rmSync(note);
+    const denied = Object.assign(new Error("denied"), { code: "EACCES" });
+    const lstat = fs.lstatSync;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (file === keep) throw denied;
+      return lstat(file, options);
+    }) as typeof fs.lstatSync);
+    await expect(plan.pack()).rejects.toBe(denied);
+  });
+
+  it.each(["EACCES", "spawn tar", "staging"])("does not retry a %s failure", async (kind) => {
+    const { note, plan } = await fixture();
+    const failure = Object.assign(new Error(kind), {
+      code: kind === "EACCES" ? "EACCES" : "ENOENT",
+      syscall: kind === "spawn tar" ? kind : "open",
+      path: kind === "staging" ? path.join(os.tmpdir(), "stage") : note,
+    });
+    let injected = false;
+    onRead((file) => {
+      if (file === note && !injected) {
+        injected = true;
+        throw failure;
+      }
+    });
+    await expect(plan.pack()).rejects.toBe(failure);
   });
 });
