@@ -579,7 +579,7 @@ function createFakeSsh(options: {
   sftpTransferError?: Error;
 } = {}) {
   let active = 0;
-  const exec = vi.fn((command: string, callback: (error: Error | null, channel?: PassThrough & { stderr: PassThrough }) => void) => {
+  const exec = vi.fn((_command: string, callback: (error: Error | null, channel?: PassThrough & { stderr: PassThrough }) => void) => {
     if (options.execError) {
       setImmediate(() => callback(options.execError!));
       return;
@@ -601,7 +601,6 @@ function createFakeSsh(options: {
       });
     });
     callback(null, channel);
-    if (command.startsWith("flock -n ")) channel.write("ready\n");
   });
   const sftpWrapper = Object.assign(new EventEmitter(), {
     fastPut: vi.fn((localPath: string, _remotePath: string, transferOptions: { step?: (total: number, nb: number, fsize: number) => void }, callback: (error?: Error) => void) => {
@@ -1007,20 +1006,16 @@ describe("bootstrapRemoteRuntime upload flow", () => {
   // checksum checks and renames. Only the transport and RPC peer are simulated.
   async function linuxHome(singleSession = false) {
     const fixture = await linuxFixture(APP_VERSION);
-    const { home } = fixture;
-    cleanupResources = () => fs.rmSync(home, { recursive: true, force: true });
+    cleanupResources = () => fs.rmSync(fixture.home, { recursive: true, force: true });
     const fake = createFakeSsh();
     connectSshWithRouteMock.mockResolvedValue({ client: fake.ssh, route: uploadRoute });
-    fake.sftpWrapper.fastPut.mockImplementation((local, remote, _options, done) => {
-      fs.copyFileSync(local, remote);
-      done();
-    });
+    fake.sftpWrapper.fastPut.mockImplementation(fixture.copy);
     execSshMock.mockImplementation(async (_client: Client, command: string) => {
       if (command === "uname -sm") return ok("Linux x86_64\n");
       if (singleSession && fake.busy()) throw new Error("MaxSessions 1");
       return fixture.execute(command);
     });
-    return { ...fixture, options: uploadOptions(home) };
+    return { ...fixture, options: uploadOptions(fixture.home) };
   }
 
   it.runIf(process.platform === "linux").each(["pair", "deps", "race"])("promotes %s with one SSH session and rejects changed executables", async (mode) => {
@@ -1058,35 +1053,41 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     },
   );
 
-  it.runIf(process.platform === "linux")("keeps the previous install when the staged Linux probe rejects an upload and connects only to the alternate RPC", async () => {
-    const { home, binary, runtime, script, pack, options } = await linuxHome();
-    pack(path.join(home, "runtime"));
-    fs.mkdirSync(path.join(home, ".ade-alpha/bin"), { recursive: true });
-    fs.writeFileSync(path.join(home, ".ade-alpha/bin/ade"), script, { mode: 0o755 });
+  it.runIf(process.platform === "linux").each(["before", "tree", "between", "after", "interrupted", "rollback"])(
+    "preserves the standalone install racing a dependency repair (%s)", async (point) => {
+      const { home, binary, runtime, standaloneRace, options } = await linuxHome();
+      const reconnect = standaloneRace(point);
+      await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+      if (point === "interrupted" || point === "rollback") {
+        fs.renameSync(path.join(home, "runtime"), path.join(home, "offline-assets"));
+        reconnect();
+        await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+        reconnect();
+        await bootstrapRemoteRuntime(options);
+      }
+      expect(fs.readFileSync(path.join(runtime, "node_modules/ready"), "utf8")).toBe("standalone");
+      if (point !== "tree") expect(fs.readFileSync(binary, "utf8")).toContain("# standalone");
+      expect(fs.existsSync(path.join(home, ".ade/.runtime-promote-v1"))).toBe(false);
+    },
+  );
+
+  it.runIf(process.platform === "linux").each(["rejected", "guarded", "unbundled"])("opens only the alternate RPC when preferred is %s", async (mode) => {
+    const { binary, runtime, script, alternate, options } = await linuxHome();
+    alternate(mode);
     const result = await bootstrapRemoteRuntime(options).catch((error: unknown) => error);
     expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
     expect(fs.readFileSync(binary, "utf8")).toBe(script);
     expect(fs.readFileSync(binary + ".sha256", "utf8")).toBe("original");
     expect(result).toHaveProperty("client");
+    if (mode !== "rejected") expect(execSshMock.mock.calls.slice(2).some(([, cmd]) => cmd.includes("$HOME/.ade/"))).toBe(false);
     expect(openSshRuntimeTransportMock).toHaveBeenCalledTimes(1);
     expect(openSshRuntimeTransportMock.mock.calls[0]?.[1]).toContain('ADE_HOME="$HOME/.ade-alpha"');
     expect(openSshRuntimeTransportMock.mock.calls[0]?.[1]).toContain("ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1");
   });
 
   it.runIf(process.platform === "linux")("recovers a rejected cached Linux archive from the checksummed release in the same connection", async () => {
-    const { home, runtime, pack, options } = await linuxHome();
-    const cacheRoot = path.join(home, "cache");
-    pack(path.join(cacheRoot, "v" + APP_VERSION, "linux-x64"));
-    fs.writeFileSync(path.join(home, "node_modules/ready"), "ok");
-    const release = path.join(home, "release");
-    pack(release);
-    const sums = fs.readdirSync(release).map((name) =>
-      crypto.createHash("sha256").update(fs.readFileSync(path.join(release, name))).digest("hex") + "  " + name,
-    ).join("\n");
-    const downloadFile = vi.fn(async (url: string, dest: string) => {
-      if (url.endsWith("/SHA256SUMS")) fs.writeFileSync(dest, sums);
-      else fs.copyFileSync(path.join(release, path.basename(url)), dest);
-    });
+    const { runtime, cachedRelease, options } = await linuxHome();
+    const { cacheRoot, downloadFile } = cachedRelease();
     await bootstrapRemoteRuntime({ ...options, sidecarDeps: { cacheRoot, downloadFile, log: () => {} } });
     expect(downloadFile).toHaveBeenCalledTimes(3);
     expect(fs.readFileSync(path.join(runtime, "node_modules/ready"), "utf8")).toBe("ok");
@@ -1116,13 +1117,12 @@ describe("bootstrapRemoteRuntime upload flow", () => {
 
   it.runIf(process.platform === "linux")("sweeps abandoned Linux uploads but leaves unrelated directories", async () => {
     const { home, runtime, options } = await linuxHome();
-    const { stage, unknown, active, connected, transferring } = createLinuxLeases(home);
+    const { removed, kept } = createLinuxLeases(home);
     fs.mkdirSync(path.join(runtime, "node_modules"));
     fs.writeFileSync(path.join(runtime, "node_modules/ready"), "ok");
     await bootstrapRemoteRuntime(options);
-    expect(fs.existsSync(stage)).toBe(false);
-    expect(fs.existsSync(unknown)).toBe(true);
-    for (const dir of [active, connected, transferring]) expect(fs.existsSync(dir)).toBe(true);
+    for (const dir of removed) expect(fs.existsSync(dir)).toBe(false);
+    for (const dir of kept) expect(fs.existsSync(dir)).toBe(true);
     expect(fs.existsSync(path.join(home, "leaked"))).toBe(false);
   });
 
@@ -1135,7 +1135,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     await bootstrapRemoteRuntime(options);
     const legacy = path.join(home, ".ade/.runtime-promote");
     fs.mkdirSync(legacy);
-    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow("Could not recover the Linux runtime.");
     expect(fs.existsSync(legacy)).toBe(true);
   });
 

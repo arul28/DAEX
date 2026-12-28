@@ -1068,6 +1068,8 @@ function parseRemotePreflightSections(stdout: string): Record<string, string> {
   return sections;
 }
 
+class LinuxRuntimeRecoveryError extends Error {}
+
 async function readRemoteRuntimeIdentity(
   client: Client,
   layout: RemoteRuntimeLayout,
@@ -1103,7 +1105,9 @@ async function readRemoteRuntimeIdentity(
   if (linux && result.code !== 0) {
     // An unusable alternate must not prevent a clean primary installation.
     if (!linuxTarget) return { missingDependencies: false, markerVersion: null, executableVersion: null, remoteBinarySha256: null };
-    throw new Error(result.stderr.trim() || "Could not recover the Linux runtime.");
+    const message = result.stderr.trim() || "Could not recover the Linux runtime.";
+    if (result.code == null || result.code === 255) throw new Error(message);
+    throw new LinuxRuntimeRecoveryError(message);
   }
   const sections = parseRemotePreflightSections(result.stdout);
   return {
@@ -1808,6 +1812,8 @@ prepare() {
       ! test -L "$1/.daex-upload" && test "$(cat "$1/.daex-upload")" = "$2"
   }
   select_files() {
+    arch=$1
+    mode=$2
     case "$1" in
       linux-x64|linux-arm64) files="runtime/$1";;
       *) exit 1;;
@@ -1824,8 +1830,18 @@ prepare() {
       test ! -L "$tx/old/$dir"
     done
   }
+  move_new() {
+    # mv -n returns success even when another installer won the destination.
+    mv -Tn "$1" "$2"
+    if exists "$1"; then exit 1; fi
+  }
   retire() {
     sync -f .
+    if test "$#" -gt 0 && ! "$@"; then
+      recover
+      retire
+      exit 1
+    fi
     mv -T "$tx" "$upload"
     sync -f .
   }
@@ -1896,6 +1912,26 @@ prepare() {
       test ! -L "$tx/$f.inode"
       staged_inode=$(cat "$tx/$f.inode")
       case "$staged_inode" in ''|*[!0-9]*) exit 1;; esac
+      if exists "$tx/returning" && { test "$mode" != deps || exists "$tx/$f"; }; then exit 1; fi
+      if test "$mode" = deps && ! exists "$tx/$f"; then
+        # A standalone installer can replace the live tree even between our
+        # inode check and rollback rename. Keep that move distinguishable
+        # across a second interruption. Never discard a raced-in directory.
+        if ! exists "$tx/returning" && test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode"; then
+          move_new "$f" "$tx/returning"
+        fi
+        if exists "$tx/returning"; then
+          test -d "$tx/returning"
+          test ! -L "$tx/returning"
+          test "$(stat -c %d "$tx/returning")" = "$journal_dev"
+          if test "$(inode "$tx/returning")" = "$staged_inode"; then
+            move_new "$tx/returning" "$tx/$f"
+          elif ! exists "$f"; then
+            move_new "$tx/returning" "$f"
+          fi
+        fi
+        if ! exists "$tx/$f"; then replaced=yes; continue; fi
+      fi
       if exists "$tx/$f"; then
         test "$(stat -c %d:%i "$tx/$f")" = "$journal_dev:$staged_inode"
         if exists "$tx/old/$f"; then
@@ -1907,9 +1943,8 @@ prepare() {
         test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode" || replaced=yes
       fi
     done
-    if test "$mode" = deps && exists "$tx/bin/ade.prev"; then
-      test "$(inode bin/ade)" = "$(cat "$tx/bin/ade.prev")" || replaced=yes
-    fi
+    # A deps journal never owns the executable. Even if it changed, an
+    # empty live slot must get back the tree we actually moved aside.
     if test "$replaced" = yes; then
       preserve_replaced
       return
@@ -1922,7 +1957,7 @@ prepare() {
       fi
       if exists "$tx/old/$f"; then
         if exists "$f"; then exit 1; fi
-        mv -T "$tx/old/$f" "$f"
+        move_new "$tx/old/$f" "$f"
       fi
     done
   }
@@ -1952,9 +1987,12 @@ prepare() {
     owned "$d" "$d" && valid_name "$d" || continue
     if exists "$d/.lease"; then
       test -f "$d/.lease" && ! test -L "$d/.lease" || continue
-      read -r pid token < "$d/.lease" || continue
-      case "$pid" in ''|*[!0-9]*) continue;; esac
-      if test -n "$token" && test "$token" = "$(stat -c %i "/proc/$pid" 2>/dev/null)"; then continue; fi
+      if read -r pid token < "$d/.lease"; then
+        case "$pid" in
+          ''|*[!0-9]*) ;;
+          *) if test -n "$token" && test "$token" = "$(stat -c %i "/proc/$pid" 2>/dev/null)"; then continue; fi ;;
+        esac
+      fi
     fi
     (
       flock -n 8 || exit 1
@@ -2005,12 +2043,6 @@ async function installLinuxRuntime(
 upload=${name}
 owned "$upload" "$upload"
 select_files "${arch}" "${binary ? "pair" : "deps"}"
-${binary ? "" : `test -f bin/ade
-test ! -L bin/ade
-${remoteFileMatchesCommand("bin/ade", fileSizeBytes(expected.path), expected.sha256)} || exit 1
-probe "$PWD/$upload/runtime/${arch}" >/dev/null
-mkdir "$upload/bin"
-inode bin/ade > "$upload/bin/ade.prev"`}
 mkdir "$upload/old" "$upload/old/bin" "$upload/old/runtime"
 echo ${arch} > "$upload/arch"
 echo ${binary ? "pair" : "deps"} > "$upload/mode"
@@ -2020,6 +2052,22 @@ for f in $files; do
   inode "$f" > "$upload/$f.prev"
   stat -c %i "$upload/$f" > "$upload/$f.inode"
 done
+${binary ? "" : `# Both installers outside this lock replace the tree before the binary.
+# Snapshot both before validation and verify the actual moves at commit.
+mkdir "$upload/bin"
+inode bin/ade > "$upload/bin/ade.prev"
+check_binary() {
+  test -f bin/ade && test ! -L bin/ade &&
+    ${remoteFileMatchesCommand("bin/ade", fileSizeBytes(expected.path), expected.sha256)} &&
+    test "$(stat -c %d:%i bin/ade)" = "$(stat -c %d "$1"):$(cat "$1/bin/ade.prev")"
+}
+verify_repair() {
+  check_binary "$tx" &&
+    test "$(inode "$tx/old/$f")" = "$(cat "$tx/$f.prev")" &&
+    test "$(stat -c %d:%i "$f")" = "$(stat -c %d "$tx"):$(cat "$tx/$f.inode")"
+}
+check_binary "$upload" || exit 1
+probe "$PWD/$upload/runtime/${arch}" >/dev/null`}
 test "$(stat -c %d "$upload")" = "$(stat -c %d bin)"
 test "$(stat -c %d "$upload")" = "$(stat -c %d runtime)"
 sync -f .
@@ -2027,9 +2075,9 @@ mv -T "$upload" "$tx"
 sync -f .
 for f in $files; do
   if exists "$f"; then mv -T "$f" "$tx/old/$f"; fi
-  mv -T "$tx/$f" "$f"
+  ${binary ? "mv -T" : "move_new"} "$tx/$f" "$f"
 done
-retire`), failure);
+${binary ? "retire" : "retire verify_repair"}`), failure);
   } finally {
     // Recover ordinary failures immediately. A lost connection leaves the
     // journal intact for the next identity read. Never clean a live journal.
@@ -3125,7 +3173,13 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     const preferredLayout = resolveRemoteRuntimeLayout();
     let layout = preferredLayout;
     let runtimeLayoutFallbackReason: string | null = null;
-    const identity = await readRemoteRuntimeIdentity(ssh, layout, arch.platform === "linux" ? arch.label : undefined);
+    let preferredFailure: unknown;
+    const identity = await readRemoteRuntimeIdentity(ssh, layout, arch.platform === "linux" ? arch.label : undefined)
+      .catch((error: unknown) => {
+        if (!(error instanceof LinuxRuntimeRecoveryError) || isSshCommandRefusedError(error) || isDiskFullError(error)) throw error;
+        preferredFailure = error;
+        return { missingDependencies: false, markerVersion: null, executableVersion: null, remoteBinarySha256: null };
+      });
     let markedRuntimeVersion = identity.markerVersion;
     let remoteBinarySha256 = identity.remoteBinarySha256;
     let executableRuntimeVersion = identity.executableVersion;
@@ -3150,7 +3204,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     const localSimHelperSha256 = localSimHelper ? hashLocalFile(localSimHelper) : null;
     const localAgentSkillsRoot = bundledAgentSkillsPath(args.resourcesPath, bundledBinary);
 
-    if (!bundledBinary && !executableRuntimeVersion) {
+    if (!preferredFailure && !bundledBinary && !executableRuntimeVersion) {
       for (const candidateLayout of resolveRemoteRuntimeLayoutCandidates().filter((candidate) => candidate.homeDirName !== layout.homeDirName)) {
         const candidateIdentity = await readRemoteRuntimeIdentity(ssh, candidateLayout, undefined, arch.platform === "linux");
         const candidateExecutableVersion = candidateIdentity.executableVersion;
@@ -3279,15 +3333,15 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         return provision(await resolveSidecars());
       }
     };
-    let repairFailure: unknown;
-    const { localBinary, runtimeUploaded, nativeDepsReady, supportStatus } = await install().catch((error) => {
+    const skipped = { localBinary: null, runtimeUploaded: false, nativeDepsReady: false, supportStatus: null };
+    const { localBinary, runtimeUploaded, nativeDepsReady, supportStatus } = preferredFailure ? skipped : await install().catch((error) => {
       if (!repairDependencies || isDiskFullError(error) || isSshCommandRefusedError(error)
         || error instanceof RemoteRuntimeConnectError
         || (error instanceof RemoteSidecarFetchError && error.kind === "checksum")) throw error;
       // Skip the broken preferred install entirely. Only the existing validated,
       // service-disabled alternate RPC is eligible to rescue the connection.
-      repairFailure = error;
-      return { localBinary: null, runtimeUploaded: false, nativeDepsReady: false, supportStatus: null };
+      preferredFailure = error;
+      return skipped;
     });
 
     let ptyHostWorkerNodePath: string | null = null;
@@ -3416,7 +3470,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       );
     };
 
-    if (!runtimeVersion) {
+    if (!preferredFailure && !runtimeVersion) {
       const pathVersionCheck = await execSsh(ssh, `${runtimeEnvPrefix}ade --version || true`);
       runtimeVersion = normalizeRuntimeVersion(pathVersionCheck.stdout);
       if (!runtimeVersion) {
@@ -3425,7 +3479,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     }
 
     step = `installing ${BRAND.NAME} (copying agent skills)`;
-    if (!repairFailure) await ensureAgentSkillsReady(layout);
+    if (!preferredFailure) await ensureAgentSkillsReady(layout);
 
     step = `starting ${BRAND.NAME}`;
     const command = localBinary || runtimeUploaded
@@ -3453,7 +3507,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       && !serviceInstallDisabled;
     let brainStart: RemoteBrainStartOutcome | null = null;
     try {
-      if (repairFailure) throw repairFailure;
+      if (preferredFailure) throw preferredFailure;
       openedRuntime = await openRuntimeStartingBrain({
         openRuntime,
         startBrain: mayStartBrain
@@ -3490,9 +3544,10 @@ export async function bootstrapRemoteRuntime(rawArgs: {
           layout: candidateLayout,
           disableRuntimeServiceInstall: true,
         });
-        const candidateCommand = remoteRuntimeRpcCommand(candidateLayout, candidateRuntimeEnvPrefix, "ade");
+        const candidateCommand = remoteRuntimeRpcCommand(candidateLayout, candidateRuntimeEnvPrefix,
+          preferredFailure instanceof LinuxRuntimeRecoveryError ? candidateLayout.binaryExpr : "ade");
         try {
-          await ensureAgentSkillsReady(candidateLayout);
+          if (!(preferredFailure instanceof LinuxRuntimeRecoveryError)) await ensureAgentSkillsReady(candidateLayout);
           openedRuntime = await openValidatedRuntimeClient({
             ssh,
             command: candidateCommand,
@@ -3514,7 +3569,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         }
       }
       if (!openedRuntime) {
-        if (repairFailure) throw repairFailure;
+        if (preferredFailure) throw preferredFailure;
         // The first attempt is the install this app targets; the rest are other
         // channels' installs tried as a fallback. Say which is which, so the
         // reader does not mistake a missing beta install for the real failure.

@@ -92,7 +92,67 @@ exec /usr/bin/flock "$@"
       fs.writeFileSync(binary, foreign.replace("exit 78", 'mv "$0.next" "$0"; exit 78'));
     }
   }
-  return { home, binary, runtime, script, pack, execute, prepare, replace };
+  function standaloneRace(point: string) {
+    prepare("deps");
+    const replacement = path.join(home, "standalone");
+    fs.mkdirSync(path.join(replacement, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(replacement, "node_modules/ready"), "standalone");
+    fs.writeFileSync(path.join(replacement, "manifest.json"), '{"target": "linux-x64"}');
+    fs.writeFileSync(path.join(home, "next"), script + "# standalone\n", { mode: 0o755 });
+    // install-runtime.sh moves the tree before the executable, ignoring flock.
+    fs.writeFileSync(path.join(home, "mv"), `#!/bin/sh
+set -e
+point=${point}
+root=runtime/linux-x64
+tx=.runtime-promote-v1
+install_pair() {
+  if test -d "$root"; then /bin/mv -T "$root" "$HOME/displaced"; fi
+  /bin/mv -T "$HOME/standalone" "$root"
+  if test "$point" != tree; then /bin/mv -T "$HOME/next" bin/ade; fi
+}
+interrupt() { touch "$HOME/offline"; kill -9 "$PPID"; }
+case "$point:$3" in
+  before:$tx/old/$root|tree:$tx/old/$root|interrupted:$tx/old/$root|rollback:$tx/returning) install_pair ;;
+esac
+/bin/mv "$@"
+case "$point:$2:$3" in
+  between:$root:$tx/old/$root|after:$tx/$root:$root) install_pair ;;
+  interrupted:$tx/$root:$root|rollback:$tx/$root:$root|interrupted:$root:$tx/returning|rollback:$root:$tx/returning) interrupt ;;
+esac
+`, { mode: 0o755 });
+    return () => fs.unlinkSync(path.join(home, "offline"));
+  }
+
+  function cachedRelease() {
+    const cacheRoot = path.join(home, "cache");
+    pack(path.join(cacheRoot, "v" + version, "linux-x64"));
+    fs.writeFileSync(path.join(home, "node_modules/ready"), "ok");
+    const release = path.join(home, "release");
+    pack(release);
+    const sums = fs.readdirSync(release).map((name) =>
+      crypto.createHash("sha256").update(fs.readFileSync(path.join(release, name))).digest("hex") + "  " + name,
+    ).join("\n");
+    const downloadFile = vi.fn(async (url: string, dest: string) => {
+      if (url.endsWith("/SHA256SUMS")) fs.writeFileSync(dest, sums);
+      else fs.copyFileSync(path.join(release, path.basename(url)), dest);
+    });
+    return { cacheRoot, downloadFile };
+  }
+  function alternate(mode: string) {
+    if (mode !== "unbundled") pack(path.join(home, "runtime"));
+    if (mode !== "rejected") {
+      fs.mkdirSync(path.join(home, ".ade/.runtime-promote"));
+      fs.mkdirSync(path.join(home, "agent-skills"));
+      fs.writeFileSync(path.join(home, "agent-skills/check"), "unused");
+    }
+    fs.mkdirSync(path.join(home, ".ade-alpha/bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".ade-alpha/bin/ade"), script, { mode: 0o755 });
+  }
+  function copy(local: string, remote: string, _options: unknown, done: () => void) {
+    fs.copyFileSync(local, remote);
+    done();
+  }
+  return { home, binary, runtime, script, pack, execute, prepare, replace, standaloneRace, cachedRelease, alternate, copy };
 }
 
 export function createLinuxLeases(home: string) {
@@ -117,5 +177,17 @@ export function createLinuxLeases(home: string) {
   fs.mkdirSync(path.join(transferring, "bin"));
   fs.writeFileSync(path.join(transferring, "bin/ade.tmp"), "chunk");
   for (const dir of [connected, lease, transferring, path.join(transferring, "bin")]) fs.utimesSync(dir, 1, 1);
-  return { stage, unknown, active, connected, transferring };
+  const empty = stage.replace("abcd1234", "abcd1239");
+  const recent = stage.replace("abcd1234", "abcd123a");
+  const unsafe = stage.replace("abcd1234", "abcd123b");
+  for (const dir of [empty, recent, unsafe]) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, ".daex-upload"), path.basename(dir));
+    const record = path.join(dir, ".lease");
+    if (dir === unsafe) fs.symlinkSync(lease, record);
+    else fs.writeFileSync(record, "");
+    if (dir !== recent) fs.lutimesSync(record, 1, 1);
+    fs.utimesSync(dir, 1, 1);
+  }
+  return { removed: [stage, empty], kept: [unknown, active, connected, transferring, recent, unsafe] };
 }
