@@ -72,7 +72,6 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
   it("allows Codex unattended turns with API keys or non-OpenAI base URLs and refuses ChatGPT OAuth", async () => {
     for (const env of [
       { OPENAI_API_KEY: "sk-proj-test" },
-      { CODEX_API_KEY: "sk-codex-test" },
       { ADE_PRESET_OPENAI_API_KEY: "sk-proj-preset" },
       { ADE_PRESET_API_KEY: "sk-openrouter-preset" },
       { OPENAI_BASE_URL: "https://openrouter.ai/api/v1" },
@@ -135,11 +134,9 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
           probe.mockResolvedValue(null);
           expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
           expect(await turn(ambient)).toBeNull();
-          expect(await turn({ CODEX_API_KEY: "sk-codex-inherited" })).toBeNull();
           probe.mockRejectedValue(new Error("locked"));
           expect(await turn()).toBe(UNATTENDED_CODEX_NOTICE);
           expect(await turn(ambient)).toBe(UNATTENDED_CODEX_NOTICE);
-          expect(await turn({ CODEX_API_KEY: "sk-codex-inherited" })).toBe(UNATTENDED_CODEX_NOTICE);
           probe.mockResolvedValue({ type: "apiKey" });
           expect(await turn()).toBeNull();
         }
@@ -191,7 +188,7 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
     expect(await setup({ ANTHROPIC_AUTH_TOKEN: "sk-ant-oat01-example" }).turn({ identityKey: "cto" })).toMatch(/Claude subscription/);
   });
 
-  it("treats CODEX_API_KEY like OPENAI_API_KEY when classifying spend-cap billing", async () => {
+  it("classifies Codex spend-cap billing as unknown when OPENAI_API_KEY is present", async () => {
     const seen: string[] = [];
     const check = vi.fn(async ({ billing }: { billing: string }) => {
       seen.push(billing);
@@ -220,7 +217,6 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
     const session = { id: "chat-billing", model: "gpt-5.4", provider: "codex" as const, surface: "work" as const };
     await makeGate({}).refuse({ session }, null);
     await makeGate({ OPENAI_API_KEY: "sk-openai" }).refuse({ session }, null);
-    await makeGate({ CODEX_API_KEY: "sk-codex" }).refuse({ session }, null);
-    expect(seen).toEqual(["plan", "unknown", "unknown"]);
+    expect(seen).toEqual(["plan", "unknown"]);
   });
 });

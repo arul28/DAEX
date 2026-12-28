@@ -8,7 +8,7 @@ import {
   probeClaudeKeychainLogin,
   readClaudeFileLogin,
 } from "./providerCredentialSources";
-import { codexCredentialsStore, probeCodexKeyringLogin } from "./codexKeyringAuth";
+import { codexCredentialsStore, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
 import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
 import {
   resolveProviderAccounts,
@@ -192,10 +192,6 @@ export function claudeAuthEnvPresent(env: NodeJS.ProcessEnv): boolean {
     : Boolean(env[key]?.trim()));
 }
 
-export function codexAuthEnvPresent(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim());
-}
-
 /**
  * File presence is only a hint. The native CLI verifies keyring and file logins.
  */
@@ -217,13 +213,17 @@ export async function probeSavedCodexLogin(
   const store = codexCredentialsStore(home);
   if (store === "keyring") {
     // Strict keyring mode ignores auth.json completely, even if a stale file exists.
-    return probeCodexKeyringLogin(home, { fresh: options.fresh });
+    const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
+    return keyring === "unavailable" ? "unreadable" : keyring;
   }
   if (store === "auto") {
-    const keyring = await probeCodexKeyringLogin(home, { fresh: options.fresh });
+    const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
     if (keyring === "present") return "present";
     if (await codexAuthFilePresent(env)) return "present";
-    return keyring;
+    // When the OS keyring tool is unavailable (e.g. headless Linux without
+    // secret-tool), Codex falls back to file storage; absent auth.json means
+    // signed out. A locked/denied/timed-out keyring stays unreadable.
+    return keyring === "unavailable" ? "absent" : keyring;
   }
   return (await codexAuthFilePresent(env)) ? "present" : "absent";
 }
@@ -293,7 +293,7 @@ export async function buildProviderConnections(
   const codexStore = codexCredentialsStore(codexHome);
   const codexStrictKeyring = codexStore === "keyring";
   const codexKeyring = !brokenDefaultProviders?.has("codex") && (codexStore === "keyring" || codexStore === "auto")
-    ? await probeCodexKeyringLogin(codexHome)
+    ? await probeCodexKeyringLoginStatus(codexHome)
     : null;
   // Strict `cli_auth_credentials_store = "keyring"` never falls back to auth.json.
   const codexFileAllowed = !codexStrictKeyring;
@@ -318,11 +318,11 @@ export async function buildProviderConnections(
     ? brokenDefaultProviders?.has(provider)
     : removedDefault?.has(provider);
   const codexIdentity = !accountIdentities.unreadable.codex && accountIdentities.identities.codex;
-  const codexEnvAuth = codexAuthEnvPresent(process.env);
   const codexLoginEvidence = ((codexAuthFileUsable || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
-    || codexEnvAuth
     || codexCustomRoute
     || signedInAccounts?.has("codex") === true;
+  const codexKeyringUnknown = codexKeyring === "unreadable"
+    || (codexStrictKeyring && codexKeyring === "unavailable");
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
@@ -455,7 +455,7 @@ export async function buildProviderConnections(
       : signInStateFromFlags(
         args.flags,
         (args.provider === "claude" && claudeKeychain === "unreadable")
-          || (args.provider === "codex" && codexKeyring === "unreadable"),
+          || (args.provider === "codex" && codexKeyringUnknown),
       );
     // Plain read: `resolveProviderAccounts` already carries the last-known
     // account across a config that exists but could not be read, and already

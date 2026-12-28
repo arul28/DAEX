@@ -972,7 +972,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.resumeUsageLimitNow --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
     continueUsageLimitOnAlternate: {
-      description: "Continue a usage-limited Claude chat on another signed-in Claude account that still has room. Starts a new chat; the original chat stays parked. Claude only (for Codex, use chat.switchAccount).",
+      description: "Continue a usage-limited Claude chat on another signed-in Claude account that still has room. Moves and continues the same Claude chat in place, falling back to a new chat in the same lane only if the thread cannot be moved. Claude only (for Codex, use chat.switchAccount).",
       input: "object { sessionId: string }",
       example: "daex actions run chat.continueUsageLimitOnAlternate --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },

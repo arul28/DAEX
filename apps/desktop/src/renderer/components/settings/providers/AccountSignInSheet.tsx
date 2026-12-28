@@ -185,7 +185,7 @@ function AccountSignInSheet({
       return;
     }
     applyLogin(next);
-  }, [api, applyLogin, isThisMachine, notOn, provider, resuming, terminal, useOn]);
+  }, [api, applyLogin, notOn, provider, resuming, terminal, useOn]);
 
   /** Start (or restart) a sign-in for an account that exists; a failure ends the sheet's attempt. */
   const runLogin = useCallback((id: string) => {

@@ -21,6 +21,9 @@ import { getCachedCliAuthStatuses, parseJsonAuthStatus } from "./authDetector";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
 import { readClaudeFileLogin, readCodexCredentials } from "./providerCredentialSources";
+import { codexConfigHome } from "../shared/providerConfigHomes";
+import { codexCredentialsStoreFromToml, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
+import { codexConfigTomlUsesCustomProvider } from "./codexCustomProviderRoute";
 import {
   PROVIDER_AUTH_STATUS_TIMEOUT_MS,
   PROVIDER_STATUS_DETAILS,
@@ -148,6 +151,29 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
   },
   codex: async (context, install) => {
     const isolated = shouldIsolateEmbeddedProviderLogins(context.env.ADE_RUNTIME_PROFILE, context.env);
+    const home = codexConfigHome({ env: context.env, homeDir: homeDirFrom(context.env, context.platform) });
+    const configRaw = context.readTextFile(path.join(home, "config.toml"));
+    const store = configRaw ? codexCredentialsStoreFromToml(configRaw) : null;
+    const hasCustomRoute = Boolean(configRaw && codexConfigTomlUsesCustomProvider(configRaw, context.env));
+
+    if (store === "keyring") {
+      // Strict keyring mode ignores auth.json completely, even if a stale file exists.
+      const keyring = await probeCodexKeyringLoginStatus(home, { platform: context.platform });
+      if (keyring === "present") return { authenticated: true, authMethod: "oauth" };
+      if (hasCustomRoute) return { authenticated: true, authMethod: "api-key" };
+      if (keyring === "unreadable" || keyring === "unavailable") {
+        return { authenticated: false, authMethod: null, detail: PROVIDER_STATUS_DETAILS.credentialsUnreadable };
+      }
+      return { authenticated: false, authMethod: null };
+    }
+
+    let autoKeyringUnreadable = false;
+    if (store === "auto") {
+      const keyring = await probeCodexKeyringLoginStatus(home, { platform: context.platform });
+      if (keyring === "present") return { authenticated: true, authMethod: "oauth" };
+      autoKeyringUnreadable = keyring === "unreadable";
+    }
+
     try {
       if (await readCodexCredentials(context.env.CODEX_HOME)) {
         return { authenticated: true, authMethod: "oauth" };
@@ -155,8 +181,11 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
     } catch {
       // Fall through to the next rung.
     }
-    if (envKeyPresent(context.env, "OPENAI_API_KEY", "CODEX_API_KEY")) {
+    if (hasCustomRoute) {
       return { authenticated: true, authMethod: "api-key" };
+    }
+    if (autoKeyringUnreadable) {
+      return { authenticated: false, authMethod: null, detail: PROVIDER_STATUS_DETAILS.credentialsUnreadable };
     }
     const cached = isolated ? null : cachedCliVerdict("codex");
     if (cached !== null) {

@@ -28,6 +28,7 @@ import {
 import { credentialStoreProviderForHarness, isHarnessPresetBody } from "../../../../desktop/src/shared/harnessCredentialProviders";
 import { cliPresetGateReason } from "../../../../desktop/src/shared/harnessPresetCliGate";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
+import { defaultProviderInstanceId } from "../../../../desktop/src/shared/types/providerInstances";
 import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/authDetector";
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
@@ -188,9 +189,24 @@ export function createProviderReady(
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
+    let codexTarget: { configHome: string; isBase: boolean } | null = null;
+    if (provider === "codex") {
+      const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+      const store = getMachineProviderInstanceStore(env);
+      const resolved = instanceId ? store.get(instanceId) : store.getDefault("codex");
+      if (instanceId && (resolved?.provider !== "codex" || resolved.id !== instanceId)) return "missing";
+      const target = resolved ?? store.getDefault("codex");
+      codexTarget = {
+        configHome: target.configHome,
+        isBase: target.id === defaultProviderInstanceId("codex"),
+      };
+    }
+    const isBaseTarget = provider === "codex"
+      ? codexTarget!.isBase
+      : (!instanceId || instanceId === provider);
     const tryStoredKey = async (): Promise<boolean> => {
       if (!options?.useStoredKey || options.presetId || options.credentialId
-        || (instanceId && instanceId !== provider) || !isHarnessPresetBody(provider)) {
+        || !isBaseTarget || !isHarnessPresetBody(provider)) {
         return false;
       }
       const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
@@ -225,18 +241,14 @@ export function createProviderReady(
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present") ? "ready" : "missing";
         }
       } else {
-        const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-        const store = getMachineProviderInstanceStore(env);
-        const instance = instanceId ? store.get(instanceId) : store.getDefault("codex");
-        if (instanceId && (instance?.provider !== "codex" || instance.id !== instanceId)) return "missing";
-        loginEnv = { ...env, CODEX_HOME: (instance ?? store.getDefault("codex")).configHome };
+        loginEnv = { ...env, CODEX_HOME: codexTarget!.configHome };
       }
       if (provider === "codex" && options?.cli === false) {
         // Codex SDK Chat on DAEX Cloud cannot use a ChatGPT subscription; only
         // accept a non-subscription route (API key / non-OpenAI endpoint).
         const { unattendedSubscriptionTurnRefusal } = await import("../../../../desktop/src/main/services/bots/unattendedClaude");
         const checkEnv: NodeJS.ProcessEnv = { ...loginEnv };
-        if (instanceId && instanceId !== "codex") {
+        if (!isBaseTarget) {
           delete checkEnv.OPENAI_API_KEY;
           delete checkEnv.CODEX_API_KEY;
         }
@@ -247,7 +259,7 @@ export function createProviderReady(
       } else if (provider === "codex") {
         const { codexCustomProviderRouteConfigured } = await import("../../../../desktop/src/main/services/ai/codexCustomProviderRoute");
         const routeEnv: NodeJS.ProcessEnv = { ...loginEnv };
-        if (instanceId && instanceId !== "codex") {
+        if (!isBaseTarget) {
           delete routeEnv.OPENAI_API_KEY;
           delete routeEnv.CODEX_API_KEY;
         }
@@ -255,8 +267,7 @@ export function createProviderReady(
       }
     }
     if (await tryStoredKey()) return "ready";
-    if (spec && (!instanceId || instanceId === provider)
-      && (env[spec.env]?.trim() || (provider === "codex" && env.CODEX_API_KEY?.trim()))) {
+    if (spec && isBaseTarget && env[spec.env]?.trim()) {
       return "ready";
     }
     if (provider === "claude" || provider === "codex") return "missing";

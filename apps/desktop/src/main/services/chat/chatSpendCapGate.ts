@@ -101,7 +101,7 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
       const provider = sessionProvider === "claude" ? "claude" : sessionProvider === "codex" ? "codex" : null;
       if (!provider) return "unknown";
       if (provider === "claude" && (env.ANTHROPIC_BASE_URL?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim() || env.ANTHROPIC_API_KEY?.trim())) return "unknown";
-      if (provider === "codex" && (env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim())) return "unknown";
+      if (provider === "codex" && env.OPENAI_API_KEY?.trim()) return "unknown";
       const instance = deps.lookupInstance(provider, plan?.instanceId ?? managed.session.instanceId ?? null);
       return instance && providerInstanceHasAccount(instance) ? "plan" : "unknown";
     } catch (error) {

@@ -1299,10 +1299,12 @@ offload work.
   stay on their own computer.
 - **Add account** creates the account and signs it in: on remote computers,
   DAEX Cloud, hosted web, and iPhone, Claude and Codex run the private terminal
-  sign-in (`pty.authTerminal`; Codex stages `codex login --device-auth` in a
-  private auth home) with an optional API-key save path. Locally on Desktop,
-  `provider_instances.loginStart` runs the host login directly (and remains
-  available on the host for older clients).
+  sign-in (`pty.authTerminal`; file-store Codex homes stage
+  `codex login --device-auth` in a private auth home, while OS keyring/`auto`
+  homes run in the account's own home only when no saved keyring login exists
+  and refuse when an existing keyring login would be revoked) with an optional
+  API-key save path. Locally on Desktop, `provider_instances.loginStart` runs
+  the host login directly (and remains available on the host for older clients).
 - Hosted Web keeps the Providers overview visible when a computer disconnects.
   Open Claude Code to choose a computer or Codex to manage accounts on the
   connected computer. iPhone uses a computer picker inside both providers.

@@ -416,7 +416,7 @@ struct ProviderAccountsScreen: View {
       if machine.quota == nil { await machine.loadQuota() }
     }
     .adeToast($toast)
-    .sheet(item: $signIn) { route in
+    .sheet(item: $signIn, onDismiss: { Task { await store.load(refresh: true) } }) { route in
       ProviderAccountSignInSheet(
         account: route.account,
         host: machine.host,

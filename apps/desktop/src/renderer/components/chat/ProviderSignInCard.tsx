@@ -449,7 +449,7 @@ function useProviderSignInFlow(args: {
         throw err;
       }
     })().catch(fail);
-  }, [applyAntigravity, applyHost, instanceId, kind, machineName, provider, runsHere, stopOnHost]);
+  }, [applyAntigravity, applyHost, instanceId, kind, machineName, provider, stopOnHost]);
 
 
   // Cursor reports its sign-in page through its status: show it, and open it

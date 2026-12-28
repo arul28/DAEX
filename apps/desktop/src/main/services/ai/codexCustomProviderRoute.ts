@@ -40,8 +40,10 @@ export function codexConfigUsesCustomProvider(
     const provider = config.model_providers[selected];
     if (isRecord(provider)) {
       // Codex prefers provider-specific credentials over OpenAI auth.
-      if (typeof provider.env_key === "string" && env[provider.env_key]?.trim()) return true;
       if (typeof provider.experimental_bearer_token === "string" && provider.experimental_bearer_token.trim()) return true;
+      if (typeof provider.env_key === "string" && provider.env_key.trim()) {
+        return Boolean(env[provider.env_key.trim()]?.trim());
+      }
       if (provider.requires_openai_auth !== true) {
         if (provider.requires_openai_auth === false || isRecord(provider.aws) || isRecord(provider.aws_auth)) return true;
         if (isRecord(provider.auth) && typeof provider.auth.command === "string" && provider.auth.command.trim()) return true;

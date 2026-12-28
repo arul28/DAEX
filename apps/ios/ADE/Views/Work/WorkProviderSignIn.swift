@@ -216,7 +216,6 @@ final class WorkProviderSignInController: ObservableObject {
   let provider: String
   let kind: WorkProviderSignInKind
   private let host: ProviderAccountsHost?
-  private let instanceId: String?
   private let pollLoop: SignInPollLoop
   private let startRetryWaitsNanoseconds: [UInt64]
   private let submitRetryWaitsNanoseconds: [UInt64]
@@ -238,7 +237,6 @@ final class WorkProviderSignInController: ObservableObject {
     self.provider = provider.lowercased()
     self.kind = workProviderSignInKind(provider)
     self.host = host
-    self.instanceId = instanceId
     self.pollLoop = SignInPollLoop(
       intervalNanoseconds: pollIntervalNanoseconds,
       reconnectIntervalNanoseconds: reconnectPollIntervalNanoseconds

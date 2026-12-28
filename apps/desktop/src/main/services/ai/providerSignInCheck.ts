@@ -14,6 +14,7 @@ import type { AiProviderSignInCheck, AiProviderSignInState, OpenCodeProviderSumm
 import { ACP_PROVIDER_IDS } from "../../../shared/acpProviderMetadata";
 import { AcpProbeLimitError, probeAcpProviderAuth } from "./acpAuthProbe";
 import { checkCliSignInLive, savedCliSignInPresent, verifyProviderApiKey, type DetectedAuth } from "./authDetector";
+import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
 import { resolvePiInstallation, withPiSignInRefusals, type PiInstallation, type PiProfileInventory } from "./piInstallation";
@@ -63,7 +64,12 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
       case "claude":
       case "codex":
       case "droid": {
-        const verdict = await checkCliSignInLive(provider);
+        let verdict = await checkCliSignInLive(provider);
+        // `codex login status` exits non-zero even when config.toml routes to a
+        // local or custom non-OpenAI provider (ollama, lmstudio, bedrock, etc.).
+        if (provider === "codex" && verdict.state === "signed-out" && await codexCustomProviderRouteConfigured()) {
+          verdict = { state: "signed-in", reason: null };
+        }
         // What the CLI says now replaces what an older chat reported.
         if (verdict.state === "signed-in") reportProviderRuntimeReady(provider);
         if (verdict.state === "signed-out") reportProviderRuntimeAuthFailure(provider, verdict.reason ?? "Not signed in.");

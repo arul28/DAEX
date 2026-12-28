@@ -2598,11 +2598,14 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   route can still run on the cloud host.
 - **Codex** also signs in separately on each computer. On a remote computer or
   DAEX Cloud, the person finishes `codex login --device-auth` in a private
-  `auth-pty-*` terminal (staged in a private auth home so existing config does
-  not interfere), or saves an `OPENAI_API_KEY`. DAEX never carries ChatGPT/Codex
-  logins through the account vault. DAEX Cloud runs a ChatGPT/Codex subscription
-  in the CLI only; subscription SDK chats are refused unless a saved OpenAI API
-  key or non-OpenAI route is configured.
+  `auth-pty-*` terminal (file-store homes stage `codex login --device-auth` in
+  a private auth home so existing config does not interfere; OS keyring/`auto`
+  homes run in the account's own home only when no saved keyring login exists,
+  refusing when an existing keyring login would be revoked), or saves an
+  `OPENAI_API_KEY`. DAEX never carries ChatGPT/Codex logins through the account
+  vault. DAEX Cloud runs a ChatGPT/Codex subscription in the CLI only;
+  subscription SDK chats are refused unless a saved OpenAI API key or
+  non-OpenAI route is configured.
 - Eligible sign-ins also come down to the person's own computers that have
   none for that provider, never replacing a local one. A login the person removed
   from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
