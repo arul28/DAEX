@@ -569,6 +569,7 @@
 		D30000000000000000000F71 /* ChatLogStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F61 /* ChatLogStoreTests.swift */; };
 		E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000F60003 /* WorkApprovalTextTests.swift */; };
 		E200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift */; };
+		E200000000000000000EAD94 /* LeadThreadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000EAD94 /* LeadThreadTests.swift */; };
 		E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */; };
 		7D25596AA48F69B1F566A9E2 /* MacDesktopInputHoldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */; };
 		FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */; };
@@ -1349,6 +1350,7 @@
 		D30000000000000000000F61 /* ChatLogStoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatLogStoreTests.swift; path = ADETests/ChatLogStoreTests.swift; sourceTree = "<group>"; };
 		D30000000000000000F60003 /* WorkApprovalTextTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApprovalTextTests.swift; path = ADETests/WorkApprovalTextTests.swift; sourceTree = "<group>"; };
 		D200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LeadAvatarAndNestingTests.swift; path = ADETests/LeadAvatarAndNestingTests.swift; sourceTree = "<group>"; };
+		D200000000000000000EAD94 /* LeadThreadTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LeadThreadTests.swift; path = ADETests/LeadThreadTests.swift; sourceTree = "<group>"; };
 		D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopStreamContractTests.swift; path = ADETests/MacDesktopStreamContractTests.swift; sourceTree = "<group>"; };
 		64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputHoldTests.swift; path = ADETests/MacDesktopInputHoldTests.swift; sourceTree = "<group>"; };
 		FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionCanonicalStateTests.swift; path = ADETests/WorkSessionCanonicalStateTests.swift; sourceTree = "<group>"; };
@@ -2747,6 +2749,7 @@
 				D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */,
 				D30000000000000000F60003 /* WorkApprovalTextTests.swift */,
 				D200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift */,
+				D200000000000000000EAD94 /* LeadThreadTests.swift */,
 				D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */,
 				64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */,
 				FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */,
@@ -3856,6 +3859,7 @@
 				D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */,
 				E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */,
 				E200000000000000000EAD04 /* LeadAvatarAndNestingTests.swift in Sources */,
+				E200000000000000000EAD94 /* LeadThreadTests.swift in Sources */,
 				E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */,
 				7D25596AA48F69B1F566A9E2 /* MacDesktopInputHoldTests.swift in Sources */,
 				FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */,

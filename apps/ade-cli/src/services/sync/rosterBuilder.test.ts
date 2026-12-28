@@ -4,7 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { createDefaultLeadConfig } from "../../../../desktop/src/shared/lead";
+import { SYNC_ROSTER_CHAT_PAGE_MAX, type SyncRosterProject } from "../../../../desktop/src/shared/types";
 import { buildRosterSnapshot, type RosterProjectRecord, type RosterScopeRegistry } from "./rosterBuilder";
+import { pagedRosterProject, rosterChatsPage, ROSTER_PRIORITY_SNAPSHOT_CHATS } from "./syncRosterFanout";
 
 const tempRoots: string[] = [];
 
@@ -159,6 +162,49 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     });
     expect(snapshot).toHaveLength(1);
     expect(snapshot[0]?.lanes).toEqual([]);
+  });
+
+  it("keeps the intermediate parent on the first roster and on later pages with self-linked chat IDs", () => {
+    const idle = { laneId: "L", status: "idle" } as const;
+    const project: SyncRosterProject = {
+      projectId: "p", displayName: "P", booted: true, runningCount: 0, attentionCount: 0, lanes: [],
+      chats: [
+        { ...idle, id: "lead", lead: createDefaultLeadConfig() },
+        ...Array.from({ length: ROSTER_PRIORITY_SNAPSHOT_CHATS }, (_, i) => ({
+          ...idle, id: `recent-${i}`, lastActivityAt: "2026-12-03",
+        })),
+        { ...idle, id: "worker", chatSessionId: "worker", orchestrationParentSessionId: "middle", lastActivityAt: "2026-12-02" },
+        { ...idle, id: "middle", chatSessionId: "middle", launchedBySessionId: "lead", lastActivityAt: "2026-12-01" },
+      ],
+    };
+    const exact = rosterChatsPage([project], { projectId: "p", ids: ["worker"] });
+    expect(exact.chats.map((chat) => chat.id)).toEqual(["worker"]);
+    const named = rosterChatsPage([project], { projectId: "p", ids: ["worker"], includeAncestors: true });
+    expect(named.chats.map((chat) => chat.id)).toEqual(["worker", "middle", "lead"]);
+    const page = rosterChatsPage([project], { projectId: "p", limit: 1 });
+    expect(page.chats.map((chat) => chat.id)).toEqual(["worker", "middle"]);
+    expect(page.next?.id).toBe("worker");
+    const stale = { ...project, chats: project.chats.map((chat) =>
+      chat.id === "worker" ? { ...chat, chatSessionId: "removed" } : chat) };
+    expect(rosterChatsPage([stale], { projectId: "p", limit: 1 }).chats.map((chat) => chat.id)).toEqual(["worker", "middle"]);
+    const live = pagedRosterProject({ ...project, runningCount: 1, chats: project.chats.map((chat) =>
+      chat.id === "worker" ? { ...chat, status: "running" } : chat) });
+    expect(live.chats.map((chat) => chat.id)).toEqual(expect.arrayContaining(["lead", "middle", "worker"]));
+    expect(live.chatTotal).toBe(project.chats.length);
+  });
+
+  it("bounds extra parent summaries without crowding out named chats", () => {
+    const project: SyncRosterProject = {
+      projectId: "p", displayName: "P", booted: true, runningCount: 0, attentionCount: 0, lanes: [],
+      chats: Array.from({ length: SYNC_ROSTER_CHAT_PAGE_MAX + 4 }, (_, i) => ({
+        id: String(i), launchedBySessionId: String(i + 1), laneId: "L", status: "idle" as const,
+      })),
+    };
+    const last = String(project.chats.length - 1);
+    const page = rosterChatsPage([project], { projectId: "p", ids: ["0", last], includeAncestors: true });
+    expect(page.chats).toHaveLength(SYNC_ROSTER_CHAT_PAGE_MAX + 2);
+    expect(page.chats.map((chat) => chat.id)).toContain(last);
+    expect(page.hasMore).toBe(false);
   });
 
   it("emits startedAt, launchedBySessionId, awaitingOwnWorkAt, turnOpenWorkCount (including 0) and a peer's reportingTakenOver on SyncRosterChat", async () => {

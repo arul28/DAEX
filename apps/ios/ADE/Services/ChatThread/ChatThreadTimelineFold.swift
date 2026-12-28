@@ -521,7 +521,8 @@ struct ChatThreadTimelineFold {
         from: reasoning.rows,
         suppressedItemIds: suppressedItemIds,
         taskList: taskList,
-        taskListSessionId: transcript.last?.sessionId
+        taskListSessionId: transcript.last?.sessionId,
+        isLead: isLead
       )
         .filter { $0.kind != "toolUseSummary" },
       timing: reasoningTiming
@@ -546,7 +547,7 @@ struct ChatThreadTimelineFold {
       turnEndMarkers: turnEnds.markers(sourceCountsByTurn: sourceList.countsByTurn),
       artifacts: artifacts,
       localEchoMessages: localEchoMessages,
-      leadInternalTurnIds: isLead ? workLeadInternalTurnIds(transcript) : nil
+      isLead: isLead
     )
 
     return makeWorkChatTimelineSnapshot(
@@ -571,8 +572,7 @@ struct ChatThreadTimelineFold {
       sourceList: sourceList,
       taskList: taskList,
       timeline: timeline,
-      isLead: isLead,
-      endedTurnIds: isLead ? workEndedTurnIds(from: sparse) : []
+      leadTurns: isLead ? WorkLeadTurns(transcript) : nil
     )
   }
 

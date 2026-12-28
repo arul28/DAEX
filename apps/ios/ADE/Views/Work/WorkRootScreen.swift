@@ -879,6 +879,57 @@ struct WorkRootListScreen: View, Equatable {
     "\(inputs.activeProjectId ?? ""):\(inputs.activeProjectHostIdentity ?? ""):\(inputs.isAttached)"
   }
 
+  private struct ParentRead: Equatable {
+    let machine: String
+    let project: String
+    let ids: [String]
+  }
+
+  /// Ask only a connected owner with one known copy of this project. A
+  /// missing link must never wake a computer or start an all-history read.
+  private var parentReads: [ParentRead] {
+    let missing = sessionPresentation.missingForeignParents
+    guard !missing.isEmpty, inputs.remoteMachineReposProjectId == syncService.activeProjectId else { return [] }
+    let focused = syncService.focusedMachineKey
+    return missing.keys.sorted().flatMap { machine -> [ParentRead] in
+      var projects = inputs.remoteMachineRepos.filter { $0.machineKey == machine }.map(\.projectId)
+      if machine == focused, inputs.primaryListsWork, let active = syncService.activeProject,
+         let project = syncService.rosterProject(for: active) {
+        projects.append(project.projectId)
+      }
+      guard projects.count == 1, let project = projects.first, let ids = missing[machine] else { return [] }
+      if machine == focused {
+        guard syncService.hasMoreOlderRosterChats(projectId: project) else { return [] }
+      } else {
+        guard let link = syncService.machineFleet?.connection(for: machine),
+              link.hasMoreOlderRosterChats(projectId: project) else { return [] }
+      }
+      // An empty response for deleted parents leaves the task key unchanged.
+      // Schedule every batch now so those IDs cannot hide a later match.
+      let sorted = ids.sorted()
+      let batchSize = 100
+      return stride(from: 0, to: sorted.count, by: batchSize).map { start in
+        ParentRead(machine: machine, project: project, ids: Array(sorted.dropFirst(start).prefix(batchSize)))
+      }
+    }
+  }
+
+  private func loadMissingParents() async {
+    let generation = syncService.accountDataGeneration
+    let project = syncService.activeProjectId
+    let scope = syncService.activeAccountProjectId
+    for read in parentReads {
+      guard !Task.isCancelled, generation == syncService.accountDataGeneration,
+            project == syncService.activeProjectId, scope == syncService.activeAccountProjectId else { return }
+      if read.machine == syncService.focusedMachineKey {
+        guard syncService.canSendLiveRequests() else { continue }
+        await syncService.loadRosterChats(projectId: read.project, ids: read.ids)
+      } else if let link = syncService.machineFleet?.connection(for: read.machine) {
+        await link.loadRosterChats(projectId: read.project, ids: read.ids)
+      }
+    }
+  }
+
   private var workRemoteSearchPageTaskKey: String? {
     guard hasActiveFilters,
           let scopeKey = inputs.activeProjectId ?? inputs.accountScopeProjectId
@@ -3088,6 +3139,7 @@ struct WorkRootListScreen: View, Equatable {
     .environment(\.workChatChildRoster, workChatChildRoster(
       parentId: route.sessionId,
       sessions: mergedSessions,
+      parentOnlySessions: sessionPresentation.parentOnlySessions,
       chatSummaries: effectiveChatSummaries,
       archivedSessionIds: sessionPresentation.archivedSessionIds,
       focusedMachineKey: syncService.focusedMachineKey,
@@ -3631,6 +3683,7 @@ struct WorkRootListScreen: View, Equatable {
         guard key != nil else { return }
         await refreshWorkIntegrations()
       }
+      .task(id: parentReads) { await loadMissingParents() }
       // Page in older remote-machine roster chats only on demand when the user
       // actually searches (bounded to one page per machine instead of `all: true`).
       .task(id: workRemoteSearchPageTaskKey) {
