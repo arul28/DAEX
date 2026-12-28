@@ -248,9 +248,13 @@ function retryAfterMs(retryAfterSec: number | null): number {
   return Math.min(Math.max(requested, RETRY_UNAVAILABLE_MIN_MS), RETRY_UNAVAILABLE_MAX_MS);
 }
 
+type WritePolicy = {
+  required: boolean;
+  flushSkipped?: () => Promise<void>;
+};
+
 type StoreScope = {
-  inFlight: Promise<AccountAppTokenResult> | null;
-  inFlightKey: string | null;
+  inFlight: { key: string; userId: string; write: WritePolicy; promise: Promise<AccountAppTokenResult> } | null;
   /** Token digest → when this process last told the server it was rejected. */
   rejectedAt: Map<string, number>;
   memory: string | null;
@@ -262,7 +266,7 @@ let anonymousScopeCounter = 0;
 function scopeFor(identity: string): StoreScope {
   let scope = scopes.get(identity);
   if (!scope) {
-    scope = { inFlight: null, inFlightKey: null, rejectedAt: new Map(), memory: null };
+    scope = { inFlight: null, rejectedAt: new Map(), memory: null };
     scopes.set(identity, scope);
   }
   return scope;
@@ -322,17 +326,29 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       ? entry.accessToken
       : null;
 
-  type CacheWrite = { userId: string; lockTimeout: Error | null };
+  type CacheWrite = { userId: string; lockTimeout: Error | null; write: WritePolicy };
   const writeEntry = async (
-    { userId, lockTimeout }: CacheWrite,
+    { userId, lockTimeout, write }: CacheWrite,
     next: Omit<AccountAppCacheEntry, "v" | "accountUserId">,
   ): Promise<void> => {
-    if (lockTimeout) {
+    if (lockTimeout && !write.required) {
+      // A refresh can still join between this decision and the shared result.
+      // Keep the write available only for that flight, once across all joiners.
+      let pending: Promise<void> | undefined;
+      write.flushSkipped = () => pending ??= persistEntry(userId, next);
       if (options.getAccountUserId() === userId) {
         options.logger?.warn?.("github.account_app_cache_write_failed", { error: lockTimeout.message });
       }
       return;
     }
+    await persistEntry(userId, next);
+  };
+
+  const persistEntry = async (
+    userId: string,
+    next: Omit<AccountAppCacheEntry, "v" | "accountUserId">,
+  ): Promise<void> => {
+    if (options.getAccountUserId() !== userId) return;
     try {
       await updateAsync((current) => {
         const existing = parseAccountAppCacheEntry(current);
@@ -579,6 +595,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     userId: string,
     rejectedToken: string | null,
     force: boolean,
+    write: WritePolicy,
   ): Promise<AccountAppTokenResult> => {
     const rejectedSha = rejectedToken ? await sha256Hex(rejectedToken) : null;
     let entry = readEntry(userId);
@@ -615,7 +632,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     // Explicit refreshes and rejected tokens still need a replacement write.
     const lockTimeout = lease.kind === "uncoordinated" && !force && !rejectedToken ? lease.lockTimeout : null;
     try {
-      return await fetchToken({ userId, lockTimeout }, rejectedSha, entry);
+      return await fetchToken({ userId, lockTimeout, write }, rejectedSha, entry);
     } finally {
       if (lease.kind === "acquired") await releaseLease();
     }
@@ -658,22 +675,24 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         ? answer
         : { ok: false, state: "unavailable", reason: "account_changed", retryAtEpochMs: null };
     const key = `${userId}:${rejected ? "rejected" : "current"}:${args.force ? "force" : ""}`;
-    if (scope.inFlight && scope.inFlightKey === key) return forThisAccount(await scope.inFlight);
-    if (scope.inFlight && !rejected && scope.inFlightKey?.startsWith(`${userId}:`)) {
-      // Another read for this account is asking already; its answer serves this one.
-      const answer = await scope.inFlight.catch(() => null);
-      if (answer?.ok) return forThisAccount(answer);
-    }
-    const work = resolveToken(userId, rejected, args.force === true);
-    scope.inFlight = work;
-    scope.inFlightKey = key;
-    try {
-      return forThisAccount(await work);
-    } finally {
-      if (scope.inFlight === work) {
-        scope.inFlight = null;
-        scope.inFlightKey = null;
+    const existing = scope.inFlight;
+    if (existing?.key === key) return forThisAccount(await existing.promise);
+    if (existing && !rejected && existing.userId === userId) {
+      // A refresh shares the directory request but still needs its cache write.
+      if (args.force) existing.write.required = true;
+      const answer = await existing.promise.catch(() => null);
+      if (answer?.ok) {
+        if (args.force && options.getAccountUserId() === userId) await existing.write.flushSkipped?.();
+        return forThisAccount(answer);
       }
+    }
+    const write: WritePolicy = { required: args.force === true || !!rejected };
+    const flight = { key, userId, write, promise: resolveToken(userId, rejected, args.force === true, write) };
+    scope.inFlight = flight;
+    try {
+      return forThisAccount(await flight.promise);
+    } finally {
+      if (scope.inFlight === flight) scope.inFlight = null;
     }
   };
 

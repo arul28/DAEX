@@ -500,7 +500,28 @@ describe("a restart that cuts off a managed subagent", () => {
       },
     );
 
-    it("retires a rested parent's unresolved quiet card without a blocking read", async () => {
+    it.each([true, false])("follows appends only outside hydration snapshots (snapshot=%s)", async (snapshot) => {
+      const real = await vi.importActual<typeof transcript>("./chatTranscriptFileRead");
+      const id = "growing-history";
+      const file = dedicatedTranscriptPath(id);
+      const row = (sequence: number) => ({
+        sessionId: id, timestamp: new Date().toISOString(), sequence,
+        event: { type: "user_message" as const, text: "message", turnId: "turn" },
+      });
+      writeTestTranscriptEnvelopes(id, [row(1)]);
+      let appended = false;
+      const read = await real.readTranscriptFile(file, id, {
+        snapshot,
+        lineMayMatch: () => {
+          if (!appended) fs.appendFileSync(file, JSON.stringify(row(2)) + "\n");
+          appended = true;
+          return true;
+        },
+      });
+      expect(read.envelopes.map((env) => env.sequence)).toEqual(snapshot ? [1] : [1, 2]);
+    });
+
+    it.each(["unchanged", "rewrite", "repeated rewrites"])("binds a rested parent's quiet card to its history generation (%s)", async (mode) => {
       const run = await cutOff();
       await run.stop(run.before);
       const id = run.parentId;
@@ -513,12 +534,35 @@ describe("a restart that cuts off a managed subagent", () => {
         } },
       ]);
       const { service } = await run.start(false);
-      const observed = await observeHydration(id);
-      const history = await service.getChatEventHistory(id);
-      expect(history.events.filter(({ event }) => event.type === "turn_recovery")).toMatchObject([
-        { event: { state: "recovered", sourceSessionId: run.childId, turnId: "old-turn" } },
-      ]);
+      const observed = await observeHydration(id, (attempt) => {
+        if (mode === "unchanged" || (mode === "rewrite" && attempt > 1)) return;
+        const old = readPersistedChatState(id);
+        writePersistedChatState(id, { ...old, historyGeneration: (old.historyGeneration ?? 1) * 10 });
+        if (mode === "rewrite") {
+          writeTestTranscriptEnvelopes(id, [{
+            sessionId: id, timestamp, sequence: 2,
+            event: { type: "user_message", text: "replacement", turnId: "new-turn" },
+          }]);
+        } else {
+          fs.appendFileSync(dedicatedTranscriptPath(id), "\n");
+        }
+      });
+      const history = await service.getChatEventHistory(id, mode === "unchanged" ? undefined : { afterOffset: 1, historyGeneration: 1 });
       expect(observed.blockingReads()).toBe(0);
+      if (mode === "unchanged") {
+        expect(history.events.filter(({ event }) => event.type === "turn_recovery")).toMatchObject([
+          { event: { state: "recovered", sourceSessionId: run.childId, turnId: "old-turn" } },
+        ]);
+      } else if (mode === "rewrite") {
+        expect(history.historyGeneration).toBe(10);
+        expect(history.resumedFromOffset).toBeUndefined();
+        expect(history.tailEndOffset).toBe(fs.statSync(dedicatedTranscriptPath(id)).size);
+        expect(history.events.map(({ event }) => event)).toMatchObject([{ type: "user_message", text: "replacement" }]);
+      } else {
+        expect(history).toMatchObject({ sessionFound: true, unavailable: true, events: [] });
+        expect(history.historyGeneration).toBeUndefined();
+        expect(history.tailEndOffset).toBeUndefined();
+      }
     });
   });
 

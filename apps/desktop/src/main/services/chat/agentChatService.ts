@@ -23452,6 +23452,26 @@ export function createAgentChatService(args: {
       row = sessionService.get(trimmedId);
       if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
     }
+    // A rewrite invalidates every offset, including the boundary of the
+    // approval scan. Retry the whole window once, then let the caller retry.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      options?.signal?.throwIfAborted();
+      const snapshot = await readChatEventHistoryWindow(trimmedId, row, options);
+      if (snapshot) return snapshot;
+      if (serviceDisposed) return missingChatEventHistorySnapshot(trimmedId);
+      row = sessionService.get(trimmedId);
+      if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+    }
+    return { ...missingChatEventHistorySnapshot(trimmedId), sessionFound: true, unavailable: true };
+  };
+
+  const readChatEventHistoryWindow = async (
+    trimmedId: string,
+    row: TerminalSessionSummary,
+    options: Parameters<typeof getChatEventHistory>[1],
+  ): Promise<AgentChatEventHistorySnapshot | null> => {
+    const historyGeneration = getChatLogState(trimmedId)?.historyGeneration;
+    const generationChanged = () => getChatLogState(trimmedId)?.historyGeneration !== historyGeneration;
     const { maxEvents, requestedMaxBytes, responseMaxChars } = chatEventHistoryLimits(options);
     const tailBytes = requestedMaxBytes == null ? CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES : responseMaxChars;
     const alignLeadingMessage = options?.includeLeadingMessage === true;
@@ -23468,13 +23488,16 @@ export function createAgentChatService(args: {
       options?.signal,
       options?.supersessionScope,
     );
+    if (generationChanged()) return null;
     // A rested orchestration parent may never have been detached itself.
     if (row.status !== "detached" && !managedSessions.has(trimmedId) && isChatToolType(row.toolType)
       && quietTurnHandler.unresolvedCards(trimmedId, transcriptHistory.envelopes).size) {
       await hydrateForHistory(trimmedId, options?.signal, "quiet");
       if (serviceDisposed) return missingChatEventHistorySnapshot(trimmedId);
-      row = sessionService.get(trimmedId);
-      if (!row || !isChatRowToolType(row.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+      const current = sessionService.get(trimmedId);
+      if (!current || !isChatRowToolType(current.toolType)) return missingChatEventHistorySnapshot(trimmedId);
+      if (generationChanged()) return null;
+      row = current;
     }
     const snapshotRow = row;
     const mightHavePendingInput = (): boolean => {
@@ -23489,7 +23512,7 @@ export function createAgentChatService(args: {
       if (!historySlice.truncated || historySlice.startOffset <= 0) return [];
       if (!mightHavePendingInput()) return [];
       const transcriptPath = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
-      if (!transcriptPath) return [];
+      if (!transcriptPath || generationChanged()) return [];
       try {
         const slice = await scanPreTailPendingInputsCached(
           trimmedId,
@@ -23507,6 +23530,7 @@ export function createAgentChatService(args: {
     };
     const window: { events: readonly AgentChatEventEnvelope[] } = { events: [] };
     let extraUnresolvedBeforeWindow = await readPreTailUnresolvedApprovals(transcriptHistory);
+    if (generationChanged()) return null;
     let snapshot = buildChatEventHistorySnapshot({
       sessionId: trimmedId,
       maxEvents,
@@ -23546,9 +23570,12 @@ export function createAgentChatService(args: {
         trimmedId,
         maxLeadingMessageLookbehindBytes,
         options?.signal,
+        options?.supersessionScope,
       );
+      if (generationChanged()) return null;
       window.events = [];
       extraUnresolvedBeforeWindow = await readPreTailUnresolvedApprovals(transcriptHistory);
+      if (generationChanged()) return null;
       snapshot = buildChatEventHistorySnapshot({
         sessionId: trimmedId,
         maxEvents,
@@ -23563,7 +23590,6 @@ export function createAgentChatService(args: {
         transcriptHistory,
       });
     }
-    const historyGeneration = getChatLogState(trimmedId)?.historyGeneration;
     const withCursor: AgentChatEventHistorySnapshot = {
       ...snapshot,
       tailEndOffset: transcriptHistory.endOffset,
@@ -109350,7 +109376,7 @@ export function createAgentChatService(args: {
     try {
       selected = await resolveBestTranscriptPathForSessionIdAsync(sessionId, { transcriptPath }, signal, observed);
       if (!eligible() || signal?.aborted) return null;
-      preloaded = { file: selected ? await readTranscriptFile(selected, sessionId, { signal }) : null };
+      preloaded = { file: selected ? await readTranscriptFile(selected, sessionId, { signal, snapshot: true }) : null };
     } catch (error) {
       preloaded = { error };
     }

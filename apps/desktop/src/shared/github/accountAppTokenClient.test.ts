@@ -63,7 +63,8 @@ describe("account App token client", () => {
     expect(JSON.stringify([answerToA, answerToB])).not.toContain("ghu_token_of_user_a");
   });
 
-  function withStore(name: string, firstError?: Error, initial: string | null = null) {
+  function withStore(name: string, firstError?: Error, initial: string | null = null,
+    hooks?: { onRequest?: () => Promise<void>; onReceived?: () => void }) {
     let value = initial;
     let locks = 0;
     let requests = 0;
@@ -89,9 +90,13 @@ describe("account App token client", () => {
       getDirectoryBaseUrl: () => name === "unconfigured" ? null : "https://directory.test",
       now: () => 1_000_000,
       sleep: async () => { polls++; },
-      logger: { warn: (event, data) => warnings.push({ event, data }) },
+      logger: {
+        warn: (event, data) => warnings.push({ event, data }),
+        info: (event) => { if (event === "github.account_app_token_received") hooks?.onReceived?.(); },
+      },
       fetchImpl: async () => {
         requests++;
+        if (hooks?.onRequest) await hooks.onRequest();
         return name === "negative"
           ? Response.json({ error: { code: "not_connected" } }, { status: 404 })
           : Response.json({ accessToken: "replacement", useForSec: 3600 });
@@ -116,6 +121,31 @@ describe("account App token client", () => {
     await expect(client.getToken()).resolves.toMatchObject(expected);
     expect(counts().requests).toBe(2);
     expect(client.peek().state).toBe(name === "positive" ? "active" : "not_connected");
+  });
+
+  it.each(["request", "receipt"])("persists a shared answer once when refresh joins at %s", async (when) => {
+    let release!: () => void;
+    let arrived!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { arrived = resolve; });
+    const forced: Promise<unknown>[] = [];
+    const { client, counts, warnings } = withStore(when, timeout(), null, {
+      onRequest: () => { arrived(); return waiting; },
+      onReceived: () => { if (when === "receipt") join(); },
+    });
+    function join() {
+      forced.push(client.getToken({ force: true }), client.getToken({ force: true }));
+    }
+    const ordinary = client.getToken();
+    await started;
+    if (when === "request") join();
+    release();
+    const expected = { ok: true, token: "replacement" };
+    await expect(ordinary).resolves.toMatchObject(expected);
+    expect(await Promise.all(forced)).toMatchObject([expected, expected]);
+    expect(counts()).toMatchObject({ requests: 1, locks: 2 });
+    expect(client.peek().usableToken).toBe("replacement");
+    expect(warnings).toHaveLength(when === "receipt" ? 1 : 0);
   });
 
   it.each(["rejected", "forced", "other error"])("still attempts the cache write after a failed lease (%s)", async (name) => {
