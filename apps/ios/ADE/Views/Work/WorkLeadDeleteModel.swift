@@ -1660,7 +1660,7 @@ extension SyncService {
   /// The project that a row's lane is in, on its own computer.
   private func leadProject(of session: TerminalSessionSummary, at place: SyncPlace) -> LeadProject? {
     guard let machineKey = place.machineKey else { return nil }
-    let projects = machineKey == focusedMachineKey
+    let projects = machineKey == workspaceMachineKey
       ? rosterProjectsIncludingOlderChats
       : machineFleet?.machine(for: machineKey)?.projects ?? []
     if place.isSame(as: openProjectPlace), let activeProjectId {
@@ -1695,7 +1695,7 @@ extension SyncService {
   /// Whether nothing can be asked of a computer now, because it is off.
   func leadComputerIsOff(_ place: SyncPlace) -> Bool {
     guard let machineKey = place.machineKey else { return false }
-    return machineKey == focusedMachineKey
+    return machineKey == workspaceMachineKey
       ? presentedConnectionState.isHostUnreachable
       : machineFleet?.isLive(machineKey) != true && machineFleet?.accountShowsAwake(machineKey) != true
   }
@@ -1715,7 +1715,7 @@ extension SyncService {
     for row in rows where !row.resting && !row.gone && !row.off { add(row.place, row.target) }
     for copy in leadRepositoryCopies(plan) {
       // The account can still show a cloud computer awake that went to sleep.
-      let isOn = copy.machineKey == focusedMachineKey
+      let isOn = copy.machineKey == workspaceMachineKey
         ? !presentedConnectionState.isHostUnreachable : machineFleet?.isLive(copy.machineKey) == true
       guard isOn else { continue }
       let place = place(machineKey: copy.machineKey, projectId: copy.projectId, rootPath: copy.rootPath)
@@ -1728,7 +1728,7 @@ extension SyncService {
   }
 
   private var openLeadTarget: WorkLeadDeleteRow.Target? {
-    guard let machineKey = focusedMachineKey, let activeProjectId else { return nil }
+    guard let machineKey = workspaceMachineKey, let activeProjectId else { return nil }
     return WorkLeadDeleteRow.Target(
       projectId: syncFleetMarkedProjectId(machineKey: machineKey, projectId: activeProjectId),
       rootPath: activeProjectRootPath
@@ -1738,7 +1738,7 @@ extension SyncService {
   /// Every known copy of the repository that the Lead works in.
   private func leadRepositoryCopies(_ plan: WorkLeadDeletePlan) -> [(machineKey: String, projectId: String, rootPath: String?)] {
     let open = openProjectPlace
-    let others = focusedMachineOtherCheckouts() + remoteReposForActiveProject()
+    let others = workspaceMachineOtherCheckouts() + remoteReposForActiveProject()
     let isOpenRepository = plan.place.isSame(as: open) || others.contains {
       plan.place.isSame(as: place(machineKey: $0.machineKey, projectId: $0.projectId, rootPath: $0.rootPath))
     }
@@ -1746,8 +1746,8 @@ extension SyncService {
       let here = open.machineKey.flatMap { key in (open.projectId ?? activeProjectId).map { (key, $0, open.rootPath) } }
       return [here].compactMap { $0 } + others.map { ($0.machineKey, $0.projectId, $0.rootPath) }
     }
-    let machines = (machineFleet?.machines ?? []).filter { $0.machineKey != focusedMachineKey }.map { ($0.machineKey, $0.projects) }
-      + (focusedMachineKey.map { [($0, rosterProjectsIncludingOlderChats)] } ?? [])
+    let machines = (machineFleet?.machines ?? []).filter { $0.machineKey != workspaceMachineKey }.map { ($0.machineKey, $0.projects) }
+      + (workspaceMachineKey.map { [($0, rosterProjectsIncludingOlderChats)] } ?? [])
     let homeId = leadTarget(for: plan).flatMap { syncFleetParseMarkedProjectId($0.projectId)?.projectId }
     let home = machines.first { $0.0 == plan.place.machineKey }?.1.first { $0.projectId == homeId }
     guard let identity = workRepoIdentity(originUrl: home?.repoOriginUrl) else { return [] }
@@ -1795,7 +1795,7 @@ extension SyncService {
     } else {
       guard !row.resting, !leadComputerIsOff(row.place) else { throw leadComputerOffError(row.computer) }
       // The account can still show a cloud computer awake that went to sleep.
-      if let key = row.place.machineKey, key != focusedMachineKey, isCloudFleetKey(key), machineFleet?.isLive(key) != true {
+      if let key = row.place.machineKey, key != workspaceMachineKey, isCloudFleetKey(key), machineFleet?.isLive(key) != true {
         throw leadComputerOffError(row.computer)
       }
     }
@@ -1843,7 +1843,7 @@ extension SyncService {
   /// The chats of a row's lane that this phone has, with no question to its computer.
   func leadKnownSessions(of row: WorkLeadDeleteRow) -> [TerminalSessionSummary] {
     guard let machineKey = row.place.machineKey else { return [] }
-    let projects = machineKey == focusedMachineKey
+    let projects = machineKey == workspaceMachineKey
       ? rosterProjectsIncludingOlderChats
       : ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
         .first { $0.machineKey == machineKey }?.projects ?? []

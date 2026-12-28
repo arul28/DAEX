@@ -454,15 +454,15 @@ final class AccountProjectsJoinTests: XCTestCase {
     let ade = project("a", name: "ade")
     let web = project("b", name: "web")
     let resolver = hubAccountResolver(live: [ade, web], removed: [], merged: [:], accountMachineKey: { _ in nil })
-    // The focused machine has `ade` in a folder named `work`, with no origin.
-    var focused = MobileProjectSummary(id: "project_f", displayName: "work", rootPath: "/f/work",
+    // The workspace owner has `ade` in a folder named `work`, with no origin.
+    var projectLink = MobileProjectSummary(id: "project_f", displayName: "work", rootPath: "/f/work",
                                        laneCount: 0, isAvailable: true, isCached: false)
-    focused.accountProjectId = ade.id
+    projectLink.accountProjectId = ade.id
     let machines = [
       fleetMachine("machine:one", [
-        // `ade` again, under another folder name: joins the focused card.
+        // `ade` again, under another folder name: joins the workspace card.
         rosterProject("project_1", folder: "ade-checkout", origin: nil, sentId: ade.id),
-        // Same folder name as the focused card, but the account says `web`.
+        // Same folder name as the workspace card, but the account says `web`.
         rosterProject("project_2", folder: "work", origin: nil, sentId: web.id),
       ]),
       fleetMachine("machine:two", [
@@ -470,7 +470,7 @@ final class AccountProjectsJoinTests: XCTestCase {
         rosterProject("project_3", folder: "website", origin: "github.com/owner/web", sentId: nil),
       ]),
     ]
-    let merge = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: machines, resolver: resolver)
+    let merge = hubMergeFleetRosters(projectLink: [(project: projectLink, roster: nil)], machines: machines, resolver: resolver)
     XCTAssertEqual(merge.projectLocations["project_f"]?.map(\.project.id), ["project_1"])
     XCTAssertEqual(merge.extraProjects.count, 1)
     let webCard = merge.extraProjects[0].summary.id
@@ -478,7 +478,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(merge.accountIdByCardId, ["project_f": ade.id, webCard: web.id])
 
     // Without an account the same folder name merges, and `ade-checkout` does not.
-    let plain = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: machines)
+    let plain = hubMergeFleetRosters(projectLink: [(project: projectLink, roster: nil)], machines: machines)
     XCTAssertEqual(plain.projectLocations["project_f"]?.map(\.project.id), ["project_2"])
   }
 
@@ -500,7 +500,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     ])]
     for account in [hosted, published] {
       let join = try XCTUnwrap(HubCardBuild(
-        focusedRosters: [], states: [], machines: machines, focusedKey: nil, computers: [:],
+        workspaceRosters: [], states: [], machines: machines, workspaceLinkKey: nil, computers: [:],
         governsHub: true, live: [account], removed: [], merged: [:], display: [:], directory: [],
         hidden: [], hasOwnComputer: false
       ).build()?.pass?.join)
@@ -519,12 +519,12 @@ final class AccountProjectsJoinTests: XCTestCase {
     let stable = hubHiddenFolderKey(computerKey: "machine:one", projectId: "p1")
     let legacy = hubHiddenFolderKey(computerKey: "account-two", projectId: "p2")
     let input = HubCardBuild(
-      focusedRosters: [], states: [],
+      workspaceRosters: [], states: [],
       machines: [
         fleetMachine("machine:one", [rosterProject("p1", folder: "work", origin: nil, sentId: nil)]),
         fleetMachine("machine:two", [rosterProject("p2", folder: "work", origin: nil, sentId: nil)]),
       ],
-      focusedKey: nil,
+      workspaceLinkKey: nil,
       computers: [
         "machine:one": HubBuildComputer(accountKey: "account-one", name: "First", reachable: true),
         "machine:two": HubBuildComputer(accountKey: "account-two", name: "Second", reachable: true),
@@ -843,7 +843,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testCommandsForTheOpenComputersOtherCloneNameThatClone() async throws {
     let (service, database, lead) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
 
     func sent(_ action: String, _ run: @escaping @MainActor () async -> Void) async throws -> (projectId: String?, args: [String: Any]?) {
       try await self.sent(action, by: service, run)
@@ -865,7 +865,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     // that the lane id or the caller's project names.
     let both = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both")
     XCTAssertThrowsError(try service.laneRepo(laneId: both))
-    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let clone = try XCTUnwrap(service.workspaceMachineOtherCheckouts().first)
     let picked = try await sent("lanes.rename") {
       try? await service.renameLane(service.copyLaneIds(of: [clone]).laneId(both, in: clone), name: "Renamed")
     }
@@ -916,9 +916,9 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testALeadDeleteNeverNamesTheThreadsOfTheOtherCopy() throws {
     let (service, _, _) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
     let mainLead = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats.first { $0.id == "lead" })
-    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let clone = try XCTUnwrap(service.workspaceMachineOtherCheckouts().first)
     let cloneLead = try XCTUnwrap(clone.chats.first { $0.id == "lead" })
 
     func threads(of lead: TerminalSessionSummary, listed: [TerminalSessionSummary]) -> [String] {
@@ -947,8 +947,8 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testALaneDeleteGoesToTheCopyItsIdMeans() async throws {
     let (service, _, _) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
-    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
+    let clone = try XCTUnwrap(service.workspaceMachineOtherCheckouts().first)
 
     let named = try await sent("lanes.delete", by: service) {
       let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone")
@@ -994,7 +994,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testADeleteWhoseOwnerChangedSendsNothing() async throws {
     let (service, _, _) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
     let laneId = "lane-both"
     let chatPlace = service.place(ofSession: "lead")
     let cloneLane = workRemoteLaneId(machineKey: machineKey, laneId: laneId, checkoutProjectId: "clone")
@@ -1199,7 +1199,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     let (service, _, _) = try serviceWithTwoClones()
     func project(of chatId: String, in projectId: String?) -> String? {
       service.fleetChatLocation(
-        sessionId: chatId, preferredMachineKey: service.focusedMachineKey, preferredProjectId: projectId
+        sessionId: chatId, preferredMachineKey: service.workspaceMachineKey, preferredProjectId: projectId
       )?.projectId
     }
     XCTAssertEqual(project(of: "lead", in: "clone"), "clone")
@@ -1212,7 +1212,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testARestoredLaneOfTheCloneStaysThereBeforeTheRosterArrives() throws {
     let (service, _, _) = try serviceWithTwoClones(rosterArrives: false)
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
     let scope = service.screenScope
     let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone")
     AppRestorationStore.shared.setRoute(LanesTabRoute(laneId: laneId), for: .lanes, scope: scope)

@@ -45,7 +45,7 @@ struct ADEApp: App {
   // publish (a live machine publishes several times a second), which also
   // rebuilt any open menu under it. The screens observe what they read.
   @State private var syncService = AppServices.sync
-  /// Roster connections to every paired machine other than the focused one.
+  /// Roster connections to every paired machine other than the workspace owner.
   @State private var machineFleet = AppServices.fleet
   /// App-level dictation singleton. Owning the single `SpeechDictationService`
   /// here (rather than per-composer) lets recording survive navigation and
@@ -393,12 +393,12 @@ private final class ADESyncIntentBridge: ADEIntentCommandBridge {
       return
     }
     // An account push names the machine that asked. Approve or deny THAT
-    // machine's request, never whichever host happens to be focused: connect to
+    // machine's request, never the last open project: connect to
     // it first, and send nothing if it cannot be reached.
     let targetMachineKey = (payload["accountMachineKey"] as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
     if let machineKey = targetMachineKey, !machineKey.isEmpty {
-      // A machine that cannot be verified is never assumed to be the focused
+      // A machine that cannot be verified is never assumed to be the current
       // one: sending there could approve another machine's request.
       var reached = await Self.accountMachinesReady()
       if reached, !sync.accountMachineIsCurrent(machineKey) {

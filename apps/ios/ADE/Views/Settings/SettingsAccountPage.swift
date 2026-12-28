@@ -42,8 +42,8 @@ struct SettingsAccountPage: View {
   /// The latest referral read: an older read that answers late can't undo a newer one.
   @State private var referralRead = 0
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
-  @State private var connectionRoutes: SettingsConnectionRoutes? = SettingsAccountMemory.routes(SyncService.shared?.focusedMachineKey)
-  @State private var routesMachineKey: String? = SyncService.shared?.focusedMachineKey
+  @State private var connectionRoutes: SettingsConnectionRoutes? = SettingsAccountMemory.routes(SyncService.shared?.workspaceMachineKey)
+  @State private var routesMachineKey: String? = SyncService.shared?.workspaceMachineKey
   @State private var refreshingRoutes = false
   @State private var routesError: String?
 
@@ -114,8 +114,8 @@ struct SettingsAccountPage: View {
       guard outcome != nil else { return }
       Task { await readReferral() }
     }
-    .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
-      let machineKey = syncService.focusedMachineKey
+    .task(id: "\(syncService.connectionState == .connected):\(syncService.workspaceMachineKey ?? "-")") {
+      let machineKey = syncService.workspaceMachineKey
       if routesMachineKey != machineKey {
         connectionRoutes = SettingsAccountMemory.routes(machineKey)
         routesMachineKey = machineKey
@@ -129,7 +129,7 @@ struct SettingsAccountPage: View {
       }
       do {
         let fetched = try await syncService.fetchConnectionRoutes()
-        guard syncService.focusedMachineKey == machineKey else { return }
+        guard syncService.workspaceMachineKey == machineKey else { return }
         connectionRoutes = fetched
         routesError = nil
         SettingsAccountMemory.note(fetched, machineKey: machineKey)
@@ -289,18 +289,18 @@ struct SettingsAccountPage: View {
           }
           ADESettingsActionRow(title: refreshingRoutes ? "Refreshing…" : "Refresh routes", symbol: "arrow.clockwise") {
             guard !refreshingRoutes else { return }
-            let machineKey = syncService.focusedMachineKey
+            let machineKey = syncService.workspaceMachineKey
             refreshingRoutes = true
             routesError = nil
             Task {
               defer { refreshingRoutes = false }
               do {
                 let next = try await syncService.fetchConnectionRoutes(refresh: true)
-                guard syncService.focusedMachineKey == machineKey else { return }
+                guard syncService.workspaceMachineKey == machineKey else { return }
                 connectionRoutes = next
                 SettingsAccountMemory.note(next, machineKey: machineKey)
               } catch {
-                guard syncService.focusedMachineKey == machineKey else { return }
+                guard syncService.workspaceMachineKey == machineKey else { return }
                 settingsAccountLog.notice("connection_routes.refresh_failed error=\(error.localizedDescription, privacy: .public)")
                 routesError = SyncUserFacingError.message(for: error)
               }
@@ -517,7 +517,7 @@ struct SettingsAccountPage: View {
 
   // MARK: GitHub (the machine)
 
-  /// GitHub status is read from the primary machine's open project.
+  /// GitHub status is read from the workspace owner's open project.
   private var githubCheckKey: String {
     [
       account.phase == .signedIn ? "in" : "out",

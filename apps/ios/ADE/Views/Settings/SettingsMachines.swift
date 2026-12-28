@@ -1,18 +1,15 @@
 import SwiftUI
 
-// Settings > Machines, the desktop machine model. Connected machines (the
-// primary one and the ones the user connected) keep a live link and show as
-// cards (`SettingsMachineDashboard.swift`); the others stay listed with Connect
-// or Retry. Each machine opens its own page with its status, projects,
+// Settings > Machines, the desktop machine model. Connected machines keep a
+// live link (`SettingsMachineDashboard.swift`); the others stay listed with
+// Connect or Retry. Each machine opens its own page with its status, projects,
 // accounts, connection help and the two remove actions.
 
 // MARK: - Model
 
 struct SettingsMachine: Identifiable, Equatable {
   enum Link: Equatable {
-    /// The focused machine: full sync, serves the GitHub PR list and CTO.
-    case primary(live: Bool, connecting: Bool)
-    /// In the user's connected set, with its fleet state.
+    /// In the user's connected set, with its connection state.
     case connected(MachineFleet.MachineState, gaveUp: Bool)
     /// Listed, not connected.
     case available
@@ -77,22 +74,14 @@ struct SettingsMachine: Identifiable, Equatable {
   /// The Beta tag beside the title, unless the install line already says Beta.
   var showsBetaTag: Bool { runsBeta && install != AccountMachineInstallChannel.beta.displayName }
 
-  var isPrimary: Bool {
-    if case .primary = link { return true }
-    return false
-  }
-
   var isConnectedSet: Bool {
     if case .available = link { return false }
     return true
   }
 
   var isLive: Bool {
-    switch link {
-    case .primary(let live, _): return live
-    case .connected(let state, _): return state == .live
-    case .available: return false
-    }
+    if case .connected(.live, _) = link { return true }
+    return false
   }
 
   var isPaired: Bool { machineKey != nil }
@@ -107,10 +96,6 @@ struct SettingsMachine: Identifiable, Equatable {
     if isWaking && !isLive { return "Waking up · a cloud computer can take a minute" }
     if !isLive, let updating { return updating.statusLine }
     switch link {
-    case .primary(let live, let connecting):
-      if live { return detail ?? "Connected" }
-      if connecting { return "Connecting…" }
-      return isAsleep ? "Asleep" : "Not reachable right now"
     case .connected(let state, let gaveUp):
       switch state {
       case .live: return detail ?? "Connected"
@@ -133,7 +118,6 @@ struct SettingsMachine: Identifiable, Equatable {
     if isWaking && !isLive { return false }
     if !isLive && updating != nil { return false }
     switch link {
-    case .primary(let live, let connecting): return !live && !connecting && !isAsleep
     case .connected(let state, _):
       switch state {
       case .offline: return !isAsleep
@@ -162,27 +146,29 @@ func settingsMachines(
   fleet: MachineFleet,
   hidden: HiddenMachineStore
 ) -> [SettingsMachine] {
-  let focusedKey = syncService.focusedMachineKey
+  let projectSocketKey = syncService.workspaceMachineKey
   // As the screens show the link: dialing again on a return to the app is not
   // "Connecting…".
-  let primaryLive = syncService.presentedConnectionState == .connected
-  let primaryConnecting = syncService.presentedConnectionState == .connecting
-  let primaryDisconnectedByUser = syncService.primaryDisconnectedByUser
+  let projectSocketLive = syncService.presentedConnectionState == .connected
+  let projectSocketConnecting = syncService.presentedConnectionState == .connecting
+  let projectSocketDisconnectedByUser = syncService.workspaceDisconnectedByUser
   var seen = Set<String>()
   var result: [SettingsMachine] = []
 
   func pairedKey(identity: String?) -> String? {
     guard let identity = nonEmptyTrimmed(identity) else { return nil }
     let key = HiddenMachineStore.fleetKey(deviceId: identity)
-    if key == focusedKey || fleet.machine(for: key) != nil { return key }
+    if key == projectSocketKey || fleet.machine(for: key) != nil { return key }
     return nil
   }
 
   func link(for key: String?) -> SettingsMachine.Link {
     guard let key else { return .available }
-    if key == focusedKey {
-      if primaryDisconnectedByUser { return .available }
-      return .primary(live: primaryLive, connecting: primaryConnecting)
+    if key == projectSocketKey {
+      if projectSocketDisconnectedByUser { return .available }
+      if projectSocketLive { return .connected(.live, gaveUp: false) }
+      if projectSocketConnecting { return .connected(.connecting, gaveUp: false) }
+      return .connected(.offline(message: syncService.lastError), gaveUp: true)
     }
     if let machine = fleet.machine(for: key), machine.isWanted {
       return .connected(machine.state, gaveUp: machine.gaveUp)
@@ -192,7 +178,7 @@ func settingsMachines(
 
   func projects(for key: String?) -> [RemoteRosterProject] {
     guard let key else { return [] }
-    if key == focusedKey { return syncService.rosterProjects }
+    if key == projectSocketKey { return syncService.rosterProjects }
     return fleet.machine(for: key)?.projects ?? []
   }
 
@@ -202,7 +188,7 @@ func settingsMachines(
   /// it advertises on this network. Never another machine's.
   func appVersion(for key: String?, identity: String?) -> String? {
     if let key {
-      if key != focusedKey, let version = fleet.machine(for: key)?.appVersion { return version }
+      if key != projectSocketKey, let version = fleet.machine(for: key)?.appVersion { return version }
       if let version = syncService.hostAppVersionByMachineKey[key] { return version }
     }
     guard let identity = identity?.lowercased() else { return nil }
@@ -213,7 +199,7 @@ func settingsMachines(
   /// What the machine's connection's last hello said about its last update.
   func updateFacts(for key: String?) -> HostUpdateFacts? {
     guard let key else { return nil }
-    if key != focusedKey, let facts = fleet.machine(for: key)?.updateFacts { return facts }
+    if key != projectSocketKey, let facts = fleet.machine(for: key)?.updateFacts { return facts }
     return syncService.hostUpdateFactsByMachineKey[key]
   }
 
@@ -228,9 +214,14 @@ func settingsMachines(
           !settingsMachineIsCloud(machine, syncService: syncService)
     else { continue }
     let key = pairedKey(identity: identity)
+    let rowLink = link(for: key)
+    let isLive: Bool = {
+      if case .connected(.live, _) = rowLink { return true }
+      return false
+    }()
     let lastSeen = machineLastSeenDate(epochMilliseconds: machine.lastSeenAt)
     let isAsleep = syncMachinePresence(
-      connected: key == focusedKey && primaryLive,
+      connected: isLive,
       online: machine.online,
       sleepState: machine.sleepState,
       sleepStateAt: machineLastSeenDate(epochMilliseconds: machine.sleepStateAt),
@@ -241,7 +232,7 @@ func settingsMachines(
       : nil
     // A connected machine names the route its link took, not the routes the
     // directory advertises (a relay link used to read "Local network").
-    let route = key == focusedKey
+    let route = key == projectSocketKey
       ? syncService.lastConnectedRouteKind?.label ?? machine.routeLabel
       : key.flatMap { fleet.machine(for: $0)?.routeKind?.label } ?? machine.routeLabel
     let detail = [route, power].compactMap { $0 }.joined(separator: " · ")
@@ -251,7 +242,7 @@ func settingsMachines(
       symbol: machineDeviceSymbol(deviceType: machine.deviceType, platform: machine.platform),
       machineKey: key,
       account: machine,
-      link: link(for: key),
+      link: rowLink,
       online: machine.online,
       isAsleep: isAsleep,
       lastSeenAt: lastSeen,
@@ -283,7 +274,9 @@ func settingsMachines(
       isAsleep: false,
       lastSeenAt: machineLastSeenDate(iso8601: host.lastResolvedAt),
       hiddenIdentity: identity ?? "name:\(host.hostName)",
-      detail: key == focusedKey ? syncService.lastConnectedRouteKind?.label : nil,
+      detail: key == projectSocketKey
+        ? syncService.lastConnectedRouteKind?.label
+        : key.flatMap { fleet.machine(for: $0)?.routeKind?.label },
       projects: projects(for: key),
       appVersion: appVersion(for: key, identity: identity),
       updateFacts: updateFacts(for: key)
@@ -299,8 +292,8 @@ func settingsMachines(
         ?? nonEmptyTrimmed(machine.account?.deviceId).map(HiddenMachineStore.fleetKey(deviceId:))
       var copy = machine
       if !machine.isLive {
-        let manuallyDisconnected = key == focusedKey
-          ? primaryDisconnectedByUser
+        let manuallyDisconnected = key == projectSocketKey
+          ? projectSocketDisconnectedByUser
           : key.flatMap { fleet.machine(for: $0)?.isDisconnectedByUser } ?? false
         copy.updating = syncMachineUpdatingVerdict(
           machineKey: key,
@@ -323,7 +316,7 @@ func settingsMachines(
 /// (desktop `OLDER_MACHINE_AFTER_MS`).
 let settingsMachineOlderAfter: TimeInterval = 7 * 24 * 60 * 60
 
-/// Connections first (live first, primary first within a state), then available the way
+/// Connections first (live first, then by name), then available the way
 /// desktop orders it: online first, then most recently seen (never seen last),
 /// then by name. A computer not seen for `settingsMachineOlderAfter` goes to
 /// `older`, folded under one line, unless `needsAttention` keeps it in view (a
@@ -341,7 +334,6 @@ func settingsMachineSections(
   }
   let connected = machines.filter(\.isConnectedSet).sorted { lhs, rhs in
     if lhs.isLive != rhs.isLive { return lhs.isLive }
-    if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary }
     return byVisibleName(lhs, rhs)
   }
   let notConnected = machines.filter { !$0.isConnectedSet }.sorted { lhs, rhs in
@@ -388,7 +380,7 @@ final class SettingsMachineController: ObservableObject {
   /// Rows with an action in flight. Per row: one machine connecting never
   /// locks the others.
   @Published var busyMachineIds: Set<String> = []
-  /// Rows pairing next to the primary right now; each counts toward the limit.
+  /// Rows pairing right now; each counts toward the limit.
   private var pairingAlongsideIds: Set<String> = []
   @Published var toast: ADEToastMessage?
   @Published var errors: [String: SettingsMachineError] = [:]
@@ -413,7 +405,7 @@ final class SettingsMachineController: ObservableObject {
     if next != errors { errors = next }
   }
 
-  /// Connected machines right now: the primary plus the fleet's live set.
+  /// Connected machines that are live right now.
   func liveCount(_ machines: [SettingsMachine]) -> Int {
     machines.filter(\.isLive).count
   }
@@ -421,14 +413,19 @@ final class SettingsMachineController: ObservableObject {
   func connect(_ machine: SettingsMachine) {
     guard let syncService, let fleet, !busyMachineIds.contains(machine.id), !machine.isConnectedSet else { return }
     errors[machine.id] = nil
-    // With no primary attached the machine becomes primary (see
-    // `performConnect`), so it does not count against the limit.
+    let reattachesProjectSocket = machine.machineKey != nil && machine.machineKey == syncService.workspaceMachineKey
     // A pairing still in flight takes a slot too: two pairings started back to
     // back must not both slip under the limit and silently push a machine out.
-    if syncService.primaryIsAttached, fleet.isAtLiveLimit(pending: pairingAlongsideIds.count) {
+    let atLimit = reattachesProjectSocket
+      ? fleet.connectedMachinesLeastRecentFirst.count + pairingAlongsideIds.count >= MachineFleet.liveMachineLimit
+      : fleet.isAtLiveLimit(pending: pairingAlongsideIds.count)
+    if atLimit {
       var candidates = fleet.connectedMachinesLeastRecentFirst.map { (key: $0.machineKey, name: $0.name) }
-      if machine.machineKey != nil, let primary = syncService.focusedMachineKey {
-        candidates.append((key: primary, name: syncService.focusedMachineDisplayName))
+      if let currentSocketKey = syncService.workspaceMachineKey,
+         !syncService.workspaceDisconnectedByUser,
+         currentSocketKey != machine.machineKey,
+         !candidates.contains(where: { $0.key == currentSocketKey }) {
+        candidates.append((key: currentSocketKey, name: syncService.workspaceMachineDisplayName))
       }
       guard !candidates.isEmpty else {
         // Only pairings still in flight fill the limit: nothing to disconnect yet.
@@ -445,25 +442,11 @@ final class SettingsMachineController: ObservableObject {
   func resolveLimit(disconnecting key: String, then target: SettingsMachine) {
     guard let syncService, let fleet else { return }
     limitPrompt = nil
-    if key == syncService.focusedMachineKey {
-      // The new machine takes the primary's place; the old primary leaves the
-      // connected set.
-      guard let targetKey = target.machineKey else {
-        performConnect(target)
-        return
-      }
-      run(target, success: "\(target.name) connected") {
-        fleet.markConnected(machineKey: targetKey)
-        guard await syncService.switchFocus(toMachineKey: targetKey) else {
-          fleet.stopKeepingLive(machineKey: targetKey)
-          return false
-        }
-        fleet.stopKeepingLive(machineKey: key)
-        return true
-      }
-      return
+    if key == syncService.workspaceMachineKey {
+      syncService.disconnectForUserConnectionChange()
+    } else {
+      fleet.stopKeepingLive(machineKey: key)
     }
-    fleet.stopKeepingLive(machineKey: key)
     performConnect(target)
   }
 
@@ -473,24 +456,16 @@ final class SettingsMachineController: ObservableObject {
     // while it starts (the row reads "Waking up"), paired or not.
     if let key = machine.machineKey ?? nonEmptyTrimmed(machine.account?.deviceId).map(HiddenMachineStore.fleetKey(deviceId:)),
        syncService.cloudMachineFleetKeys.contains(key) {
-      if syncService.primaryIsAttached {
-        run(machine, success: "\(machine.spokenName) connected") {
-          await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton, timeout: .seconds(15))
-        }
-      } else {
-        run(machine, success: "\(machine.spokenName) connected") {
-          await cloudNotePersonStart(fleetKey: key, sync: syncService)
-          return await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userButton)
-        }
-      }
+      connectCloudComputer(machine, key: key, syncService: syncService)
       return
     }
     if let key = machine.machineKey {
-      // No primary attached (none yet, or the user disconnected it): this
-      // machine becomes primary instead of a fleet machine beside nothing.
-      if !syncService.primaryIsAttached {
+      if key == syncService.workspaceMachineKey {
+        // Reattaching the current project socket (the fleet never dials it).
+        fleet.markConnected(machineKey: key)
         run(machine, success: "\(machine.spokenName) connected") {
-          await syncService.switchFocus(toMachineKey: key)
+          await syncService.reconnectForUserConnectionChange()
+          return syncService.connectionState == .connected
         }
       } else {
         fleet.keepLive(machineKey: key)
@@ -498,25 +473,17 @@ final class SettingsMachineController: ObservableObject {
       }
       return
     }
-    // Never paired on this phone: pair through the account.
+    // Never paired on this phone: pair through the account alongside existing
+    // connections so other live links stay untouched.
     guard let accountMachine = machine.account else { return }
     guard let authorization = AccountService.shared.currentPairingAuthorization else {
       errors[machine.id] = .connect("Your account session ended. Sign in again, then connect.")
       return
     }
-    guard syncService.primaryIsAttached else {
-      // No primary to keep: this machine becomes the primary.
-      run(machine, success: "\(machine.spokenName) connected") {
-        await syncService.pairAccountMachineKeepingPrevious(accountMachine, authorization: authorization)
-      }
-      return
-    }
-    // A primary is up: pair next to it, like desktop. The primary's connection
-    // is never touched, and the toast waits for the new machine's link.
     var live = false
     pairingAlongsideIds.insert(machine.id)
     run(machine, successToast: { live ? "\(machine.spokenName) connected" : "\(machine.spokenName) paired · connecting…" }) {
-      let result = await syncService.pairAccountMachineAlongsidePrimary(accountMachine, authorization: authorization)
+      let result = await syncService.pairAccountMachineAlongside(accountMachine, authorization: authorization)
       // Paired (into the connected set) or failed: no longer pending either way,
       // so it is never counted twice while its link comes up.
       self.pairingAlongsideIds.remove(machine.id)
@@ -525,9 +492,40 @@ final class SettingsMachineController: ObservableObject {
         self.errors[machine.id] = .connect(failure.message)
         return false
       case .success(let key):
-        live = await fleet.connect(machineKey: key, timeout: .seconds(15))
+        if key == syncService.workspaceMachineKey {
+          fleet.markConnected(machineKey: key)
+          await syncService.reconnectForUserConnectionChange()
+          live = syncService.connectionState == .connected
+        } else {
+          live = await fleet.connect(machineKey: key, timeout: .seconds(15))
+        }
         return true
       }
+    }
+  }
+
+  private func connectCloudComputer(_ machine: SettingsMachine, key: String, syncService: SyncService) {
+    syncService.clearCloudWakeFailure(fleetKey: key)
+    run(machine, success: "\(machine.spokenName) connected") {
+      let ok: Bool
+      if key == syncService.workspaceMachineKey {
+        self.fleet?.markConnected(machineKey: key)
+        if await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton) {
+          return true
+        }
+        // A wake that failed says why. A reconnect after it would only try
+        // the old routes and replace that reason with a vaguer one.
+        if syncService.cloudWakeFailure(fleetKey: key) == nil {
+          await syncService.reconnectForUserConnectionChange()
+        }
+        ok = syncService.connectionState == .connected
+      } else {
+        ok = await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton, timeout: .seconds(15))
+      }
+      if !ok, let failure = syncService.cloudWakeFailure(fleetKey: key) {
+        self.errors[machine.id] = .connect(failure)
+      }
+      return ok
     }
   }
 
@@ -536,58 +534,27 @@ final class SettingsMachineController: ObservableObject {
     // A failed wake or connect belongs to the attempt the user just stopped.
     syncService.clearCloudWakeFailure(fleetKey: key)
     errors[machine.id] = nil
-    switch machine.link {
-    case .primary:
-      // The most recently connected live machine becomes primary.
-      if let next = fleet.connectedMachinesLeastRecentFirst.last(where: { $0.state == .live }) {
-        run(machine, success: "\(machine.spokenName) disconnected") {
-          guard await syncService.switchFocus(toMachineKey: next.machineKey) else { return false }
-          // The old primary is now a fleet machine: out of the connected set.
-          fleet.stopKeepingLive(machineKey: key)
-          return true
-        }
-      } else {
-        syncService.disconnectForUserConnectionChange()
-        ADEHaptics.light()
-      }
-    case .connected:
+    guard machine.isConnectedSet else { return }
+    if key == syncService.workspaceMachineKey {
+      syncService.disconnectForUserConnectionChange()
+    } else {
       fleet.stopKeepingLive(machineKey: key)
-      ADEHaptics.light()
-    case .available:
-      break
     }
+    ADEHaptics.light()
   }
 
   func retry(_ machine: SettingsMachine) {
-    guard let syncService, let fleet else { return }
+    guard let syncService, let fleet, let key = machine.machineKey else { return }
     errors[machine.id] = nil
     // An ADE Cloud computer that does not answer may be asleep: Retry wakes
     // it and waits while it starts (the row reads "Waking up").
-    if let key = machine.machineKey, syncService.cloudMachineFleetKeys.contains(key) {
-      syncService.clearCloudWakeFailure(fleetKey: key)
-      run(machine, success: "\(machine.spokenName) connected") {
-        let ok: Bool
-        if machine.isPrimary {
-          if await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton) { return true }
-          // A wake that failed says why. A reconnect after it would only try
-          // the old routes and replace that reason with a vaguer one.
-          if syncService.cloudWakeFailure(fleetKey: key) == nil {
-            await syncService.reconnectForUserConnectionChange()
-          }
-          ok = syncService.connectionState == .connected
-        } else {
-          ok = await syncService.wakeCloudComputer(fleetKey: key, reason: .userButton, timeout: .seconds(15))
-        }
-        if !ok, let failure = syncService.cloudWakeFailure(fleetKey: key) {
-          self.errors[machine.id] = .connect(failure)
-        }
-        return ok
-      }
+    if syncService.cloudMachineFleetKeys.contains(key) {
+      connectCloudComputer(machine, key: key, syncService: syncService)
       return
     }
-    if machine.isPrimary {
+    if key == syncService.workspaceMachineKey {
       Task { await syncService.reconnectForUserConnectionChange() }
-    } else if let key = machine.machineKey {
+    } else {
       fleet.retry(machineKey: key)
     }
   }

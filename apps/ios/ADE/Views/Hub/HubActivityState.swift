@@ -54,7 +54,7 @@ func hubChatBoardState(
   if chat.awaitingInput == true || chat.status == .awaiting {
     return HubChatBoardState(column: .needsYou, failed: false, waitingReason: nil)
   }
-  if isSessionSnoozed(chat.snoozeState) {
+  if chat.lead == nil, chat.snoozedUntil != nil, isSessionSnoozed(chat.snoozeState, now: now) {
     return HubChatBoardState(column: .waiting, failed: false, waitingReason: .snoozed)
   }
   switch chat.status {
@@ -62,7 +62,7 @@ func hubChatBoardState(
     // A live turn is Working even while its lane's PR is in CI or review —
     // the desktop Work board's rule.
     return HubChatBoardState(column: .working, failed: false, waitingReason: nil)
-  case .idle where workScheduledWakeIsPending(chat.nextWakeAt, now: now):
+  case .idle where chat.nextWakeAt != nil && workScheduledWakeIsPending(chat.nextWakeAt, now: now):
     return HubChatBoardState(column: .waiting, failed: false, waitingReason: .scheduled)
   case .idle, .ended, .awaiting, .failed:
     return HubChatBoardState(column: .done, failed: false, waitingReason: nil)
@@ -297,9 +297,13 @@ func hubProjectPresentation(
 
 /// Top-level rows in one column, for the project's sentence summary.
 func hubLaneColumnCount(_ lanes: [HubLanePresentation], _ column: ActivityBoardColumn) -> Int {
-  lanes.reduce(0) { partial, lane in
-    partial + lane.rows.filter { $0.boardState.column == column }.count
+  var count = 0
+  for lane in lanes {
+    for row in lane.rows where row.boardState.column == column {
+      count += 1
+    }
   }
+  return count
 }
 
 func hubChatRow(

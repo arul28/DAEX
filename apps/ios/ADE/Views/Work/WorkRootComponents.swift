@@ -665,7 +665,7 @@ struct WorkSessionLaneMenuActions {
   var colorAvailable: Bool = false
   var manageAvailable: Bool = false
   /// Per-lane capability overrides so DAEX Cloud and fleet lanes resolve
-  /// against their own live machine rather than the focused machine.
+  /// against their own live machine rather than the workspace owner.
   var isColorAvailable: ((LaneSummary) -> Bool)? = nil
   var isManageAvailable: ((LaneSummary) -> Bool)? = nil
   /// Per lane: it lives on an ADE Cloud computer that is asleep. Such a lane
@@ -1210,7 +1210,8 @@ struct WorkSessionListRow: View {
       if isSelecting {
         // A blocked row can only leave the selection.
         if computer.blockedLine == nil || isChecked { onToggleSelect(session) }
-      } else if computer.blockedLine == nil {
+      } else if computer.blockedLine == nil || (computer.isAway && isWorkChatToolType(session.toolType)) {
+        // Reading the saved chat is safe while commands and menus wait for the owner.
         onOpen(session)
       }
     } label: {

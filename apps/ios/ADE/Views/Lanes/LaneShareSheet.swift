@@ -93,8 +93,8 @@ struct LaneShareSheet: View {
         }
       }
     }
-    // The focused computer or the open project changed under a sheet of the
-    // focused computer's lane: close it rather than act on the new focus.
+    // The workspace owner or the open project changed under a sheet of the
+    // workspace owner's lane: close it rather than act on the new focus.
     .onChange(of: syncService.laneShareFocusScope) { _, _ in
       if !syncService.laneShareTargetIsCurrent(model.target) { close() }
     }

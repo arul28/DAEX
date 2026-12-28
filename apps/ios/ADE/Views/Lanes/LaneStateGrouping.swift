@@ -223,7 +223,7 @@ func currentBranchPullRequests(
   }
 }
 
-/// Lay the lanes out for the Lanes tab. `pullRequests` is the focused
+/// Lay the lanes out for the Lanes tab. `pullRequests` is the open
 /// machine's PR list; remote machines' rows have no PR tags, so they classify
 /// on runtime, git and time alone — the same inputs their row already shows.
 func buildLaneStateGrouping(

@@ -446,14 +446,22 @@ Build outputs (`apps/desktop/tsup.config.ts`): `main/main.cjs`,
 
 ### 2.3 iOS client (`apps/ios/`)
 
-Native SwiftUI controller; the phone never runs agents. With no computer awake
-it reads the account (DAEX Cloud lanes, saved chats and session copies, the Git
-summary, the CTO copy, Linear) through `CloudServerClient.swift`. For GitHub
-projects it can read files directly from GitHub. With a connected machine it pairs over WebSocket and reads a local
-SQLite database that mirrors the project's `ade.db`.
+Native SwiftUI controller; the phone never runs agents. Under one signed-in
+account, every computer is treated equally with machine- and project-scoped
+routes. With no computer awake it reads the account (DAEX Cloud lanes, saved
+chats and session copies, the Git summary, the CTO copy, Linear) through
+`CloudServerClient.swift`, and for GitHub projects it can read files and PRs
+directly from GitHub. With connected computers it pairs over WebSocket, streams
+live rosters, chats and terminals across machines with shared link capabilities,
+renders local-first from on-disk caches (including per-owner lane details in
+`machine_lane_details` and conditional read caches), and negotiates opt-in
+`mobileCacheV1` `invalidation_batch` hints with current project hosts (no
+changeset replay).
 
-- CRDT: a pure-SQL CRR emulation (trigger-based change tracking), because iOS
-  blocks loadable extensions. Changesets are wire-compatible with cr-sqlite.
+- Legacy compatibility: for older hosts that omit `features.mobileCacheV1`,
+  `Database.swift` retains a pure-SQL CRR emulation (trigger-based change
+  tracking, wire-compatible with cr-sqlite) because iOS blocks loadable
+  extensions.
 - Core services: `Database.swift`, `SyncService.swift`, `KeychainService.swift`,
   `DpopKeyService.swift` (Secure Enclave pairing proof),
   `PushNotificationService.swift`, `LiveActivityService.swift`,

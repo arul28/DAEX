@@ -96,7 +96,7 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
     guard target.isStillThere(sync) else { return .failed(linearOtherProjectOpened) }
 
     do {
-      // A chat's computer can be another one than the focused one, whose link
+      // A chat's computer can be another one than the workspace owner, whose link
       // the wait looks at.
       let status = try await retryTransientSignInTransport(host: chatSessionId == nil ? sync : nil) {
         try await sync.completeLinearMobileOAuth(

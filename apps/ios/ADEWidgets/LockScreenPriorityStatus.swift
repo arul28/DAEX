@@ -154,7 +154,7 @@ struct LockScreenPriorityStatus {
         // stranger's chat id on the wrong computer and reported "Connected".
         // Nil on legacy snapshots written before the machine fields existed;
         // the navigation guard resolves those by owner instead.
-        // Pull requests belong to the focused computer. An agent can belong to
+        // Pull requests belong to the open checkout. An agent can belong to
         // another listed computer, so its link names the agent's own computer.
         let owner = snapshot.machineId
         let running = snapshot.runningAgents.sorted { $0.lastActivityAt > $1.lastActivityAt }

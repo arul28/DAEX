@@ -349,7 +349,7 @@ final class MachineCanaryWaiter {
   }
 }
 
-/// The phone's live view of its machines for the canary wait: the focused
+/// The phone's live view of its machines for the canary wait: the workspace
 /// machine's main link, else the machine's roster connection. Holds both weakly.
 @MainActor
 struct MachineCanaryLiveState {
@@ -358,7 +358,7 @@ struct MachineCanaryLiveState {
 
   func view(for key: String) -> MachineCanaryView? {
     guard let syncService else { return nil }
-    if key == syncService.focusedMachineKey {
+    if key == syncService.workspaceMachineKey {
       return MachineCanaryView(
         live: syncService.connectionState == .connected,
         version: syncService.hostAppVersionByMachineKey[key],

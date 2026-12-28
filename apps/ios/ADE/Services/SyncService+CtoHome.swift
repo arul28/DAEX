@@ -5,7 +5,7 @@ import Foundation
 // `ctoHomeMachine.ts`). The phone sends every CTO call there. There is no
 // default: until the account has a home record the person picks one, and when
 // the home is another machine that is not live, CTO calls fail closed:
-// answering from the primary machine's CTO would split the one CTO in two.
+// answering from the workspace owner's CTO would split the one CTO in two.
 
 /// Why a CTO home cannot be shared, in the words every CTO surface shows.
 let ctoHomeNeedsGitOriginMessage = "This project has no git origin, so its CTO home can't be shared."
@@ -42,7 +42,7 @@ func ctoHomeOfflineCopy(sync: SyncService) -> CtoHomeOfflineCopy {
     )
   }
   guard sync.ctoHomeIsCloudComputer else {
-    let name = nonEmptyTrimmed(sync.ctoHomeMachineName) ?? sync.focusedMachineDisplayName
+    let name = nonEmptyTrimmed(sync.ctoHomeMachineName) ?? sync.workspaceMachineDisplayName
     return CtoHomeOfflineCopy(
       line: "\(name) is offline",
       message: "Pick another home to keep going; its notes and recent chat come along."
@@ -55,7 +55,7 @@ func ctoHomeOfflineCopy(sync: SyncService) -> CtoHomeOfflineCopy {
 }
 
 extension SyncService {
-  /// Git origin of the focused project, the key of its account repo settings.
+  /// Git origin of the open project, the key of its account repo settings.
   var activeProjectGitOriginUrl: String? {
     guard let activeProject else { return nil }
     if let origin = nonEmptyTrimmed(rosterProject(for: activeProject)?.repoOriginUrl) { return origin }
@@ -67,7 +67,7 @@ extension SyncService {
   /// Whether the account answered for this project and names no home: there is
   /// no default, so the CTO screen asks the person to pick one. False whenever
   /// the answer is unknown (an older brain, or not read yet), which keeps the
-  /// primary machine as before.
+  /// workspace owner as before.
   var ctoHomeNeedsChoice: Bool { ctoHomeProjectId == activeProjectId && !ctoHomeChosen }
 
   /// Whether the home is an ADE Cloud computer: it sleeps when idle instead of
@@ -78,18 +78,18 @@ extension SyncService {
   /// back, so Reconnect signs it in again.
   var ctoHomeSignedOutComputer: CloudServerInstance? {
     let box = nonEmptyTrimmed(ctoHomeCloudInstanceId).flatMap { id in cloudServerInstances.first { $0.id == id } }
-      ?? cloudServerInstance(fleetKey: ctoHomeMachineKey ?? focusedMachineKey)
+      ?? cloudServerInstance(fleetKey: ctoHomeMachineKey ?? workspaceMachineKey)
     return box?.signedOut == true ? box : nil
   }
 
-  /// Whether the CTO's home cannot be reached right now. The primary machine's
+  /// Whether the CTO's home cannot be reached right now. The workspace owner's
   /// home is offline when its own socket is; any other when its roster link is
   /// not live. A machine still dialing is not offline: the screen waits.
   /// Only for drawing: a link that dials again on a return to the app counts
   /// as there, so the thread is not swapped for the asleep card and back.
   var ctoHomeIsOffline: Bool {
     guard !ctoHomeNeedsChoice else { return false }
-    guard let key = ctoHomeMachineKey, key != focusedMachineKey else {
+    guard let key = ctoHomeMachineKey, key != workspaceMachineKey else {
       return presentedConnectionState.isHostUnreachable || (connectionState != .connected && ctoHomeSignedOutComputer != nil)
     }
     if machineFleet?.connection(for: key)?.presentedLink.showsLive == true { return false }
@@ -106,20 +106,20 @@ extension SyncService {
 
   /// Whose CTO a screen shows: the project's, on its home machine. The
   /// `ScreenMemory` scope of what the CTO screens last drew.
-  var ctoMemoryScope: String { "\(ctoHomeMachineKey ?? focusedMachineKey ?? "none")|\(screenScope)" }
+  var ctoMemoryScope: String { "\(ctoHomeMachineKey ?? workspaceMachineKey ?? "none")|\(screenScope)" }
 
   /// Dials the CTO's home again: another machine's roster link, or this
   /// machine's own connection. For an ADE Cloud home the dial is the phone's
   /// wake, so this is what "Reconnect" does when the CTO is asleep.
   func reconnectCtoHome() async {
     if let box = ctoHomeSignedOutComputer {
-      let home = (ctoHomeProjectId, ctoHomeMachineKey, focusedMachineKey)
+      let home = (ctoHomeProjectId, ctoHomeMachineKey, workspaceMachineKey)
       // It takes minutes: a home, project or machine picked meanwhile is not the one to dial.
-      guard await signInCloudComputerAgain(box, sync: self), home == (ctoHomeProjectId, ctoHomeMachineKey, focusedMachineKey) else { return }
+      guard await signInCloudComputerAgain(box, sync: self), home == (ctoHomeProjectId, ctoHomeMachineKey, workspaceMachineKey) else { return }
     }
-    guard !ctoHomeNeedsChoice, let key = ctoHomeMachineKey, key != focusedMachineKey else {
-      if let focused = focusedMachineKey, isCloudFleetKey(focused) {
-        _ = await wakeCloudComputer(fleetKey: focused, reason: .userButton)
+    guard !ctoHomeNeedsChoice, let key = ctoHomeMachineKey, key != workspaceMachineKey else {
+      if let projectLink = workspaceMachineKey, isCloudFleetKey(projectLink) {
+        _ = await wakeCloudComputer(fleetKey: projectLink, reason: .userButton)
         return
       }
       await reconnectIfPossible(userInitiated: true)
@@ -133,7 +133,7 @@ extension SyncService {
   }
 
   /// Where CTO commands go: the home machine's checkout of this project when
-  /// the home is another machine, else the primary machine (nil target).
+  /// the home is another machine, else the workspace owner (nil target).
   /// Throws when no home has been chosen yet, or when the home is another
   /// machine the phone cannot reach now.
   /// Where the CTO's provider accounts live: the home machine's own
@@ -142,19 +142,19 @@ extension SyncService {
   func ctoProviderAccountsHost() -> ProviderAccountsHost? {
     guard ctoHomeProjectId == activeProjectId,
           let key = ctoHomeMachineKey,
-          key != focusedMachineKey
+          key != workspaceMachineKey
     else { return self }
     guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return nil }
     return connection
   }
 
   /// Whether the CTO's home machine runs `action`: that machine's commands when
-  /// the home is another machine, else the focused one's. Nil while the home
+  /// the home is another machine, else the workspace owner's. Nil while the home
   /// is not connected (unknown, not "no").
   func ctoHomeSupportsAction(_ action: String) -> Bool? {
     guard ctoHomeProjectId == activeProjectId,
           let key = ctoHomeMachineKey,
-          key != focusedMachineKey
+          key != workspaceMachineKey
     else { return supportsRemoteAction(action) }
     guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return nil }
     return connection.supportsAction(action)
@@ -168,7 +168,7 @@ extension SyncService {
     }
     guard ctoHomeProjectId == activeProjectId,
           let key = ctoHomeMachineKey,
-          key != focusedMachineKey
+          key != workspaceMachineKey
     else { return (nil, nil, nil) }
     guard machineFleet?.isLive(key) == true, let repo = remoteLaneRepo(machineKey: key) else {
       let name = ctoHomeMachineName ?? "its home machine"
@@ -180,7 +180,7 @@ extension SyncService {
   }
 
   /// Reads the project's CTO home machine from the account settings (through
-  /// the primary machine). An older brain leaves the CTO on the primary one.
+  /// the workspace owner). An older brain leaves the CTO on the workspace owner one.
   func refreshCtoHomeMachine() async {
     let projectId = activeProjectId
     guard supportsRemoteAction("cto.getHomeMachine"), let origin = activeProjectGitOriginUrl else {
@@ -195,7 +195,7 @@ extension SyncService {
     let record = result["value"] as? [String: Any]
     let key = (record?["deviceId"] as? String).flatMap(nonEmptyTrimmed).map(HiddenMachineStore.fleetKey(deviceId:))
     applyCtoHome(
-      key: key == focusedMachineKey ? nil : key,
+      key: key == workspaceMachineKey ? nil : key,
       name: (record?["name"] as? String).flatMap(nonEmptyTrimmed),
       projectId: projectId,
       chosen: record != nil,
@@ -203,7 +203,7 @@ extension SyncService {
     )
   }
 
-  /// Makes `machineKey` (nil = the primary machine) the project's CTO home
+  /// Makes `machineKey` (nil = the workspace owner) the project's CTO home
   /// for every device on the account. Answers the record the account stored,
   /// which the new home is handed when it adopts the CTO (`adoptCtoAccountCopy`).
   @discardableResult
@@ -228,7 +228,7 @@ extension SyncService {
     let stored = (raw as? [String: Any])?["value"] as? [String: Any]
     let cloudInstanceId = (stored?["cloudInstanceId"] as? String).flatMap(nonEmptyTrimmed)
     applyCtoHome(
-      key: machineKey == focusedMachineKey ? nil : machineKey,
+      key: machineKey == workspaceMachineKey ? nil : machineKey,
       name: (stored?["name"] as? String).flatMap(nonEmptyTrimmed) ?? name,
       projectId: activeProjectId,
       chosen: true,
@@ -239,8 +239,8 @@ extension SyncService {
 
   /// Has the machine that is now the home take the CTO from its account copy:
   /// its notes, identity, routines and last turns. `machineKey` names the new
-  /// home (nil = the primary machine), so the call goes to that machine's own
-  /// checkout of the project rather than the primary one. Answers what it
+  /// home (nil = the workspace owner), so the call goes to that machine's own
+  /// checkout of the project rather than the workspace owner one. Answers what it
   /// restored, or nil when it could not (an older brain without the action,
   /// a machine that is not live, or a refusal): the move still stands.
   func adoptCtoAccountCopy(
@@ -250,7 +250,7 @@ extension SyncService {
   ) async -> CtoAccountCopyAdoption? {
     var projectId: String?
     var rootPath: String?
-    if let machineKey, machineKey != focusedMachineKey {
+    if let machineKey, machineKey != workspaceMachineKey {
       guard machineFleet?.isLive(machineKey) == true, let repo = remoteLaneRepo(machineKey: machineKey) else {
         return nil
       }

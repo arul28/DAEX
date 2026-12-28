@@ -308,4 +308,102 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(failingController.phase, .failed)
     XCTAssertEqual(failingController.message, "That sign-in is no longer running.")
   }
+
+  func testSettingsMachinesEqualConnectionsNoAutoPromotion() throws {
+    let migratedKey = "ade.fleet.connectedSetMigrated.v2"
+    let previousMigrated = UserDefaults.standard.object(forKey: migratedKey)
+    UserDefaults.standard.set(true, forKey: migratedKey)
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: folder)
+    let service = SyncService(database: database)
+    service.clearSavedProfilesForTesting()
+    let fleet = MachineFleet()
+    fleet.attach(service)
+    fleet.forgetConnectionChoices(keeping: [])
+    defer {
+      fleet.forgetConnectionChoices(keeping: [])
+      service.clearSavedProfilesForTesting()
+      database.close()
+      try? FileManager.default.removeItem(at: folder)
+      if let previousMigrated {
+        UserDefaults.standard.set(previousMigrated, forKey: migratedKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: migratedKey)
+      }
+    }
+    let studio = HostConnectionProfile(
+      hostIdentity: "studio-id",
+      hostName: "Mac Studio",
+      port: 8787,
+      authKind: "paired",
+      pairedDeviceId: "phone",
+      lastRemoteDbVersion: 0,
+      lastHostDeviceId: "studio-id",
+      lastSuccessfulAddress: "192.168.1.113",
+      savedAddressCandidates: ["192.168.1.113"],
+      discoveredLanAddresses: ["192.168.1.113"],
+      tailscaleAddress: nil
+    )
+    let laptop = HostConnectionProfile(
+      hostIdentity: "laptop-id",
+      hostName: "Alpha Laptop",
+      port: 8788,
+      authKind: "paired",
+      pairedDeviceId: "phone",
+      lastRemoteDbVersion: 0,
+      lastHostDeviceId: "laptop-id",
+      lastSuccessfulAddress: "192.168.1.114",
+      savedAddressCandidates: ["192.168.1.114"],
+      discoveredLanAddresses: ["192.168.1.114"],
+      tailscaleAddress: nil
+    )
+    service.installSavedProfileForTesting(studio, token: "studio-secret", makeActive: true)
+    service.installSavedProfileForTesting(laptop, token: "laptop-secret", makeActive: false)
+    fleet.reconcile()
+
+    let controller = SettingsMachineController()
+    controller.bind(syncService: service, fleet: fleet)
+
+    // Connecting another saved computer while the project socket is detached uses
+    // fleet without switching or promoting focus.
+    service.disconnectForUserConnectionChange()
+    let rowsAfterDisconnect = settingsMachines(
+      syncService: service,
+      account: AccountService.shared,
+      fleet: fleet,
+      hidden: HiddenMachineStore.shared
+    )
+    let laptopRow = try XCTUnwrap(rowsAfterDisconnect.first { $0.machineKey == "machine:laptop-id" })
+    XCTAssertEqual(laptopRow.link, .available)
+    controller.connect(laptopRow)
+    XCTAssertTrue(fleet.isPinned("machine:laptop-id"), "Saved computer connects via fleet.")
+    XCTAssertEqual(service.workspaceMachineKey, "machine:studio-id", "Connecting a peer preserves the open checkout.")
+    XCTAssertFalse(service.connectionState == .connected || service.connectionState == .connecting)
+
+    // Equal connected ordering: live first, then by visible name.
+    let studioConnected = SettingsMachine(
+      id: "studio", name: "Mac Studio", symbol: "desktopcomputer", machineKey: "machine:studio-id",
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false,
+      lastSeenAt: nil, hiddenIdentity: "studio-id", detail: nil, projects: []
+    )
+    let alphaConnected = SettingsMachine(
+      id: "laptop", name: "Alpha Laptop", symbol: "laptopcomputer", machineKey: "machine:laptop-id",
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false,
+      lastSeenAt: nil, hiddenIdentity: "laptop-id", detail: nil, projects: []
+    )
+    let sections = settingsMachineSections([studioConnected, alphaConnected])
+    XCTAssertEqual(sections.connected.map(\.id), ["laptop", "studio"])
+
+    // Explicit disconnect of the current project socket never auto-promotes another machine.
+    controller.disconnect(studioConnected)
+    XCTAssertEqual(service.workspaceMachineKey, "machine:studio-id")
+    XCTAssertTrue(service.workspaceDisconnectedByUser)
+    XCTAssertTrue(fleet.isPinned("machine:laptop-id"), "Other connected computers stay connected.")
+
+    // Explicit disconnect of a fleet machine marks it disconnected by user.
+    controller.disconnect(alphaConnected)
+    XCTAssertTrue(fleet.isDisconnectedByUser("machine:laptop-id"))
+    XCTAssertFalse(fleet.isPinned("machine:laptop-id"))
+  }
 }

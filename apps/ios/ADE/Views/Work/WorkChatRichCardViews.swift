@@ -3878,20 +3878,21 @@ struct WorkChatInfoPillModel: Equatable {
   /// Proof artifacts filed in this chat.
   var proof: Int
 
-  init?(running: Int, proof: Int) {
-    guard running > 0 || proof > 0 else { return nil }
+  init?(running: Int, proof: Int, hasCitations: Bool = false) {
+    guard running > 0 || proof > 0 || hasCitations else { return nil }
     self.running = running
     self.proof = proof
   }
 
   var label: String {
-    running > 0 ? "\(running) running" : "\(proof) proof"
+    running > 0 ? "\(running) running" : (proof > 0 ? "\(proof) proof" : "Proof")
   }
 
   var accessibilityLabel: String {
     var parts: [String] = []
     if running > 0 { parts.append("\(running) agent\(running == 1 ? "" : "s") running") }
     if proof > 0 { parts.append("\(proof) proof filed") }
+    else if running == 0 { parts.append("Proof") }
     return "Chat info, " + parts.joined(separator: ", ")
   }
 }
@@ -4137,6 +4138,7 @@ struct WorkChatInfoDetailsSheet: View {
   /// The chat's proof, as desktop's drawer shows it between the agents and
   /// the sources: the latest few, and the way into all of it.
   var proof: [ComputerUseArtifactSummary] = []
+  private let showsProofSection: Bool
   var onShowProof: (() -> Void)? = nil
   /// Inside the Duo's tools pane: no navigation stack of its own (it would
   /// take over the chat's title and rail); the pane header names it.
@@ -4191,6 +4193,7 @@ struct WorkChatInfoDetailsSheet: View {
     onSetScheduledWorkPaused: (@MainActor (Bool) async -> Void)? = nil,
     onStopTask: (@MainActor (String) async -> Void)? = nil,
     proof: [ComputerUseArtifactSummary] = [],
+    hasProofCitations: Bool = false,
     onShowProof: (() -> Void)? = nil,
     embedded: Bool = false,
     accountFooter: AnyView? = nil,
@@ -4203,6 +4206,7 @@ struct WorkChatInfoDetailsSheet: View {
     self.onSetGoal = sections.contains(.info) ? onSetGoal : nil
     self.setGoalLockedReason = setGoalLockedReason
     self.proof = sections.contains(.agents) ? proof : []
+    self.showsProofSection = sections.contains(.agents) && (!proof.isEmpty || (hasProofCitations && onShowProof != nil))
     self.onShowProof = onShowProof
     self.embedded = embedded
     self.sections = sections
@@ -4271,7 +4275,7 @@ struct WorkChatInfoDetailsSheet: View {
   private var isEmpty: Bool {
     subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty
       && sourceRefs.isEmpty && omittedSourceRefCount == 0
-      && taskList == nil && proof.isEmpty
+      && taskList == nil && !showsProofSection
       && !(leadConfig != nil && sections.contains(.agents))
   }
 
@@ -4663,13 +4667,13 @@ struct WorkChatInfoDetailsSheet: View {
                 }
               }
             }
-            if !proof.isEmpty {
+            if showsProofSection {
               infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty) {
                 proofSection
               }
             }
             if !sourceRefs.isEmpty || omittedSourceRefCount > 0 {
-              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty && proof.isEmpty) {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty && !showsProofSection) {
                 VStack(alignment: .leading, spacing: 6) {
                   plainHeader(.sources, hint: "\(sourceRefs.count + omittedSourceRefCount)")
                   ForEach(Array(visibleSourceRefs), id: \.self) { source in
@@ -4719,7 +4723,7 @@ struct WorkChatInfoDetailsSheet: View {
   /// holds the rest.
   private var proofSection: some View {
     VStack(alignment: .leading, spacing: 6) {
-      plainHeader(.proof, hint: "\(proof.count)")
+      plainHeader(.proof, hint: proof.isEmpty ? "" : "\(proof.count)")
       let latest = proof.sorted { $0.createdAt > $1.createdAt }.prefix(3)
       ForEach(Array(latest), id: \.id) { artifact in
         let row = WorkProofRowModel(artifact: artifact)

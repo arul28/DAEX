@@ -1203,7 +1203,7 @@ extension SyncService {
       let fleetKey = HiddenMachineStore.fleetKey(deviceId: deviceId)
       let live = botFleetKeyIsLive(fleetKey)
       let account = AccountService.shared.machine(forFleetKey: fleetKey)
-      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == focusedMachineKey ? focusedMachineDisplayName : account?.displayName ?? name)
+      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == workspaceMachineKey ? workspaceMachineDisplayName : account?.displayName ?? name)
       return BotHomeView(
         kind: .machine,
         label: nonEmptyTrimmed(shownName) ?? name,
@@ -1230,7 +1230,7 @@ extension SyncService {
   /// As the screens show it: a call to a home that is dialed again after a
   /// return to the app waits for that dial.
   private func botFleetKeyIsLive(_ fleetKey: String) -> Bool {
-    if fleetKey == focusedMachineKey { return canAskForLiveRequests() }
+    if fleetKey == workspaceMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(fleetKey) == true
   }
 
@@ -1244,10 +1244,10 @@ extension SyncService {
   /// project does for its copies, so the fleet can dial it. Answers why it could not, or nil
   /// (paired, or there is nothing to pair).
   func pairBotHomeIfNew(fleetKey: String) async -> String? {
-    guard fleetKey != focusedMachineKey, machineFleet?.connection(for: fleetKey) == nil,
+    guard fleetKey != workspaceMachineKey, machineFleet?.connection(for: fleetKey) == nil,
           let machine = AccountService.shared.machine(forFleetKey: fleetKey), machine.online,
           let authorization = AccountService.shared.currentPairingAuthorization else { return nil }
-    switch await pairAccountMachineAlongsidePrimary(machine, authorization: authorization, keepConnected: false) {
+    switch await pairAccountMachineAlongside(machine, authorization: authorization, keepConnected: false) {
     case .success: return nil
     case .failure(let failure): return failure.message
     }
@@ -1280,7 +1280,7 @@ extension SyncService {
   /// Sends one `bots.call` to the scout's home and answers what it answered.
   ///
   /// - Its own computer, connected: runtime-scoped sync to that machine (the
-  ///   focused one, or another machine's live link). Not connected: "<name>
+  ///   workspace one, or another machine's live link). Not connected: "<name>
   ///   is offline", never a call somewhere else.
   /// - DAEX Cloud: a plain-text `chat.send` or `chat.steer` to a resting computer
   ///   goes to the account's queue (it wakes the computer); read-only/non-waking
@@ -1420,7 +1420,7 @@ extension SyncService {
   }
 
   private func sendBotsCallUnmapped(_ payload: [String: Any], fleetKey: String, timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool = true) async throws -> Any {
-    if fleetKey == focusedMachineKey {
+    if fleetKey == workspaceMachineKey {
       return try await sendCommand(
         action: "bots.call",
         args: payload,
@@ -1459,13 +1459,13 @@ extension SyncService {
     return fleetKey
   }
 
-  /// The live brains that serve `bots.call`: the focused machine first.
+  /// The live brains that serve `bots.call`: the workspace owner first.
   private func liveBotsBrains() -> [String] {
-    let focused = focusedMachineKey.flatMap { canAskForLiveRequests() && supportsRemoteAction("bots.call") ? $0 : nil }
+    let projectLink = workspaceMachineKey.flatMap { canAskForLiveRequests() && supportsRemoteAction("bots.call") ? $0 : nil }
     let others = (machineFleet?.liveMachineKeys ?? []).filter {
-      $0 != focused && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
+      $0 != projectLink && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
     }
-    return (focused.map { [$0] } ?? []) + others
+    return (projectLink.map { [$0] } ?? []) + others
   }
 
   /// A plain send for a resting cloud scout, through the account's queue.
@@ -1586,7 +1586,7 @@ extension SyncService {
   /// The open project's CTO scout id (`ctoBotIdFor(ctoBotScopeFor(...))`), or
   /// nil when neither an origin nor this machine's ids are known.
   var activeProjectCtoBotId: String? {
-    let deviceId = focusedMachineKey.flatMap { HiddenMachineStore.identity(fromFleetKey: $0) }
+    let deviceId = workspaceMachineKey.flatMap { HiddenMachineStore.identity(fromFleetKey: $0) }
     guard let scope = BotRegistry.ctoScope(origin: activeProjectGitOriginUrl, deviceId: deviceId, projectId: activeProjectId) else { return nil }
     return BotRegistry.ctoBotId(scope: scope)
   }
@@ -1627,14 +1627,14 @@ extension SyncService {
   func botHomeChoices(fleet: MachineFleet) -> [BotHomeChoice] {
     var choices: [BotHomeChoice] = []
     var seen = Set<String>()
-    if let focused = focusedMachineKey, !isCloudFleetKey(focused),
-       let deviceId = HiddenMachineStore.identity(fromFleetKey: focused)
+    if let projectLink = workspaceMachineKey, !isCloudFleetKey(projectLink),
+       let deviceId = HiddenMachineStore.identity(fromFleetKey: projectLink)
         ?? nonEmptyTrimmed(activeHostProfile?.hostIdentity ?? activeHostProfile?.lastHostDeviceId) {
       seen.insert(deviceId.lowercased())
       choices.append(BotHomeChoice(
         id: "machine:\(deviceId.lowercased())",
-        name: focusedMachineDisplayName,
-        symbol: machineSymbol(machineKey: focused, name: focusedMachineDisplayName),
+        name: workspaceMachineDisplayName,
+        symbol: machineSymbol(machineKey: projectLink, name: workspaceMachineDisplayName),
         live: canAskForLiveRequests(),
         isCloud: false,
         deviceId: deviceId
@@ -2664,18 +2664,18 @@ struct BotChatLink: Equatable, Hashable {
 }
 
 extension SyncService {
-  /// The live link to `machineKey` (the focused machine's, or another
+  /// The live link to `machineKey` (the workspace owner's, or another
   /// machine's roster link); nil while it is not live.
   func botChatLink(machineKey: String) -> BotChatLink? {
-    if machineKey == focusedMachineKey { return focusedBotChatLink }
+    if machineKey == workspaceMachineKey { return workspaceBotChatLink }
     return machineFleet?.connection(for: machineKey)?.botChatLink
   }
 
   /// Sends one chat envelope on `link`, only while that same socket is up.
   func sendBotChatEnvelope(_ type: String, payload: [String: Any], link: BotChatLink) -> Bool {
     guard botChatLink(machineKey: link.machineKey) == link else { return false }
-    if link.machineKey == focusedMachineKey {
-      return sendFocusedBotChatEnvelope(type: type, payload: payload)
+    if link.machineKey == workspaceMachineKey {
+      return sendWorkspaceBotChatEnvelope(type: type, payload: payload)
     }
     return machineFleet?.connection(for: link.machineKey)?.send(type: type, requestId: nil, payload: payload) ?? false
   }
@@ -3342,7 +3342,7 @@ extension SyncService {
   /// Whether the home serves `bots.screen*` (an older home does not; the
   /// Computer screen then lists the windows without Watch).
   func supportsBotScreen(machineKey: String) -> Bool {
-    if machineKey == focusedMachineKey {
+    if machineKey == workspaceMachineKey {
       return canAskForLiveRequests() && supportsRemoteAction("bots.screenSubscribe")
     }
     guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return false }
@@ -3362,7 +3362,7 @@ extension SyncService {
 
   /// Ends this viewer's stream. Best effort: a closed socket already ended it.
   func botScreenUnsubscribe(machineKey: String, subscriptionId: String) async {
-    guard machineKey == focusedMachineKey ? canSendLiveRequests() : machineFleet?.hasLink(machineKey) == true,
+    guard machineKey == workspaceMachineKey ? canSendLiveRequests() : machineFleet?.hasLink(machineKey) == true,
           supportsBotScreen(machineKey: machineKey) else { return }
     _ = try? await sendBotScreenCommand("bots.screenUnsubscribe", args: ["subscriptionId": subscriptionId], machineKey: machineKey)
   }
@@ -3378,11 +3378,11 @@ extension SyncService {
   /// Runtime-scoped (no project) on the home's own socket.
   // MARK: Make this a scout (`bots.adoptChat`)
 
-  /// Whether the plain chat's machine (`machineKey`, nil for the focused one)
+  /// Whether the plain chat's machine (`machineKey`, nil for the workspace owner)
   /// can make it a scout now: connected, and new enough to have the command.
   func supportsBotAdopt(machineKey: String?) -> Bool {
-    guard let key = machineKey ?? focusedMachineKey else { return false }
-    if key == focusedMachineKey {
+    guard let key = machineKey ?? workspaceMachineKey else { return false }
+    if key == workspaceMachineKey {
       return canAskForLiveRequests() && supportsRemoteAction("bots.adoptChat")
     }
     guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return false }
@@ -3392,8 +3392,8 @@ extension SyncService {
   /// Whether the chat's machine is connected at all (a connected one without
   /// the command needs an update).
   func botAdoptMachineLive(machineKey: String?) -> Bool {
-    guard let key = machineKey ?? focusedMachineKey else { return false }
-    if key == focusedMachineKey { return canAskForLiveRequests() }
+    guard let key = machineKey ?? workspaceMachineKey else { return false }
+    if key == workspaceMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(key) == true
   }
 
@@ -3407,14 +3407,14 @@ extension SyncService {
     sessionId: String, name: String, look: BotLook, machineKey: String?, at place: SyncPlace? = nil
   ) async throws -> (botId: String, sessionId: String) {
     if let place { _ = try commandTarget(ofSession: sessionId, at: place) }
-    guard let key = place?.machineKey ?? machineKey ?? focusedMachineKey else {
+    guard let key = place?.machineKey ?? machineKey ?? workspaceMachineKey else {
       throw BotRegistryRefusal(message: "That chat's computer isn't connected.")
     }
     let raw = try await sendCommand(
       action: "bots.adoptChat",
       args: ["sessionId": sessionId, "name": name, "look": look.record],
       disconnectOnTimeout: false,
-      // Named for the focused computer too: the chat's id alone could lead to another one.
+      // Named for the workspace owner too: the chat's id alone could lead to another one.
       targetProjectId: syncFleetMarkedProjectId(machineKey: key, projectId: ""),
       attemptedLiveFailurePolicy: .preserveForManualRetry,
       queueWhenOffline: false
@@ -3427,7 +3427,7 @@ extension SyncService {
   }
 
   private func sendBotScreenCommand(_ action: String, args: [String: Any], machineKey: String) async throws -> Any {
-    if machineKey == focusedMachineKey {
+    if machineKey == workspaceMachineKey {
       return try await sendCommand(
         action: action,
         args: args,
@@ -3569,7 +3569,7 @@ extension SyncService {
   /// machine's account directory key, the same on every client; nil while
   /// that key isn't known (such a chat can't be pinned or show a pin).
   func chatPinId(fleetKey: String?, sessionId: String) -> String? {
-    guard let fleetKey = fleetKey ?? focusedMachineKey else { return nil }
+    guard let fleetKey = fleetKey ?? workspaceMachineKey else { return nil }
     let accountKey = fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix)
       ? String(fleetKey.dropFirst(ADECloudMachine.savedFleetKeyPrefix.count))
       : AccountService.shared.accountMachineKey(forFleetKey: fleetKey)
