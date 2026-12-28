@@ -6,6 +6,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { recordLastFailure } from "../runtime/lastFailureStore";
 import { appFallbackReason } from "./appFallbackPolicy";
 import { computeLocalRuntimeBuildHash, LocalRuntimeConnectionPool } from "./localRuntimeConnectionPool";
 
@@ -22,6 +23,8 @@ type RepairPoolInternals = {
     parsed: null;
     timedOut: boolean;
   }>;
+  startAppFallback: () => Promise<unknown>;
+  startIsolatedRuntime: () => Promise<unknown>;
   dispose: () => void;
 };
 
@@ -43,7 +46,7 @@ describe("LocalRuntimeConnectionPool Windows repair diagnostics & bounded state"
     fs.rmSync(adeHome, { recursive: true, force: true });
   });
 
-  it("keeps callers on one repair when the disconnected fallback exits during install", async () => {
+  function isolatedEndpoint() {
     for (const key of ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) vi.stubEnv(key, adeHome);
     for (const key of [
       "ADE_RUNTIME_SOCKET_PATH", "DAEX_RUNTIME_SOCKET_PATH", "ADE_RUNTIME_SERVICE_NAME",
@@ -56,6 +59,11 @@ describe("LocalRuntimeConnectionPool Windows repair diagnostics & bounded state"
     fs.mkdirSync(sockDir, { recursive: true });
     const cli = path.join(adeHome, "cli.cjs");
     vi.stubEnv("ADE_CLI_JS", cli);
+    return { socketPath, cli };
+  }
+
+  it("keeps callers on one repair when the disconnected fallback exits during install", async () => {
+    const { socketPath, cli } = isolatedEndpoint();
     fs.writeFileSync(cli, String.raw`
       const net = require("node:net");
       const { createInterface } = require("node:readline");
@@ -261,4 +269,85 @@ describe("LocalRuntimeConnectionPool Windows repair diagnostics & bounded state"
       pool.dispose();
     }
   });
+
+  it.each(["compatible", "incompatible", "disconnect", "fatal failure", "command failure", "dispose during initialize"])(
+    "checks a late service after a failed install (%s)",
+    async (scenario) => {
+      const { socketPath, cli } = isolatedEndpoint();
+      fs.writeFileSync(cli, "// fixture cli\n");
+      if (scenario === "fatal failure") {
+        recordLastFailure({ kind: "machine" }, {
+          code: "db_integrity", component: "desktop_repair", message: "fixture database integrity failure",
+        });
+      }
+      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const pool = new LocalRuntimeConnectionPool("1.2.63", logger as never, {
+        preferServiceRepair: true,
+        queryServiceStatusAsync: async () => ({
+          ok: true, serviceName: "test", action: "status", installed: true, running: true, path: "", message: "",
+        }),
+      });
+      const internal = pool as unknown as RepairPoolInternals;
+      const fallback = vi.spyOn(internal, "startAppFallback").mockRejectedValue(new Error("unexpected fallback"));
+      const isolated = vi.spyOn(internal, "startIsolatedRuntime").mockRejectedValue(new Error("unexpected isolated runtime"));
+      const runtimeInfo = {
+        version: "1.2.63", pid: process.pid, defaultRole: "cto",
+        buildHash: scenario === "incompatible" ? "0".repeat(64) : computeLocalRuntimeBuildHash(),
+      };
+      let handshakes = 0;
+      const sockets = new Set<net.Socket>();
+      const closed = Promise.withResolvers<void>();
+      const server = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.once("close", () => sockets.delete(socket));
+        let session = 0;
+        createInterface({ input: socket }).on("line", (line) => {
+          const { method, id } = JSON.parse(line);
+          if (method === "ade/initialize") {
+            session = ++handshakes;
+            if (scenario === "disconnect") return socket.end();
+            if (scenario === "dispose during initialize") {
+              socket.once("close", () => closed.resolve());
+              pool.dispose();
+            }
+          }
+          const result = method === "ping" ? session : { runtimeInfo };
+          socket.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+        });
+      });
+      // The initial dial and installer probe must see no owner.
+      const install = vi.fn(async () => {
+        await once(server.listen(socketPath), "listening");
+        const timedOut = scenario !== "command failure";
+        return { code: timedOut ? null : 1, stdout: "", stderr: "", parsed: null, timedOut };
+      });
+      internal.runServiceManagerCommand = install;
+      try {
+        if (scenario === "compatible") {
+          expect(await Promise.all([pool.callSync("ping"), pool.callSync("ping")])).toEqual([1, 1]);
+          expect(await pool.callSync("ping")).toBe(1);
+          expect(pool.getStatus()).toMatchObject({
+            connectionState: "connected", runtimeMode: "primary", appFallback: null, pid: process.pid,
+            serviceInstall: { state: "failed" },
+          });
+        } else if (scenario === "dispose during initialize") {
+          await expect(pool.callSync("ping")).rejects.toThrow(/disposed/i);
+          await closed.promise;
+          expect(pool.diagnosticSnapshot().connectionState).toBe("idle");
+        } else {
+          const code = scenario === "fatal failure" ? "db_integrity" : "socket_owned_by_other";
+          await expect(pool.callSync("ping")).rejects.toMatchObject({ code });
+          expect(pool.getStatus()).toMatchObject({ connectionState: "idle", appFallback: null });
+        }
+        expect(handshakes).toBe(scenario === "fatal failure" || scenario === "command failure" ? 0 : 1);
+        expect(install).toHaveBeenCalledTimes(1);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(isolated).not.toHaveBeenCalled();
+      } finally {
+        pool.dispose();
+        for (const socket of sockets) socket.destroy();
+        if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 });
