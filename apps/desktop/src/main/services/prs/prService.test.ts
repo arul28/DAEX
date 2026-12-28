@@ -6039,8 +6039,8 @@ describe("PR Watch review-bot quota, processing, and skipped notices", () => {
     const result = evaluatePrWatch({ mode: "watch", state: procRes.next, pr: pr("head-1"), checks: [ci(false)], remarks: [quota], nowMs: at("2026-12-28T00:01:30.000Z") });
     expect(result.changes).toEqual([]); expect(result.next).toMatchObject({ remarksThrough: quota.createdAt, remarkIds: [quota.id], held: [] });
     expect(isReviewQuotaOrSkippedNotice(remark(skipped, "2026-12-28T00:02:00.000Z"))).toBe(true);
-    const wakeText = buildPrWatchWakeText({ mode: "watch", pr: pr("head-1"), stop: null, changes: [{ kind: "remarks", remarks: [remark(`${BADGE}<p>Merge Risk: <b>Low</b> when a < b</p>`, "2026-12-28T00:02:00.000Z")] }] });
-    expect(wakeText).toContain("Merge Risk: Low when a < b"); expect(wakeText).not.toContain("<img");
+    const wakeText = buildPrWatchWakeText({ mode: "watch", pr: pr("head-1"), stop: null, changes: [{ kind: "remarks", remarks: [remark(`${BADGE}<p>Merge Risk: <b>Low</b> on Map<string, number> when a < b</p>`, "2026-12-28T00:02:00.000Z")] }] });
+    expect(wakeText).toContain("Merge Risk: Low on Map<string, number> when a < b"); expect(wakeText).not.toContain("<img");
   });
 
   it("keeps ship mode waiting during processing/quota notices, then attaches the quota notice when checks_passed releases", () => {
@@ -6055,7 +6055,8 @@ describe("PR Watch review-bot quota, processing, and skipped notices", () => {
   });
 
   it.each<[string, Partial<PrWatchRemark>]>([
-    ["bot quota summary with plain-prose finding", { body: `${LIMIT}\n\n**Security:** token is logged. Please fix.` }],
+    ["bot quota summary with plain-prose finding mentioning rate limit", { body: `${LIMIT}\n\nFix rate limit handling before merging.` }],
+    ["bot quota summary with non-metadata details finding", { body: `${LIMIT}\n<details><summary>Findings</summary>Token is logged.</details>` }],
     ["bot quota summary with actionable comments", { body: `${LIMIT}\n\nActionable comments posted: 2` }],
     ["bot review discussing rate-limit code", { body: "Rate limit exceeded handling in src/api.ts:42 misses retry." }],
     ["human comment saying Review limit reached", { author: "alice", authorIsBot: false, body: "Review limit reached" }],

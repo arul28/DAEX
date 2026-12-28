@@ -7302,6 +7302,8 @@ type ManagedChatSession = {
    * unattended background turns.
    */
   lastTurnWasBackgroundWake?: boolean;
+  /** Turn id of the latest `done` event committed on this session. */
+  lastDoneTurnId?: string | null;
   /** Turn id of the latest `done` event that `commitChatEvent` stamped `quiet: true` (passed to `notifyTurnSettled`, which receives the raw normalized event). */
   lastDoneQuietTurnId?: string | null;
   /**
@@ -24212,7 +24214,12 @@ export function createAgentChatService(args: {
     // The ring has no times, so it can't say what came after `sinceIso`.
     const source = fromTranscript.length || sinceIso
       ? fromTranscript
-      : managed.recentConversationEntries.map((entry) => ({ role: entry.role, text: entry.text, displayText: entry.displayText }));
+      : managed.recentConversationEntries.map((entry) => ({
+        role: entry.role,
+        text: entry.text,
+        displayText: entry.displayText,
+        ...(entry.personAuthored !== undefined ? { personAuthored: entry.personAuthored } : {}),
+      }));
     return source
       .map((entry) => ({
         role: entry.role,
@@ -32070,8 +32077,6 @@ export function createAgentChatService(args: {
     managed.statusLineCoveredByTitle = false;
     const isLead = Boolean(getSessionLead(managed.session.id));
     const isLeadBackgroundWake = isLead && managed.lastTurnWasBackgroundWake === true;
-    // Quiet Lead background wakes produced nothing user-facing; skip status-line calls.
-    if (isLeadBackgroundWake && managed.lastDoneQuietTurnId !== null) return;
     if (coveredByTitle && !isLead) return;
     // A chat on a self-hosted model gets no status call: the agent's own note
     // stands, and the row shows the reply's tail without one.
@@ -32087,6 +32092,12 @@ export function createAgentChatService(args: {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
       // The next turn already runs: its own end writes the line.
       if (managed.session.status !== "idle" || managed.session.idleSinceAt !== idleSinceAt) return;
+      // Quiet Lead background wakes produced nothing user-facing; skip status-line calls.
+      // Checked here (after `done` commits) and matched against `lastDoneTurnId` so an
+      // unset/previous quiet id or an idle-before-done runtime (Codex) never skips a real wake.
+      const lastTurnWasQuiet = typeof managed.lastDoneQuietTurnId === "string"
+        && managed.lastDoneQuietTurnId === managed.lastDoneTurnId;
+      if (isLeadBackgroundWake && lastTurnWasQuiet) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
       if (noteUpdatedAt) {
         const noteMs = Date.parse(noteUpdatedAt);
@@ -34860,6 +34871,7 @@ export function createAgentChatService(args: {
       managed.leadTurnPersonWrote = false;
       const quiet = (managed.session.identityKey === "cto" && ctoTurnEndsQuiet(managed.ctoTurn, decoratedEvent.turnId))
         || leadQuietDone;
+      managed.lastDoneTurnId = decoratedEvent.turnId;
       managed.lastDoneQuietTurnId = quiet ? decoratedEvent.turnId : null;
       const subagent = managed.session.spawnKind === "subagent";
       if (quiet || subagent) {
@@ -35015,9 +35027,13 @@ export function createAgentChatService(args: {
         // Turn-origin flag for side-LLM gating and batcher Stop release: only
         // confirmed steers flip a running turn's origin.
         if (isBackgroundOrigin) {
-          if (opensTurn) managed.lastTurnWasBackgroundWake = true;
+          if (opensTurn) {
+            managed.lastTurnWasBackgroundWake = true;
+            managed.lastDoneQuietTurnId = null;
+          }
         } else if (steerReached && !isDropped) {
           managed.lastTurnWasBackgroundWake = false;
+          managed.lastDoneQuietTurnId = null;
           if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
             parentWakes.parentHumanTurnStarted(managed.session.id);
           }

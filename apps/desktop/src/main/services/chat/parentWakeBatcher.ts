@@ -65,7 +65,7 @@ const sameHeldTurn = (
     && nonEmptyTurnId(entry.spawnCompletion) === turnId;
 };
 
-const MAX_REMEMBERED_TURN_KEYS = 64;
+const MAX_REMEMBERED_TURN_KEYS = 512;
 
 function rememberKey(map: Map<string, Set<string>>, parentSessionId: string, key: string): void {
   let set = map.get(parentSessionId);
@@ -130,8 +130,33 @@ export function createParentWakeBatcher(deps: {
   const stoppedParents = new Map<string, Set<string>>();
   /** Bounded recent `(childSessionId, childTurnId)` keys seen per parent. */
   const recentTurnKeys = new Map<string, Set<string>>();
+  /** Unresolved failed wake turn keys pinned until delivered or parent cleared, so old outbox retries are never evicted before Stop. */
+  const failedTurnKeys = new Map<string, Set<string>>();
   /** Parents a wake is on its way to: its turn is about to start, though the parent does not read busy yet. */
   const delivering = new Set<string>();
+
+  const clearFailedKeys = (parentSessionId: string, entries: readonly ParentWakeReport[]): void => {
+    const failed = failedTurnKeys.get(parentSessionId);
+    if (!failed) return;
+    for (const entry of entries) {
+      const key = turnIdentityKey(entry.childSessionId, entry.spawnCompletion);
+      if (key) failed.delete(key);
+    }
+    if (failed.size === 0) failedTurnKeys.delete(parentSessionId);
+  };
+
+  const recordFailedKeys = (parentSessionId: string, entries: readonly ParentWakeReport[]): void => {
+    let failed = failedTurnKeys.get(parentSessionId);
+    for (const entry of entries) {
+      const key = turnIdentityKey(entry.childSessionId, entry.spawnCompletion);
+      if (!key) continue;
+      if (!failed) {
+        failed = new Set<string>();
+        failedTurnKeys.set(parentSessionId, failed);
+      }
+      failed.add(key);
+    }
+  };
 
   async function flush(parentSessionId: string): Promise<void> {
     const batch = pending.get(parentSessionId);
@@ -147,6 +172,7 @@ export function createParentWakeBatcher(deps: {
         ? [`${batch.entries.length} of your subagents finished:`, ...batch.entries.map((entry) => entry.wakeText)].join("\n\n")
         : lead.wakeText;
       await deps.deliverWake(parentSessionId, text, lead.spawnCompletion, batch.entries);
+      clearFailedKeys(parentSessionId, batch.entries);
       // Written only once the wake landed: each row is also that child's
       // delivery dedupe anchor, so a failed wake must leave them undelivered.
       for (const entry of rest) {
@@ -172,6 +198,7 @@ export function createParentWakeBatcher(deps: {
         for (const waiter of entry.waiters) waiter.resolve(true);
       }
     } catch (error) {
+      recordFailedKeys(parentSessionId, batch.entries);
       for (const entry of batch.entries) {
         for (const waiter of entry.waiters) waiter.reject(error);
       }
@@ -219,13 +246,18 @@ export function createParentWakeBatcher(deps: {
       if (!existing && !isKnownPreStopTurn
         && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
         stoppedParents.delete(parentSessionId);
-        return deps.deliverWake(parentSessionId, wakeText, spawnCompletion, [{ childSessionId, wakeText, spawnCompletion }]).then(() => {
+        const singleReport: ParentWakeReport = { childSessionId, wakeText, spawnCompletion };
+        return deps.deliverWake(parentSessionId, wakeText, spawnCompletion, [singleReport]).then(() => {
+          clearFailedKeys(parentSessionId, [singleReport]);
           try {
             deps.onDelivered({ parentSessionId, completions: 1, heldMs: 0, joinedLiveTurn: true });
           } catch {
             // Telemetry only; rejecting here would make the caller wake the parent again.
           }
           return true;
+        }, (error) => {
+          recordFailedKeys(parentSessionId, [singleReport]);
+          throw error;
         });
       }
       return new Promise<boolean>((resolve, reject) => {
@@ -270,6 +302,7 @@ export function createParentWakeBatcher(deps: {
       const stopped = options?.stopped === true;
       if (stopped) {
         const snapshot = new Set<string>(recentTurnKeys.get(parentSessionId));
+        for (const key of failedTurnKeys.get(parentSessionId) ?? []) snapshot.add(key);
         const openBatch = pending.get(parentSessionId);
         if (openBatch) {
           for (const entry of openBatch.entries) {
@@ -317,6 +350,7 @@ export function createParentWakeBatcher(deps: {
     forgetParent(parentSessionId: string): void {
       stoppedParents.delete(parentSessionId);
       recentTurnKeys.delete(parentSessionId);
+      failedTurnKeys.delete(parentSessionId);
       const batch = pending.get(parentSessionId);
       if (!batch) return;
       pending.delete(parentSessionId);
@@ -330,6 +364,7 @@ export function createParentWakeBatcher(deps: {
     dispose(): void {
       stoppedParents.clear();
       recentTurnKeys.clear();
+      failedTurnKeys.clear();
       for (const [parentSessionId, batch] of pending) {
         if (batch.timer) clearTimeout(batch.timer);
         for (const entry of batch.entries) {

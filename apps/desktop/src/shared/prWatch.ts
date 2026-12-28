@@ -246,12 +246,36 @@ export function isAgentReviewer(remark: PrWatchRemark): boolean {
 const CODERABBIT_REVIEW_IN_PROGRESS_MARKER = /<!--\s*This is an auto-generated comment:\s*review in progress by coderabbit\.ai\s*-->/i;
 const REVIEW_STACK_BADGE_BLOCK = /<!--\s*review_stack_entry_start\s*-->[\s\S]*?<!--\s*review_stack_entry_end\s*-->/gi;
 const REVIEW_IN_PROGRESS_HEADING = /^(?:currently processing new changes(?: in this (?:pr|pull request))?|review in progress)[.!… ]*$/i;
+const HTML_TAG_PATTERN = /<\/?(?:a|b|blockquote|br|code|dd|del|details|div|dl|dt|em|h[1-6]|hr|i|img|li|ol|p|picture|pre|s|small|source|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr|u|ul)(?:\s+[^<>]*?)?\s*\/?>/gi;
+const KNOWN_NOTICE_DETAILS_SUMMARY = /^(?:view limit details|run configuration|review configuration|commits|files (?:ignored due to path filters|selected for processing)(?::\s*\d+)?|share|tips|finishing touches|ignored files)$/i;
 
 /** Strip nested `<details>...</details>` blocks innermost-first (bounded loop, no backtracking). */
 function stripHtmlDetailsBlocks(input: string): string {
   let out = input;
   for (let pass = 0; pass < 6; pass += 1) {
     const next = out.replaceAll(/<details\b[^>]*>(?:(?!<details\b)[\s\S])*?<\/details>/gi, " ");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * Strip only `<details>` blocks whose `<summary>` names known review-bot
+ * metadata (limit details, run config, share links, tips). Any other
+ * `<details>` block stays visible so findings tucked inside it fail closed.
+ */
+function stripKnownNoticeDetailsBlocks(input: string): string {
+  let out = input;
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = out.replaceAll(
+      /<details\b[^>]*>((?:(?!<details\b)[\s\S])*?)<\/details>/gi,
+      (full, inner: string) => {
+        const summaryMatch = /<summary\b[^>]*>([\s\S]*?)<\/summary>/i.exec(inner);
+        const label = (summaryMatch?.[1] ?? "").replaceAll(HTML_TAG_PATTERN, " ").replaceAll(/\s+/g, " ").trim();
+        return KNOWN_NOTICE_DETAILS_SUMMARY.test(label) ? " " : full;
+      },
+    );
     if (next === out) break;
     out = next;
   }
@@ -292,17 +316,30 @@ const MARKDOWN_HEADING_LINE = /^[ \t]*(?:>[ \t]*)*#{1,6}[ \t]+(.+?)[ \t]*$/gm;
 const SETEXT_HEADING_LINE = /^[ \t]*(?:>[ \t]*)*[^\n]+\n[ \t]*(?:>[ \t]*)*(?:={3,}|-{3,})[ \t]*$/m;
 const CODE_FENCE_OR_FILE_LINE_REF = /(?:^|\n)[ \t]*(?:>[ \t]*)*(?:`{3,}|~{3,})|(?:^|[\s(`])[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|swift|py|go|rs|java|kt|json|yml|yaml|css|html|sh|ps1|md):\d+\b/i;
 const ALLOWED_NOTICE_HEADING = /^review\s+(?:limit\s+reached|skipped)[.!…]*$/i;
-// Fail closed on body text outside collapsible metadata: only known quota/skip
-// boilerplate sentences and bot footers qualify, so plain-prose findings under
-// a quota heading are never swallowed.
+// Fail closed on body text outside known metadata `<details>`: every visible
+// line must match an anchored quota/skip boilerplate sentence or bot footer,
+// so plain-prose findings (even mentioning "rate limit" or "quota") never hide.
 const KNOWN_QUOTA_OR_SKIP_BODY_LINE = new RegExp([
   "^\\[!(?:WARNING|IMPORTANT|NOTE|CAUTION)\\]$",
   "^#{1,6}\\s+",
   "^---+$",
+  "^[*_`]*review\\s+(?:limit\\s+reached|skipped)[*_`]*[.!… ]*$",
+  "^[*_`]*you['’]?ve\\s+used\\s+all\\s+(?:free\\s+)?(?:oss\\s+)?reviews\\b",
+  "^[*_`]*wait\\s+for\\s+the\\s+(?:free\\s+)?limit\\s+to\\s+reset\\b",
+  "^[*_`]*next\\s+(?:included\\s+)?review\\s+available\\s+in\\b",
+  "^[*_`]*too\\s+many\\s+files!?[*_`]*$",
+  "^[*_`]*this\\s+(?:pr|pull\\s+request)\\s+contains\\s+\\d+\\s+files\\b",
+  "^[*_`]*to\\s+get\\s+a\\s+review,\\s+reduce\\s+the\\s+(?:pr|pull\\s+request)\\b",
+  "^[*_`]*draft\\s+(?:detected|pr|pull\\s+request)[.!]*[*_`]*$",
+  "^[*_`]*no\\s+reviewable\\s+changes\\b",
+  "^[*_`]*auto-?review\\s+(?:is\\s+)?disabled\\b",
+  "^[*_`]*reviews?\\s+(?:are\\s+)?paused\\b",
+  "^[*_`]*rate\\s+limit\\s+(?:exceeded|reached)\\b",
+  "^[*_`]*usage\\s+limit\\s+(?:exceeded|reached)\\b",
+  "^[*_`]*quota\\s+(?:reached|exceeded)\\b",
+  "^\\[[^\\]]+\\]\\(https?:\\/\\/(?:app|docs)\\.coderabbit\\.ai\\/[^)]+\\)[.!]*$",
   "^\\s*-\\s*\\[[ xX]\\]\\s+.*\\bautofix\\b",
   "^thanks\\s+for\\s+using\\s+\\[?coderabbit\\]?",
-  "\\b(?:review\\s+(?:limit\\s+reached|skipped|capacity|usage|credits?)|rate\\s+limit|usage\\s+limit|quota|free\\s+(?:oss\\s+)?reviews?|next\\s+(?:included\\s+)?review\\s+available|wait\\s+for\\s+the\\s+(?:free\\s+)?limit|check\\s+out\\s+review\\s+usage|learn\\s+how\\s+review\\s+limits|upgrade\\s+to|too\\s+many\\s+files|over\\s+the\\s+limit|reduce\\s+the\\s+pr|draft\\s+(?:detected|pr|pull\\s+request)|no\\s+reviewable\\s+changes|auto-?review\\s+(?:is\\s+)?disabled|reviews?\\s+(?:are\\s+)?paused|configuration\\s+settings|splitting\\s+it\\s+into\\s+smaller\\s+prs)\\b",
-  "^\\[[^\\]]+\\]\\(https?:\\/\\/(?:app|docs)\\.coderabbit\\.ai\\/[^)]+\\)[.!]*$",
 ].join("|"), "i");
 
 /**
@@ -313,8 +350,9 @@ const KNOWN_QUOTA_OR_SKIP_BODY_LINE = new RegExp([
  *
  * Fail-closed: only a top-level comment from an agent reviewer whose opening
  * heading/callout declares a quota/skip notice AND whose visible body contains
- * only known quota/skip notice lines qualifies. Any finding count, code fence,
- * file:line reference, extra heading, or unrecognized prose keeps it deliverable.
+ * only anchored quota/skip notice lines qualifies. Any finding count, code fence,
+ * file:line reference, extra heading, non-metadata `<details>`, or unrecognized
+ * prose keeps it deliverable.
  */
 export function isReviewQuotaOrSkippedNotice(remark: PrWatchRemark): boolean {
   if (remark.kind !== "comment" || !isAgentReviewer(remark)) return false;
@@ -332,7 +370,7 @@ export function isReviewQuotaOrSkippedNotice(remark: PrWatchRemark): boolean {
     const heading = (match[1] ?? "").replace(/^[*_`\s]+|[*_`\s]+$/g, "");
     if (!ALLOWED_NOTICE_HEADING.test(heading)) return false;
   }
-  const visibleBody = stripHtmlDetailsBlocks(withoutComments);
+  const visibleBody = stripKnownNoticeDetailsBlocks(withoutComments);
   for (const rawLine of visibleBody.split("\n")) {
     const line = rawLine.replace(/^[ \t]*(?:>[ \t]*)*/, "").trim();
     if (!line) continue;
@@ -825,7 +863,7 @@ function snippet(body: string | null | undefined): string {
       .replaceAll(REVIEW_STACK_BADGE_BLOCK, " ")
       .replaceAll(/<!--[\s\S]*?-->/g, " "),
   )
-    .replaceAll(/<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*?)?\s*\/?>/gi, " ")
+    .replaceAll(HTML_TAG_PATTERN, " ")
     .replaceAll(/\s+/g, " ")
     .trim();
   return text.length <= SNIPPET_LENGTH ? text : `${cutTextAtCodePoint(text, SNIPPET_LENGTH - 1).trimEnd()}…`;
