@@ -1,7 +1,8 @@
 import { LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
-import { daexLegacyHeartbeatTrack } from "../daexUpdatesHost";
-import { resolveEffectiveAccountTrack } from "../updates/rolloutRings";
+import { daexLegacyHeartbeatTrack, daexLegacyHeartbeatTracks } from "../daexUpdatesHost";
+import { resolveEffectiveAccountTrack, resolveEffectiveAccountTracks } from "../updates/rolloutRings";
+import type { EffectiveAccountTrack } from "../updates/types";
 import { captureUpdateControl, type CloudWaitUntil } from "./analytics";
 import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
 export type { CloudRollbackOutcome };
@@ -327,6 +328,10 @@ export async function evaluateSafeReturnToStable(
   return { safe: false, reason: "stable_catchup_unproven", diskDbCompat, stableDbCompat };
 }
 
+export function resolveCloudAccountTracks(env: Pick<CloudEnv, "DB">, userIds: readonly string[], now: number) {
+  return resolveEffectiveAccountTracks(env.DB, userIds, (missing) => daexLegacyHeartbeatTracks(env.DB, missing, now));
+}
+
 /**
  * Keeps a Cloud computer's channel aligned with its account's canonical update
  * track (`account_update_tracks`, falling back to legacy machine heartbeats):
@@ -339,9 +344,9 @@ export async function followAccountTrack(
   env: CloudEnv,
   computer: ComputerRow,
   now: number,
-  options?: { targets?: CloudUpdateTargets; waitUntil?: CloudWaitUntil },
+  options?: { targets?: CloudUpdateTargets; waitUntil?: CloudWaitUntil; tracks?: ReadonlyMap<string, EffectiveAccountTrack> },
 ): Promise<void> {
-  const effective = await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
+  const effective = options?.tracks?.get(computer.user_id) ?? await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
     fallbackTrack: () => daexLegacyHeartbeatTrack(env.DB, computer.user_id, now),
   });
   const current = channelOfComputer(computer);

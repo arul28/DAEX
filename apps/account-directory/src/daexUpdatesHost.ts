@@ -47,6 +47,20 @@ export async function daexLegacyHeartbeatTrack(
   return legacyBeta != null ? "beta" : null;
 }
 
+/** The batch resolver supplies at most one chunk of accounts without a canonical track. */
+export async function daexLegacyHeartbeatTracks(
+  db: D1Database,
+  userIds: readonly string[],
+  now: number,
+): Promise<Map<string, UpdateTrack>> {
+  if (!userIds.length) return new Map();
+  const rows = await db.prepare(`
+    select distinct user_id from machines
+    where user_id in (select value from json_each(?)) and update_track = 'beta' and last_seen_at >= ?
+  `).bind(JSON.stringify(userIds), now - DAEX_LEGACY_TRACK_SEEN_MS).all<{ user_id: string }>();
+  return new Map<string, UpdateTrack>((rows.results ?? []).map(({ user_id }) => [user_id, "beta"]));
+}
+
 /** Health check-ins count only the account's own registered machines (`machines`). */
 export async function daexMachineRegistered(db: D1Database, userId: string, machineKey: string): Promise<boolean> {
   const row = await db.prepare(
