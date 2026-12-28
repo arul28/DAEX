@@ -406,7 +406,7 @@ func syncActiveProjectRepoHost(accountHost: String?, rosterOriginUrl: String?) -
   nonEmptyTrimmed(accountHost)?.lowercased() ?? workRepoHost(originUrl: rosterOriginUrl)
 }
 @MainActor private var syncAutoPairRunning = false
-private let syncLaneMachineListsNoCheckout = NSError(
+let syncLaneMachineListsNoCheckout = NSError(
   domain: "ADE",
   code: 14,
   userInfo: [NSLocalizedDescriptionKey: "This lane's machine no longer lists this project."]

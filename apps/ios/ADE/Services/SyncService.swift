@@ -6807,6 +6807,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Uptime of the oldest database change the pending flush still owes.
   private var pendingDatabaseChangeFirstAt: TimeInterval?
   private var laneSnapshotSignatures: [String: String] = [:]
+  private var laneReads: [UUID: (
+    scope: SyncHydrationProjectScope, recovery: Bool, waiters: [CheckedContinuation<Void, Never>]
+  )] = [:]
+  private var unresolvedPrLanes: (scope: SyncHydrationProjectScope, ids: Set<String>)?
   private var latestRemoteDbVersion = 0
   private var outboundLocalDbVersion = 0
   private var outboundCursorPersistTask: Task<Void, Never>?
@@ -15103,21 +15107,40 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     includeStatus: Bool,
     includeDecorations: Bool,
     expectedScope scope: SyncHydrationProjectScope,
-    awaitRevalidation: Bool = false
+    awaitRevalidation: Bool = false,
+    recoveringPrLaneIds: Set<String> = []
   ) async throws {
     try requireCurrentHydrationProjectScope(scope)
+    // An identity-only recovery must never overwrite a richer lane read.
+    // Regular refreshes that start during recovery apply their status last.
+    let requireLaneRows = !recoveringPrLaneIds.isEmpty
+    if !requireLaneRows {
+      while let id = laneReads.first(where: { $0.value.scope == scope && $0.value.recovery })?.key {
+        await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in laneReads[id]?.waiters.append(waiter) }
+        try requireCurrentHydrationProjectScope(scope)
+      }
+    }
+    let readId = UUID()
+    laneReads[readId] = (scope, requireLaneRows, [])
+    defer {
+      for waiter in laneReads.removeValue(forKey: readId)?.waiters ?? [] { waiter.resume() }
+    }
     // The follow-up for a cached first answer runs in the background: the
     // lanes are already on screen, so it shows no loading state.
     let statusAttempt = awaitRevalidation ? nil : beginDomainHydrationAttempt([.lanes, .files])
     do {
       let signatureKey = laneSnapshotSignatureKey(includeStatus: includeStatus, includeDecorations: includeDecorations)
-      let heldSignature = await heldLaneSnapshotSignature(signatureKey)
+      let heldSignature = requireLaneRows ? nil : await heldLaneSnapshotSignature(signatureKey)
       try requireCurrentHydrationProjectScope(scope)
       var args = laneRefreshArgs(
         includeStatus: includeStatus,
         includeDecorations: includeDecorations,
         heldSignature: heldSignature
       )
+      if requireLaneRows {
+        args.removeValue(forKey: "ifNoneMatch")
+        args.removeValue(forKey: "acceptDelta")
+      }
       if awaitRevalidation {
         args["awaitRevalidation"] = true
         args.removeValue(forKey: "allowCachedStatus")
@@ -15201,6 +15224,23 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         return Self.laneIdsDigest(database.fetchLaneIds())
       }
       try requireCurrentHydrationProjectScope(scope)
+      if requireLaneRows {
+        // A deleted lane may stay absent. Remember it until a lane read
+        // supplies it, rather than repeating the recovery for each PR batch.
+        let absent = recoveringPrLaneIds.subtracting(payload.lanes.map(\.id))
+        if !absent.isEmpty {
+          if unresolvedPrLanes?.scope != scope { unresolvedPrLanes = (scope, []) }
+          unresolvedPrLanes?.ids.formUnion(absent)
+        }
+      }
+      if let pending = unresolvedPrLanes, pending.scope == scope,
+         payload.lanes.contains(where: { pending.ids.contains($0.id) }) {
+        // A previously absent lane became available. Reapply the PR list
+        // even if the host sends no further changes to pull_requests.
+        unresolvedPrLanes?.ids.subtract(payload.lanes.map(\.id))
+        dirtyPrCacheIncludesChatLinks = true
+        revalidateCache(.prs, scope: scope)
+      }
       if let signature = payload.signature {
         saveLaneSnapshotSignature(signature, signatureKey: signatureKey, laneIdsDigest: laneIdsDigest)
         if let snapshots = payload.snapshots {
@@ -16633,6 +16673,43 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
+  /// Lane and PR replies can arrive in either order. A cache-only phone
+  /// receives no replicated rows to repair a PR skipped for a missing lane.
+  private func ensurePullRequestLanes(_ prs: [PrSummary], scope: SyncHydrationProjectScope) async throws {
+    guard usesMobileCache, !prs.isEmpty else { return }
+    func missingIds() async -> Set<String> {
+      await readDatabaseOffMain { database in
+        let known = Set(database.fetchLaneIds())
+        return Set(prs.lazy.map(\.laneId).filter { !$0.isEmpty && !known.contains($0) })
+      }
+    }
+    var missing = await missingIds()
+    try requireCurrentHydrationProjectScope(scope)
+    guard !missing.isEmpty else { return }
+    // The first lane read may still be yielding bandwidth to the first chat.
+    // PRs run outside the initial task, which never waits on them.
+    if initialHydrationsRunning > 0, let initial = hydrationTask {
+      await initial.value
+      try requireCurrentHydrationProjectScope(scope)
+      missing = await missingIds()
+      try requireCurrentHydrationProjectScope(scope)
+    }
+    while !missing.isEmpty, let id = laneReads.first(where: { $0.value.scope == scope })?.key {
+      await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in laneReads[id]?.waiters.append(waiter) }
+      try requireCurrentHydrationProjectScope(scope)
+      missing = await missingIds()
+      try requireCurrentHydrationProjectScope(scope)
+    }
+    if unresolvedPrLanes?.scope == scope { missing.subtract(unresolvedPrLanes?.ids ?? []) }
+    guard !missing.isEmpty else { return }
+    // Recover identities only. A signature left by a previous lane read
+    // cannot stand in for records that are absent from this database.
+    try await refreshLaneSnapshots(
+      includeStatus: false, includeDecorations: false, expectedScope: scope, recoveringPrLaneIds: missing
+    )
+    try requireCurrentHydrationProjectScope(scope)
+  }
+
   /// PR hydration that stays small on every brain, including ones that
   /// ignore `includeSnapshots` and answer an argument-less `prs.refresh` with
   /// every stored snapshot (17 MB on a real project, which the host refused
@@ -16715,6 +16792,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // so no cached snapshot is cleared here. Every database write in PR
       // hydration runs off the main actor: a stale-row prune behind a changeset
       // apply hung the app on the main thread.
+      try await ensurePullRequestLanes(prs, scope: scope)
       let listPayload = PullRequestRefreshPayload(refreshedCount: prs.count, prs: prs, snapshots: [], snapshotScope: "none")
       // A list of the open PRs only says nothing about the others: keep them.
       let authoritativeActiveOnly = activeOnly && (listRaw is [String: Any])
@@ -16734,7 +16812,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         } else {
           missing = []
         }
-        return (Set(database.fetchLanes(includeArchived: false).map(\.id)), missing)
+        let live = skipSnapshots ? [] : database.fetchLanes(includeArchived: false).map(\.id)
+        return (Set(live), missing)
       }
       try requireCurrentHydrationProjectScope(scope)
       if authoritativeActiveOnly && !missingActivePrIds.isEmpty {
@@ -16767,6 +16846,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           payload.snapshots = payload.snapshots.filter { batchIds.contains($0.prId) }
           payload.snapshotScope = "requested"
           payload.omittedSnapshotPrIds = nil
+          try await ensurePullRequestLanes(payload.prs, scope: scope)
           let batchPayload = payload
           let batchPersistChatLinks = usesMobileCache
           try await performDatabaseOffMain {
@@ -16939,6 +17019,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           try requireCurrentHydrationProjectScope(scope)
           let payload = try await decodeHydrationPayloadOffMain(raw, as: PullRequestRefreshPayload.self, domainLabel: "pull request", decoder: decoder)
           try requireCurrentHydrationProjectScope(scope)
+          try await ensurePullRequestLanes(payload.prs, scope: scope)
           let persistChatLinks = usesMobileCache
           try await performDatabaseOffMain {
             try $0.replacePullRequestHydration(
@@ -19736,6 +19817,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func clearPullRequestCaches() {
     prListsByActiveOnly.removeAll()
+    unresolvedPrLanes = nil
     githubPrSnapshotCacheByScope.removeAll()
     githubPrSnapshotCacheOrder.removeAll()
     githubPrSnapshotDiskLoadedKeys.removeAll()
@@ -25585,6 +25667,22 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func readArtifact(artifactId: String? = nil, uri: String? = nil, path: String? = nil) async throws -> SyncFileBlob {
     let args = artifactFileArgs(artifactId: artifactId, uri: uri, path: path)
     return try decode(try await performFileRequest(action: "readArtifact", args: args), as: SyncFileBlob.self)
+  }
+
+  /// Files can show another computer or another checkout of this repository.
+  /// The sheet must read from the same owner that produced its list.
+  func readLaneProof(artifactId: String, uri: String, owner: LaneDetailAddress) async throws -> SyncFileBlob {
+    let selection = projectSelectionGeneration
+    guard !owner.machine.isEmpty, !owner.project.isEmpty, try laneDetailAddress(owner.id) == owner else {
+      throw syncLaneMachineListsNoCheckout
+    }
+    let args = artifactFileArgs(artifactId: artifactId, uri: uri, path: nil)
+    let raw = try await performFileRequest(action: "readArtifact", args: args, proofOwner: owner)
+    try Task.checkCancellation()
+    guard selection == projectSelectionGeneration, try laneDetailAddress(owner.id) == owner else {
+      throw CancellationError()
+    }
+    return try decode(raw, as: SyncFileBlob.self)
   }
 
   /// What one slice read asks for. The host caps a slice at 2 MiB.
@@ -35751,9 +35849,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private func performFileRequest(
     action: String,
     args: [String: Any],
-    targetProjectId: String? = nil
+    targetProjectId: String? = nil,
+    proofOwner: LaneDetailAddress? = nil
   ) async throws -> Any {
-    if let sessionId = SyncFleetTaskRoute.botChat, args["artifactId"] != nil,
+    // An explicit Files destination takes precedence over ambient chat routing
+    // (the Files browser can also be embedded in a chat's tools pane).
+    if let proofOwner,
+       let route = try fleetRoute(machineKey: proofOwner.machine, projectId: proofOwner.project, rootPath: nil) {
+      return try await route.connection.fileRequest(action: action, args: args, projectId: proofOwner.project)
+    }
+    if proofOwner == nil, let sessionId = SyncFleetTaskRoute.botChat, args["artifactId"] != nil,
        action == "readArtifact" || action == "readArtifactRange" {
       let scope = chatCommandScope(for: sessionId)
       // An older home has no such read: the open project is asked, as before.
@@ -35786,14 +35891,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // artifacts) goes to that machine, in the chat's project: without the
     // project the host answered from whatever project it had active, which
     // does not hold the file. See `SyncFleetTaskRoute`.
-    if let remote = SyncFleetTaskRoute.chat,
+    if proofOwner == nil, let remote = SyncFleetTaskRoute.chat,
        let route = try fleetRouteForTaskChat(remote) {
       return try await route.connection.fileRequest(action: action, args: args, projectId: route.projectId)
     }
     // The chat's machine became the workspace owner: still the chat's project.
-    let targetProjectId = laneProjectId ?? targetProjectId
+    let targetProjectId = proofOwner?.project ?? laneProjectId ?? targetProjectId
       ?? SyncFleetTaskRoute.project ?? SyncFleetTaskRoute.chat?.projectId
     try await waitForResumingLink(targetProjectId: targetProjectId)
+    if let proofOwner, proofOwner.machine != workspaceMachineKey { throw CancellationError() }
     guard canSendLiveRequests() else {
       throw NSError(domain: "ADE", code: Self.fileRequestOfflineErrorCode, userInfo: [NSLocalizedDescriptionKey: "Can’t reach this computer right now."])
     }

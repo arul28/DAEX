@@ -75,7 +75,8 @@ extension FilesRootContent {
         applyWorkspaces(local: cached, localLanes: nil, final: false)
       }
     }
-    let previousSelectedWorkspaceId = selectedWorkspaceId
+    // Only the tab task loads proofs. A slow owner must not delay the tree.
+    if refreshRemote { proofRefresh &+= 1 }
     var localIsSent = false
     do {
       if refreshRemote {
@@ -110,10 +111,6 @@ extension FilesRootContent {
       remote: remote,
       final: true
     )
-    if previousSelectedWorkspaceId == selectedWorkspaceId {
-      await loadProofArtifacts()
-      lastHandledProofArtifactsReloadKey = proofArtifactsReloadKey
-    }
   }
 
   /// Merges this machine's and the other machines' lists and keeps the
@@ -214,37 +211,29 @@ extension FilesRootContent {
   }
 
   @MainActor
-  func loadProofArtifacts() async {
-    guard let laneId = selectedWorkspace?.laneId else {
-      if !proofArtifacts.isEmpty {
-        proofArtifacts = []
-      }
-      if proofErrorMessage != nil {
-        proofErrorMessage = nil
-      }
+  func loadProofArtifacts(_ key: FilesProofArtifactsReloadKey) async {
+    guard let workspace = key.workspace else {
+      proofResult = nil
       return
     }
-
+    if proofResult?.workspace != workspace { proofResult = nil }
+    let result: FilesProofResult
     do {
-      let artifacts = try await syncService.fetchComputerUseArtifacts(ownerKind: "lane", ownerId: laneId)
-      let nextArtifacts = Array(artifacts.sorted { lhs, rhs in
-        lhs.createdAt > rhs.createdAt
-      }.prefix(6))
-      if proofArtifacts != nextArtifacts {
-        proofArtifacts = nextArtifacts
-      }
-      if proofErrorMessage != nil {
-        proofErrorMessage = nil
-      }
+      guard workspace.owner != nil else { throw syncLaneMachineListsNoCheckout }
+      let rows = try await syncService.fetchComputerUseArtifacts(ownerKind: "lane", ownerId: workspace.laneId)
+      result = FilesProofResult(
+        workspace: workspace,
+        artifacts: Array(rows.sorted { $0.createdAt > $1.createdAt }.prefix(6)), error: nil
+      )
+    } catch is CancellationError {
+      return
     } catch {
-      if !proofArtifacts.isEmpty {
-        proofArtifacts = []
-      }
-      let message = error.localizedDescription
-      if proofErrorMessage != message {
-        proofErrorMessage = message
-      }
+      result = FilesProofResult(workspace: workspace, artifacts: [], error: error.localizedDescription)
     }
+
+    // A switch cancels the previous task, including across A -> B -> A.
+    guard !Task.isCancelled, key == proofArtifactsReloadKey else { return }
+    if proofResult != result { proofResult = result }
   }
 
   @MainActor

@@ -675,13 +675,16 @@ extension SyncTransportSelectionTests {
   }
 
   @MainActor
-  func testLaneDetailAddressResolvesNamespacedOpenProjectLaneAndFailsClosed() throws {
+  func testLaneDetailAddressResolvesNamespacedOpenProjectLaneAndFailsClosed() async throws {
     let defaults = UserDefaults.standard
     let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles"]
     let saved = keys.map { defaults.object(forKey: $0) }
     keys.forEach { defaults.removeObject(forKey: $0) }
     let (service, database, baseURL) = try makeService()
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
     defer {
+      service.endOutboundEnvelopeCaptureForTesting()
       service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
       SyncSavedActions.remove("machine:host-lanes")
       for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
@@ -732,6 +735,27 @@ extension SyncTransportSelectionTests {
     let cloneResolved = try service.laneDetailAddress(cloneTagged)
     XCTAssertTrue(cloneResolved.routed)
     XCTAssertEqual(cloneResolved.project, "clone")
+
+    // Files opened inside a chat must read the selected checkout even when
+    // the chat has a different ambient route on this same computer.
+    let preview = Task { @MainActor in
+      try await SyncFleetTaskRoute.$project.withValue("main") {
+        try await service.readLaneProof(artifactId: "proof", uri: "proof/image.png", owner: cloneResolved)
+      }
+    }
+    defer { preview.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while service.capturedOutboundRequestIdsForTesting(type: "file_request").isEmpty && ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    let requestId = try XCTUnwrap(service.capturedOutboundRequestIdsForTesting(type: "file_request").first)
+    XCTAssertEqual(service.capturedOutboundProjectIdForTesting(requestId: requestId), "clone")
+    service.completeCapturedRequestForTesting(requestId: requestId, result: [
+      "path": "proof/image.png", "size": 1, "encoding": "base64", "isBinary": true, "content": "AQ==",
+    ])
+    let blob = try await preview.value
+    XCTAssertEqual(blob.content, "AQ==")
+    XCTAssertEqual(service.activeProjectId, "main")
 
     // Ambiguous checkout, unknown checkout, and foreign machine must all fail closed.
     XCTAssertThrowsError(try service.laneDetailAddress(workRemoteLaneId(machineKey: "machine:host-lanes", laneId: "lane-both")))

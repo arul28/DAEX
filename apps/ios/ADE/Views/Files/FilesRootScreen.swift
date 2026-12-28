@@ -2,9 +2,40 @@ import Combine
 import SwiftUI
 import UIKit
 
-struct FilesProofArtifactsReloadKey: Hashable {
-  let workspaceId: String?
+struct FilesProofWorkspace: Equatable {
+  let scope: String
+  let id: String
+  let laneId: String
+  let owner: LaneDetailAddress?
+
+  @MainActor
+  init?(_ workspace: FilesWorkspace?, sync: SyncService) {
+    guard let workspace, let laneId = workspace.laneId else { return nil }
+    scope = sync.screenScope
+    id = workspace.id
+    self.laneId = laneId
+    let route = try? sync.laneDetailAddress(laneId)
+    owner = workspace.checkoutProjectId.map { $0 == route?.project } == false ? nil : route
+  }
+}
+
+struct FilesProofArtifactsReloadKey: Equatable {
+  let workspace: FilesProofWorkspace?
   let revision: Int
+  let refresh: Int
+  let reachable: Bool
+}
+
+struct FilesProofResult: Equatable {
+  let workspace: FilesProofWorkspace
+  let artifacts: [ComputerUseArtifactSummary]
+  let error: String?
+}
+
+struct FilesProofSelection: Identifiable {
+  let artifact: ComputerUseArtifactSummary
+  let owner: LaneDetailAddress
+  var id: String { owner.key + "|" + artifact.id }
 }
 
 /// Every `SyncService` value the Files browser draws from or keys work on.
@@ -233,15 +264,14 @@ struct FilesRootContent: View, Equatable {
   @State var isSearchPresented = false
   /// Seed for the search field, set when a chat file link matched several files.
   @State var pendingSearchQuery = ""
-  @State var proofArtifacts: [ComputerUseArtifactSummary] = []
-  @State var proofErrorMessage: String?
-  @State var selectedProofArtifact: ComputerUseArtifactSummary?
+  @State var proofResult: FilesProofResult?
+  @State var proofRefresh = 0
+  @State var selectedProofArtifact: FilesProofSelection?
   @State var errorMessage: String?
   @State var refreshFeedbackToken = 0
   /// Bumped when the person picks a workspace, for the haptic.
   @State var workspacePicks = 0
   @State var lastFilesLocalProjectionReload = Date.distantPast
-  @State var lastHandledProofArtifactsReloadKey: FilesProofArtifactsReloadKey?
   /// The person asked for the project's own computer again.
   @State private var isReconnecting = false
 
@@ -257,7 +287,12 @@ struct FilesRootContent: View, Equatable {
   }
 
   var proofArtifactsReloadKey: FilesProofArtifactsReloadKey {
-    FilesProofArtifactsReloadKey(workspaceId: selectedWorkspaceId, revision: syncService.proofArtifactsProjectionRevision)
+    FilesProofArtifactsReloadKey(
+      workspace: FilesProofWorkspace(selectedWorkspace, sync: syncService),
+      revision: syncService.proofArtifactsProjectionRevision,
+      refresh: proofRefresh,
+      reachable: syncService.laneComputerLink(selectedWorkspace?.laneId) == .up
+    )
   }
 
   /// The tree asks its workspace's computer again once that can answer, and
@@ -443,12 +478,16 @@ struct FilesRootContent: View, Equatable {
 
   @ViewBuilder
   private func filesTreeFooter(_ workspace: FilesWorkspace) -> some View {
-    if workspace.laneId != nil {
+    // Gate the very first frame of a switch, before any new load starts.
+    if let result = proofResult, result.workspace == FilesProofWorkspace(workspace, sync: syncService) {
       FilesProofListSection(
-        artifacts: proofArtifacts,
-        errorMessage: proofErrorMessage,
-        onRefresh: { Task { await loadProofArtifacts() } },
-        onOpenArtifact: { artifact in selectedProofArtifact = artifact },
+        artifacts: result.artifacts,
+        errorMessage: result.error,
+        onRefresh: { proofRefresh &+= 1 },
+        onOpenArtifact: { artifact in
+          guard let owner = result.workspace.owner, proofArtifactsReloadKey.workspace == result.workspace else { return }
+          selectedProofArtifact = FilesProofSelection(artifact: artifact, owner: owner)
+        },
         onCopyReference: { artifact in UIPasteboard.general.string = artifact.uri }
       )
     }
@@ -583,9 +622,8 @@ struct FilesRootContent: View, Equatable {
       // browser takes the place of the previous one's in this same frame.
       guard browser.adopt(scope: scope) else { return }
       errorMessage = nil
-      proofArtifacts = []
-      proofErrorMessage = nil
-      lastHandledProofArtifactsReloadKey = nil
+      proofResult = nil
+      selectedProofArtifact = nil
     }
     .onActiveTabChange(synced: { syncService.knownCheckoutsScope }) { _ in browser.takeOwnIds() }
     .modifier(FilesPlaceSaver(browser: browser))
@@ -604,6 +642,7 @@ struct FilesRootContent: View, Equatable {
     // Before the frame that names the workspace: never another one's rows.
     .onActiveTabChange(of: selectedWorkspace?.id) { workspaceId in
       if treeModel.workspaceId != workspaceId { treeModel.open(workspaceId) }
+      selectedProofArtifact = nil
     }
     .activeTabTask(id: treeReadKey) { _ in
       guard let workspaceId = selectedWorkspace?.id else { return }
@@ -617,13 +656,12 @@ struct FilesRootContent: View, Equatable {
     }
     .activeTabTask(id: filesNavigationRequestKey) { _ in await handleRequestedNavigation() }
     .activeTabTask(synced: { proofArtifactsReloadKey }) { key in
-      guard lastHandledProofArtifactsReloadKey != key else { return }
-      await loadProofArtifacts()
-      guard !Task.isCancelled else { return }
-      lastHandledProofArtifactsReloadKey = key
+      guard !Task.isCancelled, proofArtifactsReloadKey == key else { return }
+      if selectedProofArtifact?.owner != key.workspace?.owner { selectedProofArtifact = nil }
+      await loadProofArtifacts(key)
     }
-    .sheet(item: $selectedProofArtifact) { artifact in
-      FilesProofArtifactSheet(artifact: artifact)
+    .sheet(item: $selectedProofArtifact) { selection in
+      FilesProofArtifactSheet(artifact: selection.artifact, owner: selection.owner)
         .environmentObject(syncService)
     }
     .fullScreenCover(isPresented: $isSearchPresented) {

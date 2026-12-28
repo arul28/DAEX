@@ -790,6 +790,11 @@ final class PrMergeMergeStateTests: XCTestCase {
     service.setNetworkPathForTesting(usesWiFi: false, usesCellular: true, usesWiredEthernet: false, isExpensive: true)
     service.setRemoteCommandDescriptorsForTesting([
       SyncRemoteCommandDescriptor(
+        action: "lanes.refreshSnapshots",
+        scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)
+      ),
+      SyncRemoteCommandDescriptor(
         action: "prs.list",
         scope: "project",
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)
@@ -882,13 +887,13 @@ final class PrMergeMergeStateTests: XCTestCase {
 
     // The second request waits on SQLite and decoding off the main actor.
     // Wait for the envelope itself, irrespective of the executor's speed.
-    func nextListId(_ index: Int) async throws -> String {
+    func nextListId(_ index: Int, action: String = "prs.list") async throws -> String {
       let deadline = ContinuousClock.now.advanced(by: .seconds(5))
       while ContinuousClock.now < deadline {
-        if let id = prCommandIds("prs.list").dropFirst(index).first { return id }
+        if let id = prCommandIds(action).dropFirst(index).first { return id }
         await Task.yield()
       }
-      return try XCTUnwrap(prCommandIds("prs.list").dropFirst(index).first)
+      return try XCTUnwrap(prCommandIds(action).dropFirst(index).first)
     }
 
     // 1. Authoritative activeOnly response drops pr-merged and pr-deleted:
@@ -956,9 +961,71 @@ final class PrMergeMergeStateTests: XCTestCase {
     ))
     let resumed = try await nextListId(3)
     XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: resumed)?["ifNoneMatch"] as? String, "active-sig-1")
+    XCTAssertTrue(prCommandIds("lanes.refreshSnapshots").isEmpty)
+    var incoming = prDict(id: "pr-late", number: 5, state: "open")
+    incoming["laneId"] = "lane-late"
+    var orphan = prDict(id: "pr-orphan", number: 6, state: "open")
+    orphan["laneId"] = "lane-gone"
     service.completeCapturedRequestForTesting(requestId: resumed, result: [
-      "signature": "active-sig-1", "notModified": true,
+      "signature": "active-sig-2",
+      "prs": [prDict(id: "pr-keep", number: 1, state: "open"), incoming, orphan],
     ])
+    // The PR list beat the lane identities. Recover once without GitHub,
+    // status or decoration requests, retaining merged history on cellular.
+    let laneRequest = try await nextListId(0, action: "lanes.refreshSnapshots")
+    let laneArgs = service.capturedCommandArgsForTesting(requestId: laneRequest)
+    XCTAssertEqual(laneArgs?["includeStatus"] as? Bool, false)
+    XCTAssertEqual(laneArgs?["includeConflictStatus"] as? Bool, false)
+    let lanes = ["lane-primary", "lane-late"].map { id -> [String: Any] in
+      ["id": id, "name": id, "laneType": id == "lane-primary" ? "primary" : "worktree",
+       "baseRef": "main", "branchRef": id, "worktreePath": "/tmp/" + id, "isEditProtected": false,
+       "tags": [String](), "createdAt": "2026-03-17T00:00:00.000Z",
+       "status": ["dirty": false, "ahead": 0, "behind": 0, "remoteBehind": 0, "rebaseInProgress": false] as [String: Any]]
+    }
+    service.completeCapturedRequestForTesting(requestId: laneRequest, result: ["refreshedCount": 2, "lanes": lanes])
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !database.fetchActivePullRequestIds().contains("pr-late") && ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    XCTAssertEqual(Set(database.fetchPullRequestListItems().map(\.id)), ["pr-keep", "pr-history", "pr-merged", "pr-late"])
+    XCTAssertEqual(prCommandIds("prs.refresh").count, 0)
+    XCTAssertEqual(prCommandIds("prs.list").count, 4)
+
+    // A subsequent 304 must not start a second recovery for the orphan.
+    let unchanged = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
+    defer { unchanged.cancel() }
+    let unchangedId = try await nextListId(4)
+    service.completeCapturedRequestForTesting(requestId: unchangedId, result: [
+      "signature": "active-sig-2", "notModified": true,
+    ])
+    try await unchanged.value
+    XCTAssertEqual(prCommandIds("lanes.refreshSnapshots").count, 1)
+
+    // A normal lane read is already on the wire. Deliver the PR first.
+    let normal = Task { @MainActor in try await service.refreshLaneSnapshots() }
+    defer { normal.cancel() }
+    let normalId = try await nextListId(1, action: "lanes.refreshSnapshots")
+    let overlapping = Task { @MainActor in try await service.refreshPullRequestSnapshots(listOnlyActive: true) }
+    defer { overlapping.cancel() }
+    let overlappingId = try await nextListId(5)
+    var other = prDict(id: "pr-overlap", number: 7, state: "open")
+    other["laneId"] = "lane-overlap"
+    service.completeCapturedRequestForTesting(requestId: overlappingId, result: [
+      "signature": "active-sig-3", "prs": [prDict(id: "pr-keep", number: 1, state: "open"), incoming, other],
+    ])
+    var added = lanes[1]
+    added["id"] = "lane-overlap"
+    added["name"] = "Overlap"
+    added["worktreePath"] = "/tmp/lane-overlap"
+    service.completeCapturedRequestForTesting(requestId: normalId, result: [
+      "refreshedCount": 3, "lanes": lanes + [added],
+    ])
+    try await normal.value
+    try await overlapping.value
+    XCTAssertTrue(database.fetchActivePullRequestIds().contains("pr-overlap"))
+    XCTAssertEqual(prCommandIds("lanes.refreshSnapshots").count, 2)
+    XCTAssertEqual(prCommandIds("prs.list").count, 6)
+    XCTAssertTrue(prCommandIds("prs.refresh").isEmpty)
   }
 
   // MARK: - Helpers
