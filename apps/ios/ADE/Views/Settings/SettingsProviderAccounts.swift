@@ -44,9 +44,7 @@ func providerAccountRemoveMessage(hostName: String?) -> String {
 /// What "Remove login" does, in one line (desktop `removeOwnLogin.tsx`).
 func providerAccountRemoveLoginMessage(_ account: ProviderAccount, hostName: String?) -> String {
   let there = hostName ?? "the machine"
-  return account.provider == "codex"
-    ? "Stays signed in on \(there). Its copies elsewhere are removed."
-    : "Stays signed in on \(there). \(Brand.name) stops using it."
+  return "Stays signed in on \(there). \(Brand.name) stops using it."
 }
 
 /// What signing an account out does. The machine's own login is the one the
@@ -313,16 +311,6 @@ struct ProviderAccountsScreen: View {
             detail: balanceDetail(enabled: store.settings?.smartBalance ?? false),
             isOn: store.settings?.smartBalance ?? false
           ) { value in Task { await store.setSmartBalance(value) } }
-          .adeSettingsListRow()
-        }
-        if providerAccountOffersAutoStart(provider, snapshot: machine.quota) {
-          routingRow(
-            "Auto-start 5-hour windows",
-            symbol: "timer",
-            tint: .amber,
-            detail: ProviderAccountRoutingCopy.autoStartShort,
-            isOn: store.settings?.autoStartWindows ?? false
-          ) { value in Task { await store.setAutoStartWindows(value) } }
           .adeSettingsListRow()
         }
       }

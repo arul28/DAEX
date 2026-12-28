@@ -19,16 +19,8 @@ func providerAccountRoutingBadge(_ account: ProviderAccount, smartBalance: Bool,
 /// a section hint, which wraps as far as it needs.
 enum ProviderAccountRoutingCopy {
   static let smartBalanceOn = "New chats go to the account with the most weekly room to use before it resets. A chat at a limit moves to one with room."
-  static let autoStart = "When a window ends, one tiny request on the cheapest model starts the next. \(Brand.name) logs each one with its cost."
   /// One line, for a row beside a switch.
   static let smartBalanceOnShort = "Chats go to the account with the most room left."
-  /// One line, for a row beside a switch.
-  static let autoStartShort = "One tiny request starts the next window when one ends."
-}
-
-/// Auto-start is retired for both Claude and Codex.
-func providerAccountOffersAutoStart(_ provider: ProviderAccountProvider, snapshot: MobileUsageQuotaSnapshot?) -> Bool {
-  false
 }
 
 // MARK: - Account settings
@@ -365,15 +357,6 @@ struct ProviderAccountsInlineSection: View {
             hint: smartBalanceHint,
             isOn: store.settings?.smartBalance ?? false
           ) { value in Task { await store.setSmartBalance(value) } }
-        }
-        if providerAccountOffersAutoStart(provider, snapshot: machine.quota) {
-          switchRow(
-            "Auto-start 5-hour windows",
-            symbol: "timer",
-            tint: .amber,
-            hint: ProviderAccountRoutingCopy.autoStartShort,
-            isOn: store.settings?.autoStartWindows ?? false
-          ) { value in Task { await store.setAutoStartWindows(value) } }
         }
         if store.settings?.ownLoginRemoved == true {
           ADESettingsRow(

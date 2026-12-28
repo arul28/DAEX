@@ -639,7 +639,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 A send to a chat whose computer was deleted starts a server launch with
 `continueChat { machineKey, chatId, kind }` on the same lane and branch; the chat
 continues in the same row. The host checks the provider route again. A Claude
-subscription requires a CLI session on DAEX Cloud, even for a saved chat.
+or ChatGPT/Codex subscription requires a CLI session on DAEX Cloud, even for a
+saved chat (Codex SDK chats still run on a saved OpenAI API key).
 For supported routes, Claude, Codex and OpenCode chats and Claude Code and
 Codex CLIs restore a native capsule (`forkCapsules.ts`); other providers replay
 the saved transcript. The new computer moves the saved copy to its machine key
@@ -2595,6 +2596,13 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   subscription SDK chats. Choose **Run locally + Cloud** to keep the chat on
   your own computer and offload work, or switch models. A configured API key
   route can still run on the cloud host.
+- **Codex** also signs in separately on each computer. On a remote computer or
+  DAEX Cloud, the person finishes `codex login --device-auth` in a private
+  `auth-pty-*` terminal (staged in a private auth home so existing config does
+  not interfere), or saves an `OPENAI_API_KEY`. DAEX never carries ChatGPT/Codex
+  logins through the account vault. DAEX Cloud runs a ChatGPT/Codex subscription
+  in the CLI only; subscription SDK chats are refused unless a saved OpenAI API
+  key or non-OpenAI route is configured.
 - Eligible sign-ins also come down to the person's own computers that have
   none for that provider, never replacing a local one. A login the person removed
   from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
@@ -2617,8 +2625,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   wakes without credits; waking any other one asks first. Never a Mac or a
   borrowed computer. With no usable cloud computer, the page opens Home on that
   provider's model and DAEX Cloud, and the first chat asks for the sign-in.
-  Claude signs in at the CLI launch, and Codex, Copilot and Muse sign in on the
-  computer itself because their logins are never copied to the account vault.
+  Claude and Codex sign in through the private terminal sheet at CLI launch
+  (Codex can also use a saved OpenAI API key), while Copilot and Muse sign in
+  on the computer itself because their logins are never copied to the account
+  vault.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).
 - **Where each sign-in is** (read-only): a provider's page has one Accounts
   list, each account once with the computers it is on (a click shows how it got

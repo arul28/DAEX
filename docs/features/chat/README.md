@@ -1246,9 +1246,10 @@ it moved on.
   Continued on Claude Opus 5.`
 
 - **Hook:** `armUsageLimitAutoResume`, the one point every provider's
-  structured limit reaches. Rescue order: Smart balance's same-provider account
-  move first (keeps the model; a failed thread move falls to the chain instead
-  of a new chat), then the chain, then the chain's `end`. The move is a
+  structured limit reaches. Rescue order: for Claude, Smart balance's
+  same-provider account move first (keeps the model; a failed thread move falls
+  to the chain instead of a new chat), then the chain, then the chain's `end`.
+  Codex skips Smart balance and moves straight to the chain. The move is a
   `pendingUsageLimitMoves` entry of `kind: "chain"`: it waits for the limited
   turn's `done` (2-minute guard), honours the cross-machine move lock, and runs
   once per limit. A restart mid-wait keeps `fallbackChainState.pendingMove`

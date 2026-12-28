@@ -91,15 +91,14 @@ import { isImeComposing } from "../../../lib/imeComposition";
 import { useLatestCallback } from "../../../lib/stableIdentity";
 
 /**
- * The two picker families that map onto a multi-account CLI provider.
+ * The picker family that maps onto a smart-balanced CLI provider.
  *
- * Only Claude and Codex can hold more than one local login, so only their rails
+ * Only Claude Code supports Smart balance across local logins, so only its rail
  * can carry the smart-balance note. Named here rather than derived so an
  * unrelated family can never inherit a sentence about accounts it does not have.
  */
-const SMART_BALANCE_FAMILIES: Partial<Record<ProviderFamily, { provider: "claude" | "codex"; label: string }>> = {
+const SMART_BALANCE_FAMILIES: Partial<Record<ProviderFamily, { provider: "claude"; label: string }>> = {
   anthropic: { provider: "claude", label: "Claude Code" },
-  openai: { provider: "codex", label: "Codex CLI" },
 };
 
 /** A row (48px, fixed in ModelListRow) plus its 2px gap. Exact, so rows are never measured. */

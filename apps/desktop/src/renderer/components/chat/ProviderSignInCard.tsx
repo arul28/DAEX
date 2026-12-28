@@ -11,8 +11,9 @@
  * pasted code) and closes only once the machine reads the login back.
  *
  * A browser that has to come back to the machine's localhost only works when
- * the chat runs on the computer in front of the person; elsewhere the card
- * asks for the device-code form (Codex). Antigravity's Google sign-in always
+ * the chat runs on the computer in front of the person; for Claude and Codex
+ * on remote/cloud/web, the card opens the private sign-in terminal sheet
+ * (`ProviderTerminalSignInSheet`). Antigravity's Google sign-in always
  * ends on Google's page that shows a code, which is pasted here.
  * ADE relays what the person pastes into the CLI's own login and keeps
  * nothing.
@@ -185,7 +186,8 @@ type Flow = {
 
 /**
  * A sign-in that comes back to the machine's localhost finishes only in a
- * browser on that machine; from another screen Codex asks for its device code.
+ * browser on that machine; from another screen or web, Claude and Codex open
+ * the private terminal sign-in sheet instead.
  */
 function browserOnHost(runsHere: boolean): boolean {
   return runsHere && !isWebClientMode();
@@ -377,7 +379,7 @@ function useProviderSignInFlow(args: {
           });
           account = created.instance;
         }
-        const next = await api.loginStart({ id: account.id, ...(browserOnHost(runsHere) ? {} : { deviceAuth: true }) });
+        const next = await api.loginStart({ id: account.id });
         applyHost(seq, next, true);
         return;
       }

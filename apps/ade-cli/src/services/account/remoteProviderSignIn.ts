@@ -1,14 +1,14 @@
 /**
  * A provider sign-in on this computer that a person finishes on another
  * screen (C8): `ade providers sign-in <provider> --remote`, which ADE's server
- * runs over exec when the phone or the web asks. It starts the provider's own
- * sign-in in this brain, with the login runners the Settings sheet uses (they
- * outlive the short command), and answers with the link and code the CLI
+ * runs over exec when the phone or the web asks. It starts the agent CLI's own
+ * sign-in in this brain, with the agent-CLI login runner Settings uses (it
+ * outlives the short command), and answers with the link and code the CLI
  * printed. A pasted code goes to the runner's `submitCode` (`writeLoginCode`).
  *
- * `CLOUD_REMOTE_SIGN_IN` allows only device and pasted-code flows here.
- * Claude uses a private terminal on the target computer. The table refuses
- * `--remote` for it.
+ * `CLOUD_REMOTE_SIGN_IN` allows only agent-CLI device and pasted-code flows
+ * here. Claude and Codex use a private terminal on the target computer, and
+ * the table refuses `--remote` for both.
  */
 
 import {
@@ -44,9 +44,6 @@ type Runner = {
 };
 
 export type RemoteProviderSignInDeps = {
-  /** Codex accounts: their account's id is needed (the default one). */
-  providerAccounts: () => Promise<Runner & { start: (instanceId: string, options: { deviceAuth: boolean; timeoutMs?: number }) => RunnerStatus }>;
-  defaultInstanceId: (provider: "codex") => Promise<string>;
   /** The agent CLIs with their own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi). */
   agentClis: () => Promise<Runner & { start: (args: AgentCliLoginStartArgs) => Promise<RunnerStatus> }>;
   sleep?: (ms: number) => Promise<void>;
@@ -61,7 +58,6 @@ const VERDICT_POLL_MS = 500;
 /** Runner limit, independent of the cloud launch deadline. */
 const MAX_REMOTE_TIMEOUT_MS = 30 * 60_000;
 
-const PROVIDER_ACCOUNT = "p_";
 const AGENT_CLI = "c_";
 
 /** A runner's state as the phone and the web read it. */
@@ -105,7 +101,6 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
 
   const runnerOf = async (jobId: string): Promise<{ runner: Runner; loginId: string }> => {
     const trimmed = jobId.trim();
-    if (trimmed.startsWith(PROVIDER_ACCOUNT)) return { runner: await deps.providerAccounts(), loginId: trimmed.slice(PROVIDER_ACCOUNT.length) };
     if (trimmed.startsWith(AGENT_CLI)) return { runner: await deps.agentClis(), loginId: trimmed.slice(AGENT_CLI.length) };
     throw new Error("That sign-in is no longer running. Start it again.");
   };
@@ -115,23 +110,11 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
       const row = cloudRemoteSignInOf(provider);
       if (!row) throw new Error(`${BRAND.NAME} doesn't know the provider "${provider}".`);
       if (!cloudRemoteSignInRuns(row)) throw new Error(cloudRemoteSignInRefusal(row));
+      if (!isAgentCliLoginProvider(row.provider)) throw new Error(`${BRAND.NAME} can't run ${row.label}'s sign-in for another screen.`);
       const timeoutMs = timeoutOf(options);
-      let jobId: string;
-      let runner: Runner;
-      let status: RunnerStatus;
-      if (row.provider === "codex") {
-        const accounts = await deps.providerAccounts();
-        // The browser is on another screen: Codex signs in with a device code.
-        status = accounts.start(await deps.defaultInstanceId("codex"), { deviceAuth: true, ...(timeoutMs ? { timeoutMs } : {}) });
-        runner = accounts;
-        jobId = `${PROVIDER_ACCOUNT}${status.loginId}`;
-      } else {
-        if (!isAgentCliLoginProvider(row.provider)) throw new Error(`${BRAND.NAME} can't run ${row.label}'s sign-in for another screen.`);
-        const clis = await deps.agentClis();
-        status = await clis.start({ provider: row.provider, ...(timeoutMs ? { timeoutMs } : {}) });
-        runner = clis;
-        jobId = `${AGENT_CLI}${status.loginId}`;
-      }
+      const runner = await deps.agentClis();
+      let status = await runner.start({ provider: row.provider, ...(timeoutMs ? { timeoutMs } : {}) });
+      const jobId = `${AGENT_CLI}${status.loginId}`;
       // Answer within the server's short exec: once the link (and a code, for a device flow) is out.
       const until = Date.now() + FIRST_LINK_WAIT_MS;
       while (status.state === "running" && !(status.url && (row.remoteSignIn !== "device" || status.deviceCode)) && Date.now() < until) {

@@ -3711,8 +3711,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     whose id is not found here looks there by itself
     $ daex chat resume-now <session>                Send the usage-limit continue prompt now (alias: resume)
                                                     Exit 1 when the host reports no live usage limit.
-    $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
-                                                    Exit 1 when no other account can take it.
+    $ daex chat continue-on-account <session>       Continue a usage-limited Claude chat on another Claude account that still has room
+                                                    Claude only (use switch-account for Codex). Exit 1 when no other account can take it.
     $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a
@@ -4189,7 +4189,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   here, the switch is refused (the chat's MCP servers), it is the same model
   on the account that just hit the limit, or this chat left it at a limit that
   has not reset. Another model on the same account may run.
-  Smart balance, when on, moves accounts first and keeps the model.
+  Smart balance (Claude only), when on, moves accounts first and keeps the model.
   Setting a chain on a chat already paused at a limit moves it now. The chain
   moves with the chat to another machine. "Don't continue" does not stop it.
   Can fall FROM: Claude, Codex, Cursor, OpenCode, Copilot, Droid, Antigravity.
@@ -7967,7 +7967,7 @@ const REQUIRED_VALUE_HINTS: Readonly<Record<string, string>> = {
   sessionId: "a chat or CLI session id (`daex chat list --text` lists them)",
   workSessionId: "a chat, CLI or shell session id (`daex chat list --text` lists chats and CLI sessions; `daex terminal list --text` lists shells)",
   launchProvider: `a provider (--provider ${CHAT_PROVIDER_IDS.join(" | ")}), or shell for a plain terminal`,
-  signInProvider: "the provider to sign in, as the first word (daex providers sign-in codex --remote)",
+  signInProvider: "the provider to sign in, as the first word (daex providers sign-in grok --remote)",
   chatSessionId: "a chat id (`daex chat list --text` lists them)",
   prId: "a PR number or id (`daex prs list --text` lists them)",
   prUrlOrNumber: "a PR URL or number (`daex prs list --text` lists them)",
@@ -27653,8 +27653,8 @@ function buildProxyPlan(args: string[]): CliPlan {
  * link and code. `sign-in-code <job> --stdin` passes a code pasted from the
  * provider's page (on stdin only, so it is not in this process's arguments);
  * `sign-in-status <job>` reads where it stands. Only `--remote` exists: a
- * sign-in on this screen is Settings › Providers. Claude uses a private
- * terminal on the target computer and cannot use this command.
+ * sign-in on this screen is Settings › Providers. Claude and Codex use a
+ * private terminal on the target computer and cannot use this command.
  */
 function buildRemoteSignInPlan(group: "sign-in" | "sign-in-code" | "sign-in-status", args: string[]): CliPlan {
   if (group === "sign-in") {
@@ -40496,14 +40496,9 @@ async function runServe(
   }
 
   // A provider sign-in a person finishes on another screen (`ade providers
-  // sign-in --remote`): the login runners live here, in the brain, so they
-  // outlive the short command ADE's server runs over exec.
+  // sign-in --remote`): the agent-CLI login runner lives here, in the brain,
+  // so it outlives the short command ADE's server runs over exec.
   const remoteProviderSignIn = embedded ? null : createRemoteProviderSignIn({
-    providerAccounts: async () => (await import("../../desktop/src/main/services/providerAccounts/machineProviderLoginRunner")).getMachineProviderLoginRunner(),
-    defaultInstanceId: async (provider) => {
-      const { getMachineProviderInstanceStore } = await import("./services/providerInstances/providerInstanceStore");
-      return getMachineProviderInstanceStore().getDefault(provider).id;
-    },
     agentClis: async () => {
       const runner = (await import("../../desktop/src/main/services/ai/machineAgentCliLoginRunner")).getMachineAgentCliLoginRunner();
       return {
@@ -49100,7 +49095,7 @@ function formatProviderAccounts(value: unknown): string {
       ? `Removed the provider account. Its config directory is still on disk at ${home}.`
       : "Removed the provider account. Nothing on disk was deleted.";
   }
-  // getSettings / setSettings → { settings: { smartBalance, autoStartWindows } }
+  // getSettings / setSettings → { settings: { smartBalance } }
   const settingsRecord = isRecord(record.settings)
     ? record.settings
     : typeof record.smartBalance === "boolean"
@@ -49109,7 +49104,6 @@ function formatProviderAccounts(value: unknown): string {
   if (settingsRecord && typeof settingsRecord.smartBalance === "boolean") {
     return renderKeyValues(`${BRAND.NAME} provider account settings`, [
       ["smart balance", settingsRecord.smartBalance ? "on" : "off"],
-      ["auto-start windows", "off"],
     ]);
   }
   // rename / setDefault / setAccent → { instance }

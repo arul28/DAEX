@@ -66,7 +66,7 @@ export type ProviderLoginClass = "fixed" | "renewing";
  * How a provider reaches ADE Cloud:
  * - `carried`: ADE copies its sign-in into the account.
  * - `fallback`: sign in on the cloud computer, or use a key.
- * - `never`: ADE never copies it (Claude Code signs in on each computer).
+ * - `never`: ADE never copies it (Claude Code and Codex sign in on each computer).
  */
 export type ProviderLoginCarry = "carried" | "fallback" | "never";
 
@@ -182,20 +182,6 @@ export type ProviderLoginOffHere = {
   provider: ProviderLoginProvider;
   account: { email: string | null; id: string | null } | null;
   removed: boolean;
-};
-
-/**
- * A Codex account a computer has besides its base login (Settings › Providers ›
- * Accounts). It is not in `signIns`: DAEX Cloud uses the base login.
- */
-export type ProviderLoginCodexAccount = {
-  /** For `setOnComputer` and `signOutEverywhere`. */
-  key: string;
-  account: { email: string | null; id: string | null } | null;
-  origin: { label: string; machineKey?: string };
-  where?: WhereScope;
-  /** The account's id on the computer that answers, or null when it is not there. */
-  instanceId: string | null;
 };
 
 /**
@@ -407,8 +393,6 @@ export type ProviderLoginStatus = {
   applied: ProviderLoginApplied[] | null;
   /** The accounts that are off on this computer. Absent from a DAEX that can't switch one off. */
   offHere?: ProviderLoginOffHere[];
-  /** The Codex accounts besides the base logins. */
-  codexAccounts?: ProviderLoginCodexAccount[];
   /**
    * Account-level GitHub credentials in the vault (`integration/github-cli`
    * and `integration/github`) that DAEX Cloud uses alongside the DAEX GitHub

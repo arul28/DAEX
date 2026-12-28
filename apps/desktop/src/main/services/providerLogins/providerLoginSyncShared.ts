@@ -480,8 +480,6 @@ export type ProviderLoginSyncDeps = {
     restoredCodes(provider: ProviderLoginProvider): readonly string[];
     forgetRestored(provider: ProviderLoginProvider, codes: readonly string[]): void;
   };
-  /** End one Codex login at OpenAI ("Sign out everywhere"), from its `auth.json`. False when that failed. */
-  endCodexLogin?: (authJson: Buffer) => Promise<boolean>;
   /** End one opencode.ai login at OpenCode's server, from its credential value. False when that failed. */
   endOpenCodeLogin?: (value: Record<string, unknown>) => Promise<boolean>;
   /** Sign out here of a login DAEX doesn't copy (`providerOwnSignOut.ts`). */

@@ -6,9 +6,9 @@ import UIKit
 /// A chat's last turn stopped because its agent is signed out on the chat's
 /// machine (`errorInfo.agentCli`, read into `WorkChatEnvelope.signedOutAgent`).
 /// The card takes the composer's place and runs that provider's own sign-in on
-/// the chat's machine, through the same host commands the desktop uses
-/// (`providerAccounts.login*` for Claude and Codex, `ai.cliLogin*` for the CLIs
-/// ADE signs in headlessly, `ai.antigravitySignIn*`), sent to that machine's
+/// the chat's machine: Claude and Codex open the private sign-in terminal
+/// (`ClaudeTerminalSignInSheet` over `pty.authTerminal`), while the other CLIs
+/// use `ai.cliLogin*` and `ai.antigravitySignIn*` routed to that machine's
 /// connection. The phone only opens the link, shows the code, and passes back
 /// a pasted code; the login lands on the machine. Once the machine reads it
 /// back, the turn that stopped is sent again.
@@ -52,8 +52,8 @@ private func workProviderSignInVia(_ provider: String) -> String? {
 }
 
 enum WorkProviderSignInKind: Equatable {
-  /// A Claude or Codex account on the machine.
-  case account(ProviderAccountProvider)
+  /// Claude or Codex on the machine: signed in via `ClaudeTerminalSignInSheet` (`pty.authTerminal`).
+  case terminal
   /// An agent CLI ADE signs in headlessly there.
   case cli
   case antigravity
@@ -63,7 +63,7 @@ enum WorkProviderSignInKind: Equatable {
 
 func workProviderSignInKind(_ provider: String) -> WorkProviderSignInKind {
   let id = provider.lowercased()
-  if let account = ProviderAccountProvider(rawValue: id) { return .account(account) }
+  if ProviderAccountProvider(rawValue: id) != nil { return .terminal }
   switch id {
   case "copilot", "grok", "kimi", "droid", "muse", "devin": return .cli
   case "antigravity": return .antigravity
@@ -296,30 +296,10 @@ final class WorkProviderSignInController: ObservableObject {
     }
   }
 
-  /// The account this controller made on the machine, for a retry.
-  private var createdAccountId: String?
-
   /// Starts the provider's sign-in on the machine. False when there is
   /// nothing to wait for (a newer attempt took over, or no flow here).
   private func begin(on host: ProviderAccountsHost, kimiRegion: String, attempt current: Int) async throws -> Bool {
     switch kind {
-    case .account(let accountProvider):
-      let client = ProviderAccountsClient(host: host)
-      let accounts = try await client.list(accountProvider)
-      // A retry after a create that went through uses that account, never a second one.
-      let account = accounts.first(where: { $0.id == instanceId })
-        ?? accounts.first(where: { $0.id == createdAccountId })
-        ?? accounts.first(where: \.isDefault)
-      let target: ProviderAccount
-      if let account {
-        target = account
-      } else {
-        target = try await client.create(accountProvider)
-        createdAccountId = target.id
-      }
-      let login = try await client.startLogin(id: target.id, provider: accountProvider)
-      guard current == attempt else { return false }
-      apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
     case .cli:
       var args: [String: Any] = ["provider": provider]
       if provider == "kimi" { args["kimiRegion"] = kimiRegion }
@@ -330,7 +310,7 @@ final class WorkProviderSignInController: ObservableObject {
       let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStart", args: ["method": "oauth-personal"])
       guard current == attempt else { return false }
       applyAntigravity(raw)
-    case .settings:
+    case .terminal, .settings:
       phase = .idle
       return false
     }
@@ -371,10 +351,6 @@ final class WorkProviderSignInController: ObservableObject {
         }
       ) {
         switch kind {
-        case .account:
-          let login = try await ProviderAccountsClient(host: host).submitLoginCode(loginId: loginId, code: trimmed)
-          guard current == self.attempt else { return }
-          self.apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
         case .cli:
           let raw = try await host.runProviderAccountsCommand("ai.cliLoginSubmitCode", args: ["loginId": loginId, "code": trimmed])
           guard current == self.attempt else { return }
@@ -383,7 +359,7 @@ final class WorkProviderSignInController: ObservableObject {
           let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInComplete", args: ["flowId": loginId, "callbackUrl": trimmed])
           guard current == self.attempt else { return }
           self.applyAntigravity(raw)
-        case .settings:
+        case .terminal, .settings:
           return
         }
       }
@@ -439,13 +415,11 @@ final class WorkProviderSignInController: ObservableObject {
     let kind = self.kind
     return {
       switch kind {
-      case .account:
-        _ = try? await ProviderAccountsClient(host: host).cancelLogin(loginId: loginId)
       case .cli:
         _ = try? await host.runProviderAccountsCommand("ai.cliLoginCancel", args: ["loginId": loginId])
       case .antigravity:
         _ = try? await host.runProviderAccountsCommand("ai.antigravitySignInCancel", args: ["flowId": loginId])
-      case .settings:
+      case .terminal, .settings:
         break
       }
     }
@@ -466,11 +440,6 @@ final class WorkProviderSignInController: ObservableObject {
       poll: { [weak self] in
         guard let self, current == self.attempt else { return }
         switch self.kind {
-        case .account:
-          guard let loginId = self.loginId else { return }
-          let login = try await ProviderAccountsClient(host: host).loginStatus(loginId: loginId)
-          guard current == self.attempt else { return }
-          self.apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
         case .cli:
           guard let loginId = self.loginId else { return }
           let raw = try await host.runProviderAccountsCommand("ai.cliLoginStatus", args: ["loginId": loginId])
@@ -480,7 +449,7 @@ final class WorkProviderSignInController: ObservableObject {
           let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:])
           guard current == self.attempt else { return }
           self.applyAntigravity(raw)
-        case .settings:
+        case .terminal, .settings:
           return
         }
       },

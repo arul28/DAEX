@@ -353,7 +353,7 @@ function cloudModels(): CloudModelCatalog {
   return {
     version: "preview",
     providers: [
-      ...([["claude", "Claude", "url_paste"], ["codex", "Codex", "device"]] as const).map(([provider, label, remoteSignIn]) => {
+      ...([["claude", "Claude", "terminal"], ["codex", "Codex", "terminal"]] as const).map(([provider, label, remoteSignIn]) => {
         const models = listModelDescriptorsForProvider(provider).filter((model) => !model.deprecated).map((model) => ({
           id: model.id,
           displayName: model.displayName,

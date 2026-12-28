@@ -49,7 +49,7 @@ import { createCapture } from "./providerLoginCapture";
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { setCopilotCarriedToken } from "./providerLoginCopilotEnv";
 import { createGate } from "./providerLoginGate";
-import { installProviderLoginGate, installSharedSignOut, notifyProviderLoginPass } from "./providerLoginHooks";
+import { installProviderLoginGate, notifyProviderLoginPass } from "./providerLoginHooks";
 import { clearProviderLoginState } from "./providerLoginState";
 import { createStatus } from "./providerLoginStatus";
 import { OFF_MESSAGES, SHORT_WAIT_GATE_LIMIT_MS, createSyncShared, isSavedKeySource, type ProviderLoginSyncDeps, type SyncJobs } from "./providerLoginSyncShared";
@@ -163,8 +163,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
       // An own computer's turn waits only when its copy of a sign-in is about to end.
       installProviderLoginGate(deps.cloudComputer ? gate : ownComputerGate());
       releases.push(() => installProviderLoginGate(null));
-      installSharedSignOut(whereActions.signOutHere);
-      releases.push(() => installSharedSignOut(null));
       void refreshAccess();
     },
     stop(): void {

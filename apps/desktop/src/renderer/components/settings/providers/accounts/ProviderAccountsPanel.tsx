@@ -8,7 +8,7 @@
  * each has left, and how to add another without disturbing the ones already
  * signed in.
  *
- * Layout: one slim routing strip (smart balance, auto-start; on a provider's
+ * Layout: one slim routing strip (smart balance for Claude; on a provider's
  * page it is each computer's, in its Details), then one card per account in a
  * responsive grid, so a wide window shows accounts side by side
  * instead of stretching one row across it. Each card's usage IS the top-bar
@@ -19,10 +19,9 @@
  * account is on, and the accounts that are only on other computers follow.
  * "Add account" then asks which computer the sign-in runs on.
  *
- * The routing switches are gated on the fact that makes them meaningful —
- * smart balance on there being more than one account, auto-start on the
- * provider reporting a five-hour window — because an inert switch still reads
- * as a promise.
+ * The routing switch is gated on the fact that makes it meaningful — smart
+ * balance for Claude on there being more than one account — because an inert
+ * switch still reads as a promise.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
@@ -204,7 +203,7 @@ export function ProviderAccountsView({
   // quota, so it does not count in the header.
   const cards = machineFirst ? instances.filter(hasAccountCard) : instances;
   const loginCount = countProviderLogins(machineFirst ? cards.filter(providerInstanceHasAccount) : cards);
-  const shown = routingSwitchesShown(provider, instances, settings, snapshot);
+  const shown = routingSwitchesShown(provider, instances, settings);
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
   /** A checked computer signs in right here when the login can't be copied to it. */
   const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
@@ -558,7 +557,7 @@ export function ProviderAccountsView({
           </div>
         ) : null}
 
-        {machineFirst ? <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline /> : routing && (shown.smartBalance || shown.autoStart) ? (
+        {machineFirst ? <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline /> : routing && shown.smartBalance ? (
           <div
             style={{
               display: "flex",

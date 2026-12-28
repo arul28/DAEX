@@ -10,7 +10,6 @@
  * never heard of instead of dropping it.
  */
 import {
-  autoStartWindowType,
   providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceProvider,
@@ -168,25 +167,6 @@ export function accountUsageLine(
 ): string | null {
   return formatAccountUsage(accountUsagePercents(snapshot, provider, instance))
     ?? accountUsageNotice(snapshot, provider, instance);
-}
-
-/**
- * True when ADE can auto-start this provider's window and the provider reports
- * that window at all.
- *
- * The toggle is about that window specifically, so a provider ADE has no opener
- * for, or a plan with no such window, must not be offered a control that could
- * never do anything — an inert switch is a promise the product does not keep.
- */
-export function providerOffersAutoStart(
-  snapshot: UsageSnapshot | null,
-  provider: ProviderInstanceProvider,
-): boolean {
-  const windowType = autoStartWindowType(provider);
-  if (!windowType) return false;
-  return (snapshot?.windows ?? []).some(
-    (window) => window.provider === provider && window.windowType === windowType,
-  );
 }
 
 /**

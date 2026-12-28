@@ -173,7 +173,7 @@ enum CloudNoComputerFixtureData {
     decode(#"""
     {"providers":[
       {"provider":"claude","label":"Claude","remoteSignIn":"terminal","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-haiku-4-5","displayName":"Claude Haiku 4.5"},{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
-      {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
+      {"provider":"codex","label":"Codex","remoteSignIn":"terminal","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"qwen","label":"Qwen","remoteSignIn":"api_key","defaultModelId":"qwen/qwen3-coder","models":[{"id":"qwen/qwen3-coder","displayName":"Qwen3 Coder"}]},
       {"provider":"antigravity","label":"Antigravity","remoteSignIn":"desktop","defaultModelId":"antigravity/gemini-3-pro","models":[{"id":"antigravity/gemini-3-pro","displayName":"Gemini 3 Pro"}]}
     ]}
@@ -186,7 +186,7 @@ enum CloudNoComputerFixtureData {
     decode(#"""
     {"providers":[
       {"provider":"claude","label":"Claude","remoteSignIn":"terminal","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
-      {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
+      {"provider":"codex","label":"Codex","remoteSignIn":"terminal","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"opencode","label":"OpenCode","remoteSignIn":"api_key","defaultModelId":"opencode/opencode/big-pickle","models":[
         {"id":"opencode/ade-free/deepseek-v4.1-flash-1214","displayName":"DeepSeek V4.1 Flash 1214","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/ade-free/glm-5.3-flash","displayName":"GLM 5.3 Flash","free":{"source":"ade-free","badge":"ad-supported"}},
@@ -250,7 +250,7 @@ private enum CloudSignInFixture {
     case "devin":
       return card(signIn: #"{"provider":"devin","label":"Devin","kind":"url_paste","jobId":"j2","url":"https://example.com/sign-in/fake","needsPastedCode":true,"reason":"The sign-in page changed. Open it again.","expiresAt":\#(soon - 12 * 60_000),"charge":{"free":false,"sentence":"This Medium computer uses credits while it waits."}}"#, provider: "devin")
     case "device":
-      return card(signIn: #"{"provider":"codex","label":"Codex","kind":"device","jobId":"j3","url":"https://example.com/device/fake","userCode":"FAKE-1234","expiresAt":\#(soon),\#(free)}"#, provider: "codex")
+      return card(signIn: #"{"provider":"grok","label":"Grok","kind":"device","jobId":"j3","url":"https://example.com/device/fake","userCode":"FAKE-1234","expiresAt":\#(soon),\#(free)}"#, provider: "grok")
     case "api_key":
       return card(signIn: #"{"provider":"qwen","label":"Qwen","kind":"api_key","signInId":"qwen","reason":"Save your Qwen API key. \#(Brand.cloudName) keeps it for every cloud computer.",\#(free)}"#, provider: "qwen")
     case "old":

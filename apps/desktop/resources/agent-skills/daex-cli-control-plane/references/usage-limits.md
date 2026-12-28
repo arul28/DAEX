@@ -68,9 +68,10 @@ between steps rather than in a loop. Common requests:
   `daex chat create --lane <lane> --provider claude --instance <account> --model <id> --prompt "…"`.
 - **Use another machine's accounts.** Read them with `--machine <name>`, then
   start the chat there: `daex chat create --machine <name> --lane <lane there> --provider claude --instance <account> --model <id> …`.
-  For a Claude subscription, choose one of the person's own computers signed
-  in to Claude Code. DAEX Cloud accepts subscriptions in Claude CLI sessions
-  only. An offline machine can't take chats.
+  For a Claude or ChatGPT/Codex subscription, choose one of the person's own
+  computers signed in to that provider. DAEX Cloud accepts subscriptions in
+  Claude and Codex CLI sessions only (Codex SDK chats require a saved OpenAI
+  API key or custom route). An offline machine can't take chats.
 
 The same login on two machines is one quota; `--all-machines` says so under the
 table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
@@ -83,7 +84,7 @@ When the user asks to keep going now on another account, move the same chat
 (same conversation, nothing restarted) instead of starting a new one:
 
 ```bash
-daex chat continue-on-account <session>                 # an account that still has room; exit 1 when none has
+daex chat continue-on-account <session>                 # Claude only: an account that still has room; exit 1 when none has
 daex chat switch-account <session> --account <email>    # a specific Claude or Codex account
 ```
 
@@ -121,7 +122,7 @@ daex chat fallback clear --text
   left; `--end stop` shows the limit and waits for the user.
 - `--return-when-reset` goes back to the model the chain left once its limit
   resets (between turns; after 30 minutes when no reset time is known).
-- Smart balance, when on, moves accounts first and keeps the model.
+- Smart balance (Claude only), when on, moves accounts first and keeps the model.
 - A step is skipped (the chat's notice says why) when its provider is not
   signed in here, the switch is refused (MCP servers it cannot honour), it is
   the same model on the account that just hit the limit, or this chat left it

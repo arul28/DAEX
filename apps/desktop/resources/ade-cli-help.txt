@@ -779,8 +779,8 @@ Work chats
                                                     whose id is not found here looks there by itself
     $ daex chat resume-now <session>                Send the usage-limit continue prompt now (alias: resume)
                                                     Exit 1 when the host reports no live usage limit.
-    $ daex chat continue-on-account <session>       Continue a usage-limited chat on another account that still has room
-                                                    Exit 1 when no other account can take it.
+    $ daex chat continue-on-account <session>       Continue a usage-limited Claude chat on another Claude account that still has room
+                                                    Claude only (use switch-account for Codex). Exit 1 when no other account can take it.
     $ daex chat switch-account <session> --account <email>  Move a Claude or Codex chat to another account; same conversation
                                                     Accounts: daex providers accounts list. Exit 1 when refused.
     $ daex chat fallback show|set|clear [session]   The chat's fallback chain: backup models it moves down at a

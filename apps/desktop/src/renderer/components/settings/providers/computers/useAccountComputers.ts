@@ -52,11 +52,8 @@ function followLoginSwitch(
       if (stopped) return;
       const local = status.providers.find((row) => row.provider === provider)?.local;
       if (!local) return;
-      // Saved Codex accounts also appear on computers that have no copy.
-      const extra = provider === "codex" && status.codexAccounts?.some((entry) =>
-        entry.instanceId != null && keys.includes(entry.key));
-      if (!extra && (local.state === "settling" || local.state === "not_checked")) return;
-      const present = Boolean(extra || (local.key && keys.includes(local.key)));
+      if (local.state === "settling" || local.state === "not_checked") return;
+      const present = Boolean(local.key && keys.includes(local.key));
       if (present !== on) return;
       stop();
       completed();
@@ -189,7 +186,6 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   const copied = !signsInOnEach(provider);
   /** Why nothing can be copied now (signed out, no DAEX Cloud, sign-ins off). */
   const copyOff = copied && signIns.account?.thisComputer.capture === "off" ? signIns.account.thisComputer.message : null;
-  const extraOnly = copies.length > 0 && copies.every((copy) => copy.slot === "extra" && provider === "codex");
   /** Another account in the one place that a tool (or DAEX Cloud) has for it. */
   const rivalOn = (computer: SignInComputer) => (computer.kind !== "cloud" && isProviderInstanceProvider(provider) ? undefined : where.accounts.find((other) =>
     other !== account && (other.group === account.group || other.kind === "key") && other.places.some((place) => place.computer.id === computer.id)));
@@ -201,7 +197,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     if (copyOff) return row(held, place?.how ?? "Not signed in", true);
     if (computer.kind === "cloud") {
       if (provider === "copilot") return row(held, place?.how ?? "Uses your GitHub login", true);
-      return extraOnly ? row(false, "Uses your main Codex account", true) : row(held, place?.how ?? "Not used there");
+      return row(held, place?.how ?? "Not used there");
     }
     const read = signIns.reads.get(computer.id) ?? { state: "loading" as const };
     if (read.state === "loading") return row(held, "Checking…", true);

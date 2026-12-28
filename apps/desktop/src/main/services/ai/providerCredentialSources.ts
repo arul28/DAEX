@@ -5,8 +5,6 @@ import { createHash } from "node:crypto";
 import { isRecord, safeJsonParse } from "../shared/utils";
 import { runReapedCommand } from "../shared/runReapedCommand";
 
-const CODEX_TOKEN_REFRESH_DAYS = 8;
-
 export type LocalAuthSource =
   | "claude-credentials-file"
   | "codex-auth-file"
@@ -14,25 +12,12 @@ export type LocalAuthSource =
 
 export type CodexLocalAuthCredentials = {
   accessToken: string;
-  lastRefresh?: number;
   source?: Extract<LocalAuthSource, "codex-auth-file">;
 };
 
 function extractStringField(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
   for (const key of keys) {
     if (typeof obj[key] === "string") return obj[key] as string;
-  }
-  return undefined;
-}
-
-function extractTimestampField(obj: Record<string, unknown>, ...keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = obj[key];
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-    if (typeof value === "string" && value.trim()) {
-      const parsed = Date.parse(value);
-      if (Number.isFinite(parsed)) return parsed;
-    }
   }
   return undefined;
 }
@@ -48,7 +33,6 @@ function parseCodexCredentials(parsed: Record<string, unknown>): CodexLocalAuthC
   if (!token) return null;
   return {
     accessToken: token,
-    lastRefresh: extractTimestampField(parsed, "last_refresh", "lastRefresh"),
     source: "codex-auth-file",
   };
 }
@@ -324,15 +308,5 @@ export async function readCodexCredentials(
   }
 }
 
-export function isCodexTokenStale(creds: CodexLocalAuthCredentials): boolean {
-  if (!creds.lastRefresh) return false;
-  const ageMs = Date.now() - creds.lastRefresh;
-  return ageMs > CODEX_TOKEN_REFRESH_DAYS * 24 * 60 * 60 * 1000;
-}
-
 /** Whether a saved OAuth login can still work: the one rule, shared with the sign-in sync and Settings. */
 export { savedLoginUsability, type SavedLoginUsability } from "../../../shared/savedLoginUsability";
-
-export const _testing = {
-  parseCodexCredentials,
-};

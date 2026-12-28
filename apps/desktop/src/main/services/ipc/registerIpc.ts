@@ -149,7 +149,7 @@ import {
 import type { AcpChatProvider, ConvertImageToJpegResult, VoiceHangUpReason } from "../../../shared/types/chat";
 import { appendEvent as perfAppend, isRunActive as isPerfRunActive } from "../perf/perfLog";
 import { isAdeUsageRangePreset, isAdeUsageScope, isCtoNotesFile } from "../../../shared/types";
-import { isProviderLoginAction, type ProviderLoginStatus as AccountSignInsStatus } from "../../../shared/types/providerLogins";
+import { isProviderLoginAction } from "../../../shared/types/providerLogins";
 import type { MachineInventoryDetail } from "../../../shared/types/machineInventory";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
@@ -237,7 +237,6 @@ import { isUsageSnapshot, type AccountLiveQuotaFetcher, type AccountRollupFetche
 import { getMachineProviderLoginRunner } from "../providerAccounts/machineProviderLoginRunner";
 import { refreshProviderAccounts } from "../providerAccounts/refreshProviderAccounts";
 import { removeProviderAccount, signOutProviderAccount } from "../providerAccounts/signOutProviderAccount";
-import { installSharedSignOut } from "../providerLogins/providerLoginHooks";
 import { bootedUsageScopeRoot } from "../usage/bootedUsageScope";
 import { readGithubContributionCalendar } from "../usage/githubActivityStats";
 import {
@@ -14070,23 +14069,6 @@ export function registerIpc({
       throw carryExpected(error, new Error(stripErrorTransportWrapper(error.message)));
     }
   };
-  // "Sign out" of a Codex account with no project open runs here: the brain knows
-  // whether other computers have a copy, and removes only this computer's.
-  installSharedSignOut(localRuntimeConnectionPool ? async (instanceId) => {
-    const status = await callLocalMachineDomain("providerLogins.call", "provider_logins", "status", { provider: "codex" }) as AccountSignInsStatus;
-    const key = instanceId === "codex"
-      ? status.providers.find((row) => row.provider === "codex")?.local.key
-      : status.codexAccounts?.find((account) => account.instanceId === instanceId)?.key;
-    const { reason, message } = status.thisComputer;
-    if (reason === "ade_cloud_unknown" || reason === "vault_unavailable") throw new AdeExpectedError(message ?? "Try again in a moment.", "environment");
-    // With the copies off, the provider's own logout ends this login.
-    if (reason || !key) return false;
-    const { change } = await callLocalMachineDomain("providerLogins.call", "provider_logins", "setOnComputer", {
-      provider: "codex", key, on: false, evenIfInUse: true,
-    }) as AccountSignInsStatus;
-    if (change?.result === "failed") throw new Error(change.message);
-    return true;
-  } : null);
   const readActionRequest = (arg: unknown): { action: string; args: unknown } => {
     const request = arg && typeof arg === "object" ? arg as { action?: unknown; args?: unknown } : {};
     return { action: typeof request.action === "string" ? request.action : "", args: request.args };

@@ -46,12 +46,11 @@ type AccountSignInSheetProps = SignInMachine & {
 };
 
 /**
- * Add a login for one provider, or sign an existing one in again. The host
- * runs the provider's own login for THIS account's config home in a private
- * PTY (`provider_instances.loginStart`) and reports the link, a device code,
- * and whether it waits for a pasted code. The outcome is read, not assumed:
- * the host verifies the account's saved login when the CLI exits, and the
- * sheet polls that status.
+ * Add a login for one provider, or sign an existing one in again. On remote,
+ * cloud, or hosted web, Claude and Codex open the private sign-in terminal
+ * sheet (`ProviderTerminalSignInSheet`). Locally on Desktop, the host runs the
+ * provider's own login for THIS account's config home (`provider_instances.loginStart`)
+ * and verifies the account's saved login when the CLI exits.
  */
 function AccountSignInSheet({
   provider,
@@ -173,14 +172,13 @@ function AccountSignInSheet({
         if (notOn.size) throw err;
       });
     }
-    // On another machine, or in the hosted web client, the browser is not on
-    // the account's computer, so a sign-in that returns to its localhost fails.
-    const browserOnHost = isThisMachine && !isWebClientMode();
+    // On remote, cloud, or hosted web, Claude and Codex take the private
+    // terminal sheet; local Desktop runs `loginStart` directly on this computer.
     if (terminal) {
       if (aliveRef.current && startSeqRef.current === seq) setTerminalId(id);
       return;
     }
-    const next = await api.loginStart!({ id, ...(browserOnHost ? {} : { deviceAuth: true }) });
+    const next = await api.loginStart!({ id });
     // A later start replaced this reply; its status is the real one.
     if (seq !== startSeqRef.current) {
       if (isProviderLoginLive(next)) void api.loginCancel?.({ loginId: next.loginId }).catch(() => undefined);

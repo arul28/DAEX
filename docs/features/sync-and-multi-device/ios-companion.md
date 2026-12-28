@@ -1224,8 +1224,9 @@ device. Sections receive plain snapshots from
 - **AI accounts** are per machine (`ProviderAccountsMachinePicker`, each machine
   with its own stores and quota snapshot). `providerAccounts.list`, `getSettings`
   and `refresh` are viewer-allowed; changes and sign-in are controller-only.
-  Sign-in runs the host's login; the phone relays a pasted code or shows a
-  device code.
+  Claude and Codex sign in through the private terminal sheet
+  (`ClaudeTerminalSignInSheet` over `pty.authTerminal`) with an optional API-key
+  save path; other providers use the host's login relay / device-code flow.
 - **Signed-out agent in a chat** (`WorkProviderSignInCard`) signs in on the
   chat's machine and resends the last message. Before a send,
   `workProviderSignedOutBeforeSend` applies the desktop's test.

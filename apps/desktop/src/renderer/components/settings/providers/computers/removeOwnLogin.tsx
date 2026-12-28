@@ -77,9 +77,8 @@ export function pageRemoveLoginTarget(args: {
 }
 
 /** The confirm's one line. `where` is "on <computer>", or null for the several-computers picker. */
-function removeLoginMessage(provider: ProviderInstanceProvider, where: string | null, alone: boolean): string {
+function removeLoginMessage(where: string | null, alone: boolean): string {
   const stays = where ? `Stays signed in ${where}.` : "Stays signed in.";
-  if (provider === "codex") return `${stays} Its copies elsewhere are removed.`;
   if (!where) return `${stays} Pick where ${BRAND.NAME} stops using it.`;
   return alone ? `${stays} Chats will ask you to sign in.` : `${stays} ${BRAND.NAME} stops using it.`;
 }
@@ -103,7 +102,7 @@ export async function removeOwnLoginFlow(args: {
     }
     const ok = await confirmDialog({
       title: `Remove ${email}?`,
-      message: removeLoginMessage(provider, `on ${there}`, target.alone),
+      message: removeLoginMessage(`on ${there}`, target.alone),
       confirmLabel: "REMOVE",
       destructive: true,
       size: "md",
@@ -113,7 +112,7 @@ export async function removeOwnLoginFlow(args: {
   } else {
     const result = await checkboxConfirmDialog({
       title: `Remove ${email}?`,
-      message: removeLoginMessage(provider, null, false),
+      message: removeLoginMessage(null, false),
       confirmLabel: "REMOVE",
       destructive: true,
       size: "md",

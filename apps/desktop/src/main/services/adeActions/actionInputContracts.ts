@@ -972,7 +972,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.resumeUsageLimitNow --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
     continueUsageLimitOnAlternate: {
-      description: "Continue a usage-limited chat on another signed-in account that still has room. Starts a new chat; the original chat stays parked.",
+      description: "Continue a usage-limited Claude chat on another signed-in Claude account that still has room. Starts a new chat; the original chat stays parked. Claude only (for Codex, use chat.switchAccount).",
       input: "object { sessionId: string }",
       example: "daex actions run chat.continueUsageLimitOnAlternate --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
@@ -2330,10 +2330,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getSettings: {
       description:
-        "Read the per-provider account settings: whether new chats spread across signed-in accounts, and whether the "
-        + "provider's accounts start with the machine on Windows.",
+        "Read the per-provider account settings: whether new Claude chats spread across signed-in accounts (smartBalance; always false for Codex).",
       input: "object { provider: \"claude\" | \"codex\" }",
-      example: "daex actions run provider_instances.getSettings --input-json '{\"provider\":\"codex\"}' --text",
+      example: "daex actions run provider_instances.getSettings --input-json '{\"provider\":\"claude\"}' --text",
     },
     setSettings: {
       description:
@@ -2342,7 +2341,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "belong to one account and need instanceId. Use null to clear them. nickname, mainPromptCacheTtl, "
         + "subagentPromptCacheTtl and onExtraUsage are Claude only.",
       input: "object { provider: \"claude\" | \"codex\", instanceId?: string, settings: { smartBalance?: boolean, "
-        + "autoStartWindows?: boolean, compaction?: object | null, mainPromptCacheTtl?: \"5m\" | \"1h\" | null, "
+        + "compaction?: object | null, mainPromptCacheTtl?: \"5m\" | \"1h\" | null, "
         + "nickname?: string | null, subagentPromptCacheTtl?: \"1h\" | null, "
         + "onExtraUsage?: \"stop\" | null } }",
       example: "daex actions run provider_instances.setSettings --input-json '{\"provider\":\"claude\",\"settings\":{\"smartBalance\":true}}' --text",
@@ -2415,21 +2414,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "applies when that computer is back on. `__ade_cloud__` is DAEX Cloud. The answer's `change` says what happened. "
         + "Only the DAEX desktop app calls it.",
       input: "object { provider: string, key?: string, slot?: string, on: boolean, machineKey?: string, replace?: boolean, evenIfInUse?: boolean }",
-      example: "(desktop only) provider_logins.setOnComputer {\"provider\":\"codex\",\"key\":\"codex/3f9a0c11d2e4.base\",\"on\":false}",
+      example: "(desktop only) provider_logins.setOnComputer {\"provider\":\"grok\",\"key\":\"grok/3f9a0c11d2e4.base\",\"on\":false}",
     },
     chooseComputers: {
       description:
         "Choose the computers the next new sign-in of a provider on this computer is for (kept for 30 minutes), before the "
         + "person signs in. Without it, a new sign-in is for every computer. Only the DAEX desktop app calls it.",
       input: "object { provider: string, where: { mode: \"everywhere\" | \"only\" | \"except\", machines: string[] } | null }",
-      example: "(desktop only) provider_logins.chooseComputers {\"provider\":\"codex\",\"where\":{\"mode\":\"only\",\"machines\":[\"mk_1\"]}}",
+      example: "(desktop only) provider_logins.chooseComputers {\"provider\":\"grok\",\"where\":{\"mode\":\"only\",\"machines\":[\"mk_1\"]}}",
     },
     signOutEverywhere: {
       description:
         "End one account: every computer and DAEX Cloud removes its copy, and the provider ends the login when it can. "
         + "Only the DAEX desktop app calls it.",
       input: "object { provider: string, key: string, evenIfInUse?: boolean }",
-      example: "(desktop only) provider_logins.signOutEverywhere {\"provider\":\"codex\",\"key\":\"codex/3f9a0c11d2e4.base\"}",
+      example: "(desktop only) provider_logins.signOutEverywhere {\"provider\":\"grok\",\"key\":\"grok/3f9a0c11d2e4.base\"}",
     },
   },
 };

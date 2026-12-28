@@ -10,7 +10,7 @@
  *   on the left, the provider's own settings, compaction, API keys and the
  *   initial context window on the right, all about the computer picked. For
  *   Claude and Codex the computer's account choice (which account new chats
- *   use, Smart balance, Auto-start) heads it.
+ *   use, and Smart balance for Claude) heads it.
  *
  * The page's scope is This computer. Another computer's details and sign-in
  * run under that computer's own scope (`OnComputer`), so nothing they do can

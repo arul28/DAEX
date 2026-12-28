@@ -213,19 +213,6 @@ export function countProviderLoginInUse(provider: string, instanceIds?: readonly
   return count;
 }
 
-/** Signs a Codex account out of this computer only, when its login is one the account's computers share; false when it isn't. */
-type SharedSignOut = (instanceId: string) => Promise<boolean>;
-let sharedSignOut: SharedSignOut | null = null;
-
-export function installSharedSignOut(next: SharedSignOut | null): void {
-  sharedSignOut = next;
-}
-
-/** Before a Codex logout, which ends the login on every computer that has a copy. Rejects when the copy here could not go. */
-export async function signOutOfSharedLogin(instanceId: string): Promise<boolean> {
-  return sharedSignOut ? await sharedSignOut(instanceId) : false;
-}
-
 export function notifyProviderLoginsChanged(): void {
   for (const hooks of [...runtimes]) {
     try {

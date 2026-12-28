@@ -5,13 +5,16 @@ webhooks) silently when a run is low-confidence or held for review. Scoring,
 the queue, cwd checks and secret resolution all run in the brain that owns the
 project; the renderer edits and shows them.
 
-## Unattended Claude runs
+## Unattended Claude and Codex runs
 
 Standalone unattended Automations and always-on Scouts require a route that
-does not use a Claude subscription. `unattendedClaude.ts` checks the launch
-environment on the computer doing the work. A saved model name alone cannot
-establish that the run uses an API key. The brain validates drafts and checks
-again at turn start, including for a configured API key helper.
+does not use a Claude or ChatGPT/Codex subscription. `unattendedClaude.ts`
+(`unattendedSubscriptionRefusal` / `unattendedSubscriptionTurnRefusal`,
+returning `UNATTENDED_CLAUDE_NOTICE` or `UNATTENDED_CODEX_NOTICE`) checks the
+launch environment and Codex config/auth state on the computer doing the work.
+A saved model name alone cannot establish that the run uses an API key. The
+brain validates drafts and checks again at turn start, including for a
+configured API key helper or non-OpenAI Codex provider route.
 
 ## Source file map
 

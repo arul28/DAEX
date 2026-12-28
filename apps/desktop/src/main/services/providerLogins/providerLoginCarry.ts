@@ -12,9 +12,10 @@
  * - A login in an OS keychain or keyring is never read here. `osStore` only
  *   says that one exists, for `status`. It is read only when the person
  *   allows it (Antigravity's Allow, `providerLoginAllow.ts`), never in a pass.
- * - Claude's own login and Pi's Anthropic login are never carried, and
- *   neither is an Anthropic login held by OpenCode: only OpenCode's own
- *   opencode.ai sign-in travels.
+ * - Claude's and Codex's own logins and Pi's Anthropic login are never carried,
+ *   and neither is an Anthropic login held by OpenCode: only OpenCode's own
+ *   opencode.ai sign-in travels. (Codex keeps its locator solely for applying a
+ *   saved `OPENAI_API_KEY` on DAEX Cloud.)
  * - A login kept in a database (OpenCode's `opencode.db`) is never read as a
  *   file. Its spec names a `store`, which gives a mark and the one login.
  *

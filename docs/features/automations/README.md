@@ -5,9 +5,10 @@ execution surface (an agent chat or a built-in action chain), an optional tool
 palette and output contract, and guardrails. They sit between the CTO
 (stateful, chat-driven) and raw cron (deterministic, no AI).
 
-Standalone unattended Automations cannot use a Claude subscription. Choose
-an Anthropic API key, Bedrock, Vertex AI, a custom provider or another model
-provider. This restriction also applies to [always-on Scouts](../bots/README.md).
+Standalone unattended Automations cannot use a Claude or ChatGPT/Codex
+subscription. Choose an Anthropic or OpenAI API key, Bedrock, Vertex AI, a
+custom provider or another model provider. This restriction also applies to
+[always-on Scouts](../bots/README.md).
 
 There is no autonomous Linear intake: rules can react to Linear events or write
 to Linear as an action, but nothing auto-routes issues to agents.

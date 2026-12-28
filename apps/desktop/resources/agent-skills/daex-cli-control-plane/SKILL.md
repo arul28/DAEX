@@ -575,8 +575,9 @@ When a provider hits a usage limit, DAEX parks the chat and resumes it on its
 own when the limit resets. Nothing is lost, so the default is to wait; do not
 start another chat to work around it. When the user asks to keep going on
 another account, move this same chat there: `daex chat continue-on-account
-<session>` (picks an account with room; exits 1 when none has any), or
-`daex chat switch-account <session> --account <email>` to name one.
+<session>` (Claude only — picks a Claude account with room; exits 1 when none
+has any), or `daex chat switch-account <session> --account <email>` to name a
+specific Claude or Codex account.
 `daex chat status <session> --text` shows a `resume` line while a limit is live. To resume early, switch
 accounts, or answer the user's questions about limits, read
 `references/usage-limits.md`. When the user wants other models to take over at

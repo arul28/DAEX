@@ -1138,8 +1138,8 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    one of the person's own computers (never DAEX Cloud; its page is
    `machine=ade-cloud&provider=X`, opened from its chip). For Claude and Codex
    it starts with that computer's account choice: **New chats use** and, for
-   Claude only, **Smart balance** (`ComputerAccountSettings.tsx`; Codex smart
-   balance and Auto-start 5-hour windows are retired).
+   Claude only, **Smart balance** (`ComputerAccountSettings.tsx`; Smart balance
+   is Claude-only, and Auto-start 5-hour windows is retired for all providers).
    This computer's Details use the page's scope; another computer's run under
    that computer's scope (`ProviderOnComputer`, `MachineRouted`, its pin,
    `part="details"`), so nothing they do lands on This computer; an offline one
@@ -1171,7 +1171,11 @@ sign-in go through `scrubSupportText` (`shared/supportText.ts`): no secrets,
 email addresses or home folder, while the rest of a path stays (`~/.grok`).
 
 - **Sign-in** happens in-app on the owning machine: Claude and Codex through the
-  account sheet, Cursor and Antigravity through their browser sign-ins, Grok,
+  account sheet (on remote computers, DAEX Cloud, and hosted web, through the
+  private sign-in terminal running `claude auth login` or
+  `codex login --device-auth`; on DAEX Cloud, subscription SDK chats are refused
+  for both while Codex can also use a saved `OPENAI_API_KEY`), Cursor and
+  Antigravity through their browser sign-ins, Grok,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
   `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt), OpenCode
   subscriptions in `OAuthConnectModal.tsx` (settles on
@@ -1236,10 +1240,13 @@ A machine can hold several Claude and several Codex logins. Each is a config
 directory selected at launch by `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Other
 providers have one identity per machine.
 
-Claude Code manages sign-in separately on each computer. For a remote computer,
-choose it in Settings and finish `claude auth login` in its private terminal.
-On DAEX Cloud a subscription requires a CLI session. **Run locally + Cloud**
-keeps the Claude chat on your computer and lets it offload work.
+Claude Code and Codex manage sign-in separately on each computer. For a remote
+computer or DAEX Cloud, choose it in Settings and finish `claude auth login` or
+`codex login --device-auth` in its private sign-in terminal (never ask for the
+code in chat). Codex can also use a saved `OPENAI_API_KEY` for API-billed
+routes. On DAEX Cloud a Claude or ChatGPT/Codex subscription requires a CLI
+session. **Run locally + Cloud** keeps the chat on your computer and lets it
+offload work.
 
 - **Registry**: the brain owns `provider-instances.json` in the machine DAEX
   home. It is not a SQLite table, because every table with a primary key
@@ -1290,9 +1297,12 @@ keeps the Claude chat on your computer and lets it offload work.
   empty. DAEX never copies Codex logins to the account vault
   (`retireCodexCopies` removes legacy vault copies only); local Codex accounts
   stay on their own computer.
-- **Add account** creates the account and runs `provider_instances.loginStart`;
-  the sheet polls `loginStatus`. For another machine and hosted web, Codex
-  uses `--device-auth` so the browser need not reach a localhost port.
+- **Add account** creates the account and signs it in: on remote computers,
+  DAEX Cloud, hosted web, and iPhone, Claude and Codex run the private terminal
+  sign-in (`pty.authTerminal`; Codex stages `codex login --device-auth` in a
+  private auth home) with an optional API-key save path. Locally on Desktop,
+  `provider_instances.loginStart` runs the host login directly (and remains
+  available on the host for older clients).
 - Hosted Web keeps the Providers overview visible when a computer disconnects.
   Open Claude Code to choose a computer or Codex to manage accounts on the
   connected computer. iPhone uses a computer picker inside both providers.
