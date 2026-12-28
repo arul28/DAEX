@@ -532,6 +532,7 @@ export function showCloudLaunchRecord(
   fact("signIn", waiting
     ? {
       kind: waiting.kind,
+      ...(waiting.providerInstanceId ? { providerInstanceId: waiting.providerInstanceId } : {}),
       label: waiting.label,
       url: waiting.url,
       userCode: waiting.userCode,

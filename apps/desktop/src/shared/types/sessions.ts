@@ -835,6 +835,8 @@ export type AuthTerminalCreateArgs = {
 
 /** Live, controller-only traffic. Never queue, persist or replay a write. */
 export type AuthTerminalRequest = {
+  /** Monotonic per terminal. A repeated batch only reads the current frame. */
+  inputSeq?: number;
   ptyId: string;
   offset?: number;
   data?: string;
@@ -852,7 +854,13 @@ export type AuthTerminalFrame = {
   email?: string | null;
 };
 
-export type PtyCreateArgs = {
+type PtyAutomationOrigin = {
+  automationId?: string;
+  automationRunId?: string;
+  surface?: "automation";
+};
+
+export type PtyCreateArgs = PtyAutomationOrigin & {
   sessionId?: string;
   /** Allow callers to pre-assign a new session id instead of only resuming an existing tracked session. */
   allowNewSessionId?: boolean;
@@ -913,6 +921,9 @@ export type PtyCreateArgs = {
    * path-list delimiters native to a pinned remote host.
    */
   runtimeCliLaunch?: {
+    automationId?: string;
+    automationRunId?: string;
+    surface?: "automation";
     provider: AgentChatCliLaunchProvider;
     permissionMode: AgentChatPermissionMode;
     droidPermissionMode?: AgentChatDroidPermissionMode | null;
@@ -1041,7 +1052,7 @@ export type PtyDisposeResult = {
  * typed at its prompt only while the prompt is free: never over a turn that is
  * still running, and never into a CLI whose process has ended.
  */
-export type AgentCliTypeArgs = {
+export type AgentCliTypeArgs = PtyAutomationOrigin & {
   sessionId: string;
   attachments?: AgentChatFileRef[];
   text: string;
@@ -1087,7 +1098,7 @@ export type AgentCliTypeResult = {
   typedAtOnce?: true;
 };
 
-export type PtySendToSessionArgs = {
+export type PtySendToSessionArgs = PtyAutomationOrigin & {
   /** The Work continuation composer inserts chat mention tokens. Raw PTY sends stay literal. */
   expandMentions?: boolean;
   attachments?: AgentChatFileRef[];
@@ -1223,7 +1234,7 @@ export type ChatTerminalReadResult = {
   exitCode?: number | null;
 };
 
-export type ChatTerminalWriteArgs = {
+export type ChatTerminalWriteArgs = PtyAutomationOrigin & {
   terminalId?: string | null;
   ptyId?: string | null;
   chatSessionId?: string | null;

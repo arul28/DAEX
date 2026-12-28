@@ -6,6 +6,15 @@ import SwiftUI
 // DAEX Cloud's checks before a start through the account.
 // Each screen maps the answers to its own page, toast and draft.
 
+/// A model picked with a stored key keeps that route on both launch surfaces.
+func workLaunchCredential(_ modelId: String, option: WorkModelOption?, catalog: CloudCatalogProvider?) -> String? {
+  (option?.id == modelId ? option?.credentialId : nil) ?? catalog?.models.first { $0.id == modelId }?.credentialId
+}
+
+func workCloudClaudeRequiresCli(onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil) -> Bool {
+  onCloud && provider == "claude" && credentialId == nil && presetId == nil
+}
+
 // MARK: - The request
 
 extension WorkChatStartRequest {
@@ -23,6 +32,7 @@ extension WorkChatStartRequest {
     copilotAutoTier: String?,
     modelOption: WorkModelOption?,
     presetId: String?,
+    credentialId: String? = nil,
     accountId: String?,
     issues: [WorkLaunchIssue],
     rawText: String,
@@ -52,6 +62,7 @@ extension WorkChatStartRequest {
         piModelId: modelOption?.piModelId
       ),
       presetId: presetId,
+      credentialId: presetId == nil ? credentialId ?? workLaunchCredential(modelId, option: modelOption, catalog: nil) : nil,
       accountId: accountId,
       issues: issues,
       rawText: rawText,
@@ -140,6 +151,7 @@ struct WorkChatStartCalls {
       pendingDisplayName: request.opener,
       presetId: request.presetId,
       instanceId: request.accountId,
+      credentialId: request.credentialId,
       lead: request.lead,
       commandId: commandId
     )
@@ -255,6 +267,7 @@ struct WorkChatStartCalls {
       fastMode: request.cliFastMode,
       presetId: request.presetId,
       instanceId: request.accountId,
+      credentialId: request.credentialId,
       linearIssues: request.issues.compactMap(\.linearIssue),
       cols: 48,
       rows: 24,

@@ -684,7 +684,7 @@ struct CloudSavedModelsCompact: Codable, Equatable {
   /// else `[id, name, efforts]`, the efforts joined with commas. How the
   /// computer runs the model can follow (`CloudSavedModelRoute`).
   struct Entry: Codable, Equatable {
-    private struct Route: Decodable {
+    private struct Route: Codable {
       /// The key saved in DAEX that the model runs with.
       let c: String?
     }
@@ -692,11 +692,13 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     let id: String
     let displayName: String?
     let efforts: String
+    let credentialId: String?
 
-    init(id: String, displayName: String?, efforts: String) {
+    init(id: String, displayName: String?, efforts: String, credentialId: String? = nil) {
       self.id = id
       self.displayName = displayName
       self.efforts = efforts
+      self.credentialId = credentialId
     }
 
     init(from decoder: Decoder) throws {
@@ -708,22 +710,19 @@ struct CloudSavedModelsCompact: Codable, Equatable {
       let id = try row.decode(String.self)
       let name = try? row.decode(String.self)
       let efforts = (try? row.decode(String.self)) ?? ""
-      // The phone sends a model change with no key, and the computer refuses
-      // such a model without its key: the list drops this row alone.
-      if (try? row.decode(Route.self))?.c != nil {
-        throw DecodingError.dataCorruptedError(in: row, debugDescription: "runs on a saved key")
-      }
-      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: efforts)
+      let route = try? row.decode(Route.self)
+      self.init(id: id, displayName: name.flatMap { nonEmptyTrimmed($0) }, efforts: efforts, credentialId: nonEmptyTrimmed(route?.c))
     }
 
     func encode(to encoder: Encoder) throws {
-      guard let displayName else {
+      guard displayName != nil || credentialId != nil else {
         var only = encoder.singleValueContainer()
         try only.encode(id)
         return
       }
       var row = encoder.unkeyedContainer()
-      try row.encode(contentsOf: [id, displayName, efforts])
+      try row.encode(contentsOf: [id, displayName ?? "", efforts])
+      if let credentialId { try row.encode(Route(c: credentialId)) }
     }
   }
 
@@ -737,6 +736,7 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     /// The name and efforts; nil when the wire named only the id.
     let displayName: String?
     let reasoningTiers: [String]?
+    var credentialId: String? = nil
   }
 
   /// When the computer saved the list, by its own clock (ms). 0: not known.
@@ -783,12 +783,12 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     var seen = Set<String>()
     for group in groups {
       for model in group.providers.flatMap(\.subsections).flatMap(\.models) {
-        // A chat can't run a model that only Cursor's CLI has, and the phone can't pick one that runs on a saved key (`Entry`).
-        guard model.cursorAvailability?.sdk != false, model.credentialId == nil, seen.insert(model.id).inserted else { continue }
+        // A chat can't run a model that only Cursor's CLI has.
+        guard model.cursorAvailability?.sdk != false, seen.insert(model.id).inserted else { continue }
         let own = group.key == "opencode" ? openCodeRegistryParts(model.id) : nil
         let efforts = (model.reasoningEfforts ?? []).map(\.effort).joined(separator: ",")
         providers[group.key, default: [:]][own?.source ?? "", default: []]
-          .append(Entry(id: own?.modelId ?? model.id, displayName: model.displayName, efforts: efforts))
+          .append(Entry(id: own?.modelId ?? model.id, displayName: model.displayName, efforts: efforts, credentialId: model.credentialId))
       }
     }
     self.savedAt = savedAt
@@ -817,7 +817,8 @@ struct CloudSavedModelsCompact: Codable, Equatable {
             provider: provider,
             source: source.isEmpty ? nil : source,
             displayName: entry.displayName,
-            reasoningTiers: entry.displayName == nil ? nil : entry.efforts.split(separator: ",").map(String.init)
+            reasoningTiers: entry.displayName == nil ? nil : entry.efforts.split(separator: ",").map(String.init),
+            credentialId: entry.credentialId
           ))
         }
       }

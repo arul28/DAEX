@@ -5594,7 +5594,7 @@ export type AgentChatPrewarmDraftResult = {
     | "provider_not_supported";
 };
 
-export type AgentChatImportExternalSessionArgs = {
+export type AgentChatImportExternalSessionArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   provider: AgentChatImportProvider;
   externalSessionId: string;
   laneId: string;
@@ -5686,7 +5686,7 @@ export type AgentChatCliLaunchProvider =
  * issue through `ade linear`. The kickoff prompt is submitted to the agent on
  * launch. Provider/model/permission build the startup command server-side.
  */
-export type AgentChatLaunchCliArgs = {
+export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
   laneId: string;
@@ -5800,9 +5800,7 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
     && (CROSS_MACHINE_HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);
 }
 
-export type AgentChatHandoffArgs = {
-  automationId?: string;
-  automationRunId?: string;
+export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   sourceSessionId: string;
   targetModelId: ModelId;
   mode?: "brief" | "fork";

@@ -75,7 +75,7 @@ struct TerminalSessionScreen: View {
   /// pairing with no machine identity.
   @State private var sessionMachineKey: String?
   /// Whether the connection the screen streams over still serves the
-  /// session's machine. While false, the screen sends nothing.
+  /// session's machine. Raw terminal input needs this live link.
   @State private var linkLive = true
   /// That connection is being dialed again after a return to the app. The
   /// screen stays as it was; only the stream follows `linkLive`.
@@ -573,6 +573,18 @@ struct TerminalSessionScreen: View {
   /// CLI's prompt only once that prompt is free. The bar keeps the text unless
   /// the computer has it.
   private func sendMessage(_ text: String, attachments: [AgentChatFileRef], clientMessageId: String) async -> TerminalMessageSendResult {
+    if let target = syncService.cloudCliQueueTarget(sessionId: session.id, machineKey: sessionMachineKey, attachments: attachments) {
+      switch await AccountCloudStore.shared.queueSend(
+        machineKey: target.machineKey, chatId: target.chatId, messageId: clientMessageId, text: text, using: syncService
+      ) {
+      case .queued:
+        return .queued("Queued while \(Brand.cloudName) wakes the computer")
+      case .routeMissing, .botComputerGone:
+        return .kept("\(Brand.cloudName) can't continue this CLI yet. Continue it from \(Brand.name) on a computer.")
+      case .refused(let message), .failed(let message):
+        return .kept(message)
+      }
+    }
     do {
       let outcome: WorkCliTypeOutcome
       if remoteTerminal != nil {
@@ -1001,6 +1013,7 @@ private struct TerminalSignInHold: View {
   let instanceId: String?
   let onReleased: (_ signedIn: Bool) -> Void
   @State private var showingSignIn = false
+  @State private var savedClaudeKey = false
   @State private var releasing = false
   @State private var problem: String?
 
@@ -1025,6 +1038,7 @@ private struct TerminalSignInHold: View {
         Text("Continue on \(machine) to open this session.").font(.caption)
       } else {
         if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
+        if savedClaudeKey { Text("API key saved. This terminal still needs its Claude login.").font(.caption) }
         HStack {
           if provider == "claude" {
             if problem != nil {
@@ -1058,7 +1072,7 @@ private struct TerminalSignInHold: View {
     .sheet(isPresented: $showingSignIn) {
       if let host {
         if provider == "claude" {
-          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId) { _ in
+          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId, onKeySaved: { savedClaudeKey = true }) { _ in
             release(signedIn: true)
           }
         } else {

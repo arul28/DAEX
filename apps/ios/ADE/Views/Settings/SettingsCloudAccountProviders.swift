@@ -77,12 +77,13 @@ struct SettingsCloudAccountProviders: View {
     saveGeneration += 1
     savesOut += 1
     if savesOut > 1 { savesOverlapped = true }
-    return SettingsCloudKeySave(generation: saveGeneration, stamp: launches.signInsStamp())
+    return SettingsCloudKeySave(generation: saveGeneration, stamp: launches.signInsStamp(), owner: AccountService.shared.currentPairingAuthorization)
   }
 
   private func finishSave(_ reply: CloudAccountSignIns?, save: SettingsCloudKeySave) {
     savesOut -= 1
-    if let reply, save.generation == saveGeneration {
+    if let reply, save.generation == saveGeneration, save.owner == AccountService.shared.currentPairingAuthorization {
+      signInsError = nil
       signIns = reply
       // The new chat's free default reads the same answer (`workCloudNothingSignedIn`).
       launches.noteAccountSignIns(reply, savedAt: save.stamp)
@@ -94,16 +95,24 @@ struct SettingsCloudAccountProviders: View {
 
   private func loadSignIns() async {
     let stamp = launches.signInsStamp()
+    let owner = AccountService.shared.currentPairingAuthorization
+    let generation = saveGeneration
+    func current() -> Bool {
+      owner == AccountService.shared.currentPairingAuthorization && stamp == launches.signInsStamp() && generation == saveGeneration
+    }
     guard let client = await syncService.cloudServerClient() else {
+      guard current() else { return }
       signInsError = "Sign in to \(Brand.name) again to see your saved keys."
       return
     }
     do {
       let read = try await client.accountSignIns()
+      guard current() else { return }
       signIns = read
       launches.noteAccountSignIns(read, readAt: stamp)
       signInsError = nil
     } catch {
+      guard current() else { return }
       signInsError = cloudServerFailureMessage(error)
     }
   }
@@ -113,6 +122,7 @@ struct SettingsCloudAccountProviders: View {
 private struct SettingsCloudKeySave {
   let generation: Int
   let stamp: AccountSignInsStamp
+  let owner: AccountPairingAuthorization?
 }
 
 private struct SettingsCloudProviderRow: View {

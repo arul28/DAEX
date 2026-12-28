@@ -68,6 +68,10 @@ extension HubInlineComposer {
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
     errorIsGitHubHold = false
+    guard !cloudClaude || sessionMode == .cli else {
+      errorMessage = "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
+      return false
+    }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -115,6 +119,7 @@ extension HubInlineComposer {
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
         presetId: nil,
+        credentialId: cloudCredentialId,
         accountId: nil,
         issues: issues,
         rawText: rawText,
@@ -148,6 +153,7 @@ extension HubInlineComposer {
       modelId: modelId,
       reasoningEffort: reasoningEffort,
       codexFastMode: codexFastMode,
+      credentialId: request.credentialId,
       piMetadata: request.piMetadata,
       wire: request.wire,
       projectId: project.id,
@@ -514,9 +520,8 @@ extension HubInlineComposer {
       prompt: workLaunchChatOpener(opener, issues: sessionMode == .cli ? issues : issues.filter { $0.contextAttachment == nil }),
       provider: entry.provider,
       modelId: modelId,
-      cli: sessionMode == .cli || (entry.provider == "claude"
-        && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
-        && entry.models.first(where: { $0.id == modelId })?.credentialId == nil),
+      cli: sessionMode == .cli,
+      credentialId: cloudCredentialId,
       effort: reasoningEffort,
       fast: codexFastMode && entry.models.contains { $0.id == modelId && $0.fast },
       runtimeMode: runtimeMode,

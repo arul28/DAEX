@@ -10,6 +10,7 @@ import { codedError } from "../../shared/codedError";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import { CLOUD_SEND_ANSWER_WAIT_MS, chatSendReach, clearQueuedChatPicks, isCloudPin, noteQueuedChatPicksSent, peekQueuedChatPicks, queuedSendSettings, replaceCloudConnectionTargets, replaceSavedChatLocations, savedChatSession, savedChatSnapshot, withSavedChatReads } from "./cloudSavedChats";
 import { peekCloudTranscriptDiskCache, resetCloudTranscriptDiskCacheForTests } from "./cloudTranscriptDiskCache";
+import { remapTerminalTabs, savedTerminalSession, terminalTabSwaps, type TerminalRoster } from "./cloudSavedTerminals";
 
 const PIN = {
   kind: "remote",
@@ -108,6 +109,47 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
     answer();
     expect(await result).toBe("resolves");
   });
+});
+
+it("keeps a foreign CLI open, active, selected and in its grid through sleep and wake on the same computer", () => {
+  const copy = (machineKey: string) => savedTerminalSession({
+    machineKey, sessionId: "cli", kind: "cli", toolType: "codex", status: "running", title: null,
+    laneId: "lane", laneName: null, projectKey: null, projectId: null, parentChatId: null,
+    instanceId: null, lastActivityAt: null, lineCount: 0, bytes: 0, updatedAt: 1,
+  });
+  const saved = copy("key-a");
+  const other = copy("key-b");
+  const live = { ...saved, id: "cli", cloudSavedCopy: false };
+  const awake = {
+    sessionsById: new Map([[live.id, live]]), boundRemoteTargetId: null,
+    slices: [{ machineId: "target-a", accountMachineKey: "KEY-A", online: true, sessions: [live] }],
+  };
+  const asleep = { sessionsById: new Map([[saved.id, saved], [other.id, other]]), boundRemoteTargetId: null, slices: [] };
+  const tabs = (id: string) => ({
+    openItemIds: ["chat", id], activeItemId: id, selectedItemId: id,
+    gridSets: [{ id: "grid", layoutId: "layout", sessionIds: [id, "chat"] }],
+  });
+  const missingOwners = new Map<string, string>();
+  const swap = (view: ReturnType<typeof tabs>, previous: TerminalRoster, current: TerminalRoster) =>
+    remapTerminalTabs(view, terminalTabSwaps(new Set(view.openItemIds), current, previous,
+      (target) => target === "target-a" ? "key-a" : null, () => false, missingOwners));
+  const sleeping = swap(tabs(live.id), awake, asleep);
+  expect(sleeping).toEqual(tabs(saved.id));
+  expect(swap(sleeping, asleep, awake)).toEqual(tabs(live.id));
+
+  // The bound computer's pin expires before its saved overview answers.
+  const bound = { ...awake, boundRemoteTargetId: "target-a", slices: [] };
+  const empty = { ...bound, sessionsById: new Map() };
+  const unrelated = { ...empty, sessionsById: new Map([[other.id, other]]) };
+  const waiting = swap(tabs(live.id), bound, empty);
+  const stillWaiting = swap(waiting, empty, unrelated);
+  expect(stillWaiting).toEqual(tabs(live.id));
+  expect(swap(stillWaiting, unrelated, asleep)).toEqual(tabs(saved.id));
+
+  // Closing it during the gap must forget that owner, even if the id is reused.
+  swap(tabs(live.id), bound, empty);
+  swap(tabs("another"), empty, empty);
+  expect(swap(tabs(live.id), empty, asleep)).toEqual(tabs(live.id));
 });
 
 describe("a chat's older history while its ADE Cloud computer sleeps and wakes", () => {

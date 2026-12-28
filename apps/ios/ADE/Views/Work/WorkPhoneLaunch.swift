@@ -33,6 +33,7 @@ struct WorkChatStartRequest {
   var wire: WorkRuntimeWireFields
   var piMetadata: WorkPiModelMetadata?
   var presetId: String?
+  var credentialId: String? = nil
   var accountId: String?
   var issues: [WorkLaunchIssue]
   /// The person's words, trimmed: a CLI's first input.

@@ -242,9 +242,12 @@ function fitsPoll(labels: string[]): boolean {
     && new Set(labels).size === labels.length;
 }
 
+const isTerminalWait = ({ providerMetadata: meta }: PendingInputRequest): boolean =>
+  Boolean(meta?.cliWaitSessionId || meta?.claude_cloud_sign_in || meta?.cloudLaunchSignIn);
+
 /** A request that must never go through a text: only the person may answer it, or an answer is a secret. */
 const mustBeInApp = (request: PendingInputRequest): boolean =>
-  isUserOnlyConsentCard(request.providerMetadata) || (request.questions ?? []).some((question) => question.isSecret);
+  isTerminalWait(request) || isUserOnlyConsentCard(request.providerMetadata) || (request.questions ?? []).some((question) => question.isSecret);
 
 export function createBotTexting(deps: BotTextingDeps) {
   const { logger, now } = deps;
@@ -438,10 +441,17 @@ export function createBotTexting(deps: BotTextingDeps) {
    * that a text can't answer (its subagent stopped, or it needs the app): the
    * chat takes the text itself, and waiting for that card could hold it for good.
    */
-  const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
-    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests.find((request) =>
-      !((mustBeInApp(request) || request.kind === "plan_approval" || request.subagent)
-        && leftByRestart(host, request))) ?? null;
+  const openRequest = (host: BotTextingHost, notify = false): PendingInputRequest | null => {
+    let childWait: PendingInputRequest | null = null;
+    for (const request of host.chat.listPendingInputs({ sessionId: host.sessionId }).requests) {
+      if ((mustBeInApp(request) || request.kind === "plan_approval" || request.subagent) && leftByRestart(host, request)) continue;
+      // The child waits in the app. Its link must never take an answer,
+      // hold a text, or hide a question the Scout itself is asking.
+      if (request.subagent && isTerminalWait(request)) childWait ??= request;
+      else return request;
+    }
+    return notify ? childWait : null;
+  };
 
   const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
     const itemId = pendingInputItemId(request);
@@ -481,11 +491,11 @@ export function createBotTexting(deps: BotTextingDeps) {
     const host = await deps.host(botId);
     // A chat can take a while to open: texting may be off by now, or for another scout or phone.
     if (!isLive(own) || !byText()) return;
-    const request = openRequest(host);
+    const request = openRequest(host, true);
     // The newest text closes this one: nobody has to answer it.
     if (!request || pendingInputItemId(request) === state.closes) return;
     const asked = state.asked;
-    if (pendingInputItemId(request) !== asked?.itemId) await ask(botId, request, 0, []);
+    if (pendingInputItemId(request) !== asked?.itemId || (!asked.inApp && mustBeInApp(request))) await ask(botId, request, 0, []);
     // Cut off by a restart: the same step again, under the same key, so it can't arrive twice.
     else if (asked.sending && asked !== sendingAsk) await ask(botId, request, asked.index, asked.answers);
   };
@@ -524,7 +534,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     const itemId = pendingInputItemId(request);
     const asked = state.asked?.itemId === itemId ? state.asked : null;
     if (!asked) return false;
-    if (asked.inApp) {
+    if (asked.inApp || mustBeInApp(request)) {
       await say(botId, `I'm still waiting on you in ${BRAND.NAME}: ${linkOf(botId)}`, `wait:${eventId}`);
       return false;
     }

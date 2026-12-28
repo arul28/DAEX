@@ -39,7 +39,7 @@ import {
   writeMessageJournal,
   type MessageChannel,
 } from "../account/cloudLaunchMessages";
-import { SIGN_IN_WAIT_MS, waitForSignIn, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
+import { SIGN_IN_WAIT_MS, waitForSignIn, type LaunchRoute, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../../desktop/src/shared/adeCloud/chatQueue";
@@ -86,10 +86,10 @@ export type CloudChatQueueDeps = {
    * `wait` while this computer's launch still makes it.
    */
   restoreChat?: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
-  /** The chat's provider here; null when the chat is gone. */
-  chatProvider: (projectId: string, sessionId: string) => Promise<string | null>;
-  /** The chat's current model, for a message that names none: a free model needs no sign-in. */
-  chatModelId?: (projectId: string, sessionId: string) => Promise<string | null>;
+  /** Read the saved provider, model and sign-in route together after wake or restore. */
+  chatRoute: (projectId: string, sessionId: string) => Promise<({
+    provider: string; modelId?: string | null;
+  } & Pick<LaunchRoute, "presetId" | "credentialId" | "instanceId">) | null>;
   /** Resolves when the chat has no running turn (an event wait, never a poll); false at the wait's limit. */
   waitForChatIdle: (projectId: string, sessionId: string) => Promise<boolean>;
   sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
@@ -405,11 +405,17 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           const sessionKind = await kindOf(where.projectId, chatId);
           // The PTY service handles resume, provider login and prompt readiness.
           if (sessionKind === "cli") return deps.typeIntoCli ? { kind: "go" } : { kind: "failed", error: `This computer's ${BRAND.NAME} can't type into a CLI. Update ${BRAND.NAME}, then send the message again.` };
-          const provider = message.provider ?? await deps.chatProvider(where.projectId, chatId).catch(() => null);
+          const saved = await deps.chatRoute(where.projectId, chatId).catch(() => null);
+          const provider = message.provider ?? saved?.provider;
           if (!provider) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
-          if (!deps.signIn) return { kind: "go" };
-          const modelId = message.modelId ?? await deps.chatModelId?.(where.projectId, chatId).catch(() => null) ?? null;
+          // As at boot, a Claude SDK chat must pass the host's API route check.
+          // Signing in to a subscription can never unblock that chat.
+          if (!deps.signIn || provider === "claude") return { kind: "go" };
+          const modelId = message.modelId ?? saved?.modelId ?? null;
           const waited = await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS + 10 * 60_000, () => waitForSignIn(deps.signIn!, provider, {
+            route: saved?.provider === provider ? {
+              presetId: saved.presetId, credentialId: saved.credentialId, instanceId: saved.instanceId,
+            } : undefined,
             show: async (signIn) => {
               try {
                 await report(message.messageId, claimId, { claimId, state: "waiting_for_sign_in", sessionId, signIn });

@@ -39,7 +39,7 @@ export function CloudSignInModelSwitcher({
   /** The server took the switch: the caller shows it in this step's place. */
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  const { catalog } = useCloudModelCatalog(true);
+  const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
     ...catalog, providers: catalog.providers.filter(provider => provider.provider !== "claude"),
   }).filter((id) => !cli || !isAdeFreeModelId(id)), [catalog, cli]);
@@ -124,6 +124,11 @@ export function CloudSignInModelSwitcher({
   };
 
   const catalogReady = catalog != null && availableModelIds.length > 0;
+  if (catalogError && !catalogReady) {
+    return <span role="alert" className="text-xs text-muted-fg">
+      Couldn’t load models. <button type="button" className="underline" onClick={() => void retry()}>Retry</button>
+    </span>;
+  }
   const triggerDisabled = Boolean(disabled) || busy || !catalogReady;
 
   return (

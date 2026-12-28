@@ -92,6 +92,7 @@ type SignInSheetFrameProps = {
   machine: SignInMachine;
   /** A deferred Cloud wake has no machine pin to receive a key. */
   deferApiKey?: boolean;
+  onApiKeySaved?: () => void;
   view: SignInSheetView;
   /** Close (Cancel, Esc, the ×, Close). A running sign-in is stopped by the owner. */
   onClose: () => void;
@@ -135,12 +136,16 @@ export function SignInSheetFrame({
   onKeep,
   continueAction,
   deferApiKey = false,
+  onApiKeySaved,
   width = 540,
   closeLabel,
 }: SignInSheetFrameProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const queue = useContext(SignInQueueContext);
-  const key = useSignInApiKey(providerId, providerLabel, machine.pin, onClose);
+  const key = useSignInApiKey(providerId, providerLabel, machine.pin, () => {
+    onApiKeySaved?.();
+    onClose();
+  });
   const running = signInRunning(view.stage);
   useActiveSignInLock(running);
   const mismatch = view.stage === "mismatch" && view.expectedAccount && view.account;

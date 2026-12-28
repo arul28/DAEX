@@ -804,6 +804,7 @@ import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { isServedRouteMismatch } from "./servedModelMismatch";
 import { createPiWorkerExitTracker } from "./piWorkerExits";
 import {
+  harnessPreflightEnv,
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
@@ -830,6 +831,7 @@ import {
   adeFreeOpenCodeProviderBlock,
 } from "../freeModels/adeFreeModelsLaunch";
 import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
+import { isClaudeSubscriptionSource } from "../../../shared/harnessPresets";
 import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, readCrossMachineRoute, readPresetLaunchTarget } from "./chatLaunchRoute";
 import {
   DAEX_APPS_MCP_SERVER_NAME,
@@ -2405,7 +2407,7 @@ import type { TurnUsageLedger } from "../usage/turnUsageLedger";
 import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
-import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { hasClaudeOAuthToken, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { createChatSpendCapGate, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
 import { usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
@@ -15468,7 +15470,8 @@ export function createAgentChatService(args: {
    * (`bootstrap.ts`). Never throws for a missing sign-in: the turn then
    * refuses visibly, as before. Absent: nothing to wait for.
    */
-  ensureTurnSignIn?: ((provider: AgentChatProvider, modelId?: string | null) => Promise<void>) | null;
+  ensureTurnSignIn?: ((provider: AgentChatProvider, modelId?: string | null,
+    route?: Pick<AgentChatSession, "presetId" | "credentialId" | "instanceId"> | null) => Promise<void>) | null;
   /**
    * This process's ADE Free Models relay (`freeModelsRelay.ts`). Absent
    * (tests, embedders): a chat on an ADE Free Model is refused with the
@@ -17502,12 +17505,15 @@ export function createAgentChatService(args: {
     // credential id alone is not evidence that an API key will be used.
     if (presetId || credentialId) {
       const source = presetId ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
-      if (!presetId || (source && source.kind !== "account" && source.kind !== "subscription")) {
+      if (!presetId || (source && !isClaudeSubscriptionSource(source))) {
         const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
-        if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId) return null;
+        if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId && !hasClaudeOAuthToken(plan.env)) return null;
       }
-    } else if (!instanceId?.trim() && (process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim())) {
-      return null;
+    } else if (!instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude")) {
+      const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
+      if (enabled(process.env.CLAUDE_CODE_USE_BEDROCK) || enabled(process.env.CLAUDE_CODE_USE_VERTEX)) return null;
+      const key = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim();
+      if (key && !hasClaudeOAuthToken(process.env)) return null;
     }
     return `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
   };
@@ -70914,7 +70920,8 @@ export function createAgentChatService(args: {
       const known = externalMirroredChildCards.get(mirroredId);
       // Only that changed: the same card stays, without a second open.
       const staysOpen = known !== undefined && externalCardShownIn(known) === route.toId
-        && Boolean(known.fromPeer) !== Boolean(event.fromPeer);
+        && Boolean(known.fromPeer) !== Boolean(event.fromPeer)
+        && JSON.stringify(known.request) === JSON.stringify(event.request);
       rememberExternalCard(mirroredId, {
         parentSessionId,
         childSessionId: event.childSessionId,
@@ -74277,6 +74284,15 @@ export function createAgentChatService(args: {
     }
   };
 
+  const automationOrigin = (args: Pick<AgentChatCreateArgs, "automationId" | "automationRunId">) =>
+    args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
+
+  const guardAutomationHandoff = async (args: AgentChatHandoffArgs, provider: string, laneId: string, instanceId?: string) => {
+    if (!args.automationId || (provider !== "claude" && provider !== "codex")) return;
+    const refusal = await unattendedSubscriptionTurnRefusal(provider, harnessPreflightEnv(provider, undefined, instanceId), laneService.getLaneBaseAndBranch(laneId).worktreePath);
+    if (refusal) throw new Error(refusal);
+  };
+
   /**
    * Handoff and fork from a tracked agent CLI terminal (Claude Code, Codex, …)
    * into a new chat. A fork whose CLI conversation ADE knows copies it whole
@@ -74322,6 +74338,10 @@ export function createAgentChatService(args: {
     }
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
+    const targetProvider = resolveProviderGroupForModel(targetDescriptor);
+    if (handoffMode !== "fork" || !context.provider || !context.conversationId || handoffNote) {
+      await guardAutomationHandoff(args, targetProvider, targetLaneId);
+    }
     const cliTargetLaneChanged = targetLaneId !== row.laneId;
     if (cliTargetLaneChanged) {
       const targetLaneSummary = await laneService.getSummary(targetLaneId, { includeStatus: false }).catch(() => null);
@@ -74339,6 +74359,7 @@ export function createAgentChatService(args: {
         laneCwd = null;
       }
       const imported = await importExternalChatSessionWithOptions({
+        ...automationOrigin(args),
         provider: context.provider,
         externalSessionId: context.conversationId,
         laneId: targetLaneId,
@@ -74376,7 +74397,6 @@ export function createAgentChatService(args: {
       };
     }
 
-    const targetProvider = resolveProviderGroupForModel(targetDescriptor);
     const targetModel = targetDescriptor.isCliWrapped ? targetDescriptor.providerModelId : targetDescriptor.id;
     const targetReasoningEffort = pickHandoffReasoningEffort(targetDescriptor, args.reasoningEffort ?? null);
     // The chat handoff brief, fed from the CLI (the same brief a moved CLI carries).
@@ -74395,7 +74415,7 @@ export function createAgentChatService(args: {
       ...(args.codexApprovalPolicy ? { codexApprovalPolicy: args.codexApprovalPolicy } : {}),
       ...(args.codexSandbox ? { codexSandbox: args.codexSandbox } : {}),
       ...(args.codexConfigSource ? { codexConfigSource: args.codexConfigSource } : {}),
-      surface: "work",
+      surface: args.automationId ? "automation" : "work",
       automationId: args.automationId,
       automationRunId: args.automationRunId,
       ...(isUnattendedSession({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId }, lookupChatAncestor)
@@ -74591,6 +74611,12 @@ export function createAgentChatService(args: {
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
       && (!forkFromEarlierTurn || codexForkBeforeTurnId != null || sourceProvider === "copilot" || sourceProvider === "pi");
+    // A native fork resumes the source's provider thread, which lives in the
+    // source account's config home, so the fork must run as that same account.
+    const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
+    if (handoffMode === "brief" || args.handoffNote?.trim()) {
+      await guardAutomationHandoff(args, targetProvider, targetLaneId, forkInstanceId);
+    }
     // Cursor's "native" fork is native only in the sense that it stays on the
     // same provider — there is no SDK fork API, so the new chat starts on a
     // fresh agent and needs the same full transcript replay a cross-provider
@@ -74737,9 +74763,6 @@ export function createAgentChatService(args: {
       throw new Error(`This chat is too long to hand off to ${targetModelLabel}. Start a new chat on ${targetModelLabel} instead.`);
     }
 
-    // A native fork resumes the source's provider thread, which lives in the
-    // source account's config home, so the fork must run as that same account.
-    const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
     // A handoff starts a new chat, so it starts at Standard unless the caller
     // chose Fast for the new chat. Inheriting the source chat's Fast made a
     // one-off Fast turn follow the work into every handoff, fork and
@@ -74798,7 +74821,7 @@ export function createAgentChatService(args: {
       cursorConfigValues: args.cursorConfigValues !== undefined
         ? args.cursorConfigValues ?? null
         : managed.session.cursorConfigValues,
-      surface: managed.session.surface,
+      surface: args.automationId ? "automation" : managed.session.surface,
       automationId: args.automationId ?? managed.session.automationId,
       automationRunId: args.automationRunId ?? managed.session.automationRunId,
       ...(isUnattendedSession(managed.session, lookupChatAncestor) ? { inheritedUnattended: true as const } : {}),
@@ -79392,9 +79415,10 @@ export function createAgentChatService(args: {
   const importedLaunchSettings = (
     args: AgentChatImportExternalSessionArgs,
     targetDescriptor: ReturnType<typeof getModelById> | null | undefined,
-  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode"> => {
+  ): Pick<AgentChatCreateArgs, "reasoningEffort" | "permissionMode" | "automationId" | "automationRunId" | "surface"> => {
     const reasoningEffort = importedReasoningEffort(args, targetDescriptor);
     return {
+      ...automationOrigin(args),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(args.sourcePermissionMode ? { permissionMode: args.sourcePermissionMode } : {}),
     };
@@ -80285,6 +80309,7 @@ export function createAgentChatService(args: {
       const created = await createSessionInternal({
         laneId: args.laneId,
         provider: options.targetProvider,
+        ...automationOrigin(args),
         model: targetModel,
         modelId: options.targetDescriptor.id,
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
@@ -100572,7 +100597,7 @@ export function createAgentChatService(args: {
       const session = managedSessions.get(sessionId)?.session ?? readPersistedState(sessionId);
       // As with scheduled work, a failed credential refresh can leave a usable
       // local login. The normal send path still enforces sign-in and limits.
-      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null)
+      await ensureTurnSignIn(session?.provider ?? providerFromToolType(row.toolType), session?.modelId ?? null, session)
         .catch((error: unknown) => logger.warn("agent_chat.wait_sign_in_check_failed", { sessionId, error: getErrorMessage(error) }));
       const current = sessionService.get(sessionId);
       if (!current || current.archivedAt) return "cancelled";
@@ -117645,7 +117670,7 @@ export function createAgentChatService(args: {
           ?? providerFromToolType(row?.toolType);
         // A free model needs no sign-in of its own (Zen); the model says so.
         const modelId = liveSession?.modelId ?? persistedState?.modelId ?? null;
-        await ensureTurnSignIn(provider, modelId).catch((error: unknown) => {
+        await ensureTurnSignIn(provider, modelId, liveSession ?? persistedState).catch((error: unknown) => {
           logger.warn("agent_chat.scheduled_work_sign_in_check_failed", {
             sessionId: schedule.sessionId,
             scheduleId: schedule.id,

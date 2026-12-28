@@ -468,6 +468,13 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(entry.shownProvider, "codex")
     XCTAssertEqual(entry.shownModelId, "gpt-5")
     XCTAssertEqual(workCloudLaunchProviderLabel(entry, catalog: nil), "Codex")
+    let pending = AccountCloudLaunchStore.PendingSwitch(label: "Codex")
+    entry.pendingSwitch = pending
+    AccountCloudLaunchStore.expirePendingSwitch(in: &entry, now: pending.startedAt.addingTimeInterval(59))
+    XCTAssertNotNil(entry.pendingSwitch)
+    AccountCloudLaunchStore.expirePendingSwitch(in: &entry, now: pending.startedAt.addingTimeInterval(60))
+    XCTAssertNil(entry.pendingSwitch)
+    XCTAssertEqual(entry.record, record)
   }
 
   /// A launch whose computer went away: a deleted lane leaves the lists and is no failure; a computer that

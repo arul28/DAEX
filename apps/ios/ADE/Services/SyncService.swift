@@ -21918,22 +21918,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     _ = try await sendCommand(action: "work.runQuickCommand", args: args)
   }
 
-  func startClaudeLoginTerminal(laneId: String) async throws -> StartCliSessionResult {
-    try await sendDecodableCommand(
-      action: "work.runQuickCommand",
-      args: [
-        "laneId": laneId,
-        "title": "Claude login",
-        "startupCommand": "claude auth login",
-        "toolType": "shell",
-        "tracked": true,
-        "cols": 100,
-        "rows": 28,
-      ],
-      as: StartCliSessionResult.self
-    )
-  }
-
   /// Open Pi's own interactive login flow on the paired machine. Pi remains
   /// the credential owner: the phone only asks the host to start its native
   /// CLI and types `/login` through the tracked PTY.
@@ -22082,6 +22066,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// (`chat.typeIntoCli`). Queueable, so it stays true while offline.
   var supportsCliTyping: Bool {
     canInvokeRemoteAction("chat.typeIntoCli")
+  }
+
+  /// A terminal keeps its original owner as focus changes. Only text can go
+  /// through the account queue: staged attachment paths need the live host.
+  func cloudCliQueueTarget(sessionId: String, machineKey: String?, attachments: [AgentChatFileRef]) -> (machineKey: String, chatId: String)? {
+    guard attachments.isEmpty, let key = chatThreadKey(for: sessionId),
+          key.machineKey == machineKey,
+          let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { return nil }
+    return (accountKey, key.sessionId)
   }
 
   /// A message for a running agent CLI. The host types it only at a free
@@ -23044,7 +23037,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     mode: String = "refresh-stale",
     refreshProvider: String? = nil,
     cursorSource: String? = nil,
-    project: SyncCatalogProject? = nil
+    project: SyncCatalogProject? = nil,
+    bypassCache: Bool = false
   ) async throws -> AgentChatModelCatalog {
     let normalizedCursorSource = cursorSource?
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -23056,7 +23050,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
     let now = Date()
 
-    if mode != "force",
+    if !bypassCache, mode != "force",
        let cached = chatModelCatalogCache[cacheKey],
        now.timeIntervalSince(cached.fetchedAt) < chatModelsCacheTTL {
       return cached.catalog
@@ -23073,7 +23067,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
 
     if let task = chatModelCatalogInFlight[cacheKey] {
-      return try await task.value
+      if !bypassCache { return try await task.value }
+      _ = await task.result
+      try Task.checkCancellation()
     }
 
     let task = Task { @MainActor [weak self] in
@@ -23103,7 +23099,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       chatModelCatalogCache[cacheKey] = ChatModelCatalogCacheEntry(catalog: catalog, fetchedAt: now)
       // The composer's `@` menu and model chips name models from this list.
       WorkModelMentionDirectory.shared.record(catalog: catalog)
-      if mode == "force", let refreshProvider {
+      if mode == "force" {
+        let refreshProvider = refreshProvider ?? ""
         let refreshStaleKey = chatModelsCacheKey(
           provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)",
           project: project
@@ -23280,6 +23277,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     pendingDisplayName: String? = nil,
     presetId: String? = nil,
     instanceId: String? = nil,
+    credentialId: String? = nil,
     lead: SessionLeadConfig? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
@@ -23314,6 +23312,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       requestedCwd: requestedCwd,
       presetId: presetId,
       instanceId: instanceId,
+      credentialId: credentialId,
       lead: lead
     )
     // Offline: queue the create with a stable command id and record a snapshot
@@ -23515,6 +23514,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     requestedCwd: String?,
     presetId: String?,
     instanceId: String? = nil,
+    credentialId: String? = nil,
     lead: SessionLeadConfig? = nil
   ) -> ([String: Any], String) {
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -23529,6 +23529,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let presetId, !presetId.isEmpty {
       args["presetId"] = presetId
     }
+    if let credentialId = nonEmptyTrimmed(credentialId) { args["credentialId"] = credentialId }
     // The account resolves on the machine that owns the lane; only its id
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {

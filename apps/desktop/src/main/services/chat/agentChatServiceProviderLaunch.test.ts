@@ -36,6 +36,24 @@ import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
 import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
 
+it("checks the inherited Claude CLI model before either automation handoff path", async () => {
+  const { service, sessionService } = createService();
+  sessionService.create({ sessionId: "cli", laneId: "lane-1", toolType: "claude", tracked: true });
+  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
+  try {
+    for (const mode of ["brief", "fork"] as const) {
+      await expect(service.handoffSession({
+        sourceSessionId: "cli", mode, targetModelId: "", automationId: "rule", automationRunId: "run",
+      })).rejects.toThrow(/Claude subscription/);
+    }
+    expect(sessionService.create).toHaveBeenCalledTimes(1);
+    const { session } = await service.handoffSession({
+      sourceSessionId: "cli", mode: "brief", targetModelId: "opencode/openai/gpt-5.4-mini", automationId: "rule", automationRunId: "run",
+    });
+    expect(session).toMatchObject({ automationId: "rule", automationRunId: "run", surface: "automation" });
+  } finally { vi.unstubAllEnvs(); }
+});
+
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
   const doneFor = (sessionId: string) => (event: AgentChatEventEnvelope): event is DoneEnvelope =>
