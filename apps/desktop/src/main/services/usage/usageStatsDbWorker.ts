@@ -82,7 +82,11 @@ export function runUsageStatsReads<T>(
       shutdownLimit.unref();
       if (!closing) {
         closing = true;
-        worker.postMessage({ mode: "close" });
+        try {
+          worker.postMessage({ mode: "close" });
+        } catch {
+          // The port can close during cancellation. Exit and the timers above still settle the read.
+        }
       }
     }
 

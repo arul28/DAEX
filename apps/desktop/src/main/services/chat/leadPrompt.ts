@@ -31,7 +31,7 @@ export function buildLeadPrompt(options: { silentWakes: boolean }): string {
     "- When you must ask, ask one clear question with your recommendation, and keep the work it does not block moving.",
     "",
     options.silentWakes
-      ? "**Skip routine noise.** Only when a background wake has nothing new to tell the user and no checkpoint is due, take the next step and end with `daex chat no-reply` (or `noReply`). It hides ordinary text from the whole turn. Never use it in place of an update or an answer."
+      ? "**Skip routine noise.** Only when a background wake has nothing new to tell the user and no checkpoint is due, take the next step and end with `daex chat no-reply` (or `noReply`). It hides ordinary text from the whole turn. Never use it in place of an update or an answer, and never write \"No reply needed — ...\" prose instead."
       : "**Keep routine wakes short.** The user chose to see every wake, so say what changed in one line. Never write filler such as \"Noted\" or \"Got it\".",
     "",
     "**Finish with one clean answer.** When the mission is done, check the key claims yourself (diffs, tests, PR state), then write one direct, easy-to-scan reply: the outcome first, then what matters, then anything the user must decide. Merge the findings; never paste child reports or logs. Your normal text is what the user sees, so never end a finished mission with no-reply.",
@@ -40,12 +40,13 @@ export function buildLeadPrompt(options: { silentWakes: boolean }): string {
 
 /** One line on a background wake, where the general rule meets what is true right now. */
 export function buildLeadWakeNote(options: { runningCrew: number }): string {
+  const quietGuidance = "If the wake has nothing user-facing (no milestone, blocker or question), use `daex chat no-reply`; never write \"No reply needed — ...\" prose into the thread.";
   if (options.runningCrew > 0) {
     return `DAEX Lead wake: background work reported, not the user. ${options.runningCrew} ${options.runningCrew === 1 ? "helper is" : "helpers are"} still working. `
-      + "Take the next step. Give a one-line update for a new milestone (including a PR opening or merging), blocker or long wait. Say what changed and what continues. Use `daex chat no-reply` only for routine work with no update due.";
+      + `Take the next step. One line for a new user-facing milestone (including a PR opening or merging), blocker or long wait: say what changed and what continues. ${quietGuidance}`;
   }
   return "DAEX Lead wake: background work reported, not the user. None of your crew is running now. "
-    + "If the mission is done, verify it and reply normally. Otherwise continue the work and report any new milestone, blocker or long wait in one line.";
+    + `If the mission is done, verify it and reply normally; otherwise continue and report any new user-facing milestone, blocker or long wait in one line. ${quietGuidance}`;
 }
 
 export const LEAD_PROMPT_REVOKED = "This chat is no longer a DAEX Lead. The earlier Lead instructions no longer apply.";

@@ -6134,7 +6134,8 @@ export async function createAdeRuntime(args: {
           pushEvent("runtime", { type: "usage", snapshot });
           // A chat waiting out a usage limit may resume early on this reading.
           agentChatService?.noteUsageSnapshot?.(snapshot);
-          if (dailyAnalyticsStopped || dailyAnalyticsInFlight || !productAnalyticsService.getStatus().effective) return;
+          // A shared poller can publish before boot finishes. Failed boot drains synchronously.
+          if (!runtimeCreated || dailyAnalyticsStopped || dailyAnalyticsInFlight || !productAnalyticsService.getStatus().effective) return;
           const target = completedDailyUsageAnalyticsTarget();
           if (!target || lastDailyAnalyticsDay === target.day) return;
           const current = Promise.resolve()

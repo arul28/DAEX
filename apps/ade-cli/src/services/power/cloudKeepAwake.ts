@@ -389,6 +389,10 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   if (domain === "chat" && action === "prewarmDraft") return "typing";
   // A live ChatGPT voice call: this read is its only heartbeat, and it stops when the call ends.
   if (domain === "chat" && action === "getCodexRealtimeState") return "work";
+  // Regenerating a Lead avatar runs an LLM draw (up to 45 s) on an already-awake
+  // cloud computer: keep the computer awake so it finishes and uploads the new
+  // avatar before idle sleep, without waking a sleeping computer.
+  if ((domain === "session" || domain === "work") && action === "generateLeadAvatar") return "work";
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;
   }

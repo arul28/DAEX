@@ -491,8 +491,14 @@ export async function collectAdeDatabaseUsageStatsAsync(
     return collectAdeDatabaseUsageStats(db, range, logger);
   }
   assertStorageAnswering(dbPath);
+  // Exercise the live handle's file identity guard without reading any tables.
+  // A project folder can move while the worker opens its own connection.
+  db.get("select 1");
   // Daily snapshots must neither reuse nor overwrite the interactive streak cache.
-  return runUsageStatsReads(dbPath, signal, usageStatsPlan(null, range, logger));
+  const stats = await runUsageStatsReads(dbPath, signal, usageStatsPlan(null, range, logger));
+  signal.throwIfAborted();
+  db.get("select 1");
+  return stats;
 }
 
 function* readRows<T>(sql: string, params: SqlValue[] = []): Generator<UsageStatsRead, T[], unknown> {

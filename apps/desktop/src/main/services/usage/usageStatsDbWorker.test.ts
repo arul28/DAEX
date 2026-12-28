@@ -81,6 +81,36 @@ describe("daily project usage on disk", () => {
     await expect(read()).rejects.toMatchObject({ name: "AbortError" });
   });
 
+  it("refuses a replacement database until the original project directory is restored", async () => {
+    // Repoint a directory link so Windows need not rename an open SQLite file.
+    const original = path.join(root, "original");
+    const replacement = path.join(root, "replacement");
+    const current = path.join(root, "current");
+    const file = path.join(current, "ade.db");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.mkdirSync(original);
+    const other = await openFreshKvDb(path.join(replacement, "ade.db"), logger);
+    other.close();
+    fs.symlinkSync(original, current, linkType);
+    const live = await openFreshKvDb(file, logger);
+    const read = () => collectAdeDatabaseUsageStatsAsync(live, range, {
+      dbPath: file, signal: new AbortController().signal,
+    });
+    try {
+      try {
+        fs.unlinkSync(current);
+        fs.symlinkSync(replacement, current, linkType);
+        await expect(read()).rejects.toMatchObject({ code: "db_path_changed" });
+      } finally {
+        fs.rmSync(current, { force: true });
+        fs.symlinkSync(original, current, linkType);
+      }
+      await expect(read()).resolves.not.toBeNull();
+    } finally {
+      live.close();
+    }
+  });
+
   it("rejects a missing file without creating it or scanning the live handle as a fallback", async () => {
     const missing = path.join(root, "missing.db");
     expect(collectAdeDatabaseUsageStats(db, range)).not.toBeNull();
