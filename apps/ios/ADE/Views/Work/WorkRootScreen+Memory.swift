@@ -86,7 +86,7 @@ struct WorkListMemory {
   }
 }
 
-/// Another computer's chat left open in Work. The focused computer's open chat
+/// Another computer's chat left open in Work. The workspace owner's open chat
 /// is saved with the project (`SyncService.persistOpenWorkSessionRoute`).
 struct WorkSavedRemoteChat: Codable, Equatable {
   let sessionId: String

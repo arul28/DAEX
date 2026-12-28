@@ -245,6 +245,7 @@
 		F10000000000000000000101 /* ChatToolResultCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000102 /* ChatToolResultCache.swift */; };
 		B70000000000000000000002 /* SyncRecoveryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000001 /* SyncRecoveryPolicy.swift */; };
 		B70000000000000000000004 /* SyncRecoveryPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000003 /* SyncRecoveryPolicyTests.swift */; };
+		94A28600A2F4621259C05F7A /* TerminalStreamRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC336E5754000F0CAA8E2211 /* TerminalStreamRecoveryTests.swift */; };
 		B7000000000000000000002F /* PairedHostCredentialStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7000000000000000000001F /* PairedHostCredentialStateTests.swift */; };
 		E2000000000000000000DE13 /* GitHubDirectClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE13 /* GitHubDirectClientTests.swift */; };
 		B70000000000000000000099 /* SyncAccountConnectRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000098 /* SyncAccountConnectRecoveryTests.swift */; };
@@ -1396,6 +1397,7 @@
 		F10000000000000000000102 /* ChatToolResultCache.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatToolResultCache.swift; path = ADE/Services/ChatToolResultCache.swift; sourceTree = "<group>"; };
 		B70000000000000000000001 /* SyncRecoveryPolicy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncRecoveryPolicy.swift; path = ADE/Services/SyncRecoveryPolicy.swift; sourceTree = "<group>"; };
 		B70000000000000000000003 /* SyncRecoveryPolicyTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncRecoveryPolicyTests.swift; path = ADETests/SyncRecoveryPolicyTests.swift; sourceTree = "<group>"; };
+		BC336E5754000F0CAA8E2211 /* TerminalStreamRecoveryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TerminalStreamRecoveryTests.swift; path = ADETests/TerminalStreamRecoveryTests.swift; sourceTree = "<group>"; };
 		B7000000000000000000001F /* PairedHostCredentialStateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PairedHostCredentialStateTests.swift; path = ADETests/PairedHostCredentialStateTests.swift; sourceTree = "<group>"; };
 		D2000000000000000000DE13 /* GitHubDirectClientTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GitHubDirectClientTests.swift; path = ADETests/GitHubDirectClientTests.swift; sourceTree = "<group>"; };
 		B70000000000000000000098 /* SyncAccountConnectRecoveryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncAccountConnectRecoveryTests.swift; path = ADETests/SyncAccountConnectRecoveryTests.swift; sourceTree = "<group>"; };
@@ -2724,6 +2726,7 @@
 				D0BB8B2BA3D13B1F0427E276 /* MachineDesktopLifecycleTests.swift */,
 				AC8000000000000000000002 /* ProjectHostRecoveryTests.swift */,
 				B70000000000000000000003 /* SyncRecoveryPolicyTests.swift */,
+				BC336E5754000F0CAA8E2211 /* TerminalStreamRecoveryTests.swift */,
 				B7000000000000000000001F /* PairedHostCredentialStateTests.swift */,
 				D2000000000000000000DE13 /* GitHubDirectClientTests.swift */,
 				B70000000000000000000098 /* SyncAccountConnectRecoveryTests.swift */,
@@ -3834,6 +3837,7 @@
 				2D0D325A4842B988D42EBBB1 /* MachineDesktopLifecycleTests.swift in Sources */,
 				AC8100000000000000000002 /* ProjectHostRecoveryTests.swift in Sources */,
 				B70000000000000000000004 /* SyncRecoveryPolicyTests.swift in Sources */,
+				94A28600A2F4621259C05F7A /* TerminalStreamRecoveryTests.swift in Sources */,
 				B7000000000000000000002F /* PairedHostCredentialStateTests.swift in Sources */,
 				E2000000000000000000DE13 /* GitHubDirectClientTests.swift in Sources */,
 				B70000000000000000000099 /* SyncAccountConnectRecoveryTests.swift in Sources */,

@@ -50,7 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `missedLeadReports.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), calm 6-phase Lead turns with bare-icon filled-shape avatar morphs, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
+| `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), Lead-tinted `ThinkingIndicator` (`DaexActivityGlyph`) during own turns + gentle bouncing Lead avatar when helpers work, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
@@ -136,15 +136,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   every step** in the chat's menu brings them back. While the provider compacts context,
   the Lead's working line says **Compacting** in either view. A request for input takes
   priority. The transcript keeps the completed reduction or failure and retry. The sponsored line sits last, under the
-  working line. The header shows only avatar + title; operational state is derived once in
+  The header shows only avatar + title; operational state is derived once in
   `shared/leadOperationalState.ts` and shared by the sidebar shelf, tooltips, thread status
-  line (`LeadWorkingFooter`), web client, and iOS. During a Lead's own turn, the filled Lead
-  avatar morphs cleanly (zero outline tracing or sweeping highlights) into a bare Lead-colored
-  icon representing one of six calm phases (`Thinking`, `Checking`, `Editing`, `Testing`,
-  `Reviewing`, `Delegating`, plus `Compacting`/`Retrying`), with live elapsed time, optional
-  `· N helpers` / `· N failed` indicators, and expandable tool details on click. When the Lead
-  is idle while helpers actively work, the filled Lead avatar stays visible beside a single
-  steady aggregate (`4 agents working · 2 testing, 1 editing, 1 reviewing`, or `<Name> · <activity>`
+  line (`LeadWorkingFooter`), web client, and iOS. During a Lead's own turn (including
+  `Compacting`), the status line reuses DAEX's shared `ThinkingIndicator` (`DaexActivityGlyph`
+  tinted in the Lead's contrast-safe color, neutral label/sheen, steady 300ms/1000ms hold),
+  with live elapsed time, optional `· N helpers` / `· N failed` indicators, and expandable
+  tool details on click. When the Lead is idle while helpers actively work, the filled Lead
+  avatar stays visible (no outline tracing, gentle `working` pose) beside a single steady
+  aggregate (`4 agents working · 2 testing, 1 editing, 1 reviewing`, or `<Name> · <activity>`
   for one) with waiting counts separated (`· M waiting`) and stepped opacity dots (still under
   reduced motion). Pure passive waiting (PR watches, scheduled checks with purpose + next time
   like `Checking Apple review at 1:32 PM`, or running monitors) renders a quiet static icon with
@@ -1340,7 +1340,7 @@ it moved on.
 | Provider | Can fall from | Can fall to | Account rule |
 |---|---|---|---|
 | Claude | yes (`rate_limit_event`, result errors) | yes | account or most room |
-| Codex | yes (usage-limit error, `account/rateLimits`) | yes | account or most room |
+| Codex | yes (usage-limit error, `account/rateLimits`) | yes | same workspace, no automatic account switching |
 | Cursor | yes (SDK rate-limit / out-of-usage) | yes | no |
 | OpenCode | yes (`openCodeUsageLimit`, 429) | yes | no |
 | Copilot | yes (SDK `rate_limit`) | yes | no |
@@ -1521,6 +1521,10 @@ decides for every restart kind.
   when it was not idle (`cliRestartMessage`): a continue when its turn or its
   background agents ran, a "what happened" note when it waited on the person
   or only its output looked like a turn. An idle CLI reopens silently.
+  For a CLI waiting for sign-in, the owner-only reopen file keeps the
+  undelivered opening prompt with secrets redacted. The CLI can reopen
+  without a provider conversation ID. After sign-in it receives the held
+  prompt once, without an extra restart message.
 - The rows of the work a restart stopped close in the same step as the notice
   that says so. When only an agent's process ends (idle cleanup, a crash, a
   model switch), `createChatProcessRows` closes the rows that process had open,
@@ -2229,10 +2233,11 @@ on the host even when the box is hidden. Non-blocking cards leave typing live.
 | Command | On a tracked agent CLI |
 | --- | --- |
 | `send` | Typed at a free prompt (`deliverWakeToSession`); busy → a durable queued wait (`delivery: "queued"`, cancel with `daex chat wait --cancel`). |
-| `steer` | Typed now, even mid-turn. |
+| `steer` | Types mid-turn. A sign-in hold, terminal question or blocking DAEX card must be cleared first. |
+| `notify` | Arms a webhook on the machine that runs the session. A local miss triggers the same account lookup as `status`. |
 | `interrupt` | Presses the CLI's own stop key (`pty/agentCliKeys.ts`): Esc; Esc twice for OpenCode and Devin; Ctrl-C for Cursor, Copilot and Grok. Nothing at a free prompt. |
 | `restart` | Stops, waits up to 5 s, resumes in the same row. |
-| `update` | Title/pin are row settings; model, effort, fast and permission go on the resume launch and relaunch the CLI (refused mid-turn or when the CLI cannot carry the setting). |
+| `update` | Title and pin stay on the row. Model, effort, fast and permission changes require an idle CLI that can resume with those settings. DAEX rejects known models from another provider before stopping the process. Native IDs can be newer than the catalog, and custom routes choose their own models. |
 | `switch-account` | Claude and Codex: copies the conversation into the new account's config home and relaunches. |
 | `pending` / `respond` | One `cli-prompt` item while the CLI waits at its own prompt; `--approve` / `--approve-session` / `--deny` press the provider's keys (Claude Code, Codex, Cursor only). |
 

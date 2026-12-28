@@ -15,7 +15,7 @@ import { Link } from "react-router-dom";
 import { COLORS, SANS_FONT, outlineButton } from "../../lanes/laneDesignTokens";
 import { settingsRouteFor } from "../settingsManifest";
 import { CopyReportButton, PathLine, ProviderErrorRow, normalizeProviderVersion, providerStatusColor } from "./providerUi";
-import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "./providerSignInView";
+import { computerStatus, NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL, type MachineAccounts } from "./providerSignInView";
 import type { AiProviderSignInCheck } from "../../../../shared/types";
 import { ProviderContextPanel } from "./ProviderContextPanel";
 import { providerStatusFor } from "./descriptors";
@@ -235,9 +235,10 @@ function TroubleshootingCard({ descriptor, ctx, status, version, facts }: {
           </div>
         ) : null}
         {Diagnostics ? <Diagnostics ctx={ctx} /> : null}
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div className="ade-pv-reports" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <CopyReportButton report={diagnosticReport} label="Copy diagnostics" />
           <ReportIssueButton
+            label={descriptor.id === "claude" ? "Report issue" : undefined}
             context={{ surface: "provider_settings", headline: `${descriptor.label} provider`, code: `provider_${descriptor.id}`, technicalDetail: diagnosticReport }}
           />
         </div>
@@ -333,13 +334,19 @@ export function ProviderSignInControls({ descriptor, ctx }: { descriptor: Provid
 export function ProviderDetailsBody({
   descriptor,
   ctx,
+  machineAccounts,
 }: {
   descriptor: ProviderDescriptor;
   ctx: ProvidersViewContext;
+  /** On a machine-first page, the logins on this computer. Null until the registry answers. */
+  machineAccounts?: MachineAccounts | null;
 }) {
+  const machineFirst = machineAccounts !== undefined;
   const { machineId, pin, isThisMachine, machineName } = useSettingsMachineScope();
   const page = useProviderComputers();
-  const status = providerStatusFor(descriptor, ctx);
+  const reported = providerStatusFor(descriptor, ctx);
+  const status = machineAccounts === undefined ? reported : computerStatus(reported, machineAccounts,
+    descriptor.id === "claude" ? ctx.status?.availableProviders?.claude?.auth : undefined);
   const version = normalizeProviderVersion(descriptor.version?.(ctx));
   const facts = descriptor.facts?.(ctx) ?? [];
   const AuthActions = descriptor.AuthActions;
@@ -362,7 +369,7 @@ export function ProviderDetailsBody({
   const runtimeReady = pinnedRuntimeReady(descriptor.id, ctx);
   // The pinned line says why a not-downloaded provider is not ready, and says
   // it better; the status sentence would only repeat it.
-  const showStatusMessage = !connected && Boolean(status.message)
+  const showStatusMessage = (!connected || machineAccounts?.signedIn === 0) && Boolean(status.message)
     && !(status.state === "not-installed" && pinnedTool.status);
 
   // The CLI's own facts (version, config home) start its CLI, so they are
@@ -414,12 +421,59 @@ export function ProviderDetailsBody({
     </section>
   ) : null;
 
+  const refreshClaudeKeys = descriptor.id === "claude" ? async () => {
+    await refreshStatus({ force: true, silent: true, refreshProvider: "claude" });
+  } : undefined;
+  const keys = (
+    <ProviderApiKeysPanel
+      provider={descriptor.id}
+      providerLabel={descriptor.label}
+      additionalProviders={extraKeyProviders(descriptor.id, ctx.status?.customProviders)}
+      onAfterSave={
+        // The provider block is project config; with no copy of the
+        // repository there, the key is stored and the block is not.
+        descriptor.id === "opencode" && ctx.projectConfigEditable
+          ? async (draft) => {
+              // OpenCode needs a provider block as well as a key: the key
+              // alone gives its config nothing to attach the endpoint and
+              // the model ids to.
+              await withProjectSettingsBound(
+                persistOpenCodeProviderBlock(ctx.status?.customProviders ?? [], draft, ctx.projectPin ?? pin),
+                ctx.machineName,
+                isThisMachine,
+              );
+              await ctx.actions.refreshStatus({ force: true, refreshOpenCodeInventory: true });
+            }
+          : refreshClaudeKeys
+      }
+      onAfterRemove={refreshClaudeKeys}
+    />
+  );
+  const context = machineFirst && !ctx.projectPin ? null : (
+    <ProviderContextPanel collapsible={machineFirst} providerId={descriptor.id} providerLabel={descriptor.label} providerLogo={descriptor.logo(14)} pin={ctx.projectPin ?? pin}
+      canReveal={isThisMachine && (!pin || pin.kind === "local") && !isWebClientMode()} />
+  );
+  const troubleshooting = (
+    <TroubleshootingCard descriptor={descriptor} ctx={ctx} status={status} version={version} facts={facts} />
+  );
+  const compaction = ctx.projectConfigEditable ? (
+    <CompactionSettings provider={descriptor.id} value={ctx.projectConfigSnapshot?.effective.ai?.compaction?.[descriptor.id]}
+      onChange={async (value) => {
+        await withProjectSettingsBound(
+          window.ade.ai.updateConfig({ compaction: { [descriptor.id]: value ?? {} } }, ctx.projectPin ?? pin),
+          ctx.machineName,
+          isThisMachine,
+        );
+        await ctx.actions.refreshStatus();
+      }} />
+  ) : null;
+
   return (
     <div className="ade-pv-details-stack">
-      {multiAccountProvider ? <ComputerAccountSettings provider={multiAccountProvider} /> : null}
+      {multiAccountProvider && !machineFirst ? <ComputerAccountSettings provider={multiAccountProvider} /> : null}
       {signInCard}
       <div className="ade-pv-provider-body">
-        {/* ── Left: state, models, troubleshooting ── */}
+        {/* Status and models, then keys on a machine-first page. */}
         <div className="ade-pv-provider-col">
           <section className="kit-card">
             <header className="kit-card-head">
@@ -439,6 +493,8 @@ export function ProviderDetailsBody({
                   {status.message}
                 </div>
               ) : null}
+              {/* A runtime rejection can arrive before the account cards see it. */}
+              {status.state === "sign-in" && (machineAccounts?.signedIn ?? 0) > 0 && AuthActions ? <AuthActions ctx={ctx} /> : null}
 
               <PinnedToolStatusRow handle={pinnedTool} runtimeReady={runtimeReady} machineName={machineWords} />
 
@@ -461,7 +517,7 @@ export function ProviderDetailsBody({
             </div>
           </section>
 
-          <section className="kit-card">
+          <section className={machineFirst ? "kit-card ade-pv-models" : "kit-card"}>
             <header className="kit-card-head">
               <Cube size={14} />
               Models
@@ -474,10 +530,10 @@ export function ProviderDetailsBody({
             </div>
           </section>
 
-          <TroubleshootingCard descriptor={descriptor} ctx={ctx} status={status} version={version} facts={facts} />
+          {machineFirst ? keys : troubleshooting}
         </div>
 
-        {/* ── Right: this provider's own settings, then the starting context ── */}
+        {/* Provider settings and compaction. */}
         <div className="ade-pv-provider-col">
           {/* The provider's bespoke extra (e.g. Devin Cloud) sits above the
               API keys: it is what makes this provider different, keys are
@@ -490,48 +546,17 @@ export function ProviderDetailsBody({
           {/* How this provider behaves on the scope's machine (history, caches, pictures). */}
           <ProviderMachineSettingsPanel providerId={descriptor.id} label={descriptor.label} />
           {/* Compaction is saved per project copy; the machine route has none. */}
-          {ctx.projectConfigEditable ? (
-            <CompactionSettings provider={descriptor.id} value={ctx.projectConfigSnapshot?.effective.ai?.compaction?.[descriptor.id]}
-              onChange={async (value) => {
-                await withProjectSettingsBound(
-                  window.ade.ai.updateConfig({ compaction: { [descriptor.id]: value ?? {} } }, ctx.projectPin ?? pin),
-                  ctx.machineName,
-                  isThisMachine,
-                );
-                await ctx.actions.refreshStatus();
-              }} />
-          ) : null}
-          <ProviderApiKeysPanel
-            provider={descriptor.id}
-            providerLabel={descriptor.label}
-            additionalProviders={extraKeyProviders(descriptor.id, ctx.status?.customProviders)}
-            onAfterSave={
-              // The provider block is project config; with no copy of the
-              // repository there, the key is stored and the block is not.
-              descriptor.id === "opencode" && ctx.projectConfigEditable
-                ? async (draft) => {
-                    // OpenCode needs a provider block as well as a key: the key
-                    // alone gives its config nothing to attach the endpoint and
-                    // the model ids to.
-                    await withProjectSettingsBound(
-                      persistOpenCodeProviderBlock(ctx.status?.customProviders ?? [], draft, ctx.projectPin ?? pin),
-                      ctx.machineName,
-                      isThisMachine,
-                    );
-                    await ctx.actions.refreshStatus({ force: true, refreshOpenCodeInventory: true });
-                  }
-                : undefined
-            }
-          />
-          {/* Last: the starting context is long and read-only, so it never
-              pushes a control down. It lists the project's files, so it is
-              read from this repository's copy there when there is one
-              (bounded: its drive can stop answering), else from the machine.
-              Its paths open on This computer only. */}
-          <ProviderContextPanel providerId={descriptor.id} providerLabel={descriptor.label} providerLogo={descriptor.logo(14)} pin={ctx.projectPin ?? pin}
-            canReveal={isThisMachine && (!pin || pin.kind === "local") && !isWebClientMode()} />
+          {machineFirst ? (
+            <section className="kit-card ade-pv-compaction">
+              <header className="kit-card-head"><ArrowsClockwise size={14} /> Compaction</header>
+              <div className="kit-card-body">{compaction ?? <ProjectConfigNote machineName={ctx.machineName} sentence="Compaction is saved with the project." />}</div>
+            </section>
+          ) : compaction}
+          {machineFirst ? troubleshooting : keys}
+          {machineFirst ? null : context}
         </div>
       </div>
+      {machineFirst ? context : null}
     </div>
   );
 }

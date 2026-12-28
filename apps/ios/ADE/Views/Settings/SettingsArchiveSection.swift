@@ -370,7 +370,7 @@ struct ArchiveEverywhereSections: View {
     }
     return isLane
       ? syncService.cloudBorrowedInstances(forLaneId: laneId, archived: chats)
-      : syncService.cloudBorrowedInstances(deletingChats: chats, on: entry.machine.machineKey ?? syncService.focusedMachineKey)
+      : syncService.cloudBorrowedInstances(deletingChats: chats, on: entry.machine.machineKey ?? syncService.workspaceMachineKey)
   }
 
   private func row(_ entry: ArchiveEntry) -> some View {

@@ -1013,6 +1013,8 @@ export type UsageAccount = {
    */
   id: string;
   provider: UsageProvider;
+  /** Provider workspace identity across machines. Windows still reference the snapshot-local id. */
+  accountId?: string;
   email?: string;
   plan?: string;
   /**
@@ -1216,6 +1218,8 @@ export type UsageResetCreditResult = {
 };
 
 export type UsageSnapshot = {
+  /** Owner of Claude's provider-wide spending detail at the last read. */
+  claudeDefaultAccountId?: string;
   windows: UsageWindow[];
   /** Accounts the windows belong to, pooled by email. Omitted by older hosts. */
   accounts?: UsageAccount[];

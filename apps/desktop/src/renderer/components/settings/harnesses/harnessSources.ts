@@ -32,6 +32,7 @@ export type HarnessAccountSource = {
   instanceId: string;
   label: string;
   email?: string;
+  accountId?: string;
   plan?: string;
   signedIn: boolean;
   /** The account is known but its saved login stopped working. */
@@ -62,6 +63,7 @@ function accountFromInstance(instance: ProviderInstance): HarnessAccountSource {
     // An account is named by its email, never its id.
     label: providerAccountName(instance),
     ...(instance.account?.email ? { email: instance.account.email } : {}),
+    ...(instance.provider === "codex" && instance.account?.id ? { accountId: instance.account.id } : {}),
     ...(instance.account?.plan ? { plan: instance.account.plan } : {}),
     signedIn: instance.signedIn === true,
     ...(instance.loginBroken ? { loginBroken: true } : {}),

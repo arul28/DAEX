@@ -22,18 +22,18 @@ struct LanesRootInputs: Equatable {
   var laneDeletionsKeptIds: [String] = []
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
-  var focusedMachineKey: String?
-  var focusedMachineName = ""
+  var workspaceMachineKey: String?
+  var workspaceMachineName = ""
   /// The open computer is a DAEX Cloud one, which never says it is offline.
-  var focusedIsCloud = false
+  var workspaceLinkIsCloud = false
   var hasHostProfile = false
   /// The other machines that can be read: a change reads them again.
   var liveMachineKeys: [String] = []
   /// The other machines whose lanes show, each with how its rows are drawn: a
   /// change redraws them at once.
   var machineStateKeys: [String] = []
-  /// False while the focused machine is off past its reconnect window.
-  var focusedListsWork = true
+  /// False while the workspace owner is off past its reconnect window.
+  var workspaceListsWork = true
   /// The open project's repository on the account server, and its ADE
   /// Cloud lanes ADE kept without a computer (rows of the list), newest first.
   var cloudProjectOrigin: String?
@@ -71,9 +71,9 @@ struct LanesRootInputs: Equatable {
     laneDeletionsKeptIds = sync.activeLaneDeletionsKept.map(\.id)
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
-    focusedMachineKey = sync.focusedMachineKey
-    focusedMachineName = sync.focusedMachineDisplayName
-    focusedIsCloud = sync.isCloudFleetKey(sync.focusedMachineKey)
+    workspaceMachineKey = sync.workspaceMachineKey
+    workspaceMachineName = sync.workspaceMachineDisplayName
+    workspaceLinkIsCloud = sync.isCloudFleetKey(sync.workspaceMachineKey)
     hasHostProfile = sync.activeHostProfile != nil
     liveMachineKeys = fleet.liveMachineKeys
     machineStateKeys = fleet.shownMachines.map { machine in
@@ -81,10 +81,10 @@ struct LanesRootInputs: Equatable {
       return "\(machine.machineKey)=\(state)"
     }
     // The open computer's other folders of the repository are read with them.
-    let focusedOthers = sync.focusedRowState == .off ? [] : sync.focusedMachineOtherCheckouts().map(\.id)
-    if isConnected { liveMachineKeys += focusedOthers }
-    machineStateKeys += focusedOthers.map { "\($0)=\(isConnected ? "live" : String(describing: sync.focusedRowState))" }
-    focusedListsWork = sync.focusedMachineListsWork
+    let workspaceOthers = sync.workspaceRowState == .off ? [] : sync.workspaceMachineOtherCheckouts().map(\.id)
+    if isConnected { liveMachineKeys += workspaceOthers }
+    machineStateKeys += workspaceOthers.map { "\($0)=\(isConnected ? "live" : String(describing: sync.workspaceRowState))" }
+    workspaceListsWork = sync.workspaceMachineListsWork
     let origin = sync.cloudProjectOrigin
     cloudProjectOrigin = origin
     archivedCloudLanes = origin.map { sync.archivedCloudLanes(origin: $0) } ?? []
@@ -256,20 +256,20 @@ struct LanesTabView: View, Equatable {
     DrawnLink(
       state: syncService.presentedConnectionState,
       lanes: laneStatus,
-      listsWork: syncService.focusedMachineListsWork
+      listsWork: syncService.workspaceMachineListsWork
     )
   }
 
   @State private var linkRedraws = 0
 
   /// Fleet-aware live-action check for a specific lane row: remote lanes on a
-  /// live fleet machine remain actionable even while the focused machine is offline.
+  /// live fleet machine remain actionable even while the workspace owner is offline.
   func canRunLiveActions(for laneId: String) -> Bool {
     laneAllowsLiveActions(
       laneId: laneId,
-      focusedConnectionState: syncService.presentedConnectionState,
-      focusedLaneStatus: laneStatus,
-      focusedMachineKey: syncService.focusedMachineKey,
+      workspaceConnectionState: syncService.presentedConnectionState,
+      workspaceLaneStatus: laneStatus,
+      workspaceMachineKey: syncService.workspaceMachineKey,
       isFleetMachineLive: { machineKey in
         remoteLanes.machines.first(where: { $0.machineKey == machineKey })?.isLive
           ?? machineFleet.isLive(machineKey)
@@ -277,7 +277,7 @@ struct LanesTabView: View, Equatable {
     )
   }
 
-  /// True when a new lane can be created on either the live focused machine or
+  /// True when a new lane can be created on either the live workspace owner or
   /// a live fleet machine (or via Start on in account project scope).
   var canCreateLane: Bool {
     canRunLiveActions
@@ -297,7 +297,7 @@ struct LanesTabView: View, Equatable {
     "\(primaryLane?.id ?? "none")-\(canRunLiveActions)-\(syncService.canSendLiveRequests())"
   }
 
-  /// Reads the other machines while the tab is on screen, for the focused or
+  /// Reads the other machines while the tab is on screen, for the open or
   /// account-scoped project, and again when a machine's live link comes or goes.
   var remoteLanesPollKey: String? {
     guard let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
@@ -314,7 +314,7 @@ struct LanesTabView: View, Equatable {
   /// is not up has nobody to tell.
   private var presenceLaneId: String? {
     guard let laneId = openLaneId, model.knowsLane(laneId) else { return nil }
-    if let fleetKey = workParseRemoteLaneId(laneId)?.machineKey ?? syncService.focusedMachineKey,
+    if let fleetKey = workParseRemoteLaneId(laneId)?.machineKey ?? syncService.workspaceMachineKey,
        cloudLaneShowsAtRest(fleetKey: fleetKey, sync: syncService) { return nil }
     return laneId
   }
@@ -419,7 +419,7 @@ struct LanesTabView: View, Equatable {
     .onChange(of: searchText) { _, _ in refreshLaneListPresentation() }
     .onChange(of: pinnedLaneIds) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
-    .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
+    .onChange(of: syncService.workspaceMachineListsWork) { _, _ in refreshLaneListPresentation() }
     .onChange(of: machineFilter) { _, _ in refreshLaneListPresentation() }
     // A lane leaves Active (or turns Stale) when its window ends, with no new
     // data to say so: regroup at that moment. Replaced whenever the grouping
@@ -432,7 +432,7 @@ struct LanesTabView: View, Equatable {
       guard !Task.isCancelled else { return }
       refreshLaneListPresentation()
     }
-    // The badge counts follow the focused roster (the Hub's rule) between reloads.
+    // The badge counts follow the workspace roster (the Hub's rule) between reloads.
     .onActiveTabChange(synced: { syncService.rosterRevision }) { model.recountFromRoster(revision: $0) }
     .onActiveTabChange(synced: { syncService.knownCheckoutsScope }) { _ in model.takeOwnIds() }
     .onChange(of: remoteLanes.hasRead) { _, _ in model.forgetRestoredLaneIfGone() }
@@ -446,9 +446,9 @@ struct LanesTabView: View, Equatable {
       if case .machine(let key) = machineFilter {
         let stillListed = key == ADECloudMachine.id
           ? syncService.isAccountProjectScope
-            || syncService.isCloudFleetKey(syncService.focusedMachineKey)
+            || syncService.isCloudFleetKey(syncService.workspaceMachineKey)
             || machines.contains(where: { syncService.isCloudFleetKey($0.machineKey) })
-          : machines.contains(where: { $0.machineKey == key && !$0.isFocused })
+          : machines.contains(where: { $0.machineKey == key && !$0.usesProjectLink })
         if !stillListed { machineFilter = .all }
       }
       refreshLaneListPresentation()
@@ -508,13 +508,13 @@ struct LanesTabView: View, Equatable {
   }
 
   /// The machines a new lane can go to: this project's checkout on the
-  /// focused machine and on every live machine, least busy first.
+  /// workspace owner and on every live machine, least busy first.
   var laneCreateMachines: [LaneCreateMachine] {
     var machines: [LaneCreateMachine] = []
-    if canRunLiveActions, !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+    if canRunLiveActions, !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey) {
       machines.append(LaneCreateMachine(
         id: "",
-        name: focusedMachineName,
+        name: workspaceMachineName,
         primaryLane: primaryLane,
         lanes: laneSnapshots.map(\.lane),
         target: nil,
@@ -543,13 +543,13 @@ struct LanesTabView: View, Equatable {
   /// on the account: the sheet keeps its list of live machines.
   var laneStartOnContext: LaneStartOnContext? {
     guard let project = syncService.accountProjectForActiveProject() else { return nil }
-    let focusedKey = syncService.focusedMachineKey
+    let workspaceLinkKey = syncService.workspaceMachineKey
     var candidates = syncService.startOnCandidates(for: project)
     // A computer whose lanes this tab reads is a live copy, also when the
     // account does not list its copy yet (it publishes on its next beat, as
     // right after "Copy to").
     for machine in laneCreateMachines {
-      guard let key = machine.id.isEmpty ? focusedKey : machine.id else { continue }
+      guard let key = machine.id.isEmpty ? workspaceLinkKey : machine.id else { continue }
       if let index = candidates.firstIndex(where: { $0.fleetKey == key }) {
         // A clone-first row that now has lanes holds its computer's only copy.
         if candidates[index].kind == .cloneFirst { candidates[index].isMain = true }
@@ -573,7 +573,7 @@ struct LanesTabView: View, Equatable {
       projectName: project.name,
       accountProject: project,
       candidates: resolveStartOn(candidates, lastMachineKey: StartOnMemory.lastMachine(for: project.id)),
-      focusedKey: focusedKey,
+      workspaceLinkKey: workspaceLinkKey,
       connect: { candidate in
         switch await syncService.connectForStartOn(accountMachineKey: candidate.accountMachineKey) {
         case .failure(let failure):
@@ -601,7 +601,7 @@ struct LanesTabView: View, Equatable {
   /// Nil when its lanes are in; otherwise what to tell the user.
   @MainActor
   private func awaitStartOnLanes(machineKey: String, name: String) async -> String? {
-    if machineKey == syncService.focusedMachineKey { return nil }
+    if machineKey == syncService.workspaceMachineKey { return nil }
     let deadline = Date().addingTimeInterval(20)
     while !syncService.remoteReposForActiveProject().contains(where: { $0.machineKey == machineKey }) {
       guard Date() < deadline, !Task.isCancelled else {

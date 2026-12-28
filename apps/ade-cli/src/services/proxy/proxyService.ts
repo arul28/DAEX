@@ -338,7 +338,7 @@ export function createProxyService(options: ProxyServiceOptions = {}): ProxyServ
       // Older builds also supported separate Claude and Codex logins in the proxy.
       // Disable those, retaining the person's ability to list and sign out.
       for (const file of await clientFor(after).listAuthFiles()) {
-        if (isRetiredProxyAuth(file) && !file.disabled) {
+        if ((isRetiredProxyAuth(file) || /^ade-borrow-(claude|codex)-/.test(file.id)) && !file.disabled) {
           await clientFor(after).setAuthFileStatus({ name: file.id, disabled: true });
         }
       }

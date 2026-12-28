@@ -14,7 +14,12 @@ vi.mock("node:child_process", () => ({
 vi.mock("./cursorSdkAuth", () => ({ getCursorSdkAuthSnapshot: async () => ({ adeKeyPresent: false }) }));
 vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
-import { buildProviderConnections } from "./providerConnectionStatus";
+import * as codexRpc from "../usage/codexAppServerRpc";
+import { readCliLaunchSignIn } from "../pty/cliSignInGate";
+import { codexKeyringAccount, probeCodexKeyringLogin } from "./codexKeyringAuth";
+import { buildProviderConnections, savedSignInPresent } from "./providerConnectionStatus";
+import { reportProviderRuntimeAuthFailure, reportProviderRuntimeReady, resetProviderRuntimeHealth } from "./providerRuntimeHealth";
+import { computerStatus, signInStatusView } from "../../../renderer/components/settings/providers/providerSignInView";
 import {
   claudeKeychainServiceName,
   probeClaudeKeychainLogin,
@@ -60,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   setPlatform(originalPlatform);
   clearKeptKeychainAnswers();
@@ -132,21 +138,80 @@ describe("per-account credential reads", () => {
     expect(mockState.spawn).not.toHaveBeenCalled();
   });
 
-  it("reports a Keychain-only Claude login from item attributes without requesting the secret", async () => {
+  it.each(["", "custom", "isolated"])("checks Claude Keychain attributes in the active login home (%s)", async mode => {
     setPlatform("darwin");
     fileReader({});
     mockState.spawn.mockImplementation(() => fakeSecurityChild(""));
 
+    const home = path.join(os.tmpdir(), "claude-host");
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", mode ? path.join(home, "custom") : "");
+    vi.stubEnv("ADE_RUNTIME_PROFILE", "embedded");
+    vi.stubEnv("ADE_EMBEDDED_PROVIDER_LOGINS", mode === "isolated" ? "isolated" : "shared");
     const { claude } = await buildProviderConnections([]);
 
     expect(claude.sources[0]).toEqual({ kind: "local-credentials", detected: true, source: "macos-keychain" });
     expect(mockState.spawn).toHaveBeenCalledTimes(1);
     expect(mockState.spawn.mock.calls[0]?.[1]).toEqual([
-      "find-generic-password", "-a", expect.any(String), "-s", "Claude Code-credentials",
+      "find-generic-password", "-a", expect.any(String), "-s",
+      claudeKeychainServiceName(mode === "isolated" ? path.join(home, "provider-homes", "claude", "default")
+        : mode ? path.join(home, "custom") : undefined),
     ]);
   });
 
-  it("reads Codex auth from the account's home, outranking CODEX_HOME", async () => {
+  it("keeps a runtime-rejected Claude login signed out until the runtime accepts it again", async () => {
+    fileReader({});
+    const status = async () => {
+      const { claude } = await buildProviderConnections(
+        [{ cli: "claude", installed: true, path: "/bin/claude", authenticated: false, verified: false }],
+        { signedInAccountProviders: new Set(["claude"]), brokenDefaultProviders: new Set(["claude"]) },
+      );
+      const reported = signInStatusView({
+        connection: claude, connected: claude.runtimeAvailable, runtimeDetected: claude.runtimeDetected, message: claude.blocker ?? "",
+      });
+      return computerStatus(reported, { signedIn: 2, broken: 0, hasApiKey: false });
+    };
+    try {
+      reportProviderRuntimeAuthFailure("claude", "Login rejected");
+      expect(await status()).toMatchObject({ state: "sign-in", message: "Login rejected" });
+      reportProviderRuntimeReady("claude");
+      expect(await status()).toMatchObject({ state: "connected", label: "Signed in · 2 accounts" });
+    } finally {
+      resetProviderRuntimeHealth("claude");
+    }
+  });
+
+  it("checks Codex sign-in in the selected home without starting the CLI and prefers account files over CODEX_HOME", async () => {
+    setPlatform("darwin");
+    const keyringHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-marker-"));
+    try {
+      const probe = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockRejectedValue(new Error("unexpected probe"));
+      const env = { CODEX_HOME: keyringHome };
+      for (const [store, exitCode, state] of [
+        ["auto", 44, "signed-out"], ["keyring", 0, "signed-in"], ["keyring", 2, "unknown"],
+      ] as const) {
+        fs.writeFileSync(path.join(keyringHome, "config.toml"), `cli_auth_credentials_store = "${store}"`);
+        mockState.spawn.mockImplementationOnce(() => fakeSecurityChild("", exitCode));
+        await probeCodexKeyringLogin(keyringHome, { fresh: true });
+        expect(await savedSignInPresent("codex", env)).toBe(state === "signed-in");
+        expect(await readCliLaunchSignIn("codex", env)).toBe(state);
+      }
+      expect(mockState.spawn).toHaveBeenCalledWith("/usr/bin/security", [
+        "find-generic-password", "-s", "Codex Auth", "-a", codexKeyringAccount(keyringHome),
+      ], expect.anything());
+      expect(mockState.spawn).toHaveBeenCalledTimes(3);
+      expect(probe).not.toHaveBeenCalled();
+      for (const [platform, stdout, code, expected] of [
+        ["linux", "", 1, "absent"], ["linux", "", 0, "absent"], ["linux", "{}", 0, "present"], ["linux", "", 2, "unreadable"],
+        ["win32", "0", 0, "absent"], ["win32", "1", 0, "present"], ["win32", "", 1, "unreadable"],
+      ] as const) {
+        mockState.spawn.mockImplementationOnce(() => fakeSecurityChild(stdout, code));
+        expect(await probeCodexKeyringLogin(keyringHome, { platform, fresh: true })).toBe(expected);
+      }
+    } finally {
+      setPlatform(originalPlatform);
+      fs.rmSync(keyringHome, { recursive: true, force: true });
+    }
     const workHome = path.join(os.tmpdir(), "ade-instance-codex-work");
     const envHome = path.join(os.tmpdir(), "ade-env-codex");
     vi.stubEnv("CODEX_HOME", envHome);

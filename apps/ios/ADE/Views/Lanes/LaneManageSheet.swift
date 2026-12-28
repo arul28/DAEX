@@ -262,7 +262,7 @@ struct LaneManageSheet: View {
 
   private var isLiveRemoteFleetLane: Bool {
     guard let remote = workParseRemoteLaneId(snapshot.lane.id),
-          remote.machineKey != syncService.focusedMachineKey
+          remote.machineKey != syncService.workspaceMachineKey
     else { return false }
     return syncService.machineFleet?.isLive(remote.machineKey) == true
   }
@@ -273,9 +273,9 @@ struct LaneManageSheet: View {
     #endif
     return laneAllowsLiveActions(
       laneId: snapshot.lane.id,
-      focusedConnectionState: syncService.presentedConnectionState,
-      focusedLaneStatus: syncService.status(for: .lanes),
-      focusedMachineKey: syncService.focusedMachineKey,
+      workspaceConnectionState: syncService.presentedConnectionState,
+      workspaceLaneStatus: syncService.status(for: .lanes),
+      workspaceMachineKey: syncService.workspaceMachineKey,
       isFleetMachineLive: { syncService.machineFleet?.isLive($0) == true }
     )
   }

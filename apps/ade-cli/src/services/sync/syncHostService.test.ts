@@ -118,6 +118,14 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+function resetSyncHostMocks() {
+  publishMock.mockReset();
+  spawnMock.mockReset();
+  bonjourDestroyMock.mockReset();
+  bonjourConstructorMock.mockReset();
+  spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
+}
+
 describe("resolveSyncHostInboundProjectScope", () => {
   it("keeps runtime-scoped envelopes projectless", () => {
     expect(resolveSyncHostInboundProjectScope("hello", "project-1", "project-1")).toEqual({
@@ -4459,6 +4467,43 @@ describe("sync host account authentication", () => {
         }
       });
 
+      it("never lets a lane-share guest escalate to readArtifact or readArtifactRange on hosted or unbooted other projects", async () => {
+        const directory = fakeDirectory(grantsBody([grant()]));
+        const rights = laneSharePresetRights("collaborate");
+        rights.tools.file = true;
+        const executeFileRequest = vi.fn(async () => ({ ok: true }));
+        const env = await startGuestHost(directory, {
+          rights,
+          projectScopes: { getIfBooted: () => null },
+          executeFileRequest,
+        });
+        let guest: Awaited<ReturnType<typeof connectGuest>> | null = null;
+        try {
+          guest = await connectGuest(env.port, env.proof, directory);
+          expect(guest.first.type).toBe("hello_ok");
+          guest.client.ws.send(encodeSyncEnvelope({
+            type: "file_request",
+            requestId: "guest-hosted-artifact",
+            projectId: "project-1",
+            payload: { action: "readArtifact", args: { artifactId: "proof-1" } },
+          }));
+          guest.client.ws.send(encodeSyncEnvelope({
+            type: "file_request",
+            requestId: "guest-other-artifact",
+            projectId: "project-unbooted",
+            payload: { action: "readArtifactRange", args: { artifactId: "proof-2", offset: 0, length: 4 } },
+          }));
+          // Barrier command proves both file_request envelopes were processed and dropped without escalation.
+          expect(await runCommand(guest.client, "guest-barrier", "chat.getSummary", { sessionId: "session-shared" })).toMatchObject({
+            ok: true,
+          });
+          expect(guest.client.envelopes.some((entry) => entry.type === "file_response")).toBe(false);
+          expect(executeFileRequest).not.toHaveBeenCalled();
+        } finally {
+          await env.close([guest?.client ?? null]);
+        }
+      });
+
       it("counts the draft cap in one step: two drafts at once at the last free place make one", async () => {
         const directory = fakeDirectory(grantsBody([grant()]));
         const env = await startGuestHost(directory, { rights: laneSharePresetRights("suggest") });
@@ -6228,13 +6273,7 @@ async function openPeerHello(
 }
 
 describe("connection-attempt arbitration", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createAttemptHost(projectRoot: string) {
     const base = createHostArgs(projectRoot, []);
@@ -6427,13 +6466,7 @@ describe("connection-attempt arbitration", () => {
 });
 
 describe("CTO-gated Linear sync commands", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("advertises them as optional capabilities and forbids the connection writes to a viewer", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -7003,13 +7036,7 @@ describe("initial hydration priority", () => {
 });
 
 describe("outbound changeset ack retries", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createControlledChangesetHost(
     projectRoot: string,
@@ -7427,13 +7454,7 @@ describe("outbound changeset ack retries", () => {
 });
 
 describe("mobile command result ledger", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("persists chat.send results so restart replays do not duplicate messages", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -7522,13 +7543,7 @@ describe("mobile command result ledger", () => {
 });
 
 describe("paired-client product analytics consent", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("binds analytics identity to the peer and permanently suppresses opted-out usage rows from export", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -7759,13 +7774,7 @@ describe("paired-client product analytics consent", () => {
 });
 
 describe("inbound changeset_batch guards", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function makePeerChange(table: string, dbVersion: number, seq: number, val = `value-${seq}`): CrsqlChangeRow {
     return {
@@ -8110,13 +8119,7 @@ describe("inbound changeset_batch guards", () => {
 });
 
 describe("sync host handoff over a shared listener", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function makeHostChange(dbVersion: number, seq: number): CrsqlChangeRow {
     return {
@@ -9159,13 +9162,7 @@ describe("shared listener waitUntilListening loopback verdict", () => {
 });
 
 describe("sync host reliability guards", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createReliabilityHost(
     projectRoot: string,
@@ -9993,13 +9990,7 @@ describe("sync host reliability guards", () => {
 });
 
 describe("chat_subscribe snapshots", () => {
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   it("holds live pumping behind a slow snapshot and replays only concurrent appends after the ack", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -10540,13 +10531,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
   const TRANSCRIPT_CONTENT = "0123456789".repeat(500);
   const SCREEN_CSI = "\x1b[?1049h\x1b[Hhello";
 
-  beforeEach(() => {
-    publishMock.mockReset();
-    spawnMock.mockReset();
-    bonjourDestroyMock.mockReset();
-    bonjourConstructorMock.mockReset();
-    spawnMock.mockImplementation(() => ({ kill: vi.fn(), once: vi.fn(), unref: vi.fn() }));
-  });
+  beforeEach(resetSyncHostMocks);
 
   function createTerminalHost(
     projectRoot: string,
@@ -10625,6 +10610,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
         resizeBySessionId,
         restoreDesktopSizeBySessionId,
         hasLivePty,
+        getLivePtyId: () => "pty-1",
         readScreenSnapshot,
         enrichSessions: (rows: unknown[]) => rows,
       },
@@ -10829,7 +10815,7 @@ describe("terminal byte-offset streaming, history paging, and resize ownership",
       resolveSnapshot({ data: `${TRANSCRIPT_CONTENT}!`, startOffset: 0, endOffset: 5_001 });
 
       const snapshot = await nextResponse(client.envelopes, "terminal_snapshot", "covered-subscribe");
-      expect(snapshot.payload).toMatchObject({ transcript: `${TRANSCRIPT_CONTENT}!`, endOffset: 5_001 });
+      expect(snapshot.payload).toMatchObject({ ptyId: "pty-1", transcript: `${TRANSCRIPT_CONTENT}!`, endOffset: 5_001 });
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(client.envelopes.filter((envelope) => envelope.type === "terminal_data")).toEqual([]);
     } finally {

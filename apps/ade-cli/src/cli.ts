@@ -26,6 +26,7 @@ import { readShellStartScript, refuseTypedControlCharacters, shellEscapeToken, s
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
+import { defaultUnattendedModelId } from "../../desktop/src/shared/unattendedModel";
 import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { setHostGoingAwayState } from "./services/runtime/hostGoingAwayState";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
@@ -16538,11 +16539,17 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     };
   }
   if (sub === "notify") {
-    if (readFlag(args, ["--list"])) {
-      return { kind: "execute", label: "chat notify list", steps: [actionStep("result", "chat", "listWebhooks", sessionId ? { sessionId } : {})] };
-    }
-    if (readFlag(args, ["--cancel"])) {
-      return { kind: "execute", label: "chat notify cancel", steps: [actionStep("result", "chat", "cancelWebhook", { sessionId: requireValue(sessionId, "sessionId") })] };
+    const list = readFlag(args, ["--list"]);
+    if (list || readFlag(args, ["--cancel"])) {
+      const target = list ? sessionId : requireValue(sessionId, "sessionId");
+      return {
+        kind: "execute",
+        label: list ? "chat notify list" : "chat notify cancel",
+        steps: [
+          ...(target ? [actionArgsListStep("summary", "chat", "getTurnStatus", [target])] : []),
+          actionStep("result", "chat", list ? "listWebhooks" : "cancelWebhook", target ? { sessionId: target } : {}),
+        ],
+      };
     }
     const url = requireValue(readValue(args, ["--url"]), "--url");
     assertChatWebhookUrl(url);
@@ -16556,10 +16563,14 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       steps: [
         // Only the chat's own project can report on it: a miss here goes
         // looking on the account's other machines, like `chat status`.
-        actionArgsListStep("summary", "chat", "getSessionSummary", [target]),
+        actionArgsListStep("summary", "chat", "getTurnStatus", [target]),
         {
           ...actionStep("result", "chat", "armWebhook", { sessionId: target, url, ...(token ? { token } : {}) }),
-          skipWhen: (values) => unwrapActionEnvelope(values.summary) == null,
+          prepare: async (values) => {
+            if (unwrapActionEnvelope(values.summary) == null) {
+              throw new CliUsageError(`Chat session '${target}' was not found.`);
+            }
+          },
         },
       ],
     };
@@ -28140,8 +28151,7 @@ function automationsExampleText(): string {
       },
       prompt: "Investigate and propose a fix for {{trigger.issue.title}}.",
       modelConfig: {
-        modelId: "openai/gpt-5.6-sol",
-        thinkingLevel: "xhigh",
+        modelId: defaultUnattendedModelId(),
       },
     },
     null,
@@ -39065,7 +39075,8 @@ async function runServe(
       },
       projectCommandRouter: {
         resolveProjectId: ({ projectId, projectRootPath }) => {
-          const byId = projectId?.trim() ? projectRegistry.get(projectId.trim()) : null;
+          const trimmedId = projectId?.trim() || null;
+          const byId = trimmedId ? projectRegistry.getFollowingMoves(trimmedId) : null;
           const byRoot = projectRootPath?.trim() ? projectRegistry.findAtRootPath(projectRootPath.trim()) : null;
           // Both selectors given: the project the id names must live at that
           // root, or the command would run in a project the caller did not mean.
@@ -39091,6 +39102,16 @@ async function runServe(
             throw new Error(`Phone sync is not available for project ${payload.projectId}.`);
           }
           return await syncService.executeRemoteCommand(payload, context);
+        },
+        executeArtifactFileRequest: async (projectId, payload, context) => {
+          const { isSyncArtifactReadRequest } = await import("./services/sync/syncFileRequests");
+          if (!isSyncArtifactReadRequest(payload)) {
+            throw Object.assign(
+              new Error(`Unsupported routed file action: ${(payload as { action?: string })?.action ?? "unknown"}`),
+              { code: "project_not_open" },
+            );
+          }
+          return scopeRegistry.executeFileRequest(projectId, payload, context);
         },
       },
       captureRecoveryAnalytics: ({ outcome, surface }) => {
@@ -41017,13 +41038,9 @@ async function runServe(
         }
         return launchSetsUp ? { wait: true } : null;
       },
-      chatProvider: async (projectId, sessionId) => {
+      chatRoute: async (projectId, sessionId) => {
         const chat = (await cloudChatRuntime(projectId)).agentChatService;
-        return (await chat?.getSessionSummary(sessionId).catch(() => null))?.provider ?? null;
-      },
-      chatModelId: async (projectId, sessionId) => {
-        const chat = (await cloudChatRuntime(projectId)).agentChatService;
-        return (await chat?.getSessionSummary(sessionId).catch(() => null))?.modelId ?? null;
+        return await chat?.getSessionSummary(sessionId) ?? null;
       },
       waitForChatIdle: waitCloudChatIdle,
       sendChatMessage: sendCloudChatMessage,
@@ -42565,14 +42582,32 @@ async function runServe(
           if (syncEnabled) getAccountProjectSync().afterHeartbeat(event);
           // A computer this account removed or wiped may still hold a pairing
           // with this one. Drop it, and close it if it is connected.
-          const droppedIds = [...new Set([...event.wipedDeviceIds, ...(event.removedDeviceIds ?? [])])];
-          for (const deviceId of droppedIds) {
-            const paired = brainMachineSyncStores.pairingStore.hasPairingRecord(deviceId);
-            if (paired) brainMachineSyncStores.pairingStore.revoke(deviceId);
+          const droppedIds = [...new Set(
+            [...event.wipedDeviceIds, ...(event.removedDeviceIds ?? [])]
+              .map((id) => id.trim())
+              .filter(Boolean),
+          )];
+          if (droppedIds.length === 0) return;
+          let revokedIds: string[] = [];
+          try {
+            revokedIds = brainMachineSyncStores.pairingStore.revokeMany(droppedIds);
+          } finally {
             // The projectless ingress: its sockets never reread the store, and
             // it remembers every id so a hello in flight cannot pair it again.
-            for (const listener of droppedDeviceListeners) listener(deviceId);
-            if (!paired) continue;
+            for (const deviceId of droppedIds) {
+              for (const listener of droppedDeviceListeners) {
+                try {
+                  listener(deviceId);
+                } catch (error) {
+                  // One failed close must not skip the other devices already revoked on disk.
+                  headlessProjectLogger.warn("account.on_published_failed", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                }
+              }
+            }
+          }
+          for (const deviceId of revokedIds) {
             void activeSyncHostScopeWithoutBooting()
               .then((scope) => scope?.runtime.syncService?.forgetDevice(deviceId))
               .catch((error: unknown) => {
@@ -50842,11 +50877,17 @@ function summarizeExecution(args: {
     };
   }
 
+  if (plan.label === "chat notify list" || plan.label === "chat notify cancel") {
+    const result = unwrapActionEnvelope(values.result);
+    // A hook can outlive its session. Only search elsewhere if neither is here.
+    const empty = plan.label === "chat notify list"
+      ? Array.isArray(result) && result.length === 0
+      : isRecord(result) && result.cancelled === 0;
+    if (empty && "summary" in values && unwrapActionEnvelope(values.summary) == null) chatMissedHere = true;
+    return result;
+  }
+
   if (plan.label === "chat notify") {
-    if (unwrapActionEnvelope(values.summary) == null) {
-      chatMissedHere = true;
-      return { result: null };
-    }
     return unwrapActionEnvelope(values.result);
   }
 

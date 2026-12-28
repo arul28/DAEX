@@ -3196,8 +3196,8 @@ export type TrackedCliResumeOverrides = {
   /**
    * The target names a conversation the CLI never wrote (it got no prompt
    * before it ended), so a resume would fail ("No conversation found with
-   * session ID"). Claude and Grok start a new conversation under the same id
-   * instead (`--session-id` / `-s`). Other providers ignore it.
+   * session ID"). Claude, Qwen and Grok can start a new conversation under
+   * the same id (`--session-id` / `-s`). Other providers ignore it.
    */
   freshSession?: boolean;
 };
@@ -3559,9 +3559,8 @@ function buildProviderResumeLaunchCommand(
       ...permissionModeToQwenFlags(permissionMode),
       ...trackedCliUserMcpFlags("qwen", overrides.userMcp),
     ];
-    // `--session-id` is never emitted here: it starts a new conversation and is
-    // mutually exclusive with the resume selector, exactly as with Claude.
-    if (targetId) parts.push("--resume", targetId);
+    if (overrides.freshSession && targetId) parts.push(...preassignedSessionIdArgs("qwen", targetId));
+    else if (targetId) parts.push("--resume", targetId);
     else parts.push("--continue");
     const promptRidesInArgv = Boolean(prompt) && (options.platform ?? process.platform) !== "win32";
     if (prompt && promptRidesInArgv) parts.push("-i", prompt);

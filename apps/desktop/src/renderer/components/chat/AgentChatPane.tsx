@@ -1,3 +1,4 @@
+import { isClaudeSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -10142,7 +10143,7 @@ function AgentChatPaneContent({
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
   const claudeSubscriptionDraft = sessionProvider === "claude" && !draftCredentialId && (
-    !activeHarnessPresetId || draftLaunchTarget?.source.kind === "account" || draftLaunchTarget?.source.kind === "subscription"
+    !activeHarnessPresetId || isClaudeSubscriptionSource(draftLaunchTarget?.source)
   );
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
@@ -21568,6 +21569,7 @@ function AgentChatPaneContent({
       return true;
     }
     const pin = chatRuntimePinRef.current;
+    const draftKey = composerDraftStorageKeyRef.current;
     setError(null);
     updateComposerDraft("");
     const view = resolveSideChatView(mainSessionId, selectedSession?.sideChatSessionId ?? null);
@@ -21575,17 +21577,23 @@ function AgentChatPaneContent({
     workSidebar.setTool("side-chat");
     // A side chat behind this chat holds the question and asks whether to
     // continue it or start fresh (the Side chat tool draws the choice).
-    void requestSideChat({ mainSessionId, prompt, runtimePin: pin, reuse: "ask", shownSideSessionId })
-      .catch((startError: unknown) => {
-        // A new side chat's failure shows in the Side chat tool.
-        if (!shownSideSessionId) return;
-        setError(errorMessage(startError));
-        // The question went nowhere: put it back, unless the user has typed
-        // something new or moved to another chat meanwhile.
-        if (!draftValueRef.current.trim() && selectedSessionIdRef.current === mainSessionId) {
+    const isOriginalComposer = () => paneMountedRef.current && selectedSessionIdRef.current === mainSessionId
+      && composerDraftStorageKeyRef.current === draftKey;
+    let unsent = false;
+    void requestSideChat({
+      mainSessionId, prompt, runtimePin: pin, reuse: "ask", shownSideSessionId,
+      onUnsent: () => {
+        // A replaced side chat can return a choice without sending or throwing.
+        unsent = true;
+        if (!isOriginalComposer()) return;
+        const latest = latestComposerDraftSnapshotRef.current;
+        if (latest?.storageKey === draftKey && !attachmentsRef.current.length && !draftHasContent(latest.snapshot)) {
           updateComposerDraft(draftText);
         }
-      });
+      },
+    }).catch((startError: unknown) => {
+      if (unsent && shownSideSessionId && isOriginalComposer()) setError(errorMessage(startError));
+    });
     return true;
   }, [isBoundScopePane, selectedSession, selectedSessionId, sessionProvider, updateComposerDraft, workSidebar]);
 
@@ -25274,15 +25282,14 @@ function AgentChatPaneContent({
   const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
     && !parallelChatMode && claudeSubscriptionDraft;
   // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
-  const lastCloudClaudePick = useRef<string | null>(null);
+  const wasCloudClaude = useRef(false);
   const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli";
   const cloudClaudeBlock = cloudClaudePaused ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat." : null;
   useEffect(() => {
     if (!isTileVisible) return;
-    const pick = cloudClaudeCli ? modelId || "claude" : null;
-    if (pick && lastCloudClaudePick.current !== pick && cloudClaudePaused) onShowCliDraft?.();
-    lastCloudClaudePick.current = pick;
-  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, modelId, onShowCliDraft]);
+    if (!wasCloudClaude.current && cloudClaudePaused) onShowCliDraft?.();
+    wasCloudClaude.current = cloudClaudeCli;
+  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, onShowCliDraft]);
   adeCloudAccountRef.current = adeCloud.account;
   // A new chat on ADE Cloud lists the account server's catalog (`GET /cloud/models`;
   // see `resolveAdeCloudDraftModelIds`).

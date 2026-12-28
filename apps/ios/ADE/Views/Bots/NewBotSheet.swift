@@ -89,7 +89,7 @@ struct NewBotSheet: View {
   private var brainMachineKey: String? {
     guard let selectedHome, !selectedHome.isCloud, let deviceId = selectedHome.deviceId else { return nil }
     let key = HiddenMachineStore.fleetKey(deviceId: deviceId)
-    return key == syncService.focusedMachineKey ? nil : key
+    return key == syncService.workspaceMachineKey ? nil : key
   }
 
   private var cleanName: String? { BotRegistry.normalizeName(name) }
@@ -129,6 +129,9 @@ struct NewBotSheet: View {
           if selectedHome != nil {
             CtoSectionTitle(title: "Brain")
             brainButton
+            if let notice = botUnattendedSubscriptionNotice(modelId: brain?.modelId, provider: brain?.provider) {
+              ADESettingsNotice(message: notice, tone: .warn)
+            }
             Text("Optional. Its home picks one if you don't.")
               .font(.footnote)
               .foregroundStyle(ADEColor.textSecondary)
@@ -761,7 +764,7 @@ struct MakeScoutFromChatSheet: View {
   private var syncService: SyncService { syncPublishes.service }
   @ObservedObject var store: BotsStore
   let sessionId: String
-  /// The chat's machine: its fleet key, nil for the focused one.
+  /// The chat's machine: its fleet key, nil for the workspace owner.
   let machineKey: String?
   let machineName: String
   /// Where a Lead was when its menu opened: the command goes there or nowhere.

@@ -3422,10 +3422,12 @@ function parseAgentChatRespondToInputArgs(value: Record<string, unknown>): Agent
   return parsed;
 }
 
-function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>): AgentChatUpdateSessionArgs {
-  const parsed: AgentChatUpdateSessionArgs = {
+function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
+  const parsed: AgentChatUpdateSessionArgs & { model?: string; pinned?: boolean } = {
     sessionId: requireString(value.sessionId, "chat.updateSession requires sessionId."),
   };
+  if ("model" in value) parsed.model = asTrimmedString(value.model) ?? undefined;
+  if ("pinned" in value) parsed.pinned = asOptionalBoolean(value.pinned);
 
   if ("title" in value) parsed.title = value.title == null ? null : asTrimmedString(value.title) ?? null;
   if ("modelId" in value) parsed.modelId = value.modelId == null ? undefined : asTrimmedString(value.modelId) as AgentChatUpdateSessionArgs["modelId"];
@@ -6733,10 +6735,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.updateSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     const service = requireService(args.agentChatService, "Agent chat service not available.");
     const update = parseAgentChatUpdateSessionArgs(payload);
-    if (update.spawnKind) {
-      const cli = await service.updateAgentCliSession(update);
-      if (cli) return cli;
-    }
+    const cli = await service.updateAgentCliSession?.(update);
+    if (cli) return cli;
     return service.updateSession(update);
   });
   register("chat.regenerateSessionMetadata", { viewerAllowed: true, queueable: false }, async (payload) =>
@@ -9395,6 +9395,41 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
   };
+  // Hosted Claude settings. A machine pin has no project id on the sync
+  // connection. Only the context inventory needs a particular project copy.
+  const claudeController = { viewerAllowed: false, controllerAllowed: true, queueable: false };
+  register("ai.getMachineStatus", claudeController, async (payload, context) =>
+    runAiStatusWithTimeout(
+      () => buildAiSettingsStatus(args.aiIntegrationService, { force: payload.force === true }),
+      context.signal,
+    ), "runtime");
+  register("ai.getProviderMachineSettings", claudeController, async () => {
+    const { getProviderMachineSettingsSnapshot } = await import("../../../../desktop/src/main/services/ai/providerMachineSettings");
+    return getProviderMachineSettingsSnapshot();
+  }, "runtime");
+  register("ai.setProviderMachineSettings", claudeController, async payload => {
+    const { updateProviderMachineSettings } = await import("../../../../desktop/src/main/services/ai/providerMachineSettings");
+    const patch = payload.patch;
+    if (!isRecord(patch) || !Object.keys(patch).length || Object.entries(patch).some(([key, value]) =>
+      (key !== "claudeKeepChatHistory" && key !== "claudeAllowOwnWorktrees") || typeof value !== "boolean")) {
+      throw new Error("Choose a Claude history or worktree setting.");
+    }
+    return updateProviderMachineSettings({ patch });
+  }, "runtime");
+  register("ai.verifyProviderSignIn", claudeController, async payload => {
+    if (payload.provider !== "claude") throw new Error("Choose Claude Code.");
+    return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn("claude");
+  }, "runtime");
+  register("ai.getProviderContextInventory", claudeController, async payload => {
+    if (payload.provider !== "claude") throw new Error("Choose Claude Code.");
+    const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
+    return getProviderContextInventory({
+      projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
+      agentChatService: args.agentChatService ?? null,
+      logger: args.logger,
+    }, { provider: "claude" });
+  });
+  register("ai.listClaudeApiKeys", claudeController, async () => listApiCredentials("anthropic"), "runtime");
   register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
     const provider = requireString(payload.provider, "Choose a provider.");
     const key = requireString(payload.key, "Enter an API key.");

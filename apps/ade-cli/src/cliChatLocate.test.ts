@@ -27,6 +27,58 @@ afterEach(async () => {
 // Windows serves a named pipe, never a socket file.
 const socketPath = () => process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}` : path.join(dir, "b.sock");
 
+it("arms a live CLI webhook and names its DAEX card in the inbox", async () => {
+  const armed: string[] = [];
+  const sessionId = "cli-child";
+  fs.mkdirSync(path.join(dir, ".ade"));
+  const remoteId = "remote-cli";
+  const webhooks = new Set([remoteId]);
+  const calls = await startBrain((method, params) => {
+    if (method === "machines.list") return { state: "ok", machines: [{ name: "Studio", machineKey: "studio", online: true }] };
+    const remote = method === "machines.call";
+    if (remote && params.request.method === "chats.locate") {
+      return { result: { found: params.request.params.sessionId === remoteId, scope: { kind: "project", projectId: "other" } } };
+    }
+    const { domain, action, args, argsList } = (remote ? params.request.params : params).arguments ?? {};
+    if (remote) {
+      const result = action === "getTurnStatus" ? { sessionId: remoteId, phase: "running" }
+        : action === "listWebhooks" ? [...webhooks].map((sessionId) => ({ sessionId }))
+        : action === "cancelWebhook" ? { cancelled: Number(webhooks.delete(args.sessionId)) } : null;
+      return { machine: { name: "Studio" }, result: { domain, action, result } };
+    }
+    if (action === "listWebhooks") return { domain, action, result: [] };
+    if (action === "cancelWebhook") return { domain, action, result: { cancelled: 0 } };
+    if (action === "getTurnStatus") return { domain, action, result: argsList[0] === sessionId
+      ? { sessionId, phase: "running", cliSession: { status: "running" } } : null };
+    if (action === "armWebhook") armed.push(args.sessionId);
+    if (action === "list") return { domain, action, result: [{
+      id: sessionId, toolType: "codex", status: "running", attentionSource: "provider_structured", attentionRequestedAt: new Date().toISOString(),
+    }] };
+    if (action === "listPendingInputs") return { domain, action, result: {
+      requests: [{ requestId: "review", title: "Review changes", kind: "approval" },
+        { requestId: "cli-card:status", title: "Build", kind: "question", blocking: false, providerMetadata: { cliCard: {} } }],
+    } };
+    return {};
+  });
+  const chat = (...args: string[]) => runCli(["--socket", socketPath(), "--project-root", dir, "--json", "chat", ...args]);
+  expect((await chat("notify", sessionId, "--url", "https://hooks.example.com/cli")).exitCode).toBe(0);
+  await expect(chat("notify", "missing-cli", "--url", "https://hooks.example.com/cli")).rejects.toThrow(/not found/);
+  expect(calls).toContainEqual({ method: "chats.locate", params: { sessionId: "missing-cli" } });
+  expect(calls.some(({ method }) => method === "machines.list")).toBe(true);
+  expect(armed).toEqual([sessionId]);
+  calls.length = 0;
+  expect(JSON.parse((await chat("notify", "--list")).output)).toEqual([]);
+  expect(JSON.parse((await chat("notify", sessionId, "--cancel")).output)).toEqual({ cancelled: 0 });
+  expect(calls.some(({ method }) => method === "chats.locate")).toBe(false);
+  expect(JSON.parse((await chat("notify", remoteId, "--list")).output)).toEqual([{ sessionId: remoteId }]);
+  expect(JSON.parse((await chat("notify", remoteId, "--cancel")).output)).toEqual({ cancelled: 1 });
+  expect(webhooks.size).toBe(0);
+  const inbox = await chat("inbox");
+  expect(JSON.parse(inbox.output).items).toMatchObject([{
+    sessionId, kind: "approval", requestId: "review", respond: expect.arrayContaining(["daex chat respond cli-child --item review --approve"]),
+  }, { requestId: "cli-card:status", respond: [] }]);
+});
+
 const DROP_CONNECTION = Symbol("the brain closes the socket instead of an answer");
 
 /** This machine's brain, answering only what routing a remote parent asks. */

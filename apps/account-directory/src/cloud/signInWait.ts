@@ -140,9 +140,11 @@ export async function openSignInFreeWait(env: CloudEnv, launch: SignInWaitLaunch
     if (start == null || start > now) return false;
     if (computer.free_wake_started_at != null || computer.free_wake_until != null) return false;
     const dayStart = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00Z`);
+    const dailyWaits = `(select count(*) from cloud_launches where user_id = ? and sign_in_free_opened_at >= ? and sign_in_charged_at is null)
+      + (select coalesce(sum(prior_wait_count), 0) from cloud_launches where user_id = ? and prior_wait_day = ? / 86400000)`;
     const used = await env.DB.prepare(`
-      select count(*) as n from cloud_launches where user_id = ? and sign_in_free_opened_at >= ? and sign_in_charged_at is null
-    `).bind(launch.user_id, dayStart).first<{ n: number }>();
+      select ${dailyWaits} as n
+    `).bind(launch.user_id, dayStart, launch.user_id, dayStart).first<{ n: number }>();
     if ((used?.n ?? 0) >= SIGN_IN_FREE_WAITS_PER_DAY) return false;
     // The claim counts the day's waits again in its own write: two computers that report their first wait
     // together can't both open one past the allowance.
@@ -154,9 +156,9 @@ export async function openSignInFreeWait(env: CloudEnv, launch: SignInWaitLaunch
       env.DB.prepare(`
         update cloud_launches set sign_in_free_at = ?, sign_in_free_opened_at = ?
         where launch_id = ? and sign_in_free_opened_at is null
-          and (select count(*) from cloud_launches where user_id = ? and sign_in_free_opened_at >= ? and sign_in_charged_at is null) < ?
+          and (${dailyWaits}) < ?
           and exists (select 1 from cloud_computers where instance_id = ? and awake_since = ? and free_wake_started_at is null and free_wake_until is null and deleted_at is null)
-      `).bind(start, now, launch.launch_id, launch.user_id, dayStart, SIGN_IN_FREE_WAITS_PER_DAY, computer.instance_id, start),
+      `).bind(start, now, launch.launch_id, launch.user_id, dayStart, launch.user_id, dayStart, SIGN_IN_FREE_WAITS_PER_DAY, computer.instance_id, start),
       env.DB.prepare(`
         update cloud_computers set awake_since = ?, free_wake_started_at = ?, free_wake_until = ?
         where instance_id = ? and awake_since = ? and free_wake_started_at is null and free_wake_until is null and deleted_at is null

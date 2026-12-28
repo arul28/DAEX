@@ -23,7 +23,18 @@ struct BotBrainPage: View {
   }
 
   private var provider: String { model.identity?.modelPreferences?.provider ?? "claude" }
-  private var brainNotice: String? { botBrainNotice(bot.brain) }
+  private var noticeProvider: String? {
+    guard let identityProvider = nonEmptyTrimmed(model.identity?.modelPreferences?.provider) else { return nil }
+    if let stored = nonEmptyTrimmed(bot.brain?.modelId),
+       let identityModel = nonEmptyTrimmed(model.identity?.modelPreferences?.modelId ?? model.identity?.modelPreferences?.model),
+       stored != identityModel {
+      return nil
+    }
+    return identityProvider
+  }
+  private var brainNotice: String? {
+    botBrainNotice(bot.brain) ?? botUnattendedSubscriptionNotice(modelId: modelId, provider: noticeProvider)
+  }
 
   var body: some View {
     ADESettingsPage(title: BotSettingsRoute.brain.title, subtitle: BotSettingsRoute.brain.subtitle, backdrop: .subtle) {
@@ -122,7 +133,7 @@ struct BotBrainPage: View {
         cursorAvailabilityMode: .chat,
         lanes: [],
         commandScope: .personal,
-        personalMachineKey: cloudAtRest || home.fleetKey == syncService.focusedMachineKey ? nil : home.fleetKey,
+        personalMachineKey: cloudAtRest || home.fleetKey == syncService.workspaceMachineKey ? nil : home.fleetKey,
         isBusy: busy,
         modelFilter: { botProviderAllowed($0.provider) },
         cloudCatalog: cloudAtRest ? (cloudLaunches.catalog ?? .pending) : nil,

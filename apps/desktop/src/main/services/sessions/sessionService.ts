@@ -147,6 +147,12 @@ type ClaudeSessionRow = {
   updatedAt: string;
 };
 
+// A dead PTY has no sign-in hold to release. Leave every other attention owner intact.
+const CLEAR_STALE_SIGN_IN_SQL = `
+  attention_requested_at = case when attention_source = 'sign_in' then null else attention_requested_at end,
+  attention_message = case when attention_source = 'sign_in' then null else attention_message end,
+  attention_source = nullif(attention_source, 'sign_in')`;
+
 export const STALE_RUNNING_SESSION_FRESH_ACTIVITY_GRACE_MS = 2 * 60 * 1000;
 
 /**
@@ -253,6 +259,7 @@ function normalizeAttentionSource(value: unknown): SessionAttentionSource | null
     || value === "linear"
     || value === "turn_end_question"
     || value === "cli_prompt"
+    || value === "sign_in"
     ? value
     : null;
 }
@@ -2722,7 +2729,7 @@ export function createSessionService({
       const finalEndedAt = endedAt ?? new Date().toISOString();
       const finalStatus = status ?? "detached";
       db.run(
-        `update terminal_sessions set ended_at = ?, exit_code = ?, status = ?, pty_id = null where ${whereSql}`,
+        `update terminal_sessions set ended_at = ?, exit_code = ?, status = ?, pty_id = null, ${CLEAR_STALE_SIGN_IN_SQL} where ${whereSql}`,
         [
           finalEndedAt,
           null,
@@ -2818,7 +2825,7 @@ export function createSessionService({
           ? normalizeIsoTimestamp(row.lastActivityAt) ?? nowIso
           : options.endedAt ?? nowIso;
         const changed = db.runChanged(
-          `update terminal_sessions set ended_at = ?, exit_code = null, status = ?, pty_id = null
+          `update terminal_sessions set ended_at = ?, exit_code = null, status = ?, pty_id = null, ${CLEAR_STALE_SIGN_IN_SQL}
             where id = ? and status = 'running' and (${ownerSql})`,
           [endedAt, status, row.id, ...ownerParams],
         );
@@ -3201,6 +3208,14 @@ export function createSessionService({
         spawnLineageBackfillComplete = false;
       }
       emitChanged({ sessionId, reason: "created" });
+    },
+
+    /** A shell can wait for sign-in long before the CLI starts writing its session. */
+    markCliLaunchStarted(sessionId: string, ptyId: string, startedAt: string): void {
+      if (db.runChanged(
+        "update terminal_sessions set started_at = ? where id = ? and pty_id = ? and status = 'running'",
+        [startedAt, sessionId, ptyId],
+      )) emitChanged({ sessionId, reason: "meta-updated" });
     },
 
     /** Initial import only. A historical preview is not new activity or a wake. */

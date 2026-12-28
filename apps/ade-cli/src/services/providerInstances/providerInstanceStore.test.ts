@@ -9,6 +9,7 @@ import {
   type ProviderInstanceStore,
   type ProviderInstanceStoreChange,
 } from "./providerInstanceStore";
+import * as codexRpc from "../../../../desktop/src/main/services/usage/codexAppServerRpc";
 import { removeTestTree } from "../../test/filesystem";
 
 const roots: string[] = [];
@@ -155,8 +156,8 @@ describe("providerInstanceStore", () => {
     );
   });
 
-  it("gives codex accounts the CODEX_HOME login command", () => {
-    const { store } = makeStore();
+  it("logs in and verifies keyring-backed Codex in the same CODEX_HOME", async () => {
+    const { store } = makeStore({ readAccount: undefined });
 
     const created = store.create({ provider: "codex", label: "Personal" });
 
@@ -165,6 +166,23 @@ describe("providerInstanceStore", () => {
       args: ["login"],
       env: { CODEX_HOME: created.instance.configHome },
     });
+    const { id, configHome } = created.instance;
+    fs.mkdirSync(configHome, { recursive: true });
+    fs.writeFileSync(path.join(configHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
+    fs.writeFileSync(path.join(configHome, "auth.json"), JSON.stringify({ tokens: { account_id: "stale" } }));
+    const account = { type: "chatgpt", email: "work@example.org", planType: "business" };
+    const rpc = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockResolvedValueOnce(new Map([[2, { result: { account, workspaceRouting: { chatgptAccountId: "team" } } }]]))
+      .mockRejectedValue(new Error("unavailable"));
+    try {
+      await store.refreshAccounts("codex", id);
+      expect(rpc).toHaveBeenCalledWith(expect.objectContaining({ configHome }));
+      expect(store.get(id)).toMatchObject({ signedIn: true, account: { id: "team", email: account.email, plan: "ChatGPT Business" } });
+      await expect(store.refreshAccounts("codex", id)).rejects.toThrow(/verify/);
+      await store.refreshAccounts("codex");
+      expect(store.get(id)?.account?.id).toBe("team");
+    } finally {
+      rpc.mockRestore();
+    }
   });
 
   it("keeps ids unique when two accounts share a label", () => {
@@ -351,13 +369,16 @@ describe("providerInstanceStore", () => {
     const work = store.create({ provider: "claude", label: "Work" }).instance;
     const codex = store.getDefault("codex");
 
-    store.setProviderSettings("claude", { compaction: { atTokens: 300_000 } }, work.id);
+    store.setProviderSettings("claude", { compaction: { atTokens: 300_000 }, nickname: "  Studio  " }, work.id);
     store.setProviderSettings("claude", { subagentPromptCacheTtl: "1h" }, work.id);
     // A patch that names one account setting leaves the other alone.
     expect(store.get(work.id)).toMatchObject({ subagentPromptCacheTtl: "1h", compaction: { atTokens: 300_000 } });
     expect(store.getDefault("claude").subagentPromptCacheTtl).toBeUndefined();
     // The choice survives a new store over the same file.
-    expect(createProviderInstanceStore({ adeDir, env: {} }).get(work.id)?.subagentPromptCacheTtl).toBe("1h");
+    expect(createProviderInstanceStore({ adeDir, env: {} }).get(work.id)).toMatchObject({ subagentPromptCacheTtl: "1h", nickname: "Studio" });
+    expect(store.getDefault("claude").nickname).toBeUndefined();
+    store.setProviderSettings("claude", { nickname: null }, work.id);
+    expect(store.get(work.id)?.nickname).toBeUndefined();
 
     store.setProviderSettings("claude", { compaction: null }, work.id);
     expect(store.get(work.id)?.compaction).toBeUndefined();
@@ -417,6 +438,30 @@ describe("providerInstanceStore", () => {
     expect(refreshed.find((instance) => instance.id === "claude")?.signedIn).toBe(false);
     // With no email and no login, it is named for that, never by its id.
     expect(refreshed.find((instance) => instance.id === "claude")?.label).toBe("Not signed in");
+  });
+
+  it("distinguishes a signed-out secondary Claude account from a cancelled add across restarts", async () => {
+    let signedIn = true;
+    const readAccount = async () => signedIn ? { email: "work@example.com" } : {};
+    const { store, adeDir, homeDir } = makeStore({ readAccount });
+    const work = store.create({ provider: "claude" }).instance;
+    await store.refreshAccounts("claude");
+    store.setProviderSettings("claude", { nickname: "Work" }, work.id);
+    const unused = store.create({ provider: "claude" }).instance;
+    signedIn = false;
+    await store.refreshAccounts("claude");
+
+    const reopened = createProviderInstanceStore({ adeDir, homeDir, env: {}, readAccount });
+    const cleared = reopened.get(work.id);
+    expect(cleared).toMatchObject({ signedIn: false, previouslySignedIn: true });
+    expect(cleared?.account).toBeUndefined();
+    expect(cleared?.nickname).toBeUndefined();
+    expect(reopened.get(unused.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get("claude")?.previouslySignedIn).toBeUndefined();
+    signedIn = true;
+    await reopened.refreshAccounts("claude");
+    expect(reopened.get(work.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get(work.id)?.signedIn).toBe(true);
   });
 
   it("preserves a known account when its config is malformed", async () => {
@@ -587,12 +632,20 @@ describe("providerInstanceStore", () => {
   it("gives a shared login to the working default account, else the first working one", async () => {
     const { store } = makeStore({
       readAccount: async (_provider, configHome) => (
-        configHome.includes("provider-homes") ? { email: "shared@example.com" } : {}
+        configHome.includes("provider-homes") ? { email: "shared@example.com", id: path.basename(configHome) } : {}
       ),
     });
     const first = store.create({ provider: "claude", label: "First" });
     const second = store.create({ provider: "claude", label: "Second" });
     await store.refreshAccounts();
+
+    const work = store.create({ provider: "codex", label: "Business" });
+    const personal = store.create({ provider: "codex", label: "Personal" });
+    await store.refreshAccounts("codex");
+    for (const { instance } of [work, personal]) {
+      expect(store.get(instance.id)?.sameLoginAs).toBeUndefined();
+    }
+    expect(store.resolve("codex", "shared@example.com").fellBack).toBe(true);
 
     // With both working, the first in list order owns the shared email.
     expect(store.get(first.instance.id)?.sameLoginAs).toBeUndefined();

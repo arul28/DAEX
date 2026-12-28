@@ -14,7 +14,7 @@ import { cloudMacCliGuidance, isAdeCloudComputer, laneForNewWork } from "../adeC
 import type { createPtyService } from "../pty/ptyService";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { resolveTrackedCliPreset } from "./harnessPresetLaunch";
+import { harnessPreflightEnv, resolveTrackedCliPreset } from "./harnessPresetLaunch";
 import { readPresetLaunchTarget } from "./chatLaunchRoute";
 import { clampEffortToLadder, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
@@ -170,6 +170,13 @@ export async function launchAgentChatCli(
     });
     // Re-resolve after renewal without counting a second smart balance assignment.
     instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+  }
+  if (arg.automationId && (provider === "claude" || provider === "codex")) {
+    const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
+    // The reservation or login renewal may have selected a different home.
+    const env = harnessPreflightEnv(provider, presetPlan?.env, instance?.id);
+    const refusal = await unattendedSubscriptionTurnRefusal(provider, env, worktreePath);
+    if (refusal) throw new Error(refusal);
   }
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())

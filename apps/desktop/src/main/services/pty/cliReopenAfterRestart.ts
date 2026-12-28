@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -50,6 +50,8 @@ export type CliReopenEntry = {
    * it: the reopened CLI is told why it came back. Older runtimes ignore it.
    */
   awaitingUser?: true;
+  /** The launch has not delivered this prompt. Never serialize argv, env or login data. */
+  signInHold?: { prompt?: string };
   /**
    * What it waited on was the vendor's own screen (a first-run or consent
    * question, a device sign-in, a launch dialog), not a turn's question: it
@@ -146,6 +148,10 @@ function parseEntries(value: unknown): CliReopenEntry[] {
     entries.push({
       sessionId: sessionId.trim(),
       midTurn: record.midTurn === true,
+      ...(record.signInHold && typeof record.signInHold === "object" ? {
+        signInHold: "prompt" in record.signInHold && typeof record.signInHold.prompt === "string"
+          ? { prompt: record.signInHold.prompt } : {},
+      } : {}),
       ...(record.awaitingUser === true ? { awaitingUser: true as const } : {}),
       ...(record.vendorPrompt === true ? { vendorPrompt: true as const } : {}),
       ...(record.neverPrompted === true ? { neverPrompted: true as const } : {}),
@@ -189,6 +195,7 @@ function mergeEntries(lists: Iterable<readonly CliReopenEntry[]>): CliReopenEntr
         : {
           sessionId: entry.sessionId,
           midTurn: entry.midTurn || earlier?.midTurn === true,
+          ...(entry.signInHold || earlier?.signInHold ? { signInHold: entry.signInHold ?? earlier?.signInHold } : {}),
           ...(entry.awaitingUser || earlier?.awaitingUser ? { awaitingUser: true as const } : {}),
           // Only while every list agrees: a prompt or a turn's question in
           // either one is worth the message.
@@ -227,14 +234,7 @@ export function recordCliSessionsToReopen(
     writtenAt: now().toISOString(),
     sessions: mergeEntries([earlier?.sessions ?? [], entries]).slice(-MAX_ENTRIES),
   };
-  const tmpPath = `${filePath}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, JSON.stringify(file));
-    fs.renameSync(tmpPath, filePath);
-  } catch (error) {
-    fs.rmSync(tmpPath, { force: true });
-    throw error;
-  }
+  writeJsonAtomic(filePath, file);
 }
 
 /**
@@ -416,9 +416,14 @@ function ownerKey(ownerPid: number | null, ownerStartedAt: string | null | undef
 }
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(value));
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value));
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (error) {
     fs.rmSync(tmpPath, { force: true });

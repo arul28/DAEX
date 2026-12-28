@@ -1,5 +1,6 @@
+import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
+import { clearAfterLoginRead, recheckSignedOutLogins, reportProviderAccountAuthRestored } from "../usage/usageTrackingService";
 import { probeClaudeKeychainLogin, readClaudeFileLogin } from "../ai/providerCredentialSources";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerLoginRunner";
@@ -7,7 +8,7 @@ import { createProviderLoginRunner, type ProviderLoginRunner } from "./providerL
 let runner: ProviderLoginRunner | null = null;
 
 export function claudeTerminalConfigHome(id?: string | null): string | undefined {
-  if (id == null || id === "claude") return undefined;
+  if (id == null || id === "claude") return baseClaudeLoginHome();
   const instance = getMachineProviderInstanceStore().get(id);
   if (!instance || instance.provider !== "claude" || instance.id !== id) {
     throw new Error("This Claude account is no longer available.");
@@ -26,7 +27,7 @@ export async function requireSavedClaudeLogin(id?: string | null): Promise<void>
 
 export async function refreshClaudeTerminalLogin(configHome?: string): Promise<void> {
   const store = getMachineProviderInstanceStore();
-  const instanceId = configHome ? store.list("claude").find(item => item.configHome === configHome)?.id : "claude";
+  const instanceId = configHome && configHome !== baseClaudeLoginHome() ? store.list("claude").find(item => item.configHome === configHome)?.id : "claude";
   if (!instanceId) return;
   await recheckSignedOutLogins({ provider: "claude", instanceId, afterLogin: true }).catch(() => []);
   await store.refreshAccounts("claude");
@@ -43,12 +44,13 @@ export function getMachineProviderLoginRunner(): ProviderLoginRunner {
   runner = createProviderLoginRunner({
     getInstance: (id) => getMachineProviderInstanceStore().get(id),
     loginCommand: (id) => getMachineProviderInstanceStore().loginCommand(id),
+    onVerificationFailed: clearAfterLoginRead,
     verify: async (instance, exitCode) => {
       const store = getMachineProviderInstanceStore();
       // Read the saved login now (it may carry a stale signed-out mark), then
       // the config home's identity, which is what `signedIn` is built from.
       await recheckSignedOutLogins({ provider: instance.provider, instanceId: instance.id, afterLogin: true }).catch(() => []);
-      await store.refreshAccounts(instance.provider);
+      await store.refreshAccounts(instance.provider, instance.provider === "codex" ? instance.id : undefined);
       // A refused Codex login still has an email on disk. Only a successful
       // sign-in may clear its mark before the next model or quota read.
       if (instance.provider === "codex" && exitCode === 0 && store.get(instance.id)?.loginBroken) {

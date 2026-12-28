@@ -35,7 +35,7 @@ import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPort
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
 import type { FileDiff } from "./git";
-import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink } from "./lanes";
+import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink, SessionGitHubIssueLink, SessionJiraIssueLink } from "./lanes";
 import type { LaneJiraIssue } from "./jira";
 import type { AdeRecoveryErrorCode } from "./recovery";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
@@ -4109,6 +4109,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  /** A child or handoff of an unattended session, even after the parent is gone. */
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -5467,6 +5469,7 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   openInUi?: boolean;
@@ -5593,7 +5596,7 @@ export type AgentChatPrewarmDraftResult = {
     | "provider_not_supported";
 };
 
-export type AgentChatImportExternalSessionArgs = {
+export type AgentChatImportExternalSessionArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   provider: AgentChatImportProvider;
   externalSessionId: string;
   laneId: string;
@@ -5685,7 +5688,7 @@ export type AgentChatCliLaunchProvider =
  * issue through `ade linear`. The kickoff prompt is submitted to the agent on
  * launch. Provider/model/permission build the startup command server-side.
  */
-export type AgentChatLaunchCliArgs = {
+export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
   laneId: string;
@@ -5799,7 +5802,7 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
     && (CROSS_MACHINE_HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);
 }
 
-export type AgentChatHandoffArgs = {
+export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "automationRunId" | "surface"> & {
   sourceSessionId: string;
   targetModelId: ModelId;
   mode?: "brief" | "fork";
@@ -6067,6 +6070,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
     commands: string[];
     errors: string[];
   };
+  /** Full session links for destination launches. Older hosts carry only the brief below. */
+  issueLinks?: {
+    linear: SessionLinearIssueLink[];
+    jira: SessionJiraIssueLink[];
+    github: SessionGitHubIssueLink[];
+  };
   linearIssues: Array<{
     identifier: string;
     title: string;
@@ -6247,6 +6256,8 @@ export type AgentChatCrossMachineArrival = {
   originSessionId: string;
   /** Local sequence before destination work starts, used to package only its transcript suffix. */
   localSequenceAtArrival: number;
+  /** Links carried from the origin. A return sends only additions made here. */
+  importedIssueKeys?: string[];
 };
 
 /** How the agent that asked for a move is related to the chat being moved. */
@@ -6534,6 +6545,8 @@ export type AgentChatCrossMachineDestinationPreflightResult = {
    * source refuses a CLI move unless this is 1.
    */
   cliMoveSupport?: 1;
+  /** Imports structured issue links and PR settings before launch. */
+  issueLinkSupport?: 1;
   /**
    * This destination queues `capsule.heldMessages` on the moved chat. Absent
    * on older destinations, which would drop them, so the source refuses a

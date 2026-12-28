@@ -98,7 +98,7 @@ struct SettingsProvidersPage: View {
     .onChange(of: syncService.hasPairedHost) { _, paired in
       if !paired { keepLiveProvidersMounted = false }
     }
-    .onChange(of: syncService.focusedMachineKey) { _, _ in
+    .onChange(of: syncService.workspaceMachineKey) { _, _ in
       keepLiveProvidersMounted = canShowLiveList
     }
     .task(id: connected) {
@@ -131,7 +131,7 @@ struct SettingsProvidersPage: View {
   /// does it. Cloud lane computers stay out: they collapse into the one cloud
   /// place.
   private var computers: [SettingsProviderComputer] {
-    let focusedKey = syncService.focusedMachineKey
+    let workspaceLinkKey = syncService.workspaceMachineKey
     var result: [SettingsProviderComputer] = []
     var seenIdentities = Set<String>()
     var seenNames = Set<String>()
@@ -145,23 +145,23 @@ struct SettingsProvidersPage: View {
       if let value = row?.displayName.lowercased() { seenNames.insert(value) }
     }
 
-    let focusedRow = account.machine(forFleetKey: focusedKey)
-    let focusedName = focusedRow?.rowComputerName ?? machine
+    let workspaceRow = account.machine(forFleetKey: workspaceLinkKey)
+    let workspaceOwnerName = workspaceRow?.rowComputerName ?? machine
     result.append(SettingsProviderComputer(
-      id: focusedKey ?? "primary",
-      name: focusedName,
+      id: workspaceLinkKey ?? "open-checkout",
+      name: workspaceOwnerName,
       symbol: settingsProviderComputerSymbol(
-        deviceType: focusedRow?.deviceType,
-        platform: focusedRow?.platform
+        deviceType: workspaceRow?.deviceType,
+        platform: workspaceRow?.platform
       ),
-      kind: .focused,
-      fleetKey: focusedKey,
-      inventory: focusedRow?.inventory,
-      colorKey: account.accountMachineKey(forFleetKey: focusedKey)
+      kind: .projectLink,
+      fleetKey: workspaceLinkKey,
+      inventory: workspaceRow?.inventory,
+      colorKey: account.accountMachineKey(forFleetKey: workspaceLinkKey)
     ))
-    remember(fleetKey: focusedKey, row: focusedRow, name: focusedName)
+    remember(fleetKey: workspaceLinkKey, row: workspaceRow, name: workspaceOwnerName)
 
-    for other in fleet.machines where other.machineKey != focusedKey {
+    for other in fleet.machines where other.machineKey != workspaceLinkKey {
       guard other.state == .live, !syncService.isCloudFleetKey(other.machineKey) else { continue }
       guard fleet.connection(for: other.machineKey)?.supportsAction("ai.getStatus") == true else { continue }
       let row = account.machine(forFleetKey: other.machineKey)
@@ -216,7 +216,7 @@ struct SettingsProvidersPage: View {
 struct SettingsProviderComputer: Identifiable, Equatable {
   enum Kind: Equatable {
     /// The computer this phone drives. Only there can the phone sign in.
-    case focused
+    case projectLink
     /// Another live computer of the account, read over its roster link.
     case live
     /// An account computer with no link: last known only, never woken.
@@ -240,7 +240,7 @@ struct SettingsProviderComputer: Identifiable, Equatable {
   var colorKey: String? = nil
 
   /// Reachable right now, so the phone may read it.
-  var isLive: Bool { kind == .focused || kind == .live }
+  var isLive: Bool { kind == .projectLink || kind == .live }
 
   /// The key the machine color comes from (`MachineAvatar`'s `colorKey`).
   var identityColorKey: String { colorKey ?? fleetKey ?? id }
@@ -273,7 +273,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   }
 
   @Published private(set) var reads: [String: Read] = [:]
-  /// The providers switched off for the open project, on the focused computer.
+  /// The providers switched off for the open project, on the workspace owner.
   @Published private(set) var disabled: Set<String> = []
   /// Per-project auto-compaction settings by provider id.
   @Published private(set) var compaction: [String: SettingsProjectCompaction] = [:]
@@ -287,7 +287,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   @Published private(set) var presetsError: String?
   /// Per-provider account counts reported by `account.getMachineInventory`.
   @Published private(set) var inventoryProviderCounts: [String: Int] = [:]
-  /// The focused computer predates `account.getMachineInventory`.
+  /// The workspace owner predates `account.getMachineInventory`.
   @Published private(set) var presetsUnsupported = false
 
   /// The live computers of the last read, so one set is read once.
@@ -404,7 +404,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
     reprobe: Bool
   ) async -> Read {
     do {
-      if computer.kind == .focused {
+      if computer.kind == .projectLink {
         return Read(status: try await syncService.fetchAiSettingsStatus(force: reprobe))
       }
       guard let key = computer.fleetKey, let connection = fleet.connection(for: key) else {
@@ -430,7 +430,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   }
 
   /// Best effort: the open project's switched-off providers read "Off for this
-  /// project", as they do on the desktop. Only the focused computer holds the
+  /// project", as they do on the desktop. Only the workspace owner holds the
   /// open project's copy.
   private func loadDisabled(syncService: SyncService, generation: Int) async {
     guard syncService.activeProjectId != nil,
@@ -448,7 +448,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
     guard loadGeneration == generation else { return }
     presetsError = nil
     guard syncService.supportsRemoteAction("account.getMachineInventory"),
-          let key = syncService.focusedHostInventoryMachineKey else {
+          let key = syncService.workspaceHostInventoryMachineKey else {
       if loadGeneration == generation { presetsUnsupported = true }
       return
     }
@@ -508,10 +508,10 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   let answeredLive: Int
   /// The cloud's own tile, for the source line on the provider's page.
   let cloud: ProviderCloudTile?
-  /// The models the live computers report for it, the focused one's first,
+  /// The models the live computers report for it, the workspace owner's first,
   /// each model once.
   var models: [SettingsAiStatus.ModelDescriptor] = []
-  /// The runtime version a live computer reports, the focused one's first.
+  /// The runtime version a live computer reports, the workspace owner's first.
   var runtimeVersion: String? = nil
 
   /// The computers it works on, the cloud included.
@@ -522,14 +522,14 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
   var readyOnCloud: Bool { signedInPlaces.contains { $0.computer.kind == .cloud } }
 
-  /// The one live computer that wants a sign-in, the focused one first: that
+  /// The one live computer that wants a sign-in, the workspace owner first: that
   /// is the computer this phone can sign in on.
   var liveProblem: Place? {
     let problems = places.filter {
       $0.computer.isLive && !$0.lastKnown
         && ($0.state == .signIn || $0.state == .attention || $0.state == .unknown)
     }
-    return problems.first { $0.computer.kind == .focused } ?? problems.first
+    return problems.first { $0.computer.kind == .projectLink } ?? problems.first
   }
 
   /// Its sign-in there stopped working, or it still works on another computer:
@@ -631,7 +631,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
     for computer in computers {
       let directoryCount = computer.inventory?.providers.first { $0.provider == id }?.accounts
-      let liveInventoryCount = computer.kind == .focused ? model.inventoryProviderCounts[id] : nil
+      let liveInventoryCount = computer.kind == .projectLink ? model.inventoryProviderCounts[id] : nil
       let counted: Int? = {
         switch (directoryCount, liveInventoryCount) {
         case let (a?, b?): return max(a, b)
@@ -670,7 +670,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         } else {
           unchecked.append(computer)
         }
-      case .focused, .live:
+      case .projectLink, .live:
         let read = model.read(for: computer.id)
         if let status = read?.status {
           answeredLive += 1
@@ -686,7 +686,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
           if let row = SettingsProviderRow.row(
             provider: id,
             status: status,
-            disabled: computer.kind == .focused ? model.disabled : []
+            disabled: computer.kind == .projectLink ? model.disabled : []
           ) {
             places.append(Place(
               computer: computer,
@@ -756,8 +756,8 @@ struct SettingsEverywhereProvidersList: View {
   /// computer tags wrap to more lines than a row's do.
   static let gridWidth: CGFloat = 540
 
-  private var focused: SettingsProviderComputer? {
-    computers.first { $0.kind == .focused }
+  private var projectLink: SettingsProviderComputer? {
+    computers.first { $0.kind == .projectLink }
   }
 
   /// The open Duo is the case this is for, but the column decides: held
@@ -780,7 +780,7 @@ struct SettingsEverywhereProvidersList: View {
     // sign-ins visible, but avoid a spinner for every unanswered provider.
     let hasResults = providers.contains { $0.answeredLive > 0 || !$0.places.isEmpty }
     let checking = providers.contains { !$0.checking.isEmpty }
-    if let computer = focused, let error = model.read(for: computer.id)?.error {
+    if let computer = projectLink, let error = model.read(for: computer.id)?.error {
       SettingsReadErrorCard(title: "Couldn't read the providers on \(computer.name).", message: error, retry: reload)
     }
     if !hasResults && checking {
@@ -845,7 +845,7 @@ struct SettingsEverywhereProvidersList: View {
       .sheet(item: $signingIn) { provider in
         makeProviderSignInSheet(
           provider: provider,
-          machineName: focused?.name ?? syncService.machineDisplayName,
+          machineName: projectLink?.name ?? syncService.machineDisplayName,
           syncService: syncService,
           onDone: { reload() }
         )
@@ -892,7 +892,7 @@ struct SettingsEverywhereProvidersList: View {
           Button("Sign in") { signingIn = provider }
             .buttonStyle(ADEKitButtonStyle())
             .fixedSize()
-            .accessibilityLabel("Sign in to \(provider.label) on \(focused?.name ?? "this computer")")
+            .accessibilityLabel("Sign in to \(provider.label) on \(projectLink?.name ?? "this computer")")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -919,7 +919,7 @@ struct SettingsEverywhereProvidersList: View {
         Button("Sign in") { signingIn = provider }
           .buttonStyle(ADEKitButtonStyle())
           .fixedSize()
-          .accessibilityLabel("Sign in to \(provider.label) on \(focused?.name ?? "this computer")")
+          .accessibilityLabel("Sign in to \(provider.label) on \(projectLink?.name ?? "this computer")")
         ADESettingsChevron()
           .padding(.trailing, ADEKit.inset)
       }
@@ -949,7 +949,7 @@ struct SettingsEverywhereProvidersList: View {
     let kind = workProviderSignInKind(provider.id)
     guard kind != .settings,
           syncService.canInvokeRemoteAction(settingsProviderSignInAction(kind)),
-          let computer = focused,
+          let computer = projectLink,
           let place = provider.places.first(where: { $0.computer.id == computer.id }),
           !place.lastKnown
     else { return false }
@@ -1457,12 +1457,12 @@ struct SettingsProviderDetailPage: View {
 
   private var brand: SettingsProviderBrand { .of(provider.id) }
   private var kind: WorkProviderSignInKind { workProviderSignInKind(provider.id) }
-  private var focused: SettingsProviderComputer? {
-    provider.places.first { $0.computer.kind == .focused }?.computer
-      ?? provider.checking.first { $0.kind == .focused }
-      ?? provider.unchecked.first { $0.kind == .focused }
+  private var projectLink: SettingsProviderComputer? {
+    provider.places.first { $0.computer.kind == .projectLink }?.computer
+      ?? provider.checking.first { $0.kind == .projectLink }
+      ?? provider.unchecked.first { $0.kind == .projectLink }
   }
-  private var focusedName: String { focused?.name ?? syncService.machineDisplayName }
+  private var workspaceOwnerName: String { projectLink?.name ?? syncService.machineDisplayName }
   /// The phone can start this provider's sign-in on the computer it drives.
   private var canSignIn: Bool {
     kind != .settings && syncService.canInvokeRemoteAction(settingsProviderSignInAction(kind))
@@ -1501,7 +1501,7 @@ struct SettingsProviderDetailPage: View {
       ProviderMachineSignIns(
         model: logins,
         provider: provider.id,
-        machineName: focusedName,
+        machineName: workspaceOwnerName,
         cloudOn: syncService.cloudAvailable && syncService.cloudSupported
       )
 
@@ -1518,7 +1518,7 @@ struct SettingsProviderDetailPage: View {
     .sheet(isPresented: $signingIn) {
       makeProviderSignInSheet(
         provider: provider,
-        machineName: focusedName,
+        machineName: workspaceOwnerName,
         syncService: syncService,
         onDone: onChanged
       )
@@ -1544,7 +1544,7 @@ struct SettingsProviderDetailPage: View {
   /// The one Sign in the banner offers: on the computer this phone drives,
   /// when that is where the sign-in is missing.
   private var heroAction: SettingsProviderHeroBanner.Action? {
-    guard canSignIn, let problem = provider.liveProblem, problem.computer.kind == .focused else { return nil }
+    guard canSignIn, let problem = provider.liveProblem, problem.computer.kind == .projectLink else { return nil }
     return .init(
       title: provider.signsInAgain ? "Sign in again" : "Sign in",
       accessibility: "Sign in to \(provider.label) on \(problem.computer.name)",
@@ -1627,7 +1627,7 @@ struct SettingsProviderDetailPage: View {
 
   // MARK: Project
 
-  /// The focused computer's provider toggle (`ai.disabledProviders`, computer-wide
+  /// The workspace owner's provider toggle (`ai.disabledProviders`, computer-wide
   /// across projects on that computer) plus the open project's compaction rule.
   @ViewBuilder
   private var projectSection: some View {
@@ -1637,10 +1637,10 @@ struct SettingsProviderDetailPage: View {
       ADESettingsSection("Preferences", symbol: "slider.horizontal.3", tint: .teal) {
         ADESettingsRows {
           ADESettingsToggleRow(
-            title: "Enabled on \(focusedName)",
+            title: "Enabled on \(workspaceOwnerName)",
             hint: offForProject
-              ? "New chats on \(focusedName) can't use \(provider.label)."
-              : "Turn off to keep \(provider.label) out of new chats on \(focusedName).",
+              ? "New chats on \(workspaceOwnerName) can't use \(provider.label)."
+              : "Turn off to keep \(provider.label) out of new chats on \(workspaceOwnerName).",
             isOn: Binding(get: { !offForProject }, set: { setEnabled($0) }),
             tint: brand.accent,
             disabled: savingProject
@@ -1700,7 +1700,7 @@ struct SettingsProviderDetailPage: View {
       defer { savingProject = false }
       let result = await SettingsPageCopy.commit(
         failure: "Couldn't save compaction setting.",
-        on: focusedName,
+        on: workspaceOwnerName,
         revert: { _ in model.setCompaction(previous) }
       ) {
         try await syncService.setProjectProviderCompaction(id, settings: entry)
@@ -1718,9 +1718,9 @@ struct SettingsProviderDetailPage: View {
     savingProject = true
     let id = provider.id
     let label = provider.label
-    let expectedMachineKey = syncService.focusedMachineKey
+    let expectedMachineKey = syncService.workspaceMachineKey
     let expectedProjectId = syncService.activeProjectId
-    let targetName = focusedName
+    let targetName = workspaceOwnerName
     Task {
       defer { savingProject = false }
       let result = await SettingsPageCopy.commit(
@@ -1732,7 +1732,7 @@ struct SettingsProviderDetailPage: View {
         // concurrent changes to sibling providers are preserved, and abort if
         // automatic failover moved focus away from the computer the user tapped.
         let latestDisabled = (try? await syncService.fetchProjectChatConfig())?.disabledProviders ?? previous
-        guard syncService.focusedMachineKey == expectedMachineKey,
+        guard syncService.workspaceMachineKey == expectedMachineKey,
               syncService.activeProjectId == expectedProjectId else {
           throw NSError(
             domain: "ADESettings",
@@ -1860,7 +1860,7 @@ struct SettingsProviderDetailPage: View {
         computerRow(place.computer, line: line, showsChevron: true) { EmptyView() }
       }
       .buttonStyle(ADEKitRowButtonStyle())
-    } else if accountHosts.contains(where: { $0.computer.id == place.computer.id }) {
+    } else if accountHosts.count > 1, accountHosts.contains(where: { $0.computer.id == place.computer.id }) {
       let picked = pickedAccountHost?.computer.id == place.computer.id
       Button {
         accountsComputerId = place.computer.id
@@ -1874,7 +1874,7 @@ struct SettingsProviderDetailPage: View {
       }
       .buttonStyle(ADEKitRowButtonStyle())
       .accessibilityAddTraits(picked ? .isSelected : [])
-    } else if place.computer.kind == .focused, canSignIn, !place.state.isUnset, !place.lastKnown {
+    } else if place.computer.kind == .projectLink, canSignIn, !place.state.isUnset, !place.lastKnown {
       computerRow(place.computer, line: line, showsChevron: false) {
         Button(place.state == .connected ? "Sign in again" : "Sign in") { signingIn = true }
           .buttonStyle(ADEKitButtonStyle())
@@ -1939,7 +1939,7 @@ struct SettingsProviderDetailPage: View {
     case .offline:
       // Offline is never worded as "not signed in": nobody asked it.
       return (place.state == .connected ? "Offline · last known" : "Offline", .neutral)
-    case .focused, .live:
+    case .projectLink, .live:
       if place.lastKnown { return ("Checking… · last known", .neutral) }
       switch place.state {
       case .connected:
@@ -1966,7 +1966,7 @@ struct SettingsProviderDetailPage: View {
     guard multiAccount != nil else { return [] }
     return provider.places.compactMap { place in
       guard place.computer.isLive, !place.lastKnown else { return nil }
-      let host: ProviderAccountsHost? = place.computer.kind == .focused
+      let host: ProviderAccountsHost? = place.computer.kind == .projectLink
         ? syncService
         : place.computer.fleetKey.flatMap { fleet.connection(for: $0) }
       guard let host, host.supportsProviderAccounts else { return nil }
@@ -2503,27 +2503,32 @@ struct SettingsProviderHeroUsagePanel: View {
 
 // MARK: - Presentation
 
-@MainActor
+@MainActor @ViewBuilder
 private func makeProviderSignInSheet(
   provider: SettingsEverywhereProvider,
   machineName: String,
   syncService: SyncService,
   onDone: @escaping () -> Void
 ) -> some View {
-  ProviderSignInSheet(
-    provider: provider.id,
-    machineName: machineName,
-    host: syncService,
-    expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
-    readAccount: { [syncService, id = provider.id] in
-      let status = try? await syncService.fetchAiSettingsStatus()
-      let email = status?.providerConnections?[id]?.accountEmail?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      return email?.isEmpty == false ? email : nil
-    },
-    onDone: onDone
-  )
-  .presentationDetents([.large])
+  if provider.id == "claude" {
+    ClaudeTerminalSignInSheet(host: syncService, machineName: machineName,
+      expectedEmail: provider.signsInAgain ? provider.liveProblem?.account : nil) { _ in onDone() }
+  } else {
+    ProviderSignInSheet(
+      provider: provider.id,
+      machineName: machineName,
+      host: syncService,
+      expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
+      readAccount: { [syncService, id = provider.id] in
+        let status = try? await syncService.fetchAiSettingsStatus()
+        let email = status?.providerConnections?[id]?.accountEmail?
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        return email?.isEmpty == false ? email : nil
+      },
+      onDone: onDone
+    )
+    .presentationDetents([.large])
+  }
 }
 
 /// A provider's state on one computer (minus "Checking…", which the row shows

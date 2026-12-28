@@ -75,7 +75,7 @@ struct TerminalSessionScreen: View {
   /// pairing with no machine identity.
   @State private var sessionMachineKey: String?
   /// Whether the connection the screen streams over still serves the
-  /// session's machine. While false, the screen sends nothing.
+  /// session's machine. Raw terminal input needs this live link.
   @State private var linkLive = true
   /// That connection is being dialed again after a return to the app. The
   /// screen stays as it was; only the stream follows `linkLive`.
@@ -142,7 +142,7 @@ struct TerminalSessionScreen: View {
       }
       .onChange(of: syncService.connectionState) { (_, _: RemoteConnectionState) in refreshLinkLive() }
       .onChange(of: syncService.presentedLink) { (_, _: SyncPresentedLink) in refreshLinkLive() }
-      .onChange(of: syncService.focusedMachineKey) { (_, _: String?) in refreshLinkLive() }
+      .onChange(of: syncService.workspaceMachineKey) { (_, _: String?) in refreshLinkLive() }
       .onReceive(fleetPublisher) { _ in
         activateRemoteTerminalWhenLinked()
         refreshLinkLive()
@@ -190,7 +190,10 @@ struct TerminalSessionScreen: View {
               TerminalSignInHold(
                 target: target, need: hold, provider: providerFamilyKey(hold.provider ?? session.resumeMetadata?.provider ?? runtimeLabel),
                 instanceId: session.resumeMetadata?.launch.instanceId ?? session.resumeMetadata?.instanceId
-              ) {
+              ) { signedIn in
+                // A running CLI can be replaced while the release is in flight,
+                // even if the status refresh has already cleared this hold.
+                if signedIn, hold.reason != "no-login" { controller.reattachAfterRestart() }
                 guard cliStatus.signIn == hold else { return }
                 var next = cliStatus
                 next.signIn = nil
@@ -371,7 +374,7 @@ struct TerminalSessionScreen: View {
       controller.activate(transport: connection, sessionId: session.id, sessionStatus: session.status)
       remoteTerminalActivated = true
     } else {
-      sessionMachineKey = syncService.focusedMachineKey
+      sessionMachineKey = syncService.workspaceMachineKey
       controller.activate(transport: syncService, sessionId: session.id, sessionStatus: session.status)
     }
   }
@@ -387,7 +390,7 @@ struct TerminalSessionScreen: View {
     remoteTerminal.flatMap { syncService.machineFleet?.connection(for: $0.machineKey) }
   }
 
-  /// Fires when a machine's light link or the focused connection changes.
+  /// Fires when a machine's light link or the project connection changes.
   private var fleetPublisher: AnyPublisher<Void, Never> {
     guard let fleet = syncService.machineFleet else {
       return Empty<Void, Never>().eraseToAnyPublisher()
@@ -396,7 +399,7 @@ struct TerminalSessionScreen: View {
   }
 
   /// The screen's connection is live only while it still serves the
-  /// session's machine. After a focus change the focused connection serves
+  /// session's machine. After a focus change the project connection serves
   /// another machine, and the screen shows offline instead of sending there.
   private func refreshLinkLive() {
     let live: Bool
@@ -406,10 +409,10 @@ struct TerminalSessionScreen: View {
       resuming = remoteConnection?.presentedLink == .resuming
     } else if let sessionMachineKey {
       live = syncService.connectionState == .connected
-        && syncService.focusedMachineKey == sessionMachineKey
-        && syncService.focusedSocketMachineKey == sessionMachineKey
+        && syncService.workspaceMachineKey == sessionMachineKey
+        && syncService.workspaceSocketMachineKey == sessionMachineKey
       resuming = syncService.presentedLink == .resuming
-        && syncService.focusedMachineKey == sessionMachineKey
+        && syncService.workspaceMachineKey == sessionMachineKey
     } else {
       live = syncService.connectionState == .connected
       resuming = syncService.presentedLink == .resuming
@@ -570,6 +573,18 @@ struct TerminalSessionScreen: View {
   /// CLI's prompt only once that prompt is free. The bar keeps the text unless
   /// the computer has it.
   private func sendMessage(_ text: String, attachments: [AgentChatFileRef], clientMessageId: String) async -> TerminalMessageSendResult {
+    if let target = syncService.cloudCliQueueTarget(sessionId: session.id, machineKey: sessionMachineKey, attachments: attachments) {
+      switch await AccountCloudStore.shared.queueSend(
+        machineKey: target.machineKey, chatId: target.chatId, messageId: clientMessageId, text: text, using: syncService
+      ) {
+      case .queued:
+        return .queued("Queued while \(Brand.cloudName) wakes the computer")
+      case .routeMissing, .botComputerGone:
+        return .kept("\(Brand.cloudName) can't continue this CLI yet. Continue it from \(Brand.name) on a computer.")
+      case .refused(let message), .failed(let message):
+        return .kept(message)
+      }
+    }
     do {
       let outcome: WorkCliTypeOutcome
       if remoteTerminal != nil {
@@ -596,7 +611,7 @@ struct TerminalSessionScreen: View {
         // is showing, or an earlier queued message going first.
         return .queued("Queued for the next free prompt")
       case .queuedOffline:
-        return .queued("Queued until \(syncService.focusedMachineDisplayName) reconnects")
+        return .queued("Queued until \(syncService.workspaceMachineDisplayName) reconnects")
       case .ended:
         return .kept("This CLI has ended. Resume it to continue.")
       }
@@ -890,8 +905,8 @@ private struct TerminalAgentTarget: Equatable {
     if let remote = sync.routedRemoteMachineChat(sessionId) {
       return remote.machineKey == machineKey && remote.projectId == projectId
     }
-    guard machineKey == sync.focusedMachineKey else { return false }
-    if let machineKey, sync.connectionState == .connected, sync.focusedSocketMachineKey != machineKey {
+    guard machineKey == sync.workspaceMachineKey else { return false }
+    if let machineKey, sync.connectionState == .connected, sync.workspaceSocketMachineKey != machineKey {
       return false
     }
     if let projectId { return sync.chatCommandScope(for: sessionId).projectId == projectId }
@@ -996,8 +1011,9 @@ private struct TerminalSignInHold: View {
   let need: TerminalSignInNeed
   let provider: String
   let instanceId: String?
-  let onReleased: () -> Void
+  let onReleased: (_ signedIn: Bool) -> Void
   @State private var showingSignIn = false
+  @State private var savedClaudeKey = false
   @State private var releasing = false
   @State private var problem: String?
 
@@ -1022,6 +1038,7 @@ private struct TerminalSignInHold: View {
         Text("Continue on \(machine) to open this session.").font(.caption)
       } else {
         if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
+        if savedClaudeKey { Text("API key saved. This terminal still needs its Claude login.").font(.caption) }
         HStack {
           if provider == "claude" {
             if problem != nil {
@@ -1055,7 +1072,7 @@ private struct TerminalSignInHold: View {
     .sheet(isPresented: $showingSignIn) {
       if let host {
         if provider == "claude" {
-          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId) { _ in
+          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId, onKeySaved: { savedClaudeKey = true }) { _ in
             release(signedIn: true)
           }
         } else {
@@ -1083,7 +1100,7 @@ private struct TerminalSignInHold: View {
           problem = "The computer didn’t release this session. Check its status and try again."
           return
         }
-        onReleased()
+        onReleased(signedIn)
       } catch {
         problem = error.localizedDescription
       }

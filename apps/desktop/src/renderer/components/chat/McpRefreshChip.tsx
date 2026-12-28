@@ -226,10 +226,11 @@ type ChatMcpChanges = { added: string[]; changed: string[]; removed: string[] };
 
 const NO_CHANGES: ChatMcpChanges = { added: [], changed: [], removed: [] };
 
-/** "Added" only when that is all it is; an edit or a server turned off is a change. */
+/** "Added" or "removed" only when that is all it is; otherwise a change. */
 function chipLabel({ added, changed, removed }: ChatMcpChanges): string {
   const count = added.length + changed.length + removed.length;
   if (added.length === count) return count === 1 ? "New integration added" : "New integrations added";
+  if (removed.length === count) return count === 1 ? "Integration removed" : "Integrations removed";
   return count === 1 ? "Integration changed" : "Integrations changed";
 }
 

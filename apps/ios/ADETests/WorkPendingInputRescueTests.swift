@@ -782,31 +782,31 @@ final class WorkQuestionAnswerBuilderTests: XCTestCase {
 }
 
 final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
-  func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
+  func testModelPickerCatalogProjectResolvesOpenForeignAndAccountScopeProjects() {
     let context = WorkChatCrossProjectContext(
       projectId: "proj-a",
       projectRootPath: "/work/a",
       displayName: "Repo A",
       machineKey: "mac-1"
     )
-    // Active open project on focused machine uses nil (open-project cache).
+    // Active open project on workspace owner uses nil (open-project cache).
     XCTAssertNil(
       workModelPickerCatalogProject(
         isPersonalChat: false,
-        isFocusedHost: true,
-        focusedMachineKey: "mac-1",
+        isWorkspaceOwner: true,
+        workspaceMachineKey: "mac-1",
         chatContext: context,
         commandScope: (nil, nil),
         isAccountProjectScope: false,
         isActiveProject: { id, root in id == "proj-a" && root == "/work/a" }
       )
     )
-    // Account-project tab focused: still passes the chat's explicit computer project.
+    // Account-project tab workspace: still passes the chat's explicit computer project.
     XCTAssertEqual(
       workModelPickerCatalogProject(
         isPersonalChat: false,
-        isFocusedHost: true,
-        focusedMachineKey: "mac-1",
+        isWorkspaceOwner: true,
+        workspaceMachineKey: "mac-1",
         chatContext: context,
         commandScope: (nil, nil),
         isAccountProjectScope: true,
@@ -814,13 +814,13 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
       ),
       SyncCatalogProject(id: "proj-a", rootPath: "/work/a")
     )
-    // Foreign project / marked focused-machine commandScope unwraps to plain project id.
+    // Foreign project / marked open-checkout commandScope unwraps to plain project id.
     let markedFocused = syncFleetMarkedProjectId(machineKey: "mac-1", projectId: "proj-b")
     XCTAssertEqual(
       workModelPickerCatalogProject(
         isPersonalChat: false,
-        isFocusedHost: true,
-        focusedMachineKey: "mac-1",
+        isWorkspaceOwner: true,
+        workspaceMachineKey: "mac-1",
         chatContext: nil,
         commandScope: (markedFocused, "/work/b"),
         isAccountProjectScope: false,
@@ -828,13 +828,13 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
       ),
       SyncCatalogProject(id: "proj-b", rootPath: "/work/b")
     )
-    // Marker for a different machine is never sent to the focused computer.
+    // Marker for a different machine is never sent to the workspace owner.
     let markedOther = syncFleetMarkedProjectId(machineKey: "mac-2", projectId: "proj-b")
     XCTAssertNil(
       workModelPickerCatalogProject(
         isPersonalChat: false,
-        isFocusedHost: true,
-        focusedMachineKey: "mac-1",
+        isWorkspaceOwner: true,
+        workspaceMachineKey: "mac-1",
         chatContext: nil,
         commandScope: (markedOther, "/work/b"),
         isAccountProjectScope: true,
@@ -845,8 +845,8 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     XCTAssertNil(
       workModelPickerCatalogProject(
         isPersonalChat: true,
-        isFocusedHost: true,
-        focusedMachineKey: "mac-1",
+        isWorkspaceOwner: true,
+        workspaceMachineKey: "mac-1",
         chatContext: context,
         commandScope: ("proj-a", "/work/a"),
         isAccountProjectScope: true,
@@ -856,8 +856,8 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     XCTAssertNil(
       workModelPickerCatalogProject(
         isPersonalChat: false,
-        isFocusedHost: false,
-        focusedMachineKey: "mac-1",
+        isWorkspaceOwner: false,
+        workspaceMachineKey: "mac-1",
         chatContext: context,
         commandScope: ("proj-a", "/work/a"),
         isAccountProjectScope: true,
@@ -868,42 +868,42 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
 
   @MainActor
   func testModelPickerRemotePersonalConnectionCursorSourceAndCloudRefusalSanitizer() async throws {
-    // Remote `.personal` chats read connectivity from their target fleet machine, not the focused host.
+    // Remote `.personal` chats read connectivity from their target fleet machine, not the workspace owner.
     XCTAssertTrue(
       workModelPickerCatalogHostConnected(
         commandScope: .personal,
-        catalogOffPrimary: false,
+        catalogFromOtherLink: false,
         catalogMachine: .automatic,
         personalMachineKey: "mac-remote",
-        focusedMachineKey: "mac-local",
-        focusedConnected: false,
+        workspaceMachineKey: "mac-local",
+        workspaceConnected: false,
         fleetConnectionConnected: { $0 == "mac-remote" }
       )
     )
     XCTAssertFalse(
       workModelPickerCatalogHostConnected(
         commandScope: .personal,
-        catalogOffPrimary: false,
+        catalogFromOtherLink: false,
         catalogMachine: .automatic,
         personalMachineKey: "mac-remote",
-        focusedMachineKey: "mac-local",
-        focusedConnected: true,
+        workspaceMachineKey: "mac-local",
+        workspaceConnected: true,
         fleetConnectionConnected: { _ in false }
       )
     )
     XCTAssertTrue(
       workModelPickerCatalogHostConnected(
         commandScope: .personal,
-        catalogOffPrimary: false,
+        catalogFromOtherLink: false,
         catalogMachine: .automatic,
         personalMachineKey: "mac-local",
-        focusedMachineKey: "mac-local",
-        focusedConnected: true,
+        workspaceMachineKey: "mac-local",
+        workspaceConnected: true,
         fleetConnectionConnected: { _ in false }
       )
     )
 
-    // Off-primary `workReadModelCatalog` forwards `cursorSource` to `personalChats.modelCatalog`.
+    // Per-machine `workReadModelCatalog` forwards `cursorSource` to `personalChats.modelCatalog`.
     let host = StubProviderAccountsCatalogHost()
     _ = try await workReadModelCatalog(
       on: host,
@@ -1119,7 +1119,7 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     XCTAssertEqual(pins.storage, "\(base),local-lane")
   }
 
-  func testWorkMergeCopyLaneIdsQualifiesFocusedSecondCheckoutBeforeRosterAndWhenArchived() {
+  func testWorkMergeCopyLaneIdsQualifiesSecondCheckoutOnOpenComputerBeforeRosterAndWhenArchived() {
     let otherCheckout = WorkRemoteMachineRepo(
       machineKey: "mac-1",
       machineName: "MacBook",
@@ -1144,8 +1144,8 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       lanes: [openPrimary],
       archivedLanes: [openArchived],
       remote: [otherCheckout],
-      focused: nil,
-      focusedMachineKey: "mac-1"
+      projectLink: nil,
+      workspaceMachineKey: "mac-1"
     )
     let laneIdsByChat = Dictionary(uniqueKeysWithValues: merged.sessions.map { ($0.id, $0.laneId) })
     XCTAssertEqual(laneIdsByChat["chat-b-primary"], workRemoteLaneId(machineKey: "mac-1", laneId: "primary", checkoutProjectId: "proj-b"))
@@ -1250,7 +1250,7 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     )
     sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
 
-    // Open-project roster-only Lead (no SQLite row yet) resolves via focused open-project roster,
+    // Open-project roster-only Lead (no SQLite row yet) resolves via workspace open-project roster,
     // and ignores a copied `.ade` folder on another connected machine with the same session id.
     let copiedOtherMachine = MachineFleet.Machine(
       machineKey: "mac-other",
@@ -1425,7 +1425,7 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       sessions: [outer, activeSameLaneLead, middleSubagent, grandchildActiveLead, crossLaneLead],
       chatSummaries: [:],
       archivedSessionIds: [],
-      focusedMachineKey: "mac-1",
+      workspaceMachineKey: "mac-1",
       now: now
     )
     XCTAssertEqual(roster.filed.map(\.id), ["lead-active-same", "sub-middle", "lead-active-grandchild"])
@@ -1435,7 +1435,7 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       sessions: [outer, activeSameLaneLead, middleSubagent, grandchildActiveLead, crossLaneLead],
       chatSummaries: [:],
       archivedSessionIds: ["lead-cross-lane"],
-      focusedMachineKey: "mac-1",
+      workspaceMachineKey: "mac-1",
       now: now
     )
     XCTAssertEqual(archivedRoster.filed.map(\.id), ["lead-active-same", "sub-middle", "lead-active-grandchild"])

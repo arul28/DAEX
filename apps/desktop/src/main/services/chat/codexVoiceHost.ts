@@ -183,7 +183,7 @@ async function connectVoiceServer(args: VoiceHostOptions) {
     if (!account) {
       throw new AdeExpectedError("Voice needs Codex signed in with ChatGPT. Sign in to Codex and try again.", "user");
     }
-    if (account.authMode !== "chatgpt") {
+    if (account.authMode !== "chatgpt" && account.authMode !== "chatgptAuthTokens") {
       throw new AdeExpectedError("Voice needs Codex signed in with ChatGPT. An API key cannot run voice.", "user");
     }
     if (!codexPlanIncludesVoice(account.planType)) {

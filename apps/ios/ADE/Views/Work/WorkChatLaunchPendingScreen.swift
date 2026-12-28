@@ -273,7 +273,7 @@ struct WorkChatLaunchPendingScreen: View {
   /// The lane a start may have left its agent in, on the start's machine.
   private func openLane(of run: WorkPhoneLaunchRun) {
     guard let laneId = run.openableLaneId(
-      focusedMachineKey: syncService.focusedMachineKey,
+      workspaceMachineKey: syncService.workspaceMachineKey,
       target: WorkPhoneLaunches.shared.target(launchId: launchId)
     ) else { return }
     syncService.requestedLaneNavigation = LaneNavigationRequest(

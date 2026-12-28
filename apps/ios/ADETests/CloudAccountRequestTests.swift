@@ -228,7 +228,7 @@ extension CloudAccountRequestTests {
   /// The launch gate: "ready" only with a saved pairing, a pin, a live link
   /// that reaches the launch's own computer and the chat listed in the tabs'
   /// project; each other end is a named outcome. A computer the person
-  /// focused rides its own link: no pairing or pin, the same outcomes.
+  /// workspace rides its own link: no pairing or pin, the same outcomes.
   func testTheLaunchGateOpensOnlyAListedChatOnItsOwnComputer() {
     let project = CloudLaunchProjectRef(accountProjectId: "proj-1", name: "web")
     func look(_ change: (inout CloudLaunchGateLook) -> Void) -> CloudLaunchGateLook {
@@ -257,15 +257,15 @@ extension CloudAccountRequestTests {
        .done(.otherProject(project))),
       ("the chat's project is unknown: wait", look { $0.chatListed = false; $0.tabsShowLaunchProject = nil }, false, false, .waitForList),
       ("focused: no pairing or pin, wait for its own link",
-       look { $0.focused = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, false, false, .waitForLink),
+       look { $0.projectLink = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, false, false, .waitForLink),
       ("focused: its own link not live in time",
-       look { $0.focused = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, true, false,
+       look { $0.projectLink = true; $0.paired = false; $0.pinned = false; $0.live = false; $0.reachesAccountKey = false }, true, false,
        .done(.notAnswering)),
-      ("focused: listed in its open project", look { $0.focused = true; $0.paired = false; $0.pinned = false }, false, false, .done(.ready)),
-      ("focused: its link reached another computer", look { $0.focused = true; $0.reachesAccountKey = false }, false, false,
+      ("focused: listed in its open project", look { $0.projectLink = true; $0.paired = false; $0.pinned = false }, false, false, .done(.ready)),
+      ("focused: its link reached another computer", look { $0.projectLink = true; $0.reachesAccountKey = false }, false, false,
        .done(.answersAsAnother)),
       ("focused: its open project is another one, never a silent switch",
-       look { $0.focused = true; $0.chatListed = false; $0.tabsShowLaunchProject = false }, false, false, .done(.otherProject(project))),
+       look { $0.projectLink = true; $0.chatListed = false; $0.tabsShowLaunchProject = false }, false, false, .done(.otherProject(project))),
     ]
     for c in cases {
       XCTAssertEqual(CloudLaunchGate.next(c.look, connectTimedOut: c.connectTimedOut, listTimedOut: c.listTimedOut), c.expected, c.name)
@@ -482,7 +482,7 @@ private final class CloudAccountStubProtocol: URLProtocol {
 extension CloudAccountRequestTests {
   /// The lane list after a lane's computer changes: a lane a new computer
   /// took is not "Computer deleted", and the DAEX Cloud picker keeps the
-  /// focused cloud computer's lanes when it sleeps.
+  /// workspace cloud computer's lanes when it sleeps.
   func testTheLaneListFollowsTheComputerThatHoldsTheLane() throws {
     let saved = ADECloudMachine.savedFleetKeyPrefix + "old-key"
     func box(laneId: String) -> CloudServerInstance {
@@ -559,18 +559,18 @@ extension CloudAccountRequestTests {
       RemoteRosterLane(id: id, name: id, color: nil, icon: nil, laneType: type, branchRef: "ade/\(id)").asLaneSummary()
     }
     let listed = [lane(workRemoteLaneId(machineKey: "machine:other", laneId: "a"))]
-    let focusedLanes = [lane("main", "primary"), lane("say-one-word"), lane("a")]
-    let pickerCases: [(name: String, focusedCloudKey: String?, expected: [String])] = [
-      ("focused machine is not a cloud computer: the fleet's lanes only", nil, listed.map(\.id)),
+    let workspaceLanes = [lane("main", "primary"), lane("say-one-word"), lane("a")]
+    let pickerCases: [(name: String, workspaceCloudKey: String?, expected: [String])] = [
+      ("workspace on a personal computer: the fleet's lanes only", nil, listed.map(\.id)),
       (
         "focused cloud computer: its lanes join, no main checkout, no lane twice",
-        "machine:focused",
-        listed.map(\.id) + [workRemoteLaneId(machineKey: "machine:focused", laneId: "say-one-word")]
+        "machine:projectLink",
+        listed.map(\.id) + [workRemoteLaneId(machineKey: "machine:projectLink", laneId: "say-one-word")]
       ),
     ]
     for c in pickerCases {
       XCTAssertEqual(
-        workNewChatCloudLanes(listed: listed, focusedCloudKey: c.focusedCloudKey, focusedLanes: focusedLanes).map(\.id),
+        workNewChatCloudLanes(listed: listed, workspaceCloudKey: c.workspaceCloudKey, workspaceLanes: workspaceLanes).map(\.id),
         c.expected,
         c.name
       )
@@ -1176,11 +1176,13 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(compact.savedAt, Self.modelsSavedAt)
     XCTAssertEqual(compact.asked, ["claude", "cursor", "opencode"])
     XCTAssertEqual(compact.models, [
+      .init(id: Self.ownClaudeKey, provider: "claude", source: nil, displayName: "Work key Opus", reasoningTiers: ["low"], credentialId: "cred-2"),
       .init(id: Self.opus, provider: "claude", source: nil, displayName: nil, reasoningTiers: nil),
       .init(id: "cursor/auto", provider: "cursor", source: nil, displayName: "Auto", reasoningTiers: []),
+      .init(id: Self.ownKey, provider: "opencode", source: nil, displayName: "my-gpt", reasoningTiers: [], credentialId: "cred-1"),
       .init(id: Self.goGlm, provider: "opencode", source: "opencode-go", displayName: "GLM-5.4", reasoningTiers: ["low", "max"]),
       .init(id: Self.router, provider: "opencode", source: "openrouter", displayName: "Qwen4 Max", reasoningTiers: []),
-    ], "only the rows of a saved key are left out, not their list")
+    ])
 
     func row(_ id: String, _ name: String, _ extra: String = "") -> String {
       #"{"id":"\#(id)","displayName":"\#(name)","runtimeModelId":"r","provider":"p","providerKey":"p","groupKey":"p","isDefault":false,"isAvailable":true\#(extra)}"#
@@ -1189,7 +1191,7 @@ extension CloudAccountRequestTests {
       #"{"key":"\#(key)","displayName":"","providers":[{"key":"p","displayName":"","badgeColor":"","modelCount":1,"subsections":[{"key":"all","label":"","models":[\#(rows.joined(separator: ","))]}]}]}"#
     }
     let groups = [
-      group("claude", row(Self.opus, "Claude Opus 5.6")),
+      group("claude", row(Self.ownClaudeKey, "Work key Opus", #","credentialId":"cred-2""#), row(Self.opus, "Claude Opus 5.6")),
       group("cursor", row("cursor/auto", "Auto"), row("cursor/cli-only", "CLI only", #","cursorAvailability":{"cli":true,"sdk":false}"#)),
       group("opencode", row(Self.goGlm, "GLM-5.4", #","reasoningEfforts":[{"effort":"low","description":""},{"effort":"max","description":""}]"#), row(Self.router, "Qwen4 Max"), row(Self.ownKey, "my-gpt", #","credentialId":"cred-1""#)),
     ].joined(separator: ",")
@@ -1199,7 +1201,7 @@ extension CloudAccountRequestTests {
     let whole = try XCTUnwrap(wholeAnswer.models, "a server from before part=models")
     XCTAssertEqual(whole.savedAt, compact.savedAt)
     XCTAssertEqual(whole.asked, compact.asked)
-    XCTAssertEqual(whole.models.map(\.id), compact.models.map(\.id), "a model that only Cursor's CLI has is left out, and one of a saved key")
+    XCTAssertEqual(whole.models.map(\.id), compact.models.map(\.id), "a model that only Cursor's CLI has is left out")
     XCTAssertEqual(whole.models.filter { $0.provider == "opencode" }, compact.models.filter { $0.provider == "opencode" })
 
     let unchanged = try await read(#"{"unchanged":true,"savedAt":\#(Int(Self.modelsSavedAt))}"#, since: Self.modelsSavedAt)
@@ -1248,7 +1250,8 @@ extension CloudAccountRequestTests {
       XCTAssertEqual(picker.sorted(), c.expected.sorted(), "\(c.name): the picker lists each one")
     }
 
-    let models = workRestingCloudCatalog(saved: try saved(), cloud: cloud, signIns: [], currentModelId: "", currentProvider: "").providers.flatMap(\.models)
+    let models = workRestingCloudCatalog(saved: try saved(), cloud: cloud, signIns: [], currentModelId: Self.ownClaudeKey, currentProvider: "claude").providers.flatMap(\.models)
+    XCTAssertEqual(models.first { $0.id == Self.ownClaudeKey }?.credentialId, "cred-2")
     let opus = try XCTUnwrap(models.first { $0.id == Self.opus })
     XCTAssertEqual(opus.displayName, "cloud \(Self.opus)", "only an id on the wire: DAEX Cloud's own row describes it")
     XCTAssertEqual(opus.reasoningTiers, ["low", "high"])

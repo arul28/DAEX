@@ -791,7 +791,7 @@ function canSwitchToFreeModel(row: LaunchRow, request: CloudServerLaunchRequest 
  * its computer), the free-model way out and the own-computer line (from the
  * account, read once for all launches of a request). Never fails the read.
  */
-async function withSignInFacts<T extends { signIn?: CloudLaunchSignIn | null; state?: string; endNote?: string | null }>(
+async function withSignInFacts<T extends { machineKey?: string | null; signIn?: CloudLaunchSignIn | null; state?: string; endNote?: string | null }>(
   env: CloudEnv,
   rows: Array<{ row: LaunchRow; answer: T }>,
   deps: Pick<LaunchRouteDeps, "signInExtras" | "zenFreeModel">,
@@ -824,6 +824,7 @@ async function withSignInFacts<T extends { signIn?: CloudLaunchSignIn | null; st
   for (const { row, answer } of waiting) {
     const computer = row.instance_id ? await ownedComputer(env, row.user_id, row.instance_id).catch(() => null) : null;
     const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+    if (computer?.machine_key) answer.machineKey = computer.machine_key;
     answer.signIn = {
       ...answer.signIn!,
       freeModel: offered && canSwitchToFreeModel(row, request) ? offered : null,
@@ -1327,7 +1328,12 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   }
   // Released for the start below; a cancel that landed meanwhile keeps the launch cancelled.
   const released = await env.DB.prepare(`
-    update cloud_launches set state = 'making', instance_id = null, sign_in_free_at = null, sign_in_used_at = null, computer_used_at = null, snapshot_info_json = null, updated_at = ?
+    update cloud_launches set state = 'making', instance_id = null,
+      prior_wait_count = (case when prior_wait_day = cast(?1 as integer) / 86400000 then prior_wait_count else 0 end)
+        + (case when sign_in_free_opened_at / 86400000 = cast(?1 as integer) / 86400000 and sign_in_charged_at is null then 1 else 0 end),
+      prior_wait_day = cast(?1 as integer) / 86400000,
+      sign_in_free_at = null, sign_in_used_at = null, sign_in_free_opened_at = null, sign_in_charged_at = null,
+      computer_used_at = null, snapshot_info_json = null, updated_at = ?1
     where launch_id = ? and user_id = ? and state = 'retrying'
   `).bind(deps.now, launchId, userId).run();
   if ((released.meta?.changes ?? 0) !== 1) return null;
@@ -2635,6 +2641,9 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
     provider: row.provider,
     label: row.label,
     kind,
+    ...(row.provider === "claude" && typeof record.providerInstanceId === "string"
+      && /^[A-Za-z0-9_-]{1,128}$/.test(record.providerInstanceId) && record.providerInstanceId !== "claude"
+      ? { providerInstanceId: record.providerInstanceId } : {}),
     jobId: kind === "terminal" ? null : jobId,
     url: kind === "terminal" ? null : url,
     userCode: kind === "terminal" ? null : shortString(record.userCode, 64),

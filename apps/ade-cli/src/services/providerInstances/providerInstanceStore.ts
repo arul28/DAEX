@@ -40,6 +40,7 @@ import {
   isProviderInstanceProvider,
   normalizeProviderInstanceAccent,
   providerAccountName,
+  providerLoginKey,
   type ProviderInstance,
   type ProviderInstanceLoginCommand,
   type ProviderInstanceProvider,
@@ -79,6 +80,8 @@ const MAX_LABEL_LENGTH = 60;
 const DEFAULT_INSTANCE_CREATED_AT = new Date(0).toISOString();
 
 type StoredInstance = {
+  nickname?: string;
+  previouslySignedIn?: true;
   compaction?: ProviderCompactionSettings;
   subagentPromptCacheTtl?: "1h";
   mainPromptCacheTtl?: ClaudePromptCacheTtl;
@@ -327,6 +330,7 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
   const replaced = isRecord(value.replacedAccount) ? value.replacedAccount : null;
   const replacedEmail = trimmedString(replaced?.email);
   const replacedPlan = trimmedString(replaced?.plan);
+  const nickname = provider === "claude" ? trimmedString(value.nickname) : undefined;
   const claudeLoginEndsAt = provider === "claude" ? trimmedString(value.claudeLoginEndsAt) : undefined;
   const cloudPass = provider === "claude" && isClaudePassAccountId(id) ? decodeCloudPass(value.cloudPass) : undefined;
   const replacedAccount: ProviderInstanceReplacedAccount | undefined = replaced && replacedEmail
@@ -342,6 +346,8 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
     label,
     ...(accentColor ? { accentColor } : {}),
     ...(isRecord(value.compaction) ? { compaction: normalizeCompactionSettings(value.compaction) } : {}),
+    ...(nickname ? { nickname } : {}),
+    ...(provider === "claude" && id !== provider && !account && value.previouslySignedIn === true ? { previouslySignedIn: true } : {}),
     ...(provider === "claude" && value.subagentPromptCacheTtl === "1h" ? { subagentPromptCacheTtl: "1h" as const } : {}),
     ...(provider === "claude" && isClaudePromptCacheTtl(value.mainPromptCacheTtl) ? { mainPromptCacheTtl: value.mainPromptCacheTtl } : {}),
     ...(provider === "claude" && value.onExtraUsage === "stop" ? { onExtraUsage: "stop" as const } : {}),
@@ -678,9 +684,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const loginBroken = known && loginBrokenOf(stored);
     const signedIn = known && !loginBroken;
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);
-    // Two config homes signed in to one email are one login and one quota.
-    const holders = stored.account?.email
-      ? siblings.filter((record) => sameEmail(record.account?.email, stored.account?.email))
+    const login = providerLoginKey(stored.provider, stored.account);
+    const holders = login
+      ? siblings.filter((record) => providerLoginKey(record.provider, record.account) === login)
       : [];
     const owner = sameLoginOwner(holders, defaultIdFor(stored.provider, file), brokenAmong(holders));
     const sameLoginAs = owner && owner.id !== stored.id ? owner.id : undefined;
@@ -691,6 +697,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       : undefined;
     return {
       id: stored.id,
+      ...(stored.nickname ? { nickname: stored.nickname } : {}),
+      ...(stored.previouslySignedIn ? { previouslySignedIn: true } : {}),
       ...(stored.compaction ? { compaction: stored.compaction } : {}),
       ...(stored.subagentPromptCacheTtl ? { subagentPromptCacheTtl: stored.subagentPromptCacheTtl } : {}),
       ...(stored.mainPromptCacheTtl ? { mainPromptCacheTtl: stored.mainPromptCacheTtl } : {}),
@@ -769,7 +777,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       (!provider || entry.provider === provider) && sameEmail(entry.account?.email, trimmed));
     if (!holders.length) return null;
     const holderProvider = holders[0]!.provider;
-    if (holders.some((entry) => entry.provider !== holderProvider)) return null;
+    const login = providerLoginKey(holderProvider, holders[0]?.account);
+    if (holders.some((entry) => entry.provider !== holderProvider || providerLoginKey(entry.provider, entry.account) !== login)) return null;
     return sameLoginOwner(holders, defaultIdFor(holderProvider, file), brokenAmong(holders)) ?? null;
   }
 
@@ -785,6 +794,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       if (providers.size > 1) {
         // These commands take no provider, so the id is the way to pick one.
         return new Error(`${requested} is signed in to both Claude and Codex here; pass the account id instead (daex providers accounts list shows it).`);
+      }
+      if (providers.has("codex") && !findRecord(file, requested, "codex")) {
+        return new Error("Several Codex workspaces use this email. Choose the account id from daex providers accounts list.");
       }
     }
     return new Error(`No provider account ${JSON.stringify(requested)}.`);
@@ -1128,6 +1140,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   ): ProviderInstanceSettings {
     const resolved = requireProvider(provider);
     const patchesProvider = typeof settings?.smartBalance === "boolean" || typeof settings?.autoStartWindows === "boolean";
+    if (Object.hasOwn(settings, "nickname") && (resolved !== "claude" || !instanceId)) {
+      throw new Error("Choose a Claude account to rename.");
+    }
     let accountCompaction: { compaction?: ProviderCompactionSettings } | null = null;
     if (instanceId) {
       // Resolved within the provider, so an email that Claude and Codex both
@@ -1138,6 +1153,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       const updated = mutateRecord(found.id, "setSettings", (record) => {
         const next = { ...record };
         // A patch that names one account setting must not clear the other.
+        if (Object.hasOwn(settings, "nickname")) {
+          if (settings.nickname == null) delete next.nickname;
+          else next.nickname = normalizeLabel(settings.nickname);
+        }
         if (Object.hasOwn(settings, "compaction")) {
           if (settings.compaction == null) delete next.compaction;
           else next.compaction = normalizeCompactionSettings(settings.compaction);
@@ -1189,7 +1208,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   /**
    * Who is signed in inside one account's config home.
    *
-   * The base identity is read WITHOUT a `configHome`, on purpose. Passing one
+   * The base Claude identity is read WITHOUT a `configHome`, on purpose. Passing one
    * narrows Claude's candidate list to `<configHome>/.claude.json` alone — and
    * a normal install records `oauthAccount` in `~/.claude.json`, beside the
    * directory rather than inside it. Handing the base identity its own resolved
@@ -1217,7 +1236,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ? await options.readAccount(provider, record.configHome)
         : provider === "claude"
           ? await readClaudeAccount(homeDir, scopedHome)
-          : await readCodexAccount(homeDir, scopedHome);
+          : await readCodexAccount(homeDir, record.configHome, { probeNative: true });
       return { readable: true, account };
     } catch {
       // An unreadable config is not a sign-out; keep whatever was known.
@@ -1231,13 +1250,17 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * Writes (and emits) only when something actually changed, so a poll loop
    * calling this on a cadence does not rewrite the file every cycle.
    */
-  async function refreshAccounts(provider?: ProviderInstanceProvider): Promise<ProviderInstance[]> {
+  async function refreshAccounts(provider?: ProviderInstanceProvider, verifyInstanceId?: string): Promise<ProviderInstance[]> {
     // Never probe a retired account's home during startup.
     const records = allRecords(readFile()).filter((record) => (!provider || record.provider === provider) && !isClaudePassAccountId(record.id));
     const reads = await Promise.all(records.map(async (record) => ({
       id: record.id,
       read: await readAccountFor(record),
     })));
+    // A background refresh may preserve stale metadata. A login must prove it just read this home.
+    if (verifyInstanceId && !reads.some(({ id, read }) => id === verifyInstanceId && read.readable)) {
+      throw new Error("Could not verify the saved login for this account. Try signing in again.");
+    }
     // Applied to the file as it is now: a removal or a new account written
     // while the logins were read must not be overwritten by the older copy.
     const file = readFile();
@@ -1277,7 +1300,14 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ...(hasAccount ? { account: next } : {}),
       };
       delete updated.ownLoginRemoved;
-      if (!hasAccount) delete updated.account;
+      if (!hasAccount || (previous?.email && !sameEmail(previous.email, next.email))) delete updated.nickname;
+      if (!hasAccount) {
+        delete updated.account;
+        // Keep a cleared secondary card manageable without retaining the old identity.
+        if (record.provider === "claude" && record.id !== record.provider && previous) updated.previouslySignedIn = true;
+      } else {
+        delete updated.previouslySignedIn;
+      }
       // Another login, or none: the old login's end date no longer applies.
       delete updated.claudeLoginEndsAt;
       // A different email in the same config home means a sign-in elsewhere
@@ -1318,6 +1348,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function hideOwnLogin(file: RegistryFile, base: StoredInstance): void {
     const hidden: StoredInstance = { ...base, ownLoginRemoved: true };
     delete hidden.account;
+    delete hidden.nickname;
     delete hidden.replacedAccount;
     delete hidden.claudeLoginEndsAt;
     const index = file.instances.findIndex((entry) => entry.id === base.id);
@@ -1328,8 +1359,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function isRemovedOwnLogin(file: RegistryFile, provider: ProviderInstanceProvider, account: { email?: string | null; id?: string | null } | undefined): boolean {
     const identity = ownLoginIdentity(account);
     if (!identity) return false;
-    const code = ownLoginCode(provider, identity);
-    return (file.removedOwnLogins[provider] ?? []).some((entry) => entry.code === code);
+    const code = ownLoginCode(provider, provider === "codex" ? account?.id?.trim() || identity : identity);
+    // Older registries only retained the email hash. Continue to honor those removals.
+    const legacy = ownLoginCode(provider, identity);
+    return (file.removedOwnLogins[provider] ?? []).some((entry) => entry.code === code || entry.code === legacy);
   }
 
   /**
@@ -1357,7 +1390,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       throw new Error(`This computer's ${harnessAccountProviderLabel(provider)} login changed to another account. Refresh the list, then try again.`);
     }
     const file = readFile();
-    const code = ownLoginCode(provider, identity);
+    const code = ownLoginCode(provider, provider === "codex" ? read.account.id?.trim() || identity : identity);
     const kept = (file.removedOwnLogins[provider] ?? []).filter((entry) => entry.code !== code);
     file.removedOwnLogins[provider] = [...kept, { code, removedAt: now().toISOString() }].slice(-MAX_REMOVED_OWN_LOGINS);
     const restored = (file.restoredOwnLogins[provider] ?? []).filter((entry) => entry.code !== code);
@@ -1744,7 +1777,7 @@ export function getMachineProviderInstanceStore(
 export function resolveProviderInstanceForLaunch(
   provider: string,
   instanceId: string | null | undefined,
-): { id: string; provider: ProviderInstanceProvider; configHome: string } | null {
+): Pick<ProviderInstance, "id" | "provider" | "configHome" | "account"> | null {
   const requested = typeof instanceId === "string" ? instanceId.trim() : "";
   if (!isProviderInstanceProvider(provider)) return null;
   const store = getMachineProviderInstanceStore();
@@ -1753,5 +1786,5 @@ export function resolveProviderInstanceForLaunch(
   if (!requested && !store.ownLoginRemovedHere(provider)) return null;
   const { instance } = store.resolve(provider, requested || undefined);
   if (!instance.configHome?.trim()) return null;
-  return { id: instance.id, provider: instance.provider, configHome: instance.configHome };
+  return { id: instance.id, provider: instance.provider, configHome: instance.configHome, account: instance.account };
 }

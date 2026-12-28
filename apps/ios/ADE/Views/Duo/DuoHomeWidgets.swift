@@ -381,7 +381,7 @@ struct DuoWidgetMachineRow: View {
   var body: some View {
     Button(action: action) {
       HStack(spacing: 0) {
-        Image(systemName: machineSymbol(machineKey: machine.isFocused ? nil : machine.id, name: machine.name))
+        Image(systemName: machineSymbol(machineKey: machine.id, name: machine.name))
           .font(.subheadline)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(width: DuoWidgetRowMetrics.textInset - 16, alignment: .center)
@@ -399,23 +399,13 @@ struct DuoWidgetMachineRow: View {
         .fixedSize()
         .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
-        Image(systemName: "checkmark")
-          .font(.caption.weight(.bold))
-          .foregroundStyle(ADEColor.accent)
-          .frame(width: 22, alignment: .trailing)
-          .opacity(machine.isFocused ? 1 : 0)
-          .accessibilityHidden(true)
       }
       .padding(.horizontal, 16)
       .frame(minHeight: 40)
       .contentShape(Rectangle())
     }
     .buttonStyle(DuoWidgetRowButtonStyle())
-    .accessibilityLabel(
-      machine.isFocused
-        ? "\(machine.name), this phone's machine, \(machine.summary)"
-        : "\(machine.name), \(machine.summary)"
-    )
+    .accessibilityLabel("\(machine.name), \(machine.summary)")
     .accessibilityHint("Opens connection settings.")
   }
 }

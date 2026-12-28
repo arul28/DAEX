@@ -6,6 +6,15 @@ import SwiftUI
 // DAEX Cloud's checks before a start through the account.
 // Each screen maps the answers to its own page, toast and draft.
 
+/// A model picked with a stored key keeps that route on both launch surfaces.
+func workLaunchCredential(_ modelId: String, option: WorkModelOption?, catalog: CloudCatalogProvider?) -> String? {
+  (option?.id == modelId ? option?.credentialId : nil) ?? catalog?.models.first { $0.id == modelId }?.credentialId
+}
+
+func workCloudClaudeRequiresCli(onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil) -> Bool {
+  onCloud && provider == "claude" && credentialId == nil && presetId == nil
+}
+
 // MARK: - The request
 
 extension WorkChatStartRequest {
@@ -23,6 +32,7 @@ extension WorkChatStartRequest {
     copilotAutoTier: String?,
     modelOption: WorkModelOption?,
     presetId: String?,
+    credentialId: String? = nil,
     accountId: String?,
     issues: [WorkLaunchIssue],
     rawText: String,
@@ -52,6 +62,7 @@ extension WorkChatStartRequest {
         piModelId: modelOption?.piModelId
       ),
       presetId: presetId,
+      credentialId: presetId == nil ? credentialId ?? workLaunchCredential(modelId, option: modelOption, catalog: nil) : nil,
       accountId: accountId,
       issues: issues,
       rawText: rawText,
@@ -140,6 +151,7 @@ struct WorkChatStartCalls {
       pendingDisplayName: request.opener,
       presetId: request.presetId,
       instanceId: request.accountId,
+      credentialId: request.credentialId,
       lead: request.lead,
       commandId: commandId
     )
@@ -152,10 +164,8 @@ struct WorkChatStartCalls {
     return summary
   }
 
-  /// Records the chat's machine and project, so its page's reads, sends and
-  /// stream go there whichever machine is focused later. On the focused
-  /// machine, in the open project, this records nothing (the chat is the
-  /// focused connection's); in another project there, that project.
+  /// Keep reads, sends and streams on the computer that owns the chat.
+  /// Only chats outside the open checkout need an explicit route.
   func noteChat(_ sessionId: String, target: WorkChatStartTarget) {
     guard let machineKey = target.machineKey, let projectId = target.projectId else { return }
     sync.setRemoteMachineChatScope(
@@ -167,10 +177,10 @@ struct WorkChatStartCalls {
   }
 
   /// Whether the start's machine lists `action` (`ctoHomeSupportsAction`'s
-  /// rule): another machine's own commands, else the focused one's. Nil while
+  /// rule): another machine's own commands, else the workspace owner's. Nil while
   /// that machine is offline: unknown, not "no", so the read still runs.
   func machineSupports(_ action: String, target: WorkChatStartTarget) -> Bool? {
-    guard let machineKey = target.machineKey, machineKey != sync.focusedMachineKey else {
+    guard let machineKey = target.machineKey, machineKey != sync.workspaceMachineKey else {
       return sync.supportsRemoteAction(action)
     }
     guard let connection = sync.machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return nil }
@@ -257,6 +267,7 @@ struct WorkChatStartCalls {
       fastMode: request.cliFastMode,
       presetId: request.presetId,
       instanceId: request.accountId,
+      credentialId: request.credentialId,
       linearIssues: request.issues.compactMap(\.linearIssue),
       cols: 48,
       rows: 24,
@@ -342,7 +353,7 @@ enum WorkChatStartOutcome {
 }
 
 extension WorkChatStartCalls {
-  /// A start on the focused machine while its link is down: every call
+  /// A start on the workspace owner while its link is down: every call
   /// goes in one go to `target`, and the sync queue keeps what it can't
   /// send yet. A lane this start made is named once something runs in it,
   /// and deleted when nothing does (its create answered here).

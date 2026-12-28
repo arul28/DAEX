@@ -415,9 +415,14 @@ export async function createDaexChat(
   const unsubscribeUsageLimits = hub.onEvent((envelope) => {
     const event = envelope.event as { type: string; usageLimitResume?: unknown };
     if (event.type !== "session_meta_updated" || !("usageLimitResume" in event) || event.usageLimitResume === undefined) return;
-    const status = event.usageLimitResume && typeof event.usageLimitResume === "object"
+    const rawStatus = event.usageLimitResume && typeof event.usageLimitResume === "object"
       ? event.usageLimitResume as UsageLimitResume
       : null;
+    const status = rawStatus?.provider === "codex" ? { ...rawStatus } : rawStatus;
+    if (status?.provider === "codex") {
+      delete status.alternateAccount;
+      delete status.alternateAccounts;
+    }
     const fingerprint = status ? `${status.state}:${status.turnId ?? ""}:${status.alternateAccount?.instanceId ?? ""}` : "clear";
     if (usageLimitStates.get(envelope.sessionId) === fingerprint) return;
     if (!status && !usageLimitStates.has(envelope.sessionId)) return;
@@ -437,7 +442,7 @@ export async function createDaexChat(
       emitClient("usageLimit", payload);
       // Failover only when the runtime names an alternate account: it already
       // checked that account has room, which a bare signed-in count cannot.
-      if (options.onUsageLimit !== "failover" || !status?.alternateAccount) return;
+      if (provider === "codex" || options.onUsageLimit !== "failover" || !status?.alternateAccount) return;
       if (status.state === "resuming" || status.state === "opted_out") return;
       const attemptKey = `${envelope.sessionId}:${status.turnId ?? ""}`;
       if (failoverAttempted.has(attemptKey) || !runtime.actionListed("continueUsageLimitOnAlternate")) return;

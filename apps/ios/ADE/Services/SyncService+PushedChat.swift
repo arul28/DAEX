@@ -5,9 +5,9 @@ import UIKit
 /// a tap opens it as it is, also when this phone never opened it before.
 extension SyncService {
   private static var chatsBeingRead: Set<String> = []
-  /// Reads over the focused link in the background: they share one dial, and
+  /// Reads over the project link in the background: they share one dial, and
   /// the last one ends it.
-  private static var focusedReadsAway = 0
+  private static var workspaceReadsAway = 0
 
   func readPushedChat(sessionId: String, accountMachineKey: String?) async {
     guard !autoReconnectPausedByUser, !ClientUpdateGateStore.shared.isPhoneBlocked,
@@ -19,8 +19,8 @@ extension SyncService {
     if let owner, isCloudMachineResting(accountMachineKey: owner) { return }
     let isAway = UIApplication.shared.applicationState == .background
     let saved: Bool
-    if owner == nil || accountMachineIsFocused(owner) {
-      saved = await readFocusedPushedChat(sessionId: sessionId, isAway: isAway)
+    if owner == nil || accountMachineHostsWorkspace(owner) {
+      saved = await readWorkspacePushedChat(sessionId: sessionId, isAway: isAway)
     } else {
       saved = await readFleetPushedChat(sessionId: sessionId, owner: owner, isAway: isAway)
     }
@@ -29,17 +29,17 @@ extension SyncService {
     ])
   }
 
-  private func readFocusedPushedChat(sessionId: String, isAway: Bool) async -> Bool {
-    let isFirstAway = isAway && Self.focusedReadsAway == 0
+  private func readWorkspacePushedChat(sessionId: String, isAway: Bool) async -> Bool {
+    let isFirstAway = isAway && Self.workspaceReadsAway == 0
     if isAway {
       noteStartedAway()
-      Self.focusedReadsAway += 1
+      Self.workspaceReadsAway += 1
     }
     defer {
-      if isAway { Self.focusedReadsAway -= 1 }
+      if isAway { Self.workspaceReadsAway -= 1 }
       // The app leaves the screen again, as when a person leaves it: its next
       // return finds out whether the link still lives.
-      if isAway, Self.focusedReadsAway == 0, UIApplication.shared.applicationState == .background {
+      if isAway, Self.workspaceReadsAway == 0, UIApplication.shared.applicationState == .background {
         handleBackgroundTransition()
       }
     }

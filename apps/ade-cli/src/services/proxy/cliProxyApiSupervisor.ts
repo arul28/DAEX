@@ -1,3 +1,4 @@
+import { isAtOwnPlace } from "../../../../desktop/src/shared/adeDirNames";
 import { isRetiredProxyAuth } from "../../../../desktop/src/shared/types/subscriptionProxy";
 import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { randomBytes } from "node:crypto";
@@ -492,6 +493,8 @@ export class CliProxyApiSupervisor {
       && !persistedHealthIsRecent
       && this.healthProbe(persisted?.port ?? 0);
     if (persisted && persistedPidIsLive && (persistedHealthIsRecent || persistedHealthIsLive)) {
+      const config = fs.existsSync(this.paths.configPath) ? configSummary(this.paths.configPath).config : null;
+      this.retireAuthFiles(ownedAuthDir(config?.["auth-dir"], this.paths.proxyDir, this.paths.authDir));
       this.managementKey = readPersistedManagementKey(this.paths.managementKeyPath);
       this.adoptedPid = persisted.pid;
       this.adoptedStartedAtMs = persisted.startedAt;
@@ -576,12 +579,10 @@ export class CliProxyApiSupervisor {
     });
   }
 
-  private async startProcess(): Promise<void> {
-    const binaryPath = await this.ensureInstalled();
-    const summary = await this.ensureConfig();
+  private retireAuthFiles(authDir: string): void {
     // The proxy loads and may refresh auth files before management is ready.
     // Retire legacy subscriptions before every spawn, including crash restarts.
-    const authDir = summary.config["auth-dir"];
+    if (!isAtOwnPlace(this.adeHome, authDir)) return;
     for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const file = path.join(authDir, entry.name);
@@ -600,6 +601,12 @@ export class CliProxyApiSupervisor {
         writePrivateFile(file, JSON.stringify({ ...auth, disabled: true }), this.fileSecurity());
       }
     }
+  }
+
+  private async startProcess(): Promise<void> {
+    const binaryPath = await this.ensureInstalled();
+    const summary = await this.ensureConfig();
+    this.retireAuthFiles(summary.config["auth-dir"]);
     const invocation = resolveCliSpawnInvocation(binaryPath, [], process.env, this.platform);
     let child: ChildProcess;
     try {

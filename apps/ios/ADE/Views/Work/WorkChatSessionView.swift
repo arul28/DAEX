@@ -540,13 +540,13 @@ private struct CloudLaneAutoConnect: View {
               // Awake by the server's word: connect, never wake.
               sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true
         else { return }
-        guard fleetKey == sync.focusedMachineKey
+        guard fleetKey == sync.workspaceMachineKey
           ? sync.connectionState != .connected
           : sync.machineFleet?.hasLink(fleetKey) == false
         else { return }
         while !Task.isCancelled {
           let connected: Bool
-          if fleetKey == sync.focusedMachineKey {
+          if fleetKey == sync.workspaceMachineKey {
             if sync.connectionState != .connected {
               guard !sync.autoReconnectPausedByUser else { return }
               await sync.reconnectIfPossible(userInitiated: false)
@@ -1545,15 +1545,24 @@ struct WorkChatSessionView: View, Equatable {
   var actionsAvailabilityMask: UInt64
   /// Cited proof the chat's list does not hold, found on the chat's host by id.
   var citedProofArtifacts: [String: ComputerUseArtifactSummary] = [:]
+  /// Per-id failure messages from missing-proof lookups so citations show a
+  /// Retry card instead of falsely claiming the proof does not exist.
+  var missingProofErrors: [String: String] = [:]
+  /// Bumped when connectivity, proof capability, or ownership recovers so
+  /// failed citations automatically re-try.
+  var proofRetryGeneration: Int = 0
+  /// Owning machine + project/bot + chat for scoping proof media caches and
+  /// rebinding citations cleanly across ownership changes.
+  var proofOwnerKey: WorkChatProofOwnerKey? = nil
 
   var resolvedSessionStatus: String? = nil
   /// Set while the chat's ADE Cloud computer is not awake: the picker lists
   /// ADE Cloud's models instead of asking a machine the chat is not on.
   var modelPickerCloudCatalog: CloudModelCatalog? = nil
-  /// Target project on the focused computer for `chat.modelCatalog` when this
+  /// Target project on the workspace owner for `chat.modelCatalog` when this
   /// chat belongs to a different project/checkout than the open tab (or while
   /// an account project is focused). Nil for personal chats, remote-machine
-  /// chats, and chats in the focused computer's active open project.
+  /// chats, and chats in the workspace owner's active open project.
   var modelPickerCatalogProject: SyncCatalogProject? = nil
   var lanes: [LaneSummary] = []
   var lanesRenderSignature: Int = 0
@@ -1582,7 +1591,7 @@ struct WorkChatSessionView: View, Equatable {
   var attachmentsAvailable: Bool = true
   var personalModelCatalogAvailable: Bool = true
   var personalSessionUpdatesAvailable: Bool = true
-  /// The machine that owns a personal chat; nil for the focused machine.
+  /// The machine that owns a personal chat; nil for the workspace owner.
   var personalMachineKey: String? = nil
   /// Whether the transcript this chat is showing has actually arrived. An empty
   /// timeline is the same shape for a brand-new chat, a transcript request still
@@ -1650,7 +1659,7 @@ struct WorkChatSessionView: View, Equatable {
   /// True when older transcript history can be paged from the account server
   /// while the chat's computer is asleep (`chatSendsThroughCloudAccount`).
   var canPageOlderHistoryWhileOffline: Bool = false
-  /// True for a focused-machine bot/scout chat while an account project tab is
+  /// True for an open-checkout bot/scout chat while an account project tab is
   /// active: its model picker queries `personalChats.modelCatalog` instead of
   /// hitting the account-project refusal on `chat.modelCatalog`.
   var modelPickerUsesPersonalScope: Bool = false
@@ -2162,6 +2171,9 @@ struct WorkChatSessionView: View, Equatable {
           lhs.cardExpansionSnapshot == rhs.cardExpansionSnapshot,
           lhs.artifacts == rhs.artifacts,
           lhs.citedProofArtifacts == rhs.citedProofArtifacts,
+          lhs.missingProofErrors == rhs.missingProofErrors,
+          lhs.proofRetryGeneration == rhs.proofRetryGeneration,
+          lhs.proofOwnerKey == rhs.proofOwnerKey,
           lhs.threadComments == rhs.threadComments,
           lhs.threadCommentSaveStates == rhs.threadCommentSaveStates
     else { return false }
@@ -3268,9 +3280,18 @@ struct WorkChatSessionView: View, Equatable {
     let records = Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     var revisions: [String: Int] = [:]
     for id in rowProofIds.values.joined() where revisions[id] == nil {
+      let record = records[id] ?? citedProofArtifacts[id]
       let content = artifactContent[id]
       var hasher = Hasher()
-      hasher.combine(records[id] ?? citedProofArtifacts[id])
+      hasher.combine(record)
+      hasher.combine(proofOwnerKey)
+      if record == nil {
+        hasher.combine(missingProofErrors[id])
+        hasher.combine(artifactRefreshError)
+        hasher.combine(proofRetryGeneration)
+      } else if content == nil {
+        hasher.combine(proofRetryGeneration)
+      }
       workCombineLoadedArtifactContent(content, into: &hasher)
       hasher.combine(thread.proofBoxes.aspect(of: id, loaded: content?.pictureSize))
       revisions[id] = hasher.finalize()
@@ -4397,8 +4418,9 @@ struct WorkChatSessionView: View, Equatable {
   private var proofCitationContext: WorkProofCitationContext {
     WorkProofCitationContext(
       artifactsById: Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
-      lookup: { [syncServiceReference, citedProofArtifacts] id in
-        citedProofArtifacts[id] ?? syncServiceReference.service?.fetchComputerUseArtifact(id: id)
+      lookup: { [syncServiceReference, citedProofArtifacts, sessionId = session.id] id in
+        citedProofArtifacts[id]
+          ?? syncServiceReference.service?.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id)
       },
       content: artifactContent,
       load: onLoadArtifact,
@@ -4414,7 +4436,11 @@ struct WorkChatSessionView: View, Equatable {
       },
       // Live and reachable: a link that drops turns this false, and the citations ask the account again.
       linkLive: isLive,
-      boxes: thread.proofBoxes
+      boxes: thread.proofBoxes,
+      metadataError: artifactRefreshError,
+      missingErrors: missingProofErrors,
+      ownerKey: proofOwnerKey,
+      retryGeneration: proofRetryGeneration
     )
   }
 

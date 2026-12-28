@@ -9,6 +9,10 @@ describe("Claude CLI launch sign-in", () => {
   const id = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10";
   const path = "/cloud/launches/" + id;
   const launch = { kind: "cli", provider: "claude", modelId: "claude-sonnet-5", prompt: "Fix the login page." };
+  const request = {
+    launchId: id, kind: "lane", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
+    lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, launch,
+  };
   let harness: Harness;
   let clock: number;
   beforeEach(async () => {
@@ -20,16 +24,13 @@ describe("Claude CLI launch sign-in", () => {
     seedAccount(harness, OWNER);
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
     harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active', included_milli = 300000 where user_id = ?", OWNER);
-    const start = await harness.send(OWNER, "POST", "/cloud/launches", {
-      launchId: id, kind: "lane", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
-      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, launch,
-    });
+    const start = await harness.send(OWNER, "POST", "/cloud/launches", request);
     expect(start.status).toBe(201);
     // A slow join must still leave the full sign-in window plus cleanup grace.
     clock += 12 * MINUTE;
     const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
       state: "waiting_for_sign_in",
-      signIn: { provider: "claude", kind: "terminal", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
+      signIn: { provider: "claude", kind: "terminal", providerInstanceId: "claude-2", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
         userCode: "ABCD-1234", reason: "Private login output", needsPastedCode: true, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
       stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Claude" }],
     });
@@ -41,10 +42,30 @@ describe("Claude CLI launch sign-in", () => {
     globalThis.fetch = originalFetch;
   });
 
+  it("gives retries a fresh wait only while a daily slot remains", async () => {
+    for (let attempt = 2; attempt <= 4; attempt++) {
+      clock += MINUTE;
+      expect((await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+      // A provider never reuses a deleted computer's id.
+      const made = { id: `retrybox000${attempt}`, status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+      harness.net.instances.set(made.id, made);
+      harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+      const retry = await harness.send(OWNER, "POST", "/cloud/launches", { ...request, retry: true });
+      expect(retry.status).toBe(201);
+      clock += MINUTE;
+      expect((await harness.send(OWNER, "PUT", path + "/stages", {
+        state: "waiting_for_sign_in", signIn: { provider: "claude", kind: "terminal", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+        stages: [{ id: "sign_in", status: "running" }],
+      })).status).toBe(200);
+      expect(harness.row("select sign_in_free_opened_at from cloud_launches where launch_id = ?", id))
+        .toMatchObject({ sign_in_free_opened_at: attempt <= 3 ? clock : null });
+    }
+  });
+
   it("keeps login data off the launch while clone is running", async () => {
     const read = await harness.send(OWNER, "GET", path);
     expect(await read.json()).toMatchObject({
-      signIn: { kind: "terminal", url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
+      signIn: { kind: "terminal", providerInstanceId: "claude-2", url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
       stages: expect.arrayContaining([expect.objectContaining({ id: "clone", status: "running" })]),
     });
   });

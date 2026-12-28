@@ -41,8 +41,8 @@ import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
-import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
-import { resolveAutomationModelRoute } from "./automationModelRoute";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { automationChatAction, resolveAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -733,19 +733,20 @@ async function runClaudeHeadless(args: {
   return { jsonText: direct, commandPreview };
 }
 
-function normalizeDraft(args: {
+async function normalizeDraft(args: {
   draft: AutomationRuleDraft;
   suites: TestSuiteDefinition[];
   projectRoot: string;
   laneService: ReturnType<typeof createLaneService>;
+  automationSource?: AutomationSourceLookup;
   /** Why this machine cannot run an `ade-action` step, or null. */
   adeActionStepProblem?: ((domain: string, action: string) => string | null) | null;
-}): {
+}): Promise<{
   normalized: AutomationRuleDraftNormalized | null;
   issues: AutomationDraftIssue[];
   ambiguities: AutomationDraftAmbiguity[];
   resolutions: AutomationDraftResolution[];
-} {
+}> {
   const issues: AutomationDraftIssue[] = [];
   const ambiguities: AutomationDraftAmbiguity[] = [];
   const resolutions: AutomationDraftResolution[] = [];
@@ -1153,22 +1154,26 @@ function normalizeDraft(args: {
   // Reject before saving, including agent steps that inherit the rule's model.
   // A bound session keeps its own login. The executing computer checks again
   // at turn start because its credentials can differ or change after save.
-  const checkModel = (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null) => {
-    if (!config?.modelId) return;
+  const checkModel = async (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null, provider?: string, instanceId?: string, cliProvider?: string) => {
+    if (!config || (!config.modelId && !provider)) return;
     try {
-      const route = resolveAutomationModelRoute(config);
-      const targetProvider = route
+      const route = resolveAutomationModelRoute(config, cliProvider);
+      const targetProvider = cliProvider || (route
         ? resolveProviderGroupForModel(route.descriptor)
         : usesClaudeCode(config.modelId)
           ? "claude"
           : usesCodex(config.modelId)
             ? "codex"
-            : null;
+            : provider);
       if (targetProvider !== "claude" && targetProvider !== "codex") return;
-      const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
-      const message = unattendedSubscriptionRefusal(
+      const targetLane = laneId || execution.targetLaneId;
+      // Trigger values are available only at dispatch.
+      const root = targetLane && /\{\{[\s\S]*?\}\}/.test(targetLane)
+        ? args.projectRoot
+        : resolveAutomationCwdBase(args.projectRoot, args.laneService, targetLane);
+      const message = await unattendedSubscriptionTurnRefusal(
         targetProvider,
-        harnessPreflightEnv(targetProvider, route?.env),
+        harnessPreflightEnv(targetProvider, route?.env, instanceId),
         root,
         { codexConfigToml: route?.codexConfigToml },
       );
@@ -1178,15 +1183,19 @@ function normalizeDraft(args: {
     }
   };
   if (execution.kind === "agent-session") {
-    if (!execution.session?.chatSessionId) checkModel(args.draft.modelConfig, "modelConfig.modelId");
+    if (!execution.session?.chatSessionId) await checkModel(args.draft.modelConfig, "modelConfig.modelId");
   } else {
-    normalizedActions.forEach((action, index) => {
+    for (const [index, action] of normalizedActions.entries()) {
       if (action.type === "agent-session") {
-        checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
-      } else if (action.type === "handoff" && action.targetModelId && (action.handoffMode !== "fork" || action.promptTemplate)) {
-        checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
+        await checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
+      } else if (action.type === "ade-action" && action.adeAction) {
+        const { domain, action: name, args: payload } = action.adeAction;
+        const chat = automationChatAction(domain, name, payload, args.automationSource);
+        if (chat && !chat.cloud && !chat.fork) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId, chat.cliProvider);
+      } else if (action.type === "handoff" && action.targetModelId && action.handoffMode !== "fork") {
+        await checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
       }
-    });
+    }
   }
 
   const cloudProblem = automationCloudProblem(execution as AutomationRule["execution"]);
@@ -1376,6 +1385,7 @@ export function createAutomationPlannerService({
     syncFromConfig: () => void;
     assertWebhookGatewayReadyForRule?: (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">) => void;
     noteRunOnChanged?: () => void;
+    automationSource?: AutomationSourceLookup;
     adeActionStepProblem?: (domain: string, action: string) => string | null;
   };
 }) {
@@ -1548,7 +1558,11 @@ export function createAutomationPlannerService({
         ? { kind: "built-in", builtIn: { actions: [] } }
         : { kind: "agent-session", session: {} };
 
-      const normalizedRes = normalizeDraft({ draft, suites, projectRoot, laneService, adeActionStepProblem: automationService.adeActionStepProblem ?? null });
+      const normalizedRes = await normalizeDraft({
+        draft, suites, projectRoot, laneService,
+        automationSource: automationService.automationSource,
+        adeActionStepProblem: automationService.adeActionStepProblem ?? null,
+      });
       const confidence = clampNumber(1 - normalizedRes.ambiguities.length * 0.18 - normalizedRes.issues.filter((i) => i.level === "warning").length * 0.08, 0, 1);
 
       return {
@@ -1562,13 +1576,14 @@ export function createAutomationPlannerService({
       };
     },
 
-    validateDraft(req: AutomationValidateDraftRequest): AutomationValidateDraftResult {
+    async validateDraft(req: AutomationValidateDraftRequest): Promise<AutomationValidateDraftResult> {
       const suites = readSuites();
-      const { normalized, issues } = normalizeDraft({
+      const { normalized, issues } = await normalizeDraft({
         draft: req?.draft,
         suites,
         projectRoot,
         laneService,
+        automationSource: automationService.automationSource,
         adeActionStepProblem: automationService.adeActionStepProblem ?? null,
       });
       const required = normalized ? requiredConfirmationsForDraft(normalized) : [];
@@ -1589,7 +1604,7 @@ export function createAutomationPlannerService({
       };
     },
 
-    saveDraft(req: AutomationSaveDraftRequest): AutomationSaveDraftResult {
+    async saveDraft(req: AutomationSaveDraftRequest): Promise<AutomationSaveDraftResult> {
       const draftHome = req?.draft?.home;
       const draftId = safeTrim(req?.draft?.id);
       const savedRule = draftId
@@ -1601,7 +1616,7 @@ export function createAutomationPlannerService({
       ) {
         throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
       }
-      const validation = this.validateDraft({ draft: req?.draft, confirmations: req?.confirmations });
+      const validation = await this.validateDraft({ draft: req?.draft, confirmations: req?.confirmations });
       if (!validation.ok || !validation.normalized) {
         const first = validation.issues.find((i) => i.level === "error");
         // The draft and its confirmations are the caller's (a person's form or an
@@ -1694,9 +1709,9 @@ export function createAutomationPlannerService({
       };
     },
 
-    simulate(req: AutomationSimulateRequest): AutomationSimulateResult {
+    async simulate(req: AutomationSimulateRequest): Promise<AutomationSimulateResult> {
       const suites = readSuites();
-      const { normalized, issues } = normalizeDraft({ draft: req?.draft, suites, projectRoot, laneService });
+      const { normalized, issues } = await normalizeDraft({ draft: req?.draft, suites, projectRoot, laneService, automationSource: automationService.automationSource });
       if (!normalized) {
         return { normalized: null, actions: [], notes: [], issues };
       }

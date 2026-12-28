@@ -143,6 +143,10 @@ const mocks = vi.hoisted(() => {
       return stream;
     }),
     promises: {
+      readFile: async (file: string) => {
+        if (fileContents.has(file)) return fileContents.get(file)!;
+        throw Object.assign(new Error("No such file"), { code: "ENOENT" });
+      },
       stat: vi.fn(async (filePath: string) => {
         if (!fileContents.has(filePath) && !fileStats.has(filePath)) {
           const error = new Error(`ENOENT: no such file or directory, stat '${filePath}'`) as NodeJS.ErrnoException;
@@ -213,7 +217,8 @@ const mocks = vi.hoisted(() => {
       fileContents.delete(p);
       existsSyncResults.set(p, false);
     }),
-    writeFileSync: vi.fn((p: string, data: unknown) => {
+    writeFileSync: vi.fn((target: string | number, data: unknown) => {
+      const p = typeof target === "number" ? openFiles.get(target)! : target;
       fileContents.set(p, String(data));
       existsSyncResults.set(p, true);
     }),
@@ -550,6 +555,10 @@ function createHarness(overrides: {
         s.ptyId = null;
       }
     }),
+    markCliLaunchStarted: (sessionId: string, ptyId: string, startedAt: string) => {
+      const row = sessionStore.get(sessionId);
+      if (row?.ptyId === ptyId) row.startedAt = startedAt;
+    },
     reattach: vi.fn((args: any) => {
       const session = sessionStore.get(args.sessionId);
       if (!session) return null;
@@ -1146,22 +1155,31 @@ describe("ptyService", () => {
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
-    it.each(["claude", "codex"] as const)("keeps a private %s login out of agent work and ad proofs", async (provider) => {
-      const { service, mockPty, sessionService } = createHarness();
-      const activity = vi.fn();
-      service.onCliTurnActivity(activity);
-      const { sessionId, ptyId } = await service.create({
+    it.each(["claude", "codex"] as const)("blocks automation %s subscriptions on direct and nested launches and tracked prompts", async provider => {
+      const { service, sessionService } = createHarness();
+      const origin = { automationId: "rule", automationRunId: "run", surface: "automation" as const };
+      const args = { laneId: "lane-1", title: "Claude", cols: 80, rows: 24, toolType: provider };
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
+      vi.stubEnv("OPENAI_API_KEY", "");
+      vi.stubEnv("OPENAI_BASE_URL", "");
+      const notice = provider === "claude" ? /Claude subscription/ : /Codex subscription/;
+      try {
+        await expect(service.create({ ...args, ...origin })).rejects.toThrow(notice);
+        await expect(service.create({ ...args, ...origin, toolType: "shell", startupCommand: provider + " -p task" }))
+          .rejects.toThrow(notice);
+        await expect(service.create({ ...args, runtimeCliLaunch: { ...origin, provider, permissionMode: "edit" } })).rejects.toThrow(notice);
+        sessionService.create({ ...args, sessionId: "existing", tracked: true });
+        await expect(service.sendToSession({ ...origin, sessionId: "existing", text: "continue" })).rejects.toThrow(notice);
+        expect(service.listBusyFacts()).toEqual([]);
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it.each(["claude", "codex"] as const)("rejects private %s logins on the Work terminal path", async (provider) => {
+      const { service } = createHarness();
+      await expect(service.create({
         laneId: "lane-1", title: "Sign in", cols: 80, rows: 24, toolType: provider,
-        command: provider, args: provider === "claude" ? ["auth", "login"] : ["login"],
-      }, { authOnly: true });
-      service.write({ ptyId, data: "code\r", inputOrigin: { clientId: "desktop" } });
-      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07ctrl+c to stop");
-      expect(service.reportCliTurnHookEvent({ sessionId, provider, payload: { hook_event_name: "UserPromptSubmit" } })).toBe(false);
-      expect(sessionService.get(sessionId)).toMatchObject({ tracked: false, transcriptPath: "" });
-      expect(service.listBusyFacts()).toMatchObject([{ authOnly: true, foregroundArgs: null }]);
-      expect(service.getTrackedCliTurn(sessionId)).toBeNull();
-      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
-      expect(activity).not.toHaveBeenCalled();
+      }, { authOnly: true })).rejects.toThrow("cannot be attached to Work");
+      expect(service.listBusyFacts()).toEqual([]);
     });
 
     it.each(["person", "agent"] as const)("attributes an argv prompt only on a confirmed %s launch", async (actor) => {
@@ -4100,11 +4118,13 @@ describe("ptyService", () => {
         expect(row().signInNeeded).toMatchObject({ provider: "droid", reason: "no-login", holdsFirstMessage: true });
         expect(row().attentionRequestedAt).toBeTruthy();
 
+        const launchTime = new Date().toISOString();
         const [first, second] = await Promise.all([
           service.releaseSignInHold({ sessionId: created.sessionId, action: "signed-in" }),
           service.releaseSignInHold({ sessionId: created.sessionId, action: "signed-in" }),
         ]);
         expect([first.released, second.released].sort()).toEqual([false, true]);
+        expect(row().startedAt).toBe(launchTime);
         await vi.advanceTimersByTimeAsync(1_000);
         const launchLines = writes().filter((data) => /droid/.test(data) && data.endsWith("\r"));
         expect(launchLines).toHaveLength(1);
@@ -8038,7 +8058,6 @@ describe("ptyService", () => {
       ["sent Stop while a background agent it started still runs", true, true],
       ["sent Stop with no background agent", false, false],
     ])("a planned stop records a Claude CLI that %s as mid-turn: %s", async (_label, startAgent, midTurn) => {
-      mocks.writeFileSync.mockClear();
       const { service, token } = await hookedCli("cli-planned");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "cli-planned", provider: "claude", payload, token });
@@ -8048,10 +8067,9 @@ describe("ptyService", () => {
       hook({ hook_event_name: "Stop" });
       service.disposeAll({ reopenAfterRestart: true });
 
-      const written = [...mocks.writeFileSync.mock.calls].reverse()
-        .find((args: unknown[]) => String(args[0]).includes("reopen-cli-after-restart"));
-      expect(written, "the planned stop writes the reopen list").toBeDefined();
-      expect(JSON.parse(String(written![1])).sessions).toEqual([{ sessionId: "cli-planned", midTurn }]);
+      const published = mocks.renameSync.mock.calls.find(([, to]) => String(to).includes("reopen-cli-after-restart"));
+      expect(published, "the planned stop publishes the reopen list").toBeDefined();
+      expect(JSON.parse(mocks.fileContents.get(published![0])!).sessions).toEqual([{ sessionId: "cli-planned", midTurn }]);
     });
   });
 

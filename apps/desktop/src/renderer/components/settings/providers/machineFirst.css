@@ -1,0 +1,148 @@
+/* The machine owns everything under the strip, including the account picker. */
+.ade-pv-machine,
+.ade-pv-machine .ade-pv-detail,
+.ade-pv-machine .ade-pv-details-stack,
+.ade-pv-machine .ade-pv-provider-col { gap: 12px; }
+.ade-pv-machine-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 96px;
+  padding: 0 24px 0 10px;
+}
+.ade-pv-machine-hero .ade-pv-mark3d { height: 88px; width: 88px; scale: .68; }
+.ade-pv-machine-hero > div:nth-child(2) { min-width: 0; display: grid; gap: 2px; }
+.ade-pv-machine-hero strong { font-size: 22px; letter-spacing: -.03em; font-weight: 600; }
+.ade-pv-machine-hero span[data-ph-mask] { font-size: 13px; font-weight: 500; }
+.ade-pv-machine-hero img { margin-left: auto; max-height: 84px; width: auto; }
+.ade-pv-computers {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--kit-card-edge);
+  background: var(--kit-card-bg);
+}
+.ade-pv-computers button {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 11px;
+  padding: 6px 14px;
+  min-width: 0;
+  min-height: 48px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+}
+.ade-pv-computers button:hover,
+button.ade-pv-lane-row:hover,
+.ade-pv-context-heading:hover { background: color-mix(in srgb, var(--color-fg) 5%, transparent); }
+.ade-pv-computers button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--provider-brand) 13%, transparent);
+  border-color: color-mix(in srgb, var(--provider-brand) 42%, transparent);
+}
+.ade-pv-machine :is(button, input, select, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--provider-accent);
+  outline-offset: -2px;
+}
+.ade-pv-machine :is(.ade-pv-computer-copy, .ade-pv-lane-id, .ade-pv-lane-auth) { min-width: 0; }
+.ade-pv-computer-copy { display: grid; gap: 1px; }
+.ade-pv-machine-hero span[data-ph-mask],
+.ade-pv-login-email,
+.ade-pv-computers strong,
+.ade-pv-lane-id strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ade-pv-lane-auth { max-width: 60%; overflow-wrap: anywhere; }
+.ade-pv-computers strong, .ade-pv-lane-id strong { font-size: 13px; font-weight: 550; color: var(--color-fg); }
+.ade-pv-computer-copy small, .ade-pv-login-email { font-size: 11.5px; color: var(--kit-text-2); }
+.ade-pv-computer-rule { width: 1px; height: 28px; margin: 0 6px; background: var(--kit-card-edge); }
+.ade-pv-computers .ade-pv-cloud-choice { flex: 0 0 auto; gap: 8px; }
+.ade-pv-cloud-choice span {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 6px;
+  padding: 2px 6px;
+  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  color: var(--kit-text-2);
+}
+.ade-pv-computers .ade-pv-computer-picker { display: none; }
+.ade-pv-computer-picker > svg { flex: none; }
+.ade-pv-computer-picker > svg:last-child { margin-left: auto; }
+.ade-pv-computers[data-many] .ade-pv-computer-picker { display: flex; }
+
+.ade-pv-machine .usage-account-head:not(:has(.usage-account-id, .usage-account-marks > *)) { display: none; }
+.ade-pv-machine .ade-pv-details-accounts {
+  min-height: 30px;
+  border: none;
+  background: none;
+  padding: 0;
+}
+.ade-pv-machine .ade-pv-provider-body {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 12px;
+}
+.ade-pv-machine .ade-modern-rows { border: 0; background: none; border-radius: 0; }
+.ade-pv-machine .ade-ap-rowcard { padding: 9px 0; gap: 8px; }
+.ade-pv-machine .ade-ap-rowcard:first-child { padding-top: 0; }
+.ade-pv-machine .ade-ap-rowcard:last-child { padding-bottom: 0; }
+.ade-pv-compaction .ade-ap-rowtitle { display: flex; align-items: center; gap: 4px; }
+.ade-pv-compaction select { width: 134px; text-overflow: ellipsis; }
+.ade-pv-machine .ade-pv-reports > button {
+  width: auto !important;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+}
+.ade-pv-machine .ade-pv-models { flex: 1 0 auto; }
+.ade-pv-machine .ade-pv-models .kit-card-body { display: flex; flex-direction: column; flex: 1; }
+.ade-pv-machine .ade-pv-models [role="group"] { max-height: 170px !important; }
+.ade-pv-machine .ade-pv-provider-col:last-child > :last-child { flex-grow: 1; }
+.ade-pv-machine .ade-pv-context-heading { width: 100%; text-align: left; }
+.ade-pv-context-heading span { margin-left: auto; font-size: 12px; color: var(--kit-text-2); font-weight: 400; }
+.ade-pv-context-heading[aria-expanded="true"] svg:last-child, .ade-pv-lane-row[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.ade-pv-context-reveal { display: grid; grid-template-rows: 1fr; }
+.ade-pv-context-reveal[aria-hidden="true"] { grid-template-rows: 0fr; }
+.ade-pv-context-reveal > div { min-height: 0; overflow: hidden; }
+.ade-pv-context-reveal > div > button { margin: 0 14px 12px; }
+@media (prefers-reduced-motion: no-preference) {
+  .ade-pv-context-reveal { transition: grid-template-rows 200ms ease; }
+  .ade-pv-context-heading svg:last-child { transition: transform 180ms ease; }
+}
+
+.ade-pv-machine-note { padding: 18px; gap: 6px; align-items: start; font-size: 13px; color: var(--kit-text-2); }
+.ade-pv-machine-note strong { color: var(--color-fg); }
+.ade-pv-cloud-lanes { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.ade-pv-cloud-lanes p { margin: 4px 2px 6px; font-size: 13px; color: var(--kit-text-2); }
+.ade-pv-cloud-lanes .ade-pv-lane-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  width: 100%;
+  padding: 12px 16px;
+  gap: 12px;
+  color: var(--kit-text-2);
+  font-size: 12px;
+  text-align: left;
+}
+.ade-pv-lane-id { display: flex; gap: 10px; align-items: center; flex: 1; }
+.ade-pv-lane-id i { width: 8px; height: 8px; margin: 0 2.5px; border-radius: 50%; background: var(--kit-text-3); flex: none; }
+.ade-pv-lane-id i[data-awake] { background: var(--kit-ok); }
+.ade-pv-lane-id .kit-tag { flex: none; }
+.ade-pv-awake > .kit-card { border-width: 1px 0 0; border-radius: 0; background: none; }
+.ade-pv-lane-row[aria-expanded="true"] { background: var(--color-accent-muted); }
+
+@container providerpage (max-width: 780px) {
+  .ade-pv-computers .ade-pv-computer { display: none; }
+  .ade-pv-computers .ade-pv-computer-picker { display: flex; }
+  .ade-pv-machine .ade-pv-provider-body { grid-template-columns: minmax(0, 1fr); }
+}
+@container providerpage (max-width: 520px) {
+  .ade-pv-machine-hero img, .ade-pv-cloud-choice strong { display: none; }
+  .ade-pv-computers button { padding: 6px; gap: 6px; }
+  .ade-pv-machine .ade-pv-details-pickacct { max-width: 100%; flex-wrap: wrap; }
+  .ade-pv-cloud-lanes .ade-pv-lane-row { flex-wrap: wrap; gap: 6px; }
+  .ade-pv-lane-auth { order: 2; width: 100%; max-width: none; padding-left: 23px; }
+}

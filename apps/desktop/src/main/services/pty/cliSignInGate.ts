@@ -4,8 +4,8 @@
  *
  * 1. Before the CLI starts, `readCliLaunchSignIn` reads the saved sign-in on
  *    the lane's machine with the launch's own environment (its account's
- *    config home, the Copilot token the spawn adds). Disk and
- *    environment only: no CLI starts, it takes milliseconds. "signed-out"
+ *    config home, the Copilot token the spawn adds). Checks local files,
+ *    credential stores and the environment. "signed-out"
  *    holds the launch behind the sign-in card; "unknown" never does (a key
  *    helper, a keyring, a provider whose login the disk cannot show).
  * 2. When the disk said yes and the CLI still shows its signed-out screen
@@ -44,8 +44,8 @@ async function nonEmptyFile(target: string): Promise<boolean> {
 }
 
 /**
- * Whether `provider`'s CLI has a sign-in it can start on, read from disk and
- * `env` only. `env` is the launch's: its config-home overrides decide which
+ * Whether `provider`'s CLI has a sign-in it can start on, read locally.
+ * `env` is the launch's: its config-home overrides decide which
  * files count. Never throws; a read that fails is "unknown".
  *
  * Cursor keeps its login in the OS secret store or a DPAPI-sealed file, which
@@ -64,13 +64,14 @@ export async function readCliLaunchSignIn(
     switch (provider) {
       case "claude": {
         const status = await import("../ai/providerConnectionStatus");
-        if (envSet(env, ...status.CLAUDE_AUTH_ENV_KEYS)) return "signed-in";
+        if (status.claudeAuthEnvPresent(env)) return "signed-in";
         // A routed Claude Code (ADE's proxy, a gateway) brings its own sign-in.
         if (envSet(env, "ANTHROPIC_BASE_URL")) return "unknown";
         // A key only a helper command can make: whether it works is not on disk.
         if (await status.claudeApiKeyHelperConfigured(env, options.projectRoot ?? null)) return "unknown";
         const sources = await import("../ai/providerCredentialSources");
-        const configHome = env.CLAUDE_CONFIG_DIR?.trim() || undefined;
+        const { baseClaudeLoginHome } = await import("../shared/providerConfigHomes");
+        const configHome = baseClaudeLoginHome(env);
         const creds = await sources.readClaudeFileLogin(configHome);
         if (creds) return "signed-in";
         if (process.platform === "darwin") {
@@ -85,7 +86,9 @@ export async function readCliLaunchSignIn(
         // Codex can be set up to read a key from the environment instead.
         if (envSet(env, "OPENAI_API_KEY", "CODEX_API_KEY")) return "unknown";
         const status = await import("../ai/providerConnectionStatus");
-        return (await status.savedSignInPresent("codex", env)) ? "signed-in" : "signed-out";
+        const login = await status.probeSavedCodexLogin(env);
+        if (login === "unreadable") return "unknown";
+        return login === "present" ? "signed-in" : "signed-out";
       }
       case "droid": {
         if (envSet(env, "FACTORY_API_KEY")) return "signed-in";

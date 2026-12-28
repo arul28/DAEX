@@ -45,6 +45,8 @@ export type SettingsMachineScope = {
   pin: OpenProjectBinding | null;
   /** The physical computer ADE runs on, the only one plain IPC reaches. */
   isThisMachine: boolean;
+  /** A Cloud lane uses terminal sign-in even when this desktop runs on the lane. */
+  isCloudComputer?: boolean;
   /** The machine the project tab is bound to. */
   isActiveBinding: boolean;
   online: boolean;

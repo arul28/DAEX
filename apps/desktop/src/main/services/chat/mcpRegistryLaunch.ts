@@ -13,6 +13,7 @@ import { BRAND } from "../../../shared/brand";
 import {
   isValidMcpRegistryName,
   mcpOAuthTokenRenewable,
+  mcpOAuthTokenState,
   mcpOAuthVaultKey,
   mcpOwnAuthHeaderHeld,
   mcpRegistryState,
@@ -333,9 +334,34 @@ export type McpRegistryLaunch = {
    * here): a refusal there is a wrong key, not a sign-in DAEX can do.
    */
   ownKeyed: string[];
+  /**
+   * False when the registry cache could not be read (a transient settings
+   * blip): a chat then must not mistake an omitted server for a removed one
+   * or a previously-blocked native server for a newly-enabled one.
+   */
+  registryReadable: boolean;
 };
 
-const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [] };
+const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [], registryReadable: false };
+
+/**
+ * The stable identity of the OAuth sign-in `mcpRegistryToCallerServers` injects
+ * as an `Authorization` header, or undefined when ADE injected none (a command
+ * server, an absent or expired token, or a hand-set Authorization header that
+ * wins over the browser sign-in). A token renewal keeps this identity; a new
+ * sign-in changes it.
+ */
+function oauthInjectedSignInKey(
+  server: McpRegistryServer,
+  readSecret: (vaultKey: string) => string | null,
+  now: number,
+): string | undefined {
+  if (server.transport === "stdio" || !server.url) return undefined;
+  if (server.headerNames.some((name) => name.trim().toLowerCase() === "authorization")) return undefined;
+  const token = parseMcpOAuthToken(readSecret(mcpOAuthVaultKey(server)));
+  if (!token || mcpOAuthTokenState(token, server, now) !== "valid") return undefined;
+  return token.signedInAt ?? token.clientId;
+}
 
 export function resolveMcpRegistryForLaunch(args: {
   adeHome: string;
@@ -362,14 +388,16 @@ export function resolveMcpRegistryForLaunch(args: {
     isPersonalChat: launchScope.isPersonalChat,
     adeHome: args.adeHome,
   };
+  const registryReadable = Boolean(cached && off);
   if (!cached?.servers.length || !off) {
-    if (!includeDaexApps) return NONE;
+    if (!includeDaexApps) return { ...NONE, registryReadable };
     return {
       servers: { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) },
       missing: [],
       unsupported: [],
       withheld: [],
       ownKeyed: [],
+      registryReadable,
     };
   }
   const { servers: all } = cached;
@@ -377,7 +405,8 @@ export function resolveMcpRegistryForLaunch(args: {
   const active = all.filter((server) => mcpRegistryState(server, off, launchScope) === "on");
   const unsupported = active.filter((server) => blockedTransports.includes(server.transport)).map((server) => server.name);
   const deliverable = active.filter((server) => !blockedTransports.includes(server.transport));
-  const resolved = mcpRegistryToCallerServers(deliverable, off, args.readSecret, Date.now(), launchScope);
+  const now = Date.now();
+  const resolved = mcpRegistryToCallerServers(deliverable, off, args.readSecret, now, launchScope);
   const servers: CallerMcpServers | null = includeDaexApps
     ? { ...(resolved.servers ?? {}), [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) }
     : resolved.servers;
@@ -385,10 +414,15 @@ export function resolveMcpRegistryForLaunch(args: {
   const bindings = new Map<string, McpLaunchBinding>();
   for (const server of deliverable) {
     if (resolved.servers && Object.hasOwn(resolved.servers, server.name)) {
-      bindings.set(server.name, { accountUserId, connectionId: server.connectionId });
+      const signInKey = oauthInjectedSignInKey(server, args.readSecret, now);
+      bindings.set(server.name, {
+        accountUserId,
+        connectionId: server.connectionId,
+        ...(signInKey !== undefined ? { signInKey } : {}),
+      });
     }
   }
-  return { servers, bindings, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed };
+  return { servers, bindings, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed, registryReadable };
 }
 
 /**

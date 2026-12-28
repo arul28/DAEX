@@ -68,6 +68,10 @@ extension HubInlineComposer {
     let opener = workChatOutgoingText(rawOpener, attachmentCount: files.count)
     guard canStart, !opener.isEmpty, !modelId.isEmpty else { return false }
     errorIsGitHubHold = false
+    guard !cloudClaude || sessionMode == .cli else {
+      errorMessage = "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
+      return false
+    }
     let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -115,6 +119,7 @@ extension HubInlineComposer {
         copilotAutoTier: copilotAutoTier,
         modelOption: selectedModelOption,
         presetId: nil,
+        credentialId: cloudCredentialId,
         accountId: nil,
         issues: issues,
         rawText: rawText,
@@ -129,10 +134,10 @@ extension HubInlineComposer {
       return false
     }
     let cliProvider = request.cliProvider
-    // The picked machine is focused by now (`dispatch`): it and the picked
+    // The picked machine is workspace by now (`dispatch`): it and the picked
     // project hold for every step, Retry and cleanup.
     let target = cloudLane?.repo.map(WorkChatStartTarget.init(repo:))
-      ?? WorkChatStartTarget(machineKey: syncService.focusedMachineKey, projectId: project.id, projectRootPath: project.rootPath)
+      ?? WorkChatStartTarget(machineKey: syncService.workspaceMachineKey, projectId: project.id, projectRootPath: project.rootPath)
     WorkComposerPreferences.save(composerSelection)
     busy = true
     errorMessage = nil
@@ -148,6 +153,7 @@ extension HubInlineComposer {
       modelId: modelId,
       reasoningEffort: reasoningEffort,
       codexFastMode: codexFastMode,
+      credentialId: request.credentialId,
       piMetadata: request.piMetadata,
       wire: request.wire,
       projectId: project.id,
@@ -282,7 +288,7 @@ extension HubInlineComposer {
     }
   }
 
-  /// A start on the focused machine while its link is down: the calls go in
+  /// A start on the workspace owner while its link is down: the calls go in
   /// one go, and the sync queue keeps what it can't send yet. Another
   /// machine keeps no queue for this phone, so a start there is refused.
   @MainActor
@@ -514,9 +520,8 @@ extension HubInlineComposer {
       prompt: workLaunchChatOpener(opener, issues: sessionMode == .cli ? issues : issues.filter { $0.contextAttachment == nil }),
       provider: entry.provider,
       modelId: modelId,
-      cli: sessionMode == .cli || (entry.provider == "claude"
-        && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
-        && entry.models.first(where: { $0.id == modelId })?.credentialId == nil),
+      cli: sessionMode == .cli,
+      credentialId: cloudCredentialId,
       effort: reasoningEffort,
       fast: codexFastMode && entry.models.contains { $0.id == modelId && $0.fast },
       runtimeMode: runtimeMode,

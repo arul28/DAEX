@@ -8,7 +8,7 @@ import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } 
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { isUnsupportedAdeActionError } from "../../../../shared/codedError";
 import { isProviderLoginLive, type OpenProjectBinding } from "../../../../shared/types";
-import type { ProviderInstance, ProviderInstanceProvider, ProviderLoginStatus } from "../../../../shared/types/providerInstances";
+import { providerInstanceHasAccount, type ProviderInstance, type ProviderInstanceProvider, type ProviderLoginStatus } from "../../../../shared/types/providerInstances";
 import { ClaudeTerminalSignInSheet } from "./ClaudeTerminalSignInSheet";
 import { accountIdentityLine } from "./accounts/accountPresentation";
 import { pinnedProviderInstances } from "./accounts/useProviderInstances";
@@ -64,11 +64,16 @@ function AccountSignInSheet({
   isThisMachine,
   machineName,
 }: AccountSignInSheetProps) {
-  const resuming = Boolean(existingInstance);
+  // A never-used Claude config home can be reused by Add account, but the
+  // person still gets the local choice between a browser login and an API key.
+  const resuming = Boolean(existingInstance && (provider !== "claude" || providerInstanceHasAccount(existingInstance)));
   const [terminalId, setTerminalId] = useState<string | null>(null);
   /** One of several computers: the person already said where, so nothing is asked first. */
-  const queued = useContext(SignInQueueContext) != null;
-  const [phase, setPhase] = useState<AccountPhase>(resuming || queued ? "signing" : "form");
+  const queue = useContext(SignInQueueContext);
+  const queued = queue != null;
+  const { isCloudComputer } = useSettingsMachineScope();
+  const terminal = provider === "claude" && (isCloudComputer || !isThisMachine || isWebClientMode());
+  const [phase, setPhase] = useState<AccountPhase>(resuming || queued || terminal ? "signing" : "form");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [login, setLogin] = useState<ProviderLoginStatus | null>(null);
@@ -83,6 +88,11 @@ function AccountSignInSheet({
   /** Orders overlapping starts: only the newest one may apply its reply. */
   const startSeqRef = useRef(0);
   const changedRef = useRef(false);
+  const apiKeySaved = () => {
+    changedRef.current = true;
+    // Continue on the next computer without claiming a subscription sign-in.
+    queue?.skip();
+  };
   const signedInRef = useRef(false);
   const closedRef = useRef(false);
   const aliveRef = useRef(true);
@@ -166,7 +176,7 @@ function AccountSignInSheet({
     // On another machine, or in the hosted web client, the browser is not on
     // the account's computer, so a sign-in that returns to its localhost fails.
     const browserOnHost = isThisMachine && !isWebClientMode();
-    if (provider === "claude" && !browserOnHost) {
+    if (terminal) {
       if (aliveRef.current && startSeqRef.current === seq) setTerminalId(id);
       return;
     }
@@ -177,7 +187,7 @@ function AccountSignInSheet({
       return;
     }
     applyLogin(next);
-  }, [api, applyLogin, isThisMachine, notOn, provider, resuming, useOn]);
+  }, [api, applyLogin, isThisMachine, notOn, provider, resuming, terminal, useOn]);
 
   /** Start (or restart) a sign-in for an account that exists; a failure ends the sheet's attempt. */
   const runLogin = useCallback((id: string) => {
@@ -253,11 +263,11 @@ function AccountSignInSheet({
   // Reopening sign-in for an account that already exists, or one of several computers.
   const startedRef = useRef(false);
   useEffect(() => {
-    if ((!resuming && !queued) || startedRef.current) return;
+    if ((!resuming && !queued && !terminal) || startedRef.current) return;
     startedRef.current = true;
     if (instanceIdRef.current) runLogin(instanceIdRef.current);
     else void startCreate();
-  }, [queued, resuming, runLogin, startCreate]);
+  }, [queued, resuming, runLogin, startCreate, terminal]);
 
   const tryAgain = useCallback(() => {
     const id = instanceIdRef.current;
@@ -382,7 +392,11 @@ function AccountSignInSheet({
 
   if (terminalId) return (
     <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={terminalId}
-      expectedEmail={expectedAccount} onClose={ok => onClose(changedRef.current || ok, ok)} />
+      expectedEmail={expectedAccount} onClose={(ok, savedKey) => {
+        if (savedKey) apiKeySaved();
+        if (ok) changedRef.current = true;
+        onClose(changedRef.current, ok);
+      }} />
   );
   return (
     <SignInSheetFrame
@@ -391,10 +405,11 @@ function AccountSignInSheet({
       title={title}
       machine={{ pin, isThisMachine, machineName }}
       view={view}
+      onApiKeySaved={apiKeySaved}
       onClose={close}
       onTryAgain={tryAgain}
       onKeep={close}
-      continueAction={{ label: busy ? "Starting…" : "Continue to sign-in", onClick: () => void startCreate(), disabled: busy }}
+      continueAction={{ label: busy ? "Starting…" : "Continue to sign-in", onClick: () => existingInstance ? runLogin(existingInstance.id) : void startCreate(), disabled: busy }}
       closeLabel="Close add account"
     />
   );

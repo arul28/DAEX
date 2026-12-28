@@ -113,7 +113,8 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
     // serialized wake path resume it with the prepared prompt, once.
     const row = sessionService.get(sessionId);
     if (!row || (!resumeIfEnded && processEnded(sessionId))) return { outcome: "ended" };
-    const holdUntilFree = args.holdUntilFree === true;
+    // A durable human-input queue cannot recheck the automation's route.
+    const holdUntilFree = args.holdUntilFree === true && !args.automationId;
     // Avoid copying the same attachment on each busy retry.
     if (args.attachments?.length && !holdUntilFree && (deps.agentCliTypingDeferred(sessionId) || await hasQueuedSends(sessionId))) {
       return { outcome: "deferred" };
@@ -124,7 +125,12 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
       ? { outcome: "delivered" }
       : { outcome: "delivered", typedAtOnce: true };
     const deliver = async (): Promise<AgentCliTypeResult | null> => {
-      const outcome = await deps.deliverWakeToSession({ sessionId, text: typedText, kind: "auto" }, { cliOrigin, onSignInHold });
+      const outcome = await deps.deliverWakeToSession({
+        sessionId, text: typedText, kind: "auto",
+        ...(args.automationId ? { metadata: { automationRun: {
+          automationId: args.automationId, runId: args.automationRunId, name: args.automationId,
+        } } } : {}),
+      }, { cliOrigin, onSignInHold });
       return outcome === "deferred" ? null : outcome === "held_for_sign_in" ? { outcome } : delivered;
     };
     const queue = async (): Promise<AgentCliTypeResult> => {

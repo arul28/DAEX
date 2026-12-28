@@ -12,15 +12,19 @@ import {
   resetCliCrashReopenCount,
   takeCliSessionsToReopen,
 } from "./cliReopenAfterRestart";
-import { resolveAdeLayout } from "../../../shared/adeLayout";
+import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getAdeActionDomainServices } from "../adeActions/registry";
+import { scopeAutomationAdeActionArgs } from "../automations/automationService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createSessionService } from "../sessions/sessionService";
 import { cliHookConversationSummary } from "./cliTurnSignals";
-import { createPtyService } from "./ptyService";
+import { readCliLaunchSignIn } from "./cliSignInGate";
+import { createPtyService, kimiWorkDirKey } from "./ptyService";
 
 // The CLIs' own copies and logins are this machine's; the launch line is not.
 vi.mock("./pinnedProviderCli", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./pinnedProviderCli")>()),
+  requirePinnedProviderCli: async (provider: string) => ({ provider, command: path.resolve(`/ade-test/${provider}`), leadingArgs: [], env: {} }),
   pinnedProviderCliState: (provider: string) => ({
     kind: "ready",
     cli: { provider, command: path.resolve(`/ade-test/${provider}`), leadingArgs: [], env: {} },
@@ -28,7 +32,7 @@ vi.mock("./pinnedProviderCli", async (importOriginal) => ({
 }));
 vi.mock("./cliSignInGate", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./cliSignInGate")>()),
-  readCliLaunchSignIn: async () => "unknown",
+  readCliLaunchSignIn: vi.fn(async () => "unknown"),
 }));
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -87,18 +91,23 @@ describe("CLI reopen after restart", () => {
       { sessionId: "chat-machine", midTurn: true, kind: "chat" },
     ]);
 
-    // The left entries cannot be written back (the temp file's name is
-    // taken by a folder): the list goes back whole, and this runtime takes
+    // The left entries cannot be written back. The list goes back whole, and this runtime takes
     // nothing from it, least of all the entry left for the other runtime.
     recordCliSessionsToReopen(root, [
       { sessionId: "chat-machine", midTurn: true, kind: "chat" },
       { sessionId: "cli-f", midTurn: false },
     ], () => stoppedAt);
-    const blockedWrite = path.join(resolveAdeLayout(root).cacheDir, `reopen-cli-after-restart.${process.pid}.json.${process.pid}.tmp`);
-    fs.mkdirSync(blockedWrite);
-    expect(takeCliSessionsToReopen(root, DAY_MS, aMinuteLater, undefined, (entry) => entry.sessionId === "chat-machine"))
-      .toEqual([]);
-    fs.rmdirSync(blockedWrite);
+    const open = fs.openSync;
+    const blockedWrite = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+      if (flags === "wx") throw new Error("Cannot create temp file");
+      return open(file, flags, mode);
+    });
+    try {
+      expect(takeCliSessionsToReopen(root, DAY_MS, aMinuteLater, undefined, (entry) => entry.sessionId === "chat-machine"))
+        .toEqual([]);
+    } finally {
+      blockedWrite.mockRestore();
+    }
     expect(takeCliSessionsToReopen(root, DAY_MS, aMinuteLater)).toEqual([
       { sessionId: "chat-machine", midTurn: true, kind: "chat" },
       { sessionId: "cli-f", midTurn: false },
@@ -186,11 +195,13 @@ afterEach(() => {
 // Losing this loses the person's conversation: after `/clear` (Codex: `/new`)
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
-describe("a Claude or Codex terminal after /clear", () => {
-  it.each(["claude", "codex"] as const)("reopens the %s conversation the person was last in", async (provider) => {
+describe("tracked CLI conversations", () => {
+  async function terminal(provider: "claude" | "codex" | "qwen" | "kimi", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
+    vi.stubEnv("KIMI_CODE_HOME", path.join(root, "kimi"));
+    vi.stubEnv("QWEN_RUNTIME_DIR", path.join(root, "qwen"));
     const db = await openFreshKvDb(path.join(root, "ade.db"), quietLogger as never);
     conversationCleanups.push(() => db.close());
     const now = new Date().toISOString();
@@ -212,24 +223,224 @@ describe("a Claude or Codex terminal after /clear", () => {
         return { dispose: () => { events.off(name, listener); } };
       };
       return {
-        pid: undefined, cols: 80, rows: 24, process: provider, handleFlowControl: false,
+        pid, cols: 80, rows: 24, process: provider, handleFlowControl: false,
         onData: on("data"), onExit: on("exit"),
-        write() {}, resize() {}, clear() {}, pause() {}, resume() {},
+        output: (data: string) => events.emit("data", data),
+        write: vi.fn((_data: string) => {}), resize() {}, clear() {}, pause() {}, resume() {},
         kill: () => { events.emit("exit", { exitCode: 0 }); },
       };
     });
-    const service = createPtyService({
+    const broadcastExit = vi.fn();
+    const makeService = () => createPtyService({
       projectRoot: root,
       transcriptsDir: path.join(root, "transcripts"),
       laneService: { get: () => lane, getLaneBaseAndBranch: () => lane, list: async () => [lane] } as never,
       sessionService,
       logger: quietLogger as never,
       broadcastData: () => {},
-      broadcastExit: () => {},
+      broadcastExit,
       runtimeSocketPath: path.join(root, "runtime.sock"),
       getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/ade-test/ade") }),
       loadPty: () => ({ spawn }) as never,
     });
+    const latestPty = (): ReturnType<typeof spawn> => spawn.mock.results.at(-1)!.value;
+    return { root, sessionService, makeService, spawn, broadcastExit, latestPty };
+  }
+
+  it.each(["codex", "qwen", "kimi"] as const)("restores a held %s launch and its first prompt", async (provider) => {
+    const { root, sessionService, makeService, latestPty } = await terminal(provider);
+    const service = makeService();
+    vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out").mockResolvedValueOnce("signed-out");
+    const { sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider,
+      runtimeCliLaunch: { provider, permissionMode: "default", initialPrompt: "Review the diff" },
+    });
+    expect(sessionService.get(sessionId)).toMatchObject({ attentionSource: "sign_in" });
+    const target = sessionService.get(sessionId)?.resumeMetadata?.targetId;
+    service.disposeAll({ reopenAfterRestart: true });
+    const [plan] = takeCliSessionsToReopen(root, DAY_MS);
+    expect(plan).toEqual({ sessionId, midTurn: false, signInHold: { prompt: "Review the diff" } });
+    expect(takeCliSessionsToReopen(root, DAY_MS)).toEqual([]);
+    const next = makeService();
+    try {
+      await next.resumeSession({ sessionId }, { reopenAfterRestart: true, signInHold: plan!.signInHold });
+      expect(next.getSignInNeed(sessionId)).toMatchObject({ holdsFirstMessage: true });
+      expect(sessionService.get(sessionId)?.attentionSource).toBe("sign_in");
+      const shell = latestPty();
+      expect(shell.write).not.toHaveBeenCalled();
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(12 * 60_000);
+      const launched = Date.now();
+      expect((await next.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(true);
+      expect(sessionService.get(sessionId)?.attentionRequestedAt).toBeNull();
+      expect((await next.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
+      if (provider === "qwen") {
+        expect(target).toBeTruthy();
+        const line = shell.write.mock.calls[0]![0];
+        expect(line).toContain("--session-id");
+        expect(line).toContain(target);
+        expect(line).not.toContain("--resume");
+        shell.output("Type your message or @path/to/file");
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(shell.write.mock.calls.filter(([data]) => data.includes("Review the diff"))).toHaveLength(1);
+      } else if (provider === "kimi") {
+        const id = "session_11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        const dir = path.join(root, "kimi", "sessions", kimiWorkDirKey(root), id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ workDir: root, createdAt: launched }));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(sessionService.get(sessionId)?.resumeMetadata?.targetId).toBe(id);
+        expect(Date.parse(sessionService.get(sessionId)!.startedAt)).toBe(launched);
+      }
+    } finally {
+      vi.useRealTimers();
+      next.disposeAll();
+    }
+  });
+
+  it.each(["launch", "refusal"])("leaves the Cloud queue as sole retry owner after a %s hold", async (mode) => {
+    const { root, makeService, latestPty } = await terminal("claude");
+    const service = makeService();
+    try {
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "claude",
+        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
+      });
+      if (mode === "launch") {
+        service.dispose({ sessionId, ptyId });
+        vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+      }
+      const receipt = vi.fn();
+      const send = service.sendToSession({ sessionId, text: "Deploy once" }, undefined, undefined, receipt);
+      expect((await send).outcome).toBe("held_for_sign_in");
+      if (mode === "refusal") {
+        vi.useFakeTimers();
+        latestPty().output("API Error: 401 · Please run /login\n");
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      expect(service.getSignInNeed(sessionId)?.holdsFirstMessage).toBe(true);
+      service.disposeAll({ reopenAfterRestart: true });
+      await expect(receipt.mock.calls[0]![0]).resolves.toBe(false);
+      const [plan] = takeCliSessionsToReopen(root, DAY_MS);
+      expect(plan).toEqual({ sessionId, midTurn: false, signInHold: {} });
+      vi.useRealTimers();
+      const next = makeService();
+      try {
+        vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+        await next.resumeSession({ sessionId }, { reopenAfterRestart: true, signInHold: plan!.signInHold });
+        expect(next.getSignInNeed(sessionId)?.holdsFirstMessage).toBe(false);
+        await next.releaseSignInHold({ sessionId, action: "signed-in" });
+        await next.sendToSession({ sessionId, text: "Deploy once" });
+        const writes = latestPty().write.mock.calls;
+        expect(writes.filter(([data]) => data.includes("Deploy once"))).toHaveLength(1);
+      } finally {
+        next.disposeAll();
+      }
+    } finally {
+      vi.useRealTimers();
+      service.disposeAll();
+    }
+  });
+
+  it("does not park an automation prompt for later delivery when a Codex resume needs sign-in", async () => {
+    const { sessionService, makeService, spawn } = await terminal("codex");
+    // A custom endpoint permits unattended use but still needs a login.
+    vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example.invalid/v1");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("CODEX_API_KEY", "");
+    const service = makeService();
+    try {
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+        runtimeCliLaunch: { provider: "codex", permissionMode: "default" },
+      });
+      sessionService.updateMeta({ sessionId, resumeMetadata: {
+        provider: "codex", targetKind: "thread", targetId: "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        launch: { model: "gpt-5.5" },
+      } });
+      service.dispose({ sessionId, ptyId });
+      vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+      await expect(service.sendToSession({ sessionId, text: "Deploy once" }, {
+        automationRun: { automationId: "rule", name: "Webhook" },
+      })).rejects.toThrow(/sign.in|signed in/i);
+      expect(service.getSignInNeed(sessionId)?.holdsFirstMessage).toBeFalsy();
+      expect((await service.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("checks live automation input against the spawned Codex route, independent of the Settings default", async () => {
+    const { makeService } = await terminal("codex");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("OPENAI_BASE_URL", "");
+    const store = getMachineProviderInstanceStore();
+    const keyed = store.create({ provider: "codex", label: "Key" }).instance;
+    fs.mkdirSync(keyed.configHome, { recursive: true });
+    fs.writeFileSync(path.join(keyed.configHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "test-key" }));
+    store.setDefault(keyed.id);
+    const service = makeService();
+    const args = { laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex" as const, command: "codex" };
+    try {
+      await expect(service.create({ ...args, automationId: "rule" })).rejects.toThrow(/Codex subscription/);
+      const live = await service.create(args);
+      const actions = getAdeActionDomainServices({
+        ptyService: service, agentChatService: { typeIntoAgentCliWhenFree: vi.fn() },
+      } as never);
+      for (const [domain, action, payload] of [
+        ["chat", "typeIntoCli", { sessionId: live.sessionId, text: "check" }],
+        ["pty", "write", { ptyId: live.ptyId, data: "check\r" }],
+        ["terminal", "write", { terminalId: live.sessionId, data: "check\r" }],
+      ] as const) {
+        scopeAutomationAdeActionArgs(domain, payload, "rule", action);
+        const method = (actions[domain] as Record<string, (input: unknown) => Promise<unknown>>)[action]!;
+        await expect(method(payload)).rejects.toThrow(/Codex subscription/);
+      }
+      expect(service.write({ ptyId: live.ptyId, data: "interactive" })).toBe(true);
+      const allowed = await service.create({ ...args, automationId: "rule", env: { OPENAI_API_KEY: "explicit" } });
+      const sent = await service.sendToSession({ sessionId: allowed.sessionId, automationId: "rule", text: "check" });
+      expect(sent.reusedExistingRuntime).toBe(true);
+    } finally {
+      service.disposeAll();
+    }
+  });
+
+  it("marks the exit before waiting for the PID and restores settings on failed resume", async () => {
+    const { sessionService, makeService, broadcastExit } = await terminal("codex", DEAD_PID);
+    const service = makeService();
+    const { sessionId } = await service.create({
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
+      runtimeCliLaunch: { provider: "codex", permissionMode: "default" },
+    });
+    const resumeMetadata = { provider: "codex", targetKind: "thread", targetId: "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      launch: { model: "gpt-5.5" } } as const;
+    sessionService.updateMeta({ sessionId, resumeMetadata });
+    const exits: boolean[] = [];
+    service.onExit((event) => exits.push(Boolean(event.relaunching)));
+    const resume = vi.spyOn(service, "resumeSession").mockRejectedValueOnce(new Error("resume failed"));
+    const kill = vi.spyOn(process, "kill").mockReturnValueOnce(true);
+    vi.useFakeTimers();
+    try {
+      const failure = expect(service.restartAgentCli({ sessionId, model: "gpt-5.6-sol" })).rejects.toThrow("resume failed");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(exits).toEqual([true]);
+      expect(resume).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(150);
+      await failure;
+      expect(exits).toEqual([true, false]);
+      expect(broadcastExit.mock.calls.map(([event]) => Boolean(event.relaunching))).toEqual(exits);
+      expect(sessionService.get(sessionId)?.resumeMetadata?.launch?.model).toBe("gpt-5.5");
+    } finally {
+      kill.mockRestore();
+      vi.useRealTimers();
+      service.disposeAll();
+    }
+  });
+
+  it.each(["claude", "codex"] as const)("reopens the %s conversation the person was last in", async (provider) => {
+    const { sessionService, makeService, spawn } = await terminal(provider);
+    const service = makeService();
     const { ptyId, sessionId } = await service.create({
       laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider,
       runtimeCliLaunch: { provider, permissionMode: "default" },
@@ -265,8 +476,16 @@ describe("a Claude or Codex terminal after /clear", () => {
     hook(stranger, start + 3_000, provider === "claude" ? { background: true } : { side: true });
     expect(sessionService.get(sessionId)?.resumeMetadata?.targetId).toBe(second);
 
+    if (provider === "claude") {
+      sessionService.requestAttention(sessionId, "pending", "sign_in");
+      expect(sessionService.reconcileStaleRunningSessions({ liveOwnerPids: new Set(), freshActivityGraceMs: 0 })).toBe(1);
+      expect(sessionService.get(sessionId)).toMatchObject({ attentionSource: null, attentionMessage: null, attentionRequestedAt: null });
+    }
     service.dispose({ ptyId, sessionId });
+    // A row already detached by an older host may still carry the obsolete hold.
+    sessionService.requestAttention(sessionId, "pending", "sign_in");
     await service.resumeSession({ sessionId });
+    expect(sessionService.get(sessionId)?.attentionSource).toBeNull();
     const reopened = JSON.stringify(spawn.mock.calls.at(-1)?.slice(0, 2));
     expect(spawn).toHaveBeenCalledTimes(2);
     expect(reopened).toContain(second);

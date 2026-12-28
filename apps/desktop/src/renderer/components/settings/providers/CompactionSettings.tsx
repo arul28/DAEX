@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { claudeSubagentWindowIneffective, compactionIdleModeDefault, type ProviderCompactionSettings } from "../../../../shared/compactionSettings";
 import { compactFirstSupportedProvider } from "../../../../shared/compactFirst";
 import { providerSupportsManualCompact } from "../../../../shared/contextCompaction";
+import { HintDot } from "./accounts/HintDot";
 import { ModernRow, ModernRows } from "../primitives/SettingsModern";
 import { showToast } from "../../app/toast/toastStore";
 import { plainErrorText } from "../../../lib/plainError";
@@ -77,15 +78,19 @@ export function CompactionSettings({ provider, value, account = false, onChange 
       <option value="auto">{autoLabel}</option>{CLAUDE_WINDOW_STEPS.map((n) => <option key={n} value={n}>{n / 1000}k</option>)}
     </select>
   );
+  const compact = provider === "claude" && !account;
+  const explain = (title: string, help: string) => compact
+    ? { title: <>{title} <HintDot label={title} text={help} /></> }
+    : { title, hint: help };
   const thresholdRows = () => {
     switch (provider) {
       case "claude":
         return <>
-          <ModernRow title="Compact at" hint="Applies at the next query start." control={windowSelect("atTokens", "Compact at", "Auto (default)")} />
-          <ModernRow title="Subagents compact at" hint={claudeSubagentWindowIneffective(settings)
-            ? "No effect: subagents can only compact earlier than the main chat. Pick a lower number, or raise Compact at."
-            : "Subagents can only compact earlier than the main chat, never later. Applies at the next query start."}
-            control={windowSelect("subagentAtTokens", "Subagents compact at", "Auto (same as the main chat)")} />
+          <ModernRow {...explain("Compact at", "Applies at the next query start.")} control={windowSelect("atTokens", "Compact at", "Auto (default)")} />
+          <ModernRow {...(claudeSubagentWindowIneffective(settings)
+            ? { title: "Subagents compact at", hint: "Pick a lower number or raise Compact at. Subagents can only compact earlier than the main chat." }
+            : explain("Subagents compact at", "Auto follows the main chat. Subagents can only compact earlier. Applies at the next query start."))}
+            control={windowSelect("subagentAtTokens", "Subagents compact at", compact ? "Auto" : "Auto (same as the main chat)")} />
         </>;
       // Cursor does not let ADE choose when it compacts.
       case "cursor":
@@ -108,8 +113,7 @@ export function CompactionSettings({ provider, value, account = false, onChange 
     </select>} /> : null}
     {(!account || value) ? <>
       {thresholdRows()}
-      {compactFirstSupportedProvider(provider) ? <ModernRow title="After the cache expires"
-        hint={compactFirstIdleHint(provider)}
+      {compactFirstSupportedProvider(provider) ? <ModernRow {...explain("After the cache expires", compactFirstIdleHint(provider))}
         control={<select aria-label="After the cache expires" disabled={saving} value={settings.idleMode ?? compactionIdleModeDefault(provider)}
           className={FIELD_CLASS}
           onChange={(event) => void save({ ...settings, idleMode: event.target.value as "ask" | "always" | "never" })}>

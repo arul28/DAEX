@@ -1612,7 +1612,11 @@ struct WorkStructuredQuestionCard: View {
           }
           .sheet(isPresented: $showClaudeLogin) {
             if let signInHost {
-              ClaudeTerminalSignInSheet(host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"]) { _ in
+              ClaudeTerminalSignInSheet(host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"], onKeySaved: {
+                if let launchId = metadata["launchId"] {
+                  Task { await AccountCloudLaunchStore.shared.refresh(launchId, using: SyncMenuSafePublisher.shared.service) }
+                }
+              }) { _ in
                 if let launchId = metadata["launchId"] {
                   verifiedClaudeLaunch = launchId
                 } else if let option = activeQuestion.options.first {

@@ -3,7 +3,7 @@ import SwiftUI
 /// A machine a new lane can go to: its checkout's primary lane and lanes
 /// (namespaced ids for another machine), and where `lanes.create` goes.
 struct LaneCreateMachine: Identifiable, Equatable {
-  /// The machine key, or "" for the focused machine.
+  /// The machine key, or "" for the workspace owner.
   let id: String
   let name: String
   let primaryLane: LaneSummary?
@@ -23,8 +23,8 @@ struct LaneStartOnContext {
   var accountProject: AccountProject? = nil
   /// In Start-on order (`resolveStartOn`).
   let candidates: [StartOnCandidate]
-  /// The primary's key: its `LaneCreateMachine` has the id "".
-  let focusedKey: String?
+  /// the workspace owner's key: its `LaneCreateMachine` has the id "".
+  let workspaceLinkKey: String?
   /// Connects a computer and reads its lanes. Nil when done, or the reason.
   let connect: @MainActor (StartOnCandidate) async -> String?
   /// Copies the project onto a computer and reads its lanes. Nil when done,
@@ -81,7 +81,7 @@ struct AddLaneSheet: View {
   /// The machine of a Start-on row, once the Lanes tab reads lanes there.
   private func laneMachine(for candidate: StartOnCandidate) -> LaneCreateMachine? {
     guard let key = candidate.fleetKey else { return nil }
-    let id = key == startOn?.focusedKey ? "" : key
+    let id = key == startOn?.workspaceLinkKey ? "" : key
     return machines.first { $0.id == id }
   }
 

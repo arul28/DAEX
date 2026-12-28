@@ -1,4 +1,4 @@
-// The terminal stream state that the focused sync service and a machine's
+// The terminal stream state that the project connection and a machine's
 // light link share: subscriptions, byte offsets, handlers and queued input.
 
 import Foundation
@@ -42,13 +42,14 @@ enum TerminalStreamEvent {
   case hydrate(text: String, replacing: Bool, startOffset: Int?, endOffset: Int?, paintFromScreen: Bool)
   case cliTurn(TerminalCliTurn?)
   case chunk(text: String, endOffset: Int?)
+  /// A live snapshot or the first ordered output from a replacement PTY.
+  case live
   case exit(code: Int?)
   case inputFailure(message: String)
   /// A resubscribe the phone started by itself (after a reconnect or a gap)
   /// failed. No stream backs the screen until the person retries.
   case subscribeFailure(message: String)
-  /// A delta snapshot with no new bytes: the stream is live again and the
-  /// screen already holds every byte.
+  /// A delta with no new bytes confirms the subscription, even for an ended session.
   case resumed
 }
 
@@ -76,8 +77,8 @@ struct TerminalStreamHandlerStack {
 }
 
 /// What the full-screen terminal needs from a connection. `SyncService`
-/// serves the focused machine; a `MachineConnection` serves a terminal of
-/// another machine over its light link, without a focus switch.
+/// serves the workspace owner; a `MachineConnection` serves a terminal of
+/// another machine over its light link, without a workspace change.
 @MainActor
 protocol TerminalStreamTransport: AnyObject {
   func attachTerminalStream(sessionId: String, handler: @escaping (TerminalStreamEvent) -> Void) -> UUID?
@@ -120,7 +121,7 @@ final class TerminalStreamClient {
   var subscribed: Set<String> = [] {
     didSet { onSubscribedChange?(subscribed) }
   }
-  /// Runs after every change to `subscribed`. The focused sync service
+  /// Runs after every change to `subscribed`. The project connection
   /// uses it to publish the set.
   var onSubscribedChange: ((Set<String>) -> Void)?
   /// Terminals with an accepted snapshot (input may queue). A new socket
@@ -128,6 +129,27 @@ final class TerminalStreamClient {
   /// unsubscribe or `forgetAllSessions` removes the session.
   var hydrated: Set<String> = []
   var endOffsets: [String: Int] = [:]
+  // A session keeps its transcript across PTY replacements. Late bytes still
+  // count towards its offset, but a retired PTY cannot bring it back to life.
+  private struct ProcessState {
+    var current: String?
+    var retired: Set<String> = []
+
+    mutating func retireCurrent() {
+      if let current { retired.insert(current) }
+      current = nil
+    }
+
+    mutating func acceptLiveSnapshot(ptyId: String?) {
+      // Older hosts confirm liveness without identifying the writer. Keep
+      // filtering stale exits until ordered output identifies a replacement.
+      guard let ptyId else { return }
+      if current != ptyId { retireCurrent() }
+      retired.remove(ptyId)
+      current = ptyId
+    }
+  }
+  private var processes: [String: ProcessState] = [:]
   var requestTokens: [String: UUID] = [:]
   var gapRecovery: Set<String> = []
   var lastSize: [String: (cols: Int, rows: Int)] = [:]
@@ -221,18 +243,58 @@ final class TerminalStreamClient {
     }
     // Replace, even for a zero-byte delta. An older host has no active turn to restore.
     handler?(.cliTurn(snapshot.cliAdTurn))
-    if snapshot.live == false {
-      // No PTY behind the session: show the ended state, not a prompt.
-      handler?(.exit(code: nil))
+    if snapshot.live == true {
+      processes[sessionId, default: ProcessState()].acceptLiveSnapshot(ptyId: nonEmptyTrimmed(snapshot.ptyId))
+      handler?(.live)
+    } else if snapshot.live == false {
+      endProcess(sessionId: sessionId, ptyId: nil, code: nil)
     }
   }
 
   // MARK: Live chunks
 
+  func handleData(_ payload: [String: Any], bufferUpdate: (String, String) -> Void = { _, _ in }) {
+    guard let sessionId = payload["sessionId"] as? String, subscribed.contains(sessionId),
+          let chunk = payload["data"] as? String else { return }
+    if chunk.isEmpty {
+      if let turn = TerminalCliTurn.decode(payload) { handlers[sessionId]?(.cliTurn(turn)) }
+      return
+    }
+    let endOffset = (payload["offset"] as? NSNumber)?.intValue
+    guard let text = orderedChunk(sessionId: sessionId, chunk: chunk, endOffset: endOffset),
+          !text.isEmpty else { return }
+    if let ptyId = payload["ptyId"] as? String, !ptyId.isEmpty,
+       processes[sessionId]?.current != ptyId, processes[sessionId]?.retired.contains(ptyId) != true {
+      processes[sessionId]?.retireCurrent()
+      processes[sessionId, default: ProcessState()].current = ptyId
+      handlers[sessionId]?(.live)
+    }
+    bufferUpdate(sessionId, text)
+    handlers[sessionId]?(.chunk(text: text, endOffset: endOffset))
+  }
+
+  func handleExit(_ payload: [String: Any], bufferUpdate: (String, Int?) -> Void = { _, _ in }) {
+    guard let sessionId = payload["sessionId"] as? String, subscribed.contains(sessionId) else { return }
+    let ptyId = nonEmptyTrimmed(payload["ptyId"] as? String)
+    if let ptyId, let process = processes[sessionId] {
+      if process.retired.contains(ptyId) { return }
+      if let current = process.current, current != ptyId { return }
+    }
+    let code = (payload["exitCode"] as? NSNumber)?.intValue
+    endProcess(sessionId: sessionId, ptyId: ptyId, code: code)
+    bufferUpdate(sessionId, code)
+  }
+
+  private func endProcess(sessionId: String, ptyId: String?, code: Int?) {
+    processes[sessionId]?.retireCurrent()
+    if let ptyId { processes[sessionId, default: ProcessState()].retired.insert(ptyId) }
+    handlers[sessionId]?(.exit(code: code))
+  }
+
   /// Orders a live chunk against the bytes already applied. Returns the text
   /// to deliver, or nil when a snapshot already covered the bytes or a gap
   /// starts a resubscribe.
-  func orderedChunk(sessionId: String, chunk: String, endOffset: Int?) -> String? {
+  private func orderedChunk(sessionId: String, chunk: String, endOffset: Int?) -> String? {
     guard let endOffset else { return chunk }
     guard let lastEnd = endOffsets[sessionId] else {
       endOffsets[sessionId] = endOffset
@@ -462,7 +524,13 @@ final class TerminalStreamClient {
     if hooks.isLive() {
       hooks.sendEnvelope("terminal_unsubscribe", sessionId, ["sessionId": sessionId])
     }
+    dropSubscription(sessionId: sessionId)
+  }
+
+  /// Also used when leaving a project after its socket has closed.
+  func dropSubscription(sessionId: String) {
     desired.remove(sessionId)
+    processes.removeValue(forKey: sessionId)
     subscribed.remove(sessionId)
     hydrated.remove(sessionId)
     requestTokens.removeValue(forKey: sessionId)
@@ -474,6 +542,8 @@ final class TerminalStreamClient {
   /// Clears what belongs to one socket: subscriptions, requests and pending
   /// acks. Queued input survives, and the next subscribe resends it.
   func resetForNewSocket() {
+    // A relaunch while disconnected can leave the new PTY silent until exit.
+    for id in processes.keys { processes[id]?.current = nil }
     subscribed.removeAll()
     requestTokens.removeAll()
     for task in inputTimeouts.values {
@@ -501,11 +571,12 @@ final class TerminalStreamClient {
     }
   }
 
-  /// Forgets every session: the focused sync service does this when it
+  /// Forgets every session: the project connection does this when it
   /// leaves a project. Handlers stay attached.
   func forgetAllSessions() {
     requestTokens.removeAll()
     desired.removeAll()
+    processes.removeAll()
     subscribed.removeAll()
     hydrated.removeAll()
     for task in inputTimeouts.values { task.cancel() }

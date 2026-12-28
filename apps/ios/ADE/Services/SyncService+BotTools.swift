@@ -52,7 +52,7 @@ func botToolTarget(laneId: String) -> (machineKey: String, botId: String)? {
 struct BotToolRoute {
   let action: String
   let args: [String: Any]
-  /// The home, marked with its project for a lane's command; nil for the focused machine's own.
+  /// The home, marked with its project for a lane's command; nil for the workspace owner's own.
   let targetProjectId: String?
 }
 
@@ -67,7 +67,7 @@ extension SyncService {
   }
 
   private func machineCommandDescriptor(_ action: String, machineKey: String) -> SyncRemoteCommandDescriptor? {
-    machineKey == focusedMachineKey
+    machineKey == workspaceMachineKey
       ? commandDescriptor(for: action)
       : machineFleet?.connection(for: machineKey)?.commandDescriptor(for: action)
   }
@@ -143,7 +143,7 @@ extension SyncService {
     return BotToolRoute(
       action: wire,
       args: args,
-      targetProjectId: machineKey == focusedMachineKey ? nil : syncFleetMarkedProjectId(machineKey: machineKey, projectId: "")
+      targetProjectId: machineKey == workspaceMachineKey ? nil : syncFleetMarkedProjectId(machineKey: machineKey, projectId: "")
     )
   }
 

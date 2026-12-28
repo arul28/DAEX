@@ -9,7 +9,7 @@ private let laneShareLog = Logger(subsystem: "com.ade.ios", category: "laneShare
 // machine. A lane of another machine carries its machine in its id
 // (`workRemoteLaneId`); its calls go over that machine's link to the project
 // it holds there (`ProjectCopyMachine.projectId` is the machine-marked id),
-// and never fall back to the focused machine, where a grant id means nothing.
+// and never fall back to the workspace owner, where a grant id means nothing.
 // Writes need a controlling device and are never queued (the host's policy).
 
 /// The lane's machine and the lane id that machine knows.
@@ -20,7 +20,7 @@ struct LaneShareTarget: Equatable, Identifiable {
   /// The id the phone's screens use (tagged for another machine's lane).
   let navigationLaneId: String
   let laneName: String
-  /// A lane of the focused machine: that machine and the open project when
+  /// A lane of the workspace owner: that machine and the open project when
   /// the sheet opened (`SyncService.laneShareFocusScope`). A later switch of
   /// either never sends this lane's calls to the new focus.
   var focusScope: String? = nil
@@ -100,7 +100,7 @@ extension SyncService {
   func laneShareLiveCopy(accountMachineKey: String?, laneId: String?) -> LaneShareLiveCopy {
     guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return .offline }
     let copies = ProjectCopyMachine.everyLiveCopy(sync: self).filter { machine in
-      let fleetKey = machine.machineKey ?? focusedMachineKey
+      let fleetKey = machine.machineKey ?? workspaceMachineKey
       return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
     }
     return laneShareLiveCopy(among: copies, laneId: laneId)
@@ -125,8 +125,8 @@ extension SyncService {
   /// Whether a copy of the open project is known to have the lane, an archived
   /// one or one made a moment ago too.
   private func copyHasLane(_ copy: ProjectCopyMachine, plainLaneId: String) -> Bool {
-    if copy.isFocused { return openProjectLaneIds().contains(plainLaneId) }
-    return (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+    if copy.usesProjectLink { return openProjectLaneIds().contains(plainLaneId) }
+    return (workspaceMachineOtherCheckouts() + remoteReposForActiveProject())
       .first { $0.id == copy.id }
       .map { workKnownLaneIds($0).contains(plainLaneId) } ?? false
   }
@@ -161,7 +161,7 @@ extension SyncService {
       )
     }
     let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let machine = ProjectCopyMachine(id: "", name: focusedMachineDisplayName, projectId: nil, rootPath: nil)
+    let machine = ProjectCopyMachine(id: "", name: workspaceMachineDisplayName, projectId: nil, rootPath: nil)
     return laneShareTarget(
       machine: machine,
       laneId: plain,
@@ -180,7 +180,7 @@ extension SyncService {
     if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
       // Its own checkout says. When two list the lane and its id names neither,
       // either one counts.
-      let types = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+      let types = (workspaceMachineOtherCheckouts() + remoteReposForActiveProject())
         .filter { repo in
           repo.machineKey == remote.machineKey
             && (remote.checkoutProjectId.map { $0 == repo.projectId } ?? true)
@@ -210,7 +210,7 @@ extension SyncService {
     }
     let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
     return laneShareLaneIsPrimary(laneId: plain, laneName: laneName, loaded: nil)
-      || (focusedMachineOtherCheckouts() + remoteReposForActiveProject()).contains { repo in
+      || (workspaceMachineOtherCheckouts() + remoteReposForActiveProject()).contains { repo in
         repo.lanes.contains { $0.id == plain && $0.laneType == "primary" }
       }
   }
@@ -242,7 +242,7 @@ extension SyncService {
   }
 
   /// A share target on `machine`, holding the focus it was made under when
-  /// that machine is the focused one.
+  /// that machine is the workspace owner.
   func laneShareTarget(
     machine: ProjectCopyMachine,
     laneId: String,
@@ -256,30 +256,30 @@ extension SyncService {
       laneId: laneId,
       navigationLaneId: navigationLaneId,
       laneName: shownName,
-      focusScope: machine.isFocused ? laneShareFocusScope : nil,
+      focusScope: machine.usesProjectLink ? laneShareFocusScope : nil,
       isPrimary: isPrimary
     )
   }
 
-  /// The focused machine and the open project, as one key.
-  var laneShareFocusScope: String { "\(focusedMachineKey ?? "")|\(activeProjectId ?? "")" }
+  /// The workspace owner and the open project, as one key.
+  var laneShareFocusScope: String { "\(workspaceMachineKey ?? "")|\(activeProjectId ?? "")" }
 
-  /// False once the focused machine or the open project changed since the
+  /// False once the workspace owner or the open project changed since the
   /// target was made: its calls would reach another machine or project.
   func laneShareTargetIsCurrent(_ target: LaneShareTarget) -> Bool {
     target.focusScope.map { $0 == laneShareFocusScope } ?? true
   }
 
-  /// The lane's own machine answers now: the focused link for its lanes
-  /// (`focusedLive`, the screen's own live check), that machine's link for another's.
-  func laneShareMachineIsLive(_ machine: ProjectCopyMachine, focusedLive: Bool) -> Bool {
-    machine.machineKey.map { $0 == focusedMachineKey ? isFocusedAndLive($0) : machineFleet?.isLive($0) == true } ?? focusedLive
+  /// The lane's own machine answers now: the project link for its lanes
+  /// (`workspaceLinkLive`, the screen's own live check), that machine's link for another's.
+  func laneShareMachineIsLive(_ machine: ProjectCopyMachine, workspaceLinkLive: Bool) -> Bool {
+    machine.machineKey.map { $0 == workspaceMachineKey ? isWorkspaceOwnerLive($0) : machineFleet?.isLive($0) == true } ?? workspaceLinkLive
   }
 
-  /// What the machine of a copy says about `action`: the focused machine for
+  /// What the machine of a copy says about `action`: the workspace owner for
   /// each of its own checkouts.
   func commandDescriptor(for action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
-    guard let key = machine.machineKey, key != focusedMachineKey else { return commandDescriptor(for: action) }
+    guard let key = machine.machineKey, key != workspaceMachineKey else { return commandDescriptor(for: action) }
     return machineFleet?.connection(for: key)?.commandDescriptor(for: action)
   }
 
@@ -303,12 +303,12 @@ extension SyncService {
 
   /// Whether the lane can be shared from the phone: not archived, on a live
   /// machine that takes shares from the phone (primary checkouts are shareable
-  /// too). `focusedLive` gates only the focused machine's lanes; another
-  /// machine's lane needs its own link, whatever the focused one does.
-  func canShareLane(_ lane: LaneSummary, focusedLive: Bool) -> Bool {
+  /// too). `workspaceLinkLive` gates only the workspace owner's lanes; another
+  /// machine's lane needs its own link, whatever the workspace owner does.
+  func canShareLane(_ lane: LaneSummary, workspaceLinkLive: Bool) -> Bool {
     guard lane.archivedAt == nil,
           let target = laneShareTarget(for: lane),
-          laneShareMachineIsLive(target.machine, focusedLive: focusedLive) else { return false }
+          laneShareMachineIsLive(target.machine, workspaceLinkLive: workspaceLinkLive) else { return false }
     return supportsLaneSharing(on: target.machine)
   }
 
@@ -337,7 +337,7 @@ extension SyncService {
         targetProjectId: machine.projectId,
         targetProjectRootPath: machine.rootPath,
         // Another machine's call goes only to that machine's project.
-        fallbackToActiveProjectScope: machine.isFocused,
+        fallbackToActiveProjectScope: machine.usesProjectLink,
         as: type
       )
     } catch let error as QueuedRemoteCommandError {
@@ -608,8 +608,8 @@ final class LaneShareStatusStore {
 
   /// One key per machine and project: a project switch never shows another project's shares.
   static func key(_ machine: ProjectCopyMachine, sync: SyncService) -> String {
-    machine.isFocused
-      ? "focused|\(sync.focusedMachineKey ?? "")|\(sync.activeProjectId ?? "")"
+    machine.usesProjectLink
+      ? "focused|\(sync.workspaceMachineKey ?? "")|\(sync.activeProjectId ?? "")"
       : "\(machine.id)|\(machine.projectId ?? "")"
   }
 
@@ -661,7 +661,7 @@ final class LaneShareStatusStore {
       defer { reading.remove(key) }
       do {
         let result = try await sync.listLaneShares(on: machine)
-        // Drop the answer if the focused machine or active project switched while waiting.
+        // Drop the answer if the workspace owner or active project switched while waiting.
         guard Self.key(machine, sync: sync) == key else { return }
         // A newer list was stored while this read waited: keep that one.
         guard storeCount[key, default: 0] == countAtStart else { return }

@@ -645,7 +645,7 @@ function launchPayloadOf(
   request: CloudServerLaunchRequest,
   attachments: SavedCloudFile[],
   priorStages: CloudLaunchStage[],
-  options: { startFetched?: boolean } = {},
+  options: { startFetched?: boolean; storedKey?: string } = {},
 ): Record<string, unknown> {
   const chat = request.chat;
   const endedAt = new Date().toISOString();
@@ -677,7 +677,7 @@ function launchPayloadOf(
       : null;
   const modelOrProviderChanged = Boolean(
     baseCreate && chat && (
-      (typeof baseCreate.provider === "string" && baseCreate.provider !== chat.provider)
+      chat.switchedFrom || (typeof baseCreate.provider === "string" && baseCreate.provider !== chat.provider)
       || (baseModelId !== null && baseModelId !== chat.modelId)
     ),
   );
@@ -703,10 +703,11 @@ function launchPayloadOf(
   const keptBaseCreate = baseCreateForKeep
     ? Object.fromEntries(
       Object.entries(baseCreateForKeep).filter(([key]) =>
-        !modelOrProviderChanged || (key !== "reasoningEffort" && key !== "fastMode"),
+        !modelOrProviderChanged || !["reasoningEffort", "fastMode", "presetId", "credentialId", "instanceId"].includes(key),
       ),
     )
     : {};
+  const baseCli = base?.cli as ChatLaunchArgs["cli"];
   const baseWithoutLead = (() => {
     if (!base || allowLead) return base;
     const topClean = withoutLeadConfig(base as Record<string, unknown> & { lead?: unknown });
@@ -735,6 +736,7 @@ function launchPayloadOf(
         chat: {
           create: {
             ...keptBaseCreate,
+            ...(options.storedKey ? { credentialId: options.storedKey } : {}),
             provider: chat.provider,
             model: chat.modelId,
             modelId: chat.modelId,
@@ -759,9 +761,15 @@ function launchPayloadOf(
       modelId: request.cli.modelId,
       // A provider switch keeps the permission ceiling, never a preset,
       // credential, or native flags from the previous provider.
-      ...(request.cli.switchedFrom ? { cli: {
-        permissionMode: (base?.cli as ChatLaunchArgs["cli"])?.permissionMode,
-        workGroup: (base?.cli as ChatLaunchArgs["cli"])?.workGroup,
+      ...(request.cli.switchedFrom || options.storedKey ? { cli: {
+        ...(!request.cli.switchedFrom ? baseCli : {
+          automationId: baseCli?.automationId,
+          automationRunId: baseCli?.automationRunId,
+          surface: baseCli?.surface,
+        }),
+        ...(options.storedKey ? { credentialId: options.storedKey } : {}),
+        permissionMode: baseCli?.permissionMode,
+        workGroup: baseCli?.workGroup,
       } } : {}),
     } : {}),
     mode: "background",
@@ -790,6 +798,7 @@ function beginLaunchSignIn(
   deps: CloudBootLaunchDeps,
   request: CloudServerLaunchRequest,
   startStages: CloudLaunchStage[],
+  existing: CloudLaunchRecord["signIn"],
   report: ReportStages,
   sleep: (ms: number) => Promise<void>,
 ) {
@@ -798,7 +807,11 @@ function beginLaunchSignIn(
     ? null : request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
-  let waiting: CloudLaunchStagesUpdate | null = null;
+  let storedKey: string | undefined;
+  let waiting: CloudLaunchStagesUpdate | null = existing && target && deps.providerReady ? {
+    state: "waiting_for_sign_in", signIn: existing,
+    stages: [{ id: SIGN_IN_STAGE, status: "running", detail: existing.label }],
+  } : null;
   let reports = Promise.resolve(true);
   let attempt = new AbortController();
   let checking = Boolean(target && deps.providerReady);
@@ -822,7 +835,8 @@ function beginLaunchSignIn(
     }
     return send(update, reporter);
   };
-  const check = async (current: AbortController): Promise<void> => {
+  const check = async (current: AbortController, expiresAt?: number | null): Promise<void> => {
+    const deadline = Math.min(expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
     const signal = AbortSignal.any([controller.signal, current.signal]);
     if (!target || !deps.providerReady) return;
     const signInReport: ReportStages = (update) => {
@@ -831,17 +845,26 @@ function beginLaunchSignIn(
       const row = update.stages?.find((stage) => stage.id === SIGN_IN_STAGE);
       return send({ ...update, stages: row ? [...progress, row] : progress });
     };
-    const waitMs = cloudSignInWaitMsFor(request);
-    const deadline = Date.now() + waitMs;
+    const waitMs = Math.max(0, deadline - Date.now());
     const run = async () => {
       // Every provider choice shares the original wait deadline.
       for (let switches = 0; switches <= 6; switches++) {
+        const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
+        const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
+        storedKey = undefined;
         const outcome: SignInWait = await waitForProviderSignIn(deps, target.provider, signInReport,
-          startStages, sleep, target.modelId, Math.max(0, deadline - Date.now()), signal);
+          startStages, sleep, target.modelId, Math.max(0, deadline - Date.now()), signal, {
+            cli: !!request.cli,
+            presetId: controls?.presetId, credentialId: controls?.credentialId, instanceId: controls?.instanceId,
+            useStoredKey: request.continueChat ? undefined : (credentialId) => {
+              // Launch on the route that actually passed readiness, even when the key arrived mid-wait.
+              if (!signal.aborted) storedKey = credentialId;
+            },
+          });
         if (signal.aborted || outcome.kind === "cancelled") throw new Error(STOPPED_ON_COMPUTER);
         if (outcome.kind === "failed") throw new Error(outcome.error);
         if (outcome.kind === "ready") {
-          if (switches && !outcome.waited) {
+          if ((switches || existing) && !outcome.waited) {
             await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
           }
           return;
@@ -868,11 +891,11 @@ function beginLaunchSignIn(
   };
   // Capture a rejection even if the clone is still running. A retry after a
   // setup failure starts a fresh check instead of using an aborted one.
-  const start = () => check(attempt)
+  const start = (expiresAt?: number | null) => check(attempt, expiresAt)
     .then(() => null, (error: unknown) => new Error(errorText(error)));
-  let signIn = start();
+  let signIn = start(existing?.expiresAt);
   return {
-    controller, setupReport, settled: () => reports,
+    controller, setupReport, get storedKey() { return storedKey; }, settled: () => reports,
     ready: async (signal: AbortSignal) => {
       if (signal.aborted || controller.signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
       if (attempt.signal.aborted) {
@@ -997,7 +1020,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       writeState(deps.stateFile, { launchId, phase: "ended", ...(landed ? {} : { unsent: update }) });
       return;
     }
-    if (record.state === "cancelled" || record.state === "done" || !record.request) {
+    if (record.state === "cancelled" || record.state === "done" || record.state === "failed" || !record.request) {
       await afterJoinDone;
       writeState(deps.stateFile, { launchId, phase: "ended" });
       return;
@@ -1026,8 +1049,9 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const github = request.project.origin.startsWith("github.com/");
     const repository = repositoryLabel(request.project.origin);
     const startStages: CloudLaunchStage[] = [computerStage, joinStage, { id: "clone", status: "running", detail: repository }];
-    await report({ state: "joined", stages: startStages });
-    const providerGate = beginLaunchSignIn(deps, request, startStages, report, sleep);
+    // A restart during sign-in must not report success (and charge the wait) before rechecking.
+    if (record.state !== "waiting_for_sign_in") await report({ state: "joined", stages: startStages });
+    const providerGate = beginLaunchSignIn(deps, request, startStages, record.state === "waiting_for_sign_in" ? record.signIn : null, report, sleep);
     const { controller, setupReport } = providerGate;
 
     let project: { projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null };
@@ -1140,6 +1164,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       const continuing = request.continueChat && request.chat && deps.continueChat ? request.continueChat : null;
       const payloadRequest: CloudServerLaunchRequest = continuing ? { ...request, kind: "lane", chat: undefined } : request;
       const buildArgs = () => parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, {
+        storedKey: providerGate.storedKey,
         // Not after a long wait for the person's sign-in: the origin can have new commits by then.
         startFetched: (project.freshClone === true || project.snapshotSync?.ok === true) && Date.now() - fetchedAt < START_FETCH_STANDS_MS,
       }));
@@ -1151,7 +1176,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         logger.warn("cloud_boot_launch.last_status_read_failed", { launchId, error: errorText(error) });
         return null;
       });
-      if (latest?.state === "cancelled") {
+      if (latest?.state === "cancelled" || latest?.state === "failed" || latest?.state === "done") {
         controller.abort();
         writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
         return;

@@ -133,7 +133,7 @@ export function CloudQueueSendCard({
   const approval = record?.state === "needs_approval" ? record.approval : null;
   // The step's words, as on a launch card (no free-model move: this chat keeps its provider). Worked out on each render.
   if (signIn && (signIn.provider === "claude" || signIn.kind === "terminal")) {
-    return <CloudSignInStep signIn={signIn} instanceId={record?.instanceId ?? null} launchId={null} onChanged={read} />;
+    return <CloudSignInStep signIn={signIn} instanceId={record?.instanceId ?? null} machineKey={record?.machineKey} launchId={null} onChanged={read} />;
   }
   const words = signIn ? cloudSignInStepWords(signIn, Date.now(), streamerMode) : null;
   const signInLine = words ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.timeLeft, words.charge].filter(Boolean).join(" ") : "";

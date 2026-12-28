@@ -20,9 +20,6 @@ extension SettingsMachine {
     if updating != nil { return .updating }
     if failed { return .problem }
     switch link {
-    case .primary(_, let connecting):
-      if connecting { return .connecting }
-      return isAsleep ? .asleep : .problem
     case .connected(let state, _):
       switch state {
       case .live: return .live
@@ -322,7 +319,6 @@ extension SettingsMachine {
       // Retry beside it is the whole message. Trouble is kept for a link
       // that needs the person (an update, a refusal).
       switch link {
-      case .primary: return .away
       case .connected(.offline, _): return .away
       default: return .trouble
       }

@@ -106,7 +106,7 @@ final class CursorCloudPaneStore: ObservableObject {
 
   init(syncService: SyncService) {
     self.syncService = syncService
-    // The agents are the ones the focused computer's Cursor connection sees.
+    // The agents are the ones the workspace owner's Cursor connection sees.
     memoryScope = syncService.settingsScope
     memory = CursorCloudPaneMemory.shared(scope: memoryScope)
     // The storage itself: these are put back, not changed.

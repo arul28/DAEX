@@ -10,7 +10,7 @@ export function createAuthTerminal(
   if (request?.provider !== "claude" || (request.instanceId != null && (typeof request.instanceId !== "string" || !request.instanceId.trim()))) {
     throw new Error("Choose a Claude account on this computer.");
   }
-  const configHome = claudeTerminalConfigHome(request.instanceId);
+  const configHome = claudeTerminalConfigHome(request.instanceId?.trim());
   const args: PtyCreateArgs = {
     laneId: "",
     title: "Sign in to Claude",

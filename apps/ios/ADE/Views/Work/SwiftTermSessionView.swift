@@ -272,7 +272,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   @Published private(set) var cliTurn: TerminalCliTurn?
   private(set) var sessionId = ""
   /// The connection of the session's own machine: `SyncService` for the
-  /// focused machine, or that machine's light link.
+  /// workspace owner, or that machine's light link.
   private weak var transport: TerminalStreamTransport?
   private var terminalView: ADESwiftTermView?
 
@@ -556,12 +556,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
     // Resize the PTY BEFORE the first feed so hydrated content wraps for the
     // phone's viewport, not the desktop's.
     sendResizeIfNeeded(cols: terminal.cols, rows: terminal.rows)
-    if !readyToFeed {
-      readyToFeed = true
-      let queued = queuedEvents
-      queuedEvents = []
-      queued.forEach(applyStreamEvent)
-    }
+    beginFeeding()
     // A layout-driven resize (keyboard show/hide, key bar, rotation) must
     // never strand a pinned viewport above the live tail: SwiftTerm only
     // re-snaps when cols/rows change, and a TUI repainting in place emits no
@@ -575,49 +570,45 @@ final class TerminalSessionController: NSObject, ObservableObject {
 
   // MARK: - Stream events
 
+  private func beginFeeding() {
+    guard !readyToFeed else { return }
+    readyToFeed = true
+    let queued = queuedEvents
+    queuedEvents = []
+    queued.forEach(applyStreamEvent)
+  }
+
   private func handleStreamEvent(_ event: TerminalStreamEvent) {
-    guard readyToFeed else {
-      enqueueUntilReady(event)
+    // Record subscription state on receipt. Painting queued bytes at first
+    // layout must not clear a newer subscription failure.
+    switch event {
+    case .hydrate(_, let replacing, _, let endOffset, _):
+      markStreamLive()
+      noteHostOffsetCapability(endOffset != nil)
+      if !readyToFeed, replacing { queuedEvents.removeAll() }
+    case .chunk(_, let endOffset):
+      noteHostOffsetCapability(endOffset != nil)
+    default:
+      applyStreamEvent(event)
+      return
+    }
+    if !readyToFeed {
+      queuedEvents.append(event)
+      if queuedEvents.count > Self.maxQueuedEvents {
+        if case .hydrate(_, true, _, _, _) = queuedEvents[0] {
+          queuedEvents.remove(at: 1)
+        } else {
+          queuedEvents.removeFirst()
+        }
+      }
       return
     }
     applyStreamEvent(event)
   }
 
-  private func enqueueUntilReady(_ event: TerminalStreamEvent) {
-    if case .hydrate(_, true, _, _, _) = event {
-      queuedEvents.removeAll { pending in
-        if case .exit = pending { return false }
-        return true
-      }
-    }
-    queuedEvents.append(event)
-    guard queuedEvents.count > Self.maxQueuedEvents else { return }
-    var hydrate: TerminalStreamEvent?
-    var exitEvent: TerminalStreamEvent?
-    var rest: [TerminalStreamEvent] = []
-    for pending in queuedEvents {
-      switch pending {
-      case .hydrate(_, true, _, _, _):
-        hydrate = pending
-      case .exit:
-        exitEvent = pending
-      default:
-        rest.append(pending)
-      }
-    }
-    let reserved = (hydrate == nil ? 0 : 1) + (exitEvent == nil ? 0 : 1)
-    let keep = max(0, Self.maxQueuedEvents - reserved)
-    var next = Array(rest.suffix(keep))
-    if let hydrate { next.insert(hydrate, at: 0) }
-    if let exitEvent { next.append(exitEvent) }
-    queuedEvents = next
-  }
-
   private func applyStreamEvent(_ event: TerminalStreamEvent) {
     switch event {
     case .hydrate(let text, let replacing, let startOffset, let endOffset, let paintFromScreen):
-      markStreamLive()
-      noteHostOffsetCapability(endOffset != nil)
       if replacing {
         let bytes = Data(text.utf8)
         // Legacy polling refetches the same tail every cycle; rebuilding on an
@@ -644,8 +635,11 @@ final class TerminalSessionController: NSObject, ObservableObject {
     case .cliTurn(let turn):
       cliTurn = turn
     case .chunk(let text, let endOffset):
-      noteHostOffsetCapability(endOffset != nil)
       appendBytes(Data(text.utf8), endOffset: endOffset, countsAsLive: true)
+    case .live:
+      markStreamLive()
+      if hasExited { hasExited = false }
+      if resumeError != nil { resumeError = nil }
     case .exit:
       cliTurn = nil
       hasExited = true
@@ -893,8 +887,11 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func handleStreamEventForTesting(_ event: TerminalStreamEvent) {
-    readyToFeed = true
     handleStreamEvent(event)
+  }
+
+  func finishFirstLayoutForTesting() {
+    beginFeeding()
   }
 
   func handleInputSubmissionForTesting(_ submission: SyncTerminalInputSubmission) {
