@@ -1,15 +1,18 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatSession } from "../../../shared/types";
 import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude turns without a spend cap", () => {
-  function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv) {
+  function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv, laneWorktreePath?: string) {
     const events: AgentChatEvent[] = [];
     const gate = createChatSpendCapGate({
       check: null,
       logger: { info: vi.fn(), warn: vi.fn() },
-      env,
+      env: { CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "absent-claude-config"), ...env },
       resolveLaunchPlan: () => launchEnv ? { env: launchEnv } : null,
       lookupInstance: () => null,
       emitEvent: (_, event) => events.push(event),
@@ -17,6 +20,7 @@ describe("unattended Claude turns without a spend cap", () => {
       persist: vi.fn(),
     });
     const turn = (fields: Partial<AgentChatSession>, sent: RefusedSend | null = null) => gate.refuse({
+      laneWorktreePath,
       session: { id: "chat", model: "sonnet", provider: "claude", ...fields },
     }, sent);
     return { turn, events };
@@ -41,6 +45,23 @@ describe("unattended Claude turns without a spend cap", () => {
       })).toBeNull();
     }
     expect(events).toEqual([]);
+  });
+
+  it("uses the executing lane and launch config for Claude key helpers without running them or allowing explicit OAuth", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-helper-"));
+    const config = path.join(root, ".claude");
+    const scout = { identityKey: "cto" } as const;
+    try {
+      fs.mkdirSync(config);
+      fs.writeFileSync(path.join(config, "settings.json"), JSON.stringify({ apiKeyHelper: "get-work-key" }));
+      expect(await setup({}, undefined, root).turn(scout)).toBeNull();
+      expect(await setup({}, { CLAUDE_CONFIG_DIR: config }).turn({ surface: "automation" })).toBeNull();
+      expect(await setup({ CLAUDE_CODE_OAUTH_TOKEN: "subscription" }, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+      fs.writeFileSync(path.join(config, "settings.local.json"), JSON.stringify({ apiKeyHelper: " " }));
+      expect(await setup({}, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("allows API and custom routes on the executing computer and rejects OAuth credentials", async () => {

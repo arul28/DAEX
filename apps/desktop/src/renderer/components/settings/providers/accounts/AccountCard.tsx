@@ -66,7 +66,6 @@ export function AccountCard({
   places = null,
   compactionControl,
   onSetClaudeSetting,
-  pass = null,
   cardRef,
   highlighted = false,
 }: {
@@ -91,14 +90,6 @@ export function AccountCard({
   compactionControl?: React.ReactNode;
   /** Claude only: sets one of this account's Claude settings; null restores Claude Code's own behavior. */
   onSetClaudeSetting?: (instance: ProviderInstance, patch: ClaudeAccountSettingPatch) => void;
-  /**
-   * A Claude pass account: it is not signed in or out, or removed, here. The
-   * card shows the pass's state in place of the sign-in end date. On a cloud
-   * computer (DAEX Cloud made the account) the line leads to DAEX Cloud and the
-   * menu has only the account's settings. On the person's own computer
-   * (`local`) the menu signs in there for real, or stops the pass there.
-   */
-  pass?: { line: React.ReactNode; title: string; local?: { place: "here" | "there"; onSignInHere: () => void; onStopHere: () => void } | null } | null;
   /** DOM ref for scrolling/focusing a deep-linked account card. */
   cardRef?: React.Ref<HTMLDivElement>;
   /** Transient highlight when opened from the top-bar signed-out chip. */
@@ -122,12 +113,11 @@ export function AccountCard({
   // Without one, a working login (a key login has no plan either) is still
   // signed in: the registry's signed-in state decides, not the plan.
   const name = email?.trim()
-    || pass?.title
     || (providerInstanceHasAccount(instance) ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
   // The usage row carries its own signed-out pill when the poller saw the
   // broken login on this computer; the header says it only when the row cannot.
   const rowSaysSignedOut = limitRow?.account?.login === "signed_out" && !limitRow?.account?.notSignedInHere;
-  const loginEnd = !pass && providerInstanceHasAccount(instance)
+  const loginEnd = providerInstanceHasAccount(instance)
     ? claudeLoginEndText(instance.claudeLoginEndsAt, nowMs, signedOut)
     : null;
   const longPromptCache = instance.subagentPromptCacheTtl === "1h";
@@ -161,24 +151,13 @@ export function AccountCard({
     </button>
   );
   const item = (action: RowMenuAction, text: string, danger = false) => menuButton(action, text, () => onAction(action, instance), danger);
-  const localPass = pass?.local ?? null;
   // The computer's own login, signed in to someone's email: it can be taken out of DAEX here without signing it out.
-  const removesLogin = isBaseProviderInstance(instance) && !pass && Boolean(instance.account?.email?.trim())
+  const removesLogin = isBaseProviderInstance(instance) && Boolean(instance.account?.email?.trim())
     && providerInstanceHasAccount(instance);
-  const signsOut = !instance.isDefault && !pass && providerInstanceHasAccount(instance);
-  const removes = !instance.isDefault && !pass && !isBaseProviderInstance(instance);
+  const signsOut = !instance.isDefault && providerInstanceHasAccount(instance);
+  const removes = !instance.isDefault && !isBaseProviderInstance(instance);
   const menuRuleStyle: React.CSSProperties = { height: 1, margin: "4px 0", background: COLORS.borderMuted };
-  const topMenuAction = localPass
-    ? menuButton("signInHere", `Sign in ${localPass.place}`, localPass.onSignInHere)
-    : pass
-      ? null
-      : item("signIn", signedOut ? "Sign in" : "Sign in again");
-  const bottomMenuSection = localPass ? (
-    <>
-      <div style={menuRuleStyle} />
-      {menuButton("stopPassHere", `Stop using pass ${localPass.place}`, localPass.onStopHere, true)}
-    </>
-  ) : signsOut || removes || removesLogin ? (
+  const bottomMenuSection = signsOut || removes || removesLogin ? (
     <>
       <div style={menuRuleStyle} />
       {signsOut ? item("signOut", "Sign out", true) : null}
@@ -314,11 +293,11 @@ export function AccountCard({
             {name}
           </span>
           {badge ? <NoticeBadge tone="accent">{badge}</NoticeBadge> : null}
-          {signedOut && !pass && !rowSaysSignedOut && providerInstanceHasAccount(instance) ? <NoticeBadge tone="warning">Not signed in</NoticeBadge> : null}
+          {signedOut && !rowSaysSignedOut && providerInstanceHasAccount(instance) ? <NoticeBadge tone="warning">Not signed in</NoticeBadge> : null}
           {isCopy ? <NoticeBadge tone="neutral">Copy</NoticeBadge> : null}
           {longPromptCache ? <NoticeBadge tone="neutral">1h cache</NoticeBadge> : null}
         </div>
-        {signedOut && !pass ? (
+        {signedOut ? (
           <button
             type="button"
             data-account-sign-in-button="true"
@@ -384,8 +363,8 @@ export function AccountCard({
           >
             {menuView === "main" ? (
               <>
-                {topMenuAction}
-                {topMenuAction && (compactionControl || onSetClaudeSetting) ? <div style={menuRuleStyle} /> : null}
+                {item("signIn", signedOut ? "Sign in" : "Sign in again")}
+                {compactionControl || onSetClaudeSetting ? <div style={menuRuleStyle} /> : null}
                 {compactionControl ? subviewRow("compaction", "Auto-compact", instance.compaction ? "Custom" : "Default") : null}
                 {onSetClaudeSetting ? subviewRow("mainCache", "Main chat cache", mainPromptCache === "1h" ? "1 hour" : mainPromptCache === "5m" ? "5 minutes" : "Automatic") : null}
                 {onSetClaudeSetting ? subviewRow("cache", "Subagent cache", longPromptCache ? "1 hour" : "5 minutes") : null}
@@ -449,7 +428,7 @@ export function AccountCard({
           dim={signedOut}
           hideIdentity
         />
-      ) : pass && !providerInstanceHasAccount(instance) ? null : (
+      ) : (
         <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
           {/* The header badge already says "Not signed in". */}
           <span style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textSecondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -463,7 +442,6 @@ export function AccountCard({
       )}
 
       {loginEnd ? <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>{loginEnd}</span> : null}
-      {pass ? pass.line : null}
       {/* At the bottom, so the chips of cards in one row line up. */}
       {places ? <div style={{ marginTop: "auto" }}>{places}</div> : null}
 

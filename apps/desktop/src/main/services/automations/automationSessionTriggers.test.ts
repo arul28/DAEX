@@ -1,5 +1,9 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import * as apiKeys from "../ai/apiKeyStore";
+import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { createRequire } from "node:module";
 import initSqlJs from "sql.js";
 import type { Database, SqlJsStatic } from "sql.js";
@@ -399,10 +403,59 @@ describe("webhook request placeholders", () => {
 });
 
 describe("unattended session approval", () => {
+  it("starts agent steps on the selected key or custom route without authorizing a native Claude subscription", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "automation-claude-"));
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "host-subscription");
+    vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
+    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
+    const summary = vi.spyOn(apiKeys, "getApiCredentialSummary").mockReturnValue({
+      provider: "anthropic", credentialId: "work", label: "Work", source: "store",
+      createdAt: "", updatedAt: "", baseUrl: "https://gateway.example/v1", protocol: "anthropic",
+    });
+    const key = vi.spyOn(apiKeys, "getApiCredentialKey").mockReturnValue("test-api-key");
+    const presetId = encodeRoutePresetId({
+      harness: "claude", model: "custom-model",
+      source: { kind: "key", provider: "anthropic", credentialId: "work", label: "Work" },
+    });
+    const rule = (id: string, modelConfig: AutomationAction["modelConfig"]) => makeRule({
+      id, execution: { kind: "built-in", builtIn: { actions: [{ type: "agent-session", prompt: "Review", modelConfig }] } },
+    });
+    const createSession = vi.fn(async () => ({ id: "chat" }));
+    const { service } = createService({
+      rules: [
+        rule("native", { modelId: "anthropic/claude-sonnet-5" }),
+        rule("key", { modelId: "claude:work:custom-model", credentialId: "work" }),
+        rule("custom", { modelId: "custom-model", presetId }),
+      ],
+      agentChatService: { createSession, runSessionTurn: async () => ({ status: "completed" }) },
+    });
+    try {
+      await service.triggerManually({ id: "native", laneId: "lane-1" });
+      expect(createSession).not.toHaveBeenCalled();
+      for (const id of ["key", "custom"]) {
+        await service.triggerManually({ id, laneId: "lane-1" });
+        expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({
+          provider: "claude", model: "custom-model", ...(id === "key" ? { credentialId: "work" } : { presetId }),
+        }));
+      }
+      expect(JSON.stringify(createSession.mock.calls)).not.toContain("test-api-key");
+    } finally {
+      service.dispose();
+      summary.mockRestore();
+      key.mockRestore();
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "automation-helper-"));
     const planner = createAutomationPlannerService({
       logger: createLogger(),
-      projectRoot: process.cwd(),
+      projectRoot,
       projectConfigService: { get: () => ({ effective: { testSuites: [] } }) } as never,
       laneService: {} as never,
       automationService: { list: () => [], syncFromConfig: vi.fn() },
@@ -440,8 +493,15 @@ describe("unattended session approval", () => {
       vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
       vi.stubEnv("ANTHROPIC_API_KEY", "api-key");
       expect(planner.validateDraft({ draft }).ok).toBe(true);
+      vi.stubEnv("ANTHROPIC_API_KEY", "");
+      vi.stubEnv("ANTHROPIC_BASE_URL", "");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(projectRoot, "user-config"));
+      fs.mkdirSync(path.join(projectRoot, ".claude"));
+      fs.writeFileSync(path.join(projectRoot, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "get-work-key" }));
+      expect(planner.validateDraft({ draft }).ok).toBe(true);
     } finally {
       vi.unstubAllEnvs();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
     }
   });
 });

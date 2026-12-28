@@ -117,8 +117,14 @@ export function AgentStepEditor({
 }) {
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
 
-  const setModel = (nextId: string) => {
-    const next: ModelConfig = { ...(step.modelConfig ?? { modelId: nextId }), modelId: nextId };
+  const setModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
+    // A new selection replaces the previous route, even for the same model.
+    const next: ModelConfig = {
+      modelId: nextId,
+      thinkingLevel: step.modelConfig?.thinkingLevel,
+      ...(selection?.presetId ? { presetId: selection.presetId } : {}),
+      ...(selection?.credentialId ? { credentialId: selection.credentialId } : {}),
+    };
     onChange({ ...step, modelConfig: next });
   };
   const setEffort = (effort: string | null) => {
@@ -169,7 +175,7 @@ export function AgentStepEditor({
         <PermissionPicker step={step} onChange={onChange} />
       </div>
 
-      {usesClaudeCode(modelId) && <p className="text-xs text-muted-fg">{UNATTENDED_CLAUDE_NOTICE}</p>}
+      {!step.modelConfig?.credentialId && !step.modelConfig?.presetId && usesClaudeCode(modelId) && <p className="text-xs text-muted-fg">{UNATTENDED_CLAUDE_NOTICE}</p>}
       <AgentLimits step={step} onChange={onChange} />
     </div>
   );

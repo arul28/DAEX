@@ -38,8 +38,10 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
-import { getModelById } from "../../../shared/modelRegistry";
-import { unattendedClaudeModelRefusal } from "../bots/unattendedClaude";
+import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { usesClaudeCode } from "../../../shared/unattendedModel";
+import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
+import { resolveAutomationModelRoute } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -1150,19 +1152,26 @@ function normalizeDraft(args: {
   // Reject before saving, including agent steps that inherit the rule's model.
   // A bound session keeps its own login. The executing computer checks again
   // at turn start because its credentials can differ or change after save.
-  const ruleModel = safeTrim(args.draft.modelConfig?.modelId);
-  const checkModel = (modelId: string | undefined, path: string) => {
-    const message = unattendedClaudeModelRefusal(modelId);
-    if (message) issues.push({ level: "error", path, message });
+  const checkModel = (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null) => {
+    if (!config?.modelId) return;
+    try {
+      const route = resolveAutomationModelRoute(config);
+      if (route ? resolveProviderGroupForModel(route.descriptor) !== "claude" : !usesClaudeCode(config.modelId)) return;
+      const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
+      const message = unattendedClaudeRefusal("claude", { ...process.env, ...route?.env }, root);
+      if (message) issues.push({ level: "error", path, message });
+    } catch (error) {
+      issues.push({ level: "error", path, message: getErrorMessage(error) });
+    }
   };
   if (execution.kind === "agent-session") {
-    if (!execution.session?.chatSessionId) checkModel(ruleModel, "modelConfig.modelId");
+    if (!execution.session?.chatSessionId) checkModel(args.draft.modelConfig, "modelConfig.modelId");
   } else {
     normalizedActions.forEach((action, index) => {
       if (action.type === "agent-session") {
-        checkModel(action.modelConfig?.modelId ?? ruleModel, `actions[${index}].modelConfig.modelId`);
-      } else if (action.type === "handoff" && (action.handoffMode !== "fork" || action.promptTemplate)) {
-        checkModel(action.targetModelId, `actions[${index}].targetModelId`);
+        checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
+      } else if (action.type === "handoff" && action.targetModelId && (action.handoffMode !== "fork" || action.promptTemplate)) {
+        checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
       }
     });
   }

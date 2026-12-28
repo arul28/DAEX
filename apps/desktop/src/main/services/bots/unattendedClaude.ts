@@ -1,13 +1,14 @@
+import { claudeApiKeyHelperConfigured, claudeApiKeyHelperConfiguredSync } from "../ai/claudeApiKeyHelper";
 import { UNATTENDED_CLAUDE_NOTICE, usesClaudeCode } from "../../../shared/unattendedModel";
 
 /** Drafts and handoffs identify their target by model before a session exists. */
-export function unattendedClaudeModelRefusal(modelId: string | undefined): string | null {
-  return modelId && usesClaudeCode(modelId) ? unattendedClaudeRefusal("claude", process.env) : null;
+export function unattendedClaudeModelRefusal(modelId: string | undefined, projectRoot?: string): string | null {
+  return modelId && usesClaudeCode(modelId) ? unattendedClaudeRefusal("claude", process.env, projectRoot) : null;
 }
 
 /** Check the launch environment on the computer doing the work. A model name
  * alone cannot distinguish Claude Code on a subscription from an API route. */
-export function unattendedClaudeRefusal(provider: string, env: NodeJS.ProcessEnv): string | null {
+function environmentRefusal(provider: string, env: NodeJS.ProcessEnv): string | null | undefined {
   if (provider !== "claude") return null;
   const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
   if (enabled(env.CLAUDE_CODE_USE_BEDROCK) || enabled(env.CLAUDE_CODE_USE_VERTEX)) return null;
@@ -25,5 +26,20 @@ export function unattendedClaudeRefusal(provider: string, env: NodeJS.ProcessEnv
       // An invalid URL cannot establish that a custom provider will handle the turn.
     }
   }
-  return UNATTENDED_CLAUDE_NOTICE;
+  // Only an undecided environment can use a helper. It cannot override OAuth.
+  return undefined;
+}
+
+/** Synchronous preflight for draft validation and save. */
+export function unattendedClaudeRefusal(provider: string, env: NodeJS.ProcessEnv, projectRoot?: string): string | null {
+  const refusal = environmentRefusal(provider, env);
+  if (refusal !== undefined) return refusal;
+  return claudeApiKeyHelperConfiguredSync(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
+}
+
+/** Avoid blocking the chat service on disk reads at turn start. */
+export async function unattendedClaudeTurnRefusal(provider: string, env: NodeJS.ProcessEnv, projectRoot?: string): Promise<string | null> {
+  const refusal = environmentRefusal(provider, env);
+  if (refusal !== undefined) return refusal;
+  return await claudeApiKeyHelperConfigured(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
 }

@@ -9,12 +9,6 @@
  * F1–F5 for fallback providers, C1 for Claude.
  */
 import {
-  type ClaudePassCheck,
-  type ClaudePassState,
-  type ClaudePassUpload,
-  type ClaudePassUseSource,
-  type ClaudePassUseView,
-  type ClaudePassUseWindow,
   type CloudSignInStatus,
   cloudSignInKeyFor,
 } from "../../../../../shared/cloudSignIns";
@@ -34,7 +28,6 @@ import {
 } from "../../../../../shared/types/providerLogins";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
 import type { ProviderTileFact } from "../ProviderTileView";
-import { isRecord } from "../../../../../shared/agentObservationNormalizers";
 import { DAY_MS, parseTime, shortDate } from "./adeCloudTime";
 import { BRAND } from "../../../../../shared/brand";
 import { loginUsability } from "../../../../../shared/savedLoginUsability";
@@ -78,141 +71,6 @@ export function keyringWords(store: KeyringStore) {
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
-
-// ── The Claude pass rows, read through one guard ─────────────────────────
-
-/** One `claudePasses` entry: only the fields the ADE Cloud place reads. */
-export type CloudPassRow =
-  | { key: string; unreadable: true }
-  | {
-    key: string;
-    unreadable: false;
-    label: string;
-    email: string | null;
-    check: ClaudePassCheck;
-    on: boolean;
-    newChats: boolean;
-    madeOnLabel: string | null;
-    createdAt: number;
-    renewedAt: number | null;
-    expiresAt: number | null;
-    expiresAtSource: "estimate" | "claude";
-    endsInDays: number;
-    state: ClaudePassState;
-    endedAt: number | null;
-    upload: ClaudePassUpload;
-    smartBalance: boolean;
-    /** The use this brain saw (a cloud computer: the pass's own turns). Null when the shape is not known. */
-    use: ClaudePassUseView | null;
-  };
-
-export type ReadableCloudPassRow = Extract<CloudPassRow, { unreadable: false }>;
-
-/** A pass's name: its account, or "Claude pass from Nov 3" when the account is not known. */
-export function passTitle(pass: { email: string | null; createdAt: number }, now: number): string {
-  return pass.email ?? `Claude pass from ${shortDate(pass.createdAt, now)}`;
-}
-
-const PASS_STATES = new Set(["active", "ending_soon", "estimate_passed", "ended"]);
-const PASS_UPLOADS = new Set(["account", "pending", "refused"]);
-const PASS_CHECKS = new Set(["match", "kept_other", "unchecked"]);
-const WINDOW_STATUSES = new Set(["allowed", "allowed_warning", "rejected"]);
-
-function finiteOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function readUseSource(value: unknown): ClaudePassUseSource | null {
-  if (!isRecord(value)) return null;
-  const kind = value.kind;
-  if (kind !== "pass_turn" && kind !== "account_here") return null;
-  return { kind, label: typeof value.label === "string" && value.label.trim() ? value.label : null };
-}
-
-function readUseWindow(value: unknown): ClaudePassUseWindow | null {
-  if (!isRecord(value)) return null;
-  const seenAt = finiteOrNull(value.seenAt);
-  const from = readUseSource(value.from);
-  if (seenAt == null || !from) return null;
-  return {
-    usedPct: finiteOrNull(value.usedPct),
-    resetsAt: finiteOrNull(value.resetsAt),
-    // The account's own reading gives no status: never "limit reached" from it.
-    status: from.kind === "pass_turn" && typeof value.status === "string" && WINDOW_STATUSES.has(value.status)
-      ? value.status as ClaudePassUseWindow["status"]
-      : null,
-    seenAt,
-    resetSinceSeen: value.resetSinceSeen === true,
-    from,
-  };
-}
-
-/** A pass's use through the guard, as `ClaudePassUseView`; null when the shape is not one ADE knows. */
-function readPassUse(value: unknown): ClaudePassUseView | null {
-  if (!isRecord(value)) return null;
-  if (value.state === "none_seen") return { state: "none_seen" };
-  if (value.state !== "seen") return null;
-  const models: Partial<Record<"opus" | "sonnet", ClaudePassUseWindow>> = {};
-  if (isRecord(value.models)) {
-    for (const family of ["opus", "sonnet"] as const) {
-      const window = readUseWindow(value.models[family]);
-      if (window) models[family] = window;
-    }
-  }
-  const fiveHour = readUseWindow(value.fiveHour);
-  const weekly = readUseWindow(value.weekly);
-  const windows = [fiveHour, weekly, models.opus, models.sonnet].filter((window): window is ClaudePassUseWindow => Boolean(window));
-  if (windows.length === 0) return { state: "none_seen" };
-  const newest = windows.reduce((best, window) => (window.seenAt > best.seenAt ? window : best));
-  return { state: "seen", lastSeenAt: newest.seenAt, fiveHour, weekly, models, from: { ...newest.from, seenAt: newest.seenAt } };
-}
-
-/**
- * `claudePasses` from a status read, through one guard. The shared type is
- * `ClaudePassStatusEntry[]`, but the cloud part comes from a cloud computer's
- * brain, which can run an older or newer runtime than this app and send
- * another shape. An entry with a missing or wrong field is skipped, never
- * guessed.
- */
-export function readClaudePasses(status: ProviderLoginStatus | null | undefined): CloudPassRow[] {
-  const rows: CloudPassRow[] = [];
-  for (const entry of (status?.claudePasses ?? []) as unknown[]) {
-    if (!isRecord(entry) || typeof entry.key !== "string") continue;
-    if (entry.unreadable === true) {
-      rows.push({ key: entry.key, unreadable: true });
-      continue;
-    }
-    if (
-      typeof entry.label !== "string"
-      || typeof entry.on !== "boolean"
-      || typeof entry.newChats !== "boolean"
-      || typeof entry.createdAt !== "number"
-      || typeof entry.endsInDays !== "number"
-      || typeof entry.state !== "string" || !PASS_STATES.has(entry.state)
-    ) continue;
-    rows.push({
-      key: entry.key,
-      unreadable: false,
-      label: entry.label,
-      email: typeof entry.email === "string" && entry.email.trim() ? entry.email : null,
-      check: typeof entry.check === "string" && PASS_CHECKS.has(entry.check) ? entry.check as ClaudePassCheck : "match",
-      on: entry.on,
-      newChats: entry.newChats,
-      madeOnLabel: typeof entry.madeOnLabel === "string" && entry.madeOnLabel.trim() ? entry.madeOnLabel : null,
-      createdAt: entry.createdAt,
-      renewedAt: finiteOrNull(entry.renewedAt),
-      expiresAt: finiteOrNull(entry.expiresAt),
-      expiresAtSource: entry.expiresAtSource === "claude" ? "claude" : "estimate",
-      endsInDays: entry.endsInDays,
-      state: entry.state as ClaudePassState,
-      endedAt: finiteOrNull(entry.endedAt),
-      upload: typeof entry.upload === "string" && PASS_UPLOADS.has(entry.upload) ? entry.upload as ClaudePassUpload : "account",
-      smartBalance: entry.smartBalance === true,
-      use: readPassUse(entry.use),
-    });
-  }
-  return rows;
-}
 
 // ── The two parts ────────────────────────────────────────────────────────
 

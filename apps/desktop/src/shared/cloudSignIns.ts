@@ -42,7 +42,7 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     env: "CLAUDE_CODE_OAUTH_TOKEN",
     keyName: "Claude sign-in",
     keyUrl: null,
-    note: "Sign in to Claude Code on each computer. Old Claude passes can be removed here.",
+    note: "Sign in to Claude Code on each computer.",
   },
   {
     id: "codex",

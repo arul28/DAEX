@@ -15,13 +15,14 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { providerInstanceLaunchEnv } from "../../../shared/cliLaunch";
 import type { AgentChatEvent, AgentChatSendArgs, AgentChatSession, AgentChatUsageAccount } from "../../../shared/types";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { billingOfAccount, type SpendCapBilling } from "../../../shared/spendCap";
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import { providerInstanceHasAccount } from "../../../shared/types/providerInstances";
 import { getModelDescriptorForPermissionMode } from "../../../shared/modelRegistry";
-import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
+import { unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
 import type { SpendCapDecision } from "../usage/budgetCapService";
 
 type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId">;
@@ -56,7 +57,7 @@ function routeOf(session: GateSession): string {
   return [session.provider, session.presetId ?? "", session.credentialId ?? "", session.instanceId ?? "", session.modelId ?? session.model ?? ""].join("\u0000");
 }
 
-export function createChatSpendCapGate<M extends { session: GateSession }>(deps: ChatSpendCapGateDeps<M>) {
+export function createChatSpendCapGate<M extends { session: GateSession; laneWorktreePath?: string }>(deps: ChatSpendCapGateDeps<M>) {
   const env = deps.env ?? process.env;
   const lastBilling = new Map<string, { route: string; billing: SpendCapBilling | "free" }>();
   const shownWarnings = new Set<string>();
@@ -149,7 +150,12 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
       if (session.provider === "claude" && (session.identityKey === "cto" || session.surface === "automation"
         || session.automationRunId || session.automationId)) {
         const plan = deps.resolveLaunchPlan(managed);
-        const refusal = unattendedClaudeRefusal(session.provider, { ...env, ...plan?.env });
+        const instance = deps.lookupInstance("claude", plan?.instanceId ?? session.instanceId ?? null);
+        const refusal = await unattendedClaudeTurnRefusal(session.provider, {
+          ...env,
+          ...providerInstanceLaunchEnv("claude", instance),
+          ...plan?.env,
+        }, managed.laneWorktreePath);
         if (refusal) return refuseTurn(managed, sent, refusal);
       }
       if (!deps.check) return null;
