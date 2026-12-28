@@ -1470,11 +1470,9 @@ export class ProjectScopeRegistry {
   /**
    * Executes a routed `file_request` against a registered project.
    *
-   * Already-booted targets run through their live sync service as before.
-   * Unbooted registered projects never boot a runtime here: arbitrary file
-   * requests fail with `project_not_open`, and jailed proof reads
-   * (`readArtifact` / `readArtifactRange`) read directly from disk and the
-   * project's read-only SQLite artifact table via `createSyncArtifactReads`.
+   * Proofs use the live service when ready, or the registered project's
+   * read-only artifact store. General file requests still require an open
+   * or opening runtime. Neither path starts one.
    */
   async executeFileRequest(
     projectId: string,
@@ -1490,22 +1488,24 @@ export class ProjectScopeRegistry {
       );
     }
     const resolvedProjectId = this.resolvePeerProjectId({ projectId: trimmedProjectId }, `files.${action}`);
-    const booted = this.getIfBooted(resolvedProjectId);
-    if (booted) {
-      const scope = await booted;
-      const syncService = scope.runtime.syncService;
-      if (!syncService) {
-        throw new Error(`Phone sync is not available for project ${trimmedProjectId}.`);
-      }
-      return await syncService.executeRemoteFileRequest(payload, context);
+    if (isSyncArtifactReadRequest(payload)) {
+      // A concurrent project open can stall or fail independently of its proofs.
+      const service = this.getIfReady(resolvedProjectId)?.runtime.syncService;
+      return service
+        ? service.executeRemoteFileRequest(payload, context)
+        : this.readColdProjectArtifact(resolvedProjectId, payload);
     }
-    if (!isSyncArtifactReadRequest(payload)) {
+    const scope = await this.getIfBooted(resolvedProjectId);
+    if (!scope) {
       throw Object.assign(
         new Error(`This ${BRAND.NAME} machine does not have project ${trimmedProjectId} open for file requests.`),
         { code: "project_not_open" },
       );
     }
-    return await this.readColdProjectArtifact(resolvedProjectId, payload);
+    if (!scope.runtime.syncService) {
+      throw new Error(`Phone sync is not available for project ${trimmedProjectId}.`);
+    }
+    return scope.runtime.syncService.executeRemoteFileRequest(payload, context);
   }
 
   private async readColdProjectArtifact(

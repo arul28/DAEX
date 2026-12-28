@@ -208,6 +208,20 @@ describe("ProjectScopeRegistry", () => {
       const blockedRegistry = new ProjectScopeRegistry(registry, { openStrikes: new ProjectOpenStrikes({ runtimeDir }) });
       await expect(blockedRegistry.executeFileRequest(second.projectId, { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true })).rejects.toMatchObject({ code: "project_folder_too_slow" });
 
+      // A concurrent project open can fail independently of a valid proof read.
+      const readProof = () => scopeRegistry.executeFileRequest(second.projectId,
+        { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true });
+      createAdeRuntimeMock.mockRejectedValueOnce(new Error("project startup failed"));
+      const opening = expect(scopeRegistry.get(second.projectId)).rejects.toThrow("project startup failed");
+      expect(scopeRegistry.getIfBooted(second.projectId)).not.toBeNull();
+      await Promise.all([opening, expect(readProof()).resolves.toMatchObject({ content: pngBytes.toString("base64") })]);
+      await scopeRegistry.dispose(second.projectId);
+
+      createAdeRuntimeMock.mockResolvedValueOnce({ dispose: vi.fn() });
+      await scopeRegistry.get(second.projectId);
+      await expect(readProof()).resolves.toMatchObject({ content: pngBytes.toString("base64") });
+      await scopeRegistry.dispose(second.projectId);
+
       // Already-booted targets keep routing through their live syncService.
       await scopeRegistry.get(second.projectId);
       await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true })).resolves.toEqual({ ok: true, action: "readArtifact" });
