@@ -17622,24 +17622,26 @@ export function createAgentChatService(args: {
   ): Promise<string | null> => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
+    const captureRoute = (currentPresetId: string, currentCredentialId: string) => ({
+      provider: managed.session.provider,
+      instanceId: managed.session.instanceId,
+      presetId: currentPresetId,
+      credentialId: currentCredentialId,
+    });
+    const hasRouteChanged = (snapshot: ReturnType<typeof captureRoute>) => (
+      managedSessions.get(managed.session.id) !== managed
+      || managed.session.provider !== snapshot.provider
+      || managed.session.instanceId !== snapshot.instanceId
+      || (managed.session.presetId?.trim() ?? "") !== snapshot.presetId
+      || (managed.session.credentialId?.trim() ?? "") !== snapshot.credentialId
+    );
     let presetId = managed.session.presetId?.trim() ?? "";
     let credentialId = managed.session.credentialId?.trim() ?? "";
     if (!presetId && !credentialId && managed.session.provider === "codex" && isAdeCloudComputer()) {
-      const snapshot = {
-        provider: managed.session.provider,
-        instanceId: managed.session.instanceId,
-        presetId,
-        credentialId,
-      };
+      const snapshot = captureRoute(presetId, credentialId);
       const storedCredentialId = await resolveCloudStoredOpenAiCredential(snapshot.instanceId);
-      const stillLive = managedSessions.get(managed.session.id) === managed;
-      const routeChanged = !stillLive
-        || managed.session.provider !== snapshot.provider
-        || managed.session.instanceId !== snapshot.instanceId
-        || (managed.session.presetId?.trim() ?? "") !== snapshot.presetId
-        || (managed.session.credentialId?.trim() ?? "") !== snapshot.credentialId;
-      if (routeChanged) {
-        if (!stillLive) return null;
+      if (hasRouteChanged(snapshot)) {
+        if (managedSessions.get(managed.session.id) !== managed) return null;
         if (attempt < 3) return launchRouteBlockReason(managed, metadata, attempt + 1);
         presetId = managed.session.presetId?.trim() ?? "";
         credentialId = managed.session.credentialId?.trim() ?? "";
@@ -17649,7 +17651,14 @@ export function createAgentChatService(args: {
         persistChatState(managed);
       }
     }
-    const refusal = await cloudSubscriptionRefusal(managed.session.provider, presetId, credentialId, managed.session.instanceId);
+    const refusalSnapshot = captureRoute(presetId, credentialId);
+    const refusal = await cloudSubscriptionRefusal(refusalSnapshot.provider, presetId, credentialId, refusalSnapshot.instanceId);
+    if (hasRouteChanged(refusalSnapshot)) {
+      if (managedSessions.get(managed.session.id) !== managed) return null;
+      if (attempt < 3) return launchRouteBlockReason(managed, metadata, attempt + 1);
+      presetId = managed.session.presetId?.trim() ?? "";
+      credentialId = managed.session.credentialId?.trim() ?? "";
+    }
     if (refusal) return refusal;
     if (!presetId && !credentialId) return null;
     if (resolveSessionLaunchPlan(managed)) return null;

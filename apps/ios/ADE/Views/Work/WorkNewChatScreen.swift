@@ -1108,13 +1108,27 @@ struct WorkNewChatScreen: View {
     workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil)
   }
 
+  private var isCloudTargetForSignIn: Bool {
+    isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey)
+  }
+
+  private var cloudCodexSignInFailed: Bool {
+    isCloudTargetForSignIn
+      && provider == "codex"
+      && cloudCredentialId == nil
+      && selectedPreset == nil
+      && cloudLaunches.accountSignIns == nil
+      && cloudLaunches.signInsError != nil
+  }
+
   private var hasSavedCloudCodexKey: Bool {
     cloudLaunches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
   }
 
   var cloudClaude: Bool {
-    workCloudClaudeRequiresCli(
-      onCloud: isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey),
+    guard !cloudCodexSignInFailed else { return false }
+    return workCloudClaudeRequiresCli(
+      onCloud: isCloudTargetForSignIn,
       provider: provider,
       credentialId: cloudCredentialId,
       presetId: selectedPreset?.id,
@@ -1477,9 +1491,14 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
-          if cloudClaude {
-            // An existing Cloud computer too: a saved key turns Chat on.
-            cloudClaudeControls.task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+          if cloudCodexSignInFailed {
+            WorkCloudCodexKeyRetryView {
+              cloudLaunches.signInsMayHaveChanged()
+              Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+            }
+            .padding(.horizontal, 22)
+          } else if cloudClaude {
+            cloudClaudeControls
           }
           composerBar
         }
@@ -1541,6 +1560,9 @@ struct WorkNewChatScreen: View {
       }
       carry.pageId = pageId
       carry.picks = next
+    }
+    .task(id: isCloudTargetForSignIn) {
+      if isCloudTargetForSignIn { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
     }
     .onAppear {
       // A sign-in or key may have changed since the last read: DAEX Cloud's next load reads them again.

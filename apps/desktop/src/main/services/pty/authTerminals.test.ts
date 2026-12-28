@@ -248,6 +248,31 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
     fs.mkdirSync(path.join(realHome, "config.toml"));
     await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toThrow();
     expect(spawn).toHaveBeenCalledTimes(4);
+
+    // 6. Disposing while commitStagedCodexAuth is writing leaves existing auth.json untouched,
+    // cleans up the abandoned temp file, and returns verified: false.
+    fs.rmSync(path.join(realHome, "config.toml"), { recursive: true, force: true });
+    const keptAuth = JSON.stringify({ tokens: { refresh_token: "must-not-be-overwritten" } });
+    fs.writeFileSync(path.join(realHome, "auth.json"), keptAuth, "utf8");
+    const cancelling = await createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 });
+    const cancellingStaging = (spawn.mock.calls[4]![2] as Record<string, string>).CODEX_HOME!;
+    fs.writeFileSync(path.join(cancellingStaging, "auth.json"), JSON.stringify({ tokens: { refresh_token: "cancelled-new" } }), "utf8");
+    const origWriteFile = fs.promises.writeFile.bind(fs.promises);
+    const writeSpy = vi.spyOn(fs.promises, "writeFile").mockImplementation(async (...args: Parameters<typeof fs.promises.writeFile>) => {
+      const result = await origWriteFile(...args);
+      if (typeof args[0] === "string" && path.basename(args[0]).startsWith(".auth.json.daex-")) {
+        await service.authTerminal({ ptyId: cancelling.ptyId, dispose: true });
+      }
+      return result;
+    });
+    try {
+      const cancelResult = await service.authTerminal({ ptyId: cancelling.ptyId, offset: 0, verify: true });
+      expect(cancelResult).toMatchObject({ verified: false, email: null });
+    } finally {
+      writeSpy.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(keptAuth);
+    expect(fs.readdirSync(realHome).filter((name) => name.startsWith(".auth.json.daex-"))).toEqual([]);
   } finally {
     savedLogin.mockRestore();
     vi.unstubAllEnvs();

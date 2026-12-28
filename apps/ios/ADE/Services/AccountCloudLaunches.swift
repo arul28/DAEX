@@ -178,6 +178,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// The whole answer of that read, for the new chat's free default
   /// (`workCloudNothingSignedIn`). Nil until read.
   @Published private(set) var accountSignIns: CloudAccountSignIns?
+  /// Error from the last failed `GET /cloud/sign-ins` read; nil when idle or succeeded.
+  @Published private(set) var signInsError: String?
 
   private var pollTask: Task<Void, Never>?
   /// Bumped for each poll loop and by `reset`: a loop clears the handle only while it is still the current one.
@@ -346,9 +348,13 @@ final class AccountCloudLaunchStore: ObservableObject {
     // Whether a desktop-only sign-in (Antigravity) already reached ADE Cloud.
     guard generation == accountGeneration else { return }
     let stamp = signInsStamp()
+    signInsError = nil
     do {
       noteAccountSignIns(try await client.accountSignIns(), readAt: stamp)
     } catch {
+      if stamp == signInsStamp() {
+        signInsError = cloudServerFailureMessage(error)
+      }
       cloudLaunchLog.notice("cloud_launches read=sign_ins failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
   }
@@ -364,6 +370,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// picker's list. Reads nothing by itself.
   func signInsMayHaveChanged() {
     signInsReadGeneration = nil
+    signInsError = nil
     signInsRevision &+= 1
   }
 
@@ -391,6 +398,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   private func keepSignIns(_ answer: CloudAccountSignIns) {
     carriedSignIns = answer.carried
     accountSignIns = answer
+    signInsError = nil
     signInsReadGeneration = answer.unknown ? nil : accountGeneration
   }
 
@@ -1360,6 +1368,8 @@ final class AccountCloudLaunchStore: ObservableObject {
     pollGeneration += 1
     carriedSignIns = [:]
     accountSignIns = nil
+    signInsError = nil
+    signInsReadGeneration = nil
     accountGeneration += 1
     catalog = nil
     catalogError = nil

@@ -111,6 +111,32 @@ struct WorkCloudCliNoteView: View {
   }
 }
 
+/// Compact inline retry notice shown when checking the account's saved Cloud OpenAI API key failed.
+struct WorkCloudCodexKeyRetryView: View {
+  let onRetry: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.caption)
+        .foregroundStyle(ADEColor.warning)
+      Text("Couldn't check your saved OpenAI API key.")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(2)
+      Spacer(minLength: 4)
+      Button("Try again", action: onRetry)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.accent)
+        .buttonStyle(.plain)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
+    .modifier(WorkComposerTabSurface(tint: ADEColor.warning))
+  }
+}
+
 // MARK: - The request
 
 extension WorkChatStartRequest {

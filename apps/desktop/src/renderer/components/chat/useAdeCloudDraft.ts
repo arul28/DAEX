@@ -482,11 +482,13 @@ function useAntigravityCarried(
     codexSavedKey: boolean | null;
   } | null>(null);
   const scope = useAccountScope();
+  const readSeqRef = useRef(0);
   // A fresh web draft keys the read on the draft, so Antigravity coming and
   // going reads nothing more. Both keys name the account: another account reads again.
   const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : wanted ? "antigravity" : codexKeyWanted ? "codex-key" : null;
   const readKey = base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
   const read = useCallback((key: string, isCancelled: () => boolean) => {
+    const seq = ++readSeqRef.current;
     const stamp = accountReadStamp();
     // ADE Web reads the account's sign-ins (`GET /cloud/sign-ins`), whose
     // `carried` answers Antigravity and whose facts answer the free default.
@@ -512,7 +514,7 @@ function useAntigravityCarried(
         : Promise.resolve({ carried: null, nothingSignedIn: null, codexSavedKey: null });
     void reply.then(
       (value) => {
-        if (!isCancelled() && isAccountReadCurrent(stamp)) {
+        if (!isCancelled() && seq === readSeqRef.current && isAccountReadCurrent(stamp)) {
           setAnswer((last) => ({
             key,
             ...value,
@@ -523,19 +525,23 @@ function useAntigravityCarried(
       },
       // Unknown stays unknown; the next focus or visibility return reads again.
       (error: unknown) => {
-        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null, codexSavedKey: null });
+        if (!isCancelled() && seq === readSeqRef.current) {
+          setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null, codexSavedKey: null });
+        }
         captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
       },
     );
   }, []);
   useEffect(() => {
     // The last draft's or account's answer is not this one's (the next fresh draft reads again).
+    readSeqRef.current += 1;
     setAnswer(null);
     if (!readKey) return undefined;
     let cancelled = false;
     read(readKey, () => cancelled);
     return () => {
       cancelled = true;
+      readSeqRef.current += 1;
     };
   }, [read, readKey]);
   // Only while Antigravity or Codex key check is active: a sign-in on the computer/settings, then back here.

@@ -170,6 +170,67 @@ describe("Claude CLI launch sign-in", () => {
     }
   });
 
+  it("handles DELETE /cloud/sign-ins/codex honestly across own-shared, cloud-mirrored, and empty vault states", async () => {
+    const store = new Map<string, { scope: string; kind: string; key: string; value: string; updatedAt: string }>();
+    const rowId = (kind: string, key: string) => `${kind}:${key}`;
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "GET" && url.pathname === "/attention/account/vault/keys") {
+            const kind = url.searchParams.get("kind");
+            const items = [...store.values()]
+              .filter((row) => !kind || row.kind === kind)
+              .map(({ value: _v, ...rest }) => rest);
+            return new Response(JSON.stringify({ ok: true, items }), { status: 200 });
+          }
+          if (method === "GET" && url.pathname === "/attention/account/vault/item") {
+            const kind = url.searchParams.get("kind") ?? "";
+            const key = url.searchParams.get("key") ?? "";
+            return new Response(JSON.stringify({ ok: true, item: store.get(rowId(kind, key)) ?? null }), { status: 200 });
+          }
+          if (method === "DELETE" && url.pathname.startsWith("/attention/account/vault/all/")) {
+            const [, , , , , rawKind, rawKey] = url.pathname.split("/");
+            store.delete(rowId(decodeURIComponent(rawKind ?? ""), decodeURIComponent(rawKey ?? "")));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (method === "GET" && url.pathname === "/attention/account/settings") {
+            return new Response(JSON.stringify({ settings: [], truncated: false }), { status: 200 });
+          }
+          return new Response("{}", { status: 404 });
+        },
+      },
+    });
+
+    // (a) API-store-only computer-shared `openai` key returns 409 and preserves `openai`.
+    store.set(rowId("provider_api_key", "openai"), {
+      scope: "all", kind: "provider_api_key", key: "openai", value: "sk-computer-shared", updatedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const ownOnlyDelete = await harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex");
+    expect(ownOnlyDelete.status).toBe(409);
+    expect(await ownOnlyDelete.json()).toMatchObject({ error: { code: "conflict", message: expect.stringMatching(/computer/i) } });
+    expect(store.has(rowId("provider_api_key", "openai"))).toBe(true);
+
+    // (b) Cloud-owned `openai#ade-cloud` removes cleanly with 200.
+    store.clear();
+    store.set(rowId("provider_api_key", "openai#ade-cloud"), {
+      scope: "all", kind: "provider_api_key", key: "openai#ade-cloud", value: "sk-cloud-only", updatedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const cloudDelete = await harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex");
+    expect(cloudDelete.status).toBe(200);
+    const cloudBody = await cloudDelete.json() as { signIns: Array<{ id: string; saved: boolean }> };
+    expect(cloudBody.signIns.find((entry) => entry.id === "codex")?.saved).toBe(false);
+    expect(store.has(rowId("provider_api_key", "openai#ade-cloud"))).toBe(false);
+
+    // (c) Empty DELETE stays idempotent 200.
+    const emptyDelete = await harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex");
+    expect(emptyDelete.status).toBe(200);
+    const emptyBody = await emptyDelete.json() as { signIns: Array<{ id: string; saved: boolean }> };
+    expect(emptyBody.signIns.find((entry) => entry.id === "codex")?.saved).toBe(false);
+  });
+
   it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;

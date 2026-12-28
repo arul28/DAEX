@@ -10157,7 +10157,7 @@ function AgentChatPaneContent({
       ? (sessionProvider === "codex" ? "codex" : "claude")
       : null;
   const claudeSubscriptionDraft = cloudSubscriptionProvider !== null;
-  const cloudCodexHasSavedKeyRef = useRef(false);
+  const cloudCodexSavedKeyStatusRef = useRef<"loading" | "saved" | "absent" | "unknown">("absent");
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -19548,7 +19548,9 @@ function AgentChatPaneContent({
     // A chat or a CLI session: a draft ADE Cloud can't run never falls through
     // to another machine (`cloudSend.notice` below keeps Send off).
     const cloudSend = adeCloudModeRef.current ? adeCloudSendRef.current : null;
-    if (cloudSend && kind === "chat" && claudeSubscriptionDraft && !(cloudSubscriptionProvider === "codex" && cloudCodexHasSavedKeyRef.current)) return;
+    if (cloudSend && kind === "chat" && claudeSubscriptionDraft
+      && !(cloudSubscriptionProvider === "codex"
+        && (cloudCodexSavedKeyStatusRef.current === "saved" || cloudCodexSavedKeyStatusRef.current === "unknown"))) return;
     // A picked computer with no copy of the project yet: the tab's machine and its lanes do not apply.
     const copyTarget = cloudSend ? null : draftCopyTargetRef.current;
     if (!cloudSend && !copyTarget && draftMachineUnavailableRef.current) {
@@ -26402,7 +26404,7 @@ function AgentChatPaneContent({
   });
   const cloudCodexKeyStatus = isWebClientMode() ? adeCloudWebCodexKeyStatus : adeCloudDesktopCodexKeyStatus;
   const cloudCodexHasSavedKey = cloudCodexKeyStatus === "saved";
-  cloudCodexHasSavedKeyRef.current = cloudCodexHasSavedKey;
+  cloudCodexSavedKeyStatusRef.current = cloudCodexKeyStatus;
   const effectiveCloudSubscriptionProvider: "claude" | "codex" | null =
     cloudSubscriptionProvider === "codex" && cloudCodexHasSavedKey
       ? null

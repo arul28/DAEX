@@ -2072,8 +2072,8 @@ struct ModelPickerContentPane: View {
       guard family == "claude" || family == "codex" else { return nil }
       return models.contains { !$0.isAvailable } ? family : nil
     }
-    if models.contains(where: { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }) { return "claude" }
-    if models.contains(where: { !$0.isAvailable && providerFamilyKey($0.provider) == "codex" }) { return "codex" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey(runtimeProvider($0)) == "claude" }) { return "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey(runtimeProvider($0)) == "codex" }) { return "codex" }
     return nil
   }
 
@@ -2162,6 +2162,7 @@ struct ModelPickerContentPane: View {
           model: model,
           style: rowStyle,
           catalogGroupKey: catalogGroupKey,
+          rowRuntimeProvider: runtimeProvider(model),
           isSelected: workModelIdsEquivalent(model.id, selectedModelId),
           isFavorite: favoriteIds.contains(model.id),
           isBusy: isBusy,
@@ -2592,6 +2593,7 @@ struct ModelPickerListRow: View {
   let model: WorkModelOption
   let style: ModelPickerRowStyle
   let catalogGroupKey: String?
+  var rowRuntimeProvider: String? = nil
   let isSelected: Bool
   let isFavorite: Bool
   let isBusy: Bool
@@ -2663,7 +2665,7 @@ struct ModelPickerListRow: View {
   }
 
   private var rowTerminalLoginProvider: String? {
-    let family = providerFamilyKey(model.provider)
+    let family = providerFamilyKey(rowRuntimeProvider ?? model.provider)
     return !model.isAvailable && (family == "claude" || family == "codex") && onClaudeLogin != nil ? family : nil
   }
 

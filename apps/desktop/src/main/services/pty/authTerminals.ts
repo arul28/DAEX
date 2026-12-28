@@ -81,14 +81,28 @@ async function fileNonEmpty(filePath: string): Promise<boolean> {
 }
 
 /** Atomically copy staged `auth.json` into `realHome` (same-dir rename avoids EXDEV). */
-async function commitStagedCodexAuth(stagingHome: string, realHome: string): Promise<void> {
+async function commitStagedCodexAuth(
+  stagingHome: string,
+  realHome: string,
+  isAlive: () => boolean,
+): Promise<boolean> {
+  if (!isAlive()) return false;
   const raw = await fs.promises.readFile(path.join(stagingHome, "auth.json"));
+  if (!isAlive()) return false;
   await fs.promises.mkdir(realHome, { recursive: true, mode: 0o700 });
+  if (!isAlive()) return false;
   const tmpPath = path.join(realHome, `.auth.json.daex-${randomUUID()}.tmp`);
   try {
     await fs.promises.writeFile(tmpPath, raw, { mode: 0o600 });
     await fs.promises.chmod(tmpPath, 0o600).catch(() => {});
-    await fs.promises.rename(tmpPath, path.join(realHome, "auth.json"));
+    // Final synchronous check + renameSync with zero async gap so a concurrent
+    // dispose can never have its saved auth.json overwritten after cancellation.
+    if (!isAlive()) {
+      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+      return false;
+    }
+    fs.renameSync(tmpPath, path.join(realHome, "auth.json"));
+    return true;
   } catch (error) {
     await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
     throw error;
@@ -109,6 +123,7 @@ type PrivateTerminal = {
   output: string;
   offset: number;
   exitCode: number | null;
+  disposed: boolean;
   expiry: NodeJS.Timeout;
   cleanup?: () => void;
   verify: () => Promise<{ verified: boolean; email: string | null }>;
@@ -124,6 +139,7 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
   const dispose = (id: string, options?: { sync?: boolean }) => {
     const entry = terminals.get(id);
     if (!entry) return;
+    entry.disposed = true;
     terminals.delete(id);
     clearTimeout(entry.expiry);
     entry.output = "";
@@ -196,17 +212,18 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
     let committedEmail: string | null = null;
     let verifying: ReturnType<PrivateTerminal["verify"]> | undefined;
     const entry: PrivateTerminal = {
-      pty, startedAt: Date.now(), lastInputSeq: -1, output: "", offset: 0, exitCode: null,
+      pty, startedAt: Date.now(), lastInputSeq: -1, output: "", offset: 0, exitCode: null, disposed: false,
       expiry: setTimeout(() => dispose(ptyId), 15 * 60_000),
       cleanup: cleanupStaging,
       verify() {
         return verifying ??= verify().finally(() => { verifying = undefined; });
       },
     };
+    const isAlive = () => !entry.disposed && terminals.get(ptyId) === entry;
     async function verify() {
       if (provider === "codex") {
         if (committed) {
-          return { verified: terminals.has(ptyId), email: terminals.has(ptyId) ? committedEmail : null };
+          return { verified: isAlive(), email: isAlive() ? committedEmail : null };
         }
         // Do not start an app-server on every poll: wait until the login saved something.
         const saved = stagingDir
@@ -215,11 +232,17 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
         if (!saved) return { verified: false, email: null };
         const account = await readNativeCodexAccount(stagingDir ?? codexHome!).catch(() => undefined);
         // That read starts Codex in the folder, so a window closed meanwhile leaves files behind.
-        if (!terminals.has(ptyId)) cleanupStaging();
-        if (account?.type !== "chatgpt" || !terminals.has(ptyId) || (entry.exitCode !== 0 && entry.exitCode !== null)) {
+        if (!isAlive()) cleanupStaging();
+        if (account?.type !== "chatgpt" || !isAlive() || (entry.exitCode !== 0 && entry.exitCode !== null)) {
           return { verified: false, email: null };
         }
-        if (stagingDir) await commitStagedCodexAuth(stagingDir, codexHome!);
+        if (stagingDir) {
+          const didCommit = await commitStagedCodexAuth(stagingDir, codexHome!, isAlive);
+          if (!didCommit) {
+            cleanupStaging();
+            return { verified: false, email: null };
+          }
+        }
         committed = true;
         committedEmail = typeof account.email === "string" ? account.email : null;
         cleanupStaging();

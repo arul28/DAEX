@@ -542,7 +542,13 @@ struct HubInlineComposer: View {
         .padding(10)
         .background(ADEColor.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
       }
-      if cloudClaude {
+      if cloudCodexSignInFailed {
+        WorkCloudCodexKeyRetryView {
+          cloudLaunches.signInsMayHaveChanged()
+          Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        }
+        .padding(.horizontal, 6)
+      } else if cloudClaude {
         WorkCloudCliNoteView(
           provider: provider == "codex" ? "codex" : "claude",
           paused: cloudCliBlocked,
@@ -1897,12 +1903,21 @@ struct HubInlineComposer: View {
     return workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
   }
 
+  private var cloudCodexSignInFailed: Bool {
+    pickedMachineIsCloud
+      && provider == "codex"
+      && cloudCredentialId == nil
+      && cloudLaunches.accountSignIns == nil
+      && cloudLaunches.signInsError != nil
+  }
+
   private var hasSavedCloudCodexKey: Bool {
     cloudLaunches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
   }
 
   var cloudClaude: Bool {
-    workCloudClaudeRequiresCli(
+    guard !cloudCodexSignInFailed else { return false }
+    return workCloudClaudeRequiresCli(
       onCloud: pickedMachineIsCloud,
       provider: provider,
       credentialId: cloudCredentialId,
