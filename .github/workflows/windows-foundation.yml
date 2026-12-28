@@ -140,6 +140,7 @@ jobs:
           src/services/runtime/brainCleanIdleExit.test.ts
           src/services/runtime/brainQuietAutoUpdater.test.ts
           src/services/runtime/localIpcListenOptions.test.ts
+          src/services/sync/rosterBuilder.test.ts
           src/services/sync/sharedSyncListener.test.ts
           src/services/sync/syncHostSingleton.test.ts
           src/services/sync/syncLoopbackCollision.test.ts

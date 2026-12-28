@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { removeTestTree } from "../../test/filesystem";
 import { createDefaultLeadConfig } from "../../../../desktop/src/shared/lead";
 import { SYNC_ROSTER_CHAT_PAGE_MAX, type SyncRosterProject } from "../../../../desktop/src/shared/types";
 import { buildRosterSnapshot, type RosterProjectRecord, type RosterScopeRegistry } from "./rosterBuilder";
@@ -11,10 +12,11 @@ import { pagedRosterProject, rosterChatsPage, ROSTER_PRIORITY_SNAPSHOT_CHATS } f
 
 const tempRoots: string[] = [];
 
-afterEach(() => {
+afterEach(async () => {
+  vi.restoreAllMocks();
   while (tempRoots.length > 0) {
     const dir = tempRoots.pop();
-    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    if (dir) await removeTestTree(dir);
   }
 });
 
@@ -78,10 +80,28 @@ const emptyScopeRegistry: RosterScopeRegistry = {
   isOpenBlocked: () => false,
 };
 
+function insertChats(dbPath: string, ids: string[]) {
+  const { DatabaseSync } = loadNodeSqlite();
+  const db = new DatabaseSync(dbPath);
+  try {
+    const insert = db.prepare(`
+      insert into terminal_sessions (id, lane_id, tool_type, title, status, last_output_at, chat_session_id)
+      values (?, 'lane-1', 'codex-chat', ?, 'running', ?, ?)
+    `);
+    ids.forEach((id, index) => insert.run(id, id, new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+      id === "child" ? "identity" : null));
+  } finally {
+    db.close();
+  }
+}
+
 describe("buildRosterSnapshot unbooted disk reads", () => {
   it("reads unbooted projects off-thread without blocking the event loop and caches unchanged DBs", async () => {
     const projectA = createUnbootedProject("a");
     const projectB = createUnbootedProject("b");
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(projectA.dbPath, past, past);
+    fs.utimesSync(projectB.dbPath, past, past);
     const registry = { list: () => [projectA.record, projectB.record] };
 
     // Confirm the event loop stays responsive while cold unbooted reads run:
@@ -114,18 +134,105 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(second[1]).toBe(first[1]);
   });
 
+  it("reads cold and newly visible chat metadata without synchronous file calls or exposing hidden chats", async () => {
+    const { rootPath, dbPath, record } = createUnbootedProject("sidecars");
+    const dir = resolveAdeLayout(rootPath).chatSessionsDir;
+    fs.mkdirSync(dir, { recursive: true });
+    const ids = Array.from({ length: 12 }, (_, i) => `chat-${i}`);
+    insertChats(dbPath, ["missing", "corrupt", "identity", "child", "side", ...ids]);
+    const write = (id: string, data: object) => fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(data));
+    fs.writeFileSync(path.join(dir, "corrupt.json"), "{");
+    write("identity", { identityKey: "cto", awaitingInput: true });
+    write("side", { sideChatParentSessionId: "chat-0", awaitingInput: true });
+    for (const id of ids) write(id, { provider: "codex", model: id });
+    write("chat-0", { awaitingInput: true, eventSequence: 42, historyGeneration: 3, sideChatSessionId: "side", sideChatTurnsBehind: 2 });
+    // The file precedes its database row, so the folder stays unchanged on extension.
+    write("later", { provider: "codex", model: "later" });
+    // Make the next SQLite write distinct even with the advanced sidecar clock.
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(dbPath, past, past);
+    const realNow = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+    const stats = vi.spyOn(fs, "statSync");
+    const reads = vi.spyOn(fs, "readFileSync");
+    const asyncStats = vi.spyOn(fs.promises, "stat");
+    const args = { projectRegistry: { list: () => [record] }, scopeRegistry: emptyScopeRegistry, hostProjectId: "host" };
+    const blocked = await buildRosterSnapshot({
+      ...args, scopeRegistry: { ...emptyScopeRegistry, isOpenBlocked: () => true },
+    });
+    expect(blocked[0]?.chats).toEqual([]);
+    expect(asyncStats.mock.calls.some(([file]) => String(file).startsWith(dir))).toBe(false);
+
+    const [first] = await buildRosterSnapshot(args);
+    expect(first.chats.map((chat) => chat.id)).toEqual([...ids].reverse().concat("corrupt", "missing"));
+    expect(first).toMatchObject({ runningCount: 0, attentionCount: 1 });
+    expect(first.chats.find((chat) => chat.id === "chat-0")).toMatchObject({
+      status: "awaiting", maxSequence: 42, historyGeneration: 3, sideChatSessionId: "side", sideChatTurnsBehind: 2,
+    });
+    expect(first.chats[0]).toMatchObject({ provider: "codex", model: "chat-11" });
+    insertChats(dbPath, ["later"]);
+    const [next] = await buildRosterSnapshot(args);
+    expect(next.chats.find((chat) => chat.id === "later")).toMatchObject({ model: "later" });
+    expect(next.chats.filter((chat) => chat.id !== "later")).toEqual(first.chats);
+    expect(stats.mock.calls.some(([file]) => String(file).startsWith(dir))).toBe(false);
+    expect(reads.mock.calls.some(([file]) => String(file).startsWith(dir))).toBe(false);
+  });
+
+  it("lets a newer scan finish while an earlier metadata read is pending and keeps the newer snapshot", async () => {
+    const { rootPath, dbPath, record } = createUnbootedProject("overlap");
+    const dir = resolveAdeLayout(rootPath).chatSessionsDir;
+    fs.mkdirSync(dir, { recursive: true });
+    insertChats(dbPath, ["one"]);
+    const file = path.join(dir, "one.json");
+    fs.writeFileSync(file, JSON.stringify({ model: "old" }));
+    const realNow = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+    let signal!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>((resolve) => { signal = resolve; });
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const read = fs.promises.readFile;
+    let pause = true;
+    vi.spyOn(fs.promises, "readFile").mockImplementation(async (target, options) => {
+      const data = await read(target, options);
+      if (target === file && pause) {
+        pause = false;
+        signal();
+        await gate;
+      }
+      return data;
+    });
+    const scan = () => buildRosterSnapshot({
+      projectRegistry: { list: () => [record] }, scopeRegistry: emptyScopeRegistry, hostProjectId: "host",
+    });
+    const older = scan();
+    try {
+      expect(await Promise.race([started.then(() => true), older.then(() => false)])).toBe(true);
+      fs.writeFileSync(file, JSON.stringify({ model: "newer" }));
+      expect((await scan())[0]?.chats[0]?.model).toBe("newer");
+    } finally {
+      resume();
+      await older;
+    }
+    expect((await older)[0]?.chats[0]?.model).toBe("old");
+    expect((await scan())[0]?.chats[0]?.model).toBe("newer");
+  });
+
   it("invalidates the freshness cache on a SQLite write and leaves no handles open", async () => {
     const projectA = createUnbootedProject("write-a");
-    const registry = { list: () => [projectA.record] };
-
-    const first = await buildRosterSnapshot({
-      projectRegistry: registry,
+    const scan = () => buildRosterSnapshot({
+      projectRegistry: { list: () => [projectA.record] },
       scopeRegistry: emptyScopeRegistry,
       hostProjectId: "host",
     });
+    // Model a filesystem tick spanning both commits, regardless of runner speed.
+    const tick = Math.floor(Date.now() / 1000);
+    fs.utimesSync(projectA.dbPath, tick, tick);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(tick * 1000);
+    const first = await scan();
     expect(first[0]?.lanes.map((lane) => lane.name)).toEqual(["Alpha"]);
+    expect((await scan())[0]).not.toBe(first[0]);
 
-    // A write to SQLite changes the header/WAL signature and invalidates cache.
     const { DatabaseSync } = loadNodeSqlite();
     const db = new DatabaseSync(projectA.dbPath);
     try {
@@ -137,12 +244,13 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
       db.close();
     }
 
-    const second = await buildRosterSnapshot({
-      projectRegistry: registry,
-      scopeRegistry: emptyScopeRegistry,
-      hostProjectId: "host",
-    });
+    // Closing the writer checkpoints the WAL. Advancing time alone must
+    // never turn an earlier unsettled read into a valid cache hit.
+    fs.utimesSync(projectA.dbPath, tick, tick);
+    clock.mockImplementation(() => new Date().getTime() + 60_000);
+    const second = await scan();
     expect(second[0]?.lanes.map((lane) => lane.name).sort()).toEqual(["Alpha", "Beta"]);
+    expect((await scan())[0]).toBe(second[0]);
   });
 
   it("handles missing databases cleanly without throwing", async () => {
