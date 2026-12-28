@@ -1039,29 +1039,25 @@ describe("DAEX Leads runtime contracts", () => {
     const extCardId = mirroredChildCardItemId("remote-child-cold", "cold-item-1");
     const extCard2Id = mirroredChildCardItemId("remote-child-cold", "cold-item-2");
     const makeCard = (parentSessionId: string, childItemId: string, mirroredId: string) => ({
-      parentSessionId,
-      childSessionId: "remote-child-cold",
-      childProjectRoot: "",
-      childItemId,
+      parentSessionId, childSessionId: "remote-child-cold", childProjectRoot: "", childItemId,
       request: {
-        requestId: mirroredId,
-        itemId: mirroredId,
-        source: "claude" as const,
-        kind: "question" as const,
+        requestId: mirroredId, itemId: mirroredId, source: "claude" as const, kind: "question" as const,
         title: "Approve migration",
         description: "Approve migration",
         questions: [
           { id: "api_key", question: "API key?", isSecret: true },
           { id: "env", question: "Environment?" },
         ],
-        allowsFreeform: true,
-        blocking: true,
-        canProceedWithoutAnswer: false,
-        turnId: null,
+        allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false, turnId: null,
       },
     });
+    const manager = "cold-cli-manager";
+    createColdSession(sessionService, manager, false);
+    const cliCard = makeCard(manager, "ask", mirroredChildCardItemId("remote-child-cold", "ask"));
+    const marked = { ...cliCard, request: { ...cliCard.request, providerMetadata: { cliChildCard: true } } };
     let externalEntries = [
       makeCard(coldLeadId, "cold-item-1", extCardId),
+      marked,
       makeCard(coldLeadResolveId, "cold-item-1", extCardId),
       makeCard(coldLeadResolveId, "cold-item-2", extCard2Id),
     ];
@@ -1070,17 +1066,18 @@ describe("DAEX Leads runtime contracts", () => {
       collectExternalChildPendingInputs: (parentId) => externalEntries.filter((entry) => entry.parentSessionId === parentId),
     });
     try {
+      const initial = await service.getChatEventHistory(manager);
+      expect(initial.events).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "approval_request", itemId: marked.request.itemId }),
+      }));
+      expect(service.receiveExternalChildPendingInput({
+        ...marked, kind: "open", eventKind: "tool_call", description: marked.request.description,
+      })).toBe(true);
+      expect(service.listPendingInputs({ sessionId: manager }).requests).toMatchObject([{ itemId: marked.request.itemId }]);
+
       // Unhydrated (cold) Lead accepts live open pushes and also surfaces mirrored cards on read paths.
       expect(service.receiveExternalChildPendingInput({
-        kind: "open",
-        parentSessionId: coldLeadId,
-        childSessionId: "remote-child-cold",
-        childProjectRoot: "",
-        childItemId: "cold-item-1",
-        eventKind: "command",
-        requestKind: "question",
-        description: "Approve migration",
-        request: externalEntries[0]!.request,
+        ...externalEntries[0]!, kind: "open", eventKind: "command", requestKind: "question", description: "Approve migration",
       })).toBe(true);
 
       const history = await service.getChatEventHistory(coldLeadId);

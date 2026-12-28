@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import type { AgentChatLocalFileRef, OpenProjectBinding } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
 import { sendAgentCliText } from "./agentCliTypeSend";
@@ -111,13 +111,44 @@ const CONTINUE_DRAFT_KEY_PREFIX = "ade.work.cliContinueDraft.";
 /** Tells a mounted continue box that its draft gained text. */
 export const CLI_CONTINUE_DRAFT_CHANGED_EVENT = "ade:cli-continue-draft-changed";
 
+// Include unflushed keystrokes in Put back, including when a wake replaces
+// the saved box or a late cancel finishes after the live box mounted.
+const unsavedDrafts = new Map<string, string>();
+const draftListeners = new Map<string, Set<() => void>>();
+
 export function readCliInputDraft(sessionId: string): string {
-  return readStorage(`${DRAFT_KEY_PREFIX}${sessionId}`) ?? "";
+  return unsavedDrafts.get(sessionId) ?? readStorage(`${DRAFT_KEY_PREFIX}${sessionId}`) ?? "";
+}
+
+function notifyDraft(sessionId: string) {
+  for (const listener of draftListeners.get(sessionId) ?? []) listener();
+}
+
+export function useCliInputDraft(sessionId: string) {
+  const subscribe = useCallback((listener: () => void) => {
+    const listeners = draftListeners.get(sessionId) ?? new Set();
+    listeners.add(listener);
+    draftListeners.set(sessionId, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) draftListeners.delete(sessionId);
+    };
+  }, [sessionId]);
+  const draft = useSyncExternalStore(subscribe, () => readCliInputDraft(sessionId));
+  const setDraft = useCallback((text: string) => {
+    unsavedDrafts.set(sessionId, text);
+    notifyDraft(sessionId);
+  }, [sessionId]);
+  return [draft, setDraft] as const;
 }
 
 /** Whether the draft reached storage (a full storage refuses it). */
 export function writeCliInputDraft(sessionId: string, text: string): boolean {
-  return writeStorage(`${DRAFT_KEY_PREFIX}${sessionId}`, text.trim() ? text : null);
+  const saved = writeStorage(`${DRAFT_KEY_PREFIX}${sessionId}`, text || null);
+  if (saved) unsavedDrafts.delete(sessionId);
+  else unsavedDrafts.set(sessionId, text);
+  notifyDraft(sessionId);
+  return saved;
 }
 
 /** Staged paths belong to one machine. Never store file bytes in a draft. */

@@ -25,6 +25,10 @@ import { PendingInputStack } from "../chat/PendingInputStack";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "../chat/PasswordLoginCard";
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
+import { useAdeCloudChatQueue } from "../../state/adeCloudChatQueue";
+import { adeCloudInstanceIdForBinding, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { CloudCliSendStatus, putBackCliMessage, usePendingCliSend } from "./CloudCliSendStatus";
+import { setCliInputMode } from "./cliInputBoxState";
 import { useAppStore } from "../../state/appStore";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { ChatReportingMenu } from "../chat/ChatReportingMenu";
@@ -490,7 +494,7 @@ export function CliActionsSidePane() {
   const { sessionId, account, childRows, stopChild, proof, proofCount, readProof, runtimePin } = state;
   return (
     <div
-      className="pointer-events-none absolute right-3 top-3 z-20 flex max-h-[calc(100%-1.5rem)] w-[min(16.5rem,calc(100%-1.5rem))] flex-col"
+      className="pointer-events-none absolute right-3 top-3 z-30 flex max-h-[calc(100%-1.5rem)] w-[min(16.5rem,calc(100%-1.5rem))] flex-col"
       data-testid="cli-actions-pane"
     >
       <div className="pointer-events-auto flex max-h-full min-h-0 w-full flex-col overflow-hidden rounded-xl border border-fg/[0.07] bg-[color:var(--work-sidebar-bg,#161618)] shadow-[0_20px_60px_-30px_rgba(0,0,0,0.8)]">
@@ -545,6 +549,10 @@ export function CliActionsSidePane() {
 
 export function useCliPromptBlocked() {
   return useContext(CliActionsContext)?.promptBlocked ?? false;
+}
+
+export function useCliHasPendingCards() {
+  return (useContext(CliActionsContext)?.cards.length ?? 0) > 0;
 }
 
 /**
@@ -614,6 +622,33 @@ function CliCardsOverlay() {
           </>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+/** A live CLI has no chat event stream to report a failed Cloud delivery. */
+export function CliCloudQueue({ sessionId, pin, onScreen, onPutBack }: {
+  sessionId: string;
+  pin: OpenProjectBinding | null;
+  onScreen: boolean;
+  onPutBack?: (text: string) => void;
+}) {
+  const index = useAdeCloudLaneComputers();
+  const instanceId = adeCloudInstanceIdForBinding(pin, index);
+  const pending = usePendingCliSend(sessionId);
+  const savedMachineKey = pending?.machineKey ?? (instanceId
+    ? index.computers.find((row) => row.instanceId === instanceId)?.machineKey
+      ?? index.cloudComputers.find((row) => row.instanceId === instanceId)?.machineKey
+    : null);
+  const queue = useAdeCloudChatQueue({ sessionId, pin, savedMachineKey: savedMachineKey ?? undefined, onScreen });
+  const blocked = useCliPromptBlocked();
+  if (blocked || (!queue.failed.length && !pending?.error)) return null;
+  return (
+    <div className="mx-auto max-h-[40%] w-full max-w-[var(--chat-column,46rem)] shrink-0 overflow-y-auto px-3 py-2" data-ph-mask="">
+      <CloudCliSendStatus sessionId={sessionId} queue={queue} onPutBack={onPutBack ?? ((text) => {
+        putBackCliMessage(sessionId, text);
+        setCliInputMode("box");
+      })} />
     </div>
   );
 }
@@ -821,7 +856,7 @@ function CliCard({
     );
   }
   // A provider approval without a form needs the child's own controls.
-  if (request.subagent && !request.questions.length) {
+  if (request.subagent && !request.questions.length && !request.providerMetadata?.cloudLaunchSignIn) {
     return <OpenChildSessionCard child={request.subagent} reason={request.title || request.description || "Needs you"} />;
   }
   const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>, picked?: AskQuestionDraftState) => {

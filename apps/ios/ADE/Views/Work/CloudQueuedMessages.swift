@@ -33,12 +33,14 @@ struct CloudQueuedMessagesView: View {
   let chatId: String
   /// Puts a failed message's text back in the composer. Nil: no "Put back".
   var onPutBack: ((String) -> Void)? = nil
+  /// Live sessions already show sign-in steps through followsCloudQueue.
+  var failuresOnly = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   private var syncService: SyncService { syncPublishes.service }
   var body: some View {
     let messages = store.visibleMessages(machineKey: accountMachineKey, chatId: chatId)
-      .filter { $0.state == "failed" || $0.state == "waiting_for_sign_in" }
+      .filter { $0.state == "failed" || (!failuresOnly && $0.state == "waiting_for_sign_in") }
     if !messages.isEmpty {
       let rows = VStack(alignment: .trailing, spacing: 8) {
         ForEach(messages, id: \.messageId) { message in

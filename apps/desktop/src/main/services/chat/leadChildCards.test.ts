@@ -240,9 +240,10 @@ describe("cards of a Lead's crew", () => {
     sessionService.create({ sessionId: id, laneId: "lane-1", toolType: "codex", title: "Worker" });
     Object.assign(sessionService.get(id)!, { orchestrationParentSessionId: middle, spawnKind: "subagent" });
     Object.assign(sessionService, { requestAttention: () => true });
+    expect(() => service.setSpawnKind({ sessionId: id, spawnKind: "peer", expectedParentSessionId: top })).toThrow(/parent changed/);
     const { itemId, answer } = await ask(id);
     const mirrored = mirroredChildCardItemId(id, itemId);
-    expect(cards(top)).toMatchObject([{ itemId: mirrored, subagent: { key: id } }]);
+    expect(cards(top)).toMatchObject([{ itemId: mirrored, subagent: { key: id }, providerMetadata: { cliChildCard: true } }]);
     expect(cards(middle)).toEqual([]);
     await expect(service.approveToolUse({ sessionId: top, itemId: mirrored, decision: "accept" })).rejects.toThrow(/person|user/i);
     await service.respondToInput({ sessionId: top, itemId: mirrored, decision: "accept", answers: { target: "prod" } });

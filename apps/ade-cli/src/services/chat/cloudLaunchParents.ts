@@ -57,7 +57,7 @@ export function createCloudLaunchParents(deps: {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
-  const waitingForLogin = new Map<string, { parentSessionId: string; target: string }>();
+  const waitingForLogin = new Map<string, { parentSessionId: string; signature: string }>();
   /** Ends whose report could not be saved, by child: told again with the next check, unless the launch changes first. */
   const unsavedEnds = new Map<string, { launch: ChatLaunchSnapshot; stoppedByParent: boolean }>();
   /**
@@ -392,17 +392,26 @@ export function createCloudLaunchParents(deps: {
       const parentSessionId = child.parentChatSessionId;
       const childItemId = "cli-cloud-sign-in";
       const login = launch.cloud?.signIn;
-      const terminal = login?.provider === "claude" && launch.cloud?.instanceId;
+      // Claude signs in on a private terminal. Only mirror its routing information.
+      const privateLogin = login?.provider === "claude" || login?.kind === "terminal";
+      const terminal = privateLogin ? launch.cloud?.instanceId : null;
       const waiting = (launch.kind === "cli" || terminal) && launch.phase === "running" && !launch.agentStarted && login;
-      const target = terminal ? JSON.stringify([terminal, launch.cloud?.machineKey]) : "cli";
+      const cloudLaunchSignIn = waiting && !privateLogin ? {
+        launchId: launch.launchId,
+        instanceId: launch.cloud?.instanceId ?? null,
+        machineKey: launch.cloud?.machineKey ?? null,
+        laneName: launch.laneName ?? null,
+        signIn: waiting,
+      } : null;
+      const signature = JSON.stringify(cloudLaunchSignIn ?? [terminal, launch.cloud?.machineKey]);
       const previous = waitingForLogin.get(childId);
-      const changed = previous?.parentSessionId !== parentSessionId || previous.target !== target;
-      if (previous && (!waiting || changed)) {
+      const changed = previous?.parentSessionId !== parentSessionId || previous.signature !== signature;
+      if (previous && (!waiting || previous.parentSessionId !== parentSessionId || (privateLogin && changed))) {
         waitingForLogin.delete(childId);
         chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous.parentSessionId, childSessionId: childId, childItemId, resolution: "cancelled" });
       }
       if (waiting && changed) {
-        waitingForLogin.set(childId, { parentSessionId, target });
+        waitingForLogin.set(childId, { parentSessionId, signature });
         const title = terminal ? "Sign in to Claude" : "Sign in needed on DAEX Cloud";
         const request = terminal
           ? claudeCloudSignInRequest(terminal, { itemId: childItemId, launchId: launch.launchId, machineKey: launch.cloud?.machineKey })
@@ -411,7 +420,9 @@ export function createCloudLaunchParents(deps: {
           kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",
           ...(child.peer ? { fromPeer: true } : {}),
           eventKind: "tool_call", requestKind: "structured_question", description: title,
-          request: buildMirroredChildPendingRequest(childId, launch.title || launch.laneName, request),
+          request: buildMirroredChildPendingRequest(childId, launch.title || launch.laneName, cloudLaunchSignIn
+            ? { ...request, providerMetadata: { ...request.providerMetadata, cloudLaunchSignIn } }
+            : request),
         });
       }
       // Only the launch as it is now is told.

@@ -60,12 +60,14 @@ struct TerminalSessionScreen: View {
   let session: TerminalSessionSummary
   let header: TerminalHeaderState
   let remoteTerminal: WorkRemoteTerminalContext?
+  let openChildSession: @MainActor (String) -> Void
   @Binding var actionError: String?
   @Environment(\.scenePhase) private var scenePhase
   #if DEBUG
   @Environment(\.cliPreview) private var cliPreview
   #endif
-  @State private var liveTurn: Bool?
+  @State private var liveStatus: TerminalCliStatus?
+  private var cliStatus: TerminalCliStatus { liveStatus ?? TerminalCliStatus(session) }
 
   @StateObject private var controller = TerminalSessionController()
   /// The session's machine, fixed when the screen opens. Nil for an older
@@ -79,9 +81,6 @@ struct TerminalSessionScreen: View {
   @State private var linkResuming = false
   /// The remote terminal's controller is active on the machine's light link.
   @State private var remoteTerminalActivated = false
-  @State private var signingIn = false
-  @State private var releasedHold: String?
-  @State private var releaseError: String?
   @State private var pasteboardHasStrings = false
   @State private var showReconnectingCaption = false
   @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = true
@@ -121,6 +120,9 @@ struct TerminalSessionScreen: View {
   private var lifecycleDecorated: some View {
     chromeDecorated
       .task(id: session.id) { handleAppear() }
+      // The roster is a fallback until the session itself answers. Its
+      // snapshots can lag both work.getSession and a successful action.
+      .onChange(of: session.id) { _, _ in liveStatus = nil }
       .onChange(of: statusColor, initial: true) { _, color in header.statusColor = color }
       .onChange(of: controller.hasExited, initial: true) { _, exited in header.hasExited = exited }
       .onChange(of: header.relaunchRevision) { _, _ in controller.reattachAfterRestart() }
@@ -136,9 +138,6 @@ struct TerminalSessionScreen: View {
       .onDisappear {
         controller.deactivate()
         remoteTerminalActivated = false
-      }
-      .onChange(of: session.signInNeeded) { _, need in
-        if need == nil { releasedHold = nil; releaseError = nil }
       }
       .onChange(of: syncService.connectionState) { (_, _: RemoteConnectionState) in refreshLinkLive() }
       .onChange(of: syncService.presentedLink) { (_, _: SyncPresentedLink) in refreshLinkLive() }
@@ -161,20 +160,44 @@ struct TerminalSessionScreen: View {
         sync: syncService, sessionId: session.id, machineKey: sessionMachineKey,
         projectId: remoteTerminal?.projectId, live: linkLive
       )
-      let hidePrompt = isAgentCli && messageBarOn && workChatComposerBlocksFreeformInput(pendingInputs)
+      let hold = cliStatus.signIn
+      let canCompose = !controller.hasExited && hold == nil
+      let blocked = isAgentCli && workChatComposerBlocksFreeformInput(pendingInputs)
+      let hidePrompt = messageBarOn && canCompose && blocked
       let visibleHeight = hidePrompt ? 0 : inputHeight
-      terminalStack
+      terminalStack(target: target)
         .background(Color.black.ignoresSafeArea())
         // Only the bottom controls reserve space. A blocking request covers
         // the mounted bar without changing SwiftTerm's row count.
         .safeAreaInset(edge: .bottom, spacing: 0) {
           VStack(spacing: 0) {
-            if controller.hasExited {
+            if isAgentCli, !hidePrompt, let key = sessionMachineKey, syncService.isCloudFleetKey(key),
+               let accountKey = syncService.cloudAccountMachineKey(fleetKey: key) {
+              CloudQueuedMessagesView(
+                accountMachineKey: accountKey, chatId: session.id,
+                onPutBack: canCompose && !blocked ? putBack : nil, failuresOnly: true
+              )
+              .textSelection(.enabled)
+              .adeReplayMasked()
+            }
+            if let hold, !controller.hasExited {
+              TerminalSignInHold(
+                target: target, need: hold, provider: providerFamilyKey(hold.provider ?? session.resumeMetadata?.provider ?? runtimeLabel),
+                instanceId: session.resumeMetadata?.launch.instanceId ?? session.resumeMetadata?.instanceId
+              ) {
+                guard cliStatus.signIn == hold else { return }
+                var next = cliStatus
+                next.signIn = nil
+                liveStatus = next
+                if !messageBarOn { controller.makeTerminalView().becomeFirstResponder() }
+              }
+              .id([session.id, hold.provider, hold.reason, hold.since])
+            } else if controller.hasExited {
               resumeBar
             } else if isAgentCli && messageBarOn {
               TerminalMessageBar(
                 draft: messageDraft, target: target, runtimeLabel: session.resumeMetadata?.provider ?? runtimeLabel,
-                blocked: hidePrompt, focusRequest: messageBarFocusRequest, busy: liveTurn ?? terminalTurnRunning(session),
+                blocked: hidePrompt, focusRequest: messageBarFocusRequest, busy: cliStatus.running,
                 send: { text, refs, id in await sendMessage(text, attachments: refs, clientMessageId: id) }
               )
               .equatable()
@@ -199,9 +222,9 @@ struct TerminalSessionScreen: View {
             }
             if isAgentCli && !controller.hasExited {
               TerminalCliInputs(
-                target: target, provider: runtimeLabel, active: scenePhase == .active,
+                target: target, openChildSession: openChildSession, provider: runtimeLabel, active: scenePhase == .active,
                 height: surface.size.height, inputHeight: visibleHeight,
-                liveTurn: $liveTurn, actionError: $actionError, pending: $pendingInputs
+                liveStatus: $liveStatus, actionError: $actionError, pending: $pendingInputs
               )
             }
           }
@@ -211,61 +234,18 @@ struct TerminalSessionScreen: View {
     .ignoresSafeArea(.container, edges: bottomIgnoredEdges)
   }
 
-  private var signInHost: ProviderAccountsHost? {
-    if remoteTerminal != nil { return remoteConnection }
-    guard syncService.focusedMachineKey == sessionMachineKey else { return nil }
-    return syncService
-  }
-
-  private var claudeSignIn: some View {
-    VStack(spacing: 6) {
-      if let releaseError {
-        Text(releaseError).font(.caption).foregroundStyle(.secondary)
-        Button("Retry resume") { Task { await resumeAfterSignIn() } }
-      } else {
-        Button("Sign in to Claude") { signingIn = true }
-          .buttonStyle(.borderedProminent)
-          .tint(Color(red: 217 / 255, green: 119 / 255, blue: 87 / 255))
-          .disabled(!linkLive || signInHost?.providerAccountsConnected != true)
-      }
-    }
-    .padding(10)
-    .sheet(isPresented: $signingIn) {
-      if let host = signInHost {
-        ClaudeTerminalSignInSheet(
-          host: host,
-          machineName: remoteConnection?.hostName ?? syncService.hostName ?? "This computer",
-          instanceId: session.resumeMetadata?.launch.instanceId ?? session.resumeMetadata?.instanceId
-        ) { _ in Task { await resumeAfterSignIn() } }
-      }
-    }
-  }
-
-  private func resumeAfterSignIn() async {
-    let args = ["sessionId": session.id, "action": "signed-in"]
-    do {
-      if let remoteTerminal {
-        guard let remoteConnection else { throw URLError(.notConnectedToInternet) }
-        _ = try await remoteConnection.sendCommand(
-          action: "work.releaseSignInHold", args: args,
-          projectId: remoteTerminal.projectId, projectRootPath: remoteTerminal.rootPath
-        )
-      } else {
-        guard let host = signInHost else { throw URLError(.notConnectedToInternet) }
-        _ = try await host.runProviderAccountsCommand("work.releaseSignInHold", args: args)
-      }
-      releaseError = nil
-      releasedHold = session.id
-      controller.makeTerminalView().becomeFirstResponder()
-    } catch {
-      releaseError = error.localizedDescription
-    }
-  }
-
-  private var terminalStack: some View {
+  private func terminalStack(target: TerminalAgentTarget) -> some View {
     VStack(spacing: 0) {
-      if session.signInNeeded?.provider == "claude", releasedHold != session.id {
-        claudeSignIn
+      if isAgentCli, let parent = cliStatus.parent, let kind = cliStatus.kind, kind != .legacyUntyped {
+        TerminalCliLineage(
+          target: target, session: session, parent: parent, kind: kind, actionError: $actionError
+        ) { updated in
+          guard cliStatus.parent == parent else { return }
+          var next = cliStatus
+          next.kind = updated
+          liveStatus = next
+        }
+        .id(parent)
       }
       SwiftTermSessionView(controller: controller)
         .adeReplayMasked()
@@ -281,8 +261,11 @@ struct TerminalSessionScreen: View {
           }
         }
         .overlay(alignment: .top) {
-          if isWatchedAgentCli && session.signInNeeded == nil && linkLive && !controller.hasExited {
-            TerminalCliSponsoredOverlay(instanceId: sponsoredViewerInstanceId, sessionId: session.id, controller: controller)
+          if isWatchedAgentCli && cliStatus.signIn == nil && linkLive && !controller.hasExited {
+            TerminalCliSponsoredOverlay(
+              instanceId: sponsoredViewerInstanceId, sessionId: session.id, controller: controller,
+              hasPendingInputs: !pendingInputs.isEmpty
+            )
               .id(session.id)
           }
         }
@@ -346,6 +329,13 @@ struct TerminalSessionScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.opacity(0.35))
     }
+  }
+
+  private func putBack(_ text: String) {
+    messageDraft.text = messageDraft.text.isEmpty ? text : messageDraft.text + "\n" + text
+    messageBarOn = true
+    controller.dismissKeyboard()
+    messageBarFocusRequest += 1
   }
 
   private func handleAppear() {
@@ -910,13 +900,188 @@ private struct TerminalAgentTarget: Equatable {
     }
   }
 
-  @MainActor func read(_ action: String) async throws -> Any {
+  @MainActor func perform(_ action: String, args: [String: Any] = [:]) async throws -> Any {
     try requireLive()
     let scope = sync.chatCommandScope(for: sessionId)
     return try await sync.sendCommand(
-      action: action, args: ["sessionId": sessionId], disconnectOnTimeout: false,
+      action: action, args: args.merging(["sessionId": sessionId]) { _, id in id }, disconnectOnTimeout: false,
       targetProjectId: scope.projectId, targetProjectRootPath: scope.rootPath, queueWhenOffline: false
     )
+  }
+}
+
+/// Only these fields of work.getSession affect terminal controls. A remote
+/// roster row can predate a hold or a change of reporting.
+private struct TerminalCliStatus: Equatable {
+  let running: Bool
+  var signIn: TerminalSignInNeed?
+  let parent: String?
+  var kind: AgentChatSpawnKind?
+
+  init(_ row: TerminalSessionSummary) {
+    running = terminalTurnRunning(row)
+    signIn = row.signInNeeded
+    parent = workOrchestrationParentId(row, summary: nil)
+    kind = workSpawnKind(row, summary: nil)
+  }
+}
+
+private struct TerminalCliLineage: View {
+  let target: TerminalAgentTarget
+  let session: TerminalSessionSummary
+  let parent: String
+  let kind: AgentChatSpawnKind
+  @Binding var actionError: String?
+  let onChange: (AgentChatSpawnKind) -> Void
+  @State private var showingTakeover = false
+  @State private var changing = false
+
+  var body: some View {
+    let sync = target.sync
+    let title = workParentChatRowId(parent).flatMap { id in
+      sync.chatSummaryCache[id]?.title ?? sync.remoteMachineRosterChat(sessionId: id)?.title
+    }
+    let reporting = kind == .subagent
+    let enabled = !changing && target.live && target.ownsRoute
+    HStack {
+      WorkSubagentLineageBreadcrumb(reporting: reporting, parentTitle: title) {
+        sync.openParentChat(of: session, sessionId: session.id, reportingTo: parent)
+      }
+      if sync.supportsChatRemoteAction("chat.setSpawnKind", sessionId: session.id) {
+        Button(reporting ? "Take over" : "Hand back") {
+          if reporting { showingTakeover = true }
+          else { Task { await setReporting(true) } }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(!enabled)
+        .popover(isPresented: $showingTakeover) {
+          WorkSubagentTakeoverBanner(
+            subject: "session", parentTitle: title, takeOverEnabled: enabled, keepReportingEnabled: !changing,
+            onTakeOver: { await setReporting(false) }, onKeepReporting: { showingTakeover = false }
+          )
+          .frame(idealWidth: 300)
+          .presentationCompactAdaptation(.popover)
+        }
+      }
+    }
+    .padding(.horizontal, 10)
+    .onChange(of: kind) { _, _ in showingTakeover = false }
+  }
+
+  private func setReporting(_ reports: Bool) async {
+    guard !changing else { return }
+    changing = true
+    defer { changing = false; showingTakeover = false }
+    do {
+      try target.requireLive()
+      try await target.sync.setWorkSessionReporting(session, reports: reports, expectedParent: parent)
+      onChange(reports ? .subagent : .peer)
+      ADEHaptics.light()
+    } catch {
+      actionError = error.localizedDescription
+    }
+  }
+}
+
+/// A held first message belongs to the host. Only release the hold here,
+/// never type or resend the prompt from this phone.
+private struct TerminalSignInHold: View {
+  let target: TerminalAgentTarget
+  let need: TerminalSignInNeed
+  let provider: String
+  let instanceId: String?
+  let onReleased: () -> Void
+  @State private var showingSignIn = false
+  @State private var releasing = false
+  @State private var problem: String?
+
+  private var host: ProviderAccountsHost? {
+    guard target.ownsRoute else { return nil }
+    return target.sync.accountsHost(ofChat: target.sessionId)
+  }
+
+  var body: some View {
+    let machine = target.sync.chatMachineName(sessionId: target.sessionId) ?? "this computer"
+    let label = workProviderSignInLabel(provider)
+    let kind = workProviderSignInKind(provider)
+    let connected = target.live && target.ownsRoute
+    let supported = target.sync.canInvokeChatRemoteAction("work.releaseSignInHold", sessionId: target.sessionId)
+    let native = kind != .settings && host?.supportsProviderAccountsAction(settingsProviderSignInAction(kind)) == true
+    VStack(alignment: .leading, spacing: 8) {
+      Label("Sign in to \(label) on \(machine)", systemImage: "person.crop.circle")
+        .font(.subheadline.weight(.semibold))
+      if !connected {
+        Text("Reconnect to continue.").font(.caption)
+      } else if !supported {
+        Text("Continue on \(machine) to open this session.").font(.caption)
+      } else {
+        if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
+        HStack {
+          if provider == "claude" {
+            if problem != nil {
+              Button("Retry resume") { release(signedIn: true) }
+            } else {
+              Button("Sign in to Claude") { showingSignIn = true }
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
+                .disabled(host?.providerAccountsConnected != true)
+            }
+          } else {
+            if native {
+              Button("Sign in") { showingSignIn = true }
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
+            } else {
+              Button("Settings") {
+                if let url = URL(string: "daex://settings/agents.providers") { DeepLinkRouter.shared.handle(url) }
+              }
+            }
+            Button("I’ve signed in") { release(signedIn: true) }
+            Spacer(minLength: 0)
+            Button("Open anyway") { release(signedIn: false) }
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(releasing)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .adeKitCard()
+    .padding(10)
+    .sheet(isPresented: $showingSignIn) {
+      if let host {
+        if provider == "claude" {
+          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId) { _ in
+            release(signedIn: true)
+          }
+        } else {
+          ProviderSignInSheet(
+            provider: provider, machineName: machine, host: host, instanceId: instanceId,
+            expected: nil, readAccount: { nil }, onDone: { release(signedIn: true) }
+          )
+          .presentationDetents([.large])
+        }
+      }
+    }
+  }
+
+  private func release(signedIn: Bool) {
+    guard !releasing else { return }
+    releasing = true
+    problem = nil
+    Task {
+      defer { releasing = false }
+      do {
+        let result = try await target.perform(
+          "work.releaseSignInHold", args: ["action": signedIn ? "signed-in" : "open-anyway"]
+        )
+        guard (result as? [String: Any])?["released"] as? Bool == true else {
+          problem = "The computer didn’t release this session. Check its status and try again."
+          return
+        }
+        onReleased()
+      } catch {
+        problem = error.localizedDescription
+      }
+    }
   }
 }
 
@@ -1178,11 +1343,12 @@ private struct TerminalMessageBar: View, Equatable {
 /// current cards while this screen is visible, independently of PTY traffic.
 private struct TerminalCliInputs: View {
   let target: TerminalAgentTarget
+  let openChildSession: @MainActor (String) -> Void
   let provider: String
   let active: Bool
   let height: CGFloat
   let inputHeight: CGFloat
-  @Binding var liveTurn: Bool?
+  @Binding var liveStatus: TerminalCliStatus?
   @Binding var actionError: String?
   #if DEBUG
   @Environment(\.cliPreview) private var cliPreview
@@ -1221,6 +1387,7 @@ private struct TerminalCliInputs: View {
           } },
           applePlanRefreshHandler: { id in { plan in await refreshPlan(id, plan) } },
           cardCloseHandler: { id in { await answer(id, .cancel) } },
+          openChildSession: openChildSession, canAct: connected,
           catalogMachine: target.sync.remoteChatConnection(for: target.sessionId).map { .host($0) } ?? .automatic
         )
         .padding(.horizontal, 12)
@@ -1250,7 +1417,7 @@ private struct TerminalCliInputs: View {
     var reported = Set<String>()
     @MainActor func read<T>(_ action: String, decode: (Any) throws -> T) async -> T? {
       do {
-        let raw = try await target.read(action)
+        let raw = try await target.perform(action)
         return try decode(raw)
       } catch {
         if !Task.isCancelled, target.live, target.ownsRoute, reported.insert(action).inserted {
@@ -1273,11 +1440,12 @@ private struct TerminalCliInputs: View {
       }
       // A remote roster row is a launch snapshot. A live session read is
       // also needed when a turn starts from the raw terminal or another device.
+      let previous = liveStatus
       if !Task.isCancelled, target.sync.canInvokeChatRemoteAction("work.getSession", sessionId: target.sessionId),
          let row = await read("work.getSession", decode: { try target.sync.decode($0, as: TerminalSessionSummary.self) }),
-         row.id == target.sessionId, !Task.isCancelled {
-        let running = terminalTurnRunning(row)
-        if liveTurn != running { liveTurn = running }
+         row.id == target.sessionId, !Task.isCancelled, liveStatus == previous {
+        let status = TerminalCliStatus(row)
+        if previous != status { liveStatus = status }
       }
       let interval = target.sync.prefersReducedSyncLoad ? 6 : 3
       do { try await Task.sleep(for: .seconds(interval)) } catch { return }
@@ -1285,7 +1453,8 @@ private struct TerminalCliInputs: View {
   }
 
   /// Feed the same request envelope through the chat fold, preserving
-  /// providerMetadata (Apple plan, Cloud credits, connect and secret fields).
+  /// providerMetadata. The fold splits cliCard, child waits and launch sign-in
+  /// into session cards before the generic question fallback can see them.
   /// The synthetic cli-prompt is the provider's own interactive PTY menu.
   private func cliCards(_ requests: [[String: Any]]) -> [WorkPendingInputItem] {
     let envelopes = requests.enumerated().compactMap { index, request -> WorkChatEnvelope? in
@@ -1368,19 +1537,21 @@ struct TerminalCliSponsoredOverlay: View {
   let instanceId: String?
   let sessionId: String
   @ObservedObject var controller: TerminalSessionController
+  var hasPendingInputs = false
   @StateObject private var slot = WorkSponsoredSlotModel()
   @State private var reportedTurnId: String?
 
   var body: some View {
     let turn = controller.cliTurn
+    let waiting = hasPendingInputs || (turn?.active == false && turn?.endedAt == nil)
     VStack(spacing: 0) {
-      if let instanceId, let finished = turn?.finished {
+      if !waiting, let instanceId, let finished = turn?.finished {
         // The shared reply slot owns the one-time consent question and notice.
         WorkSponsoredReplySlot(instanceId: instanceId, sessionId: sessionId, turn: finished, cli: true, slot: slot, dockAvailable: true)
       }
       WorkSponsoredDockSlot(
         instanceId: instanceId, sessionId: sessionId, turnActive: turn?.active == true,
-        waitingOnPerson: turn?.active == false && turn?.endedAt == nil,
+        waitingOnPerson: waiting,
         turn: turn?.finished, slot: slot, chatTitle: "Interactive CLI", sentTurn: turn?.sent, cli: true
       )
     }

@@ -8654,6 +8654,8 @@ export type AgentChatArchiveArgs = {
 
 export type AgentChatSetSpawnKindArgs = {
   sessionId: string;
+  /** Refuse a stale reporting change if the displayed parent has changed. */
+  expectedParentSessionId?: string;
   spawnKind: AgentChatSpawnKind;
   /**
    * The CTO or scout that started the chat, stopping its reports itself: set
