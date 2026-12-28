@@ -170,12 +170,16 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var messageSends: [String: Int] = [:]
   @Published private(set) var catalog: CloudModelCatalog?
   @Published private(set) var catalogError: String?
+  private var catalogRevision = 0
+  private var catalogReadAt: Date?
   /// Provider sign-ins ADE desktop carried to ADE Cloud (`carried` of
   /// `GET /cloud/sign-ins`), read with the catalog. Empty until read.
   @Published private(set) var carriedSignIns: [String: Bool] = [:]
   /// The whole answer of that read, for the new chat's free default
   /// (`workCloudNothingSignedIn`). Nil until read.
   @Published private(set) var accountSignIns: CloudAccountSignIns?
+  /// Error from the last failed `GET /cloud/sign-ins` read; nil when idle or succeeded.
+  @Published private(set) var signInsError: String?
 
   private var pollTask: Task<Void, Never>?
   /// Bumped for each poll loop and by `reset`: a loop clears the handle only while it is still the current one.
@@ -184,7 +188,12 @@ final class AccountCloudLaunchStore: ObservableObject {
   private var accountGeneration = 0
   /// The account generation whose ADE Cloud sign-ins were read: a read that
   /// failed or was cancelled leaves it behind, so the next load reads again.
-  private var signInsReadGeneration: Int?
+  @Published private(set) var signInsReadGeneration: Int?
+  /// True only once `accountSignIns` reflects a completed read since the last
+  /// `signInsMayHaveChanged()` or account switch (not a stale cached value while a reload is in flight).
+  var hasCurrentAccountSignIns: Bool {
+    signInsReadGeneration == accountGeneration && accountSignIns != nil
+  }
   /// Bumped when a save's answer lands or the sign-ins may have changed: a
   /// read that started before it is older than what the store knows.
   private var signInsRevision = 0
@@ -252,9 +261,66 @@ final class AccountCloudLaunchStore: ObservableObject {
     hiddenIds.contains(launchId)
   }
 
+  /// The connections list expires sooner than the catalog. A change made on
+  /// another computer should reach the picker as soon as Settings sees it.
+  func reconcileApiConnections(_ items: [ApiConnectionItem], using sync: SyncService) {
+    guard let catalog else { return }
+    var expected: [String: (item: ApiConnectionItem, displayName: String)] = [:]
+    for item in items where item.whereScope.allowsCloud {
+      for model in item.models {
+        let id = openCodeRegistryId(source: "daex-\(item.id)", modelId: model)
+        expected[id] = (item, item.displayName(forModel: model))
+      }
+    }
+    let models = catalog.providers.first { $0.provider == "opencode" }?.models ?? []
+    let saved = models.filter { $0.id.hasPrefix("opencode/daex-") }
+    func isStale(_ model: CloudCatalogModel) -> Bool {
+      guard let known = expected[model.id], known.displayName == model.displayName else { return true }
+      // An older server names no connection, so there is nothing more to compare.
+      guard let connectionName = model.apiConnectionName else { return false }
+      return connectionName != known.item.name || model.apiKeyTested != known.item.keyTested
+    }
+    guard saved.count != expected.count || saved.contains(where: { isStale($0) }) else { return }
+    apiConnectionsChanged(using: sync, keepingModelIds: Set(expected.keys))
+  }
+
+  /// Saved API connections are account-specific. A list started before the
+  /// edit must never put a revoked model back in the picker, while keeping the
+  /// current catalog visible during refresh.
+  func apiConnectionsChanged(using sync: SyncService, pruningConnectionId: String? = nil, keepingModelIds: Set<String>? = nil) {
+    catalogRevision &+= 1
+    catalogReadAt = nil
+    catalogError = nil
+    if let current = catalog, pruningConnectionId != nil || keepingModelIds != nil {
+      let prefix = pruningConnectionId.map { "opencode/daex-\($0)/" } ?? "opencode/daex-"
+      func keep(_ id: String) -> Bool { !id.hasPrefix(prefix) || keepingModelIds?.contains(id) == true }
+      var pruned = false
+      let providers = current.providers.map { entry -> CloudCatalogProvider in
+        guard entry.provider == "opencode" else { return entry }
+        let kept = entry.models.filter { keep($0.id) }
+        guard kept.count != entry.models.count else { return entry }
+        pruned = true
+        let nextDefault = entry.defaultModelId.flatMap { keep($0) ? $0 : kept.first?.id }
+        return CloudCatalogProvider(
+          provider: entry.provider,
+          label: entry.label,
+          remoteSignIn: entry.remoteSignIn,
+          defaultModelId: nextDefault,
+          models: kept
+        )
+      }
+      if pruned {
+        catalog = CloudModelCatalog(version: current.version, providers: providers)
+        WorkModelCatalogRevision.shared.bump()
+      }
+    }
+    Task { await loadCatalogIfNeeded(using: sync) }
+  }
+
   func loadCatalogIfNeeded(using sync: SyncService) async {
     let generation = accountGeneration
-    let needsCatalog = catalog == nil
+    let revision = catalogRevision
+    let needsCatalog = catalog == nil || (catalogReadAt.map { Date().timeIntervalSince($0) >= 60 } ?? true)
     let needsSignIns = signInsReadGeneration != generation
     guard needsCatalog || needsSignIns else { return }
     guard let client = await sync.cloudServerClient() else { return }
@@ -266,12 +332,15 @@ final class AccountCloudLaunchStore: ObservableObject {
     if needsCatalog {
       do {
         let read = try await client.modelCatalog()
-        guard generation == accountGeneration else { return }
-        catalog = read
+        guard generation == accountGeneration, revision == catalogRevision else { return }
+        catalogReadAt = Date()
+        if read != catalog {
+          catalog = read
+          catalogRead = true
+        }
         catalogError = nil
-        catalogRead = true
       } catch {
-        guard generation == accountGeneration else { return }
+        guard generation == accountGeneration, revision == catalogRevision else { return }
         catalogError = cloudServerFailureMessage(error)
       }
     }
@@ -279,9 +348,13 @@ final class AccountCloudLaunchStore: ObservableObject {
     // Whether a desktop-only sign-in (Antigravity) already reached ADE Cloud.
     guard generation == accountGeneration else { return }
     let stamp = signInsStamp()
+    signInsError = nil
     do {
       noteAccountSignIns(try await client.accountSignIns(), readAt: stamp)
     } catch {
+      if stamp == signInsStamp() {
+        signInsError = cloudServerFailureMessage(error)
+      }
       cloudLaunchLog.notice("cloud_launches read=sign_ins failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
   }
@@ -297,6 +370,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// picker's list. Reads nothing by itself.
   func signInsMayHaveChanged() {
     signInsReadGeneration = nil
+    signInsError = nil
     signInsRevision &+= 1
   }
 
@@ -324,12 +398,13 @@ final class AccountCloudLaunchStore: ObservableObject {
   private func keepSignIns(_ answer: CloudAccountSignIns) {
     carriedSignIns = answer.carried
     accountSignIns = answer
-    signInsReadGeneration = accountGeneration
+    signInsError = nil
+    signInsReadGeneration = answer.unknown ? nil : accountGeneration
   }
 
   /// The model the picker starts on: the last one used, when the list still
   /// has it, else the first provider that signs in on the computer.
-  func defaultModel(cli: Bool = false) -> (provider: String, modelId: String)? {
+  func defaultModel(cli: Bool = false, allowTerminal: Bool = true) -> (provider: String, modelId: String)? {
     guard let catalog else { return nil }
     func allowed(_ id: String) -> Bool { !cli || !workIsAdeFreeModel(id) }
     if let saved = UserDefaults.standard.dictionary(forKey: Self.lastModelKey) as? [String: String],
@@ -338,7 +413,9 @@ final class AccountCloudLaunchStore: ObservableObject {
       return (provider, modelId)
     }
     let providers = catalog.providers.filter { $0.models.contains { allowed($0.id) } }
-    let first = providers.first { $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" } ?? providers.first
+    let first = providers.first {
+      $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" || ((cli || allowTerminal) && $0.remoteSignIn == "terminal")
+    } ?? providers.first
     guard let first else { return nil }
     let modelId = first.models.contains(where: { allowed($0.id) && $0.id == first.defaultModelId }) ? first.defaultModelId : first.models.first(where: { allowed($0.id) })?.id
     return modelId.map { (first.provider, $0) }
@@ -1291,7 +1368,12 @@ final class AccountCloudLaunchStore: ObservableObject {
     pollGeneration += 1
     carriedSignIns = [:]
     accountSignIns = nil
+    signInsError = nil
+    signInsReadGeneration = nil
     accountGeneration += 1
+    catalog = nil
+    catalogError = nil
+    catalogReadAt = nil
     entries = []
     pendingFiles = [:]
     // The next account reads its own on its first look.

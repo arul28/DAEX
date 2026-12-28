@@ -6,6 +6,7 @@ import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, op
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
 import { SettingsMachinesContext, settingsMachineNames, type ProviderPageLink, type SettingsMachinesValue } from "../settings/machines/settingsMachinesContext";
 import { settingsProviderLabel } from "../settings/providers/providerLabels";
+import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { BRAND } from "../../../shared/brand";
 import { MachinePicker, reachableMachines } from "../settings/ProvidersMachinePicker";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
@@ -123,14 +124,15 @@ export function SettingsPage({
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
   const onComputer = searchParams.get(PROVIDER_COMPUTER_PARAM);
   const requestedComputer = onComputer ?? requestedMachine;
-  const providerComputer = openProvider === "claude" && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
-  const legacyCloudClaude = openProvider === "claude" && (tabParam === "cloud" || tabParam === "ade-cloud"
+  const machineFirstProvider = isProviderInstanceProvider(openProvider) ? openProvider : null;
+  const providerComputer = machineFirstProvider && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
+  const legacyCloudClaude = Boolean(machineFirstProvider) && (tabParam === "cloud" || tabParam === "ade-cloud"
     || (providerComputer === "cloud" && (onComputer !== "cloud" || requestedMachine != null || tabParam !== "agents")));
   const machineParam = legacyCloudClaude ? null : requestedMachine;
   const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
-  const webClaude = !machinesEnabled && openProvider === "claude";
+  const webClaude = !machinesEnabled && Boolean(machineFirstProvider);
   const { machines: projectMachines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && (machinesEnabled || webClaude), { ownOnly: true });
   // The web client has no local computer. Its own computers are all remote targets.
   const machines = useMemo(() => webClaude ? projectMachines.filter((machine) => !machine.isThisMachine) : projectMachines, [projectMachines, webClaude]);
@@ -175,7 +177,7 @@ export function SettingsPage({
     () => {
       const all = availableSettingsTabs();
       // With no project open its pages have nothing to show.
-      return standalone ? all.filter((tab) => (STANDALONE_TAB_IDS.has(tab.id) || (tab.id === "agents" && accountProviders)) && !isProjectSettingsTab(tab.id)) : all;
+      return standalone ? all.filter((tab) => STANDALONE_TAB_IDS.has(tab.id) && !isProjectSettingsTab(tab.id)) : all;
     },
     // `machineBound`, `githubRepo` and `cloudEnabled` are read by the manifest's resolvers,
     // not here: the list has to be recomputed when they change.
@@ -184,7 +186,7 @@ export function SettingsPage({
   );
   const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? providerComputer : null;
   let linkMachine: SettingsLinkMachine = "here";
-  if (linkMachineId && !(openProvider === "claude" && linkMachineId === "cloud") && linkMachineId !== THIS_MACHINE_ID && linkMachineId !== ADE_CLOUD_PLACE_ID && !isAdeCloudComputer({ targetId: linkMachineId })) {
+  if (linkMachineId && !(machineFirstProvider && linkMachineId === "cloud") && linkMachineId !== THIS_MACHINE_ID && linkMachineId !== ADE_CLOUD_PLACE_ID && !isAdeCloudComputer({ targetId: linkMachineId })) {
     if (!machinesEnabled && !webClaude) linkMachine = !machineBound || linkMachineId === chatSettingsMachineId({ pin: null }) ? "here" : "other";
     else if (!machines.some((machine) => machine.machineId === linkMachineId)) linkMachine = machinesSettled ? "gone" : "reading";
   }
@@ -308,10 +310,12 @@ export function SettingsPage({
     navigate({ pathname: location.pathname, search: `?${nextParams.toString()}`, hash: location.hash }, { replace: true });
   }, [active, linkedToMachinePage, location.hash, location.pathname, navigate, searchParams, section]);
 
-  // Claude signs in per computer. Older Cloud links, including ones without a tab, open its provider settings.
+  // Claude and Codex sign in per computer. Older Cloud links, including ones without a tab, open their provider settings.
   useEffect(() => {
-    if (active && legacyCloudClaude) navigate(settingsRouteFor("agents.provider.claude", "cloud"), { replace: true });
-  }, [active, legacyCloudClaude, navigate]);
+    if (active && legacyCloudClaude && machineFirstProvider) {
+      navigate(settingsRouteFor(`agents.provider.${machineFirstProvider}`, "cloud"), { replace: true });
+    }
+  }, [active, legacyCloudClaude, machineFirstProvider, navigate]);
 
   // ADE Cloud was an Integrations page (`?integration=cloud`); it is its own tab now. Kept for old links from outside the app.
   useEffect(() => {
@@ -484,7 +488,7 @@ export function SettingsPage({
       : oneMachine ? "only" : machineNamed ? "computer" : "everywhere";
   // The machines are still being read: the page waits for the one it names,
   // and for the first list, so "one computer" is never a guess.
-  const cloudClaude = openProvider === "claude" && (legacyCloudClaude || providerComputer === "cloud");
+  const cloudClaude = Boolean(machineFirstProvider) && (legacyCloudClaude || providerComputer === "cloud");
   const machinePending = !cloudClaude && (webClaude
     ? !machinesListed
     : machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)
@@ -533,7 +537,8 @@ export function SettingsPage({
   const machineDetailOpen = section === "machines" && machineNamed;
   const openProjectDetail = section === "projects" && Boolean(searchParams.get(SETTINGS_PROJECT_PARAM));
   const openIntegration = section === "integrations" ? openIntegrationFromUrl(searchParams, location.hash) : null;
-  const subViewOpen = Boolean(openProvider)
+  const apiKeysOpen = section === "agents" && decodedHash === "api-connections";
+  const subViewOpen = Boolean(openProvider) || apiKeysOpen
     || activeTab.parent != null
     || searchParams.get("harnesses") === "1"
     || machineDetailOpen
@@ -615,12 +620,12 @@ export function SettingsPage({
       tabs={tabs}
       // A computer's AI tools are part of that computer's page.
       activeTab={providersPlace === "computer" ? "machines" : section}
-      standalone={standalone}
+      onBackHome={standalone ? onClose : undefined}
       hasProjectSidebar={hasProjectSidebar}
       onOpen={navigateToTab}
     />
   );
-  const pageTitle = activeTab.label;
+  const pageTitle = apiKeysOpen ? "API keys" : activeTab.label;
   const dynamicSubtitle = headerOverride?.subtitle || null;
   const dynamicSubtitleNode = headerOverride?.subtitleNode ?? null;
   const pageSubtitle = dynamicSubtitle
@@ -662,10 +667,9 @@ export function SettingsPage({
           : <RemoteSettingsBanner />}
 
         <div className="ade-settings-page--column" data-measure={NARROW_TABS.has(section) ? "narrow" : undefined}>
-        {/* The top page's banner is its title; screen readers still get one.
-            Standalone Settings keeps the Back button visible so the user is never trapped. */}
+        {/* The top page's banner is its title; screen readers still get one. */}
         <header
-          className={section === "general" && !(standalone && onClose) ? "sr-only" : "ade-settings-page-header"}
+          className={section === "general" ? "sr-only" : "ade-settings-page-header"}
           style={{ marginBottom: section === "general" ? 12 : 20 }}
           data-ph-unmask=""
         >
@@ -684,8 +688,7 @@ export function SettingsPage({
             }}
           >
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, rowGap: 6, minWidth: 0, maxWidth: "100%" }}>
-              {/* One back arrow: inside a sub-page it returns to the parent;
-                  only from a top-level standalone page does it leave Settings. */}
+              {/* Back inside a sub-page returns to its parent. The sidebar leaves Settings. */}
               {subViewOpen ? (
                 <button
                   type="button"
@@ -694,16 +697,6 @@ export function SettingsPage({
                   style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6 }}
                 >
                   <ArrowLeft size={18} weight="bold" />
-                </button>
-              ) : standalone && onClose ? (
-                <button
-                  type="button"
-                  aria-label="Back to Home"
-                  onClick={onClose}
-                  style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, height: 28, padding: "0 8px 0 4px", marginRight: 6, border: "none", background: "transparent", color: COLORS.textMuted, cursor: "pointer", flexShrink: 0, marginLeft: -6, fontSize: 13, fontWeight: 500 }}
-                >
-                  <ArrowLeft size={16} weight="bold" />
-                  <span>Back to Home</span>
                 </button>
               ) : null}
               {headerOverride?.icon ? <span className="ade-settings-page-title-icon">{headerOverride.icon}</span> : null}

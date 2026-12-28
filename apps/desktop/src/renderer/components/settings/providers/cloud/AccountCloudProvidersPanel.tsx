@@ -8,6 +8,7 @@ import type {
   CloudCatalogProvider,
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
+import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConnections";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { useAppStore } from "../../../../state/appStore";
@@ -18,7 +19,7 @@ import { Dialog, confirmDialog } from "../../../ui/dialog";
 import { availableProviderDescriptors } from "../descriptors";
 import { providerBrand } from "../providerBrand";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
-import { ProviderTileView, type ProviderTileAction } from "../ProviderTileView";
+import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
 import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
 import { useHomeComposerDraftStore } from "../../../home/homeLayout";
 import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
@@ -36,18 +37,26 @@ const SAVED_WINDOW_MS = SAVED_READS_MS[SAVED_READS_MS.length - 1]!;
 type AccountSignIns = Awaited<ReturnType<AccountCloudLaunchesBridge["signIns"]>>;
 
 /**
- * Settings › Providers in ADE Web when no computer answers for it: no computer
- * of the person's own is on, or no project is open. The same tiles as the
- * Providers page of a computer, filled from the account server
+ * Settings › Providers in ADE Web, with or without a computer connected. The
+ * same tiles as the Providers page of a computer, filled from the account server
  * (`GET /cloud/models`, `GET /cloud/sign-ins`). API keys save to the account
  * vault (`PUT /cloud/sign-ins/:id`) and every later cloud computer reads them.
  * A provider with its own sign-in runs it on one of the account's cloud
  * computers (`CloudProviderSignInSheet`), or at the first chat while there is
- * none; one that signs in only in ADE desktop says so.
+ * none; one that signs in only in ADE desktop says so. Every provider keeps its
+ * tile when the account server can't be reached.
+ *
+ * `onOpenAccounts`: a computer of the person's own is connected, so Claude and
+ * Codex open its accounts, and no tile starts a sign-in on (or wakes) a cloud
+ * computer in its place.
  */
-export function AccountCloudProvidersPanel() {
+export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpenCode }: {
+  onOpenAccounts?: (provider: string) => void;
+  openCodeOnly: boolean;
+  onOpenCode: () => void;
+}) {
   const navigate = useNavigate();
-  const { catalog, error: catalogError, loading, retry } = useCloudModelCatalog(true);
+  const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const [signIns, setSignIns] = useState<AccountSignIns | null>(null);
   const [signInsError, setSignInsError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -194,12 +203,17 @@ export function AccountCloudProvidersPanel() {
     return !on || (on.enabled && on.providers[provider] === true);
   };
   const sharingOff = signIns?.carriedOn?.enabled === false;
-  const tiles = availableProviderDescriptors().flatMap((descriptor) => {
+  const tiles = availableProviderDescriptors().map((descriptor) => {
     const provider = catalog?.providers.find((entry) => entry.provider === descriptor.id);
-    if (!provider) return [];
-    const saved = signInFor(provider.provider);
-    return [{ descriptor, provider, signIn: saved, tile: accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true, sharingOff }) }];
+    const saved = provider ? signInFor(provider.provider) : null;
+    const tile = !provider ? unlistedTile(catalog !== null, catalogError !== null) : accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true, sharingOff });
+    return { descriptor, provider, signIn: saved, tile: onOpenAccounts ? connectedTile(descriptor.id, tile) : tile };
   });
+  const retryAll = () => {
+    retry();
+    reload();
+    computers.refresh();
+  };
   const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
 
@@ -208,9 +222,13 @@ export function AccountCloudProvidersPanel() {
       <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers" data-place="ade-cloud">
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
-            {sharingOff
-              ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
-              : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
+            {openCodeOnly
+              ? "OpenCode can use your API keys or an OpenRouter key."
+              : onOpenAccounts
+              ? `Claude Code and Codex use the accounts on your computers. API keys saved here are for ${BRAND.CLOUD_NAME} chats.`
+              : sharingOff
+                ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
+                : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
           </span>
         </header>
         {catalogError ? (
@@ -219,13 +237,14 @@ export function AccountCloudProvidersPanel() {
             model={{
               id: "account-cloud-providers-models",
               tone: "error",
-              title: "Couldn't load the providers",
-              actions: [{ label: "Try again", onClick: retry }],
+              title: "Couldn't load your provider details",
+              actions: [{ label: "Try again", onClick: retryAll }],
               report: { surface: "settings_providers_account_cloud", code: "cloud_models_unavailable", technicalDetail: catalogError },
             }}
           />
         ) : null}
-        {signInsError ? (
+        {/* One failure shows once: the banner above reads these again too. */}
+        {signInsError && !catalogError ? (
           <Banner
             layout="inline"
             model={{
@@ -237,7 +256,7 @@ export function AccountCloudProvidersPanel() {
             }}
           />
         ) : null}
-        {computersUnread ? (
+        {computersUnread && !catalogError && !onOpenAccounts ? (
           <Banner
             layout="inline"
             model={{
@@ -249,16 +268,23 @@ export function AccountCloudProvidersPanel() {
             }}
           />
         ) : null}
-        {!catalog && loading ? <p className="ade-pvl-summary m-0">Loading…</p> : null}
         <div className="ade-pvl-grid">
-          {tiles.map(({ descriptor, signIn: saved, tile }) => {
+          {withApiKeysTile(tiles.map(({ descriptor, signIn: saved, tile }) => {
+            const openCode = descriptor.id === "opencode";
+            if (openCodeOnly && !openCode) return null;
             const brand = providerBrand(descriptor.id);
             const edit = tile.key && saved ? () => setEditing(descriptor.id) : undefined;
-            const action: ProviderTileAction | null = edit && !saved?.saved
-              ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
-              : tile.signsIn
-                ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
-                : null;
+            const accounts = onOpenAccounts && hasComputerAccounts(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
+            const action: ProviderTileAction | null = openCode && edit
+              ? { kind: "button", label: saved?.saved ? "Edit OpenRouter" : "OpenRouter", aria: saved?.saved ? "Edit OpenRouter key" : "Add OpenRouter key", run: edit }
+              : (accounts || descriptor.id === "codex") && edit && saved?.saved
+              // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
+              ? { kind: "button", label: "Edit key", aria: `Edit your ${descriptor.label} key`, run: edit }
+              : edit && !saved?.saved && tile.state !== "connected"
+                ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
+                : tile.signsIn
+                  ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
+                  : null;
             return (
               <ProviderTileView
                 key={descriptor.id}
@@ -269,11 +295,15 @@ export function AccountCloudProvidersPanel() {
                 facts={[{ text: tile.fact }]}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={action}
-                onOpen={descriptor.id === "claude" ? () => navigate(settingsRouteFor("agents.provider.claude", "cloud")) : edit}
+                onOpen={openCode && !openCodeOnly
+                  ? onOpenCode
+                  : accounts ?? (descriptor.id === "claude" || descriptor.id === "codex"
+                    ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
+                    : edit)}
                 wrapFacts
               />
             );
-          })}
+          }))}
         </div>
       </section>
       {active && signingIn?.machine ? (
@@ -293,7 +323,7 @@ export function AccountCloudProvidersPanel() {
         <SignInAtFirstChatDialog
           providerLabel={active.descriptor.label}
           hasOtherComputers={signingIn?.hasOtherComputers === true}
-          onStart={() => startChatWith(active.provider)}
+          onStart={() => { if (active.provider) startChatWith(active.provider); }}
           onClose={() => setSigningIn(null)}
         />
       ) : null}
@@ -312,6 +342,23 @@ export function AccountCloudProvidersPanel() {
 
 type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "warn" | undefined; fact: string; key: boolean; signsIn: boolean };
 
+/** Claude and Codex keep their accounts on each computer. */
+const hasComputerAccounts = (provider: string): boolean => provider === "claude" || provider === "codex";
+
+/** A provider the account server didn't list: still being read, not reachable now, or not on DAEX Cloud. */
+function unlistedTile(listed: boolean, failed: boolean): AccountTile {
+  const [state, fact] = listed ? ["not-installed", "Only on your own computers"]
+    : failed ? ["unknown", "Details unavailable right now"] : ["checking", "Checking…"];
+  return { state: state!, chipLabel: null, chipTone: undefined, fact: fact!, key: false, signsIn: false };
+}
+
+/** A tile while a computer is connected: accounts are its own, and other sign-ins happen on it. */
+function connectedTile(provider: string, tile: AccountTile): AccountTile {
+  if (tile.state === "connected") return tile;
+  if (hasComputerAccounts(provider)) return { ...tile, state: "unknown", chipLabel: null, chipTone: undefined, fact: "Manage accounts on your computers" };
+  return tile.signsIn ? { ...tile, signsIn: false, fact: `Sign in from ${BRAND.NAME} on your computer` } : tile;
+}
+
 /** What a provider's tile says, for how it signs in on ADE Cloud. `key`: it takes an API key here. `signsIn`: its own sign-in runs from here. */
 function accountTile(
   provider: CloudCatalogProvider,
@@ -319,6 +366,13 @@ function accountTile(
 ): AccountTile {
   const kind = provider.remoteSignIn;
   const key = kind === "api_key" || provider.provider === "codex";
+  if (provider.provider === "opencode" && provider.models.some(model =>
+    isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1])
+  )) {
+    return { state: "connected", chipLabel: "API CONNECTED", chipTone: "ok",
+      fact: facts.signIn?.saved ? "API connections and OpenRouter key available" : "Uses shared API connections. OpenRouter is optional.",
+      key, signsIn: false };
+  }
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
     return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }
@@ -341,6 +395,9 @@ function accountTile(
     }
     if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: false };
     return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Uses your own account", key, signsIn: true };
+  }
+  if (provider.provider === "opencode") {
+    return { state: "unknown", chipLabel: null, chipTone: undefined, fact: "Use API connections or OpenRouter", key, signsIn: false };
   }
   const fact = facts.signIn ? `Uses your ${facts.signIn.keyName}` : "Uses an API key";
   if (!facts.read) return { state: "checking", chipLabel: null, chipTone: undefined, fact, key, signsIn: false };

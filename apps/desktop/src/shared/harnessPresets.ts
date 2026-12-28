@@ -127,6 +127,13 @@ export function isClaudeSubscriptionSource(source: HarnessPresetSource | null | 
   return (source?.kind === "account" || source?.kind === "subscription") && source.provider === "claude";
 }
 
+export function isProviderSubscriptionSource(
+  provider: string,
+  source: HarnessPresetSource | null | undefined,
+): boolean {
+  return (source?.kind === "account" || source?.kind === "subscription") && source.provider === provider;
+}
+
 /** A local instance id alone is meaningful only on the computer that saved it. */
 export function matchesPresetAccount(
   source: Extract<HarnessPresetSource, { kind: "account" }>,

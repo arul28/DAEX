@@ -1,4 +1,5 @@
 import type { CloudAccountSignIn, CloudModelCatalog } from "./accountCloudLaunches";
+import { apiModelMetadata, isOpenCodeApiConnectionProviderId, type ApiModelMetadata } from "./apiConnections";
 import { readCloudMentionSnapshotModels, type CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import { MODEL_REGISTRY, decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, getModelById, resolveProviderGroupForModel } from "./modelRegistry";
 import type { AgentChatModelCatalogModel } from "./types/chat";
@@ -52,7 +53,7 @@ export type CloudSavedModelsCompact = {
   p: Record<string, CloudSavedModelCompact[] | Record<string, CloudSavedModelCompact[]>>;
 };
 
-export type CloudRestingModel = {
+export type CloudRestingModel = ApiModelMetadata & {
   id: string;
   /** The provider group: `claude`, `opencode`. */
   provider: string;
@@ -217,6 +218,7 @@ export function mergeCloudRestingModels(args: {
     source: openCodeSource(provider, model.id),
     displayName: model.displayName,
     reasoningTiers: model.reasoningTiers,
+    ...apiModelMetadata(model),
   })));
 
   // By provider, then by source: a provider's rows stay together, in DAEX Cloud's order.
@@ -229,7 +231,11 @@ export function mergeCloudRestingModels(args: {
     return slot;
   };
   for (const row of cloudRows) slotOf(row).cloud.push(row);
-  for (const row of saved?.models ?? []) slotOf(row).saved.push(row);
+  for (const row of saved?.models ?? []) {
+    // A sleeping computer cannot tell us about a renamed or revoked key.
+    if (args.catalog && isOpenCodeApiConnectionProviderId(row.source)) continue;
+    slotOf(row).saved.push(row);
+  }
 
   const savedMayLackSome = (provider: string): boolean => !saved
     || saved.truncated

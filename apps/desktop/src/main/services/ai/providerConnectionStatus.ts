@@ -204,10 +204,13 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
 }
 
 /** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
-export async function probeSavedCodexLogin(env: NodeJS.ProcessEnv): Promise<"present" | "absent" | "unreadable"> {
+export async function probeSavedCodexLogin(
+  env: NodeJS.ProcessEnv,
+  options: { fresh?: boolean } = {},
+): Promise<"present" | "absent" | "unreadable"> {
   if (await codexAuthFilePresent(env)) return "present";
   const home = codexConfigHome({ env });
-  return codexLoginInKeyring(home) ? probeCodexKeyringLogin(home) : "absent";
+  return codexLoginInKeyring(home) ? probeCodexKeyringLogin(home, { fresh: options.fresh }) : "absent";
 }
 
 /** Check local files, OS credential stores and the environment without starting either provider CLI. */

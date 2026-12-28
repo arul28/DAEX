@@ -559,28 +559,33 @@ export function CloudTurnCutShortStrip({ kind }: { kind: "slept" | "stopped" }) 
   );
 }
 
-export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: {
+export function ClaudeCloudCliNote({ provider = "claude", paused, onCli, onOffload, onSwitchModel }: {
+  provider?: "claude" | "codex";
   paused: boolean;
   onCli: () => void;
   onOffload: () => void;
   onSwitchModel: () => void;
 }) {
-  const details = "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
+  const isCodex = provider === "codex";
+  const label = isCodex ? "Codex" : "Claude";
+  const details = isCodex
+    ? `OpenAI doesn't allow ChatGPT subscriptions in hosted App Server services, so Codex runs in a CLI session on ${BRAND.CLOUD_NAME}. You can also use an OpenAI API key or run on your own computer.`
+    : "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
   const [explaining, setExplaining] = useState(false);
   return (
     <ComposerStrip
-      accent={providerColor("claude")}
-      logo={<ProviderLogo family="claude" size={13} />}
-      long="Claude can only run as CLI on DAEX Cloud"
-      short="Claude: CLI only on Cloud"
+      accent={providerColor(provider)}
+      logo={<ProviderLogo family={provider} size={13} />}
+      long={`${label} can only run as CLI on ${BRAND.CLOUD_NAME}`}
+      short={`${label}: CLI only on Cloud`}
       dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
-      testId="claude-cloud-cli"
+      testId={isCodex ? "codex-cloud-cli" : "claude-cloud-cli"}
       announce
     >
       <Popover.Root open={explaining} onOpenChange={setExplaining}>
-        <SmartTooltip forceEnabled={!explaining} content={{ label: "Claude on Cloud", description: details }} wrapperClassName="mr-auto shrink-0">
+        <SmartTooltip forceEnabled={!explaining} content={{ label: `${label} on Cloud`, description: details }} wrapperClassName="mr-auto shrink-0">
           <Popover.Trigger asChild>
-            <button type="button" aria-label="Why does Claude run as CLI on Cloud?" className="ade-psi-dismiss ade-psi-why">
+            <button type="button" aria-label={`Why does ${label} run as CLI on Cloud?`} className="ade-psi-dismiss ade-psi-why">
               <Question size={13} />
             </button>
           </Popover.Trigger>
@@ -588,10 +593,12 @@ export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: 
         <Popover.Portal>
           <Popover.Content side="top" sideOffset={6} collisionPadding={10} style={{ zIndex: Z_LAYERS.dialogPopover }} className={cn(POPOVER_SURFACE_CLASS, "max-w-72 p-3 text-xs leading-relaxed text-fg")}>
             {details}
-            <button type="button" className="mt-2 flex items-center gap-1 font-medium text-accent hover:underline"
-              onClick={() => void openExternalUrl("https://code.claude.com/docs/en/legal-and-compliance")}>
-              Anthropic Legal &amp; Compliance <ArrowSquareOut size={12} />
-            </button>
+            {!isCodex && (
+              <button type="button" className="mt-2 flex items-center gap-1 font-medium text-accent hover:underline"
+                onClick={() => void openExternalUrl("https://code.claude.com/docs/en/legal-and-compliance")}>
+                Anthropic Legal &amp; Compliance <ArrowSquareOut size={12} />
+              </button>
+            )}
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>

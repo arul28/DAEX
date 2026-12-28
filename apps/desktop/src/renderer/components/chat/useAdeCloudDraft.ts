@@ -463,19 +463,32 @@ export const ANTIGRAVITY_NOT_CARRIED_SENTENCE =
  * again. Never stored; a failed read is "not known" (null), which keeps
  * today's default.
  */
-function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | null): {
+function useAntigravityCarried(
+  wanted: boolean,
+  freeDefaultDraftKey: string | null,
+  codexKeyWanted = false,
+  visible = true,
+): {
   carried: boolean | null;
   /** The first read hasn't answered or failed yet. */
   checking: boolean;
   nothingSignedIn: boolean | null;
+  codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown";
 } {
-  const [answer, setAnswer] = useState<{ key: string; carried: boolean | null; nothingSignedIn: boolean | null } | null>(null);
+  const [answer, setAnswer] = useState<{
+    key: string;
+    carried: boolean | null;
+    nothingSignedIn: boolean | null;
+    codexSavedKey: boolean | null;
+  } | null>(null);
   const scope = useAccountScope();
+  const readSeqRef = useRef(0);
   // A fresh web draft keys the read on the draft, so Antigravity coming and
   // going reads nothing more. Both keys name the account: another account reads again.
-  const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : wanted ? "antigravity" : null;
+  const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : wanted ? "antigravity" : codexKeyWanted ? "codex-key" : null;
   const readKey = base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
-  const read = useCallback((key: string, isCancelled: () => boolean) => {
+  const read = useCallback((key: string) => {
+    const seq = ++readSeqRef.current;
     const stamp = accountReadStamp();
     // ADE Web reads the account's sign-ins (`GET /cloud/sign-ins`), whose
     // `carried` answers Antigravity and whose facts answer the free default.
@@ -483,49 +496,85 @@ function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | nu
     // web takes this one. The desktop has no `cloudLaunches`: it asks main.
     const webRead = isWebClientMode() ? window.ade?.cloudLaunches?.signIns : undefined;
     const desktopRead = window.ade?.cloud?.carriedSignIns;
-    const reply: Promise<{ carried: boolean | null; nothingSignedIn: boolean | null }> = webRead
+    const reply: Promise<{ carried: boolean | null; nothingSignedIn: boolean | null; codexSavedKey: boolean | null }> = webRead
       // With no account client the web's read throws at once: a failed read like any other, never a throw here.
       ? Promise.resolve().then(webRead).then((signIns) => ({
         carried: typeof signIns.carried?.antigravity === "boolean" ? signIns.carried.antigravity : null,
         nothingSignedIn: cloudNothingSignedIn(cloudSignInFactsOfSignIns(signIns)),
+        codexSavedKey: signIns.unknown
+          ? null
+          : signIns.signIns?.some((entry) => entry.id === "codex" && entry.saved) === true,
       }))
       : desktopRead
-        ? desktopRead().then((value) => ({ carried: typeof value?.antigravity === "boolean" ? value.antigravity : null, nothingSignedIn: null }))
-        : Promise.resolve({ carried: null, nothingSignedIn: null });
+        ? desktopRead().then((value) => ({
+          carried: typeof value?.antigravity === "boolean" ? value.antigravity : null,
+          nothingSignedIn: null,
+          codexSavedKey: null,
+        }))
+        : Promise.resolve({ carried: null, nothingSignedIn: null, codexSavedKey: null });
     void reply.then(
       (value) => {
-        if (!isCancelled() && isAccountReadCurrent(stamp)) setAnswer({ key, ...value });
+        if (seq === readSeqRef.current && isAccountReadCurrent(stamp)) {
+          setAnswer((last) => ({
+            key,
+            ...value,
+            // Preserve the last confirmed Codex key status for this key when a refresh comes back unknown.
+            codexSavedKey: value.codexSavedKey ?? (last?.key === key ? last.codexSavedKey : null),
+          }));
+        }
       },
-      // Unknown stays unknown; the next focus reads again (Antigravity only).
+      // Unknown stays unknown; the next focus or visibility return reads again.
       (error: unknown) => {
-        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null });
+        if (seq === readSeqRef.current) {
+          setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null, codexSavedKey: null });
+        }
         captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
       },
     );
   }, []);
   useEffect(() => {
     // The last draft's or account's answer is not this one's (the next fresh draft reads again).
+    readSeqRef.current += 1;
     setAnswer(null);
     if (!readKey) return undefined;
-    let cancelled = false;
-    read(readKey, () => cancelled);
+    read(readKey);
     return () => {
-      cancelled = true;
+      readSeqRef.current += 1;
     };
   }, [read, readKey]);
-  // Only while Antigravity is picked: a sign-in on the computer, then back here.
+  // Only while Antigravity or Codex key check is active: a sign-in on the computer/settings, then back here.
   useEffect(() => {
-    if (!wanted || !readKey) return undefined;
-    let cancelled = false;
-    const onFocus = () => read(readKey, () => cancelled);
+    if ((!wanted && !codexKeyWanted) || !readKey) return undefined;
+    const onFocus = () => read(readKey);
     window.addEventListener("focus", onFocus);
     return () => {
-      cancelled = true;
       window.removeEventListener("focus", onFocus);
     };
-  }, [read, readKey, wanted]);
+  }, [codexKeyWanted, read, readKey, wanted]);
+  // Back from Settings in the same tab is a route change (no window focus): re-read when the tile returns.
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    const cameBack = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if (!cameBack || (!wanted && !codexKeyWanted) || !readKey) return;
+    read(readKey);
+  }, [codexKeyWanted, read, readKey, visible, wanted]);
   const current = answer && answer.key === readKey ? answer : null;
-  return { carried: wanted ? current?.carried ?? null : null, checking: wanted && !current, nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null };
+  const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !isWebClientMode() || !codexKeyWanted
+    ? "absent"
+    : !current
+      ? "loading"
+      : current.codexSavedKey === true
+        ? "saved"
+        : current.codexSavedKey === false
+          ? "absent"
+          : "unknown";
+  return {
+    carried: wanted ? current?.carried ?? null : null,
+    checking: wanted && !current,
+    nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null,
+    codexSavedKeyStatus,
+  };
 }
 
 export function useAdeCloudComposer(input: {
@@ -656,9 +705,16 @@ export function useAdeCloudComposer(input: {
    * starts on the new computer once its setup and provider sign-in finish.
    * The same sentences main would refuse with, so none appears after Send.
    */
-  const { carried: antigravityCarried, checking: antigravityChecking, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
+  const {
+    carried: antigravityCarried,
+    checking: antigravityChecking,
+    nothingSignedIn: accountNothingSignedIn,
+    codexSavedKeyStatus,
+  } = useAntigravityCarried(
     Boolean(mode && input.showControls && !input.isCliDraft && input.provider === "antigravity"),
     mode && input.showControls && !input.isCliDraft ? input.freeDefaultDraftKey ?? null : null,
+    Boolean(isWebClientMode() && mode && input.showControls && input.provider === "codex"),
+    visible,
   );
   const notice = useMemo<AdeCloudTrayNotice | null>(() => {
     if (!mode || !input.showControls) return null;
@@ -781,5 +837,5 @@ export function useAdeCloudComposer(input: {
     if (refusedNow) recheckGitPreflight();
   }, [recheckGitPreflight, refusedNow]);
 
-  return { shelfLanes, selectedLane, newLane, notice, openSettings, recheckSendBlock, accountNothingSignedIn };
+  return { shelfLanes, selectedLane, newLane, notice, openSettings, recheckSendBlock, accountNothingSignedIn, codexSavedKeyStatus };
 }

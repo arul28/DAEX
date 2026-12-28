@@ -176,38 +176,78 @@ export function createProviderReady(
       if (!plan.instanceId) return "ready";
       instanceId = plan.instanceId;
       options.onResolvedInstance?.(instanceId);
+    } else if (provider === "opencode" && /^(?:opencode\/)?daex-/.test(options?.model ?? "")) {
+      const { apiConnectionModel, openCodeApiConnectionReadiness } = await import(
+        "../../../../desktop/src/main/services/opencode/openCodeApiConnections"
+      );
+      if (apiConnectionModel(options?.model)) {
+        // `unknown` on a new computer: the account's connections are bound when the
+        // project opens, after this check. The chat's own start checks again.
+        return await openCodeApiConnectionReadiness(options?.model);
+      }
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
+    const tryStoredKey = async (): Promise<boolean> => {
+      if (!options?.useStoredKey || options.presetId || options.credentialId
+        || (instanceId && instanceId !== provider) || !isHarnessPresetBody(provider)) {
+        return false;
+      }
+      const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+      let key: ReturnType<typeof getApiCredentialSummary>;
+      try {
+        key = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
+      } catch {
+        return false;
+      }
+      if (key?.source === "store" && (await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })).status === "ready") {
+        options.useStoredKey(key.credentialId);
+        return true;
+      }
+      return false;
+    };
+    // For Codex SDK Chat (`cli === false`) on the default/base route, prefer and
+    // explicitly bind an eligible stored OPENAI_API_KEY before checking saved
+    // Codex disk logins so a ChatGPT subscription cannot shadow the API key.
+    if (provider === "codex" && options?.cli === false && await tryStoredKey()) {
+      return "ready";
+    }
     if (provider === "claude" || provider === "codex") {
       const { savedSignInPresent } = await import("../../../../desktop/src/main/services/ai/providerConnectionStatus");
       let loginEnv = env;
-      if (instanceId && instanceId !== provider) {
-        const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-        const instance = getMachineProviderInstanceStore(env).get(instanceId);
-        if (instance?.provider !== provider || instance.id !== instanceId) return "missing";
-        if (provider === "claude") {
+      if (provider === "claude") {
+        if (instanceId && instanceId !== "claude") {
+          const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+          const instance = getMachineProviderInstanceStore(env).get(instanceId);
+          if (instance?.provider !== "claude" || instance.id !== instanceId) return "missing";
           const { readClaudeFileLogin, probeClaudeKeychainLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
           return await readClaudeFileLogin(instance.configHome)
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present") ? "ready" : "missing";
         }
-        loginEnv = { ...env, CODEX_HOME: instance.configHome };
-      } else if (provider === "codex") {
+      } else {
         const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-        loginEnv = { ...env, CODEX_HOME: getMachineProviderInstanceStore(env).getDefault("codex").configHome };
+        const store = getMachineProviderInstanceStore(env);
+        const instance = instanceId ? store.get(instanceId) : store.getDefault("codex");
+        if (instanceId && (instance?.provider !== "codex" || instance.id !== instanceId)) return "missing";
+        loginEnv = { ...env, CODEX_HOME: (instance ?? store.getDefault("codex")).configHome };
       }
-      if (await savedSignInPresent(provider, loginEnv)) return "ready";
-    }
-    if (options?.useStoredKey && !options.presetId && !options.credentialId && (!instanceId || instanceId === provider)
-      && isHarnessPresetBody(provider)) {
-      const { getApiCredentialSummary } = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
-      const key = getApiCredentialSummary(credentialStoreProviderForHarness(provider), DEFAULT_API_CREDENTIAL_ID);
-      if (key?.source === "store" && (await launchPlan(provider, { cli: options.cli, credentialId: key.credentialId })).status === "ready") {
-        options.useStoredKey(key.credentialId);
+      if (provider === "codex" && options?.cli === false) {
+        // Codex SDK Chat on DAEX Cloud cannot use a ChatGPT subscription; only
+        // accept a non-subscription route (API key / non-OpenAI endpoint).
+        const { unattendedSubscriptionTurnRefusal } = await import("../../../../desktop/src/main/services/bots/unattendedClaude");
+        const checkEnv: NodeJS.ProcessEnv = { ...loginEnv };
+        if (instanceId && instanceId !== "codex") {
+          delete checkEnv.OPENAI_API_KEY;
+          delete checkEnv.CODEX_API_KEY;
+        }
+        if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return "ready";
+        return "missing";
+      } else if (await savedSignInPresent(provider, loginEnv)) {
         return "ready";
       }
     }
-    if (spec && env[spec.env]?.trim()) return "ready";
+    if (await tryStoredKey()) return "ready";
+    if (spec && (!instanceId || instanceId === provider) && env[spec.env]?.trim()) return "ready";
     if (provider === "claude" || provider === "codex") return "missing";
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
     // Signed in, a guess is `unknown` (the chat goes on); nothing at all is `missing` (the step shows).
@@ -216,7 +256,7 @@ export function createProviderReady(
       if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
     }
     const auth = await detectAuth({ force: options?.fresh === true, skipCliAuthProbe: true });
-    // OpenCode and Pi read an OpenRouter key, other model keys, or carried on-disk logins.
+    // The standard OpenCode and Pi routes can also use a carried login.
     if (row?.accountSignIn === "openrouter") {
       if (auth.some((entry) => entry.type === "api-key" || entry.type === "openrouter")) return "ready";
       if (provider === "opencode" && (await hasCarriedOpenCodeSignIn(env, logger))) return "ready";
@@ -379,9 +419,10 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // Some CLIs can detect a saved login without verifying it. Claude must
-  // explicitly confirm its login on the first probe and every subsequent poll.
-  const ready = (state: ProviderReadiness) => provider === "claude" ? state === "ready" : state !== "missing";
+  // Some CLIs can detect a saved login without verifying it. Claude and Codex
+  // must explicitly confirm their login on the first probe and every poll.
+  const terminalProvider = provider === "claude" || provider === "codex";
+  const ready = (state: ProviderReadiness) => terminalProvider ? state === "ready" : state !== "missing";
   let accountId = hooks.route?.instanceId?.trim();
   const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { ...hooks.route, fresh, model, onResolvedInstance: id => { accountId = id; } }).catch((error: unknown) => {
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
@@ -428,6 +469,12 @@ export async function waitForSignIn(
     if (ready(state)) return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
+  if (provider === "opencode" && /^(?:opencode\/)?daex-/.test(model ?? "")) {
+    const { apiConnectionModel } = await import("../../../../desktop/src/main/services/opencode/openCodeApiConnections");
+    if (apiConnectionModel(model)) {
+      return { kind: "failed", error: "This model is unavailable on DAEX Cloud. Check the model and computer access in Settings → Providers → API connections." };
+    }
+  }
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
   // One deadline from the start, shown on the step, so the person knows how long they have.
   const deadline = hooks.deadline ?? Date.now() + (hooks.waitMs ?? SIGN_IN_WAIT_MS);
@@ -441,7 +488,9 @@ export async function waitForSignIn(
     startFailed = false;
     if (!remoteSignIn) {
       const step = signInOf(provider, null, null, deadline);
-      if (provider === "claude" && accountId && accountId !== provider) step.providerInstanceId = accountId;
+      if (terminalProvider && accountId && (provider === "codex" || accountId !== "claude")) {
+        step.providerInstanceId = accountId;
+      }
       return step;
     }
     try {
@@ -471,12 +520,12 @@ export async function waitForSignIn(
     await remoteSignIn.cancel(signIn.jobId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
   let restarts = 0;
-  // Claude checks its local login every two seconds. Only the slower
-  // refresh reads cancellation and model changes from the account server.
-  const refreshMs = provider === "claude" ? 12_000 : SIGN_IN_REFRESH_MS;
+  // Claude and Codex check their local login every two seconds. Only the
+  // slower refresh reads cancellation and model changes from the account server.
+  const refreshMs = terminalProvider ? 12_000 : SIGN_IN_REFRESH_MS;
   let nextRefresh = Date.now() + refreshMs;
   while (Date.now() < deadline) {
-    await sleep(Math.min(deadline - Date.now(), provider === "claude" ? 2_000 : SIGN_IN_POLL_MS));
+    await sleep(Math.min(deadline - Date.now(), terminalProvider ? 2_000 : SIGN_IN_POLL_MS));
     if (Date.now() >= deadline) break;
     if (hooks.signal?.aborted) {
       await stopSignIn();

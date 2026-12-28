@@ -1,4 +1,4 @@
-import { isClaudeSubscriptionSource } from "../../../shared/harnessPresets";
+import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -642,6 +642,8 @@ import {
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
+import { isClaudePassAccountId } from "../../../shared/types/providerLogins";
+import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { clampEffortToLadder, harnessEffortTiers, type HarnessPreset } from "../../../shared/harnessPresets";
 import { setLaneNaming } from "../../state/laneNamingStore";
 import { buildChatAppearanceRootStyle, resolveChatContentWidthPx } from "./chatAppearance";
@@ -9381,11 +9383,16 @@ function AgentChatPaneContent({
     for (const id of [chatLaunch?.launchId, ...setupIds]) {
       if (!id) continue;
       const launch = state.entries[id]?.snapshot;
-      if (launch?.cloud?.signIn?.provider === "claude" && launch.phase !== "failed" && launch.phase !== "cancelled" && launch.phase !== "completed") return launch;
+      const signIn = launch?.cloud?.signIn;
+      const isTerminal = signIn?.provider === "claude" || signIn?.provider === "codex" || signIn?.kind === "terminal";
+      if (isTerminal && launch.phase !== "failed" && launch.phase !== "cancelled" && launch.phase !== "completed") return launch;
     }
     return null;
   }, Object.is);
-  const awaitingClaude = Boolean(composerPendingInput?.providerMetadata?.claude_cloud_sign_in);
+  const awaitingTerminalSignIn: "claude" | "codex" | false = composerPendingInput?.providerMetadata?.claude_cloud_sign_in
+    ? ((composerPendingInput.providerMetadata.claude_cloud_sign_in as { provider?: string })?.provider === "codex" ? "codex" : "claude")
+    : false;
+  const awaitingClaude = awaitingTerminalSignIn;
   // A card whose agent stopped waiting, until the person sends a message or the turn ends.
   const timedOut = useTimedOutCard(composerSessionId, composerSessionId ? pendingInputsBySession[composerSessionId] : undefined);
   const selectedSessionHasUnresolvedBrainWait = selectedSessionId != null
@@ -10143,9 +10150,14 @@ function AgentChatPaneContent({
     if (!selectedSessionId && !selectedSession && draftLaunchTarget) return draftLaunchTarget.harness;
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
-  const claudeSubscriptionDraft = sessionProvider === "claude" && !draftCredentialId && (
-    !activeHarnessPresetId || isClaudeSubscriptionSource(draftLaunchTarget?.source)
-  );
+  const cloudSubscriptionProvider: "claude" | "codex" | null =
+    (sessionProvider === "claude" || sessionProvider === "codex")
+    && !draftCredentialId
+    && (!activeHarnessPresetId || isProviderSubscriptionSource(sessionProvider, draftLaunchTarget?.source))
+      ? (sessionProvider === "codex" ? "codex" : "claude")
+      : null;
+  const claudeSubscriptionDraft = cloudSubscriptionProvider !== null;
+  const cloudCodexSavedKeyStatusRef = useRef<"loading" | "saved" | "absent" | "unknown">("absent");
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -19536,7 +19548,9 @@ function AgentChatPaneContent({
     // A chat or a CLI session: a draft ADE Cloud can't run never falls through
     // to another machine (`cloudSend.notice` below keeps Send off).
     const cloudSend = adeCloudModeRef.current ? adeCloudSendRef.current : null;
-    if (cloudSend && kind === "chat" && claudeSubscriptionDraft) return;
+    if (cloudSend && kind === "chat" && claudeSubscriptionDraft
+      && !(cloudSubscriptionProvider === "codex"
+        && (cloudCodexSavedKeyStatusRef.current === "saved" || cloudCodexSavedKeyStatusRef.current === "unknown"))) return;
     // A picked computer with no copy of the project yet: the tab's machine and its lanes do not apply.
     const copyTarget = cloudSend ? null : draftCopyTargetRef.current;
     if (!cloudSend && !copyTarget && draftMachineUnavailableRef.current) {
@@ -25297,17 +25311,6 @@ function AgentChatPaneContent({
     && adeCloud.doBlock == null;
   const adeCloudMode = (adeCloudPicked || adeCloudTabDraft || adeCloudStartOnDraft) && adeCloud.available;
   adeCloudModeRef.current = adeCloudMode;
-  const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
-    && !parallelChatMode && claudeSubscriptionDraft;
-  // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
-  const wasCloudClaude = useRef(false);
-  const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli";
-  const cloudClaudeBlock = cloudClaudePaused ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat." : null;
-  useEffect(() => {
-    if (!isTileVisible) return;
-    if (!wasCloudClaude.current && cloudClaudePaused) onShowCliDraft?.();
-    wasCloudClaude.current = cloudClaudeCli;
-  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, onShowCliDraft]);
   adeCloudAccountRef.current = adeCloud.account;
   // A new chat on ADE Cloud lists the account server's catalog (`GET /cloud/models`;
   // see `resolveAdeCloudDraftModelIds`).
@@ -25526,6 +25529,7 @@ function AgentChatPaneContent({
     openSettings: openAdeCloudSettings,
     recheckSendBlock: recheckAdeCloudSendBlock,
     accountNothingSignedIn: adeCloudWebNothingSignedIn,
+    codexSavedKeyStatus: adeCloudWebCodexKeyStatus,
   } = useAdeCloudComposer({
     draft: adeCloud,
     mode: adeCloudMode,
@@ -26391,12 +26395,43 @@ function AgentChatPaneContent({
     blockReason: adeCloudSignInBlockReason,
     openSignIn: openAdeCloudSignIn,
     accountNothingSignedIn: adeCloudNothingSignedIn,
+    codexSavedKeyStatus: adeCloudDesktopCodexKeyStatus,
   } = useAdeCloudSignInNeed({
     enabled: !isWebClientMode() && !selectedSessionId && adeCloudMode && !turnActive && !subagentView && !chatScope && !parallelDraftActive,
     provider: signInLoginProvider,
     modelId,
     navigate,
   });
+  const cloudCodexKeyStatus = isWebClientMode() ? adeCloudWebCodexKeyStatus : adeCloudDesktopCodexKeyStatus;
+  const cloudCodexHasSavedKey = cloudCodexKeyStatus === "saved";
+  cloudCodexSavedKeyStatusRef.current = cloudCodexKeyStatus;
+  const effectiveCloudSubscriptionProvider: "claude" | "codex" | null =
+    cloudSubscriptionProvider === "codex" && cloudCodexHasSavedKey
+      ? null
+      : cloudSubscriptionProvider;
+  const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
+    && !parallelChatMode && effectiveCloudSubscriptionProvider !== null;
+  // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
+  // For Codex, wait while checking whether the account has a saved Cloud OpenAI API key
+  // (and never force CLI on a transient/unknown read) so users with a saved key keep Chat.
+  const wasCloudClaude = useRef<string | null>(null);
+  const cloudCodexKeyUnresolved = effectiveCloudSubscriptionProvider === "codex"
+    && (cloudCodexKeyStatus === "loading" || cloudCodexKeyStatus === "unknown");
+  const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli" && !cloudCodexKeyUnresolved;
+  const cloudCliProviderLabel = effectiveCloudSubscriptionProvider === "codex" ? "Codex" : "Claude";
+  const cloudClaudeBlock = cloudClaudePaused
+    ? `${cloudCliProviderLabel} can only run as CLI on ${BRAND.CLOUD_NAME}. Switch to CLI or pick another model to use Chat.`
+    // The send guard holds this draft only while loading; unknown lets the server check decide.
+    : cloudClaudeCli && workDraftKind !== "cli" && cloudCodexKeyStatus === "loading"
+      ? "Checking your saved OpenAI key…"
+      : null;
+  useEffect(() => {
+    if (!isTileVisible) return;
+    if (cloudCodexKeyUnresolved) return;
+    const key = cloudClaudeCli ? effectiveCloudSubscriptionProvider : null;
+    if (key && wasCloudClaude.current !== key && cloudClaudePaused) onShowCliDraft?.();
+    wasCloudClaude.current = key;
+  }, [cloudClaudeCli, cloudClaudePaused, cloudCodexKeyUnresolved, effectiveCloudSubscriptionProvider, isTileVisible, onShowCliDraft]);
   // A new chat bound for DAEX Cloud, in Chat mode: its free default comes from
   // the account (its DAEX Cloud sign-ins, the read above; its `freeModels`;
   // DAEX Cloud's model list), never from a computer. ADE Web reads the
@@ -26443,6 +26478,7 @@ function AgentChatPaneContent({
   // The need whose card the person opened from the strip. A failed turn opens
   // its card at once; a missing login shows the one-line strip first.
   const [signInCardKey, setSignInCardKey] = useState<string | null>(null);
+  const [stripTerminalSignInKey, setStripTerminalSignInKey] = useState<string | null>(null);
   const providerSignInShown = providerSignInNeed && providerSignInNeed.key !== dismissedSignInKey
     ? providerSignInNeed
     : null;
@@ -26905,8 +26941,9 @@ function AgentChatPaneContent({
           ) : null}
           {modelUpgradeStrip}
           {cutShortStrip}
-          {cloudClaudeCli && (
+          {cloudClaudeCli && effectiveCloudSubscriptionProvider && !(effectiveCloudSubscriptionProvider === "codex" && cloudCodexKeyStatus === "loading") && (
             <ClaudeCloudCliNote
+              provider={effectiveCloudSubscriptionProvider}
               paused={cloudClaudePaused}
               onCli={() => onShowCliDraft?.()}
               onOffload={() => offloadDraft(
@@ -26919,22 +26956,51 @@ function AgentChatPaneContent({
         </ComposerNoticeStack>
       );
     }
+    const signInInstanceId = selectedSession?.provider === providerSignInShown.provider
+      && !isClaudePassAccountId(selectedSession.instanceId)
+      ? (selectedSession.instanceId ?? null)
+      : null;
+    const directTerminalSignIn = !signInRunsHere
+      && (providerSignInShown.provider === "claude" || providerSignInShown.provider === "codex");
+    const directTerminalProvider = providerSignInShown.provider === "codex" ? "codex" : "claude";
+    // The tab's own computer can be a sleeping Cloud one: name it, so the sign-in can wake it.
+    const signInPin = composerRuntimePin ?? (projectBinding?.kind === "remote" ? projectBinding : null);
     const openedFromStrip = providerSignInShown.key === signInCardKey;
     if (providerSignInShown.reason === "no-login" && !openedFromStrip) {
       // The sign-in first (it blocks the send), then a newer version / cut-short notice, as one tab.
       return (
-        <ComposerNoticeStack>
-          <ProviderSignInStrip
-            key={providerSignInShown.key}
-            provider={providerSignInShown.provider}
-            machineName={signInMachineName}
-            runsHere={signInRunsHere}
-            onSignIn={() => setSignInCardKey(providerSignInShown.key)}
-            {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
-          />
-          {modelUpgradeStrip}
-          {cutShortStrip}
-        </ComposerNoticeStack>
+        <>
+          <ComposerNoticeStack>
+            <ProviderSignInStrip
+              key={providerSignInShown.key}
+              provider={providerSignInShown.provider}
+              machineName={signInMachineName}
+              runsHere={signInRunsHere}
+              onSignIn={() => {
+                if (directTerminalSignIn) setStripTerminalSignInKey(providerSignInShown.key);
+                else setSignInCardKey(providerSignInShown.key);
+              }}
+              {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
+            />
+            {modelUpgradeStrip}
+            {cutShortStrip}
+          </ComposerNoticeStack>
+          {directTerminalSignIn && stripTerminalSignInKey === providerSignInShown.key && (
+            <ProviderTerminalSignInSheet
+              provider={directTerminalProvider}
+              pin={signInPin}
+              machineName={signInMachineName}
+              instanceId={signInInstanceId}
+              expectedEmail={signInAccountEmail}
+              fallbackToDefaultAccount
+              onClose={(ok, savedKey) => {
+                setStripTerminalSignInKey(null);
+                if (savedKey) showToast({ tone: "success", title: "API key saved", message: "Select it in the model picker to use it." });
+                if (ok) handleProviderSignedIn();
+              }}
+            />
+          )}
+        </>
       );
     }
     return (
@@ -26946,10 +27012,10 @@ function AgentChatPaneContent({
         >
           <ChatSignInCard
             need={providerSignInShown}
-            pin={composerRuntimePin}
+            pin={signInPin}
             runsHere={signInRunsHere}
             machineName={signInMachineName}
-            instanceId={selectedSession?.instanceId ?? null}
+            instanceId={signInInstanceId}
             accountEmail={signInAccountEmail}
             onSignedIn={handleProviderSignedIn}
             onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
@@ -26963,6 +27029,8 @@ function AgentChatPaneContent({
     accountSwitchShown,
     cloudClaudeCli,
     cloudClaudePaused,
+    cloudCodexKeyStatus,
+    effectiveCloudSubscriptionProvider,
     adeCloud.os,
     adeCloud.tierId,
     onShowCliDraft,
@@ -26975,6 +27043,7 @@ function AgentChatPaneContent({
     chatScope,
     cloudTurnCutShort,
     composerRuntimePin,
+    projectBinding,
     continueSwitchInNewThread,
     handleProviderSignedIn,
     handleUseFreeModel,
@@ -26987,11 +27056,13 @@ function AgentChatPaneContent({
     openScopeSignIn,
     scopeSignInProvider,
     selectedSession?.instanceId,
+    selectedSession?.provider,
     shownComputerChange,
     signInAccountEmail,
     signInCardKey,
     signInMachineName,
     signInRunsHere,
+    stripTerminalSignInKey,
   ]);
   /**
    * Above the box, stacked, never one in place of another: the sign-in or
@@ -29785,6 +29856,7 @@ function AgentChatPaneContent({
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
             cloudChatMode={adeCloudMode && workDraftKind === "chat"}
+            cloudCodexKeySaved={cloudCodexHasSavedKey}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.

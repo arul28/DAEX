@@ -11,6 +11,7 @@ import {
   isLocalProviderFamily,
   modelSupportsFastMode,
   normalizeAnthropicRuntimeAlias,
+  getDynamicOpenCodeModelDescriptors,
   replaceDynamicOpenCodeModelDescriptors,
   type ModelCapabilities,
   type ModelDescriptor,
@@ -28,6 +29,17 @@ import {
 } from "./openCodeAuthMethods";
 import { openCodeAudioTypes } from "../chat/attachmentMediaRouting";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import {
+  ensureOpenCodeApiConnectionsLoaded,
+  isOpenCodeApiConnectionProviderId,
+  NO_API_CONNECTIONS_FINGERPRINT,
+  openCodeApiConnectionsFingerprint,
+  openCodeApiConnectionsLoaded,
+  openCodeInventoryRowAllowed,
+  registerApiConnectionInventorySync,
+  scopedInventoryModel,
+  syncOpenCodeApiConnections,
+} from "./openCodeApiConnections";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { buildOpenCodeConfig, type DiscoveredLocalModelEntry, sharedOpenCodeProfileFor } from "./openCodeConfig";
 import { acquireOpenCodeServer, waitForOpenCodeCatalog } from "./openCodeServer";
@@ -79,6 +91,8 @@ type CacheEntry = {
   projectRoot: string;
   configFingerprint: string;
   passiveConfigFingerprint: string;
+  /** `passiveConfigFingerprint` without the account's API connections. */
+  baseConfigFingerprint: string;
   /** A config or key changed since this was probed: usable to draw, not to trust. */
   stale: boolean;
   modelIds: string[];
@@ -99,6 +113,45 @@ function selectableDescriptors(
   });
 }
 
+/**
+ * The entry without rows of API connections that are not synced here now (not
+ * read yet, revoked, signed out, another account's). The same object when it
+ * has none, so a caller can tell whether rows were dropped.
+ */
+function allowedRows<T extends Pick<CacheEntry, "modelIds" | "providers" | "registryDescriptors" | "authMethods">>(entry: T): T {
+  const hidden = new Set<string>();
+  let renamed = false;
+  const registryDescriptors: ModelDescriptor[] = [];
+  for (const descriptor of entry.registryDescriptors) {
+    const current = scopedInventoryModel(descriptor);
+    if (!current) hidden.add(descriptor.id);
+    else {
+      if (current !== descriptor) renamed = true;
+      registryDescriptors.push(current);
+    }
+  }
+  const providers = entry.providers.filter((provider) => openCodeInventoryRowAllowed(provider.id));
+  const authIds = Object.keys(entry.authMethods);
+  const allowedAuthIds = authIds.filter((id) => openCodeInventoryRowAllowed(id));
+  if (!renamed && !hidden.size && providers.length === entry.providers.length && allowedAuthIds.length === authIds.length) return entry;
+  return {
+    ...entry,
+    providers,
+    modelIds: entry.modelIds.filter((id) => !hidden.has(id)),
+    registryDescriptors,
+    authMethods: Object.fromEntries(allowedAuthIds.map((id) => [id, entry.authMethods[id]!])),
+  };
+}
+
+/** What a read of this entry answers. */
+function inventoryResult(
+  entry: Pick<CacheEntry, "modelIds" | "providers" | "registryDescriptors" | "authMethods">,
+  error: string | null,
+): OpenCodeInventoryResult {
+  const shown = allowedRows(entry);
+  return { modelIds: shown.modelIds, providers: shown.providers, error, descriptors: selectableDescriptors(shown) };
+}
+
 let inventoryCache: CacheEntry | null = null;
 /**
  * The registry holds a borrowed project's models, not `inventoryCache`'s: a
@@ -107,7 +160,7 @@ let inventoryCache: CacheEntry | null = null;
  */
 let registryBorrowed = false;
 function loadRegistry(descriptors: ModelDescriptor[], borrowed = false): void {
-  replaceDynamicOpenCodeModelDescriptors(descriptors);
+  replaceDynamicOpenCodeModelDescriptors(descriptors.map(scopedInventoryModel).filter((model) => model !== null));
   registryBorrowed = borrowed;
 }
 /** `inventoryCache` answers a read: its models must be the ones the registry knows. */
@@ -198,6 +251,7 @@ type PersistedInventoryEntry = {
   savedAt: number;
   configFingerprint: string;
   passiveConfigFingerprint: string;
+  baseConfigFingerprint: string;
   stale: boolean;
   modelIds: string[];
   providers: OpenCodeProviderInfo[];
@@ -270,6 +324,10 @@ function readPersistedInventoryFile(): PersistedInventoryFile {
         savedAt: entry.savedAt,
         configFingerprint: entry.configFingerprint,
         passiveConfigFingerprint: entry.passiveConfigFingerprint,
+        // A cache from before API connections: its fingerprint has none in it.
+        baseConfigFingerprint: typeof entry.baseConfigFingerprint === "string"
+          ? entry.baseConfigFingerprint
+          : entry.passiveConfigFingerprint,
         stale: entry.stale === true,
         modelIds: entry.modelIds,
         // A cache written before a house service was renamed still shows ADE's name.
@@ -335,6 +393,7 @@ function persistEntry(entry: CacheEntry): void {
         savedAt: entry.cachedAt,
         configFingerprint: entry.configFingerprint,
         passiveConfigFingerprint: entry.passiveConfigFingerprint,
+        baseConfigFingerprint: entry.baseConfigFingerprint,
         stale: false,
         modelIds: entry.modelIds,
         providers: entry.providers.map(stripEphemeralCredentialSource),
@@ -347,7 +406,8 @@ function persistEntry(entry: CacheEntry): void {
 
 /** Load the last persisted provider list for a project (empty when none). */
 export function loadPersistedOpenCodeInventory(projectRoot: string): OpenCodeProviderInfo[] {
-  return readPersistedInventoryFile().entries[projectRoot]?.providers ?? [];
+  return (readPersistedInventoryFile().entries[projectRoot]?.providers ?? [])
+    .filter((provider) => openCodeInventoryRowAllowed(provider.id));
 }
 
 /**
@@ -393,6 +453,7 @@ function hydrateFromPersisted(projectRoot: string, entry: PersistedInventoryEntr
     projectRoot,
     configFingerprint: entry.configFingerprint,
     passiveConfigFingerprint: entry.passiveConfigFingerprint,
+    baseConfigFingerprint: entry.baseConfigFingerprint,
     stale: entry.stale,
     modelIds: entry.modelIds,
     providers: entry.providers,
@@ -432,6 +493,32 @@ export function clearOpenCodeInventoryCache(options?: { modelsMayHaveChanged?: b
   });
 }
 
+/**
+ * The account's API connections were read, changed or dropped. Rows of the ones
+ * no longer available here leave memory, the model registry and the disk in
+ * every project, so a sign-out or a revoked connection keeps no name behind.
+ */
+registerApiConnectionInventorySync(({ modelsMayHaveChanged, outdated }) => {
+  const file = readPersistedInventoryFile();
+  let dropped = false;
+  const entries = Object.fromEntries(Object.entries(file.entries).map(([projectRoot, entry]) => {
+    const kept = allowedRows(entry);
+    if (kept === entry) return [projectRoot, entry];
+    dropped = true;
+    // The rest still draws the picker; the next probe asks the server.
+    return [projectRoot, { ...kept, stale: true }];
+  }));
+  if (dropped) writePersistedInventoryFile({ version: PERSISTED_INVENTORY_VERSION, entries });
+  if (inventoryCache) {
+    const kept = allowedRows(inventoryCache);
+    if (kept !== inventoryCache) inventoryCache = { ...kept, stale: true };
+  }
+  if (inventoryCache && !registryBorrowed) loadRegistry(inventoryCache.registryDescriptors);
+  else loadRegistry(getDynamicOpenCodeModelDescriptors(), registryBorrowed);
+  if (outdated) clearOpenCodeInventoryCache({ modelsMayHaveChanged: modelsMayHaveChanged || dropped });
+  else if (modelsMayHaveChanged || dropped) inventoryGlobalGeneration += 1;
+});
+
 /** The provider ids with a key in ADE's store; values stay in the store. */
 function storedApiKeyProviderIds(): string[] {
   try {
@@ -451,17 +538,32 @@ function sha256Hex(value: string): string {
 function fingerprintOpenCodeConfig(
   projectConfig: ProjectConfigFile | EffectiveProjectConfig,
   discoveredLocalModels?: DiscoveredLocalModelEntry[],
+  apiConnections = openCodeApiConnectionsFingerprint(),
 ): string {
   const ai = projectConfig.ai ?? {};
   // Hashed: the config holds API keys, and the fingerprint is written to disk.
   return sha256Hex(stableStringify({
     apiKeys: ai.apiKeys ?? {},
     storedKeys: storedApiKeyProviderIds(),
+    // Left out when there are none, so a cache from before API connections still matches.
+    ...(apiConnections === NO_API_CONNECTIONS_FINGERPRINT ? {} : { accountApiConnections: apiConnections }),
     localProviders: ai.localProviders ?? {},
     customProviders: ai.customProviders ?? [],
     customModelSlugs: ai.customModelSlugs ?? [],
     discoveredModels: discoveredLocalModels?.map((m) => `${m.provider}/${m.modelId}`).sort() ?? [],
   }));
+}
+
+/**
+ * Whether an entry was probed under this config. Until the account's API
+ * connections are read, their part can't be compared: the rest decides, and
+ * `allowedRows` leaves their models out.
+ */
+function matchesPassiveConfig(
+  entry: Pick<CacheEntry, "passiveConfigFingerprint" | "baseConfigFingerprint">,
+  fp: string,
+): boolean {
+  return entry.passiveConfigFingerprint === fp || (!openCodeApiConnectionsLoaded() && entry.baseConfigFingerprint === fp);
 }
 
 // ── Variants and fast routes ───────────────────────────────────────────────
@@ -692,7 +794,9 @@ function buildInventory(args: {
 }): { modelIds: string[]; providers: OpenCodeProviderInfo[]; descriptors: ModelDescriptor[]; registryDescriptors: ModelDescriptor[] } {
   // 2.0 lists only providers it can use; `disabled` ones stay listed.
   const connected = new Set<string>();
+  const connectionNames = new Map<string, string>();
   for (const provider of args.providers) {
+    if (isOpenCodeApiConnectionProviderId(provider.id) && provider.name) connectionNames.set(provider.id, provider.name);
     if (provider.activation === "disabled") continue;
     connected.add(provider.id);
     if (provider.integrationID) connected.add(provider.integrationID);
@@ -749,6 +853,7 @@ function buildInventory(args: {
   }
 
   for (const [providerId, models] of modelsByProvider) {
+    const connectionName = connectionNames.get(providerId);
     const isLocal = isLocalProviderFamily(providerId);
     const discoveryExists = isLocal && discoveredLocalProviderIds.has(providerId);
     if (isLocal && !discoveryExists) continue;
@@ -759,7 +864,7 @@ function buildInventory(args: {
       if (discoveryExists && (!allowedModels || !allowedModels.has(mid))) continue;
       const variants = classifyOpenCodeVariants(model);
       const fastRoutes = openCodeFastRoutesFromVariants(variants);
-      const rawDisplayName = model.name?.trim() || undefined;
+      const rawDisplayName = connectionName ? connectionName + " · " + mid : model.name?.trim() || undefined;
       const normalizedModel = normalizeOpenCodeProviderModel(providerId, mid, rawDisplayName);
       const ctx = model.limit?.context;
       const out = model.limit?.output;
@@ -908,10 +1013,17 @@ export async function probeOpenCodeProviderInventory(args: {
     inventoryCache = null;
     return { modelIds: [], providers: [], error: null, descriptors: [] };
   }
+  if (args.force) {
+    await syncOpenCodeApiConnections({ pullVault: true, logger: args.logger });
+  } else {
+    await ensureOpenCodeApiConnectionsLoaded(args.logger);
+  }
   if (args.discoveredLocalModels) lastDiscoveredLocalModels = args.discoveredLocalModels;
 
   const fp = fingerprintOpenCodeConfig(args.projectConfig, args.discoveredLocalModels);
   const passiveFp = fingerprintOpenCodeConfig(args.projectConfig);
+  const baseFp = fingerprintOpenCodeConfig(args.projectConfig, undefined, NO_API_CONNECTIONS_FINGERPRINT);
+  const connectionsFp = openCodeApiConnectionsFingerprint();
   const isUsable = (entry: { stale: boolean; configFingerprint: string; cachedAt?: number; savedAt?: number }): boolean => {
     const at = entry.cachedAt ?? entry.savedAt ?? 0;
     return !entry.stale && entry.configFingerprint === fp && Date.now() - at < TTL_MS;
@@ -925,23 +1037,11 @@ export async function probeOpenCodeProviderInventory(args: {
         ? cache.configFingerprint === fp && Date.now() - cache.cachedAt < ERROR_TTL_MS
         : isUsable(cache))
     ) {
-      registryFor(cache);
-      return {
-        modelIds: cache.modelIds,
-        providers: cache.providers,
-        error: cache.error,
-        descriptors: selectableDescriptors(cache),
-      };
+      return inventoryResult(registryFor(cache), cache.error);
     }
     const persisted = readPersistedInventoryFile().entries[args.projectRoot];
     if (persisted && isUsable(persisted)) {
-      const hydrated = hydrateFromPersisted(args.projectRoot, persisted);
-      return {
-        modelIds: hydrated.modelIds,
-        providers: hydrated.providers,
-        error: null,
-        descriptors: selectableDescriptors(hydrated),
-      };
+      return inventoryResult(hydrateFromPersisted(args.projectRoot, persisted), null);
     }
   }
 
@@ -1013,23 +1113,27 @@ export async function probeOpenCodeProviderInventory(args: {
         lease.release();
       }
       const inventory = buildInventory(listed);
+      // A sign-out or a changed connection while this probe ran: its list came
+      // from a server that still had the old ones, so it is not saved.
+      const connectionsChanged = openCodeApiConnectionsFingerprint() !== connectionsFp;
       loadRegistry(inventory.registryDescriptors);
-      inventoryCache = {
+      inventoryCache = allowedRows({
         cachedAt: Date.now(),
         projectRoot: args.projectRoot,
         configFingerprint: fp,
         passiveConfigFingerprint: passiveFp,
+        baseConfigFingerprint: baseFp,
         // An unsettled list answers this call only; the next read probes again.
-        stale: !settled,
+        stale: !settled || connectionsChanged,
         modelIds: inventory.modelIds,
         providers: inventory.providers,
         registryDescriptors: inventory.registryDescriptors,
         authMethods: openCodeAuthMethodsFromIntegrations(listed.integrations),
         error: null,
-      };
-      if (settled) persistEntry(inventoryCache);
-      else args.logger.warn("opencode.inventory_catalog_unsettled", { modelCount: listed.models.length });
-      return { modelIds: inventory.modelIds, providers: inventory.providers, error: null, descriptors: inventory.descriptors };
+      });
+      if (settled && !connectionsChanged) persistEntry(inventoryCache);
+      else if (!settled) args.logger.warn("opencode.inventory_catalog_unsettled", { modelCount: listed.models.length });
+      return inventoryResult(inventoryCache, null);
     } catch (err) {
       const message = openCodeErrorMessage(err);
       args.logger.warn("opencode.inventory_probe_failed", { error: message });
@@ -1041,12 +1145,7 @@ export async function probeOpenCodeProviderInventory(args: {
         hydrated.error = message;
         hydrated.cachedAt = Date.now();
         hydrated.configFingerprint = fp;
-        return {
-          modelIds: hydrated.modelIds,
-          providers: hydrated.providers,
-          error: message,
-          descriptors: selectableDescriptors(hydrated),
-        };
+        return inventoryResult(hydrated, message);
       }
       loadRegistry([]);
       inventoryCache = {
@@ -1054,6 +1153,7 @@ export async function probeOpenCodeProviderInventory(args: {
         projectRoot: args.projectRoot,
         configFingerprint: fp,
         passiveConfigFingerprint: passiveFp,
+        baseConfigFingerprint: baseFp,
         stale: false,
         modelIds: [],
         providers: [],
@@ -1089,21 +1189,14 @@ export function peekOpenCodeInventoryCache(args: {
   if (
     inventoryCache
     && inventoryCache.projectRoot === args.projectRoot
-    && (inventoryCache.passiveConfigFingerprint === fp || inventoryCache.configFingerprint === fp)
+    && (matchesPassiveConfig(inventoryCache, fp) || inventoryCache.configFingerprint === fp)
   ) {
-    registryFor(inventoryCache);
-    return {
-      modelIds: inventoryCache.modelIds,
-      providers: inventoryCache.providers,
-      error: inventoryCache.error,
-      descriptors: selectableDescriptors(inventoryCache),
-    };
+    return inventoryResult(registryFor(inventoryCache), inventoryCache.error);
   }
   const entries = readPersistedInventoryFile().entries;
   const persisted = entries[args.projectRoot];
-  if (persisted && persisted.passiveConfigFingerprint === fp) {
-    const hydrated = hydrateFromPersisted(args.projectRoot, persisted);
-    return { modelIds: hydrated.modelIds, providers: hydrated.providers, error: null, descriptors: selectableDescriptors(hydrated) };
+  if (persisted && matchesPassiveConfig(persisted, fp)) {
+    return inventoryResult(hydrateFromPersisted(args.projectRoot, persisted), null);
   }
   return borrowSameConfigInventory(args.projectRoot, fp, entries);
 }
@@ -1127,19 +1220,19 @@ function borrowSameConfigInventory(
   const hasOwnConfig = (root: string) => OPENCODE_PROJECT_CONFIG_NAMES.some((name) => fs.existsSync(path.join(root, name)));
   if (hasOwnConfig(projectRoot)) return null;
   // A source with its own OpenCode config may list models this project doesn't have.
-  const live = inventoryCache && inventoryCache.passiveConfigFingerprint === fp && inventoryCache.modelIds.length
+  const live = inventoryCache && matchesPassiveConfig(inventoryCache, fp) && inventoryCache.modelIds.length
     && !hasOwnConfig(inventoryCache.projectRoot)
     ? registryFor(inventoryCache)
     : null;
   const saved = live ? null : Object.entries(entries)
-    .filter(([, entry]) => entry.passiveConfigFingerprint === fp && entry.modelIds.length > 0)
+    .filter(([, entry]) => matchesPassiveConfig(entry, fp) && entry.modelIds.length > 0)
     .sort(([, a], [, b]) => b.savedAt - a.savedAt)
     .find(([root]) => !hasOwnConfig(root))?.[1] ?? null;
   const source = live ?? saved;
   if (!source) return null;
   // The registry must know these ids, or a launch naming one is refused.
   if (!live) loadRegistry(source.registryDescriptors, true);
-  return { modelIds: source.modelIds, providers: source.providers, error: null, descriptors: selectableDescriptors(source) };
+  return inventoryResult(source, null);
 }
 
 /**

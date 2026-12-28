@@ -483,7 +483,8 @@ export type MobilePlan = {
   generatedAt: string;
   validUntil: string;
   intent: MobilePlanIntent;
-  mode: "auto" | "ask" | "block";
+  /** Wait keeps a saved free peer selected, with no executable fallback. */
+  mode: "auto" | "ask" | "block" | "wait";
   why: string;
   facts: MobilePlanFacts;
   options: MobilePlanOption[];
@@ -552,8 +553,9 @@ export type MobilePlanAnswerWait = {
    * picks nothing, opens no other card and ends its turn with one short line;
    * the person's answer arrives as a message with the command to continue.
    * `closed`: the card closed without a pick (or a newer card replaced it).
+   * `cooling`: a saved computer is busy. No card is open. Follow message for resumption.
    */
-  state: "waiting" | "closed";
+  state: "waiting" | "closed" | "cooling";
   /** When the open card stops taking answers. Null once it closed. */
   answerableUntil: string | null;
   message: string;

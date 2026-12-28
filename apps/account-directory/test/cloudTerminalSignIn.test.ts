@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
 import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
@@ -70,11 +71,222 @@ describe("Claude CLI launch sign-in", () => {
     });
   });
 
-  it("directs remote Claude link requests to the private terminal", async () => {
+  it("directs remote Claude and Codex link requests to the private terminal", async () => {
     const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
-    const reply = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins`, { provider: "claude" });
-    expect(reply.status).toBe(409);
-    expect(await reply.json()).toMatchObject({ error: { code: "sign_in_elsewhere", message: expect.stringMatching(/terminal/i) } });
+    for (const provider of ["claude", "codex"] as const) {
+      const reply = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins`, { provider });
+      expect(reply.status).toBe(409);
+      expect(await reply.json()).toMatchObject({ error: { code: "sign_in_elsewhere", message: expect.stringMatching(/terminal/i) } });
+    }
+  });
+
+  it("treats Codex CLI sign-in waits as terminal for codexTerminal=1 clients and falls back to desktop for older clients", async () => {
+    const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "waiting_for_sign_in",
+      signIn: {
+        provider: "codex", kind: "device", providerInstanceId: "codex", jobId: "job-bbbbbbbb",
+        url: "https://auth.openai.com/codex/device", userCode: "ABCD-12345",
+        reason: "Private login output", needsPastedCode: false, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS,
+      },
+      stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Codex" }],
+    });
+    expect(waiting.status).toBe(200);
+    // Older client without ?codexTerminal=1 receives kind: "desktop" instead of a Claude terminal sheet.
+    const legacyRead = await harness.send(OWNER, "GET", path);
+    expect(await legacyRead.json()).toMatchObject({
+      signIn: {
+        provider: "codex", kind: "desktop", providerInstanceId: "codex", signInId: "codex",
+        url: null, jobId: null, userCode: null, needsPastedCode: false,
+        reason: "Update DAEX to sign in to Codex on DAEX Cloud, or add an OpenAI API key in Settings.",
+      },
+    });
+    // Updated client sending ?codexTerminal=1 receives kind: "terminal".
+    const modernRead = await harness.send(OWNER, "GET", path + "?codexTerminal=1");
+    expect(await modernRead.clone().json()).toMatchObject({
+      signIn: {
+        provider: "codex", kind: "terminal", providerInstanceId: "codex", signInId: "codex",
+        url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false,
+      },
+    });
+    // Repeated POST /cloud/launches applies the exact same client capability adapter.
+    const legacyReplay = await harness.send(OWNER, "POST", "/cloud/launches", request);
+    expect(legacyReplay.status).toBe(200);
+    expect(await legacyReplay.json()).toMatchObject({
+      signIn: { provider: "codex", kind: "desktop", signInId: "codex" },
+    });
+    const modernReplay = await harness.send(OWNER, "POST", "/cloud/launches?codexTerminal=1", request);
+    expect(modernReplay.status).toBe(200);
+    expect(await modernReplay.json()).toMatchObject({
+      signIn: { provider: "codex", kind: "terminal", signInId: "codex" },
+    });
+    // A chat message that waits on this launch carries the same step, adapted the same way.
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
+    const { instanceId } = await modernRead.clone().json() as { instanceId: string };
+    harness.exec("update cloud_computers set machine_key = 'mk-1' where instance_id = ?", instanceId);
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-1", instance_id: instanceId, r2_key: "chats/x", updated_at: clock });
+    const messages = "/cloud/chats/mk-1/chat-1/messages";
+    expect((await harness.send(OWNER, "POST", messages, { messageId: "msg_codex_00000001", text: "Hi" })).status).toBe(201);
+    harness.exec("update cloud_chat_messages set via_launch = 1, launch_id = ?, state = 'queued'", id);
+    const kindOf = async (query: string) => ((await (await harness.send(OWNER, "GET", messages + query)).json()) as {
+      messages: Array<{ signIn: { kind: string } | null }>;
+    }).messages.map((message) => message.signIn?.kind);
+    expect(await kindOf("")).toEqual(["desktop"]);
+    expect(await kindOf("?codexTerminal=1")).toEqual(["terminal"]);
+    clock += CLOUD_SIGN_IN_WAIT_MS;
+    const ended = await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
+    expect(ended.status).toBe(200);
+    expect(await (await harness.send(OWNER, "GET", path + "?codexTerminal=1")).json()).toMatchObject({
+      state: "failed", error: expect.stringMatching(/^Codex sign-in timed out after 15 minutes\./),
+    });
+  });
+
+  it("recognizes API-store-only openai and openai#ade-cloud rows in GET /cloud/sign-ins", async () => {
+    for (const key of ["openai", "openai#ade-cloud"]) {
+      const vaultRow = { scope: "all", kind: "provider_api_key", key, value: "sk-openai-test", updatedAt: "2026-11-01T00:00:00.000Z" };
+      Object.assign(harness.env, {
+        PUSH_RELAY_URL: "https://relay.test",
+        ACTIVITY_RELAY: {
+          fetch: async (input: RequestInfo | URL) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/attention/account/vault/keys") {
+              return new Response(JSON.stringify({ ok: true, items: [{ scope: "all", kind: vaultRow.kind, key: vaultRow.key }] }), { status: 200 });
+            }
+            if (url.pathname === "/attention/account/vault/item"
+              && url.searchParams.get("scope") === "all"
+              && url.searchParams.get("kind") === vaultRow.kind
+              && url.searchParams.get("key") === vaultRow.key) {
+              return new Response(JSON.stringify({ ok: true, item: vaultRow }), { status: 200 });
+            }
+            if (url.pathname === "/attention/account/settings") {
+              return new Response(JSON.stringify({ settings: [], truncated: false }), { status: 200 });
+            }
+            return new Response("{}", { status: 404 });
+          },
+        },
+      });
+      const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
+      expect(response.status).toBe(200);
+      const body = await response.json() as { signIns: Array<{ id: string; saved: boolean; savedAt: number | null }> };
+      expect(body.signIns.find((entry) => entry.id === "codex")).toMatchObject({ id: "codex", saved: true, savedAt: null });
+    }
+  });
+
+  it("handles DELETE /cloud/sign-ins/codex honestly across own-shared, cloud-mirrored, and empty vault states", async () => {
+    const store = new Map<string, { scope: string; kind: string; key: string; value: string; updatedAt: string }>();
+    const rowId = (kind: string, key: string) => `${kind}:${key}`;
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "GET" && url.pathname === "/attention/account/vault/keys") {
+            const kind = url.searchParams.get("kind");
+            const items = [...store.values()]
+              .filter((row) => !kind || row.kind === kind)
+              .map(({ value: _v, ...rest }) => rest);
+            return new Response(JSON.stringify({ ok: true, items }), { status: 200 });
+          }
+          if (method === "GET" && url.pathname === "/attention/account/vault/item") {
+            const kind = url.searchParams.get("kind") ?? "";
+            const key = url.searchParams.get("key") ?? "";
+            return new Response(JSON.stringify({ ok: true, item: store.get(rowId(kind, key)) ?? null }), { status: 200 });
+          }
+          if (method === "DELETE" && url.pathname.startsWith("/attention/account/vault/all/")) {
+            const [, , , , , rawKind, rawKey] = url.pathname.split("/");
+            store.delete(rowId(decodeURIComponent(rawKind ?? ""), decodeURIComponent(rawKey ?? "")));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (method === "GET" && url.pathname === "/attention/account/settings") {
+            return new Response(JSON.stringify({ settings: [], truncated: false }), { status: 200 });
+          }
+          return new Response("{}", { status: 404 });
+        },
+      },
+    });
+
+    // (a) API-store-only computer-shared `openai` key returns 409 and preserves `openai`.
+    store.set(rowId("provider_api_key", "openai"), {
+      scope: "all", kind: "provider_api_key", key: "openai", value: "sk-computer-shared", updatedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const ownOnlyDelete = await harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex");
+    expect(ownOnlyDelete.status).toBe(409);
+    expect(await ownOnlyDelete.json()).toMatchObject({ error: { code: "conflict", message: expect.stringMatching(/computer/i) } });
+    expect(store.has(rowId("provider_api_key", "openai"))).toBe(true);
+
+    // (b) Cloud-owned `openai#ade-cloud` removes cleanly with 200.
+    store.clear();
+    store.set(rowId("provider_api_key", "openai#ade-cloud"), {
+      scope: "all", kind: "provider_api_key", key: "openai#ade-cloud", value: "sk-cloud-only", updatedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const cloudDelete = await harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex");
+    expect(cloudDelete.status).toBe(200);
+    const cloudBody = await cloudDelete.json() as { signIns: Array<{ id: string; saved: boolean }> };
+    expect(cloudBody.signIns.find((entry) => entry.id === "codex")?.saved).toBe(false);
+    expect(store.has(rowId("provider_api_key", "openai#ade-cloud"))).toBe(false);
+
+    // (c) Empty DELETE stays idempotent 200.
+    const emptyDelete = await harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex");
+    expect(emptyDelete.status).toBe(200);
+    const emptyBody = await emptyDelete.json() as { signIns: Array<{ id: string; saved: boolean }> };
+    expect(emptyBody.signIns.find((entry) => entry.id === "codex")?.saved).toBe(false);
+  });
+
+  it("hasSavedCloudSignInKey sends forCloud headers and returns false when a key is withheld from DAEX Cloud", async () => {
+    const seenHeaders: Array<Record<string, string>> = [];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const headers = new Headers(init?.headers);
+          seenHeaders.push({
+            machineKind: headers.get("x-ade-machine-kind") ?? "",
+            vaultWhere: headers.get("x-ade-vault-where") ?? "",
+          });
+          if (url.pathname === "/attention/account/vault/item") {
+            const kind = url.searchParams.get("kind") ?? "";
+            const key = url.searchParams.get("key") ?? "";
+            if (kind === "provider_api_key" && key === "openai") {
+              return new Response(JSON.stringify({
+                ok: true,
+                item: { scope: "all", kind, key, value: null, withheld: true, updatedAt: "2026-11-01T00:00:00.000Z" },
+              }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ ok: true, item: null }), { status: 200 });
+          }
+          return new Response("{}", { status: 404 });
+        },
+      },
+    });
+    const saved = await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex");
+    expect(saved).toBe(false);
+    expect(seenHeaders.length).toBeGreaterThanOrEqual(3);
+    expect(seenHeaders.every((entry) => entry.machineKind === "cloud" && entry.vaultWhere === "1")).toBe(true);
+  });
+
+  it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {
+    const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
+    const chatPath = "/cloud/launches/" + chatId;
+    const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(made.id, made);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+    const start = await harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: chatId, kind: "chat", sizeId: "medium",
+      project: { origin: "https://github.com/Acme/Widgets.git" },
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Chat test" },
+      chat: { provider: "cursor", modelId: "cursor/composer-2", permissions: "default", prompt: "Hi" },
+    });
+    expect(start.status).toBe(201);
+    const waiting = await harness.send(OWNER, "PUT", chatPath + "/stages", {
+      state: "waiting_for_sign_in",
+      signIn: { provider: "cursor", kind: "api_key", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+      stages: [{ id: "sign_in", status: "running", detail: "Cursor" }],
+    });
+    expect(waiting.status).toBe(200);
+    const refused = await harness.send(OWNER, "POST", chatPath + "/model", { provider: "codex", modelId: "gpt-5.4" });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: { code: "invalid_model" } });
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {

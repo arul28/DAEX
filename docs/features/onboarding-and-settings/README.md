@@ -286,6 +286,7 @@ Renderer components are under `renderer/components/`.
 - Voice: `VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
   `DictationSection.tsx`.
 - Providers: `ProvidersSection.tsx`, `providers/ProviderDetailPage.tsx`,
+  `providers/connections/` (account API connections),
   `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
@@ -806,10 +807,10 @@ their own value on their own line. A project's value beats a computer's, and
 - **No Save button.** Controls persist on change and flash "Saved".
 - **Search** filters cards by `data-settings-anchor`; Cmd-K has one entry per
   tab and per setting from the same manifest.
-- **The web** reads each entry's `web` scope. Secrets, providers, GitHub
+- **The web** reads each entry's `web` scope. Local secrets, GitHub
   credentials, dictation, the CLI installer, auto-updates, storage, session
   lifecycle and lane templates are `hidden` there. `webOnly` entries (the
-  **AI accounts** card, the Passwords notice) show only on the web.
+  Passwords notice, for example) show only on the web.
   `hidden` means the save has nowhere to go, not that no card is drawn: check
   the web adapter before you change it. A `webNeedsGithubRepo` card is
   offered only for an open project with a GitHub repository (`useWebProject`).
@@ -1037,6 +1038,38 @@ the global chord (both Cmd on macOS, both Ctrl on Windows); see
 
 ## Providers
 
+**Settings → Providers → API keys → Connect API provider** opens the account editor.
+The model picker and the OpenCode page lead to the same connections.
+Desktop, Web and iPhone keep the provider logos and setup action visible
+without a project or a connected computer. The Cloud dashboard links here.
+Opening the list never wakes a sleeping computer. During an account outage,
+the list can show the last known details. Testing public endpoints and saving
+to the vault require an account connection. Retry with the editor open.
+
+Name the connection, choose its API format, enter the base URL and credentials,
+then choose the computers that may use it. **DAEX Cloud** includes current and
+future Cloud computers. A separate connection can use a different key at the
+same address.
+
+The second step lists models or accepts manual IDs. Azure uses deployment
+names. **Test model** sends a short prompt that the provider may bill. For
+public HTTPS endpoints, the account directory makes the request without
+starting a computer. A localhost check runs on the desktop hosting the
+server. Exclude DAEX Cloud for localhost. Nicknames are optional for each
+model and keep the original model ID for requests. After a key passes a model
+test, save the connection to show **API keys** below GitHub Copilot on
+computers with access. All saved connections remain under **OpenCode**.
+
+Each connection has one encrypted account vault entry containing the URL,
+format, models, key and custom headers. Changing the destination or format
+requires fresh credentials. The account editor receives masked summaries.
+Authorized computers give OpenCode a temporary runtime configuration with
+the credentials. Removing access takes effect as the computer syncs. To
+invalidate the key itself, revoke it at the provider.
+
+**Agent presets** save a choice of agent and model. **Project endpoints**
+under OpenCode's advanced options keep the existing project configuration.
+
 `ProvidersSection.tsx` has one page per provider. With one computer it is the
 whole page. With several (`ProvidersPlace`, `SettingsMachineScope.tsx`):
 
@@ -1260,17 +1293,19 @@ keeps the Claude chat on your computer and lets it offload work.
 - **Add account** creates the account and runs `provider_instances.loginStart`;
   the sheet polls `loginStatus`. For another machine and hosted web, Codex
   uses `--device-auth` so the browser need not reach a localhost port.
-- Hosted web hides provider pages but shows the web-only **AI accounts** card
-  with the same panel for Claude and Codex.
+- Hosted Web keeps the Providers overview visible when a computer disconnects.
+  Open Claude Code to choose a computer or Codex to manage accounts on the
+  connected computer. iPhone uses a computer picker inside both providers.
+  Sleeping Cloud computers show status only.
 
 ### API keys
 
-Every provider page has an **API keys** panel: label, exported variable, masked
+Desktop provider pages also have a local **API keys** panel: label, exported variable, masked
 tail, source (Local store, Environment, Project config). Only Local store rows
 can be replaced or deleted. The add sheet asks only for fields the harness reads
 (`settings/providers/keys/providerKeySpecs.ts`).
 
-- **One key store**: the account vault kind `provider_api_key` holds every key
+- **Provider keys**: the account vault kind `provider_api_key` holds provider keys
   for every computer and DAEX Cloud. Names are `<provider>` for the default and
   `<provider>#<credentialId>` for others (`credentialStorageKey`,
   `main/services/ai/apiKeyStore.ts`). A DAEX Cloud key goes to

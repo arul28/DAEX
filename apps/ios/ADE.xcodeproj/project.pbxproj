@@ -63,6 +63,7 @@
 		C1AE00000000000000B00031 /* WorkCloudLaunchViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */; };
 		CB3C0000000000000000000A /* CloudComputerChoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C00000000000000000009 /* CloudComputerChoice.swift */; };
 		C1AE00000000000000B00002 /* AccountCloudStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00002 /* AccountCloudStore.swift */; };
+		A1C0000000000000000B0001 /* ApiConnectionsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0000000000000000A0001 /* ApiConnectionsStore.swift */; };
 		C15C00000000000000B00001 /* CloudSponsored.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00001 /* CloudSponsored.swift */; };
 		C15C00000000000000B00004 /* CloudSponsoredTurn.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00004 /* CloudSponsoredTurn.swift */; };
 		C15C00000000000000B00002 /* WorkSponsoredCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00002 /* WorkSponsoredCards.swift */; };
@@ -74,6 +75,7 @@
 		C1AE00000000000000B00001 /* CloudServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00001 /* CloudServerClient.swift */; };
 		C1AE00000000000000B0000A /* CloudPushWorkTally.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A0000A /* CloudPushWorkTally.swift */; };
 		C1AD000000000000000B0003 /* SettingsCloudAccountProviders.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */; };
+		A1C0000000000000000B0002 /* SettingsApiConnections.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0000000000000000A0002 /* SettingsApiConnections.swift */; };
 		C1AD000000000000000B0001 /* AccountCloudLaunches.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD000000000000000A0001 /* AccountCloudLaunches.swift */; };
 		CB3C00000000000000000010 /* CloudSetupSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C0000000000000000000F /* CloudSetupSteps.swift */; };
 		CB3C0000000000000000000E /* CloudLaunchArgs.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3C0000000000000000000D /* CloudLaunchArgs.swift */; };
@@ -736,6 +738,7 @@
 		A90000000000000000000001 /* ProductAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000011 /* ProductAnalytics.swift */; };
 		A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */; };
 		A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000001 /* CloudAccountRequestTests.swift */; };
+		A1C0000000000000000B0003 /* CloudAccountStubProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0000000000000000A0003 /* CloudAccountStubProtocol.swift */; };
 		E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */; };
 		A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */; };
 		C10D000000000000000B0203 /* CloudSizesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0203 /* CloudSizesTests.swift */; };
@@ -910,6 +913,7 @@
 		C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudLaunchViews.swift; path = ADE/Views/Work/WorkCloudLaunchViews.swift; sourceTree = "<group>"; };
 		CB3C00000000000000000009 /* CloudComputerChoice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerChoice.swift; path = ADE/Views/Work/CloudComputerChoice.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00002 /* AccountCloudStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AccountCloudStore.swift; path = ADE/Services/AccountCloudStore.swift; sourceTree = "<group>"; };
+		A1C0000000000000000A0001 /* ApiConnectionsStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ApiConnectionsStore.swift; path = ADE/Services/ApiConnectionsStore.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00001 /* CloudSponsored.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSponsored.swift; path = ADE/Services/CloudSponsored.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00004 /* CloudSponsoredTurn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSponsoredTurn.swift; path = ADE/Services/CloudSponsoredTurn.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00002 /* WorkSponsoredCards.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredCards.swift; path = ADE/Views/Work/WorkSponsoredCards.swift; sourceTree = "<group>"; };
@@ -921,6 +925,7 @@
 		C1AE00000000000000A00001 /* CloudServerClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudServerClient.swift; path = ADE/Services/CloudServerClient.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A0000A /* CloudPushWorkTally.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPushWorkTally.swift; path = ADE/Services/CloudPushWorkTally.swift; sourceTree = "<group>"; };
 		C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsCloudAccountProviders.swift; path = ADE/Views/Settings/SettingsCloudAccountProviders.swift; sourceTree = "<group>"; };
+		A1C0000000000000000A0002 /* SettingsApiConnections.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsApiConnections.swift; path = ADE/Views/Settings/SettingsApiConnections.swift; sourceTree = "<group>"; };
 		C1AD000000000000000A0001 /* AccountCloudLaunches.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AccountCloudLaunches.swift; path = ADE/Services/AccountCloudLaunches.swift; sourceTree = "<group>"; };
 		CB3C0000000000000000000F /* CloudSetupSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSetupSteps.swift; path = ADE/Services/CloudSetupSteps.swift; sourceTree = "<group>"; };
 		CB3C0000000000000000000D /* CloudLaunchArgs.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLaunchArgs.swift; path = ADE/Services/CloudLaunchArgs.swift; sourceTree = "<group>"; };
@@ -1563,6 +1568,7 @@
 		A90000000000000000000011 /* ProductAnalytics.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalytics.swift; path = ADE/Services/ProductAnalytics.swift; sourceTree = "<group>"; };
 		A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalyticsPolicyTests.swift; path = ADETests/ProductAnalyticsPolicyTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000001 /* CloudAccountRequestTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAccountRequestTests.swift; path = ADETests/CloudAccountRequestTests.swift; sourceTree = "<group>"; };
+		A1C0000000000000000A0003 /* CloudAccountStubProtocol.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAccountStubProtocol.swift; path = ADETests/CloudAccountStubProtocol.swift; sourceTree = "<group>"; };
 		D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsContractTests.swift; path = ADETests/WorkUnifiedToolsContractTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHoursAtPriceTests.swift; path = ADETests/CloudHoursAtPriceTests.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0203 /* CloudSizesTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSizesTests.swift; path = ADETests/CloudSizesTests.swift; sourceTree = "<group>"; };
@@ -2403,6 +2409,7 @@
 				D2000000000000000000DE06 /* SettingsAccountPage.swift */,
 				5E77000000000000000A0004 /* SettingsProvidersPage.swift */,
 				C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */,
+				A1C0000000000000000A0002 /* SettingsApiConnections.swift */,
 				5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */,
 				C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */,
 				7AFE76B207D72ACED420E67F /* SettingsMcpProjectsPickerPage.swift */,
@@ -2490,6 +2497,7 @@
 				C1AE00000000000000A00005 /* CloudAtRestReads.swift */,
 				C1AE00000000000000A000C1 /* CloudLaneArchive.swift */,
 				C1AE00000000000000A00002 /* AccountCloudStore.swift */,
+				A1C0000000000000000A0001 /* ApiConnectionsStore.swift */,
 				C15C00000000000000A00001 /* CloudSponsored.swift */,
 				C15C00000000000000A00004 /* CloudSponsoredTurn.swift */,
 				C1AE00000000000000A00001 /* CloudServerClient.swift */,
@@ -2761,6 +2769,7 @@
 				FA000000000000000000C2C4 /* WorkLiveRosterHydrationTests.swift */,
 				A90000000000000000000013 /* ProductAnalyticsPolicyTests.swift */,
 				A1D500000000000000000001 /* CloudAccountRequestTests.swift */,
+				A1C0000000000000000A0003 /* CloudAccountStubProtocol.swift */,
 				D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */,
 				A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */,
 				C10D000000000000000A0203 /* CloudSizesTests.swift */,
@@ -3280,6 +3289,7 @@
 				C1AE00000000000000B00005 /* CloudAtRestReads.swift in Sources */,
 				C1AE00000000000000B000C1 /* CloudLaneArchive.swift in Sources */,
 				C1AE00000000000000B00002 /* AccountCloudStore.swift in Sources */,
+				A1C0000000000000000B0001 /* ApiConnectionsStore.swift in Sources */,
 				C15C00000000000000B00001 /* CloudSponsored.swift in Sources */,
 				C15C00000000000000B00004 /* CloudSponsoredTurn.swift in Sources */,
 				C1AE00000000000000B00001 /* CloudServerClient.swift in Sources */,
@@ -3486,6 +3496,7 @@
 				E2000000000000000000DE06 /* SettingsAccountPage.swift in Sources */,
 				5E77000000000000000B0004 /* SettingsProvidersPage.swift in Sources */,
 				C1AD000000000000000B0003 /* SettingsCloudAccountProviders.swift in Sources */,
+				A1C0000000000000000B0002 /* SettingsApiConnections.swift in Sources */,
 				5E77000000000000000B0005 /* SettingsIntegrationsPage.swift in Sources */,
 				C9F0000000000000000B0001 /* McpRegistryStore.swift in Sources */,
 				C9F0000000000000000B0006 /* McpRegistryModels.swift in Sources */,
@@ -3872,6 +3883,7 @@
 				FB000000000000000000C2C4 /* WorkLiveRosterHydrationTests.swift in Sources */,
 				A90000000000000000000003 /* ProductAnalyticsPolicyTests.swift in Sources */,
 				A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */,
+				A1C0000000000000000B0003 /* CloudAccountStubProtocol.swift in Sources */,
 				E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */,
 				A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */,
 				C10D000000000000000B0203 /* CloudSizesTests.swift in Sources */,

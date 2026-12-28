@@ -104,7 +104,7 @@ final class SettingsLinkFocus {
   }
 }
 
-private struct SettingsLinkTarget: ViewModifier {
+struct SettingsLinkTarget: ViewModifier {
   let title: String?
 
   func body(content: Content) -> some View {

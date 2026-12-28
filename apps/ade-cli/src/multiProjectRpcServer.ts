@@ -8,6 +8,7 @@ import {
 } from "../../desktop/src/shared/terminalWatch";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { adeActionAccess } from "../../desktop/src/shared/adeActionAccess";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
@@ -2198,6 +2199,11 @@ function remoteWorkCallKind(
   const call = params.arguments;
   if (!isRecord(call.args) || !isRecord(call.args.remoteWork)) return null;
   if (call.domain === "pty" && call.action === "create") return "shell";
+  // `daex devices` probes every peer. A read can name an existing work copy
+  // even when all its devices are off. Skip it before both the in-flight
+  // activity mark and the chat's persistent remote device selection.
+  if (typeof call.domain !== "string" || typeof call.action !== "string") return null;
+  if (adeActionAccess(call.domain, call.action) === "read") return null;
   if (call.domain === "ios_simulator") return "simulator";
   if (call.domain === "android_emulator") return "android";
   if (call.domain === "mac_desktop") return "desktop";
@@ -5904,6 +5910,7 @@ export function createMultiProjectRpcRequestHandler(
             target: target.ownRunner ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX) : machinePlace(target.machineKey),
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(work.action),
+            peerAction: work.action,
             approved: target.ownRunner,
             alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });
@@ -6513,8 +6520,7 @@ export function createMultiProjectRpcRequestHandler(
         // Bookkeeping for the chat's views: the call already ran there, so a
         // failure here is logged and never turns it into a failed call.
         const workCopyLaneId = remoteWorkKind ? remoteWorkCopyLaneId(answer.result) : null;
-        // An Android, Desktop or App Control status read with no copy there
-        // yet names no device, screen or session, so it is not work there.
+        // Android, Desktop and App Control must confirm which work copy they drove.
         const workedThere = Boolean(callerChat && remoteWorkKind && (remoteWorkKind === "shell" || remoteWorkKind === "simulator" || workCopyLaneId));
         settleRemoteUse(workedThere);
         if (callerChat && remoteWorkKind && workedThere) {

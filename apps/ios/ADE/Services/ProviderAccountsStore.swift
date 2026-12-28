@@ -244,8 +244,8 @@ protocol ProviderAccountsHost: AnyObject {
 }
 
 extension ProviderAccountsHost {
-  func createAuthTerminal(instanceId: String?, cols: Int, rows: Int) async throws -> String {
-    var args: [String: Any] = ["provider": "claude", "cols": cols, "rows": rows]
+  func createAuthTerminal(provider: String = "claude", instanceId: String?, cols: Int, rows: Int) async throws -> String {
+    var args: [String: Any] = ["provider": provider, "authProvider": provider, "cols": cols, "rows": rows]
     if let instanceId { args["instanceId"] = instanceId }
     let result = try await runProviderAccountsCommand("pty.createAuthTerminal", args: args)
     guard let id = (result as? [String: Any])?["ptyId"] as? String else { throw URLError(.badServerResponse) }
@@ -916,6 +916,8 @@ final class ProviderAccountsMachine: ObservableObject, Identifiable {
 @MainActor
 final class ProviderAccountsMachineDirectory: ObservableObject {
   private var machines: [String: ProviderAccountsMachine] = [:]
+
+  func lastKnown(id: String) -> ProviderAccountsMachine? { machines[id] }
 
   func machine(id: String, name: String, host: ProviderAccountsHost) -> ProviderAccountsMachine {
     if let existing = machines[id], existing.host === host {

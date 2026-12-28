@@ -1325,7 +1325,7 @@ struct CloudServerClient {
     let body = try JSONSerialization.data(withJSONObject: payload)
     return try decode(
       CloudChatQueueResult.self,
-      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", body: body, timeout: 30)
+      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.codexTerminalQuery, body: body, timeout: 30)
     )
   }
 
@@ -1333,7 +1333,7 @@ struct CloudServerClient {
   func queuedMessages(machineKey: String, chatId: String) async throws -> [CloudChatQueuedMessage] {
     try decode(
       QueuedMessageList.self,
-      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages")
+      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.codexTerminalQuery)
     ).messages
   }
 
@@ -1427,6 +1427,7 @@ struct CloudServerClient {
     _ method: String,
     _ path: String,
     query: [URLQueryItem] = [],
+    headers: [String: String] = [:],
     body: Data? = nil,
     contentType: String = "application/json",
     timeout: TimeInterval = 12,
@@ -1434,7 +1435,7 @@ struct CloudServerClient {
     conditional: Bool = false
   ) async throws -> Data {
     try await sendResponse(
-      method, path, query: query, body: body, contentType: contentType,
+      method, path, query: query, headers: headers, body: body, contentType: contentType,
       timeout: timeout, resendOnLostConnection: resendOnLostConnection, conditional: conditional
     ).0
   }
@@ -1444,6 +1445,7 @@ struct CloudServerClient {
     _ method: String,
     _ path: String,
     query: [URLQueryItem] = [],
+    headers: [String: String] = [:],
     body: Data? = nil,
     contentType: String = "application/json",
     timeout: TimeInterval = 12,
@@ -1461,6 +1463,9 @@ struct CloudServerClient {
     ) {
       var request = URLRequest(url: url)
       request.httpMethod = method
+      for (headerName, headerValue) in headers {
+        request.setValue(headerValue, forHTTPHeaderField: headerName)
+      }
       request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Accept")
       request.setValue(correlationID, forHTTPHeaderField: "X-ADE-Correlation-ID")
@@ -1559,10 +1564,12 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
       let actionLabel: String?
     }
     let error: Detail?
+    let message: String?
   }
-  let detail = (try? JSONDecoder().decode(ErrorBody.self, from: body))?.error
+  let decoded = try? JSONDecoder().decode(ErrorBody.self, from: body)
+  let detail = decoded?.error
   let code = detail?.code.flatMap { nonEmptyTrimmed($0) }
-  let message = detail?.message.flatMap { nonEmptyTrimmed($0) }
+  let message = (detail?.message ?? decoded?.message).flatMap { nonEmptyTrimmed($0) }
   if code == "invite_refused" {
     return .inviteRefused(reason: detail?.reason.flatMap { nonEmptyTrimmed($0) } ?? "refused", message: message ?? "That invite code can't be added.")
   }

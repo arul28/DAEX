@@ -2356,12 +2356,29 @@ extension SyncService {
   }
 
   /// Pin the login to the launch computer even if the phone is driving another machine.
-  func claudeAuthHost(instanceId: String, origin: String? = nil) async -> ProviderAccountsHost? {
-    _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin)
-    return connectedClaudeHost(instanceId: instanceId)
+  func claudeAuthHost(instanceId: String, origin: String? = nil, wake: Bool = false) async -> ProviderAccountsHost? {
+    _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin, wake: wake)
+    return connectedProviderHost(instanceId: instanceId)
   }
 
-  private func connectedClaudeHost(instanceId: String) -> ProviderAccountsHost? {
+  /// Returns the DAEX Cloud instance id when `host` targets a sleeping/disconnected
+  /// DAEX Cloud computer that can be woken on an explicit user tap.
+  func sleepingCloudInstanceId(for host: ProviderAccountsHost?) -> String? {
+    guard host?.providerAccountsConnected != true else { return nil }
+    let fleetKey: String?
+    if let conn = host as? MachineConnection {
+      fleetKey = conn.machineKey
+    } else if host is SyncService {
+      fleetKey = workspaceMachineKey
+    } else {
+      fleetKey = nil
+    }
+    guard let fleetKey, let instance = cloudServerInstance(fleetKey: fleetKey) else { return nil }
+    return instance.id
+  }
+
+  /// Reuse a verified live route. Reading Settings never requests a wake.
+  func connectedProviderHost(instanceId: String) -> ProviderAccountsHost? {
     guard let key = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else { return nil }
     let fleetKey = cloudFleetKey(accountMachineKey: key)
     if workspaceMachineKey == fleetKey, routeReaches(currentAddress, accountMachineKey: key) { return self }

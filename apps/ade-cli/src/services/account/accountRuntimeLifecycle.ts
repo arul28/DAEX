@@ -35,6 +35,10 @@ import type { AccountVaultItemKind } from "../push/accountRelayRows";
 import { createPushRegistrationStore } from "../push/pushRegistrationStore";
 import { createPushRelayClient } from "../push/pushRelayClient";
 import { purgeAccountApiKeys } from "../../../../desktop/src/main/services/ai/apiKeyStore";
+import {
+  purgeOpenCodeApiConnections,
+  syncOpenCodeApiConnections,
+} from "../../../../desktop/src/main/services/opencode/openCodeApiConnections";
 import { clearRemovedAccountData } from "./removedAccountCleanup";
 
 const HEADLESS_ACCOUNT_VAULT_UNAVAILABLE_MESSAGE =
@@ -97,6 +101,9 @@ export function createHeadlessAccountVaultBridge(
           value: null,
           updatedAt: item.updatedAt,
           refreshOwner: item.refreshOwner,
+          readable: item.readable,
+          ...(item.withheld ? { withheld: true as const } : {}),
+          ...(item.where ? { where: item.where } : {}),
           ...(item.deleted === true ? { deleted: true } : {}),
           revision: item.revision,
         })),
@@ -251,6 +258,7 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
     void passwordService?.purge().catch((error: unknown) => {
       options.logger.warn("passwords.purge_failed", { error: error instanceof Error ? error.name : "unknown" });
     });
+    purgeOpenCodeApiConnections(options.logger);
     purgeAccountOwnedCredentials();
   };
 
@@ -367,6 +375,11 @@ export function createAccountRuntimeLifecycle(options: AccountRuntimeLifecycleOp
    */
   const onVaultReady = (): void => {
     pullAccountSecrets();
+    void syncOpenCodeApiConnections({ pullVault: false, logger: options.logger }).catch((error: unknown) => {
+      options.logger.warn("opencode.api_connections_sync_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
     startAccountMigration();
   };
 

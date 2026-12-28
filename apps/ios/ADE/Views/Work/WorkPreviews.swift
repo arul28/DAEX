@@ -2283,6 +2283,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The real model picker with fixture Custom harnesses. See
   /// `WorkModelPickerPreviewHost`.
   case modelPicker = "model-picker"
+  case modelPickerApiKeys = "model-picker-api-keys"
   /// The picker from a Claude chat: its footer's actions control, Workflow on.
   case modelPickerActions = "model-picker-actions"
   /// A Copilot chat on Auto with the account's reported tiers (`copilotAutoTiers`).
@@ -2331,6 +2332,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case hubMachinePicker = "hub-machine-picker"
   /// Settings › Integrations ("Connect apps") with fixture connected apps.
   case settingsIntegrations = "settings-integrations"
+  case settingsApiConnections = "settings-api-connections"
   /// One machine's page. See `SettingsMachinesPreviewHost`.
   case settingsMachinePage = "settings-machine-page"
   /// A machine page whose last connect failed: one status, one action.
@@ -2766,6 +2768,12 @@ struct ADEPreviewScreenHost: View {
       SettingsMachinesPreviewHost()
     case .settingsIntegrations:
       SettingsIntegrationsPreviewHost()
+    case .settingsApiConnections:
+      ConnectionSettingsView(syncService: WorkPreviewData.syncService)
+        .onAppear {
+          AccountService.shared.seedPreviewSignedIn(SettingsAccountPreviewData.identity)
+          AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.freeCatalog, catalogError: nil, entries: [])
+        }
     case .settingsSpendCap:
       SpendCapPreviewHost()
     case .settingsAppearance:
@@ -3065,6 +3073,8 @@ struct ADEPreviewScreenHost: View {
       }
     case .modelPicker:
       WorkModelPickerPreviewHost()
+    case .modelPickerApiKeys:
+      WorkApiKeysPickerPreview()
     case .modelPickerActions:
       WorkModelPickerActionsPreviewHost()
     case .modelPickerCopilot:
@@ -3636,6 +3646,32 @@ private struct WorkCopilotAutoPickerPreviewHost: View {
         onSelect: { _, _, _, _ in }
       )
       .environmentObject(WorkPreviewData.syncService)
+    }
+  }
+}
+
+/// The same catalog used by a Cloud composer, with a tested account key.
+private struct WorkApiKeysPickerPreview: View {
+  private let gemini = CloudCatalogModel(
+    id: "opencode/daex-8b733daa-f260-4778-98a9-58848b693bd1/gemini-3.1-flash-lite",
+    displayName: "Flash Lite", reasoningTiers: [], defaultReasoningEffort: nil, fast: false, free: nil,
+    apiConnectionName: "Google Gemini", apiKeyTested: true
+  )
+  private let copilot = CloudCatalogModel(
+    id: "github-copilot/auto", displayName: "Copilot Fusion", reasoningTiers: [],
+    defaultReasoningEffort: nil, fast: false, free: nil
+  )
+
+  var body: some View {
+    NavigationStack {
+      WorkModelPickerSheet(
+        currentModelId: copilot.id, currentProvider: "copilot", isBusy: false,
+        cloudCatalog: CloudModelCatalog(version: "preview", providers: [
+          CloudCatalogProvider(provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", defaultModelId: copilot.id, models: [copilot]),
+          CloudCatalogProvider(provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", defaultModelId: gemini.id, models: [gemini]),
+        ]),
+        onSelect: { _, _, _, _ in }
+      ).environmentObject(WorkPreviewData.syncService)
     }
   }
 }

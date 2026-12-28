@@ -39,7 +39,8 @@ import {
   writeMessageJournal,
   type MessageChannel,
 } from "../account/cloudLaunchMessages";
-import { SIGN_IN_WAIT_MS, waitForSignIn, type LaunchRoute, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
+import { INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, SIGN_IN_WAIT_MS, waitForSignIn, type LaunchRoute, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../../desktop/src/shared/adeCloud/chatQueue";
@@ -408,9 +409,21 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           const saved = await deps.chatRoute(where.projectId, chatId).catch(() => null);
           const provider = message.provider ?? saved?.provider;
           if (!provider) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
-          // As at boot, a Claude SDK chat must pass the host's API route check.
-          // Signing in to a subscription can never unblock that chat.
+          // As at boot, Claude and Codex SDK chats must pass the host's API route check.
+          // Signing in to a subscription can never unblock that chat, but for Codex a
+          // bounded vault/login sync lets a freshly saved Cloud OPENAI_API_KEY land first.
           if (!deps.signIn || provider === "claude") return { kind: "go" };
+          if (provider === "codex") {
+            if (deps.signIn.waitForProviderLoginSync) {
+              await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS, () => withTimeout(
+                deps.signIn!.waitForProviderLoginSync!("codex").catch((error: unknown) => {
+                  logger.warn("cloud.chat_queue_codex_sync_failed", { ...logMeta, error: errorText(error) });
+                }),
+                INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS,
+              ));
+            }
+            return { kind: "go" };
+          }
           const modelId = message.modelId ?? saved?.modelId ?? null;
           const waited = await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS + 10 * 60_000, () => waitForSignIn(deps.signIn!, provider, {
             route: saved?.provider === provider ? {

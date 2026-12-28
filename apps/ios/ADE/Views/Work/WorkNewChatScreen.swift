@@ -855,7 +855,6 @@ struct WorkNewChatScreen: View {
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
-  @State private var showClaudeCloudDetails = false
   /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
   @Environment(\.duoLayout) private var duoLayout
@@ -1109,84 +1108,55 @@ struct WorkNewChatScreen: View {
     workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil)
   }
 
+  private var isCloudTargetForSignIn: Bool {
+    isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey)
+  }
+
+  private var cloudCodexSignInFailed: Bool {
+    isCloudTargetForSignIn
+      && provider == "codex"
+      && cloudCredentialId == nil
+      && selectedPreset == nil
+      && cloudLaunches.accountSignIns == nil
+      && cloudLaunches.signInsError != nil
+  }
+
+  private var hasSavedCloudCodexKey: Bool {
+    cloudLaunches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
+  }
+
   var cloudClaude: Bool {
-    workCloudClaudeRequiresCli(onCloud: isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey),
-      provider: provider, credentialId: cloudCredentialId, presetId: selectedPreset?.id)
+    guard !cloudCodexSignInFailed else { return false }
+    return workCloudClaudeRequiresCli(
+      onCloud: isCloudTargetForSignIn,
+      provider: provider,
+      credentialId: cloudCredentialId,
+      presetId: selectedPreset?.id,
+      hasSavedCloudCodexKey: hasSavedCloudCodexKey
+    )
+  }
+
+  private var cloudCliProvider: String? {
+    // Codex keeps Chat with a saved key: do not switch to CLI while a fresh sign-ins read is in flight.
+    guard cloudClaude, provider != "codex" || cloudLaunches.hasCurrentAccountSignIns else { return nil }
+    return provider == "codex" ? "codex" : "claude"
   }
 
   private var cloudClaudeControls: some View {
-    let tint = providerTint("claude")
-    let paused = sessionMode != .cli
-    return VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 5) {
-        WorkProviderBareLogo(provider: "claude", fallbackSymbol: "terminal", tint: tint, size: 13)
-        ViewThatFits(in: .horizontal) {
-          Text("Claude can only run as CLI on DAEX Cloud").fixedSize()
-          Text("Claude: CLI only on Cloud")
-        }
-        .foregroundStyle(ADEColor.textPrimary)
-        Button { showClaudeCloudDetails = true } label: {
-          Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
-        }
-        .foregroundStyle(ADEColor.textSecondary)
-        .accessibilityLabel("Why does Claude run as CLI on Cloud?")
-        .popover(isPresented: $showClaudeCloudDetails) {
-          VStack(alignment: .leading, spacing: 10) {
-            Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
-            if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(ADEColor.textSecondary) }
-            Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
-          }
-          .font(.subheadline)
-          .lineLimit(nil)
-          .tint(ADEColor.accent)
-          .padding()
-          .frame(width: 288, alignment: .leading)
-          .fixedSize(horizontal: false, vertical: true)
-          .presentationBackground(ADEColor.surfaceBackground)
-          .presentationCompactAdaptation(.popover)
-        }
-        Spacer(minLength: 0)
-      }
-      .font(.caption.weight(.medium))
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 12) { cloudClaudeActions(showIcons: true) }.fixedSize()
-        HStack(spacing: 8) { cloudClaudeActions(showIcons: true) }.fixedSize()
-        HStack(spacing: 4) { cloudClaudeActions(showIcons: false) }.fixedSize()
-        VStack(alignment: .leading, spacing: 4) { cloudClaudeActions(showIcons: true) }
-      }
-    }
-    .padding(.horizontal, 8).padding(.vertical, 6)
-    .background(ADEColor.surfaceBackground.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 12, topTrailingRadius: 12))
-    .modifier(WorkComposerTabSurface(tint: tint))
+    WorkCloudCliNoteView(
+      provider: provider == "codex" ? "codex" : "claude",
+      paused: sessionMode != .cli,
+      onSwitchToCli: { sessionMode = .cli },
+      onRunLocallyAndCloud: {
+        let choice = cloudPick.choice
+        let target = choice?.onMac != nil
+          ? WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
+          : WorkCloudOffload.linux(size: choice?.current?.id ?? cloudSizeId)
+        offload(target, runLocally: true)
+      },
+      onSwitchModel: { modelPickerPresented = true }
+    )
     .padding(.horizontal, 22)
-  }
-
-  @ViewBuilder private func cloudClaudeActions(showIcons: Bool) -> some View {
-    if sessionMode != .cli {
-      cloudAction("Switch to CLI", symbol: showIcons ? "terminal" : nil, primary: true) { sessionMode = .cli }
-    }
-    cloudAction("Run locally + Cloud", symbol: showIcons ? "laptopcomputer" : nil) {
-      let choice = cloudPick.choice
-      let target = choice?.onMac != nil
-        ? WorkOffloadTarget(name: "\(Brand.cloudName) · Mac", token: "@cloud:mac")
-        : WorkCloudOffload.linux(size: choice?.current?.id ?? cloudSizeId)
-      offload(target, runLocally: true)
-    }
-    cloudAction("Switch model", symbol: showIcons ? "arrow.left.arrow.right" : nil) { modelPickerPresented = true }
-  }
-
-  private func cloudAction(_ title: String, symbol: String?, primary: Bool = false, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      HStack(spacing: 4) {
-        if let symbol { Image(systemName: symbol) }
-        Text(title)
-      }
-      .font(.caption2.weight(.semibold))
-      .foregroundStyle(primary ? providerTint("claude") : ADEColor.textSecondary)
-      .frame(minHeight: 32)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
   }
 
   private var offloadTargets: [WorkOffloadTarget] {
@@ -1521,7 +1491,15 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
-          if cloudClaude { cloudClaudeControls }
+          if cloudCodexSignInFailed {
+            WorkCloudCodexKeyRetryView {
+              cloudLaunches.signInsMayHaveChanged()
+              Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+            }
+            .padding(.horizontal, 22)
+          } else if cloudClaude {
+            cloudClaudeControls
+          }
           composerBar
         }
       }
@@ -1583,6 +1561,9 @@ struct WorkNewChatScreen: View {
       carry.pageId = pageId
       carry.picks = next
     }
+    .task(id: isCloudTargetForSignIn) {
+      if isCloudTargetForSignIn { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+    }
     .onAppear {
       // A sign-in or key may have changed since the last read: DAEX Cloud's next load reads them again.
       cloudLaunches.signInsMayHaveChanged()
@@ -1624,8 +1605,8 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
-    .onChange(of: cloudClaude, initial: true) { _, required in
-      if required { sessionMode = .cli }
+    .onChange(of: cloudCliProvider, initial: true) { _, required in
+      if required != nil { sessionMode = .cli }
     }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
@@ -3608,7 +3589,7 @@ private struct WorkNewChatComposerBar: View {
       sendEnabled: canSend && !busy,
       sending: busy,
       disabledSendAccessibilityLabel: cloudClaudePaused
-        ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat."
+        ? "\(provider == "codex" ? "Codex" : "Claude") can only run as CLI on \(Brand.cloudName). Switch to CLI or pick another model to use Chat."
         : "Enter a message to send",
       cloudSuggestions: cloudSuggestions,
       dictationTargetId: dictationTargetId,

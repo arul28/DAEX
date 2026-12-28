@@ -7238,7 +7238,7 @@ function AgentChatMessageListMain({
   /** Sources derived once by the owning pane and shared with its drawer. */
   chatSources?: ChatSources | null;
   showStreamingIndicator?: boolean;
-  awaitingClaude?: boolean;
+  awaitingClaude?: boolean | "claude" | "codex";
   /**
    * Pace the trailing streaming assistant text row (default). Surfaces that
    * are not the user's main prose view — subagent transcripts above all — pass
@@ -11809,7 +11809,9 @@ function AgentChatMessageListMain({
   const showsLeadFooter = leadSurface && !sessionEnded && !wakingIndicator
     && !(liveTurnIndicator && (activeProviderRetryActivity || agentSetupWait));
   const streamingIndicator = awaitingClaude ? (
-    <div className="py-2 text-xs text-muted-fg" role="status">Waiting for Claude sign-in</div>
+    <div className="py-2 text-xs text-muted-fg" role="status">
+      Waiting for {awaitingClaude === "codex" ? "Codex" : "Claude"} sign-in
+    </div>
   ) : showsLeadFooter ? (leadWorkingInfo ? (
     <motion.div
       className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"

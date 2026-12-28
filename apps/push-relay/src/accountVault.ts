@@ -60,6 +60,10 @@ import {
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
 import { CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, isRetiredClaudeSignIn, isRetiredCodexSignIn } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
+import {
+  apiConnectionId, apiConnectionPrefix, apiConnectionSummary, hasTestedApiKey, isLoopback, parseStoredApiConnection,
+  type ApiConnection,
+} from "../../desktop/src/shared/apiConnections";
 
 /**
  * The key this Worker seals vault values with. Required: a vault that silently
@@ -363,6 +367,11 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (value.where !== undefined) {
     where = value.where === null ? null : parseWhere(value.where);
     if (value.where !== null && !where) return { ok: false, reason: "invalid where" };
+  }
+  if (kind === "integration" && key.startsWith(apiConnectionPrefix)) {
+    const stored = parseStoredApiConnection(plaintext);
+    if (scope !== "all" || !stored || key !== apiConnectionPrefix + stored.id || !where
+      || JSON.stringify(where) !== JSON.stringify(stored.where)) return { ok: false, reason: "invalid item" };
   }
   return {
     ok: true,
@@ -920,6 +929,16 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
       if (change.kind === "where" && current === null && next.mode === "everywhere") continue;
       const where = JSON.stringify(next);
       if (change.kind !== "end" && where === JSON.stringify(current)) continue;
+      if (ref.kind === "integration" && ref.key.startsWith(apiConnectionPrefix) && whereAllowsMachine(next, null, true)) {
+        const key = await vaultKey(env);
+        if (!key) return vaultUnavailable();
+        const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
+        const plain = await openValue(key, row.ciphertext, aad);
+        const stored = plain && parseStoredApiConnection(plain);
+        if (!stored || isLoopback(new URL(stored.baseUrl))) {
+          return json({ ok: false, error: "This connection cannot run on DAEX Cloud." }, { status: 400 });
+        }
+      }
       writes.set(`${ref.scope} ${ref.kind} ${ref.key}`, { ...ref, was: row.updated_at, where });
     }
     if (!writes.size) return json({ ok: true, changed: 0 });
@@ -967,8 +986,13 @@ export async function handleAccountVaultRoute(
   url: URL,
   userId: string,
   route: string[],
+  connectionAdmin = false,
 ): Promise<Response | null> {
   if (route[0] !== "vault") return null;
+  if (route.length === 2 && route[1] === "api-connections" && request.method === "GET") {
+    if (!connectionAdmin || request.headers.has("origin")) return json({ ok: false }, { status: 403 });
+    return readAccountConnections(env, userId, url.searchParams.get("id"), url.searchParams.get("cloud") === "1");
+  }
   const caller = vaultCaller(request);
 
   if (route.length === 1 && request.method === "GET") {
@@ -1006,6 +1030,103 @@ export async function handleAccountVaultRoute(
     );
   }
   return null;
+}
+
+// Reuse only catalog fields. Always re-read scope, deletion and revision before
+// including a model, even on a warm worker. Never cache a key or header here.
+type ConnectionListing = Pick<ApiConnection, "id" | "name" | "models" | "modelNicknames"> & { apiKeyTested: boolean };
+const cloudListings = new Map<string, ConnectionListing>();
+
+async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKey): Promise<Response> {
+  const refs = await env.DB.prepare(`
+    select item_key, updated_at, where_scope from account_vault_items
+    where user_id = ? and scope_key = 'all' and item_kind = 'integration'
+      and deleted = 0 and item_key glob ? order by updated_at desc, item_key limit ?
+  `).bind(userId, apiConnectionPrefix + "*", MAX_ITEMS_PER_ACCOUNT).all<Pick<VaultRowRecord, "item_key" | "updated_at" | "where_scope">>();
+  const allowed = refs.results.flatMap(row => {
+    const where = storedWhere(row.where_scope);
+    if (!where || !whereAllowsMachine(where, null, true)) return [];
+    const cacheId = JSON.stringify([userId, row.item_key, row.updated_at]);
+    return [{ row, where, cacheId, listing: cloudListings.get(cacheId) }];
+  });
+  const connections = [];
+  let remaining = 5000;
+  for (let offset = 0; offset < allowed.length && remaining; offset += 32) {
+    const page = allowed.slice(offset, offset + 32);
+    const misses = page.filter(entry => !entry.listing);
+    if (misses.length) {
+      // A scope change or rotation between these reads invalidates the match.
+      const rows = await env.DB.prepare(`
+        select item_key, ciphertext from account_vault_items
+        where user_id = ? and scope_key = 'all' and item_kind = 'integration' and deleted = 0
+        and (item_key, updated_at) in (select json_extract(value, '$[0]'), json_extract(value, '$[1]') from json_each(?))
+      `).bind(userId, JSON.stringify(misses.map(({ row }) => [row.item_key, row.updated_at]))).all<Pick<VaultRowRecord, "item_key" | "ciphertext">>();
+      const ciphertext = new Map(rows.results.map(row => [row.item_key, row.ciphertext]));
+      for (let i = 0; i < misses.length; i += 8) {
+        await Promise.all(misses.slice(i, i + 8).map(async entry => {
+          const itemKey = entry.row.item_key;
+          const sealed = ciphertext.get(itemKey);
+          if (!sealed) return;
+          const plain = await openValue(key, sealed, vaultItemAadV2(userId, "all", "integration", itemKey));
+          const stored = plain && parseStoredApiConnection(plain);
+          if (!stored || apiConnectionPrefix + stored.id !== itemKey || isLoopback(new URL(stored.baseUrl))) return;
+          const { id, name, models, modelNicknames } = stored;
+          entry.listing = { id, name, models, modelNicknames, apiKeyTested: hasTestedApiKey(stored) };
+          if (cloudListings.size >= 64) cloudListings.delete(cloudListings.keys().next().value!);
+          cloudListings.set(entry.cacheId, entry.listing);
+        }));
+      }
+    }
+    for (const { listing, where } of page) {
+      if (!listing) continue;
+      const models = listing.models.slice(0, remaining);
+      connections.push({ ...listing, models, where });
+      remaining -= models.length;
+      if (!remaining) break;
+    }
+  }
+  return json({ connections });
+}
+
+/**
+ * Account management, never a machine sync. Only the authenticated directory
+ * binding can edit a specific connection on behalf of its signed-in owner.
+ * The list is always redacted, including when the phone owns no computers.
+ * Machine reads use rowToVaultItem and remain subject to the row's where.
+ */
+async function readAccountConnections(env: VaultEnv, userId: string, id: string | null, cloud: boolean): Promise<Response> {
+  if (id !== null && !apiConnectionId.test(id)) return json({ ok: false }, { status: 400 });
+  const key = await vaultKey(env);
+  if (!key) return vaultUnavailable();
+  if (cloud) return readCloudConnections(env, userId, key);
+  const rows = await env.DB.prepare(`
+    select ${VAULT_ROW_COLUMNS} from account_vault_items
+    where user_id = ? and scope_key = 'all' and item_kind = 'integration'
+      and deleted = 0 and item_key glob ? order by item_key
+  `).bind(userId, apiConnectionPrefix + (id ?? "*")).all<VaultRowRecord>();
+  const entries = [];
+  // Decrypt a bounded batch at a time. A damaged entry must not hide unrelated
+  // connections or cause the directory to fall back to a general vault read.
+  for (let offset = 0; offset < rows.results.length; offset += 8) {
+    const batch = await Promise.all(rows.results.slice(offset, offset + 8).map(async row => {
+      const where = storedWhere(row.where_scope) ?? { mode: "everywhere" as const, machines: [] };
+      const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
+      const plain = await openValue(key, row.ciphertext, aad);
+      const stored = plain && parseStoredApiConnection(plain);
+      if (!stored || apiConnectionPrefix + stored.id !== row.item_key) return null;
+      // Sharing can also change independently in Computer settings.
+      stored.where = where;
+      return { record: stored, revision: row.updated_at };
+    }));
+    for (const value of batch) {
+      if (!value) continue;
+      if (id) return json(value);
+      entries.push(apiConnectionSummary(value.record, value.revision));
+    }
+  }
+  if (id) return rows.results.length ? json({ ok: false }, { status: 503 }) : json({ record: null });
+  entries.sort((a, b) => (b.revision ?? "").localeCompare(a.revision ?? ""));
+  return json({ connections: entries });
 }
 
 /* ---- The account directory's Linear lease (directory secret, no account token) ---- */

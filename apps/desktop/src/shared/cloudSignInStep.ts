@@ -63,8 +63,12 @@ export function cloudSignInStepWords(signIn: CloudSignInStepFacts, now: number, 
   // The banner can repeat a device code separately from the copy button.
   const codeHidden = hideDeviceCode && Boolean(signIn.userCode);
   const pastes = signIn.needsPastedCode === true && Boolean(signIn.jobId);
-  const terminal = signIn.kind === "terminal" || signIn.provider === "claude";
-  const instruction = terminal ? "Use your Claude subscription on this computer." : signIn.userCode
+  const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
+  const instruction = terminal
+    ? signIn.provider === "codex"
+      ? "Use your ChatGPT or Codex subscription on this computer."
+      : "Use your Claude subscription on this computer."
+    : signIn.userCode
     ? codeHidden ? "Copy the code and enter it on the sign-in page." : `Open the page and type this code: ${signIn.userCode}`
     : pastes
       ? "Open sign-in, then paste the code it shows here."

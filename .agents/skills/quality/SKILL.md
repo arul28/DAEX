@@ -207,58 +207,90 @@ additional checks apply:
   captured on the corresponding hosts.
 - Before you record any platform check (Windows, macOS, Linux, iPhone) as
   unverified, external proof or waiting on the owner, list the account's
-  machines and devices (`daex machines list --projects --text`, `daex devices
-  --text`). If a suitable one is online, ask the person once (`daex chat ask`,
-  naming the machine and why) and capture the evidence there yourself with
-  `--machine` (skills **daex-cli-control-plane**, **daex-computer-use**). Leave
-  for the person only what needs their hands (a keypress no DAEX surface can
-  make, such as a global shortcut on a Mac; a permission or password prompt; a
-  clean-host install), as a short concrete list. This changes who captures
-  the evidence, never whether the gate blocks without it.
+  machines and devices (`daex machines list --projects --capabilities --text`,
+  `daex devices --text`). On a `healthy` own computer that has this project and
+  `checks: auto`, run a normal `--machine` shell check directly and say what ran
+  where; ask first (`daex chat ask`, naming the machine and why) only if a shell
+  check hits a `busy`/low-resource machine, `checks: ask`, `--clone`, heavy
+  work, or opens windows there (skills **daex-cli-control-plane**,
+  **daex-computer-use**). For iOS/Android device checks, use DAEX's device
+  commands (`daex apple`, `daex android`) and keep the person's saved computer:
+  when load alone blocks a saved device (`device_pick_cooling` /
+  `answerWait.state = cooling`), do not re-ask, reopen a picker, or switch on
+  your own — note once that you are waiting and continue other work while DAEX
+  wakes the chat. Leave for the person only what needs their hands (a keypress
+  no DAEX surface can make, such as a global shortcut on a Mac; a permission or
+  password prompt; a clean-host install), as a short concrete list. This changes
+  who captures the evidence, never whether the gate blocks without it.
 
-### Shared-flow parity (desktop, web, iPhone)
+### Shared-flow parity (desktop, hosted Web, iPhone)
 
-DAEX has three clients for the same flows: the desktop app, the web client
-(the desktop renderer, hosted) and the iPhone app (`apps/ios`, its own Swift
-code). A fix that reaches only one of them leaves the same bug live on the
-others. This happened: the iPhone app kept waiting on a slow DAEX Cloud start,
-dropped attached images from the setup page and ignored the picked permission
-mode, each after desktop was fixed or never had the bug.
+DAEX has three clients for the same flows: the desktop app, hosted Web
+(the desktop renderer, hosted) and the native iPhone app (`apps/ios`, its own
+Swift code). A fix or redesign that reaches only one of them leaves the others
+drifting or broken. This happened: the iPhone app kept waiting on a slow DAEX
+Cloud start, dropped attached images from the setup page, ignored the picked
+permission mode, and diverged from desktop/Web settings redesigns.
 
-**When it applies.** The branch fixes a bug in, or changes the behavior of, a
-flow that more than one client has: starting a chat or a lane, the setup
-page, sending and queueing messages, model / effort / permission controls,
-DAEX Cloud computers (start, sleep, wake, size, price words), PRs, lanes,
-sign-ins, settings a phone also shows. When in doubt, it applies.
+**When it applies.** The branch fixes a bug in, redesigns, or changes any flow
+or shared surface that more than one client has: **shared navigation, identity,
+status, or entry points** (settings hierarchy/tabs/deeplinks, computer/machine
+selection and identity, provider/account sign-in and status surfaces), starting
+a chat or a lane, the setup page, sending and queueing messages, model / effort
+/ permission controls, DAEX Cloud computers (start, sleep, wake, size, price
+words), PRs, lanes, sign-ins, or settings a phone also shows. **This applies
+even when the diff touches zero `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files** — desktop renderer edits run in
+hosted Web too and can diverge from native iPhone or break hosted Web routing
+and status without editing those paths. When in doubt, it applies.
 
 **What to do.**
 
 1. For each such change, find the same flow on the other clients: search
-   `apps/ios/ADE` for the screen, the store and the request that do the same
-   job, and check whether the web client takes the changed path or its own
-   (`apps/desktop/src/renderer/webclient`).
-2. Read that client's code path to the end. Do not assume it shares the fix:
-   the iPhone app builds its own requests and draws its own screens.
-3. Record one row per change in the summary's **Shared-flow parity** table:
-   desktop, web, iPhone, each **changed**, **already equal** (with the
+   `apps/ios/ADE` for the screen, navigation entry point, store, and request
+   that do the same job, and check both shared renderer code and
+   `apps/desktop/src/renderer/webclient` for hosted Web.
+2. Read each client's code path to the end. Do not assume it shares the fix:
+   the iPhone app builds its own requests and draws its own screens, and hosted
+   Web has its own adapter, link routing, and machine pinning.
+3. **Distinguish underlying runtime/auth from reachability/UI.** Trace both
+   layers separately on each client: (a) underlying runtime, daemon, account,
+   and auth/credential state vs. (b) connection reachability, computer
+   discovery/loading, route/deeplink resolution, and rendered UI. Never let
+   unreachable, offline, loading, or no-computer UI mask unknown auth state as
+   signed out or empty, and never assume shared runtime/auth code proves
+   reachability/UI parity across clients.
+4. **Trace relevant connection and lifecycle states.** Where relevant to the
+   flow, check **connected**, **no computer**, and **offline / reconnect /
+   sleep (including no-wake)** across desktop, hosted Web, and native iPhone —
+   e.g., inspecting status or settings for a sleeping computer must not
+   silently wake it when wake was not requested.
+5. Record one row per change in the summary's **Shared-flow parity** table:
+   desktop, hosted Web, iPhone, each **changed**, **already equal** (with the
    file:line that shows it) or **not supported** (with the reason, and the
-   gate or message the person sees).
-4. **A fix that one client has and another needs is a Blocker finding**, and
-   it is fixed here like any other finding: port it. "Desktop only for now"
-   is not a severity and not a gate reason. Only a real product decision
-   (the phone should not have this flow at all) goes to the gate.
-5. A port is not a copy of the logic alone. The phone screen must carry the
-   same facts and choices as the desktop one (sizes, prices, states,
-   actions), in native controls, with short copy. A screen that works but
-   hides what desktop shows is a Medium finding.
+   gate or message the person sees). Marking a client **already equal** records
+   code parity only; it does **not** waive fresh same-state visual proof in
+   `/test` Pass 5.
+6. **A fix or parity update that one client has and another needs is a Blocker
+   finding**, and it is fixed here like any other finding: port it. "Desktop
+   only for now" is not a severity and not a gate reason. Only a real product
+   decision (the phone or Web should not have this flow at all) goes to the
+   gate.
+7. A port is not a copy of the logic alone. The phone and Web screens must carry
+   the same facts, identity, status, navigation, and choices as desktop (sizes,
+   prices, states, actions), in native controls, with short copy. A screen that
+   works but hides what desktop shows is a Medium finding.
 
-`/test` Pass 5 owns both the Xcode Mac build/test check (GitHub PR CI does not
-compile or test `apps/ios/`, so every `apps/ios/` edit must pass an Xcode build
-on a Mac — locally or via `--machine` — plus pass the `ADETests` suites
-covering any changed non-UI logic, falling back to full `ADETests` when no
-narrower suite can be identified) and the visual proof: it does not pass until
-each changed phone or web screen has a screenshot in the proof drawer (unless
-the user explicitly accepts a `NOT PROVEN` screen by name).
+`/test` Pass 5 owns both the Xcode Mac build/test check whenever `apps/ios/`
+changed (GitHub PR CI does not compile or test `apps/ios/`, so every `apps/ios/`
+edit must pass an Xcode build on a Mac — locally or via `--machine` — plus pass
+the `ADETests` suites covering any changed non-UI logic, falling back to full
+`ADETests` when no narrower suite can be identified) and fresh same-state visual
+proof across **desktop, hosted Web, and native iPhone** reached via **real
+navigation**: it does not pass until every applicable shared flow has fresh
+same-state screenshots across all three clients in the proof drawer — even with
+zero Swift or `webclient/` files and even when a client is marked `already
+equal` (unless the user explicitly accepts a `NOT PROVEN` screen by name).
 
 ---
 
@@ -304,9 +336,13 @@ Apply all three reference files:
    a default requirement (see **Windows parity rules** above), so this file
    applies to every diff, not only obviously path-or-process work.
 
-4. **Shared-flow parity** (above) — for every bug fix or behavior change to
-   a flow that desktop, web and iPhone share, check the other clients' own
-   code path and fill the table. A fix one client still needs is a Blocker.
+4. **Shared-flow parity** (above) — for every bug fix, redesign, or behavior
+   change to a shared flow (including shared navigation, identity, status, or
+   entry points — even with zero Swift or `webclient/` edits), check desktop,
+   hosted Web, and iPhone separately across underlying runtime/auth and
+   reachability/UI (including connected, no computer, and offline/reconnect/
+   sleep with no-wake where relevant) and fill the table. A fix one client
+   still needs is a Blocker.
 
 Also flag, as a correctness finding, any new failure that disappears: a
 `catch` that recovers silently or returns a fallback without `captureError` /
@@ -440,10 +476,10 @@ the three permitted reasons — not findings you chose to defer.
 - Focused checks: [results | targets handed to /test | blocked, reason]
 
 ### Shared-flow parity
-| Change | Desktop | Web | iPhone |
+| Change | Desktop | Hosted Web | iPhone |
 |---|---|---|---|
 | [flow and what changed] | [changed / already equal (file:line) / not supported — reason] | [same] | [same] |
-- Or "not applicable — [reason: no flow on this branch exists on a second client]"
+- Or "not applicable — [reason: no flow, navigation, identity, status, or entry point on this branch exists on a second client]"
 
 ### For /test
 - Coverage gaps and affected checks: [targets | none]

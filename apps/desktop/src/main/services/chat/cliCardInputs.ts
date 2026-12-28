@@ -151,7 +151,9 @@ export function createCliCardInputs(deps: CliCardInputsDeps) {
     const decision = args.decision ?? "accept";
     const byPerson = !args.runtimeActor && args.unattributed !== true && delivery?.unattributed !== true;
     if (entry.request.providerMetadata?.claude_cloud_sign_in && !byPerson) {
-      throw new Error("Only a person can complete Claude sign-in.");
+      const loginMeta = entry.request.providerMetadata.claude_cloud_sign_in as { provider?: string };
+      const label = loginMeta?.provider === "codex" ? "Codex" : "Claude";
+      throw new Error(`Only a person can complete ${label} sign-in.`);
     }
     if (ACCEPTING_DECISIONS.has(decision) && entry.beforeAccept) {
       entry.accepting = true;

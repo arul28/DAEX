@@ -389,6 +389,12 @@ func settingsMachineCanManageAccounts(
   return fleet.connection(for: key)?.supportsProviderAccounts == true
 }
 
+private struct MachineTerminalSignInItem: Identifiable {
+  let id = UUID()
+  let provider: String
+  let host: ProviderAccountsHost
+}
+
 /// The unified per-computer page body: compact flat inline status header on top,
 /// then flat sections with hairlines (Screen, Updates, Projects, System, Memory,
 /// AI accounts, Details). Disconnect and destructive actions live in the toolbar
@@ -397,7 +403,7 @@ struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var isCloud = false
   var syncService: SyncService? = nil
-  @State private var claudeSignIn = false
+  @State private var terminalSignIn: MachineTerminalSignInItem? = nil
 
   private var claudeHost: ProviderAccountsHost? {
     guard let key = machine.machineKey else { return nil }
@@ -466,17 +472,16 @@ struct SettingsMachinePageContent<Screens: View>: View {
         )
 
         if machine.isLive, let claudeHost {
-          let signedIn = (machine.account?.inventory?.providers.first { $0.provider == "claude" }?.accounts ?? 0) > 0
-          HStack {
-            WorkProviderLogo(provider: "claude", tint: providerTint("claude"), size: 22)
-            Text("Claude")
-            Spacer()
-            Button(signedIn ? "Sign in again" : "Sign in") { claudeSignIn = true }
+          ForEach(["claude", "codex"], id: \.self) { signInProvider in
+            let signedIn = (machine.account?.inventory?.providers.first { $0.provider == signInProvider }?.accounts ?? 0) > 0
+            HStack {
+              WorkProviderLogo(provider: signInProvider, tint: providerTint(signInProvider), size: 22)
+              Text(signInProvider == "codex" ? "Codex" : "Claude")
+              Spacer()
+              Button(signedIn ? "Sign in again" : "Sign in") {
+                terminalSignIn = MachineTerminalSignInItem(provider: signInProvider, host: claudeHost)
+              }
               .buttonStyle(ADEKitButtonStyle())
-          }
-          .sheet(isPresented: $claudeSignIn) {
-            ClaudeTerminalSignInSheet(host: claudeHost, machineName: machine.title) { _ in
-              Task { await onRefresh?() }
             }
           }
         }
@@ -524,6 +529,11 @@ struct SettingsMachinePageContent<Screens: View>: View {
     }
     .refreshable {
       if let onRefresh { await onRefresh() }
+    }
+    .sheet(item: $terminalSignIn) { item in
+      ClaudeTerminalSignInSheet(provider: item.provider, host: item.host, machineName: machine.title) { _ in
+        Task { await onRefresh?() }
+      }
     }
     .onChange(of: machine.id) { _, _ in
       showsMachineDetails = false

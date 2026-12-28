@@ -1,8 +1,8 @@
 import { readRecord } from "../../../../shared/guards";
-import type { PendingInputRequest } from "../../../../shared/types";
+import type { AuthTerminalProvider, PendingInputRequest } from "../../../../shared/types";
 import { ProviderCardFrame } from "../providerCardFrame";
 import { useEffect, type ReactNode, useState, useSyncExternalStore } from "react";
-import { ClaudeTerminalSignInSheet } from "../../settings/providers/ClaudeTerminalSignInSheet";
+import { ProviderTerminalSignInSheet } from "../../settings/providers/ClaudeTerminalSignInSheet";
 import { machineScopePin } from "../../../../shared/machineScope";
 import { sameMachineKey } from "../../../../shared/machineAddress";
 import { remoteTargetMachineKeyNow, useProjectMachines } from "../../../state/projectMachines";
@@ -204,7 +204,8 @@ function CloudSignInStepBody({
   const detail = words.detail ?? "";
   const meta = [words.timeLeft, words.charge].filter(Boolean).join(" ");
 
-  const terminal = signIn.kind === "terminal" || signIn.provider === "claude";
+  const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
+  const terminalProvider: AuthTerminalProvider = signIn.provider === "codex" ? "codex" : "claude";
   const [signedIn, setSignedIn] = useState(false);
   const [mountedAt] = useState(() => Date.now());
   const [codeActive, setCodeActive] = useState(false);
@@ -218,12 +219,14 @@ function CloudSignInStepBody({
   const elapsedMs = Math.max(0, now - waitStartedAt);
   const showWaitNudge = !terminal && Boolean(launchId) && !codeActive && !nudgeDismissed && elapsedMs >= thresholdMs;
 
-  if (signedIn) return <ClaudeSignInReceipt />;
+  if (signedIn) return <ClaudeSignInReceipt provider={terminalProvider} />;
   if (terminal) {
     return (
       <CloudClaudeSignIn
+        provider={terminalProvider}
         instanceId={instanceId}
         accountId={signIn.providerInstanceId}
+        allowApiKey={Boolean(launchId) && (!signIn.providerInstanceId || signIn.providerInstanceId === terminalProvider)}
         onKeySaved={onChanged}
         machineKey={machineKey}
         testId={testId}
@@ -419,11 +422,12 @@ function FreeModelWayOut({
   );
 }
 
-export function ClaudeSignInReceipt() {
+export function ClaudeSignInReceipt({ provider = "claude" }: { provider?: AuthTerminalProvider }) {
+  const label = provider === "codex" ? "Codex" : "Claude";
   return (
     <p className="flex items-center gap-1.5 text-xs text-success" role="status">
       <CheckCircle size={14} weight="fill" aria-hidden />
-      Signed in to Claude · Waiting for setup…
+      Signed in to {label} · Waiting for setup…
     </p>
   );
 }
@@ -432,7 +436,9 @@ export function ClaudeSignInReceipt() {
 export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   const login = readRecord(request?.providerMetadata?.claude_cloud_sign_in);
   if (!login || typeof login.instanceId !== "string" || !login.instanceId) return null;
+  const provider: AuthTerminalProvider = login.provider === "codex" ? "codex" : "claude";
   return {
+    provider,
     instanceId: login.instanceId,
     machineKey: typeof login.machineKey === "string" ? login.machineKey : undefined,
     launchId: typeof login.launchId === "string" ? login.launchId : undefined,
@@ -441,7 +447,8 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
+export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
+  provider?: AuthTerminalProvider;
   testId?: string;
   className?: string;
   metaClassName?: string;
@@ -452,9 +459,12 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
   accountId?: string;
   expectedEmail?: string;
   launchId?: string;
+  /** Offers "Use API key instead": a launch's step, not a computer's Settings page. */
+  allowApiKey?: boolean;
   onSignedIn: () => void;
   onKeySaved?: () => void;
 }) {
+  const label = provider === "codex" ? "Codex" : "Claude";
   const [verifiedLaunch, setVerifiedLaunch] = useState<string | null>(null);
   const { machines } = useProjectMachines(true);
   const index = useAdeCloudLaneComputers();
@@ -493,17 +503,17 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
     }
   };
   if (launchId && launchId === verifiedLaunch) {
-    return <ClaudeSignInReceipt />;
+    return <ClaudeSignInReceipt provider={provider} />;
   }
   return (
     <div className={className}>
-      <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
-        testId={testId ?? "claude-cloud-sign-in"} tools={<span className="ade-psc-place"><span>on {BRAND.CLOUD_NAME}</span></span>}>
-        <p className={cn("ade-icc-reason", metaClassName)}>{description || "Claude signs in once on each cloud computer."}</p>
+      <ProviderCardFrame brandId={provider} heading={`Sign in to ${label}`} provider={provider} signInCard
+        testId={testId ?? `${provider}-cloud-sign-in`} tools={<span className="ade-psc-place"><span>on {BRAND.CLOUD_NAME}</span></span>}>
+        <p className={cn("ade-icc-reason", metaClassName)}>{description || `${label} signs in once on each cloud computer.`}</p>
         <div className="flex flex-wrap items-center gap-2">
           <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer || (!machineKey && !target && !instanceId)}
             onClick={() => void connect()}>
-            Sign in to Claude
+            Sign in to {label}
           </button>
           {children}
           {error ? <span role="alert">Couldn’t connect. Try again.</span>
@@ -514,14 +524,22 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
               </span>
             ) : null}
         </div>
-        {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={(ok, savedKey) => {
-          setOpen(null);
-          if (savedKey) onKeySaved?.();
-          if (ok) {
-            if (launchId) setVerifiedLaunch(launchId);
-            onSignedIn();
-          }
-        }} />}
+        {open && <ProviderTerminalSignInSheet
+          provider={provider}
+          pin={open}
+          instanceId={accountId}
+          expectedEmail={expectedEmail}
+          machineName={open.displayName}
+          allowApiKey={Boolean(allowApiKey) && (!accountId || accountId === provider)}
+          onClose={(ok, savedKey) => {
+            setOpen(null);
+            if (savedKey) onKeySaved?.();
+            if (ok) {
+              if (launchId) setVerifiedLaunch(launchId);
+              onSignedIn();
+            }
+          }}
+        />}
       </ProviderCardFrame>
     </div>
   );

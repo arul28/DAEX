@@ -11,6 +11,7 @@ import {
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
 import { ModelRowLogo } from "../ProviderLogos";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { HarnessLogo } from "../HarnessLogo";
 import type { HarnessPresetLogo } from "../../../../shared/harnessPresets";
 import { cn } from "../../ui/cn";
@@ -199,6 +200,7 @@ export type ModelPickerProps = {
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   cloudChatMode?: boolean;
+  cloudCodexKeySaved?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether the Custom rail entry is offered at all. It shows in chat and CLI
@@ -312,6 +314,7 @@ export const ModelPicker = memo(function ModelPicker({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   cloudChatMode = false,
+  cloudCodexKeySaved = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -872,6 +875,7 @@ export const ModelPicker = memo(function ModelPicker({
                 refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
                 cloudChatMode={cloudChatMode}
+                cloudCodexKeySaved={cloudCodexKeySaved}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
                 harnessLaunchMode={harnessLaunchMode}
@@ -1108,8 +1112,8 @@ const ModelPickerTrigger = memo(
               cliCommand={model.cliCommand}
               modelId={model.id}
               providerModelId={model.providerModelId}
-              // A DAEX Free Model wears its maker's mark; other OpenCode routes keep OpenCode's.
-              {...(model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID ? { openCodeProviderId: model.openCodeProviderId } : {})}
+              {...(model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID || isOpenCodeApiConnectionProviderId(model.openCodeProviderId)
+                ? { openCodeProviderId: model.openCodeProviderId } : {})}
               size={compact ? 11 : 13}
               className="shrink-0"
             />

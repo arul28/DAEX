@@ -695,10 +695,12 @@ type HomeComposerDraftStore = {
   draft: string;
   /** Files the composer already saved, as the refs a Work draft holds. */
   attachments: AgentChatFileRef[];
-  /** A model another page asked the next cloud chat to start on (Settings › Providers), until it sends. */
+  /** A model requested by Settings › Providers, until sent or manually changed. */
   requestedModelId: string | null;
+  /** "local", a specific account machine key, or null for DAEX Cloud. */
+  requestedMachine: string | null;
   setDraft: (next: string) => void;
-  requestModel: (modelId: string | null) => void;
+  requestModel: (modelId: string | null, machine?: string | null) => void;
   setAttachments: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
   syncOwner: (userId: string | null) => void;
 };
@@ -710,7 +712,7 @@ const REDIRECT_DRAFT_TTL_MS = 20 * 60_000;
 const REDIRECT_HELD_MAX_CHARS = 3_000_000;
 
 /** `held`: the bytes of files kept on this device, which the web holds in memory only. */
-type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; requestedModelId?: string | null; at: number };
+type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; requestedModelId?: string | null; requestedMachine?: string | null; at: number };
 
 /**
  * Takes the draft a redirect kept for `userId` (once), or null. Another
@@ -747,6 +749,7 @@ function liveRedirectDraft(raw: string): RedirectDraft | null {
     attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
     held: Array.isArray(parsed.held) ? parsed.held : [],
     requestedModelId: typeof parsed.requestedModelId === "string" && parsed.requestedModelId ? parsed.requestedModelId : null,
+    requestedMachine: typeof parsed.requestedMachine === "string" && parsed.requestedMachine ? parsed.requestedMachine : null,
     at: parsed.at,
   };
 }
@@ -764,8 +767,9 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   draft: "",
   attachments: [],
   requestedModelId: null,
+  requestedMachine: null,
   setDraft: (draft) => set({ draft }),
-  requestModel: (requestedModelId) => set({ requestedModelId }),
+  requestModel: (requestedModelId, requestedMachine = null) => set({ requestedModelId, requestedMachine }),
   setAttachments: (updater) => set((state) => ({
     attachments: typeof updater === "function" ? updater(state.attachments) : updater,
   })),
@@ -775,9 +779,9 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
       const kept = state.draft || state.attachments.length || state.requestedModelId ? null : takeRedirectDraft(userId);
       if (!kept) return { ownerUserId: userId };
       restoreCarriedHeldAttachments(kept.held);
-      return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments, requestedModelId: kept.requestedModelId ?? null };
+      return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments, requestedModelId: kept.requestedModelId ?? null, requestedMachine: kept.requestedMachine ?? null };
     }
-    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null };
+    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null, requestedMachine: null };
   }),
 }));
 
@@ -819,9 +823,9 @@ export function dropHomeComposerDraftForRedirect(): void {
 
 /** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
 export function keepHomeComposerDraftForRedirect(): void {
-  const { ownerUserId, draft, attachments, requestedModelId } = useHomeComposerDraftStore.getState();
+  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine } = useHomeComposerDraftStore.getState();
   if (!ownerUserId || (!draft.trim() && attachments.length === 0 && !requestedModelId)) return;
-  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], ...(requestedModelId ? { requestedModelId } : {}), at: Date.now() };
+  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), at: Date.now() };
   const held = heldAttachmentsToCarry(attachments.map((attachment) => attachment.path), REDIRECT_HELD_MAX_CHARS);
   try {
     window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify({ ...kept, held }));

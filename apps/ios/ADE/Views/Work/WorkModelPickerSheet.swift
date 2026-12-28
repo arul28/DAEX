@@ -332,7 +332,7 @@ struct WorkModelPickerSheet: View {
   @State private var selectedCopilotContextTier: String
   @State private var selectedCopilotAutoTier: String?
   @State private var fallbackLoginLanes: [LaneSummary] = []
-  @State private var showClaudeLogin = false
+  @State private var terminalLoginProvider: String? = nil
   @State private var piLoginBusy = false
   @State private var piLoginError: String?
   /// The chat machine's free-models answer; nil = someone is signed in there.
@@ -352,7 +352,8 @@ struct WorkModelPickerSheet: View {
   /// The main machine wins exact-ID duplicates from a separate Free machine.
   private struct PickerCatalog {
     let groups: [WorkModelCatalogGroup]
-    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`).
+    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`),
+    /// with the "API keys" page.
     let railGroups: [WorkModelCatalogGroup]
     let freeGroups: [WorkFreeModelGroup]
     private(set) var models: [WorkModelOption] = []
@@ -360,7 +361,7 @@ struct WorkModelPickerSheet: View {
 
     init(groups: [WorkModelCatalogGroup], freeGroups: [WorkFreeModelGroup]) {
       self.groups = groups
-      railGroups = groups.compactMap(\.withoutAdeFreeModels)
+      railGroups = workModelCatalogGroupsWithApiKeys(groups.compactMap(\.withoutAdeFreeModels))
       self.freeGroups = freeGroups
       for group in groups {
         for provider in group.providers { append(provider.models) }
@@ -737,9 +738,9 @@ struct WorkModelPickerSheet: View {
                   guard commandScope == .project else { return }
                   picker.toggleFavorite(modelId, syncService: syncService)
                 },
-                // Claude signs in on the catalog host. Pi requires the workspace connection.
-                onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { showClaudeLogin = true } : nil,
-                isClaudeLoginBusy: showClaudeLogin,
+                // Claude and Codex sign in on the catalog host. Pi requires the workspace connection.
+                onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { provider in terminalLoginProvider = provider } : nil,
+                isClaudeLoginBusy: terminalLoginProvider != nil,
                 claudeLoginError: nil,
                 onPiLogin: commandScope == .project && !catalogFromOtherLink ? { Task { await openPiLoginTerminal() } } : nil,
                 isPiLoginBusy: piLoginBusy,
@@ -763,7 +764,8 @@ struct WorkModelPickerSheet: View {
                 onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
                 cheapestFirst: showsAdeFreeTab,
-                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat
+                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat,
+                runtimeProvider: runtimeProvider(for:)
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
@@ -825,10 +827,13 @@ struct WorkModelPickerSheet: View {
     } message: {
       Text(workAdeFreeModelsReportingChatMessage)
     }
-    .sheet(isPresented: $showClaudeLogin) {
-      if let host = claudeLoginHost {
-        ClaudeTerminalSignInSheet(host: host, machineName: (host as? MachineConnection)?.hostName ?? syncService.machineDisplayName) { _ in
-          Task { _ = await refreshCatalog(for: "claude") }
+    .sheet(isPresented: Binding(
+      get: { terminalLoginProvider != nil },
+      set: { if !$0 { terminalLoginProvider = nil } }
+    )) {
+      if let loginProvider = terminalLoginProvider, let host = claudeLoginHost {
+        ClaudeTerminalSignInSheet(provider: loginProvider, host: host, machineName: (host as? MachineConnection)?.hostName ?? syncService.machineDisplayName) { _ in
+          Task { _ = await refreshCatalog(for: loginProvider) }
         }
       }
     }
@@ -1041,6 +1046,7 @@ struct WorkModelPickerSheet: View {
       model.displayName.lowercased().contains(needle) ||
         model.id.lowercased().contains(needle) ||
         model.tagline.lowercased().contains(needle) ||
+        (model.apiConnectionCaption ?? "").lowercased().contains(needle) ||
         workFreeModelMatchesSearch(model.id, needle: needle)
     }
   }
@@ -1069,6 +1075,10 @@ struct WorkModelPickerSheet: View {
   }
 
   private func catalogGroupContaining(modelId: String) -> String? {
+    // An API connection's model is on two pages; its own one opens.
+    if scoped[modelId]?.apiKeyTested == true, railGroups.contains(where: { $0.key == workApiKeysGroupKey }) {
+      return workApiKeysGroupKey
+    }
     for group in railGroups {
       for provider in group.providers {
         if provider.models.contains(where: { workModelIdsEquivalent($0.id, modelId) }) {
@@ -1589,7 +1599,8 @@ struct WorkModelPickerSheet: View {
 
   @MainActor
   @discardableResult
-  private func refreshCatalog(for groupKey: String) async -> Bool {
+  private func refreshCatalog(for railKey: String) async -> Bool {
+    let groupKey = railKey == workApiKeysGroupKey ? "opencode" : railKey
     guard cloudCatalog == nil, groupKey == "claude" || Self.refreshableGroupKeys.contains(groupKey) else { return true }
     // Claude has no provider-scoped refresh. Read the full host list after login.
     let refreshProvider = groupKey == "claude" ? nil : groupKey
@@ -2012,7 +2023,7 @@ struct ModelPickerContentPane: View {
   let onSelectCopilotAutoTier: (WorkModelOption, String) -> Void
   let onSelectProviderTab: (String) -> Void
   let onToggleFavorite: (String) -> Void
-  let onClaudeLogin: (() -> Void)?
+  let onClaudeLogin: ((String) -> Void)?
   let isClaudeLoginBusy: Bool
   let claudeLoginError: String?
   let onPiLogin: (() -> Void)?
@@ -2035,6 +2046,7 @@ struct ModelPickerContentPane: View {
   /// The rows are DAEX Free Models, in that order.
   var cheapestFirst = false
   var cloudChat = false
+  var runtimeProvider: (WorkModelOption) -> String = { $0.provider }
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -2053,17 +2065,20 @@ struct ModelPickerContentPane: View {
     }
   }
 
-  private var showsClaudeLoginAction: Bool {
-    guard onClaudeLogin != nil else { return false }
+  private var terminalLoginBannerProvider: String? {
+    guard onClaudeLogin != nil else { return nil }
     if case .providerGroup(let key, _) = selection {
-      // The row's runtime group decides which sign-in fixes it. A Claude login
-      // cannot make an OpenCode-routed row available, even when the model's
-      // maker is Anthropic — and the brand rewrite made those rows report
-      // "claude" as their provider.
-      guard providerFamilyKey(key) == "claude" else { return false }
-      return models.contains { !$0.isAvailable }
+      let family = providerFamilyKey(key)
+      guard family == "claude" || family == "codex" else { return nil }
+      return models.contains { !$0.isAvailable } ? family : nil
     }
-    return models.contains { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey(runtimeProvider($0)) == "claude" }) { return "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey(runtimeProvider($0)) == "codex" }) { return "codex" }
+    return nil
+  }
+
+  private var showsClaudeLoginAction: Bool {
+    terminalLoginBannerProvider != nil
   }
 
   private var showsPiLoginAction: Bool {
@@ -2147,6 +2162,7 @@ struct ModelPickerContentPane: View {
           model: model,
           style: rowStyle,
           catalogGroupKey: catalogGroupKey,
+          rowRuntimeProvider: runtimeProvider(model),
           isSelected: workModelIdsEquivalent(model.id, selectedModelId),
           isFavorite: favoriteIds.contains(model.id),
           isBusy: isBusy,
@@ -2171,7 +2187,13 @@ struct ModelPickerContentPane: View {
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
           suppressAdSupportedBadge: cheapestFirst,
-          cloudCliOnly: cloudChat && model.credentialId == nil && providerFamilyKey(model.provider) == "claude"
+          cloudCliOnly: {
+            guard cloudChat, model.credentialId == nil else { return false }
+            let runtime = providerFamilyKey(runtimeProvider(model))
+            if runtime == "claude" { return true }
+            return runtime == "codex"
+              && AccountCloudLaunchStore.shared.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) != true
+          }()
         )
       }
       .adeKitCard(padding: nil)
@@ -2274,16 +2296,18 @@ struct ModelPickerContentPane: View {
 
   @ViewBuilder
   private var claudeLoginBanner: some View {
+    let loginProvider = terminalLoginBannerProvider ?? "claude"
+    let loginLabel = loginProvider == "codex" ? "Codex" : "Claude"
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .center, spacing: 10) {
         WorkProviderBareLogo(
-          provider: "claude",
-          fallbackSymbol: providerIcon("claude"),
-          tint: providerTint("claude"),
+          provider: loginProvider,
+          fallbackSymbol: providerIcon(loginProvider),
+          tint: providerTint(loginProvider),
           size: 18
         )
         VStack(alignment: .leading, spacing: 2) {
-          Text("Claude is signed out")
+          Text("\(loginLabel) is signed out")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text("Finish sign-in in a terminal.")
@@ -2293,7 +2317,7 @@ struct ModelPickerContentPane: View {
         }
         Spacer(minLength: 8)
         Button {
-          onClaudeLogin?()
+          onClaudeLogin?(loginProvider)
         } label: {
           HStack(spacing: 6) {
             if isClaudeLoginBusy {
@@ -2304,14 +2328,14 @@ struct ModelPickerContentPane: View {
               Image(systemName: "arrow.right.circle.fill")
                 .font(.caption.weight(.bold))
             }
-            Text("Login to Claude")
+            Text("Login to \(loginLabel)")
               .font(.caption.weight(.bold))
               .lineLimit(1)
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
         .disabled(isClaudeLoginBusy)
-        .accessibilityLabel("Login to Claude")
+        .accessibilityLabel("Login to \(loginLabel)")
       }
       if let claudeLoginError, !claudeLoginError.isEmpty {
         Text(claudeLoginError)
@@ -2569,6 +2593,7 @@ struct ModelPickerListRow: View {
   let model: WorkModelOption
   let style: ModelPickerRowStyle
   let catalogGroupKey: String?
+  var rowRuntimeProvider: String? = nil
   let isSelected: Bool
   let isFavorite: Bool
   let isBusy: Bool
@@ -2584,7 +2609,7 @@ struct ModelPickerListRow: View {
   var onToggleCopilotContext: (String) -> Void = { _ in }
   var onSelectCopilotAutoTier: (String) -> Void = { _ in }
   let onToggleFavorite: () -> Void
-  let onClaudeLogin: (() -> Void)?
+  let onClaudeLogin: ((String) -> Void)?
   let isClaudeLoginBusy: Bool
   let onPiLogin: (() -> Void)?
   let isPiLoginBusy: Bool
@@ -2639,8 +2664,13 @@ struct ModelPickerListRow: View {
       && selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "persistent"
   }
 
+  private var rowTerminalLoginProvider: String? {
+    let family = providerFamilyKey(rowRuntimeProvider ?? model.provider)
+    return !model.isAvailable && (family == "claude" || family == "codex") && onClaudeLogin != nil ? family : nil
+  }
+
   private var showsClaudeLoginAction: Bool {
-    !model.isAvailable && providerFamilyKey(model.provider) == "claude" && onClaudeLogin != nil
+    rowTerminalLoginProvider != nil
   }
 
   private var showsPiLoginAction: Bool {
@@ -2652,9 +2682,9 @@ struct ModelPickerListRow: View {
   private var adeFree: WorkAdeFreeModel? { workAdeFreeModel(modelId: model.id) }
 
   /// The caption under the name: a DAEX Free Model's maker and cost, a Pi
-  /// model's context, or Copilot's facts.
+  /// model's context, Copilot's facts, or what an API model's nickname stands for.
   private var modelCaption: String? {
-    adeFree?.maker.label ?? workPiModelContextLabel(for: model) ?? model.copilotFacts
+    adeFree?.maker.label ?? workPiModelContextLabel(for: model) ?? model.copilotFacts ?? model.apiConnectionCaption
   }
 
   var body: some View {
@@ -2821,8 +2851,10 @@ struct ModelPickerListRow: View {
 
   @ViewBuilder
   private var claudeLoginButton: some View {
+    let loginProvider = rowTerminalLoginProvider ?? "claude"
+    let loginLabel = loginProvider == "codex" ? "Codex" : "Claude"
     Button {
-      onClaudeLogin?()
+      onClaudeLogin?(loginProvider)
     } label: {
       HStack(spacing: 6) {
         if isClaudeLoginBusy {
@@ -2833,14 +2865,14 @@ struct ModelPickerListRow: View {
           Image(systemName: "terminal.fill")
             .font(.caption.weight(.semibold))
         }
-        Text("Login to Claude")
+        Text("Login to \(loginLabel)")
           .font(.caption.weight(.bold))
           .lineLimit(1)
       }
     }
     .buttonStyle(ADEKitButtonStyle())
     .disabled(isClaudeLoginBusy)
-    .accessibilityLabel("Login to Claude")
+    .accessibilityLabel("Login to \(loginLabel)")
   }
 
   @ViewBuilder
@@ -3111,7 +3143,7 @@ struct ModelPickerCurrentModelBar: View {
 
   private var info: some View {
     let badge = model.flatMap { workFreeModelEntry(modelId: $0.id)?.badge }
-    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts }
+    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts ?? $0.apiConnectionCaption }
     let name = VStack(alignment: .leading, spacing: 3) {
       ADEEyebrow("Current model")
       modelPickerName(badge: badge) {

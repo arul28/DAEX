@@ -9417,19 +9417,26 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return updateProviderMachineSettings({ patch });
   }, "runtime");
   register("ai.verifyProviderSignIn", claudeController, async payload => {
-    if (payload.provider !== "claude") throw new Error("Choose Claude Code.");
-    return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn("claude");
+    const provider = payload.provider === "claude" || payload.provider === "codex" ? payload.provider : null;
+    if (!provider) throw new Error("Choose Claude Code or Codex.");
+    return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn(provider);
   }, "runtime");
   register("ai.getProviderContextInventory", claudeController, async payload => {
-    if (payload.provider !== "claude") throw new Error("Choose Claude Code.");
+    const provider = payload.provider === "claude" || payload.provider === "codex" ? payload.provider : null;
+    if (!provider) throw new Error("Choose Claude Code or Codex.");
     const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
     return getProviderContextInventory({
       projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
       agentChatService: args.agentChatService ?? null,
       logger: args.logger,
-    }, { provider: "claude" });
+    }, { provider });
   });
   register("ai.listClaudeApiKeys", claudeController, async () => listApiCredentials("anthropic"), "runtime");
+  register("ai.listProviderApiKeys", claudeController, async payload => {
+    const provider = payload.provider === "anthropic" || payload.provider === "openai" ? payload.provider : null;
+    if (!provider) throw new Error("Choose Anthropic or OpenAI.");
+    return listApiCredentials(provider);
+  }, "runtime");
   register("ai.addProviderApiKey", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async payload => {
     const provider = requireString(payload.provider, "Choose a provider.");
     const key = requireString(payload.key, "Enter an API key.");

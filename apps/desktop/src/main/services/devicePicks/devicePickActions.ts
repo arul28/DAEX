@@ -5,6 +5,13 @@
  */
 import type { DevicePickKind } from "../../../shared/devicePicks";
 
+// These calls only inject input into a simulator. They still need an authorized
+// target and the simulator's input lease. Keep launch, boot and batches out.
+export const IOS_SIMULATOR_INPUT: ReadonlySet<string> = new Set([
+  "tap", "tapElement", "longPress", "touch", "touchPath", "fillElement", "typeText",
+  "pressButton", "pressKey", "drag", "swipe", "scroll", "scrollToElement",
+]);
+
 const READS_AND_STOPS = /^(?:get|list|find|stop|inspect|assert|wait|render(?:Ack|Complete)|share|deviceLease|expoPreviewSt)/;
 
 const NOT_DEVICE_WORK: Readonly<Record<"ios_simulator" | "android_emulator" | "mac_desktop" | "app_control", ReadonlySet<string>>> = {

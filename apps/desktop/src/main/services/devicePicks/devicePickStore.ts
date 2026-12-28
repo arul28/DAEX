@@ -121,11 +121,13 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     pick: Omit<DevicePick, "at">,
     scope: DevicePickScope,
     writer: ApplePlanWriterKind,
-    options: { keepChat?: boolean } = {},
+    options: { keepChat?: boolean; preservePickAt?: string } = {},
   ): ResolvedDevicePick => {
     const { kind, chatSessionId, laneId } = target;
     const self = deps.selfKey();
-    const at = new Date().toISOString();
+    // "Use next time" pins an existing choice to this chat. It is not a new
+    // override of load checks for the current computer.
+    const at = options.preservePickAt ?? new Date().toISOString();
     // Kept by name of the computer, never "here": the lane or the chat can be read on another one.
     const kept: DevicePick = { ...pick, place: pick.place === DEVICE_PLACE_HERE && self ? machinePlace(self) : pick.place, at };
     const chain = chainOf(chatSessionId);

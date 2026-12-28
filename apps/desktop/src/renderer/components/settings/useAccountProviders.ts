@@ -1,7 +1,7 @@
 import { useRef } from "react";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
-import { useActiveProjectRoot, useAppStore } from "../../state/appStore";
+import { useAppStore } from "../../state/appStore";
 import { useOwnWebComputers } from "../../state/ownComputers";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 
@@ -22,18 +22,10 @@ export function useAccountProvidersInSettings(): boolean {
   const hasActiveSignIn = useHasActiveSignIn();
   const lockedValueRef = useRef(computed);
   // While a sign-in sheet is actively running in Hosted Web, hold the current
-  // panel branch so a brief `machine.status` reconnect flicker does not swap
-  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
+  // answer so a brief `machine.status` reconnect flicker does not take away the
+  // Codex accounts or DAEX Cloud providers it runs in.
   if (!hasActiveSignIn) {
     lockedValueRef.current = computed;
   }
   return hasActiveSignIn ? lockedValueRef.current : computed;
-}
-
-/** Whether Settings › Providers has something to show now: an open project, or on the web the account's own list. */
-export function useProvidersReachable(): boolean {
-  const accountProviders = useAccountProvidersInSettings();
-  const bound = useAppStore((state) => state.projectBinding != null);
-  const projectOpen = useActiveProjectRoot() !== null;
-  return accountProviders || (isWebClientMode() ? bound : projectOpen);
 }

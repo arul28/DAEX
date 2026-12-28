@@ -522,6 +522,8 @@ const REQUESTS_PER_MINUTE = {
   sponsored: 30,
   /** A brain's report of which chat drove a phone (`POST /cloud/phone/chat`): once per pair, so this only stops a loop. */
   phone_chat: 60,
+  api_connections: 60,
+  api_connection_checks: 12,
   /** Pricing v3's message proofs (`/cloud/sponsored/sent`, `adProof.ts`): one per message a person sends, on every device. */
   sponsored_sent: 60,
   /** Pricing v3's start proofs (`/cloud/sponsored/started`, `adProof.ts`): one per Start, Wake or Try again a person presses. */

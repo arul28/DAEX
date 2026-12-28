@@ -218,7 +218,7 @@ export type ApplePlanResolverDeps = {
    * a test follows it and asks through it, so both share one card and one
    * pick with everything else that uses an iPhone.
    */
-  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun" | "getHoldState"> | null;
+  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun" | "waitForRoom" | "peerWaitGeneration" | "getHoldState"> | null;
   requestChatInput?: CardRequestChatInput | null;
   /** Tells the chat's agent something in DAEX's words (a pick made after it moved on). */
   tellAgent?: ((chatSessionId: string, text: string) => Promise<void>) | null;
@@ -1181,7 +1181,7 @@ export function resolveMobilePlan(input: {
     }
 
     // Headless fallback is ALWAYS $0 or "stop" — NEVER quietly spends.
-    const fallbackOptionId = input.targetPreference && draft.mode === "ask" ? "stop" : resolveFreeFallbackId(intent, normalizedOptions);
+    const fallbackOptionId = draft.mode === "wait" || (input.targetPreference && draft.mode === "ask") ? "stop" : resolveFreeFallbackId(intent, normalizedOptions);
     let chosen = draft.chosen ?? null;
     if (!chosen && draft.mode === "ask" && !finalFacts.surface.interactive) {
       chosen = {
@@ -1562,7 +1562,7 @@ export function resolveMobilePlan(input: {
     }
 
     const supportsSpendConsent = available.some((o) => o.cost.requiresSpendConsent);
-    const settle = (draft: { mode: "auto" | "ask"; why: string; top?: MobilePlanOption | null; source?: MobilePlanChosen["source"]; notice?: string }): MobilePlan => finalize({
+    const settle = (draft: { mode: "auto" | "ask" | "wait"; why: string; top?: MobilePlanOption | null; source?: MobilePlanChosen["source"]; notice?: string }): MobilePlan => finalize({
       mode: draft.mode,
       why: draft.why,
       options: draft.top
@@ -1640,6 +1640,9 @@ export function resolveMobilePlan(input: {
                 nowMs: (input.now ?? new Date()).getTime(),
                 machineName: saved.label,
               });
+              if (savedEval.waitForRoom) {
+                return settle({ mode: "wait", why: savedEval.notice, top: saved });
+              }
               if (!savedEval.reuse) {
                 const notice = savedEval.notice ?? `Confirm where to run your app.`;
                 return settle({ mode: "ask", why: notice, top: saved, notice });
@@ -3146,6 +3149,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   ): Promise<TargetedMobilePlan> => {
     // A preview or a test runs where the person said iPhone work runs.
     const where = rawArgs.intent === "preview" || rawArgs.intent === "test" ? deps.where ?? null : null;
+    const waitGeneration = where?.peerWaitGeneration();
     const laneId = typeof rawArgs.laneId === "string" && rawArgs.laneId.trim() ? rawArgs.laneId.trim() : null;
     const chatSessionId = typeof rawArgs.chatSessionId === "string" && rawArgs.chatSessionId.trim()
       ? rawArgs.chatSessionId.trim()
@@ -3649,10 +3653,15 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           where.noteUse(target, { place: placeOfOption(option), label: option.label, price: applePlanPriceKey(option.cost), scope });
         }
       };
+      if (resolved.mode === "wait" && pick) {
+        const message = where.waitForRoom(target, pick, resolved.why, resumeCommand, waitGeneration);
+        return { ...resolved, answerWait: { state: "cooling", answerableUntil: null, message } };
+      }
       if (resolved.mode === "auto") noteChoice(resolved, resolved.chosen?.source === "saved-pref" ? pick?.scope ?? null : null);
       if (resolved.mode !== "ask" || !interactive) return resolved;
       const outcome = await where.ask({
         ...target,
+        change: rawArgs.change,
         places: planPlaces(resolved),
         reread: async () => {
           invalidateCache();

@@ -1479,6 +1479,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
 
   // ── Agents & Models ──────────────────────────────────────────────────────
   {
+    id: "agents.api-connections",
+    label: "API connections",
+    keywords: ["connect api provider", "openai-compatible", "openai compatible", "custom provider", "base url", "endpoint",
+      "api key", "byok", "gemini", "anthropic", "azure openai", "ollama", "lm studio", "chat completions", "responses", "opencode"],
+    tab: "agents",
+    anchor: "api-connections",
+    scope: "account",
+    web: "account",
+    group: "Connections",
+  },
+  {
     id: "agents.providers",
     label: "AI connections",
     // Provider accounts and stored API keys are PANELS on each provider's page,
@@ -1536,7 +1547,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "agents",
     anchor: "ai-provider-codex",
     scope: "machine",
-    web: "hidden",
+    web: "machine",
     group: "Connections",
   },
   {
@@ -1660,7 +1671,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     // The id and anchor keep the old word: they are storage and deeplinks, and
     // renaming them would break every saved link. Only the label is copy.
     id: "agents.harnesses",
-    label: "Custom providers",
+    label: "Agent presets",
     // "harness"/"harnesses"/"preset" stay as keywords: older docs and
     // screenshots used them, and someone may still search for them.
     // "body"/"brain" were internal shorthand that leaked into the wizard copy
@@ -2718,7 +2729,7 @@ export function settingsScopeForAnchor(anchor: string): SettingScope | null {
 
 type CloudComputerTest = (machine: { targetId: string; machineKey: string }) => boolean;
 
-/** Claude has one Cloud tab. Only the renderer knows which saved connections belong to it. */
+/** Claude and Codex have one Cloud tab. Only the renderer knows which saved connections belong to it. */
 export function claudeMachineParam(id: string, isCloudComputer?: CloudComputerTest): string {
   const slot = machineIdOfSlot(id);
   return slot === "cloud" || slot === "ade-cloud" || slot === ADE_CLOUD_MACHINE_ID
@@ -2729,7 +2740,7 @@ export function claudeMachineParam(id: string, isCloudComputer?: CloudComputerTe
 export function settingsEntryPath(entry: SettingEntry, machineId?: string, isCloudComputer?: CloudComputerTest): `/${string}` {
   // A card on a computer's own page needs a computer; the list has no such card.
   const id = machineId ?? (entry.onMachinePage ? THIS_MACHINE_ID : null);
-  if (entry.id === "agents.provider.claude" && id) {
+  if ((entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex") && id) {
     return `/settings?tab=agents&on=${encodeURIComponent(claudeMachineParam(id, isCloudComputer))}#${entry.anchor}`;
   }
   const machine = id && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(id)}` : "";

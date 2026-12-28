@@ -15,6 +15,7 @@ import type {
 } from "../../../shared/types";
 import { stableStringify } from "../shared/utils";
 import type { PermissionMode } from "../ai/tools/universalTools";
+import { getOpenCodeApiConnectionProviders } from "./openCodeApiConnections";
 import type { OpenCodeServerConfig, OpenCodeServerProfile } from "./openCodeServer";
 
 /**
@@ -76,6 +77,8 @@ export type OpenCodeProviderBlock = {
   settings?: Record<string, unknown>;
   /** Wire quirks of the endpoint (2.0.28+), such as which prompt-cache markers it takes. */
   compatibility?: Record<string, unknown>;
+  /** Static HTTP headers merged onto every request to this provider. */
+  headers?: Record<string, string>;
   models?: Record<string, OpenCodeModelBlock>;
 };
 
@@ -101,6 +104,11 @@ export type BuildOpenCodeConfigArgs = {
    * a config with presets always gets a profile (server) of its own.
    */
   presetProviders?: OpenCodeProviderMap;
+  /**
+   * Override synced account API connection providers (`daex-<uuid>`). When
+   * omitted, reads the current in-memory synced connections for the signed-in account.
+   */
+  apiConnectionProviders?: OpenCodeProviderMap;
 };
 
 function trimToUndefined(value: string | null | undefined): string | undefined {
@@ -377,6 +385,10 @@ function buildProviders(args: BuildOpenCodeConfigArgs): OpenCodeProviderMap | un
   addLocalProvider("lmstudio", localProviders.lmstudio);
 
   addCustomProviders(providers, customProviders, resolveStoredApiKey);
+  const apiConnectionProviders = args.apiConnectionProviders ?? getOpenCodeApiConnectionProviders();
+  for (const [id, block] of Object.entries(apiConnectionProviders)) {
+    providers[id] = { ...providers[id], ...block };
+  }
   mergeCustomModelSlugs(providers, customModelSlugs);
 
   for (const [id, block] of Object.entries(args.presetProviders ?? {})) {

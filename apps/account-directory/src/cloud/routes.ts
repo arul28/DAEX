@@ -40,7 +40,8 @@ import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
-import { routeAccountSignIns } from "./accountSignIns";
+import { hasSavedCloudSignInKey, routeAccountSignIns } from "./accountSignIns";
+import { apiConnectionPath, routeApiConnections } from "./apiConnections";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
@@ -126,6 +127,7 @@ import {
   CLOUD_NO_FREE_PLAN_WAY_OUT,
   CLOUD_COMPUTER_KEPT_CODE,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
+  CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_FAILED_COMPUTER_KEPT,
   CLOUD_LAUNCH_CLEANUP_DELETE_REASON,
   CLOUD_REPO_SNAPSHOT_METADATA,
@@ -3664,6 +3666,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
+    hasSavedCodexKey: async () => hasSavedCloudSignInKey(env, request.headers.get("authorization"), "codex"),
     wakeComputer: provider
       ? async (computer, options) => {
         const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
@@ -4008,7 +4011,8 @@ async function todaysOutOfHours(env: CloudEnv, userId: string, response: Respons
 
 /** The cloud routes that read the account vault's secrets or use its credentials (`refuseSignedOutMachine`'s `secrets`). */
 function holdsAccountSecrets(path: string): boolean {
-  return path === CLOUD_PATHS.signIns
+  return path === apiConnectionPath || path.startsWith(apiConnectionPath + "/")
+    || path === CLOUD_PATHS.signIns
     || path.startsWith(`${CLOUD_PATHS.signIns}/`)
     || path === CLOUD_PATHS.upstreamGithubToken
     || path === CLOUD_EDGE_PATHS.limits
@@ -4063,6 +4067,12 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       return handleCloudWakeRequest(request, env, Date.now(), body, caller.userId);
     }
     return handleCloudWakeRequest(request, env, Date.now(), undefined, caller.userId);
+  }
+
+  if (path === apiConnectionPath || path.startsWith(apiConnectionPath + "/")) {
+    const bucket = request.method === "POST" ? "api_connection_checks" : "api_connections";
+    if (!await takeRequest(env, userId, bucket, Date.now())) return tooManyRequests();
+    return routeApiConnections(request, url, path, env);
   }
 
   const provider = providerFor(env, waitUntil);
@@ -4167,6 +4177,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return providerCall(() => routeChatMessages(request, env, caller.userId, chatMessages.machineKey, chatMessages.chatId, chatMessages.rest, {
       now,
       waitUntil,
+      codexTerminal: url.searchParams.get(CLOUD_LAUNCH_CODEX_TERMINAL_QUERY) === "1",
       wake: chatWakeFor(request, env, caller.userId, provider, ctx, launchDepsFor(request, env, caller.userId, provider, ctx)),
     }));
   }

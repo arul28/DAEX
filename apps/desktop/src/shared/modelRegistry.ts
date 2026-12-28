@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import { ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias } from "./adeFreeModels";
+import type { ApiModelMetadata } from "./apiConnections";
 import type { CodexAccessProgram, CodexDaybreakAvailability } from "./codexDaybreak";
 import type { AgentChatCopilotAutoTierOption } from "./types/chat";
 import bundledModelManifestJson from "./model-manifest.json";
@@ -74,7 +75,7 @@ export type CursorCliModelVariant = {
 
 export type LocalModelHarnessProfile = "verified" | "guarded" | "read_only";
 
-export type ModelDescriptor = {
+export type ModelDescriptor = ApiModelMetadata & {
   id: string;
   shortId: string;
   aliases?: string[];

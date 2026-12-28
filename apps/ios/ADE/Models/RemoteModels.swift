@@ -8103,6 +8103,9 @@ struct AgentChatModelInfo: Codable, Equatable, Identifiable {
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
   var credentialId: String? = nil
+  /// The saved API connection that serves the model, and whether its key passed its test.
+  var apiConnectionName: String? = nil
+  var apiKeyTested: Bool? = nil
 }
 
 /// One Copilot Auto profile as the account's Copilot reports it (desktop
@@ -8217,6 +8220,9 @@ struct AgentChatModelCatalogModel: Codable, Equatable, Identifiable {
   var copilotCustomSource: String? = nil
   /// The key saved in DAEX that this model runs with.
   var credentialId: String? = nil
+  /// The saved API connection that serves the model, and whether its key passed its test.
+  var apiConnectionName: String? = nil
+  var apiKeyTested: Bool? = nil
 }
 
 struct AgentChatModelCatalogSubsection: Codable, Equatable, Identifiable {

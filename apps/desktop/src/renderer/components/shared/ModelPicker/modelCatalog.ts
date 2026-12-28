@@ -15,6 +15,7 @@ import {
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
 import type { CloudRestingModel } from "../../../../shared/cloudSavedModels";
+import { apiModelMetadata } from "../../../../shared/apiConnections";
 import type { ProviderGroupKey } from "../../../../shared/modelCatalog";
 import type {
   AgentChatModelCatalog,
@@ -232,7 +233,7 @@ function routeFields(route: { providerRoute?: string; providerModelId?: string; 
  */
 export function rememberAccountModels(
   scopeKey: string | null,
-  models: ReadonlyArray<Pick<CloudRestingModel, "id" | "provider" | "displayName" | "credentialId" | "providerRoute" | "providerModelId"> & { reasoningTiers: readonly string[] }>,
+  models: ReadonlyArray<Pick<CloudRestingModel, "id" | "provider" | "displayName" | "credentialId" | "providerRoute" | "providerModelId" | "apiConnectionName" | "apiKeyTested"> & { reasoningTiers: readonly string[] }>,
 ): void {
   if (accountModelsAreFrom(scopeKey, models)) return;
   const registry = scopeKey === null ? new Set(MODEL_REGISTRY.map((model) => model.id)) : null;
@@ -246,6 +247,7 @@ export function rememberAccountModels(
       id,
       displayName,
       family: pickerFamilyForCatalogGroup(provider, base.family),
+      ...apiModelMetadata(model),
       capabilities: {
         ...base.capabilities,
         reasoning: reasoningTiers.length > 0 || base.capabilities.reasoning,
@@ -564,6 +566,7 @@ export function descriptorsFromAgentChatModelCatalog(
             ...rebucketOpenCodeFamily(base),
             id: model.id,
             displayName: model.displayName || base.displayName,
+            ...apiModelMetadata(model),
             shortId: base.shortId,
             family,
             color: model.color ?? base.color,

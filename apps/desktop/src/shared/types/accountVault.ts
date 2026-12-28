@@ -32,6 +32,10 @@ export type AccountVaultItem = {
    * `isAccountVaultItemUploaded`. Absent from an older brain.
    */
   revision?: string;
+  /** Optional list metadata. A change in computer access can leave the revision unchanged. */
+  readable?: boolean;
+  withheld?: true;
+  where?: WhereScope | null;
 };
 
 /** The start of the revision of a write that this computer still has to upload. */

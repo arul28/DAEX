@@ -6,6 +6,7 @@ import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../des
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
+import type { ApiModelMetadata } from "../../../desktop/src/shared/apiConnections";
 import type { CloudPlanId } from "./billingPaths";
 
 /**
@@ -5119,6 +5120,13 @@ export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
  */
 export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
 /**
+ * The query field a client sends on `/cloud/launches` and chat message calls when it can render
+ * the private terminal sign-in sheet for Codex (`?codexTerminal=1`). Without
+ * it, older clients receive `kind: "desktop"` instead of `kind: "terminal"`
+ * for Codex so they never show a hardcoded Claude sign-in sheet.
+ */
+export const CLOUD_LAUNCH_CODEX_TERMINAL_QUERY = "codexTerminal";
+/**
  * The reason a launch's own cleanup sends with its computer delete (every
  * desktop and CLI brain since server launches). The server refuses that delete
  * for a computer a cancel or a Retry kept (its `request_id` cleared): an app
@@ -5184,7 +5192,7 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
  * and the web show `reason`.
  */
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
-  { provider: "codex", label: "Codex", remoteSignIn: "device", reason: null, accountSignIn: "codex" },
+  { provider: "codex", label: "Codex", remoteSignIn: "terminal", reason: "Codex requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: "codex" },
   { provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", reason: null, accountSignIn: "copilot" },
   { provider: "grok", label: "Grok", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
   { provider: "kimi", label: "Kimi Code", remoteSignIn: "device", reason: null, accountSignIn: null },
@@ -5193,7 +5201,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
   { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
-  { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "OpenCode on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
+  { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "antigravity", label: "Antigravity", remoteSignIn: "desktop", reason: "Antigravity signs in with Google in a browser on the same computer.", accountSignIn: null },
   // Qwen's own OAuth sign-in ended on 2026-04-15; Qwen Code runs on a DashScope API key.
@@ -5265,7 +5273,7 @@ export type CloudAccountSignInSave = { key: string };
 
 /* ---- Models per provider, for a client with no computer (`/cloud/models`) ---- */
 
-export type CloudCatalogModel = {
+export type CloudCatalogModel = ApiModelMetadata & {
   /** The ADE model id a launch's `chat.modelId` names. */
   id: string;
   displayName: string;

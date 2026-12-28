@@ -826,8 +826,11 @@ export type WindowsShellKind = "powershell" | "cmd" | "git-bash";
 /** The chat that started an agent CLI, and how it reports back to that chat. */
 export type AgentSpawnLineage = { parentChatSessionId: string; spawnKind: AgentChatSpawnKind | null };
 
+export type AuthTerminalProvider = "claude" | "codex";
+
 export type AuthTerminalCreateArgs = {
-  provider: "claude";
+  provider: AuthTerminalProvider;
+  authProvider?: AuthTerminalProvider;
   instanceId?: string | null;
   cols: number;
   rows: number;
@@ -861,6 +864,7 @@ type PtyAutomationOrigin = {
 };
 
 export type PtyCreateArgs = PtyAutomationOrigin & {
+  authProvider?: AuthTerminalProvider;
   sessionId?: string;
   /** Allow callers to pre-assign a new session id instead of only resuming an existing tracked session. */
   allowNewSessionId?: boolean;

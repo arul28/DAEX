@@ -3716,11 +3716,17 @@ struct WorkChatSessionView: View, Equatable {
     ctoLive != nil && scoutTextedAt != nil && !isStreamingTurn && cloudHeld?.isWorking != true
   }
 
-  private var waitingForClaudeSignIn: Bool {
-    pendingInputs.contains { input in
-      if case .question(let model) = input { return model.claudeCloudSignIn != nil }
-      return false
+  private var waitingForTerminalSignInProvider: String? {
+    for input in pendingInputs {
+      if case .question(let model) = input, let signIn = model.claudeCloudSignIn {
+        return signIn["provider"] == "codex" ? "codex" : "claude"
+      }
     }
+    return nil
+  }
+
+  private var waitingForClaudeSignIn: Bool {
+    waitingForTerminalSignInProvider != nil
   }
 
   /// The working line's own row. A Lead's turn shows above the composer; its
@@ -3834,8 +3840,8 @@ struct WorkChatSessionView: View, Equatable {
 
   @ViewBuilder
   var streamingStatusSection: some View {
-    if waitingForClaudeSignIn {
-      Text("Waiting for Claude sign-in")
+    if let signInProvider = waitingForTerminalSignInProvider {
+      Text("Waiting for \(signInProvider == "codex" ? "Codex" : "Claude") sign-in")
         .font(.footnote).foregroundStyle(ADEColor.textSecondary)
     } else if isStreamingTurn, let ctoLive {
       CtoWorkingLine(

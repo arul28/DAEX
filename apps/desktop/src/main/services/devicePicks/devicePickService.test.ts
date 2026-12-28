@@ -65,6 +65,7 @@ let projects = 0;
 function setUp(options: {
   restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; chatHolds?: Map<string, DevicePickHold>; account: Map<DevicePickKind, DevicePick> };
   saveSimulatorModel?: DevicePickServiceDeps["saveSimulatorModel"];
+  recheckPeer?: DevicePickServiceDeps["recheckPeer"];
   onAlwaysAllowChecks?: DevicePickServiceDeps["onAlwaysAllowChecks"];
   canAlwaysAllowStudio?: boolean;
   canSavePick?: (id: string) => boolean;
@@ -180,6 +181,7 @@ function setUp(options: {
   const service = createDevicePickService({
     ...deps,
     ...(options.now ? { now: options.now } : {}),
+    recheckPeer: options.recheckPeer,
     saveSimulatorModel: options.saveSimulatorModel ?? null,
     onAlwaysAllowChecks: options.onAlwaysAllowChecks ?? null,
   });
@@ -814,6 +816,138 @@ describe("the person's device pick", () => {
     expect(placeIds("mac", "mac")).not.toContain("cloud-mac");
   });
 
+  it("waits once across a planned preview and a busy launch, then wakes the chat without another card or a Cloud lookup", async () => {
+    vi.useFakeTimers();
+    try {
+      const busy = { allow: false, reason: "busy", busy: true } as const;
+      const probe = vi.fn().mockResolvedValueOnce(busy).mockResolvedValue({ allow: true });
+      const at = setUp({ recheckPeer: probe });
+      const saved = { place: `machine:${STUDIO}`, label: "Mac Studio", at: new Date(Date.now() - SAVED_PEER_PICK_GRACE_MS - 1).toISOString() };
+      at.chatPicks.set("main:ios", saved);
+      const target = { chatSessionId: "main", laneId: "L1", kind: "ios" } as const;
+      // Dismissing Change before the load check preserves the saved computer.
+      const change = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "See alternatives" });
+      (await at.card()).close();
+      await expect(change).resolves.toMatchObject({ state: "closed" });
+      const readsBeforeWait = at.state.reads;
+      const message = at.service.waitForRoom(target, { ...saved, scope: "chat" }, "Mac Studio is busy.", "daex apple plan preview --ask");
+      expect(message).toContain("devices ask ios --change");
+      await expect(at.use("main", saved.place, { peerAction: "launch", alwaysAllowed: async () => busy })).resolves.toBe("device_pick_cooling");
+      for (const peerAction of ["tap", "tapElement", "fillElement", "swipe"]) {
+        await expect(at.use("main", saved.place, { peerAction, alwaysAllowed: async () => busy })).resolves.toBe("runs");
+      }
+      await expect(at.use("main", saved.place, { peerAction: "typeText", alwaysAllowed: async () => true })).resolves.toBe("runs");
+      await expect(at.use("main", saved.place, { peerAction: "deviceStart", alwaysAllowed: async () => busy })).resolves.toBe("device_pick_cooling");
+      expect(at.cards).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(probe).toHaveBeenCalledWith(STUDIO, "ios");
+      expect(at.told).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(at.told).toHaveLength(1);
+      expect(at.told[0]).toContain("daex apple plan preview --ask");
+      expect(at.state.reads).toBe(readsBeforeWait);
+      expect(at.cards).toHaveLength(1);
+      await expect(at.use("main", saved.place, { alwaysAllowed: async () => ({ allow: true }) })).resolves.toBe("runs");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("respects a Stop during the initial check and shares active probes without sharing chat authorization", async () => {
+    vi.useFakeTimers();
+    try {
+      const busy = { allow: false, reason: "busy", busy: true } as const;
+      let finish!: (result: { allow: boolean }) => void;
+      const read = vi.fn(() => new Promise<{ allow: boolean }>((resolve) => { finish = resolve; }));
+      const at = setUp({ recheckPeer: read });
+      const saved = { place: `machine:${STUDIO}`, label: "Mac Studio", at: new Date(0).toISOString() };
+      for (const id of ["main", "next", "far"]) at.chatPicks.set(`${id}:ios`, saved);
+      const pending = at.use("main", saved.place, { alwaysAllowed: async () => busy });
+      const tap = at.use("main", saved.place, { peerAction: "tapElement", alwaysAllowed: async () => busy });
+      at.service.host.cancelPeerWaits!("main");
+      await pending;
+      await expect(tap).resolves.toBe("device_pick_elsewhere");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(read).not.toHaveBeenCalled();
+
+      at.automations.add("far");
+      await expect(at.use("far", saved.place, { alwaysAllowed: async () => busy })).resolves.toBe("runs");
+      for (const id of ["main", "next"]) {
+        await expect(at.use(id, saved.place, { alwaysAllowed: async () => busy })).resolves.toBe("device_pick_cooling");
+      }
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(read).toHaveBeenCalledTimes(1);
+      at.service.host.cancelPeerWaits!("next");
+      finish({ allow: true });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(at.told).toHaveLength(1);
+      expect(at.told[0]).toMatch(/^main:/);
+      expect(at.cards).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps waiting if the person just looks at alternatives, but cancels on No", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const decline of [false, true]) {
+        const probe = vi.fn().mockResolvedValueOnce({ reason: "health_unavailable", allow: false }).mockResolvedValue({ allow: true });
+        const at = setUp({ recheckPeer: probe });
+        const saved = { place: `machine:${STUDIO}`, label: "Mac Studio", at: new Date(0).toISOString() };
+        at.chatPicks.set("main:ios", saved);
+        await expect(at.use("main", saved.place, { alwaysAllowed: async () => ({ allow: false, reason: "busy", busy: true }) })).resolves.toBe("device_pick_cooling");
+        const choice = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "See alternatives" });
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(at.open("main")).toHaveLength(1);
+        expect(probe).not.toHaveBeenCalled();
+        if (decline) await at.cards[0]!.answer(null);
+        else at.cards[0]!.close();
+        expect((await choice).state).toBe(decline ? "no" : "closed");
+        if (!decline) {
+          at.state.otherMac = "Another Mac";
+          await at.service.host.set({ sessionId: "main", kind: "ios", place: `machine:${OTHER_STUDIO}`, scope: "lane", when: "next" });
+          expect(at.chatPicks.get("main:ios")?.at).toBe(saved.at);
+          expect(at.service.host.pickFor("next", "ios")?.place).toBe(`machine:${OTHER_STUDIO}`);
+        }
+        await vi.advanceTimersByTimeAsync(90_000);
+        expect(at.cards).toHaveLength(1);
+        expect(probe).toHaveBeenCalledTimes(decline ? 0 : 2);
+        expect(at.told).toHaveLength(decline ? 0 : 1);
+        if (!decline) await expect(at.use("main", saved.place, { alwaysAllowed: async () => true })).resolves.toBe("runs");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops outstanding health reads after Stop or a new pick and never resumes on revoked access", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const action of ["stop", "switch", "revoke"]) {
+        let finish!: (result: { allow: boolean }) => void;
+        const at = setUp({ recheckPeer: () => new Promise((resolve) => { finish = resolve; }) });
+        const saved = { place: `machine:${STUDIO}`, label: "Mac Studio", at: new Date(0).toISOString() };
+        at.chatPicks.set("main:ios", saved);
+        await expect(at.use("main", saved.place, { alwaysAllowed: async () => ({ allow: false, reason: "busy", busy: true }) })).resolves.toBe("device_pick_cooling");
+        await vi.advanceTimersByTimeAsync(15_000);
+        if (action === "stop") at.service.host.cancelPeerWaits!("main");
+        if (action === "switch") at.chatPicks.set("main:ios", { ...saved, place: "here" });
+        finish({ allow: action !== "revoke" });
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(at.cards).toHaveLength(0);
+        if (action === "revoke") {
+          expect(at.told).toHaveLength(1);
+          expect(at.told[0]).toContain("Nothing ran");
+        } else expect(at.told).toHaveLength(0);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("auto-allows healthy local peers with friendly label, yields to No/conflicts, surfaces busy notice, and saves opt-in only when checked", async () => {
     const savedAlwaysAllow: string[] = [];
     const at = setUp({
@@ -1164,6 +1298,8 @@ describe("the person's device pick", () => {
         where: {
           resolve: () => currentPick,
           getHoldState: async () => null,
+          peerWaitGeneration: () => 0,
+          waitForRoom: (_target, _pick, notice) => notice,
           ask: async () => ({ state: "no" as const, message: "declined" }),
           noteUse: () => undefined,
           isAutomationRun: async () => false,
@@ -1198,6 +1334,20 @@ describe("the person's device pick", () => {
       const revalidatedWithSavedPick = await resolver.plan({ intent: "preview", ask: false, chatSessionId: "c1" });
       expect(fleetCallCount).toBeGreaterThan(callsBefore);
       expect(revalidatedWithSavedPick.mode).toBe("ask");
+
+      // Load alone keeps the pick, even when planning headless. Never offer a runnable fallback.
+      const hot = { ...healthyHealth, cpu: { cores: 12, busyPercent: 93 } };
+      peerState = { ...peerState, verifiedOwn: true, health: hot, healthProbe: { status: "available", health: hot } };
+      resolver.invalidateCache();
+      const waiting = await resolver.plan({ intent: "preview", ask: true, chatSessionId: "c1" });
+      expect(waiting).toMatchObject({ mode: "wait", chosen: null, fallbackOptionId: "stop", answerWait: { state: "cooling" } });
+      const readOnly = await resolver.plan({ intent: "preview", ask: false, chatSessionId: "c1" });
+      expect(readOnly.mode).toBe("wait");
+      expect(readOnly.answerWait).toBeUndefined();
+      expect((await resolver.plan({ intent: "preview", ask: false, change: true, chatSessionId: "c1" })).mode).toBe("ask");
+      peerState = { ...peerState, health: healthyHealth, healthProbe: { status: "available", health: healthyHealth } };
+      resolver.invalidateCache();
+      expect((await resolver.plan({ intent: "preview", ask: true, chatSessionId: "c1" })).chosen?.optionId).toBe("peer-mac:studio");
 
       // Also verify M1 without saved pick: verified ON runs auto, then ownership loss after 6s flips back to ask.
       currentPick = null;
