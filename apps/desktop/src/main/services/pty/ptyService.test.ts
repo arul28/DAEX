@@ -5805,10 +5805,17 @@ describe("ptyService", () => {
         vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
         expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
         expect(await deliver()).toEqual({ outcome: "held_for_sign_in" });
+        const followUp = { ...message, clientMessageId: "queued-2", text: "next" };
+        const settled = vi.fn();
+        expect(await typeIntoAgentCliWhenFree(followUp, { resumeIfEnded: true, onSignInSettled: settled }))
+          .toEqual({ outcome: "held_for_sign_in" });
         expect(arm).not.toHaveBeenCalled();
         await service.releaseSignInHold({ sessionId, action: "signed-in" });
         expect(await deliver()).toEqual({ outcome: "delivered" });
         expect(arm).not.toHaveBeenCalled();
+        expect(settled).toHaveBeenCalledOnce();
+        expect(await typeIntoAgentCliWhenFree(followUp, { resumeIfEnded: true })).toEqual({ outcome: "held" });
+        expect(arm).toHaveBeenCalledTimes(1);
         expect(loadPty).toHaveBeenCalledTimes(1);
         return;
       }

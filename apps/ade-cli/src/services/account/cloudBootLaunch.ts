@@ -458,7 +458,8 @@ function takenFileLaunch(adeDir: string, env: NodeJS.ProcessEnv, logger: Logger)
   const launchId = typeof parsed.launchId === "string" && isUuid(parsed.launchId) ? parsed.launchId : null;
   const host = env[HOST_INSTANCE_ENV]?.trim();
   const boot = launchId ? readState(path.join(adeDir, BOOT_STATE_FILE), logger) : null;
-  const ended = boot?.launchId === launchId && boot?.phase === "ended";
+  // A finished launch can still owe a CLI prompt after a restart during sign-in.
+  const ended = boot?.launchId === launchId && boot?.phase === "ended" && !boot.messagesOwed;
   if (!launchId || !host || parsed.host !== host || ended) {
     fs.rmSync(noted, { force: true });
     return null;
@@ -1306,22 +1307,45 @@ async function reportFinal(report: ReportStages, update: CloudLaunchStagesUpdate
   return false;
 }
 
+// Boot recovery, the launch follower and a late sign-in share one journal.
+const messageDrains = new Map<string, Promise<boolean>>();
+
 /**
  * Sends a chat's queued messages, tried again with a backoff; once all are
  * sent, the state file stops naming them. True when nothing is left.
  */
 async function deliverOwedMessages(deps: CloudBootLaunchDeps, projectId: string, owed: { sessionId: string; kind?: "cli" }, sleep: (ms: number) => Promise<void>): Promise<boolean> {
-  const done = await deliverQueuedMessagesWithRetry(deps, projectId, owed, sleep).catch((error: unknown) => {
+  const active = messageDrains.get(deps.stateFile);
+  if (active) return active;
+  const onSignInSettled = () => {
+    // A sign-in can outlast every scheduled retry. Let the current round
+    // finish writing its journal before checking whether we still owe it.
+    return drain.then(async (done) => {
+      if (done) return;
+      const state = readState(deps.stateFile, deps.logger);
+      if (state?.launchId === deps.launchId && state.messagesOwed?.sessionId === owed.sessionId) {
+        await deliverOwedMessages(deps, projectId, owed, sleep);
+      }
+    }).catch((error: unknown) => { reportFailure(error); });
+  };
+  const reportFailure = (error: unknown) => {
     deps.logger.warn("cloud_boot_launch.messages_failed", { launchId: deps.launchId, error: errorText(error) });
     return false;
-  });
-  if (!done) return false;
-  const current = readState(deps.stateFile, deps.logger);
-  if (current?.launchId === deps.launchId && current.messagesOwed) {
-    const { messagesOwed: _sent, ...rest } = current;
-    writeState(deps.stateFile, rest);
-  }
-  return true;
+  };
+  const drain: Promise<boolean> = deliverQueuedMessagesWithRetry(deps, projectId, owed, sleep, onSignInSettled)
+    .then((done) => {
+      if (!done) return false;
+      const current = readState(deps.stateFile, deps.logger);
+      if (current?.launchId === deps.launchId && current.messagesOwed?.sessionId === owed.sessionId) {
+        const { messagesOwed: _sent, ...rest } = current;
+        writeState(deps.stateFile, rest);
+      }
+      return true;
+    })
+    .catch(reportFailure)
+    .finally(() => { messageDrains.delete(deps.stateFile); });
+  messageDrains.set(deps.stateFile, drain);
+  return drain;
 }
 
 /** True when the environment stage (if present) finished cleanly so snapshot refresh is safe. */

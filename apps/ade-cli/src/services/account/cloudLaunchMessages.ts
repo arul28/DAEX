@@ -260,7 +260,7 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
  * (`deliverInOrder`). The first message started the chat, so it is not one
  * of them. True only when the queue was read and nothing is left to send.
  */
-export async function deliverQueuedMessages(deps: MessageDeps, projectId: string, target: MessageTarget): Promise<boolean> {
+export async function deliverQueuedMessages(deps: MessageDeps, projectId: string, target: MessageTarget, onSignInSettled?: () => void): Promise<boolean> {
   const { launchId, logger } = deps;
   const { sessionId } = target;
   const api = deps.api();
@@ -295,6 +295,7 @@ export async function deliverQueuedMessages(deps: MessageDeps, projectId: string
         const outcome = await typeIntoCli(projectId, sessionId, {
           text: batch.map((row) => row.text).join("\n\n"),
           clientMessageId: cliBatchId(batch, clientSendId),
+          onSignInSettled,
         });
         if (outcome === "ended") throw new Error(`The CLI has ended, so ${BRAND.NAME} couldn't type this message.`);
         // No durable receipt yet. Keep this claim and batch together for the next drain.
@@ -314,9 +315,10 @@ export async function deliverQueuedMessagesWithRetry(
   projectId: string,
   target: MessageTarget,
   sleep: (ms: number) => Promise<void>,
+  onSignInSettled?: () => void,
 ): Promise<boolean> {
   for (let attempt = 1; ; attempt += 1) {
-    if (await deliverQueuedMessages(deps, projectId, target)) return true;
+    if (await deliverQueuedMessages(deps, projectId, target, onSignInSettled)) return true;
     if (attempt >= DELIVERY_ATTEMPTS) {
       deps.logger.warn("cloud_boot_launch.messages_owed", { launchId: deps.launchId, attempts: attempt });
       return false;

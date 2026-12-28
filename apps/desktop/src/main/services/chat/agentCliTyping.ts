@@ -37,7 +37,7 @@ type PtyService = ReturnType<typeof createPtyService>;
 
 export type AgentCliTypingDeps = {
   sessionService: Pick<ReturnType<typeof createSessionService>, "get">;
-  ptyService: Partial<Pick<PtyService, "hasLivePty" | "getTrackedCliTurn" | "typeLineIntoAgentCli">> | null;
+  ptyService: Partial<Pick<PtyService, "hasLivePty" | "pendingCliLaunch" | "getTrackedCliTurn" | "typeLineIntoAgentCli">> | null;
   /** Read at call time: the registry starts after this module. */
   getChatWaits: () => ChatWaitRegistry | null;
   isTrackedAgentCliSession: (sessionId: string) => boolean;
@@ -127,6 +127,17 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
       const outcome = await deps.deliverWakeToSession({ sessionId, text: typedText, kind: "auto" }, { cliOrigin, onSignInHold });
       return outcome === "deferred" ? null : outcome === "held_for_sign_in" ? { outcome } : delivered;
     };
+    const queue = async (): Promise<AgentCliTypeResult> => {
+      const pending = resumeIfEnded && ptyService?.pendingCliLaunch?.(sessionId);
+      if (pending) {
+        // This is another prompt's hold. Release wakes the Cloud drain but
+        // can never be a delivery receipt for this message.
+        onSignInHold?.(pending.then(() => false, () => false));
+        return { outcome: "held_for_sign_in" };
+      }
+      await armQueuedSend({ sessionId, text: typedText }, cliOrigin);
+      return { outcome: "held" };
+    };
     // Queued texts go first: a later send must not jump the line, also while
     // it waits for the prompt to settle. Arming checks the queue at once, so
     // a CLI that is free now still takes them.
@@ -136,8 +147,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
       // Cloud sends already have durable queue semantics. A second prompt
       // during submit belongs to the next free turn, even before hooks fire.
       if (resumeIfEnded && holdUntilFree && !processEnded(sessionId)) {
-        await armQueuedSend({ sessionId, text: typedText }, cliOrigin);
-        return { outcome: "held" };
+        return queue();
       }
       const settleBy = Date.now() + SETTLE_WAIT_MS;
       while (Date.now() < settleBy && !deps.isDisposed() && !reportedMidTurn(sessionId)) {
@@ -151,10 +161,7 @@ export function createAgentCliTyping(deps: AgentCliTypingDeps) {
         if (retried) return retried;
       }
     }
-    if (holdUntilFree) {
-      await armQueuedSend({ sessionId, text: typedText }, cliOrigin);
-      return { outcome: "held" };
-    }
+    if (holdUntilFree) return queue();
     return { outcome: "deferred" };
   };
 

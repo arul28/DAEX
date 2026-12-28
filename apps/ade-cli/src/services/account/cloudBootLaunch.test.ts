@@ -17,6 +17,11 @@ import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from ".
 import { waitForSignIn } from "./cloudLaunchSignInWait";
 
 const logger = { info: () => {}, warn: () => {} };
+const signedInAccount = {
+  isSignedIn: () => true,
+  startDeviceLogin: async () => { throw new Error("already signed in"); },
+  pollDeviceLogin: async () => { throw new Error("already signed in"); },
+};
 const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
 
 /**
@@ -57,13 +62,16 @@ describe("takeCloudLaunch: a server copy's join file", () => {
 
   it.each<[string, Record<string, string>, string | null, { launchId: string; joinCode: null } | null]>([
     ["on the same computer, before its launch ended, goes on with it, with no code", { ADE_HOST_INSTANCE_ID: "cloud:copy1" }, null, { launchId: LAUNCH, joinCode: null }],
+    ["ended with a queued prompt, continues delivery", { ADE_HOST_INSTANCE_ID: "cloud:copy1" }, "owed", { launchId: LAUNCH, joinCode: null }],
     ["once its launch ended, takes none", { ADE_HOST_INSTANCE_ID: "cloud:copy1" }, "ended", null],
     ["on a copy of this computer, takes none", { ADE_HOST_INSTANCE_ID: "cloud:copy2" }, null, null],
     ["on a host that names no computer, takes none", {}, null, null],
   ])("a restart after the file was read, %s", async (_label, laterEnv, bootPhase, expected) => {
     hand(JSON.stringify({ launchId: LAUNCH, join: "copy-code" }));
     expect(takeCloudLaunch(adeDir, logger, { ...spentEnv(), ADE_HOST_INSTANCE_ID: "cloud:copy1" })).toEqual({ launchId: LAUNCH, joinCode: "copy-code" });
-    if (bootPhase) fs.writeFileSync(path.join(adeDir, "cloud", "boot-launch.json"), JSON.stringify({ launchId: LAUNCH, phase: bootPhase }));
+    if (bootPhase) fs.writeFileSync(path.join(adeDir, "cloud", "boot-launch.json"), JSON.stringify({
+      launchId: LAUNCH, phase: "ended", messagesOwed: bootPhase === "owed" ? { sessionId: "cli", kind: "cli" } : undefined,
+    }));
 
     expect(takeCloudLaunch(adeDir, logger, { ...spentEnv(), ...laterEnv })).toEqual(expected);
     // Never the code: only the launch is kept.
@@ -128,26 +136,42 @@ describe("runCloudBootLaunch: a machine launch", () => {
     },
   } as unknown as CloudApiClient;
 
-  const boot = () => runCloudBootLaunch({
-    launchId: LAUNCH,
-    joinCode: null,
-    instanceId: "madenew12345",
-    stateFile,
-    logger,
-    api: () => api,
-    account: {
-      isSignedIn: () => true,
-      startDeviceLogin: async () => { throw new Error("already signed in"); },
-      pollDeviceLogin: async () => { throw new Error("already signed in"); },
-    },
+  const boot = (overrides: Partial<CloudBootLaunchDeps> = {}) => runCloudBootLaunch({
+    launchId: LAUNCH, joinCode: null, instanceId: "madenew12345", stateFile, logger, api: () => api,
+    account: signedInAccount,
     approveHeadless: null,
     setUpProject: async () => {
       setUps += 1;
       throw new Error("a machine launch has no project");
     },
     launches: async () => { throw new Error("a machine launch starts no chat"); },
-    sleep: async () => {},
+    sleep: async () => {}, ...overrides,
   } satisfies CloudBootLaunchDeps);
+
+  it("reports an owed CLI batch after sign-in outlasts the boot retries", async () => {
+    const owed = { sessionId: "cli", kind: "cli" };
+    fs.writeFileSync(stateFile, JSON.stringify({ launchId: LAUNCH, phase: "ended", projectId: "p", messagesOwed: owed }));
+    let settled: (() => void) | undefined;
+    const delivered: [string, string][] = [];
+    let ready = false;
+    await boot({
+      api: () => ({
+        launchMessages: async () => ({ messages: [{ seq: 2, state: "queued", messageId: "two", text: "next" }] }),
+        claimLaunchMessage: async () => {},
+        reportLaunchMessage: async (_: string, id: string, update: { state: string }) => delivered.push([id, update.state]),
+      }) as unknown as CloudApiClient,
+      typeIntoCli: async (_, __, message) => {
+        settled ??= message.onSignInSettled;
+        return ready ? "delivered" : "held_for_sign_in";
+      },
+    });
+    expect(delivered).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(stateFile, "utf8")).messagesOwed).toEqual(owed);
+    ready = true;
+    await settled!();
+    expect(delivered).toEqual([["two", "delivered"]]);
+    expect(JSON.parse(fs.readFileSync(stateFile, "utf8")).messagesOwed).toBeUndefined();
+  });
 
   const doneReport = { state: "done", stages: [expect.objectContaining({ id: "computer", status: "done" }), expect.objectContaining({ id: "join", status: "done" })] };
 
@@ -235,11 +259,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       // This brain's launch pipeline, which hands `chat.create` to the chat service.
@@ -282,11 +302,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => {
         copied = true;
@@ -327,11 +343,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -390,11 +402,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -466,11 +474,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
         stateFile: path.join(subDir, "cloud-launch.json"),
         logger,
         api: () => api,
-        account: {
-          isSignedIn: () => true,
-          startDeviceLogin: async () => { throw new Error("already signed in"); },
-          pollDeviceLogin: async () => { throw new Error("already signed in"); },
-        },
+        account: signedInAccount,
         approveHeadless: null,
         setUpProject: async () => ({ projectId: "project-1", rootPath: subDir }),
         launches: async () => ({
@@ -554,11 +558,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -625,11 +625,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
       launches: async () => ({
@@ -694,11 +690,7 @@ describe("runCloudBootLaunch: the clone's branches", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir, freshClone }),
       fetchLaneBranch: async (_root, branch) => {
@@ -741,11 +733,7 @@ describe("runCloudBootLaunch: the clone's branches", () => {
         launchStatus: async () => ({ launchId: LAUNCH, kind: "lane", state: "joined", request, stages: [] }),
         reportLaunchStages: async (_launchId: string, update: CloudLaunchStagesUpdate) => { reports.push(update); },
       }) as unknown as CloudApiClient,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => {
         asked += 1;
@@ -1031,11 +1019,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async (_url, options) => {
         partial = options.partialClone;
@@ -1130,11 +1114,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       stateFile: path.join(dir, "cloud-launch.json"),
       logger,
       api: () => api,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       setUpProject: async () => ({
         projectId: "project-1",
@@ -1197,11 +1177,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
           throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
         },
       }) as unknown as CloudApiClient,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       // A setup's report is refused while the computer still joins the account.
       afterJoin: () => new Promise<void>((resolve) => { if (savedChat) resolve(); else joined = resolve; }),
@@ -1300,11 +1276,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         claimLaunchMessage: async () => {},
         reportLaunchMessage: async () => {},
       }) as unknown as CloudApiClient,
-      account: {
-        isSignedIn: () => true,
-        startDeviceLogin: async () => { throw new Error("already signed in"); },
-        pollDeviceLogin: async () => { throw new Error("already signed in"); },
-      },
+      account: signedInAccount,
       approveHeadless: null,
       providerReady: async () => signedIn ? "ready" : "missing",
       typeIntoCli: typed,

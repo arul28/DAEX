@@ -120,7 +120,9 @@ struct TerminalSessionScreen: View {
   private var lifecycleDecorated: some View {
     chromeDecorated
       .task(id: session.id) { handleAppear() }
-      .onChange(of: TerminalCliStatus(session)) { _, status in liveStatus = status }
+      // The roster is a fallback until the session itself answers. Its
+      // snapshots can lag both work.getSession and a successful action.
+      .onChange(of: session.id) { _, _ in liveStatus = nil }
       .onChange(of: statusColor, initial: true) { _, color in header.statusColor = color }
       .onChange(of: controller.hasExited, initial: true) { _, exited in header.hasExited = exited }
       .onChange(of: header.relaunchRevision) { _, _ in controller.reattachAfterRestart() }

@@ -1068,7 +1068,8 @@ type PtySignInHold = {
   /** A first message that stopped for this wait, to go in once the CLI's prompt opens. */
   resumeFirstMessage: (() => void) | null;
   /** A Cloud queue claim stays retryable until the held submit finishes. */
-  settle?: (submitted: boolean) => void;
+  completion: Promise<boolean>;
+  settle: (submitted: boolean) => void;
 };
 
 type PtyEntry = CliPromptDraft & {
@@ -1167,7 +1168,8 @@ type PtyEntry = CliPromptDraft & {
    * its sign-in. The shell under it is quiet, which is not a finished turn, so
    * the row never reads "Done" meanwhile (`enrichSessions`).
    */
-  cliLaunchPending?: boolean;
+  cliLaunchPending?: Promise<boolean>;
+  signInReleasing?: Promise<boolean>;
   /** The caller's create args, to start the CLI again after a sign-in. Tracked agent CLIs only. */
   signInRelaunchArgs?: PtyCreateArgs | null;
   unconfirmedOpening?: CliOpeningSubmit;
@@ -7106,7 +7108,7 @@ export function createPtyService({
     }
     entry.signInScreenWatchStop?.();
     entry.refusalWatchStop?.();
-    entry.signInHold?.settle?.(false);
+    entry.signInHold?.settle(false);
     flushResumeCommandScan(entry);
     if (entry.initialInputTimer) {
       clearTimeout(entry.initialInputTimer);
@@ -7762,7 +7764,7 @@ export function createPtyService({
     const turn = entry.cliTurn;
     return Boolean(turn)
       && entry.cliTurnSeenThisLaunch !== true
-      && entry.cliLaunchPending !== true
+      && !entry.cliLaunchPending
       && !turn!.turnAnnounced
       && !turn!.submittedSinceEnd;
   };
@@ -8972,7 +8974,10 @@ export function createPtyService({
     need: Omit<TerminalSignInNeed, "since">,
     release: (hold: PtySignInHold, action: PtyReleaseSignInHoldArgs["action"]) => Promise<void> | void,
   ): PtySignInHold => {
+    let settle!: (submitted: boolean) => void;
+    const completion = new Promise<boolean>((resolve) => { settle = resolve; });
     const hold: PtySignInHold = {
+      completion, settle,
       need: { ...need, since: new Date().toISOString() },
       release: (action) => release(hold, action),
       resumeFirstMessage: null,
@@ -12441,14 +12446,16 @@ export function createPtyService({
       const selectedStartupCommand = selectedWindowsShellKind && !pinnedCliApplied
         ? effectiveArgs.windowsStartupCommands?.[selectedWindowsShellKind] ?? renderForSelectedShell(startupCommand)
         : renderForSelectedShell(startupCommand);
-      const writeStartupLine = (line: string) => {
+      const writeStartupLine = (line: string): boolean => {
         entry.startupTimer = null;
-        if (entry.disposed) return;
+        if (entry.disposed) return false;
+        let written = false;
         try {
           // PowerShell reads a typed line feed as "insert a line above", which
           // runs a script's lines out of order. A carriage return is Enter.
           const typed = selectedWindowsShellKind && toolTypeHint === "shell" ? line.replace(/\r?\n/g, "\r") : line;
           pty.write(`${typed}\r`);
+          written = true;
           if (argvFirstPrompt) noteOpeningSubmit();
           setRuntimeState(sessionId, "running");
           scheduleIdleTransition(sessionId);
@@ -12463,6 +12470,7 @@ export function createPtyService({
             err: String(err),
           });
         }
+        return written;
       };
       const scheduleStartupLine = (line: string) => {
         const startupDelayMs = normalizeStartupCommandDelayMs(effectiveArgs.startupDelayMs);
@@ -12534,7 +12542,6 @@ export function createPtyService({
       // failed or refused download ends the terminal with the reason; nothing
       // else runs. Resolves true once the launch line is written.
       const pending = pendingPinnedLaunch;
-      if (pending && selectedShell) entry.cliLaunchPending = true;
       const pinnedLaunchStarted: Promise<boolean> | null = pending && selectedShell
         ? (async () => {
             const show = (text: string) => {
@@ -12551,9 +12558,9 @@ export function createPtyService({
                 holdForSignIn(
                   entry,
                   { provider: holdProvider, reason: "no-login", holdsFirstMessage: entry.signInFirstMessage === true },
-                  async (hold, chosen) => {
+                  async (_hold, chosen) => {
                     resolve(chosen);
-                    if (hold.settle && !await pinnedLaunchStarted) throw new Error("The CLI could not start after sign-in.");
+                    if (!await pinnedLaunchStarted) throw new Error("The CLI could not start after sign-in.");
                   },
                 );
               });
@@ -12587,12 +12594,17 @@ export function createPtyService({
               return false;
             }
             if (cmdRefusesLaunchLine(line)) return false;
-            scheduleStartupLine(renderForSelectedShell(line));
+            // A queued resume must not acknowledge a failed shell write.
+            const rendered = renderForSelectedShell(line);
+            if (holdProvider) return writeStartupLine(rendered);
+            scheduleStartupLine(rendered);
             return true;
           })().finally(() => {
-            entry.cliLaunchPending = false;
+            entry.cliLaunchPending = undefined;
           })
         : null;
+
+      if (pinnedLaunchStarted) entry.cliLaunchPending = pinnedLaunchStarted;
 
       if (signInWatchProvider && effectiveArgs.promptSubmittedAtLaunch) {
         // A held launch can wait much longer than the refusal window.
@@ -13045,6 +13057,12 @@ export function createPtyService({
       return provider != null && agentCliInputReadyNow(normalizedSessionId, provider);
     },
 
+    /** A later Cloud send must keep its own claim until this launch or release settles. */
+    pendingCliLaunch(sessionId: string): Promise<boolean> | undefined {
+      const entry = liveEntryBySessionId(sessionId.trim())?.[1];
+      return entry?.signInHold?.completion ?? entry?.signInReleasing ?? entry?.cliLaunchPending;
+    },
+
     /**
      * Whether a message may be typed at this CLI's prompt now: as
      * `canAcceptScheduledTurn`, or at the prompt with its main turn reported
@@ -13061,7 +13079,7 @@ export function createPtyService({
     canTakeTypedMessage(sessionId: string): boolean {
       const normalizedSessionId = sessionId.trim();
       const live = normalizedSessionId ? liveEntryBySessionId(normalizedSessionId) : undefined;
-      if (live?.[1].signInHold || live?.[1].cliLaunchPending) return false;
+      if (service.pendingCliLaunch(normalizedSessionId)) return false;
       const turn = live?.[1].cliTurn;
       // The old prompt can remain visible through a submit and while a
       // provider is thinking. A quiet grid cannot override its turn signal.
@@ -13301,7 +13319,7 @@ export function createPtyService({
       clearTrackedCliTurnStartMarkers(sessionId);
       const heldResult = (hold: PtySignInHold): PtySendToSessionResult => {
         if (!resumeFlightCreated) throw ptySendPreDeliveryError("The CLI is waiting for sign-in.");
-        if (onSignInHold) onSignInHold(new Promise<boolean>((resolve) => { hold.settle = resolve; }));
+        onSignInHold?.(hold.completion);
         if (!promptAtLaunch) {
           // Cursor and launches without a prompt in argv still owe a submit.
           // The shell is empty until the held launch line has run.
@@ -13646,6 +13664,7 @@ export function createPtyService({
       const hold = entry?.signInHold ?? null;
       if (!entry || !hold) return { released: false };
       entry.signInHold = null;
+      entry.signInReleasing = hold.completion;
       logger.info("pty.sign_in_hold_released", {
         sessionId,
         provider: hold.need.provider,
@@ -13655,11 +13674,13 @@ export function createPtyService({
       announceSignInHold(entry);
       try {
         await hold.release(action);
-        hold.settle?.(true);
+        hold.settle(true);
         return { released: true };
       } catch (error) {
-        hold.settle?.(false);
+        hold.settle(false);
         throw error;
+      } finally {
+        if (entry.signInReleasing === hold.completion) entry.signInReleasing = undefined;
       }
     },
 
@@ -14943,7 +14964,7 @@ export function createPtyService({
           ? "idle"
           : computedRuntimeState === "idle"
             && !isDetachedFromThisRuntime
-            && live?.[1].cliLaunchPending === true
+            && live?.[1].cliLaunchPending
             ? "running"
             : computedRuntimeState;
         const runningSince = liveEntry && runtimeState === "running"
@@ -15139,7 +15160,7 @@ export function createPtyService({
       }
       entry.signInScreenWatchStop?.();
       entry.refusalWatchStop?.();
-      entry.signInHold?.settle?.(false);
+      entry.signInHold?.settle(false);
       flushResumeCommandScan(entry);
       if (entry.initialInputTimer) {
         clearTimeout(entry.initialInputTimer);

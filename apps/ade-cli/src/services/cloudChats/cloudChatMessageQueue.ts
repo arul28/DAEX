@@ -456,7 +456,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
             const outcome = await deps.typeIntoCli(where.projectId, chatId, {
               text: parts.join("\n\n"),
               clientMessageId: cliBatchId(batch, message.clientSendId || message.messageId),
-              onSignInSettled: () => { void drain("cli_sign_in").catch(() => {}); },
+              onSignInSettled: () => { void requestDrain("cli_sign_in"); },
             });
             if (outcome === "ended") throw new Error(CLI_ENDED_SENTENCE);
             // No durable receipt yet. Keep this claim and batch together for the next drain.
@@ -520,7 +520,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     logger.info("cloud.chat_queue_retry_scheduled", { attempt: retries, delayMs });
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      void drain("retry").catch((error: unknown) => logger.warn("cloud.chat_queue_drain_failed", { reason: "retry", error: errorText(error) }));
+      void requestDrain("retry");
     }, delayMs);
     retryTimer.unref?.();
   };
@@ -554,5 +554,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     return running;
   };
 
+  const requestDrain = (reason: string) => drain(reason).catch((error: unknown) =>
+    logger.warn("cloud.chat_queue_drain_failed", { reason, error: errorText(error) }));
   return { drain };
 }
