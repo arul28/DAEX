@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { claudeApiKeyHelperConfigured, claudeApiKeyHelperConfiguredSync } from "../ai/claudeApiKeyHelper";
+import { readCodexKeyringAuth } from "../ai/codexKeyringAuth";
 import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
 import { isRecord } from "../shared/utils";
 import { codexConfigHome } from "../shared/providerConfigHomes";
@@ -37,6 +38,7 @@ function codexAllows(
   env: NodeJS.ProcessEnv,
   authRaw: string | null | undefined,
   configRaw: string | null | undefined,
+  fromKeyring = false,
 ): boolean {
   if (configRaw === undefined) return false;
   try {
@@ -44,29 +46,38 @@ function codexAllows(
     const profile = typeof config.profile === "string" && isRecord(config.profiles)
       ? config.profiles[config.profile] : null;
     const selected = (isRecord(profile) && profile.model_provider) || config.model_provider;
+    if (typeof selected === "string" && ["ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime", "gcp"].includes(selected)) return true;
     if (typeof selected === "string" && selected !== "openai" && isRecord(config.model_providers)) {
       const provider = config.model_providers[selected];
       if (isRecord(provider)) {
         // Codex prefers provider-specific credentials over OpenAI auth.
         if (typeof provider.env_key === "string" && env[provider.env_key]?.trim()) return true;
         if (typeof provider.experimental_bearer_token === "string" && provider.experimental_bearer_token.trim()) return true;
-        if (provider.requires_openai_auth !== true && typeof provider.base_url === "string"
-          && isNonOpenAiEndpointUrl(provider.base_url)) return true;
+        if (provider.requires_openai_auth !== true) {
+          if (provider.requires_openai_auth === false || isRecord(provider.aws) || isRecord(provider.aws_auth)) return true;
+          if (isRecord(provider.auth) && typeof provider.auth.command === "string" && provider.auth.command.trim()) return true;
+          if (typeof provider.base_url === "string" && isNonOpenAiEndpointUrl(provider.base_url)) return true;
+        }
       }
     }
     // A keyring can shadow a file. Ambient variables do not override a
     // ChatGPT login in the Codex app-server.
-    if (config.cli_auth_credentials_store && config.cli_auth_credentials_store !== "file") return false;
+    const store = config.cli_auth_credentials_store;
+    if (store && store !== "file" && store !== "auto" && !(store === "keyring" && fromKeyring)) return false;
     if (authRaw === undefined) return false;
     if (authRaw !== null) {
       const auth: unknown = JSON.parse(authRaw);
       if (!isRecord(auth)) return false;
       // Explicit auth_mode wins. Legacy files infer apikey from a present
       // OPENAI_API_KEY before falling back to tokens.
+      if (auth.auth_mode === "bedrockApiKey" || auth.auth_mode === "bedrockAccessKeys") return true;
       if (auth.auth_mode != null && auth.auth_mode !== "apikey") return false;
+      if (auth.auth_mode == null && !auth.tokens && (auth.bedrock_api_key || auth.bedrock_access_keys
+        || auth.AWS_BEARER_TOKEN_BEDROCK || (auth.AWS_ACCESS_KEY_ID && auth.AWS_SECRET_ACCESS_KEY))) return true;
       if (typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.trim()) return true;
       if (auth.tokens || auth.auth_mode != null) return false;
     }
+    if (store === "auto" || store === "keyring") return false;
     return Boolean(env.OPENAI_API_KEY?.trim() || env.ADE_PRESET_OPENAI_API_KEY?.trim()
       || env.ADE_PRESET_API_KEY?.trim() || isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL));
   } catch {
@@ -143,6 +154,18 @@ export async function unattendedSubscriptionTurnRefusal(
     const config = options?.codexConfigToml !== undefined
       ? options.codexConfigToml
       : await fs.promises.readFile(path.join(home, "config.toml"), "utf8").catch(missingFile);
+    if (config && process.platform !== "darwin") {
+      let store: unknown;
+      try {
+        store = parseProviderConfigToml(config).cli_auth_credentials_store;
+      } catch {
+        return UNATTENDED_CODEX_NOTICE;
+      }
+      if (store === "auto" || store === "keyring") {
+        const saved = await readCodexKeyringAuth(home, { fresh: true });
+        if (saved) return codexAllows(env, saved, config, true) ? null : UNATTENDED_CODEX_NOTICE;
+      }
+    }
     return codexAllows(env, auth, config) ? null : UNATTENDED_CODEX_NOTICE;
   }
   return null;

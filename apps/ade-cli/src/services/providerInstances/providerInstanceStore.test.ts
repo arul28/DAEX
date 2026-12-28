@@ -9,6 +9,7 @@ import {
   type ProviderInstanceStore,
   type ProviderInstanceStoreChange,
 } from "./providerInstanceStore";
+import * as codexRpc from "../../../../desktop/src/main/services/usage/codexAppServerRpc";
 import { removeTestTree } from "../../test/filesystem";
 
 const roots: string[] = [];
@@ -155,8 +156,8 @@ describe("providerInstanceStore", () => {
     );
   });
 
-  it("gives codex accounts the CODEX_HOME login command", () => {
-    const { store } = makeStore();
+  it("logs in and verifies keyring-backed Codex in the same CODEX_HOME", async () => {
+    const { store } = makeStore({ readAccount: undefined });
 
     const created = store.create({ provider: "codex", label: "Personal" });
 
@@ -165,6 +166,22 @@ describe("providerInstanceStore", () => {
       args: ["login"],
       env: { CODEX_HOME: created.instance.configHome },
     });
+    const { id, configHome } = created.instance;
+    fs.mkdirSync(configHome, { recursive: true });
+    fs.writeFileSync(path.join(configHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
+    const account = { email: "work@example.org", accountId: "team", planType: "business" };
+    const rpc = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockResolvedValueOnce(new Map([[2, { result: { account } }]]))
+      .mockRejectedValue(new Error("unavailable"));
+    try {
+      await store.refreshAccounts("codex", id);
+      expect(rpc).toHaveBeenCalledWith(expect.objectContaining({ configHome }));
+      expect(store.get(id)).toMatchObject({ signedIn: true, account: { id: "team", email: account.email, plan: "ChatGPT Business" } });
+      await expect(store.refreshAccounts("codex", id)).rejects.toThrow(/verify/);
+      await store.refreshAccounts("codex");
+      expect(store.get(id)?.account?.id).toBe("team");
+    } finally {
+      rpc.mockRestore();
+    }
   });
 
   it("keeps ids unique when two accounts share a label", () => {
@@ -587,12 +604,20 @@ describe("providerInstanceStore", () => {
   it("gives a shared login to the working default account, else the first working one", async () => {
     const { store } = makeStore({
       readAccount: async (_provider, configHome) => (
-        configHome.includes("provider-homes") ? { email: "shared@example.com" } : {}
+        configHome.includes("provider-homes") ? { email: "shared@example.com", id: path.basename(configHome) } : {}
       ),
     });
     const first = store.create({ provider: "claude", label: "First" });
     const second = store.create({ provider: "claude", label: "Second" });
     await store.refreshAccounts();
+
+    const work = store.create({ provider: "codex", label: "Business" });
+    const personal = store.create({ provider: "codex", label: "Personal" });
+    await store.refreshAccounts("codex");
+    for (const { instance } of [work, personal]) {
+      expect(store.get(instance.id)?.sameLoginAs).toBeUndefined();
+    }
+    expect(store.resolve("codex", "shared@example.com").fellBack).toBe(true);
 
     // With both working, the first in list order owns the shared email.
     expect(store.get(first.instance.id)?.sameLoginAs).toBeUndefined();

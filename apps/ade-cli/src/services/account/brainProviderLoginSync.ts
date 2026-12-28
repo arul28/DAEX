@@ -166,7 +166,7 @@ export async function installBrainProviderLoginSync(args: {
     },
     rotatingVault: () => rotatingVault,
     codexAccounts: {
-      list: () => accountStore().list("codex").filter((instance) => instance.id !== "codex"),
+      list: () => accountStore().conversationHomes("codex").filter((instance) => instance.id !== "codex"),
       changed: () => { void accountStore().refreshAccounts("codex").catch(() => {}); },
     },
     ownLogins: {

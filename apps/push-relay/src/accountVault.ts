@@ -415,6 +415,8 @@ async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecor
     ...(caller.knowsWhere && where ? { where, whereAt: row.where_at ?? row.updated_at } : {}),
   };
   if (row.deleted || (withheld && !caller.knowsWhere)) return { ...item, value: null, deleted: true };
+  // Keep the key visible for deletion without opening retired credentials.
+  if (isRetiredCodexSignIn(item.kind, item.key)) return { ...item, value: null, withheld: true };
   const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
   if (withheld) {
     const account = row.item_kind === "provider_login" ? accountNamed(await openValue(key, row.ciphertext, aad)) : undefined;

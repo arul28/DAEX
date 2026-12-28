@@ -84,7 +84,7 @@ export function codexLoginInKeyring(codexHome: string): boolean {
   if (fs.existsSync(path.join(codexHome, "auth.json"))) return false;
   try {
     const config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
-    return /^\s*cli_auth_credentials_store\s*=\s*"(keyring|auto)"/m.test(config);
+    return /^\s*cli_auth_credentials_store\s*=\s*["'](keyring|auto)["']/m.test(config);
   } catch {
     return false;
   }

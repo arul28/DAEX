@@ -23,7 +23,7 @@ struct BotBrainPage: View {
   }
 
   private var provider: String { model.identity?.modelPreferences?.provider ?? "claude" }
-  private var brainNotice: String? { botBrainNotice(bot.brain) }
+  private var brainNotice: String? { botBrainNotice(bot.brain) ?? botUnattendedSubscriptionNotice(modelId: modelId) }
 
   var body: some View {
     ADESettingsPage(title: BotSettingsRoute.brain.title, subtitle: BotSettingsRoute.brain.subtitle, backdrop: .subtle) {

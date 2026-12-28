@@ -2405,7 +2405,8 @@ import type { TurnUsageLedger } from "../usage/turnUsageLedger";
 import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
-import { createChatSpendCapGate, type ChatSpendCapCheck } from "./chatSpendCapGate";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { createChatSpendCapGate, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
 import { usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
@@ -3732,6 +3733,7 @@ type PersistedChatState = {
   botAskInFlight?: BotAskInFlight | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -16875,7 +16877,7 @@ export function createAgentChatService(args: {
       if (found.fellBack) return { email: null, accountId: null };
       return {
         email: found.instance.account?.email?.trim() || null,
-        accountId: found.instance.account?.id?.trim() || null,
+        accountId: provider === "codex" ? found.instance.account?.id?.trim() || null : null,
       };
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
@@ -16916,6 +16918,7 @@ export function createAgentChatService(args: {
   const movedAccountInstance = (provider: string, email?: string | null, accountId?: string | null) => {
     if (!email && !accountId) return null;
     const local = localProviderAccountByEmail(provider, email, accountId);
+    if (!local && provider === "claude") throw new AdeExpectedError("Sign in to the original Claude account on the destination computer before moving this chat.", "user");
     if (!local && provider === "codex") {
       throw new AdeExpectedError("Could not match the original Codex workspace. Sign in to that account on the destination computer before moving this chat.", "user");
     }
@@ -29354,6 +29357,7 @@ export function createAgentChatService(args: {
       ...(managed.session.surface === "personal" && managed.session.personalProfile
         ? { personalProfile: managed.session.personalProfile }
         : {}),
+      ...(managed.session.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
       ...(managed.session.automationId ? { automationId: managed.session.automationId } : {}),
       ...(managed.session.automationRunId ? { automationRunId: managed.session.automationRunId } : {}),
       ...(managed.session.capabilityMode ? { capabilityMode: managed.session.capabilityMode } : {}),
@@ -30288,6 +30292,7 @@ export function createAgentChatService(args: {
         ...(surface === "personal" && normalizePersonalProfile(record.personalProfile)
           ? { personalProfile: normalizePersonalProfile(record.personalProfile)! }
           : {}),
+        ...(record.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
         ...(typeof record.automationId === "string" && record.automationId.trim().length
           ? { automationId: record.automationId.trim() }
           : {}),
@@ -33164,6 +33169,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     resume: AgentChatUsageLimitResume | null,
   ): void => {
+    if (resume?.provider === "codex" && resume.alternateAccount) resume = parseUsageLimitResume(resume);
     const previous = managed.usageLimitResume;
     const nextMirror = usageLimitParkedUntilMirror(resume);
     const previousMirror = managed.usageLimitParkedUntil ?? null;
@@ -33666,6 +33672,7 @@ export function createAgentChatService(args: {
    * that registers itself before its first await (a background turn the
    * shutdown must find) stays synchronous for every other chat.
    */
+  const removedCodexAccountMessage = "This Codex account was removed. Choose an account for this chat before continuing.";
   const removedAccountMoveDue = (managed: ManagedChatSession): boolean => {
     const provider = managed.session.provider;
     const requestedId = managed.session.instanceId?.trim();
@@ -33706,7 +33713,7 @@ export function createAgentChatService(args: {
       || pendingUsageLimitMoves.has(sessionId)
       || usageLimitHandoffInFlight.has(sessionId)
     ) return null;
-    if (provider === "codex") return "This Codex account was removed. Choose an account for this chat before continuing.";
+    if (provider === "codex") return removedCodexAccountMessage;
     const removedEmail = removed?.label?.includes("@") ? removed.label.trim().toLowerCase() : null;
     const sameEmailTarget = removedEmail
       ? instances.find((instance) => (
@@ -34380,7 +34387,7 @@ export function createAgentChatService(args: {
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) {
       return { ok: false, reason: "failed", message: "This chat runs on a saved key or custom provider, not an account." };
     }
-    if (resolveSessionInstance(managed)?.id === targetId) {
+    if (managed.session.instanceId === targetId) {
       return { ok: true, instanceId: targetId };
     }
     let target: ProviderInstance | null = null;
@@ -34391,6 +34398,12 @@ export function createAgentChatService(args: {
     }
     if (target && !target.signedIn) {
       return { ok: false, reason: "signed_out", message: "That account is signed out." };
+    }
+    if (target && target.provider === managed.session.provider && resolveSessionInstance(managed)?.id === targetId) {
+      managed.session.instanceId = targetId;
+      persistChatState(managed);
+      emitTransientChatEnvelope(normalizedSessionId, { type: "session_meta_updated", instanceId: targetId });
+      return { ok: true, instanceId: targetId };
     }
     const switching = (async (): Promise<AgentChatSwitchAccountResult> => {
       const moved = await moveChatToAccount(managed, targetId);
@@ -35322,8 +35335,11 @@ export function createAgentChatService(args: {
     }
   };
 
+  const lookupChatAncestor = (id: string) => managedSessions.get(id)?.session ?? readPersistedStateReadOnly(id);
+
   /** The spend cap's check before a turn starts (`chatSpendCapGate.ts`). */
   const spendCap = createChatSpendCapGate<ManagedChatSession>({
+    lookupParent: lookupChatAncestor,
     check: spendCapGate,
     logger,
     resolveLaunchPlan: (managed) => resolveSessionLaunchPlan(managed),
@@ -42534,6 +42550,9 @@ export function createAgentChatService(args: {
         ...(persisted?.permissionMode ? { permissionMode: persisted.permissionMode } : {}),
         ...(persisted?.identityKey ? { identityKey: persisted.identityKey } : {}),
         ...(persisted?.identityKey && persisted.botId ? { botId: persisted.botId } : {}),
+        ...(persisted?.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
+        automationId: persisted?.automationId ?? null,
+        automationRunId: persisted?.automationRunId ?? null,
         ...(persisted?.surface ? { surface: persisted.surface } : {}),
         ...(persisted?.surface === "personal" && persisted.personalProfile
           ? { personalProfile: persisted.personalProfile }
@@ -62871,46 +62890,15 @@ export function createAgentChatService(args: {
     return Boolean(pendingRelease) || result.unloaded;
   };
 
-  /**
-   * A Codex chat whose account was removed resumes on the default
-   * (`resolveSessionInstance` falls back), and the default's home can hold a
-   * stale copy of its rollout or none. Removing an account deletes no folder,
-   * so the newest copy in any home goes into the home this runtime reads
-   * first. Only on that fallback: a chat on a listed account pays one
-   * registry read. A v7 id is found in its day folder; only an older id walks
-   * each home's history (`moveNewestProviderThread`). The send path's
-   * `moveChatOffRemovedAccount` normally got there first; this covers a launch
-   * that came another way.
-   */
-  const ensureCodexThreadInFallbackHome = async (managed: ManagedChatSession, threadId: string): Promise<void> => {
-    if (managed.session.provider !== "codex") return;
+  /** Restart and explicit resume must wait for the same account choice as a send. */
+  const requireCodexResumeAccount = (managed: ManagedChatSession): void => {
+    if (managed.session.provider !== "codex" || managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return;
     const requested = managed.session.instanceId?.trim();
-    if (!requested || !threadId.trim()) return;
-    if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return;
-    let targetHome: string;
-    let homes: ProviderConversationHome[];
-    try {
-      const resolved = getMachineProviderInstanceStore().resolve("codex", requested);
-      if (!resolved.fellBack) return;
-      targetHome = resolved.instance.configHome;
-      homes = providerConversationHomes("codex").filter((home) => !pathsEqual(home.configHome, targetHome));
-    } catch {
-      return;
+    if (!requested) return;
+    const resolved = getMachineProviderInstanceStore().resolve("codex", requested);
+    if (resolved.fellBack || resolved.instance.ownLoginRemoved) {
+      throw Object.assign(new AdeExpectedError(removedCodexAccountMessage, "user"), { code: REMOVED_ACCOUNT_COPY_FAILED });
     }
-    if (!homes.length) return;
-    const moved = await moveNewestProviderThread({ provider: "codex", threadId, homes, toConfigHome: targetHome });
-    if (moved.ok ? !moved.source : moved.reason === "thread_not_found") return;
-    logger[moved.ok ? "info" : "warn"]("agent_chat.codex_thread_pulled_into_fallback_account", {
-      sessionId: managed.session.id,
-      threadId,
-      fromRequestedInstanceId: requested,
-      ...(moved.ok && moved.source ? { fromInstanceId: moved.source.id, fromRemovedAccount: moved.source.removed } : {}),
-      ok: moved.ok,
-      ...(moved.ok ? {} : { error: moved.message }),
-    });
-    // Only reached on a removed account: the default's home may hold an older
-    // rollout, so a failed copy stops the resume instead of reading it.
-    if (!moved.ok) throw removedAccountResumeRefusal("Codex", moved.message);
   };
 
   /**
@@ -62924,7 +62912,7 @@ export function createAgentChatService(args: {
     options?: CodexRequestOptions,
     stopSignal?: AbortSignal,
   ): Promise<T> => {
-    await ensureCodexThreadInFallbackHome(managed, params.threadId);
+    requireCodexResumeAccount(managed);
     try {
       return await resumeCodexThread<T>(runtime, params, options, stopSignal);
     } catch (error) {
@@ -72435,6 +72423,7 @@ export function createAgentChatService(args: {
   })();
 
   type AgentChatCreateInternalArgs = AgentChatCreateArgs & {
+    inheritedUnattended?: true;
     deferProviderWarmup?: boolean;
     idempotencyKey?: string;
     /**
@@ -72654,6 +72643,7 @@ export function createAgentChatService(args: {
     personalProfile: requestedPersonalProfile,
     automationId,
     automationRunId,
+    inheritedUnattended,
     requestedCwd,
     attachmentRoots: requestedAttachmentRoots,
     runtimeMode,
@@ -73560,6 +73550,10 @@ export function createAgentChatService(args: {
         ...(surface === "personal" && normalizePersonalProfile(requestedPersonalProfile)
           ? { personalProfile: normalizePersonalProfile(requestedPersonalProfile)! }
           : {}),
+        ...(inheritedUnattended || isUnattendedSession({
+          orchestrationParentSessionId: requestedOrchestrationParentSessionId,
+          launchedBySessionId: requestedLaunchedBySessionId ?? undefined,
+        }, lookupChatAncestor) ? { inheritedUnattended: true as const } : {}),
         automationId: automationId?.trim() ? automationId.trim() : null,
         automationRunId: automationRunId?.trim() ? automationRunId.trim() : null,
         capabilityMode,
@@ -74292,6 +74286,10 @@ export function createAgentChatService(args: {
       ...(args.codexSandbox ? { codexSandbox: args.codexSandbox } : {}),
       ...(args.codexConfigSource ? { codexConfigSource: args.codexConfigSource } : {}),
       surface: "work",
+      automationId: args.automationId,
+      automationRunId: args.automationRunId,
+      ...(isUnattendedSession({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId }, lookupChatAncestor)
+        ? { inheritedUnattended: true as const } : {}),
     });
     const createdManaged = ensureManagedSession(created.id);
     const goal = row.goal?.trim() || null;
@@ -74691,6 +74689,9 @@ export function createAgentChatService(args: {
         ? args.cursorConfigValues ?? null
         : managed.session.cursorConfigValues,
       surface: managed.session.surface,
+      automationId: args.automationId ?? managed.session.automationId,
+      automationRunId: args.automationRunId ?? managed.session.automationRunId,
+      ...(isUnattendedSession(managed.session, lookupChatAncestor) ? { inheritedUnattended: true as const } : {}),
     });
 
     const createdManaged = ensureManagedSession(created.id);
@@ -76044,8 +76045,12 @@ export function createAgentChatService(args: {
       ? args.cursorModeId
       : managed.session.cursorModeId;
     // The chat's own sign-in route travels when the moved chat can keep it.
+    const routeSource = managed.session.provider === "codex" && !managed.session.instanceId?.trim()
+      && !managed.session.presetId && !managed.session.credentialId
+      ? { ...managed.session, instanceId: resolveSessionInstance(managed)?.id }
+      : managed.session;
     const route = crossMachineRouteFor({
-      source: managed.session,
+      source: routeSource,
       accountIdentity: providerAccountIdentity,
       targetProvider,
       targetModelId: targetDescriptor.id,
@@ -76427,7 +76432,14 @@ export function createAgentChatService(args: {
     const current = stopped.row;
     const metadata = current.resumeMetadata ?? null;
     const conversationId = metadata?.provider === provider ? metadata.targetId?.trim() || null : null;
-    const instanceId = metadata?.instanceId?.trim() || metadata?.launch?.instanceId?.trim() || null;
+    let instanceId = metadata?.instanceId?.trim() || metadata?.launch?.instanceId?.trim() || null;
+    if (!instanceId && provider === "codex") {
+      // An older CLI can predate an account promotion. Prefer the home with its rollout.
+      const holder = conversationId
+        ? findInstanceHoldingThread(provider, conversationId, getMachineProviderInstanceStore().list(provider))
+        : null;
+      instanceId = holder?.id ?? currentDefaultInstanceId(provider) ?? null;
+    }
     const configHome = cliMoveConfigHome(provider, instanceId);
     let freshReason: string | null = args.mode === "brief"
       ? `A brief move: the ${cliName} CLI starts fresh there with a brief of this conversation.`
@@ -105182,6 +105194,16 @@ export function createAgentChatService(args: {
     getAccountUsage,
     detectAuth,
     providerSetUpHere: async (provider) => (await readProviderModelsHere(provider)).length > 0,
+    async unattendedTargetRefusal(managed, target) {
+      const { provider, presetId, credentialId } = target;
+      if (!isProviderInstanceProvider(provider) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
+      const plan = presetId || credentialId ? resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false }) : null;
+      if (plan?.status === "unsupported") return plan.unsupported;
+      const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;
+      return unattendedSubscriptionTurnRefusal(provider, {
+        ...process.env, ...providerInstanceEnvPatch(instance), ...plan?.env,
+      }, managed.laneWorktreePath, { codexConfigToml: plan?.codexConfigToml });
+    },
     launchRouteUsableHere: (provider, route) => {
       const presetId = route.presetId?.trim();
       if (presetId) return Boolean(readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.model);

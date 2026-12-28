@@ -3533,6 +3533,17 @@ func botProviderAllowed(_ provider: String) -> Bool {
   providerSupportsLiveRedirect(providerFamilyKey(provider))
 }
 
+func botUnattendedSubscriptionNotice(modelId: String?) -> String? {
+  guard let id = nonEmptyTrimmed(modelId) else { return nil }
+  switch providerFamilyKey(workComposerRuntimeProvider(forModelId: id, currentProvider: "")) {
+  case "claude":
+    return "Always-on Scouts can’t use a Claude subscription. Use an Anthropic API key, Bedrock, Vertex AI, a custom endpoint or another provider."
+  case "codex":
+    return "Always-on Scouts can’t use a ChatGPT or Codex subscription. Use an OpenAI API key, a custom endpoint or another provider."
+  default: return nil
+  }
+}
+
 /// Why a scout can't run on this model, as one plain sentence, or nil when it
 /// can (desktop `botBrainRefusal`). An id this build can't place is nil: the
 /// home checks it against its own list.

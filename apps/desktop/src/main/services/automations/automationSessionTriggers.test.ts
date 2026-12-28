@@ -586,6 +586,8 @@ describe("handoff action", () => {
       expect(agentChatService.handoffSession).toHaveBeenCalledTimes(1);
     });
     expect(agentChatService.handoffSession).toHaveBeenCalledWith({
+      automationId: "handoff-on-limit",
+      automationRunId: expect.any(String),
       sourceSessionId: "chat-123",
       targetModelId: "xai/grok-4-6",
       mode: "brief",

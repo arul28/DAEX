@@ -4109,6 +4109,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
+  /** A child or handoff of an unattended session, even after the parent is gone. */
+  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -5798,6 +5800,8 @@ export function providerSupportsCrossMachineHandoffFork(provider: string | null 
 }
 
 export type AgentChatHandoffArgs = {
+  automationId?: string;
+  automationRunId?: string;
   sourceSessionId: string;
   targetModelId: ModelId;
   mode?: "brief" | "fork";

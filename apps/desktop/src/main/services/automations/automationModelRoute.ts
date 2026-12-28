@@ -1,3 +1,4 @@
+import { isRecord } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { getModelById, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
@@ -46,4 +47,26 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
     ? base
     : { ...createCredentialModelDescriptorBase(model, plan.provider), id: model };
   return { selection, descriptor, env: plan.env, codexConfigToml: plan.codexConfigToml };
+}
+
+/** Locate the actual create payload, including positional actions and nested Cloud launches. */
+export function automationChatAction(domain: string, action: string, args: unknown) {
+  const input = Array.isArray(args) ? args[0] : args;
+  if (!isRecord(input)) return null;
+  const name = domain + "." + action;
+  const launch = name === "cloud.lane_launch" ? input.launch : input;
+  const handoff = name === "chat.handoffSession";
+  const create = handoff || name === "chat.createSession" ? input
+    : name === "chat.createSessionAndSend" ? input.create
+    : (name === "chat.startLaunch" || name === "cloud.lane_launch") && isRecord(launch) && isRecord(launch.chat)
+      ? launch.chat.create : null;
+  if (!isRecord(create)) return null;
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const modelId = handoff ? text(create.targetModelId) : text(create.modelId) || text(create.model);
+  const config: ModelConfig = {
+    modelId,
+    ...(!handoff && text(create.credentialId) ? { credentialId: text(create.credentialId) } : {}),
+    ...(!handoff && text(create.presetId) ? { presetId: text(create.presetId) } : {}),
+  };
+  return { create, config, provider: handoff ? "" : text(create.provider), laneId: text(handoff ? create.targetLaneId : create.laneId) };
 }

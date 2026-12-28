@@ -115,7 +115,7 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
-import { resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
+import { automationChatAction, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
@@ -993,6 +993,12 @@ export function scopeAutomationAdeActionArgs(
   personSaved = true,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  const chat = automationChatAction(domain, action ?? "", resolvedArgs);
+  if (chat) {
+    delete chat.create.lead;
+    chat.create.automationId = ruleId;
+    delete chat.create.automationRunId;
+  }
   if (domain === "chat" || domain === "cloud") {
     // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
     for (const candidate of candidates) {
@@ -4156,6 +4162,13 @@ export function createAutomationService({
     try {
       const personSaved = findRule(ruleId)?.savedBy !== "agent";
       scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
+      const chat = automationChatAction(domain, actionName, resolvedArgs);
+      if (chat) {
+        chat.create.automationRunId = runId;
+        const route = resolveAutomationModelRoute(chat.config);
+        const descriptor = route?.descriptor ?? getModelById(chat.config.modelId);
+        await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null);
+      }
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
         const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
@@ -4412,6 +4425,8 @@ export function createAutomationService({
       }
       try {
         const result = await agentChatServiceRef.handoffSession({
+          automationId: rule.id,
+          automationRunId: runId,
           sourceSessionId,
           targetModelId: targetModelId as ModelId,
           mode,

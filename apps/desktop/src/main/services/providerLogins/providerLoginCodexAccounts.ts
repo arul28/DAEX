@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loginContentHash } from "./providerLoginPayload";
+import { readSavedLoginState, type ProviderLoginStateFile } from "./providerLoginState";
 import type { SyncShared } from "./providerLoginSyncShared";
 
 /**
@@ -8,11 +9,23 @@ import type { SyncShared } from "./providerLoginSyncShared";
  * applied.json list. Only remove a copy whose bytes still match that mark.
  * Paths come from the local registry. Leave account cards and history alone.
  */
-export function retireCodexCopies(s: SyncShared, accountUserId: string): void {
-  const state = s.loadState(accountUserId);
-  if (!state.codexAccounts || !s.deps.codexAccounts) return;
-  let changed = false;
-  for (const { id, configHome } of s.deps.codexAccounts.list()) {
+export function retireCodexCopies(s: SyncShared): void {
+  // On account switch the new user's id no longer names the marks on disk.
+  const state = s.stateCache ?? readSavedLoginState(s.deps.adeDir);
+  if (!state?.codexAccounts || !s.deps.codexAccounts) return;
+  const removed = retireMarkedCodexCopies(state, s.deps.codexAccounts.list(), s.deps.logger);
+  s.saveState(state);
+  if (removed) s.deps.codexAccounts.changed?.();
+}
+
+export function retireMarkedCodexCopies(
+  state: ProviderLoginStateFile,
+  homes: Array<{ id: string; configHome: string }>,
+  logger?: { warn?: (event: string, meta: Record<string, unknown>) => void },
+): boolean {
+  if (!state.codexAccounts) return false;
+  let removed = false;
+  for (const { id, configHome } of homes) {
     const mark = state.codexAccounts[id];
     if (!mark) continue;
     if (mark.copy && mark.localContent && id !== "codex") {
@@ -22,12 +35,12 @@ export function retireCodexCopies(s: SyncShared, accountUserId: string): void {
         const hash = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data }] });
         if (hash === mark.localContent) {
           fs.unlinkSync(file);
-          changed = true;
+          removed = true;
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== "ENOENT") {
-          s.deps.logger.warn("provider_login.remove_failed", { provider: "codex", code });
+          logger?.warn?.("provider_login.remove_failed", { provider: "codex", code });
           continue;
         }
       }
@@ -35,6 +48,5 @@ export function retireCodexCopies(s: SyncShared, accountUserId: string): void {
     delete state.codexAccounts[id];
   }
   if (!Object.keys(state.codexAccounts).length) delete state.codexAccounts;
-  s.saveState(state);
-  if (changed) s.deps.codexAccounts.changed?.();
+  return removed;
 }

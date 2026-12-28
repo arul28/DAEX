@@ -5,13 +5,12 @@
  *
  * A quota card that says "Claude · 78% of the weekly window" is ambiguous the
  * moment a machine has ever been signed into two accounts: the number is real,
- * but the reader cannot tell whose limit it is. The email is the only identity
- * both providers expose locally, so the poller stamps it onto the per-provider
- * status and every client (desktop, iOS, web) renders the same line.
+ * but the reader cannot tell whose limit it is. Codex can also have several
+ * workspaces under one email, so keep its workspace id when available.
  *
- * Codex quota readings use the native account/read identity. The connection
- * status and account registry still use the display claims from the local
- * ID token. No caller receives credential material from the profile readers.
+ * Codex quota readings and keyring-backed identities use native account/read.
+ * File-backed profiles use the local ID token's display claims. No caller
+ * receives credential material from the profile readers.
  *
  * Windows/Linux parity: every path comes from `os.homedir()` (or the provider's
  * own env override) and no branch depends on the macOS Keychain. Claude's
@@ -19,6 +18,9 @@
  * platform-specific to fall back from. Unknown stays `undefined` rather than
  * being guessed.
  */
+import { codexLoginInKeyring } from "../ai/codexKeyringAuth";
+import { NOOP_LOGGER } from "../logging/machineLogger";
+import { runCodexAppServerJsonRpc } from "./codexAppServerRpc";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -191,6 +193,11 @@ export function codexAuthPath(home: string = os.homedir(), configHome?: string):
   return path.join(codexHome, "auth.json");
 }
 
+export function codexWorkspaceId(account: Record<string, unknown> | null): string | undefined {
+  const id = account?.accountId ?? account?.account_id ?? account?.chatgptAccountId ?? account?.chatgpt_account_id ?? account?.id;
+  return typeof id === "string" ? id.trim() || undefined : undefined;
+}
+
 /**
  * `~/.codex/auth.json` → `tokens.id_token` → `email` and the OpenAI auth claim's
  * `chatgpt_plan_type`. Honours `CODEX_HOME`, or an explicit instance home.
@@ -199,8 +206,24 @@ export async function readCodexAccount(
   home: string = os.homedir(),
   configHome?: string,
 ): Promise<ProviderAccountIdentity> {
-  const parsed = await readJsonFile(codexAuthPath(home, configHome));
-  if (!parsed) return {};
+  const file = codexAuthPath(home, configHome);
+  const parsed = await readJsonFile(file);
+  if (!parsed) {
+    const directory = path.dirname(file);
+    if (!codexLoginInKeyring(directory)) return {};
+    // Ask Codex itself, including on macOS where opening its Keychain item would prompt.
+    const replies = await runCodexAppServerJsonRpc({
+      logger: NOOP_LOGGER, configHome: directory,
+      requests: [{ id: 2, method: "account/read", params: { refreshToken: false } }],
+    });
+    const account = replies.get(2)?.result?.account;
+    if (account === null) return {};
+    if (!isRecord(account)) throw new ProviderAccountUnreadableError(file);
+    const email = normalizeEmail(account.email);
+    const plan = formatCodexPlan(account.planType);
+    const id = codexWorkspaceId(account);
+    return { ...(email ? { email } : {}), ...(plan ? { plan } : {}), ...(id ? { id } : {}) };
+  }
   const tokens = isRecord(parsed.tokens) ? parsed.tokens : parsed;
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : undefined;
   const claims = decodeJwtClaims(idToken);
@@ -323,9 +346,11 @@ export async function resolveProviderAccounts(
       sources: claudeAccountCandidatePaths(),
     },
   ];
-  // Connection status still uses the on-disk identity. Quota polling gets
-  // this identity directly from Codex, including for keyring-backed logins.
-  if (includeCodex) readers.push({ provider: "codex", read: readCodexAccount, sources: [codexAuthPath()] });
+  // Switching credential stores changes the identity source even if auth.json is absent.
+  if (includeCodex) {
+    const file = codexAuthPath();
+    readers.push({ provider: "codex", read: readCodexAccount, sources: [file, path.join(path.dirname(file), "config.toml")] });
+  }
   // Total by construction: this is the ONE guard for account identity. Callers
   // (the usage poller, `buildProviderConnections`) used to wrap it in a catch
   // each, which is two guards for a call that already swallows every IO and
@@ -340,12 +365,12 @@ export async function resolveProviderAccounts(
       const cached = cache.get(provider);
       if (isCacheFresh(cached, nowMs, sourceFingerprints)) {
         const identity = cached.identity;
-        if (identity.email || identity.plan) identities[provider] = identity;
+        if (identity.email || identity.plan || identity.id) identities[provider] = identity;
         return;
       }
       const identity = await read();
       cache.set(provider, { at: nowMs, identity, sourceFingerprints });
-      if (identity.email || identity.plan) identities[provider] = identity;
+      if (identity.email || identity.plan || identity.id) identities[provider] = identity;
     } catch {
       // Identity is a display string. A provider whose config exists but cannot
       // be read must not blank a line that was correct a second ago, so the
@@ -358,7 +383,7 @@ export async function resolveProviderAccounts(
       // so a sign-out that is followed by an unreadable pass carries nothing.
       unreadable[provider] = true;
       const carried = cache.get(provider)?.identity;
-      if (carried && (carried.email || carried.plan)) identities[provider] = carried;
+      if (carried && (carried.email || carried.plan || carried.id)) identities[provider] = carried;
     }
   }));
   return { identities, unreadable };

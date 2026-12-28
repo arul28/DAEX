@@ -42,7 +42,7 @@ import { getModelById, resolveProviderGroupForModel } from "../../../shared/mode
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
-import { resolveAutomationModelRoute } from "./automationModelRoute";
+import { automationChatAction, resolveAutomationModelRoute } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -1153,8 +1153,8 @@ function normalizeDraft(args: {
   // Reject before saving, including agent steps that inherit the rule's model.
   // A bound session keeps its own login. The executing computer checks again
   // at turn start because its credentials can differ or change after save.
-  const checkModel = (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null) => {
-    if (!config?.modelId) return;
+  const checkModel = (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null, provider?: string) => {
+    if (!config || (!config.modelId && !provider)) return;
     try {
       const route = resolveAutomationModelRoute(config);
       const targetProvider = route
@@ -1163,7 +1163,7 @@ function normalizeDraft(args: {
           ? "claude"
           : usesCodex(config.modelId)
             ? "codex"
-            : null;
+            : provider;
       if (targetProvider !== "claude" && targetProvider !== "codex") return;
       const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
       const message = unattendedSubscriptionRefusal(
@@ -1183,6 +1183,10 @@ function normalizeDraft(args: {
     normalizedActions.forEach((action, index) => {
       if (action.type === "agent-session") {
         checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
+      } else if (action.type === "ade-action" && action.adeAction) {
+        const { domain, action: name, args: payload } = action.adeAction;
+        const chat = automationChatAction(domain, name, payload);
+        if (chat) checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider);
       } else if (action.type === "handoff" && action.targetModelId && (action.handoffMode !== "fork" || action.promptTemplate)) {
         checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
       }
