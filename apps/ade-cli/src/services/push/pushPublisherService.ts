@@ -2780,6 +2780,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   };
 
   const onPtyExit = (scopeKey: string, event: PtyExitEvent & { laneId: string }): void => {
+    if (event.relaunching === true) return;
     // A user-chosen stop is neither a successful completion nor a failure.
     // The Live Activity wire format has no stopped phase, so retire the row
     // instead of lying with either terminal state.

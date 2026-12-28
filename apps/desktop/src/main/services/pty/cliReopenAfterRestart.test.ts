@@ -16,11 +16,12 @@ import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createSessionService } from "../sessions/sessionService";
 import { cliHookConversationSummary } from "./cliTurnSignals";
 import { readCliLaunchSignIn } from "./cliSignInGate";
-import { createPtyService } from "./ptyService";
+import { createPtyService, kimiWorkDirKey } from "./ptyService";
 
 // The CLIs' own copies and logins are this machine's; the launch line is not.
 vi.mock("./pinnedProviderCli", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./pinnedProviderCli")>()),
+  requirePinnedProviderCli: async (provider: string) => ({ provider, command: path.resolve(`/ade-test/${provider}`), leadingArgs: [], env: {} }),
   pinnedProviderCliState: (provider: string) => ({
     kind: "ready",
     cli: { provider, command: path.resolve(`/ade-test/${provider}`), leadingArgs: [], env: {} },
@@ -191,11 +192,13 @@ afterEach(() => {
 // Losing this loses the person's conversation: after `/clear` (Codex: `/new`)
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
-describe("a Claude or Codex terminal after /clear", () => {
-  async function terminal(provider: "claude" | "codex", pid?: number) {
+describe("tracked CLI conversations", () => {
+  async function terminal(provider: "claude" | "codex" | "qwen" | "kimi", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
+    vi.stubEnv("KIMI_CODE_HOME", path.join(root, "kimi"));
+    vi.stubEnv("QWEN_RUNTIME_DIR", path.join(root, "qwen"));
     const db = await openFreshKvDb(path.join(root, "ade.db"), quietLogger as never);
     conversationCleanups.push(() => db.close());
     const now = new Date().toISOString();
@@ -219,7 +222,8 @@ describe("a Claude or Codex terminal after /clear", () => {
       return {
         pid, cols: 80, rows: 24, process: provider, handleFlowControl: false,
         onData: on("data"), onExit: on("exit"),
-        write() {}, resize() {}, clear() {}, pause() {}, resume() {},
+        output: (data: string) => events.emit("data", data),
+        write: vi.fn((_data: string) => {}), resize() {}, clear() {}, pause() {}, resume() {},
         kill: () => { events.emit("exit", { exitCode: 0 }); },
       };
     });
@@ -236,18 +240,20 @@ describe("a Claude or Codex terminal after /clear", () => {
       getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/ade-test/ade") }),
       loadPty: () => ({ spawn }) as never,
     });
-    return { root, sessionService, makeService, spawn, broadcastExit };
+    const latestPty = (): ReturnType<typeof spawn> => spawn.mock.results.at(-1)!.value;
+    return { root, sessionService, makeService, spawn, broadcastExit, latestPty };
   }
 
-  it("restores sign-in attention and the held opening prompt without a Codex thread id", async () => {
-    const { root, sessionService, makeService } = await terminal("codex");
+  it.each(["codex", "qwen", "kimi"] as const)("restores a held %s launch and its first prompt", async (provider) => {
+    const { root, sessionService, makeService, latestPty } = await terminal(provider);
     const service = makeService();
     vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out").mockResolvedValueOnce("signed-out");
     const { sessionId } = await service.create({
-      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "codex",
-      runtimeCliLaunch: { provider: "codex", permissionMode: "default", initialPrompt: "Review the diff" },
+      laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: provider,
+      runtimeCliLaunch: { provider, permissionMode: "default", initialPrompt: "Review the diff" },
     });
     expect(sessionService.get(sessionId)).toMatchObject({ attentionSource: "sign_in" });
+    const target = sessionService.get(sessionId)?.resumeMetadata?.targetId;
     service.disposeAll({ reopenAfterRestart: true });
     const [plan] = takeCliSessionsToReopen(root, DAY_MS);
     expect(plan).toEqual({ sessionId, midTurn: false, signInHold: { prompt: "Review the diff" } });
@@ -256,11 +262,80 @@ describe("a Claude or Codex terminal after /clear", () => {
     try {
       await next.resumeSession({ sessionId }, { reopenAfterRestart: true, signInHold: plan!.signInHold });
       expect(next.getSignInNeed(sessionId)).toMatchObject({ holdsFirstMessage: true });
+      expect(sessionService.get(sessionId)?.attentionSource).toBe("sign_in");
+      const shell = latestPty();
+      expect(shell.write).not.toHaveBeenCalled();
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(12 * 60_000);
+      const launched = Date.now();
       expect((await next.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(true);
       expect(sessionService.get(sessionId)?.attentionRequestedAt).toBeNull();
       expect((await next.releaseSignInHold({ sessionId, action: "signed-in" })).released).toBe(false);
+      if (provider === "qwen") {
+        expect(target).toBeTruthy();
+        const line = shell.write.mock.calls[0]![0];
+        expect(line).toContain("--session-id");
+        expect(line).toContain(target);
+        expect(line).not.toContain("--resume");
+        shell.output("Type your message or @path/to/file");
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(shell.write.mock.calls.filter(([data]) => data.includes("Review the diff"))).toHaveLength(1);
+      } else if (provider === "kimi") {
+        const id = "session_11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        const dir = path.join(root, "kimi", "sessions", kimiWorkDirKey(root), id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ workDir: root, createdAt: launched }));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(sessionService.get(sessionId)?.resumeMetadata?.targetId).toBe(id);
+        expect(Date.parse(sessionService.get(sessionId)!.startedAt)).toBe(launched);
+      }
     } finally {
+      vi.useRealTimers();
       next.disposeAll();
+    }
+  });
+
+  it.each(["launch", "refusal"])("leaves the Cloud queue as sole retry owner after a %s hold", async (mode) => {
+    const { root, makeService, latestPty } = await terminal("claude");
+    const service = makeService();
+    try {
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "CLI", cols: 80, rows: 24, toolType: "claude",
+        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
+      });
+      if (mode === "launch") {
+        service.dispose({ sessionId, ptyId });
+        vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+      }
+      const receipt = vi.fn();
+      const send = service.sendToSession({ sessionId, text: "Deploy once" }, undefined, undefined, receipt);
+      expect((await send).outcome).toBe("held_for_sign_in");
+      if (mode === "refusal") {
+        vi.useFakeTimers();
+        latestPty().output("API Error: 401 · Please run /login\n");
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      expect(service.getSignInNeed(sessionId)?.holdsFirstMessage).toBe(true);
+      service.disposeAll({ reopenAfterRestart: true });
+      await expect(receipt.mock.calls[0]![0]).resolves.toBe(false);
+      const [plan] = takeCliSessionsToReopen(root, DAY_MS);
+      expect(plan).toEqual({ sessionId, midTurn: false, signInHold: {} });
+      vi.useRealTimers();
+      const next = makeService();
+      try {
+        vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
+        await next.resumeSession({ sessionId }, { reopenAfterRestart: true, signInHold: plan!.signInHold });
+        expect(next.getSignInNeed(sessionId)?.holdsFirstMessage).toBe(false);
+        await next.releaseSignInHold({ sessionId, action: "signed-in" });
+        await next.sendToSession({ sessionId, text: "Deploy once" });
+        const writes = latestPty().write.mock.calls;
+        expect(writes.filter(([data]) => data.includes("Deploy once"))).toHaveLength(1);
+      } finally {
+        next.disposeAll();
+      }
+    } finally {
+      vi.useRealTimers();
+      service.disposeAll();
     }
   });
 
@@ -359,8 +434,16 @@ describe("a Claude or Codex terminal after /clear", () => {
     hook(stranger, start + 3_000, provider === "claude" ? { background: true } : { side: true });
     expect(sessionService.get(sessionId)?.resumeMetadata?.targetId).toBe(second);
 
+    if (provider === "claude") {
+      sessionService.requestAttention(sessionId, "pending", "sign_in");
+      expect(sessionService.reconcileStaleRunningSessions({ liveOwnerPids: new Set(), freshActivityGraceMs: 0 })).toBe(1);
+      expect(sessionService.get(sessionId)).toMatchObject({ attentionSource: null, attentionMessage: null, attentionRequestedAt: null });
+    }
     service.dispose({ ptyId, sessionId });
+    // A row already detached by an older host may still carry the obsolete hold.
+    sessionService.requestAttention(sessionId, "pending", "sign_in");
     await service.resumeSession({ sessionId });
+    expect(sessionService.get(sessionId)?.attentionSource).toBeNull();
     const reopened = JSON.stringify(spawn.mock.calls.at(-1)?.slice(0, 2));
     expect(spawn).toHaveBeenCalledTimes(2);
     expect(reopened).toContain(second);
