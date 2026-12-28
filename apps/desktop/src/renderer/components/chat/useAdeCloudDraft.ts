@@ -487,7 +487,7 @@ function useAntigravityCarried(
   // going reads nothing more. Both keys name the account: another account reads again.
   const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : wanted ? "antigravity" : codexKeyWanted ? "codex-key" : null;
   const readKey = base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
-  const read = useCallback((key: string, isCancelled: () => boolean) => {
+  const read = useCallback((key: string) => {
     const seq = ++readSeqRef.current;
     const stamp = accountReadStamp();
     // ADE Web reads the account's sign-ins (`GET /cloud/sign-ins`), whose
@@ -514,7 +514,7 @@ function useAntigravityCarried(
         : Promise.resolve({ carried: null, nothingSignedIn: null, codexSavedKey: null });
     void reply.then(
       (value) => {
-        if (!isCancelled() && seq === readSeqRef.current && isAccountReadCurrent(stamp)) {
+        if (seq === readSeqRef.current && isAccountReadCurrent(stamp)) {
           setAnswer((last) => ({
             key,
             ...value,
@@ -525,7 +525,7 @@ function useAntigravityCarried(
       },
       // Unknown stays unknown; the next focus or visibility return reads again.
       (error: unknown) => {
-        if (!isCancelled() && seq === readSeqRef.current) {
+        if (seq === readSeqRef.current) {
           setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null, codexSavedKey: null });
         }
         captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
@@ -537,21 +537,17 @@ function useAntigravityCarried(
     readSeqRef.current += 1;
     setAnswer(null);
     if (!readKey) return undefined;
-    let cancelled = false;
-    read(readKey, () => cancelled);
+    read(readKey);
     return () => {
-      cancelled = true;
       readSeqRef.current += 1;
     };
   }, [read, readKey]);
   // Only while Antigravity or Codex key check is active: a sign-in on the computer/settings, then back here.
   useEffect(() => {
     if ((!wanted && !codexKeyWanted) || !readKey) return undefined;
-    let cancelled = false;
-    const onFocus = () => read(readKey, () => cancelled);
+    const onFocus = () => read(readKey);
     window.addEventListener("focus", onFocus);
     return () => {
-      cancelled = true;
       window.removeEventListener("focus", onFocus);
     };
   }, [codexKeyWanted, read, readKey, wanted]);
@@ -560,12 +556,8 @@ function useAntigravityCarried(
   useEffect(() => {
     const cameBack = visible && !wasVisible.current;
     wasVisible.current = visible;
-    if (!cameBack || (!wanted && !codexKeyWanted) || !readKey) return undefined;
-    let cancelled = false;
-    read(readKey, () => cancelled);
-    return () => {
-      cancelled = true;
-    };
+    if (!cameBack || (!wanted && !codexKeyWanted) || !readKey) return;
+    read(readKey);
   }, [codexKeyWanted, read, readKey, visible, wanted]);
   const current = answer && answer.key === readKey ? answer : null;
   const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !isWebClientMode() || !codexKeyWanted

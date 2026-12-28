@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hasSavedCloudSignInKey } from "../src/cloud/accountSignIns";
 import { CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_END_GRACE_MS, CLOUD_SIGN_IN_WAIT_MS } from "../src/cloud/contract";
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
@@ -229,6 +230,39 @@ describe("Claude CLI launch sign-in", () => {
     expect(emptyDelete.status).toBe(200);
     const emptyBody = await emptyDelete.json() as { signIns: Array<{ id: string; saved: boolean }> };
     expect(emptyBody.signIns.find((entry) => entry.id === "codex")?.saved).toBe(false);
+  });
+
+  it("hasSavedCloudSignInKey sends forCloud headers and returns false when a key is withheld from DAEX Cloud", async () => {
+    const seenHeaders: Array<Record<string, string>> = [];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const headers = new Headers(init?.headers);
+          seenHeaders.push({
+            machineKind: headers.get("x-ade-machine-kind") ?? "",
+            vaultWhere: headers.get("x-ade-vault-where") ?? "",
+          });
+          if (url.pathname === "/attention/account/vault/item") {
+            const kind = url.searchParams.get("kind") ?? "";
+            const key = url.searchParams.get("key") ?? "";
+            if (kind === "provider_api_key" && key === "openai") {
+              return new Response(JSON.stringify({
+                ok: true,
+                item: { scope: "all", kind, key, value: null, withheld: true, updatedAt: "2026-11-01T00:00:00.000Z" },
+              }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ ok: true, item: null }), { status: 200 });
+          }
+          return new Response("{}", { status: 404 });
+        },
+      },
+    });
+    const saved = await hasSavedCloudSignInKey(harness.env, "Bearer test-token", "codex");
+    expect(saved).toBe(false);
+    expect(seenHeaders.length).toBeGreaterThanOrEqual(3);
+    expect(seenHeaders.every((entry) => entry.machineKind === "cloud" && entry.vaultWhere === "1")).toBe(true);
   });
 
   it("refuses switching a non-CLI chat launch to codex unless a Cloud OpenAI API key is saved", async () => {
