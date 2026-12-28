@@ -99,10 +99,10 @@ final class LeadThreadTests: XCTestCase {
   func testChildWakeUsesTheLeadTurnWithoutLosingStepsOrAnAction() throws {
     let events = [
       #"{"type":"tool_call","tool":"Bash","args":{"command":"pwd"},"itemId":"old","turnId":"cut-off"}"#,
-      #"{"type":"user_message","text":"Ready","turnId":"wake","metadata":{"spawnCompletion":{"childSessionId":"child","childTurnId":"other","childTitle":"Build","status":"completed"}}}"#,
+      #"{"type":"user_message","text":"Ready","turnId":"wake","metadata":{"spawnCompletion":{"spawnKind":"subagent","childSessionId":"child","childTurnId":"other","childTitle":"Build","status":"completed"}}}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
       #"{"type":"text","text":"Checking","turnId":"wake","itemId":"interim"}"#,
-      #"{"type":"ade_card","variant":"cross_machine_batch_move_approval","cardId":"move","turnId":"wake","status":"pending"}"#,
+      #"{"type":"ade_card","variant":"cross_machine_batch_move_approval","cardId":"move","turnId":"wake","state":"live"}"#,
       #"{"type":"user_message","turnId":"wake","text":"Check issues","steerId":"scheduled","deliveryState":"queued","metadata":{"queuedWake":true}}"#,
       #"{"type":"generated_media","mediaKind":"video","tool":"render_video","paths":["clip.mp4"],"itemId":"video","turnId":"wake","status":"completed"}"#,
       #"{"type":"ade_card","variant":"cloud_disk_limit","cardId":"limit","turnId":"wake","state":"terminal"}"#,
@@ -147,7 +147,7 @@ final class LeadThreadTests: XCTestCase {
       #"{"type":"subagent_started","taskId":"chat:c1","agentId":"c1","agentType":"subagent","description":"Build","turnId":"t1"}"#,
       #"{"type":"text","text":"On it","turnId":"t1"}"#,
       #"{"type":"done","turnId":"t1","status":"completed"}"#,
-      #"{"type":"user_message","text":"raw child report","turnId":"t2","metadata":{"leadRelay":true,"spawnCompletion":{"childSessionId":"c1","childTurnId":"child-7","childTitle":"Build","status":"completed"}}}"#,
+      #"{"type":"user_message","text":"raw child report","turnId":"t2","metadata":{"leadRelay":true,"spawnCompletion":{"spawnKind":"subagent","childSessionId":"c1","childTurnId":"child-7","childTitle":"Build","status":"completed"}}}"#,
       #"{"type":"tool_call","tool":"Bash","args":{"command":"cat log"},"itemId":"i2","turnId":"t2"}"#,
       #"{"type":"tool_result","tool":"Bash","result":"ok","itemId":"i2","turnId":"t2","status":"completed"}"#,
       #"{"type":"text","text":"Checking the build log","turnId":"t2"}"#,
