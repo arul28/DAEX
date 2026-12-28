@@ -24,6 +24,7 @@ import {
 import { captureCloudWork, workPlatform, type BackupSaveFailure } from "./analytics";
 import { runWithConcurrency } from "./concurrency";
 import { dropOldestDeletedLane, deleteLaneWithoutComputerStatements, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
+import { laneRunnerArchiveStatement } from "./laneRunnerStatements";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
@@ -737,6 +738,9 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     // Not known (a project that couldn't be read): what it said last stays, for a save that is over.
     ...(body.archivedAt === undefined ? [env.DB.prepare("update cloud_lane_archives set report_id = '' where instance_id = ? and lane_id <> ''").bind(computer.instance_id)]
       : [laneArchiveStatement(env, computer, { reportId: allSaved ? reportId : "", archivedAt, nextAt: now })]),
+    ...(body.archivedAt !== undefined && computer.lane_id ? [laneRunnerArchiveStatement(
+      env, userId, computer.lane_id, archivedAt !== null, now, { instanceId: computer.instance_id, reportId },
+    )] : []),
     env.DB.prepare(`
       insert into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved, lanes_in_use) values (?, ?, ?, ?, ?, ?)
       on conflict (instance_id) do update set report_id = excluded.report_id, all_saved = excluded.all_saved, ignored_saved = excluded.ignored_saved, lanes_in_use = excluded.lanes_in_use

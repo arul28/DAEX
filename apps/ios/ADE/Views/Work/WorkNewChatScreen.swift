@@ -1371,8 +1371,13 @@ struct WorkNewChatScreen: View {
   /// proof, like a message from its composer (`noteAdProofSent`), when the
   /// chat runs on a DAEX Cloud computer. Only where this screen sends the
   /// opener itself: an opener left for the chat screen counts there.
-  func noteOpeningMessageSent(chatId: String, machineKey: String? = nil) {
-    cloudNoteOpeningMessageSent(machineKey: machineKey ?? selectedMachineKey ?? syncService.workspaceMachineKey, chatId: chatId, sync: syncService)
+  func noteOpeningMessageSent(chatId: String, machineKey: String? = nil, laneId: String? = nil) {
+    cloudNoteOpeningMessageSent(
+      machineKey: machineKey ?? selectedMachineKey ?? syncService.workspaceMachineKey,
+      chatId: chatId,
+      laneId: laneId ?? (isAutoCreateLane ? nil : selectedLaneId),
+      sync: syncService
+    )
   }
 
   private var screenBody: some View {

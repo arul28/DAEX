@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   canSkipJsInstallForWarmSnapshot,
+  cloneWorktreeNodeModulesFromSnapshot,
   computeRepoLockfileFingerprint,
   isPureJsInstallCommand,
   laneSetupPrimaryPaths,
@@ -13,6 +14,7 @@ import {
   seedWorktreeNodeModulesFromSnapshot,
   type SnapshotDeltaSyncResult,
   wasWorktreeSeededFromSnapshot,
+  worktreeNodeModulesPresent,
 } from "./cloudPartialClone";
 import { createProjectScaffoldService } from "./projectScaffoldService";
 
@@ -335,5 +337,95 @@ describe("laneSetupPrimaryPaths", () => {
     expect(laneSetupPrimaryPaths([{
       setupScript: { injectPrimaryPath: true, linuxCommands: ["cp \"$PRIMARY_WORKTREE_PATH/node_modules/../scripts/x.sh\" ."] },
     }], "linux")).toEqual(["."]);
+  });
+});
+
+
+describe("warm dependency seeding for managed copies", () => {
+  it("only clones matching lockfiles and never moves or shares the primary tree", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-warm-deps-"));
+    roots.push(root);
+    const primary = path.join(root, "primary");
+    const other = path.join(root, "other");
+    fs.mkdirSync(path.join(primary, "node_modules/pkg"), { recursive: true });
+    fs.mkdirSync(other, { recursive: true });
+    fs.writeFileSync(path.join(primary, "package-lock.json"), '{"lockfileVersion":3,"v":1}\n');
+    fs.writeFileSync(path.join(primary, "package.json"), '{"name":"demo"}\n');
+    fs.writeFileSync(path.join(primary, "node_modules/pkg/index.js"), "warm\n");
+    fs.writeFileSync(path.join(other, "package-lock.json"), '{"lockfileVersion":3,"v":1}\n');
+    const snapshotLock = computeRepoLockfileFingerprint(primary)!;
+    expect(snapshotLock).toBeTruthy();
+
+    // A changed lockfile input is never reused, and the primary tree stays in place.
+    fs.writeFileSync(path.join(other, "package-lock.json"), '{"lockfileVersion":3,"v":2}\n');
+    await expect(cloneWorktreeNodeModulesFromSnapshot(primary, other, {
+      logger, snapshotLockfileFingerprint: snapshotLock, fingerprint: "fp-1",
+    })).resolves.toBe("lockfile-mismatch");
+    expect(fs.existsSync(path.join(other, "node_modules"))).toBe(false);
+    expect(fs.existsSync(path.join(primary, "node_modules/pkg/index.js"))).toBe(true);
+
+    // A changed primary lockfile (snapshot delta advanced) also refuses the stale tree.
+    fs.writeFileSync(path.join(other, "package-lock.json"), '{"lockfileVersion":3,"v":1}\n');
+    await expect(cloneWorktreeNodeModulesFromSnapshot(primary, other, {
+      logger, snapshotLockfileFingerprint: "0".repeat(64), fingerprint: "fp-1",
+    })).resolves.toBe("lockfile-mismatch");
+    expect(fs.existsSync(path.join(other, "node_modules"))).toBe(false);
+
+    // Matching lockfiles: clone on a CoW filesystem, otherwise leave it for a normal install.
+    const result = await cloneWorktreeNodeModulesFromSnapshot(primary, other, {
+      logger, snapshotLockfileFingerprint: snapshotLock, fingerprint: "fp-1",
+    });
+    expect(["seeded", "clone-unsupported"]).toContain(result);
+    expect(fs.existsSync(path.join(primary, "node_modules/pkg/index.js"))).toBe(true);
+    if (result === "seeded") {
+      expect(wasWorktreeSeededFromSnapshot(other, "fp-1")).toBe(true);
+      expect(wasWorktreeSeededFromSnapshot(other, "fp-2")).toBe(false);
+      expect(fs.readFileSync(path.join(other, "node_modules/pkg/index.js"), "utf8")).toBe("warm\n");
+      // Editing the copy stays isolated from the primary tree.
+      fs.writeFileSync(path.join(other, "node_modules/pkg/index.js"), "edited\n");
+      expect(fs.readFileSync(path.join(primary, "node_modules/pkg/index.js"), "utf8")).toBe("warm\n");
+    } else {
+      expect(fs.existsSync(path.join(other, "node_modules"))).toBe(false);
+      expect(wasWorktreeSeededFromSnapshot(other, "fp-1")).toBe(false);
+    }
+
+    // An existing destination is never overwritten; a missing source is reported, not recreated.
+    fs.mkdirSync(path.join(other, "blocked"), { recursive: true });
+    fs.writeFileSync(path.join(other, "blocked/package-lock.json"), '{"lockfileVersion":3,"v":1}\n');
+    fs.mkdirSync(path.join(other, "blocked/node_modules/mine"), { recursive: true });
+    await expect(cloneWorktreeNodeModulesFromSnapshot(primary, path.join(other, "blocked"), {
+      logger, snapshotLockfileFingerprint: snapshotLock, fingerprint: "fp-1",
+    })).resolves.toBe("exists");
+    expect(fs.existsSync(path.join(other, "blocked/node_modules/mine"))).toBe(true);
+    const empty = path.join(root, "empty");
+    fs.mkdirSync(empty);
+    fs.writeFileSync(path.join(empty, "package-lock.json"), '{"lockfileVersion":3,"v":1}\n');
+    await expect(cloneWorktreeNodeModulesFromSnapshot(path.join(root, "no-primary"), empty, {
+      logger, snapshotLockfileFingerprint: snapshotLock, fingerprint: "fp-1",
+    })).resolves.toBe("missing-source");
+  });
+
+  it("reports whether node_modules exists as a non-empty real directory", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-warm-present-"));
+    roots.push(root);
+    expect(worktreeNodeModulesPresent(root)).toBe(false);
+    fs.mkdirSync(path.join(root, "node_modules"));
+    expect(worktreeNodeModulesPresent(root)).toBe(false);
+    fs.writeFileSync(path.join(root, "node_modules/index.js"), "x");
+    expect(worktreeNodeModulesPresent(root)).toBe(true);
+  });
+
+  it("remembers the setup input fingerprint a seed was made for", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-warm-fp-"));
+    roots.push(root);
+    const primary = path.join(root, "primary");
+    const lane = path.join(root, "lane");
+    fs.mkdirSync(path.join(primary, "node_modules/pkg"), { recursive: true });
+    fs.mkdirSync(lane, { recursive: true });
+    fs.writeFileSync(path.join(primary, "node_modules/pkg/index.js"), "x");
+    expect(seedWorktreeNodeModulesFromSnapshot(primary, lane, logger, { fingerprint: "fp-a" })).toBe(true);
+    expect(wasWorktreeSeededFromSnapshot(lane)).toBe(true);
+    expect(wasWorktreeSeededFromSnapshot(lane, "fp-a")).toBe(true);
+    expect(wasWorktreeSeededFromSnapshot(lane, "fp-b")).toBe(false);
   });
 });

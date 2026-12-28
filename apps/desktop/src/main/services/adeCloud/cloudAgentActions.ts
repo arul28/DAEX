@@ -97,6 +97,8 @@ import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
+import { moveCloudMachineOnServer } from "./cloudMachineCopy";
+import type { CloudRunnerLaneResolver } from "./cloudRunnerOwner";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
 import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
@@ -281,6 +283,14 @@ export type CloudAgentActionDeps = {
   } | null;
   /** True when a chat has been deleted while its borrowed runner is still starting (`cloudRunnerActions.ts`). */
   chatEnded?: ((chatSessionId: string) => boolean) | null;
+  /**
+   * Trusted host resolver from a requesting chat to its lane; null for a
+   * confirmed personal/non-lane chat, throws when unknown. Never taken from
+   * action arguments; used only to scope runner ownership, never permissions.
+   */
+  resolveRunnerLaneId?: CloudRunnerLaneResolver | null;
+  runnerSetupKey?: (laneId: string) => string;
+  registerRunnerMembership?: (chatId: string, laneId: string) => Promise<void>;
   /** The title of a chat or CLI session of any open project on this machine; null for one it doesn't hold. Opens no project. */
   chatTitle?: ((chatSessionId: string) => Promise<string | null>) | null;
   logger?: CloudLogger;
@@ -992,37 +1002,93 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     return result;
   };
 
-  const summary = (box: CloudMachine, catalog: CloudCatalog) => ({
-    instanceId: box.instanceId,
-    name: box.name,
-    machineKey: box.machineKey,
-    os: box.os ?? "linux",
-    state: box.state,
-    ...(box.signedOut ? { signedOut: true as const } : {}),
-    type: box.type,
-    size: describeCloudMachineSize(box, catalog),
-    shape: box.shapeId,
-    hoursRate: box.hoursRate,
-    sleep: box.sleep,
-    pastDue: box.pastDue,
-    ...(box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
-  });
+  const summary = (box: CloudMachine, catalog: CloudCatalog) => {
+    const runnerLaneId = typeof box.runnerLaneId === "string" && box.runnerLaneId.trim() ? box.runnerLaneId.trim() : null;
+    return {
+      instanceId: box.instanceId,
+      name: box.name,
+      machineKey: box.machineKey,
+      os: box.os ?? "linux",
+      state: box.state,
+      ...(box.signedOut ? { signedOut: true as const } : {}),
+      type: box.type,
+      size: describeCloudMachineSize(box, catalog),
+      shape: box.shapeId,
+      hoursRate: box.hoursRate,
+      sleep: box.sleep,
+      pastDue: box.pastDue,
+      // A lane-owned runner never exposes a chat owner; legacy rows stay per chat.
+      ...(runnerLaneId ? { runnerLaneId } : box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
+      ...(typeof box.runnerGeneration === "number" ? { runnerGeneration: box.runnerGeneration } : {}),
+    };
+  };
+
+  const isBorrowedRunner = (box: CloudMachine): boolean => Boolean(
+    (typeof box.runnerChatId === "string" && box.runnerChatId.trim())
+    || (typeof box.runnerLaneId === "string" && box.runnerLaneId.trim()),
+  );
 
   /**
    * The size a resize names: `size`, a `cloudSizeWordOf` word, or `shape`, the
    * older way (`cloudOlderShapeId`: `4x8` or `large` of the computer's own
    * kind; a size's own id too). A resize keeps the kind, so the other kind's
-   * sizes are refused with where that change is made.
+   * sizes are refused with where that change is made, except a borrowed
+   * runner's explicit cross-kind resize, which routes through its move/request.
    */
-  const resizeTarget = (args: Record<string, unknown>, box: CloudMachine, catalog: CloudCatalog): CloudTier => {
+  const resizeTarget = (
+    args: Record<string, unknown>,
+    box: CloudMachine,
+    catalog: CloudCatalog,
+    options: { allowKindChange?: boolean } = {},
+  ): CloudTier => {
     const type = cloudInstanceType(cloudMachineKindOf(box.type));
     const shape = text(args, "shape");
     const word = text(args, "size") ?? cloudOlderShapeId(shape, type) ?? shape;
     if (!word) throw new AdeExpectedError("Pass the new size (--size medium, or --memory 16).", "user");
     const asked = cloudSizeOfWord(catalog, word, { type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
     if (!asked.size) throw new AdeExpectedError(asked.error, "user");
-    if (asked.size.type === type) return asked.size;
+    if (asked.size.type === type || options.allowKindChange) return asked.size;
     throw new AdeExpectedError(`${asked.size.label} is a ${cloudKindLabel(asked.size.type === "vm" ? "vm" : "box")} and this is a ${cloudKindLabel(cloudMachineKindOf(box.type))}. The lane moves to a new computer to change that: pick the size on it in Settings › ${BRAND.CLOUD_NAME}, or an agent asks with --request.`, "user");
+  };
+
+  /** A borrowed runner changing kinds runs ADE's existing server move when the provider offers it. */
+  const moveBorrowedRunner = async (
+    box: CloudMachine,
+    target: CloudTier,
+    shape: CloudShapeId,
+    lessMemory: string | null,
+  ): Promise<CloudMachineActionResult> => {
+    const lanes = deps.lanes;
+    if (!lanes) {
+      throw new AdeExpectedError(`${BRAND.NAME} can't reach your ${BRAND.NAME} account's lanes to move this runner. Sign in to ${BRAND.NAME}, then try again.`, "user");
+    }
+    const moved = await moveCloudMachineOnServer(
+      { client: () => lanes.client(), logger },
+      {
+        instanceId: box.instanceId,
+        machineKey: box.machineKey,
+        to: target.type === "vm" ? "vm" : "box",
+        shape,
+      },
+      () => {},
+    ).catch((error: unknown) => {
+      logger.warn?.("cloud.runner_move_failed", { instanceId: box.instanceId, error: getErrorMessage(error) });
+      throw new AdeExpectedError(`${BRAND.NAME} couldn't move "${box.name ?? box.instanceId}": ${getErrorMessage(error).replace(/\.$/, "")}.`, "user", { cause: error });
+    });
+    if (!moved) {
+      throw new AdeExpectedError(
+        `${BRAND.NAME} can't move a borrowed runner between Standard and Full on this ${BRAND.CLOUD_NAME} server right now. Use the ${BRAND.NAME} app to move it, or update ${BRAND.NAME} and try again.`,
+        "user",
+      );
+    }
+    const name = moved.name || box.name || box.instanceId;
+    const left = moved.sourceDeleted ? "" : ` The old computer is still there; delete it from Settings › ${BRAND.CLOUD_NAME}.`;
+    logger.info?.("cloud.runner_moved", { instanceId: box.instanceId, targetInstanceId: moved.instanceId, to: target.type, sourceDeleted: moved.sourceDeleted });
+    return {
+      ok: true,
+      blocker: null,
+      message: `${lessMemory ? `${lessMemory} ` : ""}Moved "${name}" to ${target.label}.${left}`,
+    };
   };
 
   const noLanes = (): never => {
@@ -1052,7 +1118,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     logger,
   });
 
-  // Borrowed DAEX Cloud runners scoped to the calling chat (`cloudRunnerActions.ts`).
+  // Borrowed DAEX Cloud runners scoped to the calling chat, or its resolved lane (`cloudRunnerActions.ts`).
   const runnerActions = buildCloudRunnerActions({
     accountScope: deps.accountScope,
     machines: deps.machines,
@@ -1067,6 +1133,11 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     declineError: (message) => new CloudDeclined(message),
     projectOriginUrl: deps.projectOriginUrl,
     chatEnded: deps.chatEnded,
+    resolveRunnerLaneId: deps.resolveRunnerLaneId ?? null,
+    runnerSetupKey: deps.runnerSetupKey,
+    registerRunnerMembership: deps.registerRunnerMembership,
+    requestSizeChange: async ({ approval, machine, size, reason }) =>
+      await tierRequests.actions.tier_request({ approval, machine, size, reason }),
     logger,
   });
 
@@ -1269,13 +1340,55 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const { box } = await resolveMachine(text(args, "machine"));
       const refusal = cloudResizeRefusal(box);
       if (refusal) throw new AdeExpectedError(refusal, "user");
-      const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
+      if (box.runnerBusy) throw new AdeExpectedError("This runner is changing size. Try again when it finishes.", "user");
+      const borrowedRunner = isBorrowedRunner(box);
+      const catalog = cloudCatalogOf(await readAccount());
+      const target = resizeTarget(args, box, catalog, { allowKindChange: borrowedRunner });
       const shape = cloudShapeFor(target);
       if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");
-      if (target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      const currentType = cloudInstanceType(cloudMachineKindOf(box.type));
+      const crossKind = target.type !== currentType;
+      if (!crossKind && target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) {
+        throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      }
       const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, target);
-      const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shape.id });
+      const targetKind: CloudMachineKind = target.type === "vm" ? "vm" : "box";
+      const account = await hoursCheck({ kind: targetKind, shape: shape.id });
       const approval = readApproval(args);
+      if (crossKind && borrowedRunner) {
+        if (approval.by === "person") return await moveBorrowedRunner(box, target, shape.id, lessMemory);
+        const approvals = deps.approvals;
+        const chatSessionId = approval.chatSessionId;
+        const automation = approval.automation === true
+          || (Boolean(chatSessionId && approvals) && await approvals!.isAutomationRun(chatSessionId!).catch((error: unknown) => {
+            logger.warn?.("cloud.automation_run_read_failed", { chatSessionId, error: getErrorMessage(error) });
+            return false;
+          }));
+        const chatCard = !automation && !approval.viaAdeMcp && !approval.viaCli
+          && Boolean(chatSessionId && approvals && typeof approvals.postCard === "function");
+        if (chatCard) {
+          const title = `Move "${box.name ?? box.instanceId}" to ${target.label}`;
+          if ((await approvals!.permissionLevel(chatSessionId!)) === "plan") {
+            approvals!.notice(chatSessionId!, `${BRAND.NAME} said no to "${title}" for this chat: plan mode changes nothing.`);
+            throw new CloudDeclined(`${title}: declined, because this chat is in plan mode.`);
+          }
+          return await tierRequests.actions.tier_request({
+            approval,
+            machine: box.instanceId,
+            size: target.id,
+            reason: text(args, "reason") ?? `The agent asked to move it to ${target.label} with cloud.resize.`,
+          });
+        }
+        // An outside caller without a chat keeps its native approval card gate; an automation or unattended agent is still refused.
+        await approve(approval, {
+          action: "spend",
+          title: `Move "${box.name ?? box.instanceId}" to ${target.label}`,
+          body: `${lessMemory ? `${lessMemory} ` : ""}It moves to a new computer: files and saved chats come along, running chats, terminals and processes stop, and the old computer is deleted once its files are there. ${describeCloudHoursUse(targetKind, shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
+          confirm: "Move it",
+          tierChange: true,
+        });
+        return await moveBorrowedRunner(box, target, shape.id, lessMemory);
+      }
       await approve(approval, {
         action: "spend",
         title: `Resize "${box.name ?? box.instanceId}" to ${target.label}`,
@@ -1823,15 +1936,19 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             return null;
           })
         : null;
+      const laneOwnedRunner = Boolean(box.runnerLaneId?.trim());
       await approve(approval, {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
         body: async () => withBorrowedLead(
-          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
-          `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+          box.runnerChatId || box.runnerLaneId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          laneOwnedRunner
+            ? `${BRAND.NAME} deletes the ${BRAND.CLOUD_NAME} computer this lane shares and removes it from your computers. Every chat and agent in the lane loses it. Everything on its disk is gone for good: repos, lanes, work not pushed, and anything they saved only there.`
+            : `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
         ),
         confirm: "Delete it",
-        madeByThisChat: approval.by === "agent" && approval.chatSessionId != null
+        // A lane-owned runner belongs to the whole lane, not one chat: only the person approves deleting it.
+        madeByThisChat: !laneOwnedRunner && approval.by === "agent" && approval.chatSessionId != null
           // Or it borrowed it: a chat that moved has a new id, which only the link knows.
           && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
@@ -1840,7 +1957,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         instanceId: box.instanceId,
         action: "delete",
         machineKey: box.machineKey,
-        who: approval.by === "agent" && approval.chatSessionId ? `chat ${approval.chatSessionId}` : null,
+        who: laneOwnedRunner ? null : (approval.by === "agent" && approval.chatSessionId ? `chat ${approval.chatSessionId}` : null),
       });
       if (result.ok) return result;
       const laneId = result.notSaved ? (box as CloudLaneMachine).lane?.laneId : null;

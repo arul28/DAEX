@@ -27,7 +27,7 @@ import { LaneDeleteFooterStatus, LaneDeleteForm, laneDeleteLabel } from "../lane
 import { useLaneDelete } from "../lanes/laneDelete/laneDeletePlan";
 import { laneDeleteStoreInFront, runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
 import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
-import { BORROWED_COMPUTER_GOES } from "./borrowedLead";
+import { BORROWED_COMPUTER_GOES, SHARED_COMPUTER_GOES } from "./borrowedLead";
 import { borrowedComputerName } from "../../../shared/cloudRunnerDeleteWords";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useCloudLanesWithoutComputer } from "./cloudLaneStores";
@@ -76,7 +76,7 @@ function lanesOfMachines(machines: readonly CloudLaneMachine[]): CloudComputerLi
 }
 
 /** A computer of the card. `borrowed`: a chat borrowed it, so only "delete" applies and no chat is on it. */
-type LimitLane = CloudComputerLimitLane & { borrowed: boolean };
+type LimitLane = CloudComputerLimitLane & { borrowed: boolean; shared?: boolean };
 
 /** "Awake · in use now", "Asleep 3 days", "Asleep · no lane". */
 function laneStateLine(lane: LimitLane, now: number): string {
@@ -158,7 +158,7 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
   const { runners, computers } = useAdeCloudLaneComputers();
   const lanes = (detail?.lanes ?? []).map((lane): LimitLane => {
     const runner = lane.hasLane === false ? runners.find((entry) => entry.instanceId === lane.instanceId) : undefined;
-    return runner ? { ...lane, laneName: borrowedComputerName(runner.name, runner.os), borrowed: true } : { ...lane, borrowed: false };
+    return runner ? { ...lane, laneName: borrowedComputerName(runner.name, runner.os), borrowed: true, shared: Boolean(runner.laneId) } : { ...lane, borrowed: false };
   });
   const withLane = lanes.filter((lane) => lane.hasLane !== false);
   const next = detail?.nextPlan ?? null;
@@ -209,7 +209,7 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
       <>
         <p className="adecl-limit-step-q">Which lane?</p>
         <LanePicker lanes={lanes} chosen={deleteLane?.instanceId ?? null} onChoose={setDeleteId} freeOnly={false} now={now} label="Lane to delete" />
-        {deleteLane?.borrowed ? <p className="adecl-limit-what">{BORROWED_COMPUTER_GOES}</p> : null}
+        {deleteLane?.borrowed ? <p className="adecl-limit-what">{deleteLane.shared ? SHARED_COMPUTER_GOES : BORROWED_COMPUTER_GOES}</p> : null}
         {deletePlan.rows.length ? <LaneDeleteForm plan={deletePlan} disabled={!canChange} onLeave={onClose} /> : null}
       </>
     );

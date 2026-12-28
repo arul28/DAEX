@@ -24,11 +24,13 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { forgetRestoredFiles, recordSetupFiles, restoredFilesAtSetupStart } from "../git/setupFiles";
 import {
   canSkipJsInstallForWarmSnapshot,
+  cloneWorktreeNodeModulesFromSnapshot,
   computeRepoLockfileFingerprint,
   isPureJsInstallCommand,
   readCloudSnapshotEnv,
   seedWorktreeNodeModulesFromSnapshot,
   wasWorktreeSeededFromSnapshot,
+  worktreeNodeModulesPresent,
 } from "../projects/cloudPartialClone";
 
 /** A setup that starts this soon after its lane was made is the lane's first. */
@@ -368,6 +370,17 @@ export type LaneEnvInitOptions = {
   templateName?: string | null;
   /** Parts of that template that can't be read. They are left out, and a last step names them. */
   unreadableParts?: string[];
+  /**
+   * How a snapshot's warm primary `node_modules` reaches this worktree.
+   * `move` (default, a Cloud lane's own machine): move it in O(1).
+   * `clone` (a managed work copy sharing the primary computer): an isolated
+   * copy-on-write clone, never shared or moved, falling back to a normal install.
+   */
+  snapshotSeed?: "move" | "clone" | "none";
+  /** Setup input fingerprint (manifests, lockfiles, toolchain...) the warm seed was verified for. */
+  warmDependencyFingerprint?: string;
+  /** Called once, at the blocking boundary (only for runs that have background steps). */
+  onBlockingDone?: (progress: LaneEnvInitProgress) => void;
 };
 
 /** A step planned for one init run, with the work it does. */
@@ -809,6 +822,29 @@ export function createLaneEnvironmentService({
     return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
   }
 
+  /**
+   * Seed warm node_modules for one run. A normal Cloud lane keeps moving the
+   * snapshot's primary node_modules into its worktree; a managed work copy
+   * gets an isolated CoW clone and falls back to a normal install when the
+   * disk can't clone or the lockfile/input fingerprint doesn't match.
+   */
+  async function seedSnapshotWorktreeForRun(
+    worktreePath: string,
+    mode: LaneEnvInitOptions["snapshotSeed"],
+    fingerprint: string | undefined,
+  ): Promise<boolean> {
+    if (mode === "none") return false;
+    if (!isAdeCloudComputer() || !readCloudSnapshotEnv()) return false;
+    if ((mode ?? "move") === "clone") {
+      const result = await cloneWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, {
+        logger,
+        ...(fingerprint ? { fingerprint } : {}),
+      });
+      return result === "seeded";
+    }
+    return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger, fingerprint ? { fingerprint } : {});
+  }
+
   // Any command runs here, like the setup script beside it. Both come only
   // from this machine's `local.yaml` (a lane template or the project's
   // lane config), never from the repo, so an allowlist guarded nothing and
@@ -819,17 +855,30 @@ export function createLaneEnvironmentService({
     progress: LaneEnvInitProgress,
     step: LaneEnvInitStep,
     laneId: string,
+    seedMode: LaneEnvInitOptions["snapshotSeed"],
+    warmFingerprint: string | undefined,
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
-    seedSnapshotWorktree(worktreePath);
+    await seedSnapshotWorktreeForRun(worktreePath, seedMode, warmFingerprint);
     const snapshotLockHash = readCloudSnapshotEnv()?.lockfileFingerprint ?? null;
-    const warmNodeModulesUpToDate = Boolean(
-      isAdeCloudComputer()
-      && snapshotLockHash
-      && wasWorktreeSeededFromSnapshot(worktreePath)
-      && canSkipJsInstallForWarmSnapshot(worktreePath)
-      && computeRepoLockfileFingerprint(worktreePath) === snapshotLockHash,
-    );
+    /**
+     * A pure root JS install may be skipped only when the snapshot seed is for
+     * this run's input fingerprint, the lockfile still matches the snapshot,
+     * `node_modules` really exists and is not empty, and (for npm) npm's own
+     * record shows the tree is still what the lockfile asks for.
+     */
+    const canReuseWarmInstall = (depCwd: string, depCommand: string[], installClass: ReturnType<typeof classifyPureLockfileNodeInstallCommand>): boolean => {
+      if (!isAdeCloudComputer() || !snapshotLockHash || seedMode === "none") return false;
+      if (seedMode === "clone" && !warmFingerprint) return false;
+      const rootCwd = depCwd === "" || depCwd === "." || depCwd === "./";
+      if (!rootCwd || !isPureJsInstallCommand(depCommand)) return false;
+      if (!wasWorktreeSeededFromSnapshot(worktreePath, warmFingerprint)) return false;
+      if (!canSkipJsInstallForWarmSnapshot(worktreePath)) return false;
+      if (computeRepoLockfileFingerprint(worktreePath) !== snapshotLockHash) return false;
+      if (!worktreeNodeModulesPresent(worktreePath)) return false;
+      if (installClass.manager === "npm" && !npmInstallMatchesLockfile(worktreePath, { ignoreScripts: installClass.ignoreScripts })) return false;
+      return true;
+    };
     for (const dep of deps) {
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
@@ -845,15 +894,15 @@ export function createLaneEnvironmentService({
         continue;
       }
       const depCwd = (dep.cwd ?? ".").trim();
-      if (warmNodeModulesUpToDate && (depCwd === "" || depCwd === "." || depCwd === "./") && isPureJsInstallCommand(dep.command)) {
+      const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
+      const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
+      if (canReuseWarmInstall(depCwd, dep.command, installClass)) {
         logger.info("lane_env_init.dependency_skipped_warm_snapshot", {
           command: commandLabel(dep.command.join(" ")),
           worktreePath,
         });
         continue;
       }
-      const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
-      const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
       if (hotSparePool && mayInstallNodePackages(dep.command)) {
         const nodeModulesRel = installedDepRoot(dep.cwd);
         const npmInstall = { ignoreScripts: installClass.ignoreScripts };
@@ -1274,8 +1323,10 @@ export function createLaneEnvironmentService({
       }
 
       const laneVars = buildLaneVars(lane, overrides);
-      // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
-      seedSnapshotWorktree(lane.worktreePath);
+      const seedMode = options?.snapshotSeed ?? "move";
+      const warmFingerprint = options?.warmDependencyFingerprint;
+      // On a snapshot-born cloud computer, seed warm primary node_modules into the worktree before any setup step runs.
+      await seedSnapshotWorktreeForRun(lane.worktreePath, seedMode, warmFingerprint);
       let copiesStuck: string | null = null;
       try {
         await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
@@ -1356,7 +1407,7 @@ export function createLaneEnvironmentService({
           kind: "dependencies",
           label: `Install dependencies (${dependencies.length} command(s))`,
           run: async (progress, step) => {
-            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id);
+            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id, seedMode, warmFingerprint);
             return failures.length > 0 ? failures.join("; ") : null;
           },
         });
@@ -1545,7 +1596,9 @@ export function createLaneEnvironmentService({
           blockingMs: Date.now() - Date.parse(progress.startedAt),
         });
         // A detached caller goes on now (the agent starts); the rest runs here, in the queue.
-        onBlockingDone?.(snapshotLaneEnvInitProgress(progress));
+        const blockingSnapshot = snapshotLaneEnvInitProgress(progress);
+        options?.onBlockingDone?.(blockingSnapshot);
+        onBlockingDone?.(blockingSnapshot);
         backgroundLanes.set(lane.id, lane.worktreePath);
         try {
           const backgroundOutcome = await runPhase(background, "background");

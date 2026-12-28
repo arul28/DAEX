@@ -112,7 +112,7 @@ export function BotSettings({
     // computer, AND connect to it so `home.live` transitions to true and
     // unlocks Settings immediately on both Desktop and Web.
     void (async () => {
-      if (instanceId) await noteCloudPersonStart(instanceId);
+      if (instanceId) await noteCloudPersonStart(instanceId, sessionId);
       if (instanceId && window.ade.cloud?.machineAction) {
         const res = await window.ade.cloud.machineAction({ instanceId, action: "wake" });
         if (res && !res.ok) throw new Error(res.message);
@@ -126,7 +126,7 @@ export function BotSettings({
     })()
       .catch((err) => setWakeError(ipcErrorMessage(err) || `Couldn't wake its ${BRAND.CLOUD_NAME} computer.`))
       .finally(() => setWaking(false));
-  }, [home.resting, home.target, waking]);
+  }, [home.resting, home.target, sessionId, waking]);
 
   const onIdentityChange = useCallback(async (patch: CtoIdentityPatch) => {
     const { name, avatar: _avatar, personality, ...rest } = patch;

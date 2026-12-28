@@ -135,6 +135,9 @@ export type CloudMoveArgs = {
   selfApprove?: boolean;
 };
 
+/** The parts of `CloudCopyDeps` a server move uses (no local create/delete fallback). */
+export type CloudMoveServerDeps = Pick<CloudCopyDeps, "client" | "logger" | "sleep" | "forgetMachineConnections">;
+
 export type CloudMoveOptions = {
   signal?: AbortSignal;
   /** The copy is done and the new machine is whole: called before the old one is deleted, so a caller can save it first. */
@@ -200,6 +203,26 @@ export async function moveCloudMachine(
   return await moveHere(deps, client, { ...args, requestId }, onProgress, options);
 }
 
+/**
+ * Runs only ADE's server move (`POST /cloud/instances/:id/move`) and follows
+ * it to its end. Null when this server can't run one (no move routes, or
+ * `server_move_unavailable`); it never falls back to moving from here, so a
+ * caller without the maker/window deps can use the existing move path when
+ * the server offers it.
+ */
+export async function moveCloudMachineOnServer(
+  deps: CloudMoveServerDeps,
+  args: CloudMoveArgs,
+  onProgress: (progress: CloudCreateProgress) => void,
+  options: CloudMoveOptions = {},
+): Promise<CloudMoveResult | null> {
+  if (!isCloudMachineKind(args.to)) throw new Error("Move it to a standard or a full computer.");
+  if (args.selfApprove) throw new Error("A server move only runs for the person.");
+  const requestId = args.requestId ?? randomUUID();
+  const client = await deps.client();
+  return await moveOnServer(deps, client, { ...args, requestId }, onProgress, options);
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** How often a server move is read while this app follows it. */
 const SERVER_MOVE_POLL_MS = 3_000;
@@ -215,7 +238,7 @@ const moveUnreadable = (error: unknown): Error =>
  * its computers can), so the caller runs it here.
  */
 async function moveOnServer(
-  deps: CloudCopyDeps,
+  deps: CloudMoveServerDeps,
   client: CloudProvider,
   args: CloudMoveArgs & { requestId: string },
   onProgress: (progress: CloudCreateProgress) => void,

@@ -15,6 +15,10 @@
  *   same there.
  * - A computer that an archived chat borrowed goes too (`archiveRunners`), but
  *   only with no saved work at all: it has no lane that could get it back.
+ * - A shared runner borrowed by a lane (`cloud_chat_runners.lane_id`) belongs
+ *   to that lane, never to the chat that started it: chat archive and delete
+ *   cleanup skip it, and only the lane's own lifecycle routes archive,
+ *   restore or delete it (`archiveLaneRunners`, `cancelLaneRunnerCleanup`).
  * - Nothing goes while anything is in doubt: a save that failed or didn't fit,
  *   or that left out a chat or the files git ignores, another lane in use there,
  *   a start since the save, a message or a timed wake-up that waits for this
@@ -23,12 +27,14 @@
  */
 
 import { isCloudBlocked } from "./blocks";
+import { releaseLaneRunnerComputers } from "./deleteAsks";
 import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import { CLOUD_PATHS, type CloudLaneArchiveAsks, type CloudLaneArchived } from "./contract";
 import { captureCloudWork, workRefusal } from "./analytics";
 import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
 import { lastSave } from "./deleteSave";
 import { cleanupBusy } from "./jobs";
+import { laneRunnerArchiveStatement } from "./laneRunnerStatements";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
 import { SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
 import { callingComputer } from "./sessionCopies";
@@ -56,12 +62,22 @@ const FREEABLE = `
   select c.* from cloud_lane_archives a join cloud_computers c on c.instance_id = a.instance_id
     join cloud_computer_saves s on s.instance_id = c.instance_id and s.report_id = c.backup_report_id and s.all_saved = 1 and s.ignored_saved = 1
   where c.deleted_at is null and c.mac_delete_after_save_at is null
+    and a.user_id = c.user_id
     and c.backup_report_state = 'current' and c.backup_rest_at is not null and c.status in ('sleeping', 'stopped')
-    and case when a.lane_id = '${BORROWED}' then
-        exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id and r.chat_id = a.report_id)
-        and not exists (select 1 from cloud_lane_backups b where b.user_id = c.user_id and b.machine_key = c.machine_key and b.upload_id is not null)
-      else c.lane_id = a.lane_id and c.backup_report_id = a.report_id and a.asked <> 2
-        and s.lanes_in_use is not null and not exists (select 1 from json_each(s.lanes_in_use) u where u.value <> a.lane_id) and not exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id) end
+    and a.asked <> 2
+    and (
+      (a.lane_id = '${BORROWED}' and coalesce(a.runner_lane_id, '') = ''
+        and exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id and r.user_id = c.user_id and r.chat_id = a.report_id and coalesce(r.lane_id, '') = '')
+        and not exists (select 1 from cloud_lane_backups b where b.user_id = c.user_id and b.machine_key = c.machine_key and b.upload_id is not null))
+      or (a.lane_id = '${BORROWED}' and coalesce(a.runner_lane_id, '') <> '' and a.report_id = ''
+        and c.lane_id is null
+        and exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id and r.user_id = c.user_id and coalesce(r.lane_id, '') = a.runner_lane_id)
+        and not exists (select 1 from cloud_lane_backups b where b.user_id = c.user_id and b.machine_key = c.machine_key and b.upload_id is not null))
+      or (a.lane_id <> '' and coalesce(a.runner_lane_id, '') = ''
+        and c.lane_id = a.lane_id and c.backup_report_id = a.report_id
+        and s.lanes_in_use is not null and not exists (select 1 from json_each(s.lanes_in_use) u where u.value <> a.lane_id)
+        and not exists (select 1 from cloud_chat_runners r where r.instance_id = c.instance_id))
+    )
     and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.unlinked_at is null)
     and not exists (select 1 from cloud_wakes w where w.instance_id = c.instance_id)
     and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state in ('queued', 'sending', 'waiting_for_sign_in'))`;
@@ -82,10 +98,14 @@ async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, inst
   if (await isCloudBlocked(env, computer.user_id)) return stays("blocked");
   if (await cleanupBusy(env, instanceId)) return stays("busy");
   try {
-    const borrowed = await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ?").bind(instanceId).first() != null;
+    const link = await env.DB.prepare("select coalesce(lane_id, '') as lane_id from cloud_chat_runners where instance_id = ? and user_id = ?")
+      .bind(instanceId, computer.user_id).first<{ lane_id: string }>();
+    const borrowed = link != null;
+    // A shared lane runner has no lane of its own on this server (`cloud_computers.lane_id` is never borrowed): no lane to keep.
+    const shared = borrowed && link!.lane_id !== "";
     // `stands`: what else an archive asks (no other lane in use there, no message or wake that waits), read again under the claim.
     // Without a name the lane could not be listed, and would be lost: it needs one.
-    const gone = await deleteThroughGate(env, provider, computer, { who: "archive", reason: borrowed ? "chat_archived" : "lane_archived" },
+    const gone = await deleteThroughGate(env, provider, computer, { who: "archive", reason: shared || !borrowed ? "lane_archived" : "chat_archived" },
       { ask: { at: Date.now(), waits: true, save: "rest", stands: async () => await freeable() != null }, keepLane: borrowed ? null : { reason: "freed", required: true } });
     if (!gone.ok) return stays(gone.code === "computer_busy" || gone.code === "computer_deleting" ? "busy" : gone.code === NO_LANE_CODE ? "failed" : "not_resting", gone.unsaved ? gone.reason : undefined);
     logCloud("cloud.lane_archive_freed", { userId: computer.user_id, instanceId });
@@ -114,25 +134,79 @@ export async function runLaneArchives(env: CloudEnv, provider: CloudProvider, no
   return freed;
 }
 
-/** The computers these chats borrowed may go, or may not any more (`archived` false). Rows only. */
+/** The computers these chats borrowed may go, or may not any more (`archived` false). Rows only. Legacy chat-owned runners only: a shared lane runner is never a chat's. */
 async function archiveRunners(env: CloudEnv, userId: string, chatIds: readonly string[], archived: boolean, now: number): Promise<void> {
   if (!chatIds.length) return;
   const ids = JSON.stringify(chatIds);
   if (!archived) {
-    await env.DB.prepare(`delete from cloud_lane_archives where user_id = ? and lane_id = '${BORROWED}' and report_id in (select value from json_each(?))`).bind(userId, ids).run();
+    await env.DB.prepare(`delete from cloud_lane_archives where user_id = ? and lane_id = '${BORROWED}' and coalesce(runner_lane_id, '') = '' and report_id in (select value from json_each(?))`).bind(userId, ids).run();
     return;
   }
   await env.DB.prepare(`
     insert into cloud_lane_archives (instance_id, user_id, lane_id, report_id, archived_at, next_at)
     select r.instance_id, r.user_id, '${BORROWED}', r.chat_id, ?, ? from cloud_chat_runners r
     where r.user_id = ? and r.chat_id in (select value from json_each(?))
+      and coalesce(r.lane_id, '') = ''
       and exists (select 1 from cloud_computers c where c.instance_id = r.instance_id and c.deleted_at is null)
     on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = excluded.report_id, archived_at = excluded.archived_at, next_at = excluded.next_at
+    where cloud_lane_archives.lane_id = '' and coalesce(cloud_lane_archives.runner_lane_id, '') = ''
   `).bind(now, now, userId, ids).run();
+}
+
+/**
+ * Scope-aware lane archive for a lane's shared runners, for the local lane
+ * lifecycle routes to call after pending writes settle and awake runners are
+ * put to sleep. `archived` true records pending cleanup for live runners owned
+ * by this user's lane (`cloud_chat_runners.lane_id`); the minute sweep frees
+ * one only once it rests from a complete save with no saved work or pending
+ * messages. `archived` false cancels that cleanup. Legacy chat-owned runners
+ * and other lanes are never touched, and `cloud_computers.lane_id` is never
+ * set or read for a borrowed runner. Returns the number of rows written.
+ */
+export async function archiveLaneRunners(env: CloudEnv, userId: string, laneId: string, archived: boolean, now: number): Promise<number> {
+  if (!LANE_ID.test(laneId)) return 0;
+  const stored = await laneRunnerArchiveStatement(env, userId, laneId, archived, now).run();
+  return stored.meta?.changes ?? 0;
+}
+
+/**
+ * Restore/unarchive of a lane cancels its pending cleanup: archive rows for its shared runners and
+ * queued lane-runner deletes. Scoped to the authenticated owner and lane; a pending delete rechecks
+ * ownership and the ask row under the delete gate's claim, so a restore before that claim refuses it.
+ */
+export async function cancelLaneRunnerCleanup(env: CloudEnv, userId: string, laneId: string): Promise<{ archives: number; asks: number }> {
+  if (!LANE_ID.test(laneId)) return { archives: 0, asks: 0 };
+  const [archives, asks] = await env.DB.batch([
+    env.DB.prepare(`delete from cloud_lane_archives where user_id = ? and lane_id = '${BORROWED}' and runner_lane_id = ?`).bind(userId, laneId),
+    env.DB.prepare("delete from cloud_delete_asks where user_id = ? and lane_id = ?").bind(userId, laneId),
+  ]);
+  return { archives: archives?.meta?.changes ?? 0, asks: asks?.meta?.changes ?? 0 };
 }
 
 /** Chats of one archive. A lane rarely has more than a few dozen. */
 const MAX_CHATS = 1_000;
+
+/** A local lane has no lane computer. Its brain reports lifecycle changes after
+ * committing them, even if the lane had no remaining chats at that point. */
+export async function routeRunnerLane(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
+  if (request.method !== "POST") return notFound();
+  const body = await readJson(request);
+  if (typeof body?.laneId !== "string" || !LANE_ID.test(body.laneId)) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+  switch (body.state) {
+    case "archived":
+      await archiveLaneRunners(env, userId, body.laneId, true, now);
+      break;
+    case "deleted":
+      await releaseLaneRunnerComputers(env, userId, body.laneId, now);
+      break;
+    case "restored":
+      await cancelLaneRunnerCleanup(env, userId, body.laneId);
+      break;
+    default:
+      return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+  }
+  return json({ ok: true });
+}
 
 /** `POST /cloud/runner-chat/archived { chatIds, archived }`: a brain archived or unarchived these chats. */
 export async function routeRunnerChatsArchived(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
@@ -201,6 +275,7 @@ export async function routeLaneArchive(request: Request, path: string, env: Clou
       .bind(body.archived ? 1 : 0, now, userId, laneId).run();
     if ((changed.meta?.changes ?? 0) !== 1) return notFound();
     await alsoBorrowed();
+    await archiveLaneRunners(env, userId, laneId, body.archived, now);
     return json({ ok: true });
   }
   if (computer.status !== "sleeping" && computer.status !== "stopped") return fail("computer_awake", "This lane is in use. Archive or unarchive it there.", 409);
@@ -211,11 +286,13 @@ export async function routeLaneArchive(request: Request, path: string, env: Clou
       on conflict (instance_id) do update set lane_id = excluded.lane_id, report_id = '', asked = 2, next_at = excluded.next_at
     `).bind(computer.instance_id, userId, laneId, now, now + RETRY_MS).run();
     await alsoBorrowed();
+    await archiveLaneRunners(env, userId, laneId, false, now);
     return json({ ok: true });
   }
   // For the save it rests with: anyone who uses the computer after this makes another, and then it never goes for this archive.
   await laneArchiveStatement(env, computer, { reportId: computer.backup_report_id ?? "", archivedAt: now, asked: true, nextAt: now + RETRY_MS }).run();
   await alsoBorrowed();
+  await archiveLaneRunners(env, userId, laneId, true, now);
   const stays = provider ? (await freeArchivedComputer(env, provider, computer.instance_id, computer)).stays : IN_USE_SENTENCE;
   return json({ ok: true, ...(stays ? { computerStays: stays } : {}) } satisfies CloudLaneArchived);
 }

@@ -173,7 +173,12 @@ extension HubInlineComposer {
       saveLastDestination(projectId: project.id, laneId: workAutoCreateLaneSentinelId)
       // Pricing v3: the opener is that chat's proof on a DAEX Cloud computer, as on Work's new chat.
       if sessionMode == .chat {
-        cloudNoteOpeningMessageSent(machineKey: target.machineKey, chatId: snapshot.chatSessionId, sync: syncService)
+        cloudNoteOpeningMessageSent(
+          machineKey: target.machineKey,
+          chatId: snapshot.chatSessionId,
+          laneId: isAutoCreateLane ? nil : (existingLane?.id ?? selectedLaneId),
+          sync: syncService
+        )
       }
       ADEHaptics.success()
       picksLead = false

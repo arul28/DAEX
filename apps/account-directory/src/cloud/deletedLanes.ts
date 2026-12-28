@@ -180,6 +180,8 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
         and deleted_lane_id is not null and exists (${undoable})
         and not exists (select 1 from cloud_deleted_lanes h where h.user_id = cloud_lane_backups.user_id and h.lane_id = cloud_lane_backups.deleted_lane_id and h.removing_at is not null)
     `).bind(userId, JSON.stringify(sharedMain), ...its)] : []),
+    env.DB.prepare(`delete from cloud_delete_asks where user_id = ? and lane_id = ? and exists (${undoable})`).bind(userId, laneId, ...its),
+    env.DB.prepare(`delete from cloud_lane_archives where user_id = ? and runner_lane_id = ? and exists (${undoable})`).bind(userId, laneId, ...its),
     env.DB.prepare(`delete from cloud_deleted_lanes where user_id = ? and lane_id = ? and exists (${undoable}) returning type`).bind(userId, laneId, ...its),
   ]);
   const listed = results[0];

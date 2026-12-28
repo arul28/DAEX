@@ -514,11 +514,13 @@ extension WorkSessionDestinationContent {
   }
 
   /// Pricing v3: a person sent this message from the chat's composer, so the
-  /// chat's DAEX Cloud computer (or the cloud iPhone it holds) is in use. The
-  /// computer is this chat's own machine, never the tab's (`sessionCloudMachineKey`).
+  /// chat's DAEX Cloud computer, one active borrowed runner it may share, or
+  /// the cloud iPhone it holds is in use. A cloud chat covers its own machine,
+  /// never a borrowed runner; a local lane chooses one active runner.
   /// Only the composer calls it: never a CLI session, an automation or an outside agent.
   func noteAdProofSent(_ messageId: String) {
-    let instanceId = personalChat ? nil : syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
+    let ownInstanceId = personalChat ? nil : syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
+    let instanceId = ownInstanceId ?? borrowedRunnerInstanceId
     cloudNoteMessageSent(instanceId: instanceId, sessionId: sessionId, messageId: messageId)
   }
 

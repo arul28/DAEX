@@ -180,14 +180,15 @@ extension WorkPhoneLaunchMachine {
           text: run.plan.sentText,
           refs: run.refs,
           clientSendId: run.clientSendId,
-          target: at(run)
+          target: at(run),
+          laneId: run.laneId
         )
       },
       openerCheck: { run, sessionId in
         try await calls.openerCheck(sessionId: sessionId, clientSendId: run.clientSendId, target: at(run))
       },
       openerArrived: { run, sessionId in
-        calls.noteOpenerSent(sessionId: sessionId, target: at(run))
+        calls.noteOpenerSent(sessionId: sessionId, target: at(run), laneId: run.laneId)
       },
       startCli: { run in
         try await calls.startCli(

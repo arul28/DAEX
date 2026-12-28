@@ -15,7 +15,13 @@
  *   (`releaseBorrowedComputersForChats`). Awake, it is saved and then deleted.
  *   Asleep, it goes only with the save it rests with, and never wakes for it.
  *   One that can't be saved stays listed and is tried again.
+ * - **A lane's shared runner** (`releaseLaneRunnerComputers`), scoped by
+ *   `cloud_chat_runners.lane_id` and recorded with `cloud_delete_asks.lane_id`.
+ *   The same save and approval gate applies; old chat cleanup never matches or
+ *   deletes it, and restoring the lane removes the pending ask
+ *   (`cancelLaneRunnerCleanup` in `laneArchive.ts`).
  */
+import { laneRunnerReleaseStatements } from "./laneRunnerStatements";
 import { RELEASED_RETRY_MS, dropAskStatements } from "./deleteAskRows";
 import { readInstance } from "./deleteSave";
 import { sendCloudEmail } from "./email";
@@ -29,21 +35,34 @@ import { logCloud, ownedComputer, parseJsonColumn, reportCloudFailure, type Clou
 const ASKS_PER_TICK = 5;
 /** After so many tries, `RELEASED_RETRY_MS` apart, an email that nobody takes is given up. */
 const MAX_TRIES = 5;
+const LANE_ID = /^[A-Za-z0-9._:-]{1,160}$/;
 
-type AskRow = { instance_id: string; user_id: string; asked_at: number | null; without_copy: number; body_json: string | null; chat_id: string | null; next_at: number };
+type AskRow = { instance_id: string; user_id: string; asked_at: number | null; without_copy: number; body_json: string | null; chat_id: string | null; lane_id: string | null; next_at: number };
 
 /** One delete that is this tick's to do. `how` null: it may not, and only says that the computer stays. */
 type MayRun = { at: number; body: Record<string, unknown>; how: Parameters<typeof deleteComputerAsAsked>[5] | null };
 
-/** The chat that is deleted still has it borrowed. */
-const RELEASED_SQL = "exists (select 1 from cloud_chat_runners r where r.instance_id = a.instance_id and r.chat_id = a.chat_id)";
+/**
+ * The chat that is deleted still has a legacy chat-owned runner there. A shared lane runner
+ * (`cloud_chat_runners.lane_id` non-empty) is never matched, even if the old chat id is its actor.
+ */
+const CHAT_RELEASED_SQL = `(coalesce(a.lane_id, '') = '' and a.chat_id is not null and exists (
+  select 1 from cloud_chat_runners r where r.instance_id = a.instance_id and r.user_id = a.user_id
+    and r.chat_id = a.chat_id and coalesce(r.lane_id, '') = ''
+))`;
+/** The lane is deleted and its shared runner is still owned by that lane. */
+const LANE_RELEASED_SQL = `(coalesce(a.lane_id, '') <> '' and a.chat_id is null and exists (
+  select 1 from cloud_chat_runners r where r.instance_id = a.instance_id and r.user_id = a.user_id
+    and r.lane_id = a.lane_id and coalesce(r.lane_id, '') <> ''
+))`;
 
 export async function runDeleteAsks(env: CloudEnv, provider: CloudProvider, now: number): Promise<number> {
   // A row outlives its computer when the provider lost it.
   await env.DB.prepare("delete from cloud_delete_asks where next_at <= ? and not exists (select 1 from cloud_computers c where c.instance_id = cloud_delete_asks.instance_id and c.deleted_at is null)").bind(now).run();
   const due = (await env.DB.prepare(`
-    select a.instance_id, a.user_id, a.asked_at, a.without_copy, a.body_json, a.chat_id, a.next_at from cloud_delete_asks a join cloud_computers c on c.instance_id = a.instance_id
-    where a.next_at <= ? and c.deleted_at is null and c.mac_delete_after_save_at is null and (a.asked_at is not null or ${RELEASED_SQL})
+    select a.instance_id, a.user_id, a.asked_at, a.without_copy, a.body_json, a.chat_id, a.lane_id, a.next_at from cloud_delete_asks a join cloud_computers c on c.instance_id = a.instance_id
+    where a.next_at <= ? and c.deleted_at is null and c.mac_delete_after_save_at is null
+      and (a.asked_at is not null or ${CHAT_RELEASED_SQL} or ${LANE_RELEASED_SQL})
     order by a.next_at limit ?
   `).bind(now, ASKS_PER_TICK).all<AskRow>()).results ?? [];
   const ended = await Promise.all(due.map(async (row): Promise<number> => {
@@ -52,7 +71,11 @@ export async function runDeleteAsks(env: CloudEnv, provider: CloudProvider, now:
       const computer = await ownedComputer(env, row.user_id, instanceId);
       const body = parseJsonColumn<Record<string, unknown>>(row.body_json, {}, { launchId: instanceId, column: "body_json" });
       const tries = (Number(body.tries) || 0) + 1;
-      const mayRun = !computer ? null : row.asked_at != null ? await takeOver(env, provider, row, row.asked_at, body, tries) : await releasedDelete(env, row, now);
+      const laneId = typeof row.lane_id === "string" && row.lane_id !== "" ? row.lane_id : null;
+      const mayRun = !computer ? null
+        : row.asked_at != null ? await takeOver(env, provider, row, row.asked_at, body, tries)
+        : laneId ? await releasedLaneDelete(env, row, laneId, now)
+        : await releasedDelete(env, row, now);
       if (!computer || !mayRun) return 0;
       let gone = false;
       try {
@@ -132,13 +155,33 @@ async function takeOver(env: CloudEnv, provider: CloudProvider, row: AskRow, ask
   return { at, body, how: { claimed: true } };
 }
 
-/** The delete of a computer whose chat is deleted: it takes its own claim, and stops when the chat is back. */
+/** The delete of a computer whose chat is deleted (legacy chat-owned only): it takes its own claim, and stops when the chat is back. */
 async function releasedDelete(env: CloudEnv, row: AskRow, now: number): Promise<MayRun | null> {
   // Written first, so overlapping ticks try it once.
-  const taken = await env.DB.prepare("update cloud_delete_asks set next_at = ? where instance_id = ? and next_at <= ? and asked_at is null").bind(now + RELEASED_RETRY_MS, row.instance_id, now).run();
+  const taken = await env.DB.prepare("update cloud_delete_asks set next_at = ? where instance_id = ? and next_at <= ? and asked_at is null and chat_id = ? and coalesce(lane_id, '') = ''")
+    .bind(now + RELEASED_RETRY_MS, row.instance_id, now, row.chat_id).run();
   if (taken.meta?.changes !== 1) return null;
-  const released = async () => await env.DB.prepare(`select 1 from cloud_delete_asks a where a.instance_id = ? and ${RELEASED_SQL}`).bind(row.instance_id).first() != null
+  const released = async () => await env.DB.prepare(`select 1 from cloud_delete_asks a where a.instance_id = ? and a.chat_id = ? and ${CHAT_RELEASED_SQL}`).bind(row.instance_id, row.chat_id).first() != null
     && await chatDeletedNow(env, row.user_id, row.chat_id!);
   if (!await released()) return null;
   return { at: Date.now(), body: { who: "system", reason: "chat_deleted" }, how: { origin: "system", released } };
+}
+
+/** The delete of a shared lane runner: it takes its own claim, and stops when the lane is restored (ask row gone) or no longer owns it. */
+async function releasedLaneDelete(env: CloudEnv, row: AskRow, laneId: string, now: number): Promise<MayRun | null> {
+  // Written first, so overlapping ticks try it once.
+  const taken = await env.DB.prepare("update cloud_delete_asks set next_at = ? where instance_id = ? and next_at <= ? and asked_at is null and lane_id = ? and chat_id is null")
+    .bind(now + RELEASED_RETRY_MS, row.instance_id, now, laneId).run();
+  if (taken.meta?.changes !== 1) return null;
+  const released = async () => await env.DB.prepare(`select 1 from cloud_delete_asks a where a.instance_id = ? and a.lane_id = ? and a.asked_at is null and a.chat_id is null and ${LANE_RELEASED_SQL}`)
+    .bind(row.instance_id, laneId).first() != null;
+  if (!await released()) return null;
+  return { at: Date.now(), body: { who: "system", reason: "lane_deleted" }, how: { origin: "system", released } };
+}
+
+/** Cancel starts, clear archive marks and queue saves in one transaction. */
+export async function releaseLaneRunnerComputers(env: CloudEnv, userId: string, laneId: string, now: number): Promise<{ cancelledLaunches: number; asked: number }> {
+  if (!LANE_ID.test(laneId)) return { cancelledLaunches: 0, asked: 0 };
+  const [cancelled, , stored] = await env.DB.batch(laneRunnerReleaseStatements(env, userId, laneId, now, "local"));
+  return { cancelledLaunches: cancelled?.meta?.changes ?? 0, asked: stored?.meta?.changes ?? 0 };
 }

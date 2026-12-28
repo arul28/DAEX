@@ -342,7 +342,7 @@ export function useChatActionsAvailability(wakeGeneration: number): ChatActionsA
             let livePin: OpenProjectBinding | null = currentPin;
             const restingKey = cloudMachineKeyAtRest(currentPin) ?? (machine.resting ? (machine.cloudMachineKey ?? null) : null);
             if (currentPin && restingKey && startSessionId && hasCloudConnectApi) {
-              await noteCloudPersonStart(null);
+              await noteCloudPersonStart(adeCloudInstanceIdForMachine({ machineKey: restingKey }), startSessionId);
               livePin = await awakeSessionPin(currentPin, startSessionId);
               if (isCurrent() && isSavedChatsPin(currentPin)) followRef.current = { sessionId: startSessionId, machineKey: restingKey };
             } else {

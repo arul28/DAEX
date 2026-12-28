@@ -65,10 +65,12 @@ function restLabel(power: CloudLanePower, mac: boolean, restart: CloudComputerRe
  * level, by the computer's id, so it works the same asleep and awake. Null
  * for a lane that is not on DAEX Cloud.
  */
-export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
+export function useCloudLaneMenu({ laneId, laneName, pin, chatId = null, onClose }: {
   laneId: string | null;
   laneName: string | null;
   pin: OpenProjectBinding | null | undefined;
+  /** The active chat/CLI session this menu belongs to, when known (for runner Start proofs). */
+  chatId?: string | null;
   onClose: () => void;
 }): CloudLaneMenu | null {
   const { computers } = useAdeCloudLaneComputers();
@@ -181,7 +183,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
       : atRest && startable
       ? action("cloud-wake", mac ? `Start ${CLOUD_MAC_NAME}` : "Wake computer", SunHorizon, () => {
         // The person's own Wake: Pricing v3 counts it as use. A failed wake says why in its own toast.
-        void noteCloudPersonStart(computer?.instanceId).then(() => { wakeAdeCloudLane(pin); });
+        void noteCloudPersonStart(computer?.instanceId, chatId).then(() => { wakeAdeCloudLane(pin); });
       })
       : null,
     life,

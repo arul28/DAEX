@@ -43,7 +43,7 @@ extension SyncService {
     for lane in AccountCloudStore.shared.lanesWithoutComputer { times[lane.laneId] = lane.archivedAt }
     for (laneId, edit) in cloudLaneArchiveEdits { times[laneId] = edit.archivedAt }
     guard !times.isEmpty else { return times }
-    for instance in cloudServerInstances where !instance.isGone && !instance.isResting {
+    for instance in cloudCurrentRunnerInstances(cloudServerInstances) where !instance.isGone && !instance.isResting {
       if let laneId = instance.laneId { times[laneId] = nil }
     }
     return times

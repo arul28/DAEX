@@ -15820,6 +15820,10 @@ export function createAgentChatService(args: {
     reopened(sessionId: string): void;
     /** It goes on under a new id (another machine, or back from Recently deleted): they go with it, and a waiting delete is cancelled. */
     moved(fromSessionId: string, toSessionId: string): void;
+    /** The lane itself was archived or deleted: report its shared runners even when it has no chats. */
+    laneEnded?(event: { laneId: string; ended: "archived" | "deleted" }): void;
+    /** The lane was restored or unarchived: cancel its pending cleanup. */
+    laneRestored?(laneId: string): void;
   };
   /**
    * Content-free hook fired after a session-metadata generation: on request,
@@ -119214,13 +119218,20 @@ ${schedule.prompt}`
    */
   const prepareCloudRunnerRelease = (laneId: string, ended: "archived" | "deleted"): (() => void) => {
     const sessionIds = collectLaneEndSessionIds(laneId).filter((sessionId) => !isChatMovedAway(sessionId));
+    const lane = laneId.trim();
     return () => {
       if (sessionIds.length > 0) tellCloudRunners(laneId, (runners) => runners.ended({ sessionIds, ended }));
+      if (lane) tellCloudRunners(lane, (runners) => runners.laneEnded?.({ laneId: lane, ended }));
     };
   };
 
   const cancelCloudRunnerReleaseForSessions = (sessionIds: readonly string[]): void => {
     for (const sessionId of sessionIds) notifyCloudRunnerChatReopened(sessionId);
+  };
+
+  const restoreCloudRunnerLane = (laneId: string): void => {
+    const lane = laneId.trim();
+    if (lane) tellCloudRunners(lane, (runners) => runners.laneRestored?.(lane));
   };
 
   /**
@@ -120079,6 +120090,7 @@ ${schedule.prompt}`
     releaseRemoteWorkForLane,
     prepareCloudRunnerRelease,
     cancelCloudRunnerReleaseForSessions,
+    restoreCloudRunnerLane,
     publishToolUse,
     toolCallerIsAmbiguous,
     disposeAll,

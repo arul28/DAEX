@@ -8,7 +8,7 @@ import { Dialog } from "../../ui/dialog";
 import { cleanupOrder, lastRunText, reportedPrOf, type DashLane } from "./cloudDashboardModel";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
-import { BORROWED_COMPUTER_GOES } from "../../cloudLane/borrowedLead";
+import { BORROWED_COMPUTER_GOES, SHARED_COMPUTER_GOES } from "../../cloudLane/borrowedLead";
 import { openLaneDelete } from "../../lanes/laneDelete/LaneDeleteDialog";
 import { cloudLaneDeleteTarget } from "../../lanes/laneDelete/laneDeleteTargets";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
@@ -119,7 +119,7 @@ export function CloudFreeUpSpace({
               </div>
               <div className="adecd-fl-meta">{lastRunText(lane, now)}</div>
               {/* One a chat borrowed holds no lane: there is no work to say anything about. */}
-              {lane.machine?.runnerChatId ? null : (
+              {lane.machine?.runnerLaneId || lane.machine?.runnerChatId ? null : (
                 <div className="adecd-fl-safe">
                   {lane.work ? (
                     <>
@@ -140,7 +140,7 @@ export function CloudFreeUpSpace({
                   on={choice === "delete"}
                   onPick={() => set("delete")}
                   title={lane.noLane ? "Delete the computer" : "Delete the lane"}
-                  hint={lane.machine?.runnerChatId ? BORROWED_COMPUTER_GOES : lane.noLane ? "The computer and its chats go." : "The lane, its computer and its chats go."}
+                  hint={lane.machine?.runnerLaneId ? SHARED_COMPUTER_GOES : lane.machine?.runnerChatId ? BORROWED_COMPUTER_GOES : lane.noLane ? "The computer and its chats go." : "The lane, its computer and its chats go."}
                   tone="crit"
                 />
               </div>

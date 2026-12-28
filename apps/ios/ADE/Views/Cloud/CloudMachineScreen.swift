@@ -464,6 +464,7 @@ struct CloudMachineControls: View {
         if machine.isMac, machine.isAwake {
           Button { ADEHaptics.light(); macScreenOpen = true } label: { Label("View screen", systemImage: "display") }
             .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork || machine.isBorrowed))
+            .disabled(busy)
         }
         if store.canManage {
           if idle != nil {
@@ -552,7 +553,8 @@ struct CloudMachineControls: View {
         }
       } else if machine.isBorrowed {
         if store.canManage {
-          Text("Deleting it removes everything saved only on it. \(CloudBorrowedDeleteWords.borrowerStays)")
+          let stays = machine.runnerLaneId != nil ? CloudBorrowedDeleteWords.laneBorrowerStays : CloudBorrowedDeleteWords.borrowerStays
+          Text("Deleting it removes everything saved only on it. \(stays)")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -593,7 +595,8 @@ struct CloudMachineControls: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       if machine.isBorrowed {
-        Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.borrowerStays))
+        let stays = machine.runnerLaneId != nil ? CloudBorrowedDeleteWords.laneBorrowerStays : CloudBorrowedDeleteWords.borrowerStays
+        Text(CloudBorrowedDeleteWords.message(stays: stays))
       } else {
         Text(cloudPrependingBorrowedDelete(
           syncService.cloudBorrowedInstances(onComputer: machine.instanceId),
@@ -896,7 +899,7 @@ extension CloudLaneDeleteTarget {
   /// The lane a listed computer was made for. Nil: it holds none, or it is a
   /// scout's or a borrowed one.
   init?(laneComputer instance: CloudServerInstance?, onDeleted: (@MainActor () async -> Void)? = nil) {
-    guard let instance, !instance.isGone, let laneId = instance.laneId, instance.runnerChatId == nil, instance.botId == nil else { return nil }
+    guard let instance, !instance.isGone, let laneId = instance.laneId, !instance.isBorrowed, instance.botId == nil else { return nil }
     self.init(
       instanceId: instance.id,
       accountMachineKey: instance.machineKey,

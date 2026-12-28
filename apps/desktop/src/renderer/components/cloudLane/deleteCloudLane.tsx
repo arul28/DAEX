@@ -13,7 +13,7 @@ import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvai
 import { cloudLaneDeleteUnderWay } from "./cloudLaneRemoval";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { borrowedComputerName, borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
-import { BORROWED_COMPUTER_GOES } from "./borrowedLead";
+import { BORROWED_COMPUTER_GOES, SHARED_COMPUTER_GOES } from "./borrowedLead";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -69,7 +69,7 @@ export async function deleteCloudLaneWithCheck(input: {
     const unnamed = laneName === borrowedComputerName(null, borrowed.os);
     if (input.askFirst && !await confirmDialog({
       title: `Delete ${unnamed ? `this ${borrowedComputerNoun(borrowed.os)}` : laneName}?`,
-      message: BORROWED_COMPUTER_GOES,
+      message: borrowed.laneId ? SHARED_COMPUTER_GOES : BORROWED_COMPUTER_GOES,
       icon: <CloudMark size={16} brand />,
       confirmLabel: "Delete computer",
       destructive: true,

@@ -97,6 +97,12 @@ import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/servi
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { externalChatContext, externalChatLatestTurn, getExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
 import { DELETE_REMOTE_WORK_COPY_TOOL, mayDeleteRemoteWorkCopy, REMOTE_WORK_COPY_NOT_YOURS } from "./services/account/remoteWorkCopyDelete";
+import {
+  workspaceTargetFor,
+  syntheticOwner,
+  WorkspaceTargetError,
+  type ResolvedWorkspace,
+} from "./services/account/workspaceTarget";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
 import {
@@ -3886,6 +3892,79 @@ function requireCallerFolderCopy(owner: string, folder: unknown): RemoteFolderCo
 /** How many of the files a sync kept in place an answer names. */
 const REMOTE_WORK_KEPT_FILES_SHOWN = 20;
 
+function workspaceRpcError(error: unknown): JsonRpcError {
+  if (error instanceof JsonRpcError) return error;
+  if (error instanceof WorkspaceTargetError) {
+    return new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, {
+      code: error.code,
+      ...(error.retryable ? { retryable: true } : {}),
+    });
+  }
+  return new JsonRpcError(JsonRpcErrorCode.invalidRequest, error instanceof Error ? error.message : String(error));
+}
+
+const WORKSPACE_ID_VALUE = /^[0-9a-f]{64}$/;
+
+/** The canonical workspace id a source brain stamps on a remote command, when it is one. */
+function workspaceIdOf(value: unknown): string | null {
+  const id = asOptionalTrimmedString(value);
+  return id && WORKSPACE_ID_VALUE.test(id) ? id : null;
+}
+
+/**
+ * The open two-way workspace a foreign command names by its canonical id, or
+ * null when no such workspace is open here (the legacy work-copy path then
+ * applies). State errors still propagate rather than silently falling back.
+ */
+function resolveNamedWorkspace(
+  runtime: AdeRuntime,
+  peerDeviceId: string,
+  workspaceId: string | null,
+): ResolvedWorkspace | null {
+  if (!workspaceId) return null;
+  try {
+    return workspaceTargetFor(runtime).resolveForCommand(peerDeviceId, workspaceId);
+  } catch (error) {
+    if (error instanceof WorkspaceTargetError && error.code === "workspace_not_open") return null;
+    throw workspaceRpcError(error);
+  }
+}
+
+/**
+ * The open two-way workspace a foreign command names (`remoteWork.workspace`),
+ * or null for the legacy work-copy flow. A named but unopened workspace is a
+ * retryable refusal so the source opens it first.
+ */
+function resolveCommandWorkspace(
+  runtime: AdeRuntime,
+  session: SessionState,
+  remoteWork: Record<string, unknown>,
+): ResolvedWorkspace | null {
+  if (!("workspace" in remoteWork) || remoteWork.workspace === undefined) return null;
+  const owner = workCopyOwner(session);
+  const foreign = parseForeignCallerSessionId(owner);
+  if (!foreign) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "A workspace is kept here only for commands sent from another machine.",
+    );
+  }
+  const workspaceId = workspaceIdOf(remoteWork.workspaceId);
+  if (workspaceId && isRecord(remoteWork.workspace) && typeof remoteWork.workspace.id === "string"
+    && remoteWork.workspace.id !== workspaceId) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "The workspace id does not match its binding.",
+      { code: "invalid_binding" },
+    );
+  }
+  try {
+    return workspaceTargetFor(runtime).resolveForCommand(foreign.peerDeviceId, remoteWork.workspace);
+  } catch (error) {
+    throw workspaceRpcError(error);
+  }
+}
+
 /** What a prepared copy adds to an answer's `workCopy`: files its sync kept in place, and (`--code as-is`) its commit. */
 type RemoteWorkCopyExtras = { keptFiles?: string[]; copyHead?: RemoteWorkPrepareResult["copyHead"] };
 
@@ -3911,25 +3990,90 @@ function remoteWorkDeviceScope(
   sync?: "none",
   prepareOptions: RemoteWorkPrepareOptions = {},
 ) {
-  const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, ...rest } = deviceArgs;
-  const folder = callerFolderCopy(session, (remoteWork as Record<string, unknown>).folder);
+  const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, workspaceId: scopedWorkspaceId, ...rest } = deviceArgs;
+  const remoteWorkRecord = isRecord(remoteWork) ? remoteWork : {};
+  const workspaceId = workspaceIdOf(remoteWorkRecord.workspaceId) ?? workspaceIdOf(scopedWorkspaceId);
+  const workspace = resolveCommandWorkspace(runtime, session, remoteWorkRecord);
+  if (workspace) {
+    // A two-way workspace already opened by the source: use it as it is, with
+    // no sync or busy lock, so parallel commands can run in it.
+    const extras: RemoteWorkCopyExtras = {};
+    return {
+      rest,
+      laneId: workspace.laneId,
+      workspaceRoot: workspace.root as string | null,
+      copyExists: (): boolean => true,
+      prepare: async (): Promise<() => void> => {
+        if (remoteWorkRecord.reportHead === true && workspace.storage === "git") {
+          extras.copyHead = await workCopiesFor(runtime).describeCopyHead(workspace.root);
+        }
+        return () => undefined;
+      },
+      withWorkCopy: (value: unknown): unknown => (isRecord(value) ? { ...value, workCopy: { laneId: workspace.laneId, ...extras } } : value),
+    };
+  }
+  const folder = callerFolderCopy(session, remoteWorkRecord.folder);
   if (folder) {
     // A person's own folder (no git) the caller synced here first: the copy is ready as it is.
     return {
       rest,
       laneId: folder.laneId,
+      workspaceRoot: folder.path as string | null,
       copyExists: (): boolean => true,
       prepare: async (): Promise<() => void> => () => undefined,
       withWorkCopy: (value: unknown): unknown => (isRecord(value) ? { ...value, workCopy: { laneId: folder.laneId, folder: true } } : value),
     };
   }
-  const laneId = remoteWorkLaneIdFor(workCopyOwner(session));
-  const request = { ...(remoteWork as Record<string, unknown>), ...(sync ? { sync } : {}) };
+  if (remoteWorkRecord.deviceOnly === true) {
+    // A screen-only/device command on a borrowed computer needs no Git copy:
+    // it gets a stable per-actor device identity and empty managed folder,
+    // and never creates a checkout or touches a repository.
+    const owner = workCopyOwner(session);
+    const foreign = parseForeignCallerSessionId(owner);
+    if (!foreign) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "A workspace is kept here only for commands sent from another machine.",
+      );
+    }
+    let identity: { laneId: string; root: string };
+    try {
+      identity = workspaceTargetFor(runtime).deviceOnlyIdentity(foreign.peerDeviceId, workspaceId ?? owner);
+    } catch (error) {
+      throw workspaceRpcError(error);
+    }
+    return {
+      rest,
+      laneId: identity.laneId,
+      workspaceRoot: identity.root,
+      copyExists: (): boolean => true,
+      prepare: async (): Promise<() => void> => () => undefined,
+      withWorkCopy: (value: unknown): unknown => (isRecord(value) ? { ...value, workCopy: { laneId: identity.laneId } } : value),
+    };
+  }
+  const owner = workCopyOwner(session);
+  const foreign = parseForeignCallerSessionId(owner);
+  const openWorkspace = foreign ? resolveNamedWorkspace(runtime, foreign.peerDeviceId, workspaceId) : null;
+  if (openWorkspace) {
+    // A read or follow-up on a workspace already opened here: use the same
+    // copy and lane as the workspace, without syncing or holding a busy lock.
+    return {
+      rest,
+      laneId: openWorkspace.laneId,
+      workspaceRoot: openWorkspace.root as string | null,
+      copyExists: (): boolean => true,
+      prepare: async (): Promise<() => void> => () => undefined,
+      withWorkCopy: (value: unknown): unknown => (isRecord(value) ? { ...value, workCopy: { laneId: openWorkspace.laneId } } : value),
+    };
+  }
+  const laneId = remoteWorkLaneIdFor(owner);
+  const request = { ...remoteWorkRecord, ...(sync ? { sync } : {}) };
   // What the prepared copy adds to the answer's `workCopy`.
   let extras: RemoteWorkCopyExtras = {};
   return {
     rest,
     laneId,
+    workspaceRoot: null as string | null,
     copyExists: (): boolean => findRemoteWorkCopyForLane(runtime.projectRoot, laneId) !== null,
     prepare: async (): Promise<() => void> => {
       const { prepared } = await prepareCallerWorkCopy(runtime, session, request, prepareOptions);
@@ -4005,6 +4149,7 @@ function remoteWorkSurfaceScope(
 ): {
   args: Record<string, unknown>;
   laneId: string | null;
+  workspaceRoot: string | null;
   prepare: (() => Promise<() => void>) | null;
   answer: ((value: unknown) => unknown) | null;
 } {
@@ -4036,10 +4181,16 @@ function remoteWorkSurfaceScope(
   };
   const copyExists = remote.copyExists();
   if (rules.laneFree.has(action)) {
-    return { args: remote.rest, laneId: copyExists ? remote.laneId : null, prepare: null, answer: copyExists ? answer : null };
+    return { args: remote.rest, laneId: copyExists ? remote.laneId : null, workspaceRoot: remote.workspaceRoot, prepare: null, answer: copyExists ? answer : null };
   }
   const usesCopy = rules.copyMaking.has(action) || copyExists;
-  return { args: remote.rest, laneId: remote.laneId, prepare: usesCopy ? remote.prepare : null, answer: usesCopy ? answer : null };
+  return {
+    args: remote.rest,
+    laneId: remote.laneId,
+    workspaceRoot: remote.workspaceRoot,
+    prepare: usesCopy ? remote.prepare : null,
+    answer: usesCopy ? answer : null,
+  };
 }
 
 /**
@@ -4048,13 +4199,13 @@ function remoteWorkSurfaceScope(
  * in the chat's work copy. An absolute path names the caller's machine and is
  * refused, as is a folder outside the copy.
  */
-function remoteWorkLaunchCwd(runtime: AdeRuntime, laneId: string, cwd: unknown): string | null {
+function remoteWorkLaunchCwd(runtime: AdeRuntime, laneId: string, cwd: unknown, workspaceRoot?: string | null): string | null {
   const relative = asOptionalTrimmedString(cwd);
   if (!relative) return null;
   if (path.isAbsolute(relative) || /^[a-zA-Z]:/.test(relative)) {
     throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "--cwd from another machine must be a folder inside the checkout, relative to its top.");
   }
-  const copyPath = findRemoteWorkCopyForLane(runtime.projectRoot, laneId)?.path;
+  const copyPath = workspaceRoot ?? findRemoteWorkCopyForLane(runtime.projectRoot, laneId)?.path;
   if (!copyPath) return null;
   const resolved = path.resolve(copyPath, relative);
   if (!isPathWithinAuthorizedRoot(copyPath, resolved)) {
@@ -4150,6 +4301,38 @@ async function prepareRemoteWorkShell(
       workCopy: { path: scratchDir, created: true, synced: false, laneId: remoteWorkLaneIdFor(owner), scratch: true },
       done: () => {},
       scratchDir,
+    };
+  }
+  const workspace = resolveCommandWorkspace(runtime, session, remoteWork);
+  if (workspace) {
+    // The source already opened and syncs this workspace. Use the existing
+    // copy without resetting it or holding a copy-wide busy lock, so parallel
+    // commands run together; the caller's foreign id stays the terminal owner.
+    const owner = workCopyOwner(session);
+    return {
+      args: {
+        ...launch,
+        title: asOptionalTrimmedString(ptyArgs.title) ?? (command ? command.slice(0, 120) : "Shell for a chat on another machine"),
+        cols,
+        rows,
+        laneId: primary.laneId,
+        cwd: workspace.root,
+        allowExternalCwd: true,
+        chatSessionId: owner,
+        toolType: "shell",
+        tracked: true,
+      },
+      workCopy: {
+        path: workspace.root,
+        created: false,
+        synced: remoteWork.sync !== "none",
+        laneId: workspace.laneId,
+        ...(remoteWork.reportHead === true && workspace.storage === "git"
+          ? { copyHead: await workCopiesFor(runtime).describeCopyHead(workspace.root) }
+          : {}),
+      },
+      done: () => {},
+      scratchDir: null,
     };
   }
   const { owner, laneId, prepared } = await prepareCallerWorkCopy(runtime, session, remoteWork);
@@ -8230,7 +8413,7 @@ async function runTool(args: {
         if (input != null && !isRecord(input)) invalid("Expected object arguments.");
         const fields = safeObject(input);
         const routing = domain === "cloud_phone" ? ["chatSessionId", "approval"]
-          : ["chatSessionId", "source", "remoteWork", "remoteWorkFolder", "noRecord"];
+          : ["chatSessionId", "source", "remoteWork", "remoteWorkFolder", "noRecord", "workspaceId"];
         for (const key of Object.keys(fields)) {
           if (keys.includes(key) || routing.includes(key)) continue;
           const replacement = domain === "android_emulator" ? "apkPath" : domain === "cloud_phone" ? "appPath" : "appBundlePath";
@@ -8824,6 +9007,7 @@ async function runTool(args: {
         result = listAuthorizedPtySessions(runtime, session, `run_ade_action:pty.${action}`, scopedObjectArgs);
         scopedResultHandled = true;
       } else if (action === "create" && isRecord(scopedObjectArgs.remoteWork)) {
+        const workspaceShell = isRecord(scopedObjectArgs.remoteWork.workspace);
         const prepared = await prepareRemoteWorkShell(runtime, session, scopedObjectArgs);
         scopedObjectArgs = prepared.args;
         const scratchDir = prepared.scratchDir;
@@ -8840,6 +9024,7 @@ async function runTool(args: {
           // lists and closes it.
           const createdId = isRecord(value) ? asOptionalTrimmedString(value.sessionId) : null;
           if (createdId) {
+            if (workspaceShell) workspaceTargetFor(runtime).trackShell(prepared.workCopy.laneId, createdId);
             try {
               runtime.sessionService.archiveSession(createdId);
             } catch (error) {
@@ -9112,7 +9297,7 @@ async function runTool(args: {
             // A refused `--cwd` must not leave the copy busy: the call's
             // `finally` that frees it is not reached from here.
             try {
-              const cwd = remoteWorkLaunchCwd(runtime, laneId, callerCwd);
+              const cwd = remoteWorkLaunchCwd(runtime, laneId, callerCwd, remote.workspaceRoot);
               if (cwd) scopedObjectArgs = { ...scopedObjectArgs, cwd };
             } catch (error) {
               done();
@@ -9163,17 +9348,23 @@ async function runTool(args: {
         // whichever simulator this Mac has booted, and `mine` on the device it
         // made. With no copy it stays the machine's. A read about a person's
         // own folder (`remoteWorkFolder`) is about that folder's copy only.
-        const { remoteWorkFolder, ...readArgs } = appleArgs;
+        const { remoteWorkFolder, workspaceId: scopedWorkspaceId, ...readArgs } = appleArgs;
         appleArgs = readArgs;
+        const workspaceId = workspaceIdOf(scopedWorkspaceId) ?? workspaceIdOf(toolArgs.workspaceId);
         const owner = asOptionalTrimmedString(session.identity.chatSessionId);
         const foreign = owner ? parseForeignCallerSessionId(owner) : null;
         if (isRecord(remoteWorkFolder)) {
           const copy = foreign ? findRemoteFolderCopy(foreign.peerDeviceId, remoteWorkFolder.id) : null;
           if (copy) appleArgs = { ...appleArgs, laneId: copy.laneId };
         } else {
-          const copyLaneId = foreign ? remoteWorkLaneIdFor(owner!) : null;
-          if (copyLaneId && findRemoteWorkCopyForLane(runtime.projectRoot, copyLaneId)) {
-            appleArgs = { ...appleArgs, laneId: copyLaneId };
+          const workspace = foreign ? resolveNamedWorkspace(runtime, foreign.peerDeviceId, workspaceId) : null;
+          if (workspace) {
+            appleArgs = { ...appleArgs, laneId: workspace.laneId };
+          } else {
+            const copyLaneId = foreign ? remoteWorkLaneIdFor(owner!) : null;
+            if (copyLaneId && findRemoteWorkCopyForLane(runtime.projectRoot, copyLaneId)) {
+              appleArgs = { ...appleArgs, laneId: copyLaneId };
+            }
           }
         }
       }
@@ -10839,7 +11030,8 @@ async function runTool(args: {
     // A chat on another machine deleting its own work copy here
     // (`ade shell clean --machine <this machine>`).
     const owner = asOptionalTrimmedString(session.identity.chatSessionId);
-    if (!owner || !parseForeignCallerSessionId(owner)) {
+    const foreign = owner ? parseForeignCallerSessionId(owner) : null;
+    if (!owner || !foreign) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
     }
     // In every checkout of this repository here (`releaseChatRemoteWork`).
@@ -10851,6 +11043,29 @@ async function runTool(args: {
     const ended = toolArgs.ended === true;
     const keepUnsynced = toolArgs.keepUnsynced === true;
     const laneId = asOptionalTrimmedString(toolArgs.laneId);
+    const workspace = resolveNamedWorkspace(runtime, foreign.peerDeviceId, workspaceIdOf(toolArgs.workspaceId));
+    if (workspace) {
+      if (laneId && laneId !== remoteWorkLaneIdFor(owner) && laneId !== workspace.laneId) {
+        throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+      }
+      const legacy = await releaseRemoteWorkCopies(runtime, {
+        projectRoot: runtime.projectRoot,
+        owner,
+        ended,
+        keepUnsynced,
+        everyProject: Boolean(laneId),
+        sameRepository: remoteWorkSameRepository(runtime.logger),
+      });
+      // A live two-way workspace belongs to its lane (shared by that lane's
+      // chats), not one chat: a single chat's release keeps the workspace.
+      return {
+        ...legacy,
+        kept: [
+          ...(Array.isArray(legacy.kept) ? legacy.kept : []),
+          { projectRoot: runtime.projectRoot, path: workspace.root, reason: "A shared workspace is kept while its lane is in use." },
+        ],
+      };
+    }
     if (laneId && laneId !== remoteWorkLaneIdFor(owner)) {
       throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
     }
@@ -10920,8 +11135,19 @@ async function runTool(args: {
     // here hold its work copy, so its `--machine` calls keep landing in the
     // one that has it (`agentMachineBridge`). Its own copies only.
     const owner = asOptionalTrimmedString(session.identity.chatSessionId);
-    if (!owner || !parseForeignCallerSessionId(owner)) {
+    const foreign = owner ? parseForeignCallerSessionId(owner) : null;
+    if (!owner || !foreign) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
+    }
+    const id = workspaceIdOf(toolArgs.workspaceId);
+    if (id) {
+      // The last-opened project can be a different checkout of this
+      // repository. Find the registered owner before opening its record.
+      const linked = remoteWorkCopiesInRepo(runtime.projectRoot, syntheticOwner(foreign.peerDeviceId, id),
+        undefined, runtime.logger, remoteWorkSameRepository(runtime.logger));
+      if (linked.length) return { projectRoots: linked.map((copy) => copy.projectRoot) };
+      const workspace = resolveNamedWorkspace(runtime, foreign.peerDeviceId, id);
+      return { projectRoots: workspace ? [runtime.projectRoot] : [] };
     }
     const copies = remoteWorkCopiesInRepo(runtime.projectRoot, owner, undefined, runtime.logger, remoteWorkSameRepository(runtime.logger));
     return { projectRoots: copies.map((copy) => copy.projectRoot) };
@@ -10989,13 +11215,33 @@ async function runTool(args: {
     // the calling chat's own work copy here. The copy is the one its foreign
     // session id owns; the caller names only a path inside it.
     const owner = asOptionalTrimmedString(session.identity.chatSessionId);
-    if (!owner || !parseForeignCallerSessionId(owner)) {
+    const foreign = owner ? parseForeignCallerSessionId(owner) : null;
+    if (!owner || !foreign) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
     }
     const files = remoteWorkFilesFor(runtime);
     const op: RemoteWorkFileOp | null = isRemoteWorkFileOp(toolArgs.op) ? toolArgs.op : null;
+    const workspaceId = workspaceIdOf(toolArgs.workspaceId)
+      ?? workspaceIdOf(isRecord(toolArgs.remoteWork) ? toolArgs.remoteWork.workspaceId : null);
     try {
+      if (op === "folder_workspace" || (op === "folder_state" && toolArgs.workspaceSync === 1)) {
+        const { handleFolderWorkspace } = await import("../../desktop/src/main/services/remoteWork/workspaceFolder");
+        return await handleFolderWorkspace({
+          peerDeviceId: parseForeignCallerSessionId(owner)?.peerDeviceId ?? "",
+          folderId: isRecord(toolArgs.folder) ? toolArgs.folder.id : null,
+          sourceName: isRecord(toolArgs.folder) ? toolArgs.folder.name : null,
+          machineName: externalChatContext(owner)?.machineName ?? null,
+          request: op === "folder_state" ? { type: "open" } : toolArgs.request,
+        });
+      }
       switch (op) {
+        case "workspace": {
+          const foreign = parseForeignCallerSessionId(owner);
+          if (!foreign) {
+            throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
+          }
+          return await workspaceTargetFor(runtime).handleFileOp(foreign.peerDeviceId, toolArgs);
+        }
         case "folder_state": {
           // A person's own folder from the calling machine: its copy here
           // (made when missing) and what the last sync left in it.
@@ -11031,8 +11277,13 @@ async function runTool(args: {
             const copy = requireCallerFolderCopy(owner, toolArgs.folder);
             return files.beginPush({ owner, copyRoot: copy.incoming, path: toolArgs.path, size: toolArgs.size, sha256: toolArgs.sha256 });
           }
-          // Made at the caller's commit when missing, used as it is otherwise
-          // (as a lane-less Android call does): a push never syncs the copy.
+          // In the caller's open two-way workspace when it has one; otherwise
+          // made at the caller's commit when missing, used as it is (as a
+          // lane-less Android call does): a push never syncs the copy.
+          const workspace = resolveNamedWorkspace(runtime, foreign.peerDeviceId, workspaceId);
+          if (workspace) {
+            return files.beginPush({ owner, copyRoot: workspace.root, path: toolArgs.path, size: toolArgs.size, sha256: toolArgs.sha256 });
+          }
           const remoteWork = isRecord(toolArgs.remoteWork) ? toolArgs.remoteWork : {};
           const { owner: copyOwner, prepared } = await prepareCallerWorkCopy(runtime, session, { ...remoteWork, sync: "none" });
           try {
@@ -11047,10 +11298,14 @@ async function runTool(args: {
           return files.commitPush(owner, toolArgs.transferId);
         case "push_abort":
           return files.abortPush(owner, toolArgs.transferId);
-        case "pull_stat":
-          return await files.statForPull(existingCallerWorkCopyPath(runtime, owner), toolArgs.path);
-        case "pull_chunk":
-          return files.readChunk(existingCallerWorkCopyPath(runtime, owner), toolArgs.path, toolArgs.offset);
+        case "pull_stat": {
+          const workspace = resolveNamedWorkspace(runtime, foreign.peerDeviceId, workspaceId);
+          return await files.statForPull(workspace?.root ?? existingCallerWorkCopyPath(runtime, owner), toolArgs.path);
+        }
+        case "pull_chunk": {
+          const workspace = resolveNamedWorkspace(runtime, foreign.peerDeviceId, workspaceId);
+          return await files.readChunk(workspace?.root ?? existingCallerWorkCopyPath(runtime, owner), toolArgs.path, toolArgs.offset);
+        }
         default:
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `work_copy_file has no step '${asOptionalTrimmedString(toolArgs.op) ?? ""}'.`);
       }
@@ -11058,6 +11313,7 @@ async function runTool(args: {
       if (error instanceof RemoteWorkFileError || error instanceof RemoteFolderError) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
       }
+      if (error instanceof WorkspaceTargetError) throw workspaceRpcError(error);
       if (error instanceof JsonRpcError) throw error;
       throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error instanceof Error ? error.message : String(error));
     }

@@ -259,6 +259,9 @@ export const CLOUD_PATHS = {
   runnerChat: "/cloud/runner-chat",
   /** `POST { chatIds, archived }`: these chats were archived, so what they borrowed goes once it rests with nothing to lose (`laneArchive.ts`), or came back. An older server answers 404. */
   runnerChatsArchived: "/cloud/runner-chat/archived",
+  runnerLane: "/cloud/runner-lane",
+  /** Only a signed-in local brain registers a chat or tracked CLI for a lane. */
+  runnerMembership: "/cloud/runner-membership",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -724,12 +727,14 @@ export type CloudInstance = {
    * and never as asleep. Absent from an older server: null.
    */
   botId?: string | null;
-  /**
-   * The local chat this computer is a borrowed DAEX Cloud runner for
-   * (`CloudRunnerLaunchRequest`); null for any other computer. Shown in that
-   * chat's header card and Settings › DAEX Cloud, never as a lane.
-   */
+  /** A chat-scoped runner only. Older clients release these when deleting that chat. */
   runnerChatId?: string | null;
+  /** The borrowing lane, distinct from a Cloud computer hosting a lane. */
+  runnerLaneId?: string | null;
+  /** Changes when a replacement takes over the workspace. */
+  runnerGeneration?: number;
+  /** The account is restarting this runner or moving its workspace. Both ends are unavailable. */
+  runnerBusy?: boolean;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
   /**
@@ -4617,8 +4622,12 @@ export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
 export type CloudRunnerLaunchRequest = CloudShapeAsk & {
   launchId: string;
   kind: "runner";
-  /** The local chat session id that owns this borrowed runner. */
+  /** The requesting session. Owns the runner only outside a lane. */
   chatSessionId: string;
+  /** Resolved by the requesting brain from the session's workspace. */
+  runnerLaneId?: string | null;
+  /** Use the same template key as a Cloud lane when selecting a warm snapshot. */
+  setupKey?: string;
   /** `"linux"` (default) or `"mac"` (when Cloud Mac is offered to the account). */
   os?: CloudComputerOs;
   /** Linux tier size (`small`, `medium`, `large`, `xlarge`); defaults to `small`. Ignored for Mac. */
@@ -4639,6 +4648,8 @@ export type CloudRunnerLaunchRequest = CloudShapeAsk & {
 /** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
 export type CloudRunnerLaunchFacts = {
   chatSessionId: string;
+  runnerLaneId?: string | null;
+  setupKey?: string;
   os: CloudComputerOs;
   /** Null for a Mac, and for a size with no tier (`shapeId` names it). */
   sizeId: CloudTierId | null;
@@ -7131,10 +7142,14 @@ export type CloudAdProofAnswer = { counted: boolean; reason?: CloudAdProofRefusa
  * on one of the account's cloud computers, before the app starts it. Counted
  * like a message the person sent there, so the computer has the price with
  * ads from its first minute. `startId`: the press's own id; one counts once.
+ * `chatId`: the actual sending chat or tracked CLI session, when the app knows
+ * it (required to prove a start on a lane's shared runner; omitted by older
+ * callers).
  */
 export type CloudAdStartedRequest = {
   instanceId: string;
   startId: string;
+  chatId?: string;
 };
 
 /** `GET /public/pricing`: no auth, CORS `*`, never cached. For the website. */

@@ -23,6 +23,7 @@ import { terminateProcessTree } from "../shared/processExecution";
 import type { Logger } from "../logging/logger";
 import { redactGitOutput } from "../../utils/redaction";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
+import { cloneEntryPreservingSymlinks } from "../lanes/hotSpareFs";
 
 /** A cloud lane's clone: blobless; `cloneArgsFor` output holding it means the clone is partial. */
 export const PARTIAL_CLONE_FILTER = "--filter=blob:none";
@@ -924,11 +925,18 @@ export async function syncSnapshotCheckout(
   };
 }
 
-const seededSnapshotWorktrees = new Set<string>();
+/**
+ * Worktrees whose warm `node_modules` came from the computer's snapshot, and
+ * the setup input fingerprint that was active when it was seeded (null for the
+ * normal lane path, which checks the snapshot's lockfile fingerprint instead).
+ */
+const seededSnapshotWorktrees = new Map<string, string | null>();
 
-/** True if `seedWorktreeNodeModulesFromSnapshot` already moved a warm snapshot's `node_modules` into `worktreePath`. */
-export function wasWorktreeSeededFromSnapshot(worktreePath: string): boolean {
-  return seededSnapshotWorktrees.has(pathKey(path.resolve(worktreePath)));
+/** True if `seedWorktreeNodeModulesFromSnapshot` / `cloneWorktreeNodeModulesFromSnapshot` seeded `worktreePath` (for this input fingerprint, when one is given). */
+export function wasWorktreeSeededFromSnapshot(worktreePath: string, fingerprint?: string): boolean {
+  const key = pathKey(path.resolve(worktreePath));
+  if (!seededSnapshotWorktrees.has(key)) return false;
+  return fingerprint === undefined || seededSnapshotWorktrees.get(key) === fingerprint;
 }
 
 /**
@@ -940,6 +948,7 @@ export function seedWorktreeNodeModulesFromSnapshot(
   primaryRoot: string,
   worktreePath: string,
   logger?: Pick<Logger, "info" | "warn">,
+  options: { fingerprint?: string } = {},
 ): boolean {
   const source = path.join(primaryRoot, "node_modules");
   const dest = path.join(worktreePath, "node_modules");
@@ -948,7 +957,7 @@ export function seedWorktreeNodeModulesFromSnapshot(
     if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
     if (fs.existsSync(dest)) return false;
     fs.renameSync(source, dest);
-    seededSnapshotWorktrees.add(pathKey(path.resolve(worktreePath)));
+    seededSnapshotWorktrees.set(pathKey(path.resolve(worktreePath)), options.fingerprint ?? null);
     logger?.info("lane_env_init.snapshot_node_modules_seeded", { primaryRoot, worktreePath });
     return true;
   } catch (error) {
@@ -958,6 +967,153 @@ export function seedWorktreeNodeModulesFromSnapshot(
       error: error instanceof Error ? error.message : String(error),
     });
     return false;
+  }
+}
+
+/** Whether `rootPath/node_modules` exists as a non-empty real directory (never a link out of the worktree). */
+export function worktreeNodeModulesPresent(rootPath: string): boolean {
+  const dir = path.join(rootPath, "node_modules");
+  try {
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    return fs.readdirSync(dir).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export type WarmDependencyCloneResult =
+  | "seeded"
+  | "exists"
+  | "no-snapshot"
+  | "missing-source"
+  | "lockfile-mismatch"
+  | "clone-unsupported"
+  | "failed";
+
+/**
+ * A file with bytes that can be used to probe whether this destination
+ * filesystem can reflink-clone from the source tree. Never writes to the
+ * source; only the copy in the destination is temporary and removed at once.
+ */
+function cowProbeSourceFile(rootPath: string): string | null {
+  const candidates = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "package.json"];
+  for (const name of candidates) {
+    const file = path.join(rootPath, name);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile() && stat.size > 0) return file;
+    } catch {
+      continue;
+    }
+  }
+  try {
+    const root = path.join(rootPath, "node_modules");
+    for (const name of fs.readdirSync(root)) {
+      if (name.startsWith(".")) continue;
+      const entry = path.join(root, name);
+      const stat = fs.lstatSync(entry);
+      if (stat.isFile() && stat.size > 0) return entry;
+      if (stat.isDirectory()) {
+        for (const child of fs.readdirSync(entry)) {
+          const nested = path.join(entry, child);
+          const inner = fs.lstatSync(nested);
+          if (inner.isFile() && inner.size > 0) return nested;
+        }
+      }
+    }
+  } catch {
+    // No file to probe with: caller treats as unsupported.
+  }
+  return null;
+}
+
+/**
+ * Whether a copy-on-write clone of a file from `sourceRoot` into `destRoot`
+ * can be made here. A disk without reflink support (ext4 without reflink,
+ * NTFS, cross-volume copies) answers false instead of silently falling back to
+ * a full tree copy: the caller then runs the normal install from warm package
+ * caches.
+ */
+function copyOnWriteAvailable(sourceRoot: string, destRoot: string): boolean {
+  const probeSource = cowProbeSourceFile(sourceRoot);
+  if (!probeSource) return false;
+  const probeDest = path.join(destRoot, `.ade-cow-probe-${crypto.randomUUID()}`);
+  try {
+    fs.mkdirSync(destRoot, { recursive: true });
+    fs.copyFileSync(probeSource, probeDest, fs.constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(probeDest, { force: true });
+  }
+}
+
+/**
+ * Seeds a managed copy's `node_modules` from the cloud snapshot's harvested
+ * primary `node_modules` using isolated copy-on-write clones. The source tree
+ * is never moved and no mutable directory is shared: a file edited in the
+ * copy only changes the copy. Only runs when the snapshot's lockfile
+ * fingerprint and both checkouts' lockfiles agree; when the disk cannot clone
+ * or the fingerprint differs, nothing is copied and the normal dependency
+ * install runs from package caches.
+ */
+export async function cloneWorktreeNodeModulesFromSnapshot(
+  primaryRoot: string,
+  worktreePath: string,
+  options: {
+    logger?: Pick<Logger, "info" | "warn">;
+    fingerprint?: string;
+    snapshotLockfileFingerprint?: string | null;
+  } = {},
+): Promise<WarmDependencyCloneResult> {
+  const source = path.join(primaryRoot, "node_modules");
+  const dest = path.join(worktreePath, "node_modules");
+  if (pathsEqual(source, dest)) return "exists";
+  const snapshotLock = options.snapshotLockfileFingerprint !== undefined
+    ? options.snapshotLockfileFingerprint
+    : readCloudSnapshotEnv()?.lockfileFingerprint ?? null;
+  if (!snapshotLock) return "no-snapshot";
+  try {
+    if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return "missing-source";
+  } catch {
+    return "missing-source";
+  }
+  if (fs.existsSync(dest)) return "exists";
+  const sourceLock = computeRepoLockfileFingerprint(primaryRoot);
+  const destLock = computeRepoLockfileFingerprint(worktreePath);
+  if (!sourceLock || !destLock || sourceLock !== snapshotLock || destLock !== snapshotLock) {
+    options.logger?.info("lane_env_init.snapshot_node_modules_lockfile_mismatch", {
+      primaryRoot,
+      worktreePath,
+      expected: Boolean(snapshotLock),
+    });
+    return "lockfile-mismatch";
+  }
+  if (!copyOnWriteAvailable(source, worktreePath)) {
+    options.logger?.info("lane_env_init.snapshot_node_modules_clone_unsupported", { primaryRoot, worktreePath });
+    return "clone-unsupported";
+  }
+  const staging = path.join(worktreePath, `.ade-node_modules-${crypto.randomUUID()}`);
+  try {
+    await cloneEntryPreservingSymlinks(source, staging, { concurrency: 8 });
+    if (fs.existsSync(dest)) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      return "exists";
+    }
+    fs.renameSync(staging, dest);
+    seededSnapshotWorktrees.set(pathKey(path.resolve(worktreePath)), options.fingerprint ?? null);
+    options.logger?.info("lane_env_init.snapshot_node_modules_cloned", { primaryRoot, worktreePath });
+    return "seeded";
+  } catch (error) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    options.logger?.warn("lane_env_init.snapshot_node_modules_clone_failed", {
+      primaryRoot,
+      worktreePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return "failed";
   }
 }
 

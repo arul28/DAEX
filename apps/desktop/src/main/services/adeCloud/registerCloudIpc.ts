@@ -244,6 +244,17 @@ export function registerCloudIpc(args: {
   }, STARTUP_CHECK_DELAY_MS);
   startupTimer.unref?.();
 
+  // Only the local brain can attest to lane membership. A missing attestation
+  // leaves the account service to decide eligibility from its existing records.
+  const registerProofChat = async (chatId: string): Promise<void> => {
+    if (!credentials.signedIn()) return;
+    try {
+      await args.brainAction("runner_membership_register", { chatId });
+    } catch (error) {
+      logger.info("cloud.runner_membership_register_failed", { error: getErrorMessage(error) });
+    }
+  };
+
   // Sign-ins for cloud machines (cloudSignInActions.ts): kept in the
   // account vault, which each cloud computer's brain reads, and run on this
   // computer's brain. Account-wide, so no pin: the brain here is the one with this browser.
@@ -421,8 +432,20 @@ export function registerCloudIpc(args: {
   ipcMain.handle(IPC.cloudSponsoredStarted, async (event, arg: CloudAdStartedRequest | undefined): Promise<CloudAdProofAnswer> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSponsoredStarted)) return { counted: false };
     if (!arg || typeof arg.instanceId !== "string" || !arg.instanceId || typeof arg.startId !== "string" || !arg.startId) return { counted: false };
+    let chatId: string | undefined;
+    if (arg.chatId !== undefined) {
+      if (typeof arg.chatId !== "string") return { counted: false };
+      const trimmed = arg.chatId.trim();
+      if (!trimmed || trimmed.length > 160 || !/^[A-Za-z0-9._:-]+$/.test(trimmed)) return { counted: false };
+      chatId = trimmed;
+      await registerProofChat(chatId);
+    }
     try {
-      return await accountApi().sponsoredStarted({ instanceId: arg.instanceId, startId: arg.startId });
+      return await accountApi().sponsoredStarted({
+        instanceId: arg.instanceId,
+        startId: arg.startId,
+        ...(chatId ? { chatId } : {}),
+      });
     } catch (error) {
       // A lost proof prices the start without ads until the first message: a warn, so Sentry sees it.
       logger.warn("cloud.sponsored_started_failed", { error: getErrorMessage(error) });
@@ -441,6 +464,7 @@ export function registerCloudIpc(args: {
     ) {
       return { counted: false };
     }
+    if (arg.instanceId) await registerProofChat(arg.chatId);
     try {
       return await accountApi().sponsoredSent({
         ...(arg.cli === true ? { cli: true } : {}),

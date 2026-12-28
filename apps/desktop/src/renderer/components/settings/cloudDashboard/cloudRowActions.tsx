@@ -33,8 +33,9 @@ export function laneMenuActions(lane: DashLane, args: {
   const allows = (action: CloudComputerAction) => cloudMachineAllows(lane.machine, action);
   const actions: MachineAction[] = [];
   // A running Mac stops from here too; one already stopping (or starting) offers no second one.
+  // A change or move in flight disables every conflicting action until it settles.
   if (lane.mac?.phase === "running" && !cloudLanePendingPower(lane.instanceId)) {
-    actions.push({ key: "stop", label: "Stop now", icon: <Stop size={13} />, onSelect: args.onStop, disabled: args.busy });
+    actions.push({ key: "stop", label: "Stop now", icon: <Stop size={13} />, onSelect: args.onStop, disabled: args.busy || args.jobRunning });
   }
   // A Mac's drive is measured only when it reports one.
   if (!lane.mac || lane.usage) {
@@ -42,14 +43,14 @@ export function laneMenuActions(lane: DashLane, args: {
   }
   if (life && !lane.noLane) {
     if (allows("resize")) actions.push({ key: "size", label: "Change size", icon: <Cpu size={13} />, onSelect: args.onSize, disabled: args.busy || args.jobRunning });
-    if (laneGrowsDisk(lane, args.jobRunning)) actions.push({ key: "grow-disk", label: "Grow disk", icon: <ArrowsOutLineVertical size={13} />, onSelect: args.onGrowDisk, disabled: args.busy });
+    if (laneGrowsDisk(lane, args.jobRunning)) actions.push({ key: "grow-disk", label: "Grow disk", icon: <ArrowsOutLineVertical size={13} />, onSelect: args.onGrowDisk, disabled: args.busy || args.jobRunning });
     // A lost drive has nothing to push: its saved work is already in Lanes without a computer.
     if (lane.mac?.phase !== "drive_lost") {
-      actions.push({ key: "free", label: lane.mac ? "Keep the lane, delete the Mac and its drive" : "Keep the lane, free its computer", icon: <Desktop size={13} />, onSelect: args.onFree, disabled: args.busy });
+      actions.push({ key: "free", label: lane.mac ? "Keep the lane, delete the Mac and its drive" : "Keep the lane, free its computer", icon: <Desktop size={13} />, onSelect: args.onFree, disabled: args.busy || args.jobRunning });
     }
   }
   if (life) {
-    actions.push({ key: "delete", label: lane.noLane ? "Delete computer" : "Delete lane", icon: <Trash size={13} />, onSelect: args.onDelete, disabled: args.busy, danger: true });
+    actions.push({ key: "delete", label: lane.noLane ? "Delete computer" : "Delete lane", icon: <Trash size={13} />, onSelect: args.onDelete, disabled: args.busy || args.jobRunning, danger: true });
   }
   return actions;
 }

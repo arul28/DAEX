@@ -590,6 +590,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * state has `pricing`; a 404 (Pricing v3 doesn't reach the account) reads
      * as not counted.
      */
+    registerRunnerMembership: (input: { chatId: string; laneId: string; kind: "chat" | "cli" }) =>
+      request<{ ok: true; expiresAt: number }>("POST", CLOUD_PATHS.runnerMembership, { body: input, timeoutMs: 3_000 }),
     sponsoredSent: (input: CloudAdSentRequest) => request<CloudAdProofAnswer>("POST", CLOUD_PATHS.sponsoredSent, { body: input }),
     /**
      * Pricing v3: a person pressed Start, Wake or Try again on a cloud

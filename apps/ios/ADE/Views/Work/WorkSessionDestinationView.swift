@@ -1805,14 +1805,30 @@ struct WorkSessionDestinationContent: View {
     )
   }
 
-  /// The ADE Cloud lane computer this chat runs on, while the account's
-  /// sponsored cards may show (the server's `sponsored.ads`, not declined).
-  /// Its own machine's key, never the tab's unless the chat lives there; nil
-  /// on the person's own machines and for a deleted computer's saved copy.
+  /// The ADE Cloud computer or one active borrowed runner this chat may show
+  /// sponsored cards for while the account's ads may show. A chat on a cloud
+  /// computer covers its own machine; a local chat or lane picks one active
+  /// shared/legacy runner, never a runner for a personal chat's hidden lane.
   var sponsoredInstanceId: String? {
     // Pricing v3: every plan, including projectless/personal cloud computers, while ads are on or notice is due.
-    guard syncInputs.account.adsMayShow, providerSignInIsAdeCloud else { return nil }
-    return syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id
+    guard syncInputs.account.adsMayShow else { return nil }
+    if let own = syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey)?.id { return own }
+    if providerSignInIsAdeCloud { return nil }
+    return borrowedRunnerInstanceId
+  }
+
+  /// One active borrowed runner for this chat's messages, starts and cards.
+  /// Personal chats only see their own legacy chat runner; their hidden primary
+  /// lane never matches a lane-owned runner.
+  var borrowedRunnerInstanceId: String? {
+    guard !providerSignInIsAdeCloud else { return nil }
+    let laneId = personalChat ? nil : (composerChatSummary?.laneId ?? (session ?? initialSession)?.laneId)
+    return syncService.cloudActiveRunner(
+      forChatId: sessionId,
+      laneId: laneId,
+      personalChat: personalChat,
+      recentWork: composerChatSummary?.remoteWork ?? []
+    )?.id
   }
 
   /// The account's ADE Free Models state, while this chat runs an ADE Free
@@ -2247,7 +2263,9 @@ struct WorkSessionDestinationContent: View {
         trackedCli: (session ?? initialSession).map(terminalIsAgentCli) == true,
         turnRunning: isTerminalSession ? nil : chatTurnRuns,
         connectionState: sessionHeaderConnectionState,
-        chatId: sessionId
+        chatId: sessionId,
+        chatLaneId: personalChat ? nil : (session ?? initialSession)?.laneId,
+        personalChat: personalChat
       )
       // The chat's machine is short of memory; hidden while it is healthy.
       MachineMemoryStressHeaderButton(fleetKey: sessionCloudMachineKey, machineName: syncService.chatMachineName(sessionId: sessionId))
@@ -2282,7 +2300,9 @@ struct WorkSessionDestinationContent: View {
       trackedCli: (session ?? initialSession).map(terminalIsAgentCli) == true,
       turnRunning: isTerminalSession ? nil : chatTurnRuns,
       connectionState: sessionHeaderConnectionState,
-      chatId: sessionId
+      chatId: sessionId,
+      chatLaneId: personalChat ? nil : (session ?? initialSession)?.laneId,
+      personalChat: personalChat
     )
     MachineMemoryStressHeaderButton(fleetKey: sessionCloudMachineKey, machineName: syncService.chatMachineName(sessionId: sessionId), inToolbar: true)
     if let shareState = chatLaneShareState {
@@ -3214,7 +3234,9 @@ struct WorkSessionDestinationContent: View {
         laneShare: chatLaneShareState,
         terminalHeader: isTerminalSession ? terminalHeader : nil,
         terminalMachineKey: isTerminalSession ? sessionCloudMachineKey : nil,
-        terminalMachineName: isTerminalSession ? sessionDestinationNavigationSubtitle : nil
+        terminalMachineName: isTerminalSession ? sessionDestinationNavigationSubtitle : nil,
+        chatLaneId: personalChat ? nil : (current?.laneId ?? composerChatSummary?.laneId),
+        personalChat: personalChat
       ),
       showsSidebarButton: !duoShowsSidebar && onDuoToggleSidebar != nil,
       actions: DuoChatRailActions(
