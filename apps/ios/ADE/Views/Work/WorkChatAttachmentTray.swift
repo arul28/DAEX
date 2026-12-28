@@ -1740,7 +1740,7 @@ private struct WorkChatAttachmentChip: View {
     }
 
     // The chat's own machine first: a chat on an ADE Cloud computer or a
-    // second computer keeps its files there, not on the focused machine.
+    // second computer keeps its files there, not on the workspace owner.
     if let chatSessionId, !chatSessionId.isEmpty,
        let dataUrl = try? await syncService.chatScopedImageDataUrl(sessionId: chatSessionId, path: attachment.path),
        let image = WorkChatAttachmentImagePreview.image(fromDataUrl: dataUrl, maxPixelSize: maxPixelSize) {

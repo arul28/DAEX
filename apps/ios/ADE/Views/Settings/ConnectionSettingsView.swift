@@ -908,7 +908,7 @@ struct SettingsConnectionSnapshot: Equatable {
   var hostCompatibilityMissingActions: [String] = []
   var hostStallNotice: SyncHostStallNotice?
   var hostStorageWaitNotice: SyncHostStorageWaitNotice?
-  /// The focused machine is off the link because it is installing an update
+  /// The workspace owner is off the link because it is installing an update
   /// ("Updating Studio…" and its detail). Nil while connected or in any doubt.
   var updatingTitle: String?
   var updatingDetail: String?
@@ -1048,7 +1048,7 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
       }
       return machines.first(where: { $0.displayName == subject.name })?.machineKey
     }
-    // The focused machine went quiet to install an update: say so instead of
+    // The workspace owner went quiet to install an update: say so instead of
     // "Can't reach this computer".
     let updating: SyncMachineUpdatingVerdict? = health.transport.isConnected ? nil : {
       let identity = activeProfile?.hostIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1056,12 +1056,12 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
         AccountService.shared.machines.first { $0.deviceId?.caseInsensitiveCompare(identity) == .orderedSame }
       }
       return syncMachineUpdatingVerdict(
-        machineKey: syncService.focusedMachineKey,
+        machineKey: syncService.workspaceMachineKey,
         account: account,
         connected: false,
-        currentVersion: syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] },
-        facts: syncService.focusedMachineKey.flatMap { syncService.hostUpdateFactsByMachineKey[$0] },
-        manuallyDisconnected: syncService.primaryDisconnectedByUser,
+        currentVersion: syncService.workspaceMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] },
+        facts: syncService.workspaceMachineKey.flatMap { syncService.hostUpdateFactsByMachineKey[$0] },
+        manuallyDisconnected: syncService.workspaceDisconnectedByUser,
         syncService: syncService,
         fleet: nil
       )

@@ -154,11 +154,11 @@ struct PrAvatar: View {
 }
 
 /// A PR's lane on a detail line: the lane chip, `was: <lane>` for a lane that
-/// is gone, and the lane's machine icon only when it is not the primary machine.
+/// is gone, and the lane's machine icon only when it is not the workspace owner.
 struct PrLaneChip: View {
   let laneName: String?
   var ghostLaneName: String? = nil
-  /// Set only for a lane on a machine other than the primary one.
+  /// Identifies the computer when it differs from the open checkout's owner.
   var machineName: String? = nil
   var machineIsOffline = false
 
@@ -532,7 +532,7 @@ extension PrRowCard {
     var detached: PrDetachedLane? = nil
     var mergedAt: String? = nil
     var needsBranchCleanup: Bool = false
-    /// The lane's machine, only when it is not the primary machine.
+    /// The lane's machine, only when it is not the workspace owner.
     var laneMachineName: String? = nil
     /// That machine is off: its chip is grey.
     var laneMachineIsOffline = false

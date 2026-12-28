@@ -36,7 +36,8 @@ import {
   piAgentDir,
   qwenConfigHome,
 } from "../shared/providerConfigHomes";
-import { kimiCodeLoginInKeyring, parseKimiConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
+import { isRetiredProxyAuth } from "../../../shared/types/subscriptionProxy";
+import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
 import { ANTIGRAVITY_TOKEN_FILE, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import { isRecord } from "../shared/utils";
@@ -272,7 +273,7 @@ function kimiProviderPart(configText: string | null): Record<string, unknown> | 
   if (!configText) return null;
   let providers: unknown;
   try {
-    providers = parseKimiConfigToml(configText).providers;
+    providers = parseProviderConfigToml(configText).providers;
   } catch {
     return null;
   }
@@ -420,51 +421,8 @@ const ROWS: CarryRow[] = [
   },
   {
     provider: "codex",
-    carry: "carried",
-    message: `${BRAND.NAME} copies this computer's Codex login (the file login, not one kept in the OS keyring).`,
-    locate: (ctx) => {
-      const home = codexConfigHome({ env: ctx.env, homeDir: ctx.homeDir });
-      return [{ id: "codex/base", files: [file("codexHome", home, "auth.json")] }];
-    },
-    parse: (bundle, contents, ctx) => {
-      const data = json(contents, "auth.json");
-      if (!data) return { unreadable: true };
-      const tokens = isRecord(data.tokens) ? data.tokens : null;
-      const access = str(tokens, "access_token");
-      const apiKey = str(data, "OPENAI_API_KEY");
-      if (!access && apiKey) {
-        // On a cloud computer this file came from a saved ADE Cloud key; it stays a key.
-        if (ctx.cloudComputer) return { logins: [], skipped: [{ slot: "base", state: "from_saved_key" }] };
-        return {
-          logins: [{ slot: "base", class: "fixed", familySecret: apiKey, account: null, expiresAt: null, files: carriedFiles(bundle, contents) }],
-          skipped: [],
-        };
-      }
-      if (!access) return { unreadable: true };
-      const exp = jwtClaims(access)?.exp;
-      const email = str(jwtClaims(str(tokens, "id_token")), "email");
-      const accountId = str(tokens, "account_id");
-      return {
-        logins: [{
-          slot: "base",
-          class: "renewing",
-          familySecret: str(tokens, "refresh_token") ?? access,
-          account: email || accountId ? { email, id: accountId } : null,
-          expiresAt: typeof exp === "number" ? exp * 1000 : null,
-          files: carriedFiles(bundle, contents),
-        }],
-        skipped: [],
-      };
-    },
-    osStore: (ctx) => {
-      const home = codexConfigHome({ env: ctx.env, homeDir: ctx.homeDir });
-      if (exists(path.join(home, "auth.json"))) return false;
-      try {
-        return /^\s*cli_auth_credentials_store\s*=\s*"(keyring|auto)"/m.test(fs.readFileSync(path.join(home, "config.toml"), "utf8"));
-      } catch {
-        return false;
-      }
-    },
+    carry: "never",
+    message: `${BRAND.NAME} never copies Codex's own login. ${BRAND.CLOUD_NAME} needs a separate sign-in on each computer.`,
   },
   {
     provider: "cursor",
@@ -732,7 +690,7 @@ const ROWS: CarryRow[] = [
         const buffer = contents.get(spec.rel);
         // A file the proxy can't read either is not carried.
         if (!data || !buffer || !proxyAccessToken(data)) continue;
-        if ([data.type, data.provider, data.ade_provider].some((value) => typeof value === "string" && value.toLowerCase() === "claude")) continue;
+        if (isRetiredProxyAuth(data)) continue;
         files.push(carriedFile(spec, buffer));
         const email = str(data, "email");
         if (email) emails.add(email);
@@ -840,7 +798,6 @@ export function carryRootDir(root: CarryRoot, ctx: CarryContext): string | null 
  * list (a `..`, an absolute path, another provider's folder) is refused.
  */
 const APPLY_FILES: Partial<Record<ProviderLoginProvider, { root: CarryRoot; rel: RegExp }[]>> = {
-  codex: [{ root: "codexHome", rel: /^auth\.json$/ }],
   cursor: [{ root: "cursorSdk", rel: /^auth\.json$/ }],
   grok: [{ root: "grokHome", rel: /^auth\.json$/ }],
   droid: [{ root: "factoryHome", rel: /^auth\.v2\.(file|key)$/ }],
@@ -872,13 +829,6 @@ export function accessOnlyFile(provider: ProviderLoginProvider, rel: string, dat
     }
   };
   const encode = (value: unknown) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
-  if (provider === "codex" && rel === "auth.json") {
-    const parsed = asJson();
-    const tokens = parsed && isRecord(parsed.tokens) ? parsed.tokens : null;
-    // Keep the field, empty, so the file still reads as a ChatGPT login.
-    if (!parsed || !tokens || typeof tokens.refresh_token !== "string") return { data, renewalSafe: true };
-    return { data: encode({ ...parsed, tokens: { ...tokens, refresh_token: "" } }), renewalSafe: true };
-  }
   if (provider === "kimi" && rel.startsWith("credentials/")) {
     const parsed = asJson();
     if (!parsed || !("refresh_token" in parsed)) return { data, renewalSafe: true };

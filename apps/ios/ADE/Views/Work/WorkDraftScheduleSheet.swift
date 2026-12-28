@@ -8,7 +8,7 @@ struct WorkDraftLaneOption: Identifiable, Equatable {
   let name: String
 }
 
-/// The lanes the chosen machine would start a new chat in. The focused machine
+/// The lanes the chosen machine would start a new chat in. The workspace owner
 /// reads its replicated lanes; another machine is asked directly, so the lane
 /// ids that come back are remapped to the raw ids its own scheduler understands.
 @MainActor
@@ -30,7 +30,7 @@ func workDraftLaneOptions(syncService: SyncService, machineKey: String?) async t
 /// falls back to the fleet key it already routes commands with.
 @MainActor
 func workDraftTargetMachineKey(fleetKey: String?, syncService: SyncService) -> String? {
-  let resolved = fleetKey ?? syncService.focusedMachineKey
+  let resolved = fleetKey ?? syncService.workspaceMachineKey
   guard let resolved else { return nil }
   return AccountService.shared.machine(forFleetKey: resolved)?.machineKey ?? resolved
 }
@@ -77,7 +77,7 @@ struct WorkDraftScheduleSheet: View {
   let onScheduled: (DraftEntry) -> Void
 
   /// The fleet key of the machine the send targets; nil is the machine being
-  /// viewed (the primary), which is the default.
+  /// viewed (the workspace owner), which is the default.
   @State private var selectedMachineKey: String?
   /// True while "This chat" is the target. Only available when the composer
   /// names a chat and the target is the machine being viewed.
@@ -119,11 +119,11 @@ struct WorkDraftScheduleSheet: View {
   private var machineOptions: [WorkNewChatMachineOption] {
     let options = workNewChatMachineOptions(syncService: syncService, fleet: machineFleet).filter { !$0.isCloud }
     if !options.isEmpty { return options }
-    let name = syncService.focusedMachineDisplayName
+    let name = syncService.workspaceMachineDisplayName
     return [WorkNewChatMachineOption(
       machineKey: nil,
       name: name,
-      symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: name),
+      symbol: machineSymbol(machineKey: syncService.workspaceMachineKey, name: name),
       isLive: syncService.presentedLink.showsLive
     )]
   }

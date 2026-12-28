@@ -16,7 +16,7 @@ import {
 } from "./automationService";
 import type { AutomationRuleInput, TriggerContext } from "./automationService";
 import type { AutomationAction, AutomationRuleDraft } from "../../../shared/types";
-import { UNATTENDED_CLAUDE_NOTICE } from "../../../shared/unattendedModel";
+import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
 import { createAutomationPlannerService } from "./automationPlannerService";
 import { MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 
@@ -475,6 +475,9 @@ describe("unattended session approval", () => {
     vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
     vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
+    vi.stubEnv("OPENAI_API_KEY", "");
+    vi.stubEnv("OPENAI_BASE_URL", "");
+    vi.stubEnv("CODEX_HOME", path.join(projectRoot, "absent-codex-home"));
     try {
       for (const [action, args] of [
         ["launchHeadless", { modelId: "fable-5-2" }],
@@ -490,15 +493,29 @@ describe("unattended session approval", () => {
       for (const rule of [draft, { ...draft, home: "ade-cloud" as const }, chain, { ...chain, actions: [handoff] }]) {
         expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CLAUDE_NOTICE);
       }
+      const codexDraft: AutomationRuleDraft = { ...draft, modelConfig: { modelId: "openai/gpt-6.3-astra" } };
+      const codexChain: AutomationRuleDraft = {
+        ...codexDraft, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }],
+      };
+      const codexHandoff = { type: "handoff", targetModelId: codexDraft.modelConfig!.modelId } as const;
+      for (const rule of [codexDraft, { ...codexDraft, home: "ade-cloud" as const }, codexChain, { ...codexChain, actions: [codexHandoff] }]) {
+        expect(() => planner.saveDraft({ draft: rule })).toThrow(UNATTENDED_CODEX_NOTICE);
+      }
       expect(planner.validateDraft({ draft: {
         ...chain, actions: [{ ...handoff, handoffMode: "fork" }],
+      } }).ok).toBe(true);
+      expect(planner.validateDraft({ draft: {
+        ...codexChain, actions: [{ ...codexHandoff, handoffMode: "fork" }],
       } }).ok).toBe(true);
       expect(planner.validateDraft({ draft: {
         ...draft, execution: { kind: "agent-session", session: { chatSessionId: "existing" } },
       } }).ok).toBe(true);
       expect(planner.validateDraft({ draft: {
-        ...chain, actions: [{ type: "agent-session", modelConfig: { modelId: "openai/gpt-6.3-astra" } }],
+        ...chain, actions: [{ type: "agent-session", modelConfig: { modelId: "xai/grok-4-6" } }],
       } }).ok).toBe(true);
+      vi.stubEnv("OPENAI_API_KEY", "sk-proj-test");
+      expect(planner.validateDraft({ draft: codexDraft }).ok).toBe(true);
+      vi.stubEnv("OPENAI_API_KEY", "");
       vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
       vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
       vi.stubEnv("ANTHROPIC_API_KEY", "api-key");
@@ -520,7 +537,7 @@ describe("handoff action", () => {
   const handoffAction: AutomationAction = {
     type: "handoff",
     handoffMode: "brief",
-    targetModelId: "openai/gpt-5.6-sol",
+    targetModelId: "xai/grok-4-6",
     promptTemplate: "Continue from {{trigger.session.modelId}} — limit resets at {{trigger.session.resetAt}}.",
     reasoningEffort: "high",
   };
@@ -583,7 +600,7 @@ describe("handoff action", () => {
       automationRunId: expect.any(String),
       surface: "automation",
       sourceSessionId: "chat-123",
-      targetModelId: "openai/gpt-5.6-sol",
+      targetModelId: "xai/grok-4-6",
       mode: "brief",
       // No targetLaneMode on the action: the trigger's lane, which for a
       // session trigger is the source chat's own lane.

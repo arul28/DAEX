@@ -8650,6 +8650,7 @@ struct ComputerUseArtifactReviewMetadata: Codable, Equatable {
 }
 
 struct TerminalResumeLaunchConfig: Codable, Equatable {
+  var model: String? = nil
   var instanceId: String? = nil
   var permissionMode: String?
   var claudePermissionMode: String?
@@ -9622,6 +9623,8 @@ struct PrSummary: Codable, Identifiable, Equatable {
   var stack: GitHubPrStackMembership? = nil
   /// Chats that explicitly opened or worked on this PR.
   var chatSessionIds: [String]? = nil
+  /// Linked chats that live on another lane (e.g. stack coordinator references).
+  var crossLaneChatSessionIds: [String]? = nil
   /// Chats that unlinked this PR. Fallback display must not revive these.
   var dismissedChatSessionIds: [String]? = nil
   /// ADE-135. One sentence explaining a non-obvious checks rollup, e.g. "3 checks
@@ -9630,6 +9633,9 @@ struct PrSummary: Codable, Identifiable, Equatable {
   var checksReason: String? = nil
   /// Required check contexts that never reported, in the order GitHub declared them.
   var checksMissingRequired: [String]? = nil
+  /// GitHub reports merge conflicts (desktop `PrSummary.mergeConflicts`).
+  /// Nil when unknown or omitted by an older host.
+  var mergeConflicts: Bool? = nil
 }
 
 struct PullRequestListItem: Codable, Identifiable, Equatable {

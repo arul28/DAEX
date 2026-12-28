@@ -22,7 +22,7 @@ import { billingOfAccount, type SpendCapBilling } from "../../../shared/spendCap
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import { providerInstanceHasAccount } from "../../../shared/types/providerInstances";
 import { getModelDescriptorForPermissionMode } from "../../../shared/modelRegistry";
-import { unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import type { SpendCapDecision } from "../usage/budgetCapService";
 
 type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId">;
@@ -38,7 +38,7 @@ export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
   check: ChatSpendCapCheck | null | undefined;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
   /** The chat's harness preset launch plan, or null with none. */
-  resolveLaunchPlan: (managed: M) => { instanceId?: string | null; env?: NodeJS.ProcessEnv } | null;
+  resolveLaunchPlan: (managed: M) => { instanceId?: string | null; env?: NodeJS.ProcessEnv; codexConfigToml?: string } | null;
   /** The provider login a Claude or Codex chat runs on. */
   lookupInstance: (provider: "claude" | "codex", instanceId: string | null) => ProviderInstance | null | undefined;
   emitEvent: (managed: M, event: AgentChatEvent) => void;
@@ -147,15 +147,21 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
       // and fallbacks. A wake or rule bound to a normal chat is still that
       // chat, so scheduledWake and message metadata alone never trigger it.
       const session = managed.session;
-      if (session.provider === "claude" && (session.identityKey === "cto" || session.surface === "automation"
-        || session.automationRunId || session.automationId)) {
+      const unattendedProvider = session.provider === "claude"
+        ? "claude"
+        : session.provider === "codex"
+          ? "codex"
+          : null;
+      if (unattendedProvider
+        && (session.identityKey === "cto" || session.surface === "automation"
+          || session.automationRunId || session.automationId)) {
         const plan = deps.resolveLaunchPlan(managed);
-        const instance = deps.lookupInstance("claude", plan?.instanceId ?? session.instanceId ?? null);
-        const refusal = await unattendedClaudeTurnRefusal(session.provider, {
+        const instance = deps.lookupInstance(unattendedProvider, plan?.instanceId ?? session.instanceId ?? null);
+        const refusal = await unattendedSubscriptionTurnRefusal(unattendedProvider, {
           ...env,
-          ...providerInstanceLaunchEnv("claude", instance),
+          ...providerInstanceLaunchEnv(unattendedProvider, instance),
           ...plan?.env,
-        }, managed.laneWorktreePath);
+        }, managed.laneWorktreePath, { codexConfigToml: plan?.codexConfigToml });
         if (refusal) return refuseTurn(managed, sent, refusal);
       }
       if (!deps.check) return null;

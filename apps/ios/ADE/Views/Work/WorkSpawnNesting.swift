@@ -86,7 +86,7 @@ func workParentsWithAnyBusySubagents(
   now: Date
 ) -> Set<String> {
   guard !sessions.isEmpty else { return [] }
-  let parentage = parentage ?? WorkSessionParents(sessions: sessions, chatSummaries: chatSummaries, focusedMachineKey: nil)
+  let parentage = parentage ?? WorkSessionParents(sessions: sessions, chatSummaries: chatSummaries, workspaceMachineKey: nil)
   func reportsTo(_ session: TerminalSessionSummary) -> TerminalSessionSummary? {
     workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent ? parentage.parent(of: session) : nil
   }
@@ -191,7 +191,7 @@ final class WorkSessionParents {
   private let copiesBySessionId: [String: [String]]
   private let chatSummaries: [String: AgentChatSessionSummary]
   private let archivedSessionIds: Set<String>
-  private let focusedMachineKey: String?
+  private let workspaceMachineKey: String?
   /// Listed chats whose id a second project on the same computer has too.
   private let sharedChatIds: Set<String>
   private var crewLeads: [String: String?] = [:]
@@ -203,7 +203,7 @@ final class WorkSessionParents {
     sessions: [TerminalSessionSummary],
     chatSummaries: [String: AgentChatSessionSummary],
     archivedSessionIds: Set<String> = [],
-    focusedMachineKey: String?,
+    workspaceMachineKey: String?,
     sharedChatIds: Set<String> = []
   ) {
     byId = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -216,7 +216,7 @@ final class WorkSessionParents {
     copiesBySessionId = copies
     self.chatSummaries = chatSummaries
     self.archivedSessionIds = archivedSessionIds
-    self.focusedMachineKey = focusedMachineKey
+    self.workspaceMachineKey = workspaceMachineKey
     self.sharedChatIds = sharedChatIds
   }
 
@@ -247,12 +247,12 @@ final class WorkSessionParents {
     let foreign = workParseForeignCallerSessionId(reference)
     func matches(_ chat: TerminalSessionSummary) -> Bool {
       guard chat.id != session.id else { return false }
-      let copy = workSessionCopy(chat, focusedMachineKey: focusedMachineKey)
+      let copy = workSessionCopy(chat, workspaceMachineKey: workspaceMachineKey)
       if let foreign {
         return copy.machineKey == HiddenMachineStore.fleetKey(deviceId: foreign.peerDeviceId)
           && !sharedChatIds.contains(id) && !sharedChatIds.contains(chat.id)
       }
-      return copy.mayBe(workSessionCopy(session, focusedMachineKey: focusedMachineKey))
+      return copy.mayBe(workSessionCopy(session, workspaceMachineKey: workspaceMachineKey))
     }
     if let live = byId[id], matches(live) { return live }
     // A sleeping CLI has a distinct, read-only row id. Its children keep
@@ -343,7 +343,7 @@ func workIndexNestedSubagents(
     sessions: sessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
-    focusedMachineKey: nil
+    workspaceMachineKey: nil
   )
   // A quiet parent never holds a child that is not done.
   func pullsUp(_ childId: String, from parentId: String) -> Bool {
@@ -1029,7 +1029,7 @@ func workChatChildRoster(
   parentOnlySessions: [TerminalSessionSummary] = [],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
-  focusedMachineKey: String?,
+  workspaceMachineKey: String?,
   sharedChatIds: Set<String> = [],
   now: Date
 ) -> WorkChatChildRoster {
@@ -1040,7 +1040,7 @@ func workChatChildRoster(
     sessions: sessions + parentOnlySessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
-    focusedMachineKey: focusedMachineKey,
+    workspaceMachineKey: workspaceMachineKey,
     sharedChatIds: sharedChatIds
   )
   func isArchived(_ session: TerminalSessionSummary) -> Bool {

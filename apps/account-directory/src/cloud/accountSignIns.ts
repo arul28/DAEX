@@ -92,10 +92,8 @@ function carriedKeysOf(keys: Array<{ kind?: unknown; key?: unknown }>): Map<stri
   const byProvider = new Map<string, string[]>();
   for (const item of keys) {
     if (item.kind !== PROVIDER_LOGIN_KIND || typeof item.key !== "string") continue;
-    // DAEX Cloud uses the main Codex login, not a computer's extra accounts.
-    if (/^codex\/[^/]+\/x\./.test(item.key)) continue;
     const provider = item.key.split("/")[0] ?? "";
-    if (provider === "claude") continue; // A stale vault key cannot sign Claude in on this computer.
+    if (provider === "claude" || provider === "codex") continue; // Stale vault keys cannot sign Claude or Codex in on this computer.
     if (isProviderLoginProvider(provider)) byProvider.set(provider, [...(byProvider.get(provider) ?? []), item.key]);
   }
   return byProvider;

@@ -46,7 +46,7 @@ struct LaneShareGuestMoveSheet: View {
   private var packing: [LaneShareGuestMoveDestination] { destinations.filter(\.supportsMovePack) }
   private var loadChatsTaskId: String {
     let packKey = packing
-      .map { "\($0.id):\($0.machine.isFocused ? "1" : "0")" }
+      .map { "\($0.id):\($0.machine.usesProjectLink ? "1" : "0")" }
       .joined(separator: ",")
     return "\(destinationId ?? "")|\(packKey)"
   }
@@ -419,7 +419,7 @@ struct LaneShareGuestMoveSheet: View {
     }
     if let destination = selected(in: packing) {
       Section {
-        if destination.machine.isFocused {
+        if destination.machine.usesProjectLink {
           if chats.isEmpty {
             Text("No chats on \(destination.name).")
               .font(.system(size: 14))
@@ -483,7 +483,7 @@ struct LaneShareGuestMoveSheet: View {
 
   private var canSendToOwner: Bool {
     guard let destination = selected(in: packing),
-          destination.machine.isFocused,
+          destination.machine.usesProjectLink,
           let chatId else {
       return false
     }
@@ -492,7 +492,7 @@ struct LaneShareGuestMoveSheet: View {
 
   private func send() {
     guard let destination = selected(in: packing),
-          destination.machine.isFocused,
+          destination.machine.usesProjectLink,
           let chatId,
           chats.contains(where: { $0.id == chatId }) else { return }
     guard !StreamerMode.hidesAddress(store.activeOwnerName) else {
@@ -507,7 +507,7 @@ struct LaneShareGuestMoveSheet: View {
   }
 
   private func loadChats() async {
-    guard let destination = selected(in: packing), destination.machine.isFocused else {
+    guard let destination = selected(in: packing), destination.machine.usesProjectLink else {
       chats = []
       lanes = []
       chatId = nil

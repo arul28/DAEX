@@ -856,6 +856,9 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run.wakes(events)).toBe(0);
 
       await service.sendMessage({ sessionId: run.parentId, text: "Go on." });
+      // The restarted pass reads real files between fake immediates. Keep
+      // the Lead's gathering window open until all three children report.
+      await waitForResults(run, events, run.children.length, 4_000);
       await settle(120_000);
       expect(run.reports(events).sort()).toEqual(["0:stopped", "1:stopped", "2:stopped"]);
       // The person's turn, and one wake for all three.

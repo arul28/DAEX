@@ -134,8 +134,8 @@ export async function launchAgentChatCli(
   assertCliModelAllowed(trackedPreset?.model);
   const presetPlan = trackedPreset?.preset;
   if (arg.automationId && provider === "claude") {
-    const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
-    const refusal = await unattendedClaudeTurnRefusal(provider, { ...process.env, ...presetPlan?.env }, worktreePath);
+    const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
+    const refusal = await unattendedSubscriptionTurnRefusal(provider, { ...process.env, ...presetPlan?.env }, worktreePath);
     if (refusal) throw new Error(refusal);
   }
   if (trackedPreset?.gateReason) {

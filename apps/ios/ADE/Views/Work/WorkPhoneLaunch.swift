@@ -48,7 +48,7 @@ struct WorkChatStartRequest {
 }
 
 /// The machine and project every call of a start goes to, captured at Send.
-/// A later switch of the focused machine or of the open project never moves
+/// A later switch of the workspace owner or of the open project never moves
 /// it: the machine-marked project id routes each call (`syncFleetRoute`).
 struct WorkChatStartTarget: Equatable {
   /// Nil only when no machine is linked (an offline start).
@@ -125,7 +125,7 @@ struct WorkPhoneLaunchMachine {
   var openerArrived: @MainActor (WorkPhoneLaunchRun, _ sessionId: String) -> Void
   var startCli: @MainActor (WorkPhoneLaunchRun) async throws -> TerminalSessionSummary
   /// As the page takes the session over: records the chat's machine again
-  /// (the focused one may have changed since its create) and answers where
+  /// (the workspace owner may have changed since its create) and answers where
   /// the chat or terminal lives.
   var holdSession: @MainActor (WorkPhoneLaunchRun) -> WorkChatStartTarget?
   /// After the start: lane naming and a list refresh. Never navigates.
@@ -271,7 +271,7 @@ struct WorkPhoneLaunchPlan {
   /// checkout from the wake.
   var remoteRepo: WorkRemoteMachineRepo?
   var wakeName: String?
-  /// The machine the card names beside the agent step, when it is not the focused one.
+  /// The machine the card names beside the agent step, when it is not the workspace owner.
   var machineName: String?
   /// The project the record is listed under (the Work tab's, or the Hub's pick).
   var projectId: String?
@@ -296,9 +296,9 @@ struct WorkPhoneLaunchHandOver: Equatable {
   var home: WorkChatStartTarget?
 
   /// The terminal streamed from its own machine when that machine is not
-  /// the focused one; nil when the focused connection serves it.
-  func remoteTerminal(focusedMachineKey: String?) -> WorkRemoteTerminalContext? {
-    guard let terminal, let home, let machineKey = home.machineKey, machineKey != focusedMachineKey,
+  /// the workspace owner; nil when the project connection serves it.
+  func remoteTerminal(workspaceMachineKey: String?) -> WorkRemoteTerminalContext? {
+    guard let terminal, let home, let machineKey = home.machineKey, machineKey != workspaceMachineKey,
           let projectId = home.projectId
     else { return nil }
     return WorkRemoteTerminalContext(
@@ -310,11 +310,11 @@ struct WorkPhoneLaunchHandOver: Equatable {
   }
 }
 
-/// How a terminal a start just made opens: the focused machine's in place,
+/// How a terminal a start just made opens: the workspace owner's in place,
 /// another machine's streamed from it, or (that machine's link can't stream
 /// terminals) through its row, which focuses the machine.
 enum WorkStartedTerminalOpening {
-  case focused
+  case projectLink
   case streamed(WorkRemoteTerminalContext)
   /// Through its row, under its machine-tagged lane id.
   case throughRow(laneId: String)
@@ -322,12 +322,12 @@ enum WorkStartedTerminalOpening {
 
 extension WorkPhoneLaunchHandOver {
   /// How its terminal opens, on Work and in the Hub alike. Its machine is the
-  /// one the start ran on, not the one focused now: the focus may have moved.
+  /// one the start ran on, not the one workspace now: the focus may have moved.
   /// Nil when it is no terminal, or names no machine.
   @MainActor
   func terminalOpening(sync: SyncService) -> WorkStartedTerminalOpening? {
     guard let terminal, home?.machineKey != nil else { return nil }
-    guard let remote = remoteTerminal(focusedMachineKey: sync.focusedMachineKey) else { return .focused }
+    guard let remote = remoteTerminal(workspaceMachineKey: sync.workspaceMachineKey) else { return .projectLink }
     if sync.machineFleet?.connection(for: remote.machineKey)?.canStreamTerminals == true {
       return .streamed(remote)
     }
@@ -701,9 +701,9 @@ final class WorkPhoneLaunchRun {
 
   /// The lane the card's Open lane shows: another machine's under its
   /// machine-tagged id.
-  func openableLaneId(focusedMachineKey: String?, target: WorkChatStartTarget?) -> String? {
+  func openableLaneId(workspaceMachineKey: String?, target: WorkChatStartTarget?) -> String? {
     guard let laneId, workParseRemoteLaneId(laneId) == nil else { return laneId }
-    guard let machineKey = remoteRepo?.machineKey ?? target?.machineKey, machineKey != focusedMachineKey else { return laneId }
+    guard let machineKey = remoteRepo?.machineKey ?? target?.machineKey, machineKey != workspaceMachineKey else { return laneId }
     return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
   }
 

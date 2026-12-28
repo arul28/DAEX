@@ -84,14 +84,15 @@ export const HARNESS_PRESET_ACCOUNT_PROVIDERS = ["claude", "codex"] as const;
 export type HarnessPresetAccountProvider = (typeof HARNESS_PRESET_ACCOUNT_PROVIDERS)[number];
 
 export const CLAUDE_NATIVE_ONLY = "A Claude subscription only works in Claude Code. Use an API key in another harness.";
+export const CODEX_NATIVE_ONLY = "A ChatGPT or Codex subscription only works in Codex. Use an OpenAI API key in another harness.";
 
 /**
- * The subscriptions DAEX can lend to another harness. Claude accounts are native only
- * (`ade-cli/src/services/proxy/borrowedLogins.ts`). Grok's is checked against
- * Grok CLI 1.0.46 and CLIProxyAPI 8.0.48; Kimi, Devin and Muse follow
- * CLIProxyAPI 8.0.48's source and are not yet checked against a real login.
+ * The subscriptions DAEX can lend to another harness. Claude and Codex accounts
+ * are native only (`ade-cli/src/services/proxy/borrowedLogins.ts`). Grok's is
+ * checked against Grok CLI 1.0.46 and CLIProxyAPI 8.0.48; Kimi, Devin and Muse
+ * follow CLIProxyAPI 8.0.48's source and are not yet checked against a real login.
  */
-export const HARNESS_PRESET_SUBSCRIPTION_PROVIDERS = ["codex", "grok", "kimi", "devin", "muse"] as const;
+export const HARNESS_PRESET_SUBSCRIPTION_PROVIDERS = ["grok", "kimi", "devin", "muse"] as const;
 export type HarnessPresetSubscriptionProvider = (typeof HARNESS_PRESET_SUBSCRIPTION_PROVIDERS)[number];
 
 export function isHarnessPresetSubscriptionProvider(value: unknown): value is HarnessPresetSubscriptionProvider {
@@ -107,7 +108,7 @@ export function isHarnessPresetAccountProvider(value: unknown): value is Harness
  *
  * - `account` — a native sign-in ADE already holds, named by provider instance.
  * - `key` — a credential in the API-key store, named by id. Never the value.
- * - `subscription` — a supported sign-in (Grok, Kimi, Devin, Muse or Codex)
+ * - `subscription` — a supported sign-in (Grok, Kimi, Devin or Muse)
  *   used from another harness through DAEX's proxy, on
  *   the login that provider's CLI already has here. A machine without that
  *   login reports it missing on import.
@@ -457,7 +458,7 @@ function validateSource(source: unknown): string | null {
   }
   if (candidate.kind === "subscription") {
     if (!isHarnessPresetSubscriptionProvider(candidate.provider)) {
-      return "Only a Codex, Grok, Kimi, Devin or Muse subscription can run through the proxy.";
+      return "Only a Grok, Kimi, Devin or Muse subscription can run through the proxy.";
     }
     return null;
   }
@@ -507,8 +508,8 @@ export function validateHarnessPreset(draft: Partial<HarnessPresetDraft> | null 
 
   if (!isHarnessPresetBody(draft.harness)) errors.harness = "Choose a harness.";
 
-  const sourceError = draft.source?.kind === "account" && draft.source.provider === "claude" && draft.harness !== "claude"
-    ? CLAUDE_NATIVE_ONLY
+  const sourceError = draft.source?.kind === "account" && draft.source.provider !== draft.harness
+    ? (draft.source.provider === "claude" ? CLAUDE_NATIVE_ONLY : CODEX_NATIVE_ONLY)
     : validateSource(draft.source);
   if (sourceError) errors.source = sourceError;
 

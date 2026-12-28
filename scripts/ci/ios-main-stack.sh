@@ -19,6 +19,8 @@
 #                     wholemodule, as the normal app ships (needs 18 GB of memory)
 # IOS_STACK_APP       a built ADE.app to measure instead of building one
 # IOS_CLONED_SOURCE_PACKAGES_DIR  shared Swift packages folder
+# IOS_STACK_LIMIT_REPORT  early beta check only: record a measured overage
+#                     immediately so it cannot be retried as a runner failure
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -124,6 +126,11 @@ for screen in "${screens[@]}"; do
   elif (( peak > limit_kb )); then
     failed=1
     echo "::error::$screen uses $peak KB of main-thread stack (limit $limit_kb KB). Build its largest view in separate parts: see WorkSessionDestinationContent.body."
+    if [[ -n "${IOS_STACK_LIMIT_REPORT:-}" ]]; then
+      echo "$screen $peak" > "$IOS_STACK_LIMIT_REPORT"
+      echo "| $screen | $peak KB, too much |" >> "$summary"
+      exit 1
+    fi
     peak="$peak KB, too much"
   else
     peak="$peak KB"

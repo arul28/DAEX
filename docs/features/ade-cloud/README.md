@@ -1794,6 +1794,18 @@ the inference keys and handles consent and country checks
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
+- **Sending and recovery on desktop and web.** Before a Free Model send,
+  the composer checks the account and asks for consent if needed. Closing
+  the sheet cancels the send. If the server still returns
+  `free_models_consent`, **Review and retry** reopens the sheet for that
+  message. **Switch model** lets the person choose another model instead.
+  A tracking refusal on the watching iPhone has its own instructions.
+  Only a viewer report that returns `ok: true` counts as a recent look.
+  A rejected report makes the next send refresh the account.
+- **Cards in the composer.** A visible desktop or web pane can claim a
+  card above the prompt while the turn runs. If the pane reopens while
+  the request is pending, it picks up the claimed card when the placement
+  is available. A dismissal still applies when the reply ends.
 - **Viewer and background slowdown.** Each call requires the switch, an
   unlocked account, consent, a chat ID and a viewer with an IP address. A
   viewer report is fresh for 15 minutes. From then through three hours
@@ -4133,7 +4145,7 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 
 - **Typed wake reason chokepoint:** Desktop main (`apps/desktop/src/shared/adeCloud/wakeReason.ts`, `cloudWakeHook.ts`, `remoteConnectionService.ts`) and iOS (`CloudWakeReason` + `SyncService.wakeCloudComputer` in `apps/ios/ADE/Services/SyncService+Cloud.swift`) require an explicit `CloudWakeReason` on every wake and log it.
 - **Single action wake policy:** `actionWakesCloudComputer(domain, action)` in `apps/desktop/src/shared/adeActionAccess.ts` classifies every runtime action (`null` for all reads and non-waking UI/focus/watch/settle/cleanup writes, `"user_message"` / `"user_command"` for real sends/commands). Shared by Desktop Main (`remoteConnectionService.ts`, `runtimeBridge.ts`) and Brain (`cloudKeepAwake.ts`).
-- **Opt-in connect/exec defaults:** iOS `MachineFleet.connect(..., wake: Bool = false)` and `SyncService.switchFocusKeepingPrevious(..., wakeReason: CloudWakeReason? = nil)` default to no-wake; account server `POST /cloud/instances/:id/exec` honors `onlyIfRunning: true` (re-checks live provider state and returns `409 computer_asleep` without waking); Desktop `followLane` defaults `connect: false` and `startAutoconnect` / `resume()` park resting cloud boxes without dialing.
+- **Opt-in connect/exec defaults:** iOS `MachineFleet.connect(..., wake: Bool = false)` and `SyncService.connectWorkspaceOwner(..., wakeReason: CloudWakeReason? = nil)` default to no-wake; account server `POST /cloud/instances/:id/exec` honors `onlyIfRunning: true` (re-checks live provider state and returns `409 computer_asleep` without waking); Desktop `followLane` defaults `connect: false` and `startAutoconnect` / `resume()` park resting cloud boxes without dialing.
 
 ### Complete path inventory
 
@@ -4201,8 +4213,8 @@ Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activ
 |---|---|---|
 | `apps/ios/ADE/Services/SyncService+Cloud.swift` (`CloudWakeReason`, `wakeCloudComputer`, `isCloudMachineResting`), `SyncService.swift` | Single wake chokepoint & resting-cloud scope | **Added guard:** every wake requires `CloudWakeReason`; `openRestingCloudProjectScope` serves sleeping projects even without `accountIdByCardId`; resting focused cloud machine skips 30-40 s reconnect heartbeats. |
 | `apps/ios/ADE/Services/MachineFleet.swift` (`connect`, `wantedKeys`, `cloudServerChanged`) | Fleet connect & foreground reconcile/presence polling | **Fixed:** `connect(..., wake: false)` opt-in default; `wantedKeys` parks resting cloud boxes (stops dead relay dials, 30 s `/machines` polling, and fleet slot burn). |
-| `apps/ios/ADE/Services/SyncService.swift` (`switchFocusKeepingPrevious`, `openProject`, `openProjectAndWait`, `ensureAccountMachineForNavigation`) | Focus switch, project open, and link navigation | **Fixed:** `switchFocusKeepingPrevious` defaults `wakeReason = nil` (never wakes on focus/open); `ensureAccountMachineForNavigation` defaults `allowCloudWake = false` (no wake/prompt for sleeping cloud links; `ADEApp.swift` lock-screen Approve/Deny passes `allowCloudWake: true`). |
-| `apps/ios/ADE/Views/Hub/HubScreen.swift` (`openHubProject`, `onOpenFolder`, `openHubChat`) | Tapping Hub card, folder chip, or chat on sleeping cloud computer | **Fixed:** never falls through to `openFleetCopy` when `accountIdByCardId` is missing or focused machine left account; opens account or resting-cloud project scope instead. |
+| `apps/ios/ADE/Services/SyncService.swift` (`connectWorkspaceOwner`, `openProject`, `openProjectAndWait`, `ensureAccountMachineForNavigation`) | Checkout selection, project open, and link navigation | **Fixed:** `connectWorkspaceOwner` defaults `wakeReason = nil` (opening a checkout keeps sleeping computers asleep); `ensureAccountMachineForNavigation` defaults `allowCloudWake = false` (no wake/prompt for sleeping cloud links; `ADEApp.swift` lock-screen Approve/Deny passes `allowCloudWake: true`). |
+| `apps/ios/ADE/Views/Hub/HubScreen.swift` (`openHubProject`, `onOpenFolder`, `openHubChat`) | Tapping Hub card, folder chip, or chat on sleeping cloud computer | **Fixed:** never falls through to `openFleetCopy` when `accountIdByCardId` is missing or the checkout owner left the account; opens account or resting-cloud project scope instead. |
 | `apps/ios/ADE/Views/Work/WorkRootScreen+Actions.swift`, `Views/Duo/DuoWorkSplit.swift` | Tapping cached CLI/shell row on sleeping cloud computer | **Fixed:** opens read-only `CloudSessionCopyScreen` (loads saved output + explicit Wake button) instead of calling `openProjectAndWait`. |
 | `apps/ios/ADE/Services/SyncService+Bots.swift`, `Views/Bots/BotScreen.swift`, `BotSettingsScreen.swift`, `BotMemoryPage.swift` | Scout polling, archive/skill/prompt reads, Wake button | **Fixed:** `nonWakingBotCallMethods` never wake sleeping cloud scouts; `BotWakeLine` and `wakeForHeldMessage` call `wakeCloudComputer` explicitly; `BotMemoryPage.writable` gates on `home.live`. |
 | `apps/ios/ADE/Views/Activity/ActivityDrawerSheet.swift`, `App/DeepLinkRouter.swift`, `App/ContentView.swift`, `Views/Work/WorkSessionDestinationView.swift` | Tapping push notification, Activity row, or deep link for sleeping cloud chat/lane/PR | **Fixed:** opens saved copy / account resting scope / GitHub Direct PRs straight away with zero `MachineWakeCard` and zero wake. |

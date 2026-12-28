@@ -176,9 +176,9 @@ struct LaneDiffScreen: View {
       canEdit: request.mode == "unstaged"
         && laneAllowsLiveActions(
           laneId: request.laneId,
-          focusedConnectionState: sync.presentedConnectionState,
-          focusedLaneStatus: sync.status(for: .lanes),
-          focusedMachineKey: sync.focusedMachineKey,
+          workspaceConnectionState: sync.presentedConnectionState,
+          workspaceLaneStatus: sync.status(for: .lanes),
+          workspaceMachineKey: sync.workspaceMachineKey,
           isFleetMachineLive: { sync.machineFleet?.isLive($0) == true }
         )
     ))

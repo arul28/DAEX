@@ -10531,8 +10531,8 @@ export function createPtyService({
             startupCommand: effectiveArgs.startupCommand ?? "",
           }, pinnedCliBinaries("claude"));
         if (claude) {
-          const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
-          const refusal = await unattendedClaudeTurnRefusal("claude", { ...process.env, ...effectiveArgs.env }, worktreePath);
+          const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
+          const refusal = await unattendedSubscriptionTurnRefusal("claude", { ...process.env, ...effectiveArgs.env }, worktreePath);
           if (refusal) throw new Error(refusal);
         }
       }
@@ -13213,11 +13213,11 @@ export function createPtyService({
       const session = sessionService.get(sessionId);
       assertAgentCliSessionAction(sessionId, session, "continued");
       if (args.automationId && session && (isClaudeTrackedCliToolType(session.toolType) || session.resumeMetadata?.provider === "claude")) {
-        const { unattendedClaudeTurnRefusal } = await import("../bots/unattendedClaude");
+        const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
         await prepareResumePresetLaunch("claude", session.resumeMetadata);
         const preset = resolveResumePresetLaunch("claude", session.resumeMetadata);
         const root = laneService.getLaneBaseAndBranch(session.laneId).worktreePath;
-        const refusal = await unattendedClaudeTurnRefusal("claude", { ...process.env, ...preset?.env }, root);
+        const refusal = await unattendedSubscriptionTurnRefusal("claude", { ...process.env, ...preset?.env }, root);
         if (refusal) throw new Error(refusal);
       }
       if (session && isOwnedByLivePeerRuntime(session)) {

@@ -60,6 +60,7 @@ struct TerminalSessionScreen: View {
   let session: TerminalSessionSummary
   let header: TerminalHeaderState
   let remoteTerminal: WorkRemoteTerminalContext?
+  let refreshScheduledWork: @MainActor () async -> Void
   let openChildSession: @MainActor (String) -> Void
   @Binding var actionError: String?
   @Environment(\.scenePhase) private var scenePhase
@@ -141,7 +142,7 @@ struct TerminalSessionScreen: View {
       }
       .onChange(of: syncService.connectionState) { (_, _: RemoteConnectionState) in refreshLinkLive() }
       .onChange(of: syncService.presentedLink) { (_, _: SyncPresentedLink) in refreshLinkLive() }
-      .onChange(of: syncService.focusedMachineKey) { (_, _: String?) in refreshLinkLive() }
+      .onChange(of: syncService.workspaceMachineKey) { (_, _: String?) in refreshLinkLive() }
       .onReceive(fleetPublisher) { _ in
         activateRemoteTerminalWhenLinked()
         refreshLinkLive()
@@ -166,6 +167,11 @@ struct TerminalSessionScreen: View {
       let hidePrompt = messageBarOn && canCompose && blocked
       let visibleHeight = hidePrompt ? 0 : inputHeight
       terminalStack(target: target)
+        // Populate the existing Chat Info badge on entry and reconnect, independently of PTY output.
+        .task(id: isAgentCli && scenePhase == .active && target.live && target.ownsRoute ? target : nil) {
+          guard isAgentCli, scenePhase == .active, target.live, target.ownsRoute else { return }
+          await refreshScheduledWork()
+        }
         .background(Color.black.ignoresSafeArea())
         // Only the bottom controls reserve space. A blocking request covers
         // the mounted bar without changing SwiftTerm's row count.
@@ -365,7 +371,7 @@ struct TerminalSessionScreen: View {
       controller.activate(transport: connection, sessionId: session.id, sessionStatus: session.status)
       remoteTerminalActivated = true
     } else {
-      sessionMachineKey = syncService.focusedMachineKey
+      sessionMachineKey = syncService.workspaceMachineKey
       controller.activate(transport: syncService, sessionId: session.id, sessionStatus: session.status)
     }
   }
@@ -381,7 +387,7 @@ struct TerminalSessionScreen: View {
     remoteTerminal.flatMap { syncService.machineFleet?.connection(for: $0.machineKey) }
   }
 
-  /// Fires when a machine's light link or the focused connection changes.
+  /// Fires when a machine's light link or the project connection changes.
   private var fleetPublisher: AnyPublisher<Void, Never> {
     guard let fleet = syncService.machineFleet else {
       return Empty<Void, Never>().eraseToAnyPublisher()
@@ -390,7 +396,7 @@ struct TerminalSessionScreen: View {
   }
 
   /// The screen's connection is live only while it still serves the
-  /// session's machine. After a focus change the focused connection serves
+  /// session's machine. After a focus change the project connection serves
   /// another machine, and the screen shows offline instead of sending there.
   private func refreshLinkLive() {
     let live: Bool
@@ -400,10 +406,10 @@ struct TerminalSessionScreen: View {
       resuming = remoteConnection?.presentedLink == .resuming
     } else if let sessionMachineKey {
       live = syncService.connectionState == .connected
-        && syncService.focusedMachineKey == sessionMachineKey
-        && syncService.focusedSocketMachineKey == sessionMachineKey
+        && syncService.workspaceMachineKey == sessionMachineKey
+        && syncService.workspaceSocketMachineKey == sessionMachineKey
       resuming = syncService.presentedLink == .resuming
-        && syncService.focusedMachineKey == sessionMachineKey
+        && syncService.workspaceMachineKey == sessionMachineKey
     } else {
       live = syncService.connectionState == .connected
       resuming = syncService.presentedLink == .resuming
@@ -590,7 +596,7 @@ struct TerminalSessionScreen: View {
         // is showing, or an earlier queued message going first.
         return .queued("Queued for the next free prompt")
       case .queuedOffline:
-        return .queued("Queued until \(syncService.focusedMachineDisplayName) reconnects")
+        return .queued("Queued until \(syncService.workspaceMachineDisplayName) reconnects")
       case .ended:
         return .kept("This CLI has ended. Resume it to continue.")
       }
@@ -884,8 +890,8 @@ private struct TerminalAgentTarget: Equatable {
     if let remote = sync.routedRemoteMachineChat(sessionId) {
       return remote.machineKey == machineKey && remote.projectId == projectId
     }
-    guard machineKey == sync.focusedMachineKey else { return false }
-    if let machineKey, sync.connectionState == .connected, sync.focusedSocketMachineKey != machineKey {
+    guard machineKey == sync.workspaceMachineKey else { return false }
+    if let machineKey, sync.connectionState == .connected, sync.workspaceSocketMachineKey != machineKey {
       return false
     }
     if let projectId { return sync.chatCommandScope(for: sessionId).projectId == projectId }

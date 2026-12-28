@@ -164,10 +164,8 @@ struct WorkChatStartCalls {
     return summary
   }
 
-  /// Records the chat's machine and project, so its page's reads, sends and
-  /// stream go there whichever machine is focused later. On the focused
-  /// machine, in the open project, this records nothing (the chat is the
-  /// focused connection's); in another project there, that project.
+  /// Keep reads, sends and streams on the computer that owns the chat.
+  /// Only chats outside the open checkout need an explicit route.
   func noteChat(_ sessionId: String, target: WorkChatStartTarget) {
     guard let machineKey = target.machineKey, let projectId = target.projectId else { return }
     sync.setRemoteMachineChatScope(
@@ -179,10 +177,10 @@ struct WorkChatStartCalls {
   }
 
   /// Whether the start's machine lists `action` (`ctoHomeSupportsAction`'s
-  /// rule): another machine's own commands, else the focused one's. Nil while
+  /// rule): another machine's own commands, else the workspace owner's. Nil while
   /// that machine is offline: unknown, not "no", so the read still runs.
   func machineSupports(_ action: String, target: WorkChatStartTarget) -> Bool? {
-    guard let machineKey = target.machineKey, machineKey != sync.focusedMachineKey else {
+    guard let machineKey = target.machineKey, machineKey != sync.workspaceMachineKey else {
       return sync.supportsRemoteAction(action)
     }
     guard let connection = sync.machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return nil }
@@ -355,7 +353,7 @@ enum WorkChatStartOutcome {
 }
 
 extension WorkChatStartCalls {
-  /// A start on the focused machine while its link is down: every call
+  /// A start on the workspace owner while its link is down: every call
   /// goes in one go to `target`, and the sync queue keeps what it can't
   /// send yet. A lane this start made is named once something runs in it,
   /// and deleted when nothing does (its create answered here).

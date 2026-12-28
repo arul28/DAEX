@@ -8,7 +8,7 @@ enum WorkModelPickerScope: Equatable {
 /// Which machine the Free page asks about free models and downloads OpenCode
 /// on: the chat's own machine, never a default one.
 enum WorkFreeModelsMachine {
-  /// The machine the picker's catalog comes from: the primary connection, or
+  /// The machine the picker's catalog comes from: the project connection, or
   /// the personal chat's machine.
   case automatic
   case host(ProviderAccountsHost)
@@ -18,35 +18,35 @@ enum WorkFreeModelsMachine {
 }
 
 /// Resolves the explicit `SyncCatalogProject` for `chat.modelCatalog` when an
-/// in-chat model picker queries the focused computer (`ADE-IOS-45`). Returns
+/// in-chat model picker queries the workspace owner (`ADE-IOS-45`). Returns
 /// nil for personal chats, remote-machine chats (which query their own host via
-/// `catalogMachine`), and chats belonging to the focused computer's active open
+/// `catalogMachine`), and chats belonging to the workspace owner's active open
 /// project. Returns the chat's own project when an account project is focused
-/// or the chat belongs to another project/checkout on the focused computer.
+/// or the chat belongs to another project/checkout on the workspace owner.
 func workModelPickerCatalogProject(
   isPersonalChat: Bool,
-  isFocusedHost: Bool,
-  focusedMachineKey: String?,
+  isWorkspaceOwner: Bool,
+  workspaceMachineKey: String?,
   chatContext: WorkChatCrossProjectContext?,
   commandScope: (projectId: String?, rootPath: String?),
   isAccountProjectScope: Bool,
   isActiveProject: (String, String?) -> Bool
 ) -> SyncCatalogProject? {
-  guard !isPersonalChat, isFocusedHost else { return nil }
-  func focusedProject(_ rawId: String, rootPath: String?) -> (projectId: String, rootPath: String?)? {
+  guard !isPersonalChat, isWorkspaceOwner else { return nil }
+  func workspaceProject(_ rawId: String, rootPath: String?) -> (projectId: String, rootPath: String?)? {
     let parsed = syncFleetParseMarkedProjectId(rawId)
-    if let parsed, parsed.machineKey != focusedMachineKey { return nil }
+    if let parsed, parsed.machineKey != workspaceMachineKey { return nil }
     let plainId = (parsed?.projectId ?? rawId).trimmingCharacters(in: .whitespacesAndNewlines)
     return plainId.isEmpty ? nil : (plainId, rootPath)
   }
   let candidate: (projectId: String, rootPath: String?)? = {
     if let context = chatContext,
-       context.machineKey == nil || context.machineKey == focusedMachineKey,
-       let resolved = focusedProject(context.projectId, rootPath: context.projectRootPath) {
+       context.machineKey == nil || context.machineKey == workspaceMachineKey,
+       let resolved = workspaceProject(context.projectId, rootPath: context.projectRootPath) {
       return resolved
     }
     if let rawId = commandScope.projectId,
-       let resolved = focusedProject(rawId, rootPath: commandScope.rootPath) {
+       let resolved = workspaceProject(rawId, rootPath: commandScope.rootPath) {
       return resolved
     }
     return nil
@@ -58,7 +58,7 @@ func workModelPickerCatalogProject(
   return SyncCatalogProject(id: candidate.projectId, rootPath: candidate.rootPath)
 }
 
-/// Resolves the model picker's target machine and focused-computer project for
+/// Resolves the model picker's target machine and workspace project for
 /// a chat session opened from a sheet outside `WorkChatSessionView` (handoff
 /// sheets).
 @MainActor
@@ -74,8 +74,8 @@ func workChatModelPickerTarget(
   }
   let project = workModelPickerCatalogProject(
     isPersonalChat: false,
-    isFocusedHost: true,
-    focusedMachineKey: syncService.focusedMachineKey,
+    isWorkspaceOwner: true,
+    workspaceMachineKey: syncService.workspaceMachineKey,
     chatContext: nil,
     commandScope: syncService.chatCommandScope(for: sessionId),
     isAccountProjectScope: syncService.isAccountProjectScope,
@@ -98,31 +98,31 @@ func workModelPickerShouldStopRefresh(_ error: Error, taskCancelled: Bool = fals
 
 /// Whether the host serving `WorkModelPickerSheet`'s main catalog currently has
 /// a live link, checking remote `.personal` chats against their own machine's
-/// fleet connection instead of the focused computer.
+/// fleet connection instead of the workspace owner.
 @MainActor
 func workModelPickerCatalogHostConnected(
   commandScope: WorkModelPickerScope,
-  catalogOffPrimary: Bool,
+  catalogFromOtherLink: Bool,
   catalogMachine: WorkFreeModelsMachine,
   personalMachineKey: String?,
-  focusedMachineKey: String?,
-  focusedConnected: Bool,
+  workspaceMachineKey: String?,
+  workspaceConnected: Bool,
   fleetConnectionConnected: (String) -> Bool
 ) -> Bool {
   if commandScope == .personal {
     let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !key.isEmpty && key != focusedMachineKey {
+    if !key.isEmpty && key != workspaceMachineKey {
       return fleetConnectionConnected(key)
     }
-    return focusedConnected
+    return workspaceConnected
   }
-  if catalogOffPrimary {
+  if catalogFromOtherLink {
     if case .host(let host) = catalogMachine {
       return host.providerAccountsConnected
     }
     return false
   }
-  return focusedConnected
+  return workspaceConnected
 }
 
 /// Mobile model picker — desktop-shaped Favorites / Recents / Providers layout.
@@ -192,11 +192,11 @@ struct WorkModelPickerSheet: View {
   /// (`workRestingCloudCatalog`). Reading them never wakes it.
   let restingCloudChatId: String?
   let freeModelsMachine: WorkFreeModelsMachine
-  /// Where a `.project` catalog is read: `.automatic` is the primary
+  /// Where a `.project` catalog is read: `.automatic` is the workspace owner
   /// connection; another machine's host reads that machine's models (the
-  /// CTO's home); `.unreachable` lists none rather than the primary's.
+  /// CTO's home); `.unreachable` lists none rather than the workspace owner's.
   let catalogMachine: WorkFreeModelsMachine
-  /// The primary's project the models are read in; nil = the open project.
+  /// the workspace owner's project the models are read in; nil = the open project.
   let catalogProject: SyncCatalogProject?
   /// The chat reports to its parent (`workChatReportsToParent`), so it never
   /// runs an ADE Free Model: their rows stay listed, greyed with the lock and
@@ -393,7 +393,7 @@ struct WorkModelPickerSheet: View {
   }
 
   /// Another machine's list: back to unloaded, so the new machine's loader
-  /// (the primary machine's cache too) starts from nothing, and none of the
+  /// (the workspace owner's cache too) starts from nothing, and none of the
   /// old machine's rows or sub-provider tab stays on screen meanwhile.
   @MainActor
   private func resetHostGroupsForNewMachine() {
@@ -417,7 +417,7 @@ struct WorkModelPickerSheet: View {
   private var freeModelsHostVersion: String? {
     if let connection = freeModelsHost as? MachineConnection { return connection.hostAppVersion }
     guard freeModelsHost === syncService else { return nil }
-    return syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
+    return syncService.workspaceMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
   }
 
   /// The account's DAEX Free Models, without one the chat's computer is too old
@@ -477,10 +477,10 @@ struct WorkModelPickerSheet: View {
     case .host(let host): return host
     case .unreachable: return nil
     case .automatic:
-      if commandScope == .personal, let personalMachineKey, personalMachineKey != syncService.focusedMachineKey {
+      if commandScope == .personal, let personalMachineKey, personalMachineKey != syncService.workspaceMachineKey {
         return syncService.machineFleet?.connection(for: personalMachineKey)
       }
-      if catalogOffPrimary {
+      if catalogFromOtherLink {
         if case .host(let host) = catalogMachine { return host }
         return nil
       }
@@ -488,9 +488,9 @@ struct WorkModelPickerSheet: View {
     }
   }
 
-  /// A `.project` catalog read from another machine than the primary
+  /// A `.project` catalog read from another machine than the workspace owner
   /// connection, or from none (`catalogMachine`).
-  private var catalogOffPrimary: Bool {
+  private var catalogFromOtherLink: Bool {
     guard commandScope == .project else { return false }
     switch catalogMachine {
     case .automatic: return false
@@ -500,14 +500,14 @@ struct WorkModelPickerSheet: View {
   }
 
   /// True when the active catalog target reads from a remote `MachineFleet`
-  /// connection rather than the focused primary `SyncService` link or a static
+  /// connection rather than the project link or a static
   /// saved cloud catalog.
   private var catalogObservesFleet: Bool {
     guard cloudCatalog == nil else { return false }
-    if catalogOffPrimary { return true }
+    if catalogFromOtherLink { return true }
     if commandScope == .personal {
       let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      return !key.isEmpty && key != syncService.focusedMachineKey
+      return !key.isEmpty && key != syncService.workspaceMachineKey
     }
     return false
   }
@@ -523,11 +523,11 @@ struct WorkModelPickerSheet: View {
     let _ = fleetHostLinkTick
     return workModelPickerCatalogHostConnected(
       commandScope: commandScope,
-      catalogOffPrimary: catalogOffPrimary,
+      catalogFromOtherLink: catalogFromOtherLink,
       catalogMachine: catalogMachine,
       personalMachineKey: personalMachineKey,
-      focusedMachineKey: syncService.focusedMachineKey,
-      focusedConnected: syncService.connectionState == .connected,
+      workspaceMachineKey: syncService.workspaceMachineKey,
+      workspaceConnected: syncService.connectionState == .connected,
       fleetConnectionConnected: { key in
         syncService.machineFleet?.connection(for: key)?.providerAccountsConnected == true
       }
@@ -540,36 +540,36 @@ struct WorkModelPickerSheet: View {
     guard cloudCatalog == nil else { return "cloud" }
     let machine: String
     if commandScope == .personal {
-      machine = "personal:\(personalMachineKey ?? syncService.focusedMachineKey ?? "")"
+      machine = "personal:\(personalMachineKey ?? syncService.workspaceMachineKey ?? "")"
     } else {
       switch catalogMachine {
-      // The primary connection can move to another machine under the page.
-      case .automatic: machine = "auto:\(syncService.focusedMachineKey ?? "")"
+      // The project connection can move to another machine under the page.
+      case .automatic: machine = "auto:\(syncService.workspaceMachineKey ?? "")"
       case .unreachable: machine = "none"
       case .host(let host): machine = "host:\(WorkFreeModelsStatusStore.key(for: host))"
       }
     }
-    guard commandScope == .project, !catalogOffPrimary else { return machine }
+    guard commandScope == .project, !catalogFromOtherLink else { return machine }
     let project = catalogProject.map { [$0.id, $0.rootPath ?? ""] }
       ?? [syncService.activeProjectId ?? "", syncService.activeProjectRootPath ?? ""]
     return ([machine] + project).joined(separator: "|")
   }
 
   /// The free machine when the main catalog comes from another machine (New
-  /// Chat on a machine that is not the focused one, or a chat whose machine
+  /// Chat on a machine that is not the workspace owner, or a chat whose machine
   /// is not the tab's). Its free models are read from it, not from the main
   /// catalog.
   private var separateFreeModelsHost: ProviderAccountsHost? {
     guard cloudCatalog == nil, case .host(let host) = freeModelsMachine else { return nil }
     // The main list comes from another machine: one read serves both when it
     // is the same one.
-    if catalogOffPrimary {
+    if catalogFromOtherLink {
       if case .host(let main) = catalogMachine, main === host { return nil }
       return host
     }
-    let catalogMachineKey = commandScope == .personal ? (personalMachineKey ?? syncService.focusedMachineKey) : nil
+    let catalogMachineKey = commandScope == .personal ? (personalMachineKey ?? syncService.workspaceMachineKey) : nil
     if host === syncService {
-      let sameMachine = catalogMachineKey == nil || catalogMachineKey == syncService.focusedMachineKey
+      let sameMachine = catalogMachineKey == nil || catalogMachineKey == syncService.workspaceMachineKey
       return sameMachine ? nil : host
     }
     if let connection = host as? MachineConnection, let catalogMachineKey, connection.machineKey == catalogMachineKey {
@@ -737,11 +737,11 @@ struct WorkModelPickerSheet: View {
                   guard commandScope == .project else { return }
                   picker.toggleFavorite(modelId, syncService: syncService)
                 },
-                // The login terminal opens on the primary machine, so not for another machine's models.
+                // Claude signs in on the catalog host. Pi requires the workspace connection.
                 onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { showClaudeLogin = true } : nil,
                 isClaudeLoginBusy: showClaudeLogin,
                 claudeLoginError: nil,
-                onPiLogin: commandScope == .project && !catalogOffPrimary ? { Task { await openPiLoginTerminal() } } : nil,
+                onPiLogin: commandScope == .project && !catalogFromOtherLink ? { Task { await openPiLoginTerminal() } } : nil,
                 isPiLoginBusy: piLoginBusy,
                 piLoginError: piLoginError,
                 onSwitchToChat: freeChatAction,
@@ -1340,7 +1340,7 @@ struct WorkModelPickerSheet: View {
     // nor ends the newer read's progress.
     defer { if loadedCatalogMachineKey == scope { isLoadingCatalog = false } }
 
-    if commandScope == .project, !catalogOffPrimary, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog(project: catalogProject) {
+    if commandScope == .project, !catalogFromOtherLink, rawCatalogGroups == nil, let cached = syncService.cachedChatModelCatalog(project: catalogProject) {
       apply(hostCatalog: cached)
     }
 
@@ -1637,7 +1637,7 @@ struct WorkModelPickerSheet: View {
         machineKey: personalMachineKey
       )
     }
-    if catalogOffPrimary {
+    if catalogFromOtherLink {
       guard case .host(let host) = catalogMachine else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer isn't connected. Connect it, then try again."])
       }
@@ -1663,7 +1663,7 @@ struct WorkModelPickerSheet: View {
   private var claudeLoginHost: ProviderAccountsHost? {
     guard cloudCatalog == nil else { return nil }
     if case .host(let host) = catalogMachine { return host }
-    return catalogOffPrimary ? nil : syncService
+    return catalogFromOtherLink ? nil : syncService
   }
 
   @MainActor

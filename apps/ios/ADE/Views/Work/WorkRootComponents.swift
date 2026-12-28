@@ -665,7 +665,7 @@ struct WorkSessionLaneMenuActions {
   var colorAvailable: Bool = false
   var manageAvailable: Bool = false
   /// Per-lane capability overrides so DAEX Cloud and fleet lanes resolve
-  /// against their own live machine rather than the focused machine.
+  /// against their own live machine rather than the workspace owner.
   var isColorAvailable: ((LaneSummary) -> Bool)? = nil
   var isManageAvailable: ((LaneSummary) -> Bool)? = nil
   /// Per lane: it lives on an ADE Cloud computer that is asleep. Such a lane
@@ -860,14 +860,13 @@ struct WorkSessionLeadMenuActions {
   let onPromote: (TerminalSessionSummary) -> Void
   let onCustomize: (TerminalSessionSummary) -> Void
   let onDemote: (TerminalSessionSummary) -> Void
-  /// Archives the Lead, or restores an archived one.
-  let onToggleArchive: (TerminalSessionSummary) -> Void
   /// Nil where the Lead's computer can't make a scout.
   var onSaveAsScout: ((TerminalSessionSummary) -> Void)? = nil
 }
 
 /// The rest of the desktop's session menu. A nil action is not offered.
 struct WorkSessionMoreMenuActions {
+  var onToggleArchive: ((TerminalSessionSummary) -> Void)? = nil
   var onOpenInWeb: ((TerminalSessionSummary) -> Void)? = nil
   var onFallbackChain: ((TerminalSessionSummary) -> Void)? = nil
   /// Opens the chat that started this one.
@@ -1198,6 +1197,7 @@ struct WorkSessionListRow: View {
       && autoHandoffRuleCount == other.autoHandoffRuleCount
       && (laneMenu == nil) == (other.laneMenu == nil)
       && (leadMenu == nil) == (other.leadMenu == nil)
+      && (moreMenu.onToggleArchive == nil) == (other.moreMenu.onToggleArchive == nil)
       && (moreMenu.onFallbackChain == nil) == (other.moreMenu.onFallbackChain == nil)
       && (moreMenu.onOpenParent == nil) == (other.moreMenu.onOpenParent == nil)
       && (onAssignWorkGroup == nil) == (other.onAssignWorkGroup == nil)
@@ -1210,7 +1210,8 @@ struct WorkSessionListRow: View {
       if isSelecting {
         // A blocked row can only leave the selection.
         if computer.blockedLine == nil || isChecked { onToggleSelect(session) }
-      } else if computer.blockedLine == nil {
+      } else if computer.blockedLine == nil || (computer.isAway && isWorkChatToolType(session.toolType)) {
+        // Reading the saved chat is safe while commands and menus wait for the owner.
         onOpen(session)
       }
     } label: {
@@ -1415,7 +1416,13 @@ struct WorkSessionListRow: View {
 
   @ViewBuilder
   fileprivate var generateNamesMenu: some View {
-    if isChat && generateNamesAvailable {
+    if terminalIsAgentCli(session) && generateNamesAvailable && canRename {
+      Button {
+        onGenerateNames(session, ["title"])
+      } label: {
+        Label("Generate title", systemImage: "sparkles")
+      }
+    } else if isChat && generateNamesAvailable {
       let cloudOwned = !canRename
       ADEMenu {
         if !cloudOwned {
@@ -1596,10 +1603,9 @@ struct WorkSessionListRow: View {
           Label("Stop runtime", systemImage: "stop.fill")
         }
       }
-      // The list archives in bulk with Select, which a shelf tile can't offer.
-      if session.isLead, let leadMenu {
+      if let onToggleArchive = moreMenu.onToggleArchive {
         Button {
-          leadMenu.onToggleArchive(session)
+          onToggleArchive(session)
         } label: {
           Label(isArchived ? "Restore" : "Archive", systemImage: isArchived ? "arrow.uturn.backward" : "archivebox")
         }
@@ -1613,12 +1619,11 @@ struct WorkSessionListRow: View {
     WorkSessionHandoffMenu(
       session: session,
       record: chatSummary?.crossMachineHandoff ?? session.crossMachineHandoff,
-      isChat: isChat,
       localHandoffAvailable: localHandoffAvailable,
       crossMachineHandoffAvailable: crossMachineHandoffAvailable,
       crossMachineCancelAvailable: crossMachineCancelAvailable,
       crossMachineRetryAvailable: crossMachineRetryAvailable,
-      autoHandoffAvailable: autoHandoffAvailable,
+      autoHandoffAvailable: isChat && autoHandoffAvailable,
       autoHandoffRuleCount: autoHandoffRuleCount,
       onHandoff: onHandoff
     )

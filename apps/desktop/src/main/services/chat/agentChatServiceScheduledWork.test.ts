@@ -559,14 +559,7 @@ describe("createAgentChatService", () => {
       // The main turn's end, not the end of its background agents: those keep
       // the strict check (restarts, moves) false the whole time.
       let mainTurnEnded = false;
-      const sendToSession = vi.fn(async () => ({
-        ptyId: "pty-cli-busy",
-        sessionId: "cli-busy",
-        pid: 42,
-        session: null,
-        resumed: false,
-        reusedExistingRuntime: true,
-      }));
+      const sendToSession = vi.fn(async () => ({ sessionId: "cli-busy", resumed: false }));
       const { service, sessionService } = createService({
         db: scheduledWork.db,
         ptyService: {
@@ -580,11 +573,7 @@ describe("createAgentChatService", () => {
           sendToSession,
         },
       });
-      sessionService.create({
-        sessionId: "cli-busy",
-        laneId: "lane-1",
-        toolType: "claude",
-      });
+      sessionService.create({ sessionId: "cli-busy", laneId: "lane-1", toolType: "claude" });
       await service.createScheduledWork({
         sessionId: "cli-busy",
         cron: "1 * * * *",
@@ -596,7 +585,15 @@ describe("createAgentChatService", () => {
       expect(sendToSession).not.toHaveBeenCalled();
       expect(scheduledWork.readState()?.schedules[0]?.status).toBe("scheduled");
 
+      const question = service.requestChatInput({ chatSessionId: "cli-busy", title: "Build", body: "Continue?" });
       mainTurnEnded = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sendToSession).not.toHaveBeenCalled();
+      expect(scheduledWork.readState()?.schedules[0]?.status).toBe("scheduled");
+
+      const [card] = service.listPendingInputs({ sessionId: "cli-busy" }).requests;
+      await service.respondToInput({ sessionId: "cli-busy", itemId: card!.requestId, decision: "decline" });
+      await question;
       await vi.advanceTimersByTimeAsync(20_000);
       expect(sendToSession).toHaveBeenCalledOnce();
       expect(scheduledWork.readState()?.schedules[0]?.status).toBe("done");

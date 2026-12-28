@@ -659,18 +659,18 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       localChatSummaries: [:],
       syncChatSummaryCache: [:],
       activeRoster: roster,
-      focusedListed: true,
+      workspaceListed: true,
       remoteMachineRepos: [],
       activeLaunches: [],
       sideChatPointerOverrides: [:],
       knownSideChatSessionIds: [],
       knownIdentitySessionIds: ["scout-chat"],
       deletingLaneIds: [],
-      focusedRosterLive: false,
+      workspaceRosterLive: false,
       pullRequests: [],
       githubPrs: [],
       optimisticSessions: [:],
-      includeFocusedOptimistic: true,
+      includeWorkspaceOptimistic: true,
       pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: "",
       selectedStatus: .all,
@@ -692,7 +692,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
 
   func testWorkSessionDestinationSyncInputsIsolatesUnrelatedSessionsAndMachines() {
     let base = WorkSessionDestinationSyncInputs(
-      focusedMachineKey: "mac-1",
+      workspaceMachineKey: "mac-1",
       isActiveProjectForContext: true,
       routedRemoteMachineKey: nil,
       remoteChatMachineKey: nil,
@@ -896,7 +896,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
       archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
       searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
-      pullRequests: [pendingPr], foldBusyLanes: true, focusedMachineKey: "machine:mac1", now: now
+      pullRequests: [pendingPr], foldBusyLanes: true, workspaceMachineKey: "machine:mac1", now: now
     )
     let bucketsByName = Dictionary(uniqueKeysWithValues: mainPres.workStreamGroups.map { ($0.group.name, $0) })
     XCTAssertEqual(bucketsByName["Remote Coord"]?.shelf, .working)
@@ -1177,10 +1177,10 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let input1 = WorkRootPresentationBuildInput(
       localSessions: [], localLanes: [], localArchivedLanes: [],
       localChatSummaries: [:], syncChatSummaryCache: [:],
-      activeRoster: nil, focusedListed: false, remoteMachineRepos: [remoteRepo([remoteChat, legacyRemoteChat, watcher])],
+      activeRoster: nil, workspaceListed: false, remoteMachineRepos: [remoteRepo([remoteChat, legacyRemoteChat, watcher])],
       activeLaunches: [], sideChatPointerOverrides: [:], knownSideChatSessionIds: [],
-      deletingLaneIds: [], focusedRosterLive: false, pullRequests: [], githubPrs: [],
-      optimisticSessions: [:], includeFocusedOptimistic: false, pendingCreationOptimisticSessions: [:],
+      deletingLaneIds: [], workspaceRosterLive: false, pullRequests: [], githubPrs: [],
+      optimisticSessions: [:], includeWorkspaceOptimistic: false, pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: "", selectedStatus: .all, selectedLaneId: "all",
       machineFilterStorage: "", machineFilterOptions: [], searchText: "", terminalBuffers: [:],
       organization: .byLane, pinnedLaneIds: [], foldBusyLanes: true, laneReturnState: .empty,
@@ -1333,21 +1333,21 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(target2.checkoutProjectId, "proj-2")
     XCTAssertEqual(try syncLaneCheckout(for: target2, in: [checkout1, checkout2], namedProjectId: nil, answeredBy: { _ in [] })?.projectId, "proj-2")
 
-    // Focused-machine other checkout sharing "primary" with open project also gets `\u{1}<projectId>`.
-    let focusedRoster = RemoteRosterProject(
+    // Open checkout other checkout sharing "primary" with open project also gets `\u{1}<projectId>`.
+    let workspaceRoster = RemoteRosterProject(
       projectId: "proj-open", rootPath: "/open", displayName: "Open", iconDataUrl: nil,
       lastOpenedAt: nil, booted: true, runningCount: 0, attentionCount: 0,
       lanes: [RemoteRosterLane(id: "primary", name: "Primary", color: nil, icon: nil, laneType: "primary", branchRef: "main")],
       chats: []
     )
-    let focusedOther = WorkRemoteMachineRepo(
+    let workspaceOther = WorkRemoteMachineRepo(
       machineKey: "mac-a", machineName: "Mac A", projectId: "proj-other", rootPath: "/other",
       lanes: [RemoteRosterLane(id: "primary", name: "Primary Other", color: nil, icon: nil, laneType: "primary", branchRef: "dev")],
       chats: [RemoteRosterChat(id: "c-other", laneId: "primary", title: "Other", provider: "claude", model: nil, toolType: "claude-chat", status: .idle)]
     )
     let mergedFocused = workMergeRemoteMachineRows(
       sessions: [], lanes: [makeLane(id: "primary", name: "Primary")],
-      remote: [focusedOther], focused: focusedRoster, focusedMachineKey: "mac-a"
+      remote: [workspaceOther], projectLink: workspaceRoster, workspaceMachineKey: "mac-a"
     )
     XCTAssertEqual(
       mergedFocused.sessions.first { $0.id == "c-other" }?.laneId,
@@ -1384,10 +1384,10 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let turnBuilt = workPrepareAndBuildRootSessionPresentation(input: WorkRootPresentationBuildInput(
       localSessions: [], localLanes: [], localArchivedLanes: [],
       localChatSummaries: ["chat-turn": staleTurnSummary], syncChatSummaryCache: [:],
-      activeRoster: freshTurnRoster, focusedListed: true, remoteMachineRepos: [],
+      activeRoster: freshTurnRoster, workspaceListed: true, remoteMachineRepos: [],
       activeLaunches: [], sideChatPointerOverrides: [:], knownSideChatSessionIds: [],
-      deletingLaneIds: [], focusedRosterLive: true, pullRequests: [], githubPrs: [],
-      optimisticSessions: [:], includeFocusedOptimistic: false, pendingCreationOptimisticSessions: [:],
+      deletingLaneIds: [], workspaceRosterLive: true, pullRequests: [], githubPrs: [],
+      optimisticSessions: [:], includeWorkspaceOptimistic: false, pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: "", selectedStatus: .all, selectedLaneId: "all",
       machineFilterStorage: "", machineFilterOptions: [], searchText: "", terminalBuffers: [:],
       organization: .byLane, pinnedLaneIds: [], foldBusyLanes: true, laneReturnState: .empty,

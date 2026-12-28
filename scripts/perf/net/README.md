@@ -9,6 +9,7 @@ type, and (with the same proxy) a remote desktop. Results and ceilings live in
 |---|---|
 | `slow-proxy.mjs` | TCP pass-through proxy with 3g (400 kbps, 400 ms RTT), lte (10 Mbps, 60 ms) and lan profiles. Counts bytes each way and connections. Faults: `blackhole` (hold every byte, close nothing: a host asleep, a Wi-Fi switch), `--loss <pct>` (a lost piece arrives one retransmission timeout late), `reset` (TCP RST), `drop` (FIN), a profile change mid-run, and `--schedule "<ms>:<fault>,…"`. `--control 127.0.0.1:0` serves `/stats`, `/mode?to=`, `/profile?to=`, `/reset`, `/drop` over HTTP (Windows has no SIGUSR2). No admin rights, any OS. |
 | `phone-sync.bench.mts` | Headless phone. Speaks the sync protocol as the iOS app does and times each connect step through the proxy. `slow-command`: one command past the host's 60 s budget with neighbour requests on the same socket (needs `slow-git.cjs` in the brain). |
+| `mobile-cache-weak-net.bench.mts` | Self-contained in-process weak-network benchmark (`lan`, `lte`, `3g`) comparing `mobileCacheV1` (invalidation-only phone cache) against legacy CRR phone sync on the real `createSyncHostService` + `slow-proxy.mjs` over loopback TCP sockets, with no running app, no external services, and no scratch outside the lane. |
 | `desktop-remote.bench.mts` | Headless remote desktop (the desktop's own paired transport and RPC client). `run`: connect, project usable, chat open, reconnect. `deadlink`: how long a dead link takes to notice, and that a 10 s stall or a busy link is not taken for dead. `--liveness legacy` is the maintenance check before ADE-255, `current` is `remoteLinkLiveness.ts`, `probe` the old timed-out-call probe (`shared/rpcLiveness.ts`, whose recent-traffic shortcut counts a frame from before the fault), `pending` a read waiting on the link with the pool's quiet-link watch, `pending-legacy` the same read with the code before it (a stream read's 30 s budget, then the probe). `pty-stream`: the bytes a desktop's push subscription carries while a shell nobody shows prints, with and without a `ptyDataIds` list. `reconnect-reads`: bytes and time of the first Work reads after a redial, with the kept read results cleared (before) or kept. |
 | `slow-git.cjs` | Brain preload: makes chosen git subcommands slow (`ADE_PERF_SLOW_GIT=pull:75000`), for `slow-command`. |
 | `make-synthetic-project.mts` | Seeded 1,000-chat project (20 lanes, a 1,000-turn chat, an icon). Same seed, same bytes. |
@@ -197,3 +198,67 @@ lost piece arrives one retransmission timeout late and holds what follows. A bla
 both directions without a close; `pass` delivers them, as retransmission would. Not modelled: TCP slow
 start, TLS, a bandwidth pool shared by connections, a real RTO backoff or keepalive. Good for comparing builds and products under one
 condition; not a substitute for a real phone on a real cell network.
+
+## In-process `mobileCacheV1` weak-network benchmark
+
+Pass `--followup-lanes` to issue `lanes.refreshSnapshots` immediately after
+the first Work reply in cold and reconnect scenarios. The median
+`lanesAfterWorkMs` includes any data already queued ahead of the reply.
+Compare bytes only with runs using the same flags. For measured results see
+[the mobile cache comparison](../../../docs/perf/ios-machine-cache.md).
+
+`mobile-cache-weak-net.bench.mts` runs the real `createSyncHostService`, `createSyncRemoteCommandService`,
+`syncProtocol` (per-envelope deflate + binary/chunked frames), and `slow-proxy.mjs` in-process over
+loopback `127.0.0.1:0` sockets with deterministic in-memory DB/session/lane/PR stubs. Any ephemeral
+token/pairing files live under this lane's `.tmp/` folder and are deleted on exit; it
+never touches `~/.ade`, root `.ade`, port `8787`, Tailscale, Bonjour, GitHub, or agents.
+
+```bash
+node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts \
+  --profiles lan,lte,3g --runs 3 --post-hello-ms 5000
+
+# Control with real hello.pipelined Work request (as iOS sends on known-project connects):
+node apps/ade-cli/node_modules/tsx/dist/cli.mjs scripts/perf/net/mobile-cache-weak-net.bench.mts \
+  --pipelined --profiles 3g,lte --runs 2 \
+  --scenarios cold_contended,reconnect_idle,reconnect_behind \
+  --json .tmp/pipeline-final.jsonl
+```
+
+Five scenarios are run for both `legacy` (`changesetAck` + `changesetAckWindowV1`) and `mobileCacheV1`
+(`mobileCacheV1` coexisting with `changesetAck` + `changesetAckWindowV1`) across each profile, alternating mode order per run:
+
+1. `cold_contended`: Cold connect (`dbVersion: 0`, no saved `workSignature`) with a ~585 KiB raw CRR
+   backlog where batch #1 packs to the host's 256 KiB / 250-row cap and enters the downstream pipe
+   immediately after `hello_ok` ahead of first-screen `work.listSessions` (`headRows: 20`). Also
+   observes `--post-hello-ms` (default 5,000 ms) past the host's real 3,000 ms CRR hold.
+2. `cold_uncontended`: Control scenario where batch #1 contains only the tiny version-1 `projects`
+   row (~0.6 KiB wire) because version 2 exceeds the 256 KiB batch boundary, so the real host holds
+   versions 2..120 behind `CHANGESET_ACK_WINDOW_OPEN_AFTER_HELLO_MS` (3,000 ms; up to 8,000 ms during
+   a first chat page). First-screen Work latency is expected to be similar between modes; divergence
+   appears in post-hello CRR catch-up bytes once the 3 s hold opens.
+3. `reconnect_idle`: Control warm reconnect where the phone holds a current `workSignature`
+   (`ifNoneMatch` → `notModified`) and no offline DB mutations occurred while disconnected (host
+   watermark matches pre-drop `dbVersion`). First-screen latency and bytes are similar between modes.
+4. `reconnect_behind`: Warm reconnect after ~209 KiB of offline CRR writes + 2 modified Work rows
+   while disconnected. Compares the same compact 2-row Work delta delayed behind legacy's offline
+   changeset batch vs `mobileCacheV1` starting at `serverDbVersion` with zero CRR replay.
+5. `steady_refresh`: Already-connected steady state (past the 3 s post-hello hold) holding current
+   Work, Lanes, and PR signatures. Measures unchanged conditional `ifNoneMatch` refreshes (3/3
+   `notModified`), verifies mobile-excluded writes (`operations`, `attempt_transcripts`) emit zero
+   wire envelopes, and compares a live visible mutation (`changeset_batch` + `changeset_ack` vs
+   compact `invalidation_batch` + scoped signature revalidation).
+
+### Honesty and modeling limits
+
+This is **controlled transport modeling**, not a real iPhone on a cellular radio:
+
+- `slow-proxy.mjs` models bandwidth serialization, half-RTT propagation, and a 1-RTT TCP connect; it
+  does not model TCP slow start, TLS, cellular RRC wake transitions, shared congestion, or iOS SQLite
+  apply / SwiftUI render time.
+- Host DB and command providers are in-memory stubs (~0 ms read latency), isolating wire framing,
+  compression, and real `syncHostService` scheduling.
+- Default mode sends `work.listSessions` immediately after `hello_ok` for deterministic ordering.
+  Pass `--pipelined` to bundle `work.listSessions` inside `hello.pipelined` (as iOS does), acting as
+  an additional control where host execution order vs legacy batch #1 depends on async scheduling
+  and query latency; compare `receivedWireBytesAtWork` (delivered to client) alongside
+  `proxyDownBytesAtWork` (pushed by host into the proxy).

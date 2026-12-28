@@ -1,5 +1,5 @@
 import { APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED, readApplePlanCard } from "../../../shared/applePlan";
-import { hasClaudeOAuthToken, unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
+import { hasClaudeOAuthToken, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { closedAsTimedOut, PENDING_INPUT_TIMED_OUT, PENDING_INPUT_TIMED_OUT_REFUSAL, PENDING_INPUT_TIME_LIMIT_KEY, readPendingInputTimeLimit, type PendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
@@ -802,6 +802,7 @@ import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { isServedRouteMismatch } from "./servedModelMismatch";
 import { createPiWorkerExitTracker } from "./piWorkerExits";
 import {
+  harnessPreflightEnv,
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
@@ -864,7 +865,7 @@ import {
   type McpRegistryState,
 } from "../../../shared/mcpRegistry";
 import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
-import { mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
+import { mcpLaunchCredentialKey, mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import type { McpRegistryAuthLookup, McpRegistryAuthLookupContext } from "../mcp/mcpRegistryService";
@@ -16072,8 +16073,9 @@ export function createAgentChatService(args: {
     const target = server ? launched.targets.get(server) : undefined;
     if (!server || !target || !isMcpSignInFailure(event)) return;
     const hits = mcpSignInHitsBySession.get(managed.session.id) ?? new Map<string, string>();
-    if (hits.get(server) === target.key) return;
-    hits.set(server, target.key);
+    const refusalKey = mcpLaunchCredentialKey(target);
+    if (hits.get(server) === refusalKey) return;
+    hits.set(server, refusalKey);
     mcpSignInHitsBySession.set(managed.session.id, hits);
     logger.info("agent_chat.mcp_sign_in_needed", { sessionId: managed.session.id, provider: managed.session.provider, server });
     // Passed with no credential and turned away: Settings shows "Needs
@@ -16120,6 +16122,8 @@ export function createAgentChatService(args: {
   const registryMcpServersForChat = (managed: ManagedChatSession): {
     servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[];
     bindings?: McpRegistryLaunch["bindings"];
+    /** False when the registry cache could not be read; never report removals or native-block diffs then. */
+    registryReadable: boolean;
   } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
@@ -16138,6 +16142,7 @@ export function createAgentChatService(args: {
         gaps: [],
         withheld: [],
         ownKeyed: [],
+        registryReadable: true,
       };
     }
     // The real vault reader: a server held back for a missing sign-in must
@@ -16156,6 +16161,7 @@ export function createAgentChatService(args: {
       gaps: mcpRegistryLaunchNotices(registry),
       withheld: registry.withheld.map((entry) => entry.server),
       ownKeyed: registry.ownKeyed,
+      registryReadable: registry.registryReadable,
     };
   };
 
@@ -16260,18 +16266,32 @@ export function createAgentChatService(args: {
       ...(registry?.withheld ?? []),
       ...[...(hits ?? [])].filter(([name, refusedUnder]) => {
         const server = current[name];
-        return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server, registry?.bindings?.get(name)).key === refusedUnder;
+        return server && server.type !== "stdio" && !ownKeyed.has(name)
+          && mcpLaunchCredentialKey(mcpLaunchTarget(server, registry?.bindings?.get(name))) === refusedUnder;
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
     const target = chatMcpTarget(managed);
-    // Nothing off now or at launch: no config file to read.
-    const native = target.blocked || launched.blocked.size ? chatUserMcp.nativeServers(target) : [];
+    // An unreadable registry cache proves nothing — suppress both removals and
+    // native-block diffs. A server withheld for browser sign-in is surfaced via
+    // `needsSignIn`, not `removed`; missing secrets, unsupported transports, or
+    // disabled/deleted servers genuinely leave the chat and still report removed.
+    const registryReadable = registry?.registryReadable === true;
+    const withheldServers = new Set(registry?.withheld ?? []);
+    // Nothing off now or at launch — or unreadable registry cache: no config file to diff.
+    const native = registryReadable && (target.blocked || launched.blocked.size)
+      ? chatUserMcp.nativeServers(target)
+      : [];
     // A server the person turned off in the provider's own config runs in
     // neither case, so the registry's switch changes nothing for this agent.
     const switchedOff = native.filter((server) => server.blocked && !launched.blocked.has(server.name) && !launched.disabled.has(server.name)).map((server) => server.name);
     const switchedOn = native.filter((server) => !server.blocked && !server.disabled && launched.blocked.has(server.name)).map((server) => server.name);
-    const removed = [...new Set([...[...launched.passed].filter((name) => !Object.hasOwn(current, name)), ...switchedOff])]
-      .filter((name) => !callerOwns(name)).sort();
+    const removed = [...new Set([
+      ...[...launched.passed].filter((name) => {
+        if (Object.hasOwn(current, name)) return false;
+        return registryReadable && !withheldServers.has(name);
+      }),
+      ...switchedOff,
+    ])].filter((name) => !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
       if (launched.targets.get(name)?.key !== mcpLaunchTarget(server, registry?.bindings?.get(name)).key && !callerOwns(name)) added[name] = server;
@@ -16283,25 +16303,52 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * True when an OAuth access token for a server this runtime already carries
+   * was silently rotated in the background. `mcpRegistryChatStatus` stays quiet
+   * (no "Integration changed" chip), while `refreshIntegrationsBeforeTurn` can
+   * silently restart an idle static-header runtime so the next turn gets the
+   * fresh Bearer token.
+   */
+  const hasRotatedMcpCredentials = (managed: ManagedChatSession): boolean => {
+    const launched = mcpRegistryLaunchedBySession.get(managed);
+    if (!launched || launched.epoch !== runtimeTeardownEpoch(managed)) return false;
+    const registry = registryMcpServersForChat(managed);
+    if (!registry) return false;
+    const callerOwns = (name: string) => Object.hasOwn(managed.session.mcpServers ?? {}, name);
+    for (const [name, server] of Object.entries(registry.servers)) {
+      if (callerOwns(name) || !launched.passed.has(name)) continue;
+      const launchedTarget = launched.targets.get(name);
+      if (!launchedTarget) continue;
+      const currentTarget = mcpLaunchTarget(server, registry.bindings?.get(name));
+      if (launchedTarget.key === currentTarget.key && launchedTarget.credential !== currentTarget.credential) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
    * A message is about to start a turn in an idle chat whose agent runs an
-   * older list of integrations: its process ends here, so this turn starts one
-   * with the current list and resumes the conversation. Checked only when a
-   * turn starts, so a new integration wakes no idle chat. A chat with a turn,
-   * background jobs or an open question keeps its process; the composer's
-   * "Refresh chat" stays the manual way.
+   * older list of integrations (or a silently-rotated OAuth token): its process
+   * ends here, so this turn starts one with the current list and resumes the
+   * conversation. Checked only when a turn starts, so a new integration wakes
+   * no idle chat. A chat with a turn, background jobs or an open question keeps
+   * its process; the composer's "Refresh chat" stays the manual way.
    */
   const refreshIntegrationsBeforeTurn = (managed: ManagedChatSession): void => {
     if (!managed.runtime || cursorSessionRunsInCloud(managed.session)) return;
     if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) return;
     try {
       const { missing, removed } = mcpRegistryChatStatus(managed.session.id);
-      if (!missing.length && !removed.length) return;
+      const credentialsRotated = !missing.length && !removed.length && hasRotatedMcpCredentials(managed);
+      if (!missing.length && !removed.length && !credentialsRotated) return;
       teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
       logger.info("agent_chat.integrations_refreshed", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
         added: missing.length,
         removed: removed.length,
+        ...(credentialsRotated ? { credentialsRotated: true } : {}),
       });
     } catch (error) {
       // The turn runs on the list it has.
@@ -16811,30 +16858,64 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Account ids are per machine, so a moved chat names its account by email:
-   * the email of `instanceId` here (source side), and the signed-in account
-   * here with that email (destination side). Null when there is none.
+   * Instance ids are machine-local. A moved Codex chat carries the provider's
+   * workspace id as well as the email because one person can have several.
    */
-  const providerAccountEmail = (provider: string, instanceId: string | null | undefined): string | null => {
-    if (!instanceId?.trim() || !isProviderInstanceProvider(provider)) return null;
+  const providerAccountIdentity = (
+    provider: string,
+    instanceId: string | null | undefined,
+  ): { email: string | null; accountId: string | null } => {
+    if (!instanceId?.trim() || !isProviderInstanceProvider(provider)) return { email: null, accountId: null };
     try {
       const found = getMachineProviderInstanceStore().resolve(provider, instanceId.trim());
-      return found.fellBack ? null : found.instance.account?.email?.trim() || null;
+      if (found.fellBack) return { email: null, accountId: null };
+      return {
+        email: found.instance.account?.email?.trim() || null,
+        accountId: found.instance.account?.id?.trim() || null,
+      };
+    } catch (error) {
+      logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
+      return { email: null, accountId: null };
+    }
+  };
+  const providerAccountEmail = (provider: string, instanceId: string | null | undefined): string | null =>
+    providerAccountIdentity(provider, instanceId).email;
+  const localProviderAccountByEmail = (
+    provider: string,
+    email: string | null | undefined,
+    accountId?: string | null,
+  ): string | null => {
+    if (!isProviderInstanceProvider(provider)) return null;
+    try {
+      const signedIn = getMachineProviderInstanceStore().list(provider).filter((instance) => instance.signedIn);
+      const wantedId = accountId?.trim();
+      const wantedEmail = email?.trim().toLowerCase();
+      if (wantedId) {
+        const exact = signedIn.find((instance) => {
+          if (instance.account?.id?.trim() !== wantedId) return false;
+          const localEmail = instance.account?.email?.trim().toLowerCase();
+          return !wantedEmail || !localEmail || localEmail === wantedEmail;
+        });
+        if (exact || provider === "codex") return exact?.id ?? null;
+      }
+      if (!wantedEmail) return null;
+      const matches = signedIn.filter((instance) => instance.account?.email?.trim().toLowerCase() === wantedEmail);
+      if (provider === "codex" && matches.length > 1) return null;
+      return matches[0]?.id ?? null;
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
       return null;
     }
   };
-  const localProviderAccountByEmail = (provider: string, email: string): string | null => {
-    if (!isProviderInstanceProvider(provider)) return null;
-    try {
-      const wanted = email.trim().toLowerCase();
-      return getMachineProviderInstanceStore().list(provider)
-        .find((instance) => instance.signedIn && instance.account?.email?.trim().toLowerCase() === wanted)?.id ?? null;
-    } catch (error) {
-      logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
-      return null;
+
+  // A machine-local default is not a substitute for a workspace the source named.
+  const movedAccountInstance = (provider: string, email?: string | null, accountId?: string | null) => {
+    if (!email && !accountId) return null;
+    const local = localProviderAccountByEmail(provider, email, accountId);
+    if (!local && provider === "codex") {
+      throw new AdeExpectedError("Could not match the original Codex workspace. Sign in to that account on the destination computer before moving this chat.", "user");
     }
+    return local;
   };
 
   /**
@@ -16867,7 +16948,7 @@ export function createAgentChatService(args: {
 
   /**
    * The account a new session runs on when its caller names none: smart
-   * balance's pick for Claude and Codex (which also counts the session on that
+   * balance's pick for Claude (which also counts the session on that
    * account), else the provider's default. Returns a `release()` callback so a
    * launch that fails before creating its session/PTY rolls back any pending
    * smart-balance assignment instead of distorting later picks.
@@ -16877,7 +16958,7 @@ export function createAgentChatService(args: {
     modelId: string | null | undefined,
     logEvent: "chat.account_balance_pick" | "cli.account_balance_pick",
   ): { instanceId: string | undefined; release: () => void } => {
-    if (provider === "claude" || provider === "codex") {
+    if (provider === "claude") {
       const accountUsage = getAccountUsage();
       if (accountUsage) {
         const balanced = accountUsage.resolveBalancedInstance(provider, modelId);
@@ -16944,8 +17025,8 @@ export function createAgentChatService(args: {
    * nothing: no pointer is cleared, so a reader (a title call, an account
    * switch) can never drop the conversation. Removing an account deletes no
    * folder, so its home still holds the chat's real thread. Before the chat's
-   * next turn `moveChatOffRemovedAccount` copies the newest copy of that
-   * thread to the default (or another signed-in account) and records the new
+   * next turn `moveChatOffRemovedAccount` asks for a manual choice on Codex.
+   * For Claude it copies the newest thread to a signed-in account and records the new
    * account; a Claude resume in between pulls the newest copy itself
    * (`ensureClaudeThreadInSessionHome`). Only a thread found in no home on
    * this machine fails its resume, and the chat rebuilds it from its history.
@@ -17067,7 +17148,7 @@ export function createAgentChatService(args: {
     if (provider !== "claude" && provider !== "codex") return undefined;
     try {
       const accountUsage = getAccountUsage();
-      const pick = accountUsage?.peekBalancedInstance(provider);
+      const pick = provider === "claude" ? accountUsage?.peekBalancedInstance(provider) : null;
       // As in chat creation, a pick that no longer names an account falls back
       // to the default.
       const instance = pick?.instanceId ? resolveProviderInstanceForLaunch(provider, pick.instanceId) : null;
@@ -33613,6 +33694,7 @@ export function createAgentChatService(args: {
       || pendingUsageLimitMoves.has(sessionId)
       || usageLimitHandoffInFlight.has(sessionId)
     ) return null;
+    if (provider === "codex") return "This Codex account was removed. Choose an account for this chat before continuing.";
     const removedEmail = removed?.label?.includes("@") ? removed.label.trim().toLowerCase() : null;
     const sameEmailTarget = removedEmail
       ? instances.find((instance) => (
@@ -33801,11 +33883,8 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
   ): (AgentChatUsageLimitAlternateAccount & { autoContinue: boolean }) | null => {
     if (managed.session.spawnKind === "subagent") return null;
-    const rawProvider = managed.session.provider;
-    let provider: "claude" | "codex" | null = null;
-    if (rawProvider === "claude") provider = "claude";
-    else if (rawProvider === "codex") provider = "codex";
-    if (!provider) return null;
+    if (managed.session.provider !== "claude") return null;
+    const provider = "claude";
     try {
       const store = getMachineProviderInstanceStore();
       const settings = store.getProviderSettings(provider);
@@ -34178,7 +34257,7 @@ export function createAgentChatService(args: {
         message: "No usage limit is live for this chat.",
       };
     }
-    const alternate = live.alternateAccount ?? null;
+    const alternate = managed.session.provider === "codex" ? null : live.alternateAccount ?? null;
     if (!alternate?.instanceId || !alternate.label) {
       return {
         ok: false,
@@ -68726,11 +68805,10 @@ export function createAgentChatService(args: {
 
   // Wakes for tracked agent CLIs: typed at the CLI's prompt at a turn
   // boundary (`agentCliWakes.ts`). The later helpers are read at call time.
-  // The native card can outlive every renderer showing this CLI.
+  // A mirrored question belongs to the child. Only the CLI's own cards
+  // hold typed input, even when no renderer is showing the CLI.
   const hasBlockingCliCard = (id: string) =>
-    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request))
-    || collectMirroredChildPendingInputsForParentId(id, { cacheExternal: false, remember: false })
-      .some((request) => !isNonBlockingPendingRequest(request));
+    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request));
   const {
     agentCliWakeDeferred,
     agentCliTypingDeferred,
@@ -68789,6 +68867,7 @@ export function createAgentChatService(args: {
   };
 
   const agentCliActions = createAgentCliSessionActions({
+    hasCliCard: cliCardInputs.has,
     hasBlockingCliCard,
     logger,
     resolveAttachment: (row, attachment) => {
@@ -74092,8 +74171,8 @@ export function createAgentChatService(args: {
     args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
 
   const guardAutomationHandoff = async (args: AgentChatHandoffArgs, provider: string, laneId: string) => {
-    if (!args.automationId || provider !== "claude") return;
-    const refusal = await unattendedClaudeTurnRefusal(provider, process.env, laneService.getLaneBaseAndBranch(laneId).worktreePath);
+    if (!args.automationId || (provider !== "claude" && provider !== "codex")) return;
+    const refusal = await unattendedSubscriptionTurnRefusal(provider, harnessPreflightEnv(provider), laneService.getLaneBaseAndBranch(laneId).worktreePath);
     if (refusal) throw new Error(refusal);
   };
 
@@ -74896,6 +74975,7 @@ export function createAgentChatService(args: {
     if (cli.freshReason != null) portable(cli.freshReason, 1_000, "fresh reason");
     if (cli.goal != null) portable(cli.goal, 2_000, "goal");
     if (cli.accountEmail != null) portable(cli.accountEmail, 320, "account");
+    if (cli.accountId != null) portable(cli.accountId, 200, "workspace");
     const launch = cli.launch;
     if (!launch || typeof launch !== "object" || !isTrackedCliPermissionMode(launch.permissionMode)) {
       throw new Error("The handoff capsule has invalid CLI launch settings.");
@@ -75022,6 +75102,9 @@ export function createAgentChatService(args: {
         }
         if (schedule.reason != null) assertPortableText(schedule.reason, 500, "scheduled job reason", { allowEmpty: true });
         if (schedule.cron != null) assertPortableText(schedule.cron, 500, "scheduled cron", { allowEmpty: true });
+        if (schedule.timeZone !== undefined && !isKnownTimeZone(schedule.timeZone)) {
+          throw new Error("The handoff capsule has an invalid scheduled time zone.");
+        }
         if (schedule.runAt != null && !Number.isFinite(Date.parse(schedule.runAt))) throw new Error("The handoff capsule has an invalid scheduled run time.");
         if (schedule.expiresAt != null && !Number.isFinite(Date.parse(schedule.expiresAt))) throw new Error("The handoff capsule has an invalid scheduled expiry.");
         if (schedule.paused != null && typeof schedule.paused !== "boolean") throw new Error("The handoff capsule has an invalid scheduled job pause state.");
@@ -75571,6 +75654,48 @@ export function createAgentChatService(args: {
     };
   };
 
+  // Chats and tracked CLIs share the same capsule and job limits. Only a move
+  // carries schedules. A history-only cloud save must never create another timer.
+  const scheduledWorkForMove = async (
+    sourceSessionId: string,
+    portableText: (value: string) => string,
+    options: { batchMove: boolean; historyOnly: boolean; freeModelPausedWork?: string[] },
+  ): Promise<AgentChatCrossMachineHandoffCapsule["scheduledWork"]> => {
+    // Loaded first, or a move during startup would see no jobs to carry.
+    await scheduledWorkReady;
+    const scheduler = scheduledWorkScheduler;
+    // A batch promises its scheduled work travels; a single move without a
+    // scheduler simply carries none (and so cancels none here).
+    if (!scheduler && options.batchMove) {
+      throw new Error("Scheduled work is not ready yet. Try the batch move again in a moment.");
+    }
+    if (!scheduler || options.historyOnly) return undefined;
+    const activeSchedules = scheduler.list(sourceSessionId)
+      .filter((item) => (item.status === "scheduled" || item.status === "paused") && !item.terminalAt);
+    if (activeSchedules.length > 50) {
+      throw new Error("This session has more than 50 active scheduled jobs. Reduce them before moving it.");
+    }
+    const carried = activeSchedules.map((item) => {
+      const prompt = portableText(item.prompt);
+      if (Buffer.byteLength(prompt, "utf8") > 8_192) {
+        throw new Error(`Scheduled work '${item.id}' has a prompt longer than 8 KB. Shorten it before moving the session.`);
+      }
+      return {
+        id: item.id,
+        kind: item.kind,
+        prompt,
+        ...(item.reason ? { reason: portableText(item.reason).slice(0, 500) } : {}),
+        ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
+        ...(item.kind === "cron" && item.timeZone ? { timeZone: item.timeZone } : {}),
+        ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
+        ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
+        // DAEX's own pause on an ADE Free Model stays here: the destination makes its own at the next wake.
+        ...((item.pausedFlag && !options.freeModelPausedWork?.includes(item.id)) || item.madeElsewhere ? { paused: true } : {}),
+      };
+    });
+    return carried.length ? carried : undefined;
+  };
+
   const prepareCrossMachineHandoff = async (
     args: AgentChatPrepareCrossMachineHandoffArgs,
     // A lane share move sends the bundle in chunks (`prepareLaneShareMove`),
@@ -75800,44 +75925,9 @@ export function createAgentChatService(args: {
     // lane is named after its branch instead.
     const rawSourceLaneName = lane.laneType === "primary" ? branchRef : lane.name;
     const sourceLaneName = portableText(rawSourceLaneName).slice(0, 200);
-    // Every move carries the chat's live scheduled work (wakeups, crons,
-    // loops); the destination recreates it, and the source cancels only what
-    // the destination says it recreated.
-    let scheduledWork: NonNullable<AgentChatCrossMachineHandoffCapsule["scheduledWork"]> | undefined;
-    // Loaded first, or a move during startup would see no jobs to carry.
-    await scheduledWorkReady;
-    const scheduler = scheduledWorkScheduler;
-    // A batch promises its scheduled work travels; a single move without a
-    // scheduler simply carries none (and so cancels none here).
-    if (!scheduler && args.batchMove) {
-      throw new Error("Scheduled work is not ready yet. Try the batch move again in a moment.");
-    }
-    // A history-only capsule only seeds the provider's history; its restore makes no jobs.
-    if (scheduler && !historyOnly) {
-      const activeSchedules = scheduler.list(sourceSessionId)
-        .filter((item) => (item.status === "scheduled" || item.status === "paused") && !item.terminalAt);
-      if (activeSchedules.length > 50) {
-        throw new Error("This chat has more than 50 active scheduled jobs. Reduce them before moving it.");
-      }
-      const carried = activeSchedules.slice(0, 50).map((item) => {
-        const prompt = portableText(item.prompt);
-        if (Buffer.byteLength(prompt, "utf8") > 8_192) {
-          throw new Error(`Scheduled work '${item.id}' has a prompt longer than 8 KB. Shorten it before moving the chat.`);
-        }
-        return {
-          id: item.id,
-          kind: item.kind,
-          prompt,
-          ...(item.reason ? { reason: portableText(item.reason).slice(0, 500) } : {}),
-          ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
-          ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
-          ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
-          // DAEX's own pause on an ADE Free Model stays here: the destination makes its own at the next wake.
-          ...((item.pausedFlag && !managed.freeModelPausedWork?.includes(item.id)) || item.madeElsewhere ? { paused: true } : {}),
-        };
-      });
-      if (carried.length) scheduledWork = carried;
-    }
+    const scheduledWork = await scheduledWorkForMove(sourceSessionId, portableText, {
+      batchMove: Boolean(args.batchMove), historyOnly, freeModelPausedWork: managed.freeModelPausedWork,
+    });
     // Its live PR watches travel too, each PR by its GitHub coordinates. The
     // destination starts the ones it can; the source stops exactly those and
     // says which stay here. What a watch told rides along while it is small.
@@ -75888,7 +75978,8 @@ export function createAgentChatService(args: {
       : managed.session.cursorModeId;
     // The chat's own sign-in route travels when the moved chat can keep it.
     const route = crossMachineRouteFor({
-      source: { ...managed.session, accountEmail: providerAccountEmail(managed.session.provider, managed.session.instanceId) },
+      source: managed.session,
+      accountIdentity: providerAccountIdentity,
       targetProvider,
       targetModelId: targetDescriptor.id,
       adeHome: resolveMachineAdeDir(),
@@ -76325,10 +76416,11 @@ export function createAgentChatService(args: {
     const title = agentCliRowTitle(current.goal ?? current.title, current.toolType) ?? cliName;
     const sourceTitle = cutTextAtCodePoint(portableText(title), 300);
     const goal = current.goal?.trim() ? cutTextAtCodePoint(portableText(current.goal.trim()), 2_000) : null;
-    const accountEmail = providerAccountEmail(provider, instanceId);
+    const { email: accountEmail, accountId } = providerAccountIdentity(provider, instanceId);
     const localMachineKey = localCrossMachineKey();
     const parentId = metadata?.orchestrationParentSessionId?.trim() || null;
     const batchMove = args.batchMove;
+    const scheduledWork = await scheduledWorkForMove(row.id, portableText, { batchMove: Boolean(batchMove), historyOnly });
     const capsule: AgentChatCrossMachineHandoffCapsule = {
       version: 1,
       handoffId,
@@ -76368,6 +76460,7 @@ export function createAgentChatService(args: {
       linearIssues: [],
       continuationPrompt: continuationPrompt || CROSS_MACHINE_HANDOFF_DEFAULT_PROMPT,
       ...(gitBundle ? { gitBundle } : {}),
+      ...(scheduledWork ? { scheduledWork } : {}),
       cli: {
         toolType: current.toolType ?? provider,
         provider,
@@ -76376,6 +76469,7 @@ export function createAgentChatService(args: {
         ...(conversation ? { conversation } : {}),
         launch,
         ...(accountEmail ? { accountEmail } : {}),
+        ...(provider === "codex" && accountId ? { accountId } : {}),
         ...(goal ? { goal } : {}),
       },
       // As for a chat: children still here report to the moved CLI through
@@ -77312,7 +77406,7 @@ export function createAgentChatService(args: {
     if (!lane?.worktreePath) throw new Error(`${BRAND.NAME} couldn't find the lane on this computer, so it can't continue the CLI.`);
     const cli = restoreArgs.capsule?.cli && restoreArgs.capsule.cli.provider === provider ? restoreArgs.capsule.cli : null;
     const title = restoreArgs.title?.trim() || cliProviderName(provider);
-    const keptInstanceId = cli?.accountEmail ? localProviderAccountByEmail(provider, cli.accountEmail) : null;
+    const keptInstanceId = movedAccountInstance(provider, cli?.accountEmail, cli?.accountId);
     const instanceId = keptInstanceId ?? currentDefaultInstanceId(provider) ?? null;
     let resumeTargetId: string | null = null;
     if (cli?.continuation === "resume" && cli.conversation) {
@@ -77539,8 +77633,7 @@ export function createAgentChatService(args: {
       } as unknown as AgentChatSession,
       reusedLane: args.reusedLane,
       reusedSession: args.reusedSession,
-      // A CLI's scheduled work stays on the source machine.
-      scheduledWorkIds: [],
+      scheduledWorkIds: crossMachineScheduledWorkIds(args.capsule),
       cli: args.arrival,
       ...(finished.result.childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
     };
@@ -77566,7 +77659,8 @@ export function createAgentChatService(args: {
     const sessionId = crossMachineDestinationSessionId(handoffId);
     const existing = sessionService.get(sessionId);
     if (existing) {
-      // A retry after the CLI started: the row is the answer.
+      // A retry may find the CLI already started but its schedules only partly restored.
+      await crossMachineDestination.recreateScheduledWork(capsule, sessionId);
       crossMachineDestination.persistHandoffRecord({
         ...args.record,
         state: "complete",
@@ -77586,9 +77680,8 @@ export function createAgentChatService(args: {
       });
     }
     const notices: string[] = [];
-    // The account travels as its email; this machine's account with that
-    // email, else this machine's default account for the agent.
-    const keptInstanceId = cli.accountEmail ? localProviderAccountByEmail(cli.provider, cli.accountEmail) : null;
+    // A named Codex workspace must also exist on this computer.
+    const keptInstanceId = movedAccountInstance(cli.provider, cli.accountEmail, cli.accountId);
     if (cli.accountEmail && !keptInstanceId && isProviderInstanceProvider(cli.provider)) {
       notices.push(`${cli.accountEmail} isn't signed in here, so the CLI uses this machine's default ${cliProviderName(cli.provider)} account.`);
     }
@@ -77653,6 +77746,7 @@ export function createAgentChatService(args: {
     if (launched.notice) notices.push(launched.notice);
     const arrivedGroup = normalizeSessionWorkGroup(capsule.source.workGroup);
     if (arrivedGroup) sessionService.setWorkGroup(sessionId, arrivedGroup);
+    await crossMachineDestination.recreateScheduledWork(capsule, sessionId);
     crossMachineDestination.persistHandoffRecord({
       ...args.record,
       state: "complete",
@@ -77960,10 +78054,12 @@ export function createAgentChatService(args: {
       const deterministicSessionId = crossMachineDestinationSessionId(handoffId);
       const reusedSession = Boolean(sessionService.get(deterministicSessionId));
       // The source chat's route, kept where this machine can honour it. An
-      // account is kept only when the same login (its email) is signed in here.
+      // account must match the source workspace when its id is available.
       const carriedRoute = readCrossMachineRoute(capsule.route);
       const route = carriedRoute && !carriedRoute.dropped ? carriedRoute : null;
-      const keptInstanceId = route?.account?.email ? localProviderAccountByEmail(targetProvider, route.account.email) : null;
+      const keptInstanceId = route?.account && (route.account.accountId || route.account.email)
+        ? movedAccountInstance(targetProvider, route.account.email, route.account.accountId)
+        : null;
       const session = await createSessionInternal({
         laneId: destinationLane.id,
         provider: targetProvider,
@@ -78005,6 +78101,9 @@ export function createAgentChatService(args: {
         surface: "work",
         idempotencyKey: crossMachineDestinationIdempotencyKey(handoffId),
       });
+      if (targetProvider === "codex" && keptInstanceId && session.instanceId !== keptInstanceId) {
+        throw new AdeExpectedError("The destination Codex account changed during the move. Check the workspace before retrying.", "user");
+      }
       record = { ...record, state: "chat_ready", sessionId: session.id, updatedAt: nowIso(), lastError: null };
       crossMachineDestination.persistHandoffRecord(record);
 
@@ -101373,7 +101472,7 @@ export function createAgentChatService(args: {
       throw new Error(`Agent session '${normalizedSessionId}' was not found.`);
     }
     const chatBacked = isChatToolType(row.toolType);
-    if (chatBacked) assertChatNotMovedAway(normalizedSessionId, "scheduled_work");
+    assertChatNotMovedAway(normalizedSessionId, "scheduled_work");
     const summary = chatBacked ? await summarizeSessionRow(row) : null;
     if (row.archivedAt || summary?.status === "ended") {
       throw new Error(`Agent session '${normalizedSessionId}' is ended or archived.`);
@@ -105032,6 +105131,7 @@ export function createAgentChatService(args: {
       recent: withinRestartResumeAge(since),
     }),
     providerAccountEmail,
+    providerAccountIdentity,
     localProviderAccountByEmail,
     currentDefaultInstanceId,
     requestedAccountId,
@@ -116937,11 +117037,8 @@ export function createAgentChatService(args: {
       if (ctoHold) return { reason: ctoHold };
       const row = sessionService.get(schedule.sessionId);
       if (row?.tracked && isTrackedAgentCliToolType(row.toolType)) {
-        // A quiet-output heuristic is not a turn boundary: a CLI can think for
-        // longer than the idle timer without printing. The PTY service checks
-        // provider-specific visible composer markers plus a short quiet window.
-        // The wake is typed text, so background agents alone do not hold it.
-        return ptyService?.canTakeTypedMessage(schedule.sessionId) !== true;
+        // Same as a typed wake: wait for the CLI's prompt and its own blocking cards.
+        return agentCliTypingDeferred(schedule.sessionId);
       }
       // Another live brain runs this chat and fires the row at its own turn
       // boundary; firing it here would start a second provider process. A
@@ -119208,6 +119305,7 @@ ${schedule.prompt}`
     hasRunningTurnForLane,
     listArchivedWorkingChats,
     persistChatRecordsForLane,
+    settleCliResumeTargets: cliLifecycle.settleCliResumeTargets,
     disposeForLane,
     releaseDeletingChats,
     getChatTranscript,

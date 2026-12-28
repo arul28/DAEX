@@ -114,9 +114,10 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { defaultUnattendedModelId, usesClaudeCode } from "../../../shared/unattendedModel";
-import { automationLaunchProblem, resolveAutomationModelRoute } from "./automationModelRoute";
-import { unattendedClaudeModelRefusal, unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
+import { defaultUnattendedModelId, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { automationLaunchProblem, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
+import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
+import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
@@ -4422,10 +4423,10 @@ export function createAutomationService({
         targetLaneId = trimToNull(trigger.laneId);
       }
       try {
-        if ((mode === "brief" || handoffNote) && usesClaudeCode(targetModelId)) {
+        if ((mode === "brief" || handoffNote) && (usesClaudeCode(targetModelId) || usesCodex(targetModelId))) {
           const laneId = targetLaneId || automationSource(sourceSessionId)?.laneId
             || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
-          const refusal = unattendedClaudeModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
+          const refusal = unattendedSubscriptionModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
           if (refusal) throw new AdeExpectedError(refusal, "user");
         }
         const result = await agentChatServiceRef.handoffSession({
@@ -5046,11 +5047,12 @@ export function createAutomationService({
     route: ReturnType<typeof resolveAutomationModelRoute>,
     laneId: string | null,
   ) => {
-    if (provider !== "claude") return;
-    const refusal = await unattendedClaudeTurnRefusal(
+    if (provider !== "claude" && provider !== "codex") return;
+    const refusal = await unattendedSubscriptionTurnRefusal(
       provider,
-      { ...process.env, ...route?.env },
+      harnessPreflightEnv(provider, route?.env),
       laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
+      { codexConfigToml: route?.codexConfigToml },
     );
     if (refusal) throw new AdeExpectedError(refusal, "user");
   };

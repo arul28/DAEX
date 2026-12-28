@@ -884,7 +884,7 @@ extension WorkChatSessionView {
         },
         freeModelVersion: (providerSignInHost as? MachineConnection)?.hostAppVersion
           ?? (providerSignInHost as? SyncService).flatMap { sync in
-            sync.focusedMachineKey.flatMap { sync.hostAppVersionByMachineKey[$0] }
+            sync.workspaceMachineKey.flatMap { sync.hostAppVersionByMachineKey[$0] }
           },
         onSelectFreeModel: sponsoredChatFreeModels == nil ? nil : { id in
           guard !modelUpdateInFlight else { return }

@@ -12,6 +12,8 @@ import {
   recoverBrainLoopWatchdogBreadcrumb,
 } from "../runtime/brainLoopWatchdog";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
+import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 
 const createAdeRuntimeMock = vi.fn();
 
@@ -72,6 +74,14 @@ function fakeClock(startMs = 1_000) {
       nowMs += ms;
     },
   };
+}
+
+function daemonSyncRuntime() {
+  return { enabled: true, hostStartupEnabled: true, hostDiscoveryEnabled: true, forceHostRole: false, runtimeKind: "daemon" as const };
+}
+
+function createDaemonScopes(registry: ProjectRegistry) {
+  return new ProjectScopeRegistry(registry, { syncRuntime: daemonSyncRuntime() });
 }
 
 describe("ProjectScopeRegistry", () => {
@@ -139,6 +149,89 @@ describe("ProjectScopeRegistry", () => {
     await scopeRegistry.disposeAll();
   });
 
+  it("serves cold registered readArtifact/readArtifactRange read-only without booting a runtime, keeps general files closed until booted, and enforces openRefusal and path containment", async () => {
+    const { registry, first, second } = createRegistry();
+    const runtimeDir = path.join(path.dirname(registry.path), "runtime");
+    fs.mkdirSync(runtimeDir, { recursive: true });
+    const layoutSecond = resolveAdeLayout(second.rootPath);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    fs.mkdirSync(path.join(layoutSecond.artifactsDir, "computer-use"), { recursive: true });
+    fs.writeFileSync(path.join(layoutSecond.artifactsDir, "computer-use", "shot.png"), pngBytes);
+    fs.writeFileSync(path.join(second.rootPath, "secret.txt"), "top-secret");
+    const adeDirName = path.basename(layoutSecond.adeDir);
+    const seedDb = new (loadNodeSqlite().DatabaseSync)(layoutSecond.dbPath);
+    try {
+      seedDb.exec("PRAGMA journal_mode = WAL; create table computer_use_artifacts (id text primary key, uri text not null)");
+      seedDb.prepare("insert into computer_use_artifacts (id, uri) values (?, ?)").run(
+        "proof-cold-1",
+        `ade-artifact://project/${adeDirName}/artifacts/computer-use/shot.png`,
+      );
+    } finally {
+      seedDb.close();
+    }
+
+    const executeRemoteFileRequest = vi.fn(async (payload: { action: string }) => ({ ok: true, action: payload.action }));
+    let hostExecutor: { executeFileRequest?: (projectId: string, payload: unknown, context: { isMobile: boolean }) => Promise<unknown> } | undefined;
+    createAdeRuntimeMock.mockImplementation(async (args: { projectRoot: string; syncRuntime?: { remoteCommandExecutor?: typeof hostExecutor } }) => {
+      if (args.projectRoot === first.rootPath) hostExecutor = args.syncRuntime?.remoteCommandExecutor;
+      return { dispose: vi.fn(), syncService: { initialize: vi.fn(), setHostDiscoveryEnabled: vi.fn(), setHostStartupEnabled: vi.fn(), executeRemoteFileRequest } };
+    });
+
+    const scopeRegistry = createDaemonScopes(registry);
+    try {
+      await scopeRegistry.ensureSyncHost(first.projectId);
+      const secondOpenedBefore = registry.get(second.projectId)?.lastOpenedAt;
+
+      await expect(hostExecutor!.executeFileRequest!("", { action: "readArtifact", args: { artifactId: "p1" } }, { isMobile: true })).rejects.toMatchObject({ code: "missing_project" });
+      await expect(hostExecutor!.executeFileRequest!("project-missing", { action: "readArtifact", args: { artifactId: "p1" } }, { isMobile: true })).rejects.toMatchObject({ code: "project_not_open" });
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readFile", args: { workspaceId: "lane-1", path: "secret.txt" } }, { isMobile: true })).rejects.toMatchObject({ code: "project_not_open" });
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readArtifact", args: {} }, { isMobile: true })).rejects.toThrow(/requires artifactId, uri, or path/);
+
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true })).resolves.toMatchObject({
+        mimeType: "image/png", isBinary: true, content: pngBytes.toString("base64"),
+      });
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readArtifactRange", args: { artifactId: "proof-cold-1", offset: 2, length: 4 } }, { isMobile: true })).resolves.toMatchObject({
+        totalSize: pngBytes.length, rangeStart: 2, rangeEnd: 6, content: pngBytes.subarray(2, 6).toString("base64"), eof: false,
+      });
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readArtifact", args: { uri: `${adeDirName}/artifacts/../secret.txt` } }, { isMobile: true })).rejects.toThrow(/must resolve within/);
+
+      // Unbooted target stays cold: no runtime boot, no general file unlock, no recency/host drift.
+      expect(createAdeRuntimeMock.mock.calls.map(([callArgs]) => callArgs.projectRoot)).toEqual([first.rootPath]);
+      expect(scopeRegistry.getIfBooted(second.projectId)).toBeNull();
+      expect(scopeRegistry.getActiveSyncHostProjectId()).toBe(first.projectId);
+      expect(registry.get(second.projectId)?.lastOpenedAt).toBe(secondOpenedBefore);
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readFile", args: { workspaceId: "lane-1", path: "secret.txt" } }, { isMobile: true })).rejects.toMatchObject({ code: "project_not_open" });
+
+      fs.writeFileSync(path.join(runtimeDir, PROJECT_OPEN_STRIKES_FILE), JSON.stringify({
+        version: 2, projects: { [second.projectId]: { strikes: [Date.now() - 1_000], blockedUntil: Date.now() + 60_000, level: 0 } },
+      }));
+      const blockedRegistry = new ProjectScopeRegistry(registry, { openStrikes: new ProjectOpenStrikes({ runtimeDir }) });
+      await expect(blockedRegistry.executeFileRequest(second.projectId, { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true })).rejects.toMatchObject({ code: "project_folder_too_slow" });
+
+      // A concurrent project open can fail independently of a valid proof read.
+      const readProof = () => scopeRegistry.executeFileRequest(second.projectId,
+        { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true });
+      createAdeRuntimeMock.mockRejectedValueOnce(new Error("project startup failed"));
+      const opening = expect(scopeRegistry.get(second.projectId)).rejects.toThrow("project startup failed");
+      expect(scopeRegistry.getIfBooted(second.projectId)).not.toBeNull();
+      await Promise.all([opening, expect(readProof()).resolves.toMatchObject({ content: pngBytes.toString("base64") })]);
+      await scopeRegistry.dispose(second.projectId);
+
+      createAdeRuntimeMock.mockResolvedValueOnce({ dispose: vi.fn() });
+      await scopeRegistry.get(second.projectId);
+      await expect(readProof()).resolves.toMatchObject({ content: pngBytes.toString("base64") });
+      await scopeRegistry.dispose(second.projectId);
+
+      // Already-booted targets keep routing through their live syncService.
+      await scopeRegistry.get(second.projectId);
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readArtifact", args: { artifactId: "proof-cold-1" } }, { isMobile: true })).resolves.toEqual({ ok: true, action: "readArtifact" });
+      await expect(hostExecutor!.executeFileRequest!(second.projectId, { action: "readFile", args: { workspaceId: "lane-1", path: "secret.txt" } }, { isMobile: true })).resolves.toEqual({ ok: true, action: "readFile" });
+      expect(executeRemoteFileRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      await scopeRegistry.disposeAll();
+    }
+  });
+
   it("keeps inactive recent projects cold after starting an explicit system host", async () => {
     const { registry, first, second, projectsRoot } = createRegistry();
     const thirdProjectRoot = path.join(projectsRoot, "third");
@@ -171,15 +264,7 @@ describe("ProjectScopeRegistry", () => {
     }));
     fs.writeFileSync(registry.path, JSON.stringify(file, null, 2));
 
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.ensureSyncHost(first.projectId);
     await new Promise((resolve) => setImmediate(resolve));
@@ -208,15 +293,7 @@ describe("ProjectScopeRegistry", () => {
     }));
     fs.writeFileSync(registry.path, JSON.stringify(file, null, 2));
 
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     const scope = await scopeRegistry.ensureSyncHost();
 
@@ -315,13 +392,7 @@ describe("ProjectScopeRegistry", () => {
       .mockResolvedValueOnce({ dispose: secondDispose, syncService: secondSyncService });
     const scopeRegistry = new ProjectScopeRegistry(registry, {
       onDisposeProject,
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
+      syncRuntime: daemonSyncRuntime(),
     });
 
     await scopeRegistry.ensureSyncHost(first.projectId);
@@ -419,15 +490,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
     firstSyncService.setHostStartupEnabled.mockClear();
@@ -457,15 +520,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockImplementationOnce(() => thirdRuntime.promise);
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostStartupEnabled.mockClear();
 
@@ -718,15 +773,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     await scopeRegistry.switchSyncHost(second.projectId, {
@@ -769,15 +816,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -823,15 +862,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -867,15 +898,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -917,15 +940,7 @@ describe("ProjectScopeRegistry", () => {
       dispose: vi.fn(),
       syncService: secondSyncService,
     });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
     const file = JSON.parse(fs.readFileSync(registry.path, "utf8")) as {
       projects: Array<{ projectId: string; lastOpenedAt: number; addedAt: number }>;
     };
@@ -967,15 +982,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -1010,15 +1017,7 @@ describe("ProjectScopeRegistry", () => {
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = new ProjectScopeRegistry(registry, {
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
-    });
+    const scopeRegistry = createDaemonScopes(registry);
 
     await scopeRegistry.ensureSyncHost(first.projectId);
     await scopeRegistry.get(second.projectId);
@@ -1372,13 +1371,7 @@ describe("ProjectScopeRegistry sync-host phase backoff", () => {
     const { registry, first, second } = createRegistry();
     const scopeRegistry = new ProjectScopeRegistry(registry, {
       now: clock.now,
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
-      },
+      syncRuntime: daemonSyncRuntime(),
     });
     return { scopeRegistry, first, second };
   }

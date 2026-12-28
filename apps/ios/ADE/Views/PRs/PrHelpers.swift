@@ -640,7 +640,7 @@ func prComputeGitHubDerivedList(
   for item in items {
     let inScope = prMatchesGitHubScope(item, scope: scope)
     // When a category is supplied (the three-tab headline selector), the
-    // primary list filter folds draft into open. Otherwise fall back to the
+    // workspace list filter folds draft into open. Otherwise fall back to the
     // richer 5-way status filter.
     let inStatus = category.map { prMatchesGitHubCategory(item, category: $0) }
       ?? prMatchesGitHubStatus(item, status: status)

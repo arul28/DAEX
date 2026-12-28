@@ -13,7 +13,7 @@ struct PrDetailView: View {
   let prId: String
   let transitionNamespace: Namespace.ID?
   let availableLanes: [LaneSummary]
-  /// The lane another machine holds for this PR, when the focused machine has
+  /// The lane another machine holds for this PR, when the workspace owner has
   /// no PR row for it. Its namespaced lane id sends every lane call there.
   let remoteLaneLink: PrRemoteLaneLink?
   let machineContext: PrMachineContext
@@ -1738,8 +1738,8 @@ private struct PrDetailPage: View, Equatable {
   /// Auto-map the current (unmapped) PR: create a lane from its head branch via
   /// the durable action wrapper so the spinner survives a tab switch. On a
   /// blocking conflict the message surfaces through the standard failure path.
-  /// `machine` is where the lane is made; nil (or the focused machine) keeps
-  /// the command on the focused machine.
+  /// `machine` is where the lane is made; nil (or the workspace owner) keeps
+  /// the command on the workspace owner.
   private func autoMapCurrentPr(on machine: PrLaneMachine?) {
     autoMapRequest = nil
     let owner = currentPr.repoOwner
@@ -1995,7 +1995,7 @@ private struct PrDetailPage: View, Equatable {
       files: snapshot?.files ?? [],
       filesLoading: filesLoading,
       filesUnavailableMessage: filesUnavailableMessage,
-      // Files reads the focused machine only, so a lane of another machine
+      // Files reads the workspace owner only, so a lane of another machine
       // cannot open there yet.
       canOpenFiles: !currentPr.laneId.isEmpty && !isWorkRemoteLaneId(currentPr.laneId),
       checks: snapshot?.checks ?? [],

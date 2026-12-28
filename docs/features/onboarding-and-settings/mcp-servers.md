@@ -377,9 +377,14 @@ integration wakes no idle chat. It is the same for every provider's chats, and
 for scouts and personal chats (their one server is `daex-apps`). A provider's
 own CLI in a terminal, and a cloud run of Cursor or Devin, keep the list they
 started with. Until that message, the chat shows **New integration added ·
-Refresh chat** (`McpRefreshChip.tsx`, from `mcp_registry.chatStatus` on the
-chat's machine); pressing it restarts the agent session now and keeps the
-conversation. Its X hides it for this chat until the list changes again.
+Refresh chat**, **Integration changed · Refresh chat**, or **Integration
+removed · Refresh chat** (`McpRefreshChip.tsx`, from `mcp_registry.chatStatus`
+on the chat's machine); pressing it restarts the agent session now and keeps
+the conversation. Its X hides it for this chat until the list changes again.
+Silent OAuth token renewals keep the launch's stable `signInKey` (`signedInAt ?? clientId`)
+without triggering a change, expired/withheld OAuth servers stay in `needsSignIn`
+rather than `removed`, and `composio-active.json` uses atomic writes plus a
+last-known-good fallback so transient read races never report `daex-apps` as removed.
 
 **Same-named servers.** Claude, Codex and Copilot replace a same-named config
 server with the launch's; Cursor's inline server wins; OpenCode merges by name.

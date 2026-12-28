@@ -19,7 +19,7 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   `claudeCliUsageProbe.ts` handles older builds without the control request.
 - `sharedUsageTracking.ts`: one tracker per DAEX home. `bootedUsageScope.ts`:
   unbound windows borrow a booted brain scope.
-- `accountBalance.ts`: smart balance. `windowAutoStart.ts`: auto-start windows.
+- `accountBalance.ts` selects Claude accounts for Smart balance.
 - `providerAccountIdentity.ts`: which account the numbers belong to (local
   files only, no Keychain, no token stored). `usageAccountId.ts`: the one
   account-id rule.
@@ -160,7 +160,7 @@ history scan does not read billed rows.
 
 ## Smart balance and auto-start windows
 
-Smart balance (Claude and Codex, per provider, `accountBalance.ts`):
+Smart balance applies to Claude accounts only.
 
 - Candidates are signed-in accounts on this machine, each judged on its
   freshest reading from any machine
@@ -181,12 +181,9 @@ Smart balance (Claude and Codex, per provider, `accountBalance.ts`):
   there, once. If the thread cannot move, a new chat on the other account takes
   the task. With balance off, the limit pill offers the move.
 
-Only Codex supports Auto-start windows (`AUTOSTART_WINDOW_TYPE` in
-`shared/types/providerInstances.ts`). It is off by default. Five seconds after
-a five-hour reset, `windowAutoStart.ts` sends one small request through the
-account's own home (GPT-6 Luna, low effort) and records no response text. Early
-window ends (a random Codex reset, a spent credit) start the next window, at
-most once per account per 15 minutes. No timer state is persisted.
+Codex stays on the selected account at a usage limit. There is no automatic
+account choice or alternate account offer. Auto-start is retired for all
+providers. Existing Auto-start switches are ignored.
 
 ## History scans
 

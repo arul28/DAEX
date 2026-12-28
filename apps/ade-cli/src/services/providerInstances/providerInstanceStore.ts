@@ -347,7 +347,7 @@ function decodeStoredInstance(value: unknown): StoredInstance | null {
     ...(provider === "claude" && value.onExtraUsage === "stop" ? { onExtraUsage: "stop" as const } : {}),
     configHome,
     createdAt: createdAt ?? DEFAULT_INSTANCE_CREATED_AT,
-    ...(account && (account.email || account.plan) ? { account } : {}),
+    ...(account && (account.email || account.plan || (provider === "codex" && account.id)) ? { account } : {}),
     ...(replacedAccount ? { replacedAccount } : {}),
     ...(claudeLoginEndsAt ? { claudeLoginEndsAt } : {}),
     ...(cloudPass ? { cloudPass } : {}),
@@ -580,11 +580,18 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
    * login), else the first other account. Never one signed in to a removed
    * login in its own home.
    */
+  function hasKnownAccount(
+    provider: ProviderInstanceProvider,
+    account: StoredInstance["account"],
+  ): boolean {
+    return Boolean(account?.email || account?.plan || (provider === "codex" && account?.id));
+  }
+
   function pickStandIn(provider: ProviderInstanceProvider, file: RegistryFile): StoredInstance | undefined {
     const others = file.instances.filter((instance) => instance.provider === provider && instance.id !== provider
       && !isClaudePassAccountId(instance.id)
       && !isRemovedOwnLogin(file, provider, instance.account));
-    const known = others.filter((instance) => Boolean(instance.account?.email || instance.account?.plan));
+    const known = others.filter((instance) => hasKnownAccount(instance.provider, instance.account));
     return known.find((instance) => !loginBrokenOf(instance)) ?? known[0] ?? others[0];
   }
 
@@ -667,7 +674,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ownLoginRemoved: true,
       };
     }
-    const known = Boolean(stored.account?.email || stored.account?.plan);
+    const known = hasKnownAccount(stored.provider, stored.account);
     const loginBroken = known && loginBrokenOf(stored);
     const signedIn = known && !loginBroken;
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);
@@ -1099,9 +1106,13 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
 
   /** A provider's settings as every reader sees them: defaults, saved values, and the read-only removal flag. */
   function settingsOf(provider: ProviderInstanceProvider, file: RegistryFile): ProviderInstanceSettings {
+    const saved = file.settings[provider] ?? {};
     return {
       ...DEFAULT_PROVIDER_INSTANCE_SETTINGS,
-      ...(file.settings[provider] ?? {}),
+      ...saved,
+      // OpenAI Terms §3.1: never auto-balance Codex chats; Auto-start is retired.
+      ...(provider === "codex" ? { smartBalance: false } : {}),
+      autoStartWindows: false,
       ...(ownLoginRemovedIn(provider, file) ? { ownLoginRemoved: true } : {}),
     };
   }
@@ -1164,9 +1175,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const file = readFile();
     const current = { ...DEFAULT_PROVIDER_INSTANCE_SETTINGS, ...(file.settings[resolved] ?? {}) };
     const next: ProviderInstanceSettings = {
-      smartBalance: typeof settings?.smartBalance === "boolean" ? settings.smartBalance : current.smartBalance,
-      autoStartWindows:
-        typeof settings?.autoStartWindows === "boolean" ? settings.autoStartWindows : current.autoStartWindows,
+      smartBalance: resolved === "codex"
+        ? false
+        : (typeof settings?.smartBalance === "boolean" ? settings.smartBalance : current.smartBalance),
+      autoStartWindows: false,
     };
     file.settings[resolved] = next;
     writeFile(file);
@@ -1241,7 +1253,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
         ...(account.plan ? { plan: account.plan } : {}),
         ...(account.id ? { id: account.id } : {}),
       };
-      const hasAccount = Boolean(next.email || next.plan);
+      const hasAccount = Boolean(next.email || next.plan || (record.provider === "codex" && next.id));
       const index = file.instances.findIndex((entry) => entry.id === record.id);
       // The machine's own login is one the person removed here: nothing of it
       // is kept, not even its email. Another login there (or none) ends that.
@@ -1253,7 +1265,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       }
       const wasRemoved = record.ownLoginRemoved === true;
       const previous = wasRemoved ? undefined : record.account;
-      // As stored: an id alone is not kept.
+      // A Codex workspace id can be known before its email.
       const same = !wasRemoved
         && previous?.email === next.email
         && previous?.plan === next.plan

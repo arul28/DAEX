@@ -50,7 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `missedLeadReports.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), calm 6-phase Lead turns with bare-icon filled-shape avatar morphs, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
+| `shared/lead.ts`, `shared/leadOperationalState.ts`, `main/services/chat/leadPrompt.ts`, `main/services/chat/leadAvatarGenerator.ts`, `renderer/components/leads/`, `apps/ios/ADE/Views/Work/WorkLeadsShelf.swift`, `apps/ios/ADE/Views/Work/LeadAvatarView.swift`, `apps/ios/ADE/Views/Work/LeadAvatarCatalog.swift`, `apps/ios/ADE/Views/Work/SvgPathParser.swift` | [DAEX Leads](#daex-leads): full-power coordinating Work chats with `open-bot-avatar` identity (45 curated Jev-matched presets + official-prompt custom regeneration), shared operational state (`leadOperationalState.ts`), Lead-tinted `ThinkingIndicator` (`DaexActivityGlyph`) during own turns + gentle bouncing Lead avatar when helpers work, tucked managed lanes in Chat Actions → Managing, Scout-style `daex chat no-reply` silent wakes, anti-splice report queuing, Grokbot-clean transcripts + bottom status line, mirrored child cards, zero-wake Delete Lead cleanup, and graduation to permanent Scouts. |
 | `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
@@ -136,15 +136,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   every step** in the chat's menu brings them back. While the provider compacts context,
   the Lead's working line says **Compacting** in either view. A request for input takes
   priority. The transcript keeps the completed reduction or failure and retry. The sponsored line sits last, under the
-  working line. The header shows only avatar + title; operational state is derived once in
+  The header shows only avatar + title; operational state is derived once in
   `shared/leadOperationalState.ts` and shared by the sidebar shelf, tooltips, thread status
-  line (`LeadWorkingFooter`), web client, and iOS. During a Lead's own turn, the filled Lead
-  avatar morphs cleanly (zero outline tracing or sweeping highlights) into a bare Lead-colored
-  icon representing one of six calm phases (`Thinking`, `Checking`, `Editing`, `Testing`,
-  `Reviewing`, `Delegating`, plus `Compacting`/`Retrying`), with live elapsed time, optional
-  `· N helpers` / `· N failed` indicators, and expandable tool details on click. When the Lead
-  is idle while helpers actively work, the filled Lead avatar stays visible beside a single
-  steady aggregate (`4 agents working · 2 testing, 1 editing, 1 reviewing`, or `<Name> · <activity>`
+  line (`LeadWorkingFooter`), web client, and iOS. During a Lead's own turn (including
+  `Compacting`), the status line reuses DAEX's shared `ThinkingIndicator` (`DaexActivityGlyph`
+  tinted in the Lead's contrast-safe color, neutral label/sheen, steady 300ms/1000ms hold),
+  with live elapsed time, optional `· N helpers` / `· N failed` indicators, and expandable
+  tool details on click. When the Lead is idle while helpers actively work, the filled Lead
+  avatar stays visible (no outline tracing, gentle `working` pose) beside a single steady
+  aggregate (`4 agents working · 2 testing, 1 editing, 1 reviewing`, or `<Name> · <activity>`
   for one) with waiting counts separated (`· M waiting`) and stepped opacity dots (still under
   reduced motion). Pure passive waiting (PR watches, scheduled checks with purpose + next time
   like `Checking Apple review at 1:32 PM`, or running monitors) renders a quiet static icon with
@@ -1133,8 +1133,8 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
   chat-bound agent may aim both only at its own chat; the CTO thread (and a
   scout) may also aim them at a chat it started, so `daex chat
   continue-on-account <child>` works from the CTO's shell.
-- **Another account:** with `alternateAccount` set (another signed-in Claude or
-  Codex account with room), Continue on (or Smart balance) copies the provider
+- **Another account:** with `alternateAccount` set (another signed-in Claude
+  account with room), Continue on (or Smart balance) copies the provider
   thread to that account's config home (`providerThreadMove.ts`) and continues
   in place; if the thread cannot move, a new chat in the same lane continues.
   Never offered to subagents.

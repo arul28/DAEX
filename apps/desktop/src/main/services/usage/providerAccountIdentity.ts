@@ -205,13 +205,13 @@ export async function readCodexAccount(
   const tokens = isRecord(parsed.tokens) ? parsed.tokens : parsed;
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : undefined;
   const claims = decodeJwtClaims(idToken);
-  if (!claims) return {};
-  const auth = isRecord(claims["https://api.openai.com/auth"]) ? claims["https://api.openai.com/auth"] : null;
+  const auth = isRecord(claims?.["https://api.openai.com/auth"]) ? claims["https://api.openai.com/auth"] : null;
   // The email/preferred_username fallback lives in `decodeJwtEmail`; the raw
   // claim set is still needed here for the OpenAI plan claim.
   const email = decodeJwtEmail(idToken);
   const plan = formatCodexPlan(auth?.chatgpt_plan_type);
-  const id = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
+  const id = (typeof tokens.account_id === "string" && tokens.account_id.trim())
+    || (typeof auth?.chatgpt_account_id === "string" ? auth.chatgpt_account_id.trim() : "");
   return { ...(email ? { email } : {}), ...(plan ? { plan } : {}), ...(id ? { id } : {}) };
 }
 

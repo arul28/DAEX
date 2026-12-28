@@ -118,16 +118,16 @@ extension HubRootView {
   }
 
   /// The computer a card's folder is on: the machine that owns an extra
-  /// card, else the focused machine.
+  /// card, else the workspace owner.
   func cardComputer(_ cardId: String, merge: HubFleetMerge? = nil) -> HubCardComputer {
     if let owner = (merge ?? fleetMerge).projectOwners[cardId] {
       return hubCardComputer(phoneKey: owner.machineKey, project: owner.project)
     }
-    let focused = syncService.focusedMachineKey
+    let projectLink = syncService.workspaceMachineKey
     let project = syncService.projects.first { $0.id == cardId }
       ?? hubProjectPresentations.first { $0.project.id == cardId }?.project
       ?? MobileProjectSummary(id: cardId, displayName: "", laneCount: 0, isAvailable: false, isCached: false)
-    return hubCardComputer(phoneKey: focused, project: project)
+    return hubCardComputer(phoneKey: projectLink, project: project)
   }
 
   /// The reachable computers that hold a card's folder: its owner first,
@@ -148,7 +148,7 @@ extension HubRootView {
 
   func hubFolderHideKeySet(_ cardId: String) -> Set<String> {
     var keys = Set<String>()
-    fleetMerge.visitFolders(cardId, focusedKey: syncService.focusedMachineKey) { phone, checkout in
+    fleetMerge.visitFolders(cardId, workspaceLinkKey: syncService.workspaceMachineKey) { phone, checkout in
       keys.insert(hubHiddenFolderKey(computerKey: phone ?? "focused", projectId: checkout))
     }
     return keys
@@ -156,9 +156,9 @@ extension HubRootView {
 
   func hubCardComputer(phoneKey: String?, project: MobileProjectSummary) -> HubCardComputer {
     let accountMachine = phoneKey.flatMap { account.machine(forFleetKey: $0) }
-    let isFocused = phoneKey != nil && phoneKey == syncService.focusedMachineKey
+    let usesProjectLink = phoneKey != nil && phoneKey == syncService.workspaceMachineKey
     let name = accountMachine?.displayName
-      ?? (isFocused ? syncService.focusedMachineDisplayName : phoneKey.flatMap { machineFleet.machine(for: $0)?.name })
+      ?? (usesProjectLink ? syncService.workspaceMachineDisplayName : phoneKey.flatMap { machineFleet.machine(for: $0)?.name })
       ?? "Another computer"
     return HubCardComputer(
       key: accountMachine?.machineKey ?? phoneKey ?? "focused",
@@ -239,9 +239,9 @@ extension HubRootView {
 extension HubFleetMerge {
   /// Extra cards have synthetic ids. Their owner is the first folded
   /// location, and its original checkout id is the one stored on disk.
-  func visitFolders(_ cardId: String, focusedKey: String?, visit: (String?, String) -> Void) {
+  func visitFolders(_ cardId: String, workspaceLinkKey: String?, visit: (String?, String) -> Void) {
     let owner = projectOwners[cardId]
-    visit(owner?.machineKey ?? focusedKey, owner?.project.id ?? cardId)
+    visit(owner?.machineKey ?? workspaceLinkKey, owner?.project.id ?? cardId)
     for copy in projectLocations[cardId] ?? [] {
       if copy.machineKey == owner?.machineKey && copy.project.id == owner?.project.id { continue }
       visit(copy.machineKey, copy.project.id)

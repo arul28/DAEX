@@ -367,7 +367,7 @@ final class CtoStore: ObservableObject {
   // MARK: Capabilities (an older host hides the control)
 
   /// CTO calls go to the CTO's home machine, so ask that machine (not the
-  /// focused one) whether it runs them. Unknown while it is offline: hidden.
+  /// workspace owner) whether it runs them. Unknown while it is offline: hidden.
   private func homeSupports(_ action: String) -> Bool {
     isFixture || sync?.ctoHomeSupportsAction(action) == true
   }

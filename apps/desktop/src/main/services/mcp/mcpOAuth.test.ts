@@ -1,9 +1,14 @@
 // @vitest-environment node
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import http, { type IncomingMessage } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resolveMcpRegistryForLaunch } from "../chat/mcpRegistryLaunch";
+import { mcpLaunchTarget } from "./mcpLaunchRecord";
 import {
   createMcpOAuthSignIns,
   isAllowedMcpAuthEndpoint,
@@ -377,6 +382,120 @@ describe("MCP launch authorization headers", () => {
     }
     expect(config?.type).toBe(url ? "http" : "stdio");
     expect(config && "headers" in config ? config.headers?.Authorization ?? config.headers?.aUtHoRiZaTiOn : undefined).toBe(authorization);
+  });
+});
+
+describe("MCP launch target identity", () => {
+  const URL_ = "https://docs.example/mcp";
+
+  function homeWith(servers: McpRegistryServer[]): string {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-launch-identity-"));
+    fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+      accountUserId: "user_a",
+      settings: { "all\u0000mcp.servers": { value: servers } },
+    }));
+    return home;
+  }
+
+  function launchTargetOf(home: string, readSecret: (key: string) => string | null, name: string) {
+    const launch = resolveMcpRegistryForLaunch({ adeHome: home, projectRoot: home, provider: "claude", readSecret });
+    const server = launch.servers?.[name];
+    expect(server).toBeDefined();
+    return mcpLaunchTarget(server!, launch.bindings?.get(name));
+  }
+
+  it("keeps the target key across an OAuth token renewal, while a new sign-in changes it", () => {
+    const docs: McpRegistryServer = {
+      name: "docs", connectionId: "conn_docs", transport: "http", url: URL_, envNames: [], headerNames: [], enabled: true,
+    };
+    const home = homeWith([docs]);
+    try {
+      const vault = new Map<string, string>();
+      const readSecret = (key: string) => vault.get(key) ?? null;
+      const setToken = (patch: Partial<McpOAuthToken>) => {
+        vault.set(mcpOAuthVaultKey(docs), JSON.stringify(tokenFor(URL_, {
+          connectionId: "conn_docs", expiresAt: "2099-01-01T00:00:00.000Z", ...patch,
+        })));
+      };
+
+      setToken({ accessToken: "access-1", signedInAt: "2026-12-01T00:00:00.000Z" });
+      const first = launchTargetOf(home, readSecret, "docs");
+      expect(first.binding?.signInKey).toBe("2026-12-01T00:00:00.000Z");
+      expect(first.credential).not.toBeNull();
+      expect(first.key).not.toContain("access-1");
+
+      // A silent background renewal replaces only the volatile access token:
+      // `key` stays stable (no Refresh chip) while `credential` changes so
+      // idle runtimes refresh before the next turn and stale 401 hits clear.
+      setToken({ accessToken: "access-2", signedInAt: "2026-12-01T00:00:00.000Z" });
+      const renewed = launchTargetOf(home, readSecret, "docs");
+      expect(renewed.key).toBe(first.key);
+      expect(renewed.credential).not.toBe(first.credential);
+      expect(renewed.binding).toEqual(first.binding);
+
+      // A genuine new sign-in has a new signedInAt and changes the identity.
+      setToken({ accessToken: "access-3", signedInAt: "2026-12-02T00:00:00.000Z" });
+      expect(launchTargetOf(home, readSecret, "docs").key).not.toBe(first.key);
+
+      // Pre-ID sign-ins have no signedInAt: the OAuth client id is the sign-in identity.
+      setToken({ accessToken: "access-4", clientId: "client-1", signedInAt: undefined });
+      const clientKeyed = launchTargetOf(home, readSecret, "docs");
+      expect(clientKeyed.binding?.signInKey).toBe("client-1");
+      setToken({ accessToken: "access-5", clientId: "client-1", signedInAt: undefined });
+      expect(launchTargetOf(home, readSecret, "docs").key).toBe(clientKeyed.key);
+      setToken({ accessToken: "access-6", clientId: "client-2", signedInAt: undefined });
+      expect(launchTargetOf(home, readSecret, "docs").key).not.toBe(clientKeyed.key);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("still hashes hand-set credential headers, alone or beside an OAuth sign-in", () => {
+    const keyed: McpRegistryServer = {
+      name: "keyed", connectionId: "conn_keyed", transport: "http", url: URL_, envNames: [], headerNames: ["X-API-Key"], enabled: true,
+    };
+    const authHeader: McpRegistryServer = {
+      name: "auth", connectionId: "conn_auth", transport: "http", url: URL_, envNames: [], headerNames: ["Authorization"], enabled: true,
+    };
+    const home = homeWith([keyed, authHeader]);
+    try {
+      const vault = new Map<string, string>();
+      const readSecret = (key: string) => vault.get(key) ?? null;
+      const apiKeySecret = mcpSecretVaultKey(keyed, "header", "X-API-Key");
+      const authSecret = mcpSecretVaultKey(authHeader, "header", "Authorization");
+      vault.set(apiKeySecret, "api-key-1");
+      vault.set(authSecret, "Bearer user-1");
+      // A valid OAuth token sits beside the API key server's own header.
+      vault.set(mcpOAuthVaultKey(keyed), JSON.stringify(tokenFor(URL_, {
+        connectionId: "conn_keyed", accessToken: "access-1", signedInAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })));
+      // A hand-set Authorization header wins over the browser sign-in.
+      vault.set(mcpOAuthVaultKey(authHeader), JSON.stringify(tokenFor(URL_, {
+        connectionId: "conn_auth", accessToken: "access-ignored", signedInAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })));
+
+      const keyedFirst = launchTargetOf(home, readSecret, "keyed");
+      expect(keyedFirst.binding?.signInKey).toBe("2026-12-01T00:00:00.000Z");
+      expect(keyedFirst.credential).not.toBeNull();
+      const authFirst = launchTargetOf(home, readSecret, "auth");
+      expect(authFirst.binding?.signInKey).toBeUndefined();
+      expect(authFirst.credential).not.toBeNull();
+
+      // Renewing the OAuth token does not change the key; editing a hand-set header does.
+      vault.set(mcpOAuthVaultKey(keyed), JSON.stringify(tokenFor(URL_, {
+        connectionId: "conn_keyed", accessToken: "access-2", signedInAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })));
+      expect(launchTargetOf(home, readSecret, "keyed").key).toBe(keyedFirst.key);
+      vault.set(apiKeySecret, "api-key-2");
+      expect(launchTargetOf(home, readSecret, "keyed").key).not.toBe(keyedFirst.key);
+      vault.set(authSecret, "Bearer user-2");
+      expect(launchTargetOf(home, readSecret, "auth").key).not.toBe(authFirst.key);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

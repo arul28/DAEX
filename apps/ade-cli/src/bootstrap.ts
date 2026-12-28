@@ -1961,6 +1961,25 @@ export async function createAdeRuntime(args: {
       // The folder holds a copy of the vault: it goes when the brain stops.
       teardown.push(() => fs.rmSync(devAccountStoresDir, { recursive: true, force: true }));
     }
+    let accountSettingsStoreForEvents: AccountSettingsStore | null = null;
+    let lastAccountSettingsRevisionForEvents: number | null = null;
+    const emitAccountSettingsChanged = (): void => {
+      // Only real remote-row cache updates bump the store revision. A periodic
+      // sync-completion tick leaves it alone, so a stray no-op callback can
+      // never re-emit the event.
+      const revision = accountSettingsStoreForEvents?.revision();
+      if (revision !== undefined && revision === lastAccountSettingsRevisionForEvents) return;
+      if (revision !== undefined) lastAccountSettingsRevisionForEvents = revision;
+      pushEvent("runtime", { type: "account_settings_changed" });
+      applyFastModePolicyRef?.();
+      onAccountAutomationRuleRowsChangedRef?.();
+      // DAEX Scouts: the registry re-reads (it fires only when a `bots.*` row moved).
+      try {
+        if (typeof args !== "string") args.scouts?.link()?.registry.noteSettingsMayHaveChanged();
+      } catch {
+        // Never let a listener break the settings path.
+      }
+    };
     const accountRuntimeLifecycle = createAccountRuntimeLifecycle({
       enabled: syncRuntimeOptions?.enabled === true,
       storesOnly: devAccountStoresDir != null,
@@ -1971,17 +1990,7 @@ export async function createAdeRuntime(args: {
       logger,
       accountAuthService,
       getAccountAccessToken,
-      onAccountSettingsChanged: () => {
-        pushEvent("runtime", { type: "account_settings_changed" });
-        applyFastModePolicyRef?.();
-        onAccountAutomationRuleRowsChangedRef?.();
-        // DAEX Scouts: the registry re-reads (it fires only when a `bots.*` row moved).
-        try {
-          if (typeof args !== "string") args.scouts?.link()?.registry.noteSettingsMayHaveChanged();
-        } catch {
-          // Never let a listener break the settings path.
-        }
-      },
+      onAccountSettingsChanged: emitAccountSettingsChanged,
       getContexts: () => [{
         project: { rootPath: projectRoot },
         linearCredentialService: linearCredentialServiceForAccount,
@@ -1996,6 +2005,10 @@ export async function createAdeRuntime(args: {
       accountVaultStore,
       passwordService: accountPasswordService,
     } = accountRuntimeLifecycle;
+    if (accountSettingsStore) {
+      accountSettingsStoreForEvents = accountSettingsStore;
+      lastAccountSettingsRevisionForEvents = accountSettingsStore.revision();
+    }
     const passwordService = accountPasswordService ?? (embeddedRuntime ? null : resolvedArgs.computerPasswords?.() ?? null);
     const computerSettings = accountSettingsStore || embeddedRuntime ? null : resolvedArgs.computerSettings?.() ?? null;
     const computerVault = accountVaultStore || embeddedRuntime ? null : resolvedArgs.computerVault?.() ?? null;
@@ -5245,6 +5258,7 @@ export async function createAdeRuntime(args: {
         listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
         sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
         persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
+        settleCliResumeTargets: agentChatService.settleCliResumeTargets,
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),

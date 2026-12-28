@@ -480,7 +480,7 @@ extension SyncService {
   // Machine stats (`machine_stats.get`)
 
   func fetchMachineStats(fleetKey: String? = nil) async throws -> SettingsMachineStats {
-    if let fleetKey, fleetKey != focusedMachineKey {
+    if let fleetKey, fleetKey != workspaceMachineKey {
       guard let connection = machineFleet?.connection(for: fleetKey) else {
         throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Machine is not connected."])
       }

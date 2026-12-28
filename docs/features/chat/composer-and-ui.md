@@ -236,7 +236,7 @@ until it says something else, or until what it said ended and happens again
 
 | Chip | X |
 |---|---|
-| Settled, Snoozed; Reconnects on send; New integration added / Integration changed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
+| Settled, Snoozed; Reconnects on send; New integration added / Integration changed / Integration removed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
 | Lines changed (`+12 -3`) | Hidden for this chat for good: the count moves with every edit |
 | `<server> needs sign-in` | Hidden for that server in every chat, until it is signed in and needs a sign-in again |
 | Plugin didn't load | Hidden in every chat on that computer, per plugin and reason |

@@ -2,7 +2,7 @@
  * Renewal ahead of expiry on the owner computer (P5 step 3a, design §5.1).
  *
  * The origin of a sign-in stays its owner (`refreshOwner`). Where ADE can make
- * the provider's own CLI renew (Codex 24 h before expiry, Grok 200 s before),
+ * the provider's own CLI renew (Grok 200 s before expiry),
  * the owner renews ahead, so the access-only copies on cloud computers never
  * run out while it is on. The renewed file is then captured and pushed by the
  * normal pass, with `refreshOwner` = this computer.
@@ -32,9 +32,8 @@ export type ProviderLoginRenewer = {
    * One renewal by the provider's own CLI, under the machine lock the proxy's
    * keeper also takes. True when the CLI answered, false when it failed, null
    * when the lock was busy (the keeper renews this computer's logins now).
-   * `configHome`: another Codex account's home, not the base login's.
    */
-  renew(provider: ProviderLoginProvider, configHome?: string): Promise<boolean | null>;
+  renew(provider: ProviderLoginProvider): Promise<boolean | null>;
   /**
    * Run `fn` under the same machine lock, or null when it is busy. The
    * write-back on the origin (step 3b) takes it, so it never writes a login
@@ -69,6 +68,7 @@ export function createOwnerRenewal(args: {
   let renewals = 0;
 
   function dueAt(target: OwnerRenewTarget): number | null {
+    if (target.provider === "codex" || target.provider === "claude") return null;
     const ahead = args.renewer.aheadMs[target.provider];
     if (!ahead) return null;
     const tried = tries.get(target.key);
