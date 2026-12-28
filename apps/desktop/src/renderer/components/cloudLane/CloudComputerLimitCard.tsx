@@ -23,7 +23,7 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { LaneDeleteForm, laneDeleteLabel } from "../lanes/laneDelete/LaneDeleteForm";
+import { LaneDeleteFooterStatus, LaneDeleteForm, laneDeleteLabel } from "../lanes/laneDelete/LaneDeleteForm";
 import { useLaneDelete } from "../lanes/laneDelete/laneDeletePlan";
 import { laneDeleteStoreInFront, runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
 import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
@@ -267,7 +267,13 @@ function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComput
       title={title}
       description={keptLane ? `Make room for ${keptLane.laneName}, or continue it on your own computer.` : "Each cloud lane runs on its own computer. Make room for your new lane."}
       actions={[...(confirm ? [{ ...confirm, autoFocus: true }] : []), { label: "Not now", variant: "secondary", onClick: onClose }]}
-      footerStart={!canChange && way && way !== "move" && way !== "own" ? <span className="adecl-limit-empty">Free up or delete lanes from the {BRAND.NAME} desktop app.</span> : undefined}
+      footerStart={
+        !canChange && way && way !== "move" && way !== "own"
+          ? <span className="adecl-limit-empty">Free up or delete lanes from the {BRAND.NAME} desktop app.</span>
+          : way === "delete" && deleteLane && !deleteLane.borrowed && deletePlan.rows.length
+            ? <LaneDeleteFooterStatus plan={deletePlan} />
+            : undefined
+      }
     >
       {loading ? (
         <p className="adecl-limit-empty">Reading your computers…</p>

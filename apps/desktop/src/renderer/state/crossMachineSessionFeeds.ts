@@ -319,8 +319,14 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (running.length === 0) return slice.sessions;
     const rowKey = (sessionId: string) => `${machineId}\u0000${sessionId}`;
     const picked = running
-      .map((session) => ({ id: session.id, readAtMs: runningRowReadAtMs.get(rowKey(session.id)) ?? 0 }))
-      .sort((a, b) => a.readAtMs - b.readAtMs)
+      .map((session) => ({
+        id: session.id,
+        // Chats persist `status: "running"` between turns (`runtimeState: "idle"`), so
+        // genuinely active turns and live terminals go ahead of resting chats.
+        active: session.runtimeState === "running" || !isChatToolType(session.toolType),
+        readAtMs: runningRowReadAtMs.get(rowKey(session.id)) ?? 0,
+      }))
+      .sort((a, b) => (Number(b.active) - Number(a.active)) || (a.readAtMs - b.readAtMs))
       .slice(0, MAX_RUNNING_SESSION_READS)
       .map(({ id }) => id);
     let read: Map<string, TerminalSessionSummary | null>;
@@ -493,6 +499,13 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
 
   function requestSessionChange(slotId: string, event: TerminalSessionChangedEvent): void {
     if (!deps.attached() || !event?.sessionId) return;
+    if (event.reason === "deleted") {
+      // Evict hydrated / older-paged / optimistic retention immediately so a
+      // subsequent coalesce into a full read (`slotReadIds`, burst > limit, or
+      // hidden-window clear) can never resurrect the deleted row.
+      const binding = deps.bindingForSlot(slotId);
+      if (binding) deps.onSessionsDropped?.(binding, [event.sessionId]);
+    }
     const changes = sessionChangesByMachineId.get(slotId) ?? new Map<string, TerminalSessionChangedEvent["reason"]>();
     // A delete is final; any other change of the same session is one re-read.
     if (changes.get(event.sessionId) !== "deleted") changes.set(event.sessionId, event.reason);

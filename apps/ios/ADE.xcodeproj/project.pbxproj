@@ -42,6 +42,7 @@
 		C1AE00000000000000B00017 /* LaneMoveReviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00017 /* LaneMoveReviewView.swift */; };
 		C1AE00000000000000B00018 /* LaneMoveRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00018 /* LaneMoveRows.swift */; };
 		C1AE00000000000000B00005 /* CloudAtRestReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00005 /* CloudAtRestReads.swift */; };
+		C1AE00000000000000B000C1 /* CloudLaneArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A000C1 /* CloudLaneArchive.swift */; };
 		C1AE00000000000000B00006 /* GitHubDirectClient+Contents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00006 /* GitHubDirectClient+Contents.swift */; };
 		C1AE00000000000000B00007 /* SyncService+LinearAccount.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00007 /* SyncService+LinearAccount.swift */; };
 		C1AE00000000000000B00008 /* WorkCloudAtRest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00008 /* WorkCloudAtRest.swift */; };
@@ -588,6 +589,7 @@
 		B1C10DE00000000000000001 /* LaneKeptCloudRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C10DE00000000000000001 /* LaneKeptCloudRows.swift */; };
 		B1000000000000000000000F /* LaneManageSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000F /* LaneManageSheet.swift */; };
 		E2000000000000000A409602 /* LaneDeleteChecklist.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000A409602 /* LaneDeleteChecklist.swift */; };
+		C1AE00000000000000B000C2 /* LaneManageCloudTabs.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A000C2 /* LaneManageCloudTabs.swift */; };
 		B10000000000000000000012 /* LaneTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* LaneTypes.swift */; };
 		B10000000000000000000014 /* ConnectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* ConnectionSettingsView.swift */; };
 		B10000000000000000000107 /* LaneEnvInitProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000107 /* LaneEnvInitProgressView.swift */; };
@@ -884,6 +886,7 @@
 		C1AE00000000000000A00017 /* LaneMoveReviewView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveReviewView.swift; path = ADE/Views/Lanes/LaneMoveReviewView.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00018 /* LaneMoveRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneMoveRows.swift; path = ADE/Views/Lanes/LaneMoveRows.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00005 /* CloudAtRestReads.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAtRestReads.swift; path = ADE/Services/CloudAtRestReads.swift; sourceTree = "<group>"; };
+		C1AE00000000000000A000C1 /* CloudLaneArchive.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudLaneArchive.swift; path = ADE/Services/CloudLaneArchive.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00006 /* GitHubDirectClient+Contents.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "GitHubDirectClient+Contents.swift"; path = "ADE/Services/GitHubDirectClient+Contents.swift"; sourceTree = "<group>"; };
 		C1AE00000000000000A00007 /* SyncService+LinearAccount.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+LinearAccount.swift"; path = "ADE/Services/SyncService+LinearAccount.swift"; sourceTree = "<group>"; };
 		C1AE00000000000000A00008 /* WorkCloudAtRest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudAtRest.swift; path = ADE/Views/Work/WorkCloudAtRest.swift; sourceTree = "<group>"; };
@@ -1461,6 +1464,7 @@
 		A1C10DE00000000000000001 /* LaneKeptCloudRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneKeptCloudRows.swift; path = ADE/Views/Lanes/LaneKeptCloudRows.swift; sourceTree = "<group>"; };
 		A1000000000000000000000F /* LaneManageSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneManageSheet.swift; path = ADE/Views/Lanes/LaneManageSheet.swift; sourceTree = "<group>"; };
 		D2000000000000000A409602 /* LaneDeleteChecklist.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneDeleteChecklist.swift; path = ADE/Views/Lanes/LaneDeleteChecklist.swift; sourceTree = "<group>"; };
+		C1AE00000000000000A000C2 /* LaneManageCloudTabs.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneManageCloudTabs.swift; path = ADE/Views/Lanes/LaneManageCloudTabs.swift; sourceTree = "<group>"; };
 		A10000000000000000000012 /* LaneTypes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneTypes.swift; path = ADE/Views/Lanes/LaneTypes.swift; sourceTree = "<group>"; };
 		A10000000000000000000014 /* ConnectionSettingsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ConnectionSettingsView.swift; path = ADE/Views/Settings/ConnectionSettingsView.swift; sourceTree = "<group>"; };
 		A10000000000000000000107 /* LaneEnvInitProgressView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneEnvInitProgressView.swift; path = ADE/Views/Lanes/LaneEnvInitProgressView.swift; sourceTree = "<group>"; };
@@ -1874,6 +1878,7 @@
 				A1C10DE00000000000000001 /* LaneKeptCloudRows.swift */,
 				A1000000000000000000000F /* LaneManageSheet.swift */,
 				D2000000000000000A409602 /* LaneDeleteChecklist.swift */,
+				C1AE00000000000000A000C2 /* LaneManageCloudTabs.swift */,
 				C1AE00000000000000A00012 /* LaneMoveSheet.swift */,
 				7C0FFEE00000000000005A05 /* LaneShareSheet.swift */,
 				7C0FFEE00000000000005A36 /* LaneShareSheetModel.swift */,
@@ -2476,6 +2481,7 @@
 				C1AE00000000000000A00007 /* SyncService+LinearAccount.swift */,
 				C1AE00000000000000A00006 /* GitHubDirectClient+Contents.swift */,
 				C1AE00000000000000A00005 /* CloudAtRestReads.swift */,
+				C1AE00000000000000A000C1 /* CloudLaneArchive.swift */,
 				C1AE00000000000000A00002 /* AccountCloudStore.swift */,
 				C15C00000000000000A00001 /* CloudSponsored.swift */,
 				C15C00000000000000A00004 /* CloudSponsoredTurn.swift */,
@@ -3263,6 +3269,7 @@
 				C1AE00000000000000B00007 /* SyncService+LinearAccount.swift in Sources */,
 				C1AE00000000000000B00006 /* GitHubDirectClient+Contents.swift in Sources */,
 				C1AE00000000000000B00005 /* CloudAtRestReads.swift in Sources */,
+				C1AE00000000000000B000C1 /* CloudLaneArchive.swift in Sources */,
 				C1AE00000000000000B00002 /* AccountCloudStore.swift in Sources */,
 				C15C00000000000000B00001 /* CloudSponsored.swift in Sources */,
 				C15C00000000000000B00004 /* CloudSponsoredTurn.swift in Sources */,
@@ -3389,6 +3396,7 @@
 				B1C10DE00000000000000001 /* LaneKeptCloudRows.swift in Sources */,
 				B1000000000000000000000F /* LaneManageSheet.swift in Sources */,
 				E2000000000000000A409602 /* LaneDeleteChecklist.swift in Sources */,
+				C1AE00000000000000B000C2 /* LaneManageCloudTabs.swift in Sources */,
 				C1AE00000000000000B00012 /* LaneMoveSheet.swift in Sources */,
 				7C0FFEE00000000000005A06 /* LaneShareSheet.swift in Sources */,
 				7C0FFEE00000000000005A37 /* LaneShareSheetModel.swift in Sources */,

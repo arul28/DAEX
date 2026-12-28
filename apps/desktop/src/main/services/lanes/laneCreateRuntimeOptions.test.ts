@@ -374,16 +374,34 @@ describe("a lane delete and the lane's branch name", () => {
       await service.ensurePrimaryLane();
       expect((await service.getDeleteRisk(lane.id)).canKeepChats).toBe(false);
       await expect(service.delete(confirmed)).rejects.toThrow(/can't move the chats/);
-      service.setOnDeletedLaneRestored(async () => ({ reopened: [], failed: 0 }));
-      expect(await service.getDeleteRisk(lane.id)).toMatchObject({ canBindBranch: true, canKeepChats: true });
+      let restoreCalls = 0;
+      service.setOnDeletedLaneRestored(async () => {
+        restoreCalls += 1;
+        return { reopened: [], failed: 0 };
+      });
+      const cleanRisk = await service.getDeleteRisk(lane.id);
+      expect(cleanRisk).toMatchObject({
+        canBindBranch: true,
+        canKeepChats: true,
+        checkedOutBranchRef: lane.branchRef,
+      });
+      expect(cleanRisk.branchMismatch).toBeFalsy();
       // Even a ref shortening to the same GitHub branch is a different local choice.
       await expect(service.delete({ ...confirmed, expectedBranchRef: "origin/" + lane.branchRef })).rejects.toThrow(/branch changed/);
+      fs.writeFileSync(path.join(lane.worktreePath, "unsaved-check.txt"), "dirty\n");
       git(lane.worktreePath, "switch", "-q", "develop");
+      expect(await service.getDeleteRisk(lane.id)).toMatchObject({
+        dirty: true,
+        changedFiles: ["unsaved-check.txt"],
+        checkedOutBranchRef: "develop",
+        branchMismatch: true,
+      });
       await expect(service.delete(confirmed)).rejects.toThrow(/checked-out branch/);
       expect(service.listDeleteProgress()).toHaveLength(0);
       git(repo, "branch", "-D", "daex/1a2b3c4d");
       onStart = () => service.updateBranchRef(lane.id, "develop");
       await service.delete({ laneId: lane.id, force: true, deleteRemoteBranch: true });
+      expect(restoreCalls).toBe(0);
       expect(branches()).toEqual(["develop", "main"]);
       expect(git(remote, "for-each-ref", "--format=%(refname:short)", "refs/heads").trim()).toBe("develop\nmain");
     } finally {

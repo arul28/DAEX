@@ -1,12 +1,21 @@
 import SwiftUI
 
+/// The one Manage lane sheet, for every lane (local or DAEX Cloud, awake, asleep,
+/// or computer-deleted) and from every screen. A DAEX Cloud lane adds its
+/// computer tab right after Delete. Tabs that can't work now stay in the row,
+/// dimmed, with a short reason below.
 struct LaneManageSheet: View {
   @Environment(\.dismiss) private var dismiss
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
   private var syncService: SyncService { syncPublishes.service }
 
-  let snapshot: LaneListSnapshot
-  let allLaneSnapshots: [LaneListSnapshot]
+  /// The lane as the screen that asked knows it.
+  private let given: LaneManageRequest
+  /// The lane as its own computer sent it, once a partial one was read.
+  @State private var read: (target: LaneListSnapshot, siblings: [LaneListSnapshot])?
+  /// The lane's own facts are still to come: the account's are all there is.
+  @State private var needsFacts: Bool
   let onDeleted: (@MainActor () async -> Void)?
   let onRenamed: (@MainActor () async -> Void)?
   /// Takes a change of the lane that shows at once: the sheet closes with the
@@ -15,20 +24,38 @@ struct LaneManageSheet: View {
   let onChange: (@MainActor (LaneChange) -> Void)?
   let onComplete: @MainActor () async -> Void
 
-  @State private var activeTab: ManageLaneTab = .delete
+  @State private var activeTab: ManageLaneTab
   @State private var displayedName: String
   @State private var renameText: String
   @State private var renamePresented = false
   @State private var colorText: String
   @State private var iconText: String
   @State private var tagsText: String
-  @State private var deleteSelection = LaneDeleteSelection()
-  @State private var deleteForce = false
+  @State private var deleteSelection = LaneDeleteSelection(worktree: true, localBranch: true, remoteBranch: false)
+  @State private var extraBranches = LaneDeleteExtraBranches()
+  @State private var extraBranchesSeeded = false
+  @State private var deleteRisk: LaneDeleteRisk?
+  @State private var deleteRiskLoading = false
+  @State private var deleteRiskFailed = false
+  @State private var showAllChats = false
   @State private var confirmBorrowedDelete = false
   @State private var busyAction: String?
+  @State private var deletingCloudLane = false
+  @State private var cloudOpenedRead: CloudLaneDeleteOpenedRead?
+  @State private var cloudReadGeneration = 0
+  @State private var cloudKeepChats = false
+  @State private var cloudDeleteFailure: (message: String, tone: ADEKitTone)?
   @State private var errorMessage: String?
   /// Where the lane was as the sheet opened: the copy its archive and delete are about.
   @State private var place: Result<SyncPlace, Error>
+  #if DEBUG
+  private let previewChatsOverride: [TerminalSessionSummary]?
+  private let previewComputerOverride: String?
+  private let previewCloudComputerIdOverride: String?
+  private let previewCloudOpenedOverride: CloudLaneDeleteOpenedRead?
+  private let previewKeptLaneOverride: CloudLaneWithoutComputer?
+  private let isPreviewFixture: Bool
+  #endif
 
   init(
     snapshot: LaneListSnapshot,
@@ -38,51 +65,200 @@ struct LaneManageSheet: View {
     onChange: (@MainActor (LaneChange) -> Void)? = nil,
     onComplete: @escaping @MainActor () async -> Void
   ) {
-    self.snapshot = snapshot
-    self.allLaneSnapshots = allLaneSnapshots
-    self.onDeleted = onDeleted
-    self.onRenamed = onRenamed
-    self.onChange = onChange
-    self.onComplete = onComplete
-    _place = State(initialValue: Result { try SyncMenuSafePublisher.shared.service.place(ofLane: snapshot.lane.id) })
+    self.init(LaneManageRequest(
+      snapshot: snapshot,
+      siblings: allLaneSnapshots,
+      onDeleted: onDeleted,
+      onRenamed: onRenamed,
+      onChange: onChange,
+      onComplete: onComplete
+    ))
+  }
+
+  init(_ request: LaneManageRequest) {
+    let snapshot = request.snapshot
+    let sync = SyncMenuSafePublisher.shared.service
+    given = request
+    onDeleted = request.onDeleted
+    onRenamed = request.onRenamed
+    onChange = request.onChange
+    onComplete = request.onComplete
+    _activeTab = State(initialValue: request.tab)
+    _needsFacts = State(initialValue: request.isPartial || laneRestsOnCloud(snapshot.lane.id, sync: sync))
+    _place = State(initialValue: Result { try sync.place(ofLane: snapshot.lane.id) })
     _displayedName = State(initialValue: snapshot.lane.name)
     _renameText = State(initialValue: snapshot.lane.name)
     _colorText = State(initialValue: snapshot.lane.color ?? "")
     _iconText = State(initialValue: snapshot.lane.icon?.rawValue ?? "")
     _tagsText = State(initialValue: snapshot.lane.tags.joined(separator: ", "))
+    #if DEBUG
+    self.previewChatsOverride = nil
+    self.previewComputerOverride = nil
+    self.previewCloudComputerIdOverride = nil
+    self.previewCloudOpenedOverride = nil
+    self.previewKeptLaneOverride = nil
+    self.isPreviewFixture = false
+    #endif
   }
+
+  #if DEBUG
+  init(
+    previewSnapshot snapshot: LaneListSnapshot,
+    allLaneSnapshots: [LaneListSnapshot],
+    previewRisk: LaneDeleteRisk,
+    previewChats: [TerminalSessionSummary] = [],
+    previewComputerName: String = "MacBook Pro"
+  ) {
+    given = LaneManageRequest(snapshot: snapshot, siblings: allLaneSnapshots)
+    onDeleted = nil
+    onRenamed = nil
+    onChange = nil
+    onComplete = {}
+    _activeTab = State(initialValue: .delete)
+    _needsFacts = State(initialValue: false)
+    _place = State(initialValue: .success(SyncPlace(machineKey: nil, projectId: "preview", rootPath: nil)))
+    _displayedName = State(initialValue: snapshot.lane.name)
+    _renameText = State(initialValue: snapshot.lane.name)
+    _colorText = State(initialValue: snapshot.lane.color ?? "")
+    _iconText = State(initialValue: snapshot.lane.icon?.rawValue ?? "")
+    _tagsText = State(initialValue: snapshot.lane.tags.joined(separator: ", "))
+    _deleteRisk = State(initialValue: previewRisk)
+    let branchName = normalizedPrBranchName(previewRisk.branchRef ?? snapshot.lane.branchRef)
+    _extraBranches = State(initialValue: LaneDeleteExtraBranches.initial(
+      for: previewRisk.effectiveBranches(fallbackBranch: branchName),
+      branchMismatch: previewRisk.branchMismatch == true
+    ))
+    _extraBranchesSeeded = State(initialValue: true)
+    self.previewChatsOverride = previewChats
+    self.previewComputerOverride = previewComputerName
+    self.previewCloudComputerIdOverride = nil
+    self.previewCloudOpenedOverride = nil
+    self.previewKeptLaneOverride = nil
+    self.isPreviewFixture = true
+  }
+
+  init(
+    previewCloudSnapshot snapshot: LaneListSnapshot,
+    previewCloudOpened opened: CloudLaneDeleteOpenedRead?,
+    previewCloudComputerId: String? = "cloud-inst-1",
+    previewKeptLane: CloudLaneWithoutComputer? = nil,
+    previewChats: [TerminalSessionSummary] = [],
+    previewTab: ManageLaneTab = .delete
+  ) {
+    let target = previewCloudComputerId.map {
+      CloudLaneDeleteTarget(
+        instanceId: $0,
+        accountMachineKey: "cloud-mk-1",
+        laneId: snapshot.lane.id,
+        laneName: snapshot.lane.name,
+        unpushed: opened?.unpushed
+      )
+    }
+    given = LaneManageRequest(
+      snapshot: snapshot,
+      siblings: [snapshot],
+      tab: previewTab,
+      isPartial: opened?.asleep == true || previewKeptLane != nil,
+      cloudTarget: target
+    )
+    onDeleted = nil
+    onRenamed = nil
+    onChange = nil
+    onComplete = {}
+    _activeTab = State(initialValue: previewTab)
+    _needsFacts = State(initialValue: opened?.asleep == true || previewKeptLane != nil)
+    _place = State(initialValue: .success(SyncPlace(machineKey: nil, projectId: "preview", rootPath: nil)))
+    _displayedName = State(initialValue: snapshot.lane.name)
+    _renameText = State(initialValue: snapshot.lane.name)
+    _colorText = State(initialValue: snapshot.lane.color ?? "")
+    _iconText = State(initialValue: snapshot.lane.icon?.rawValue ?? "")
+    _tagsText = State(initialValue: snapshot.lane.tags.joined(separator: ", "))
+    _cloudOpenedRead = State(initialValue: opened)
+    self.previewChatsOverride = previewChats
+    self.previewComputerOverride = Brand.cloudName
+    self.previewCloudComputerIdOverride = previewCloudComputerId
+    self.previewCloudOpenedOverride = opened
+    self.previewKeptLaneOverride = previewKeptLane
+    self.isPreviewFixture = true
+  }
+  #endif
+
+  private var snapshot: LaneListSnapshot { read?.target ?? given.snapshot }
+  private var allLaneSnapshots: [LaneListSnapshot] { read?.siblings ?? given.siblings }
 
   private var isPrimary: Bool { snapshot.lane.laneType == "primary" }
 
-  /// The lane lives on an ADE Cloud computer that is not up: only its
-  /// computer and its delete work without a wake.
-  private var restsOnCloud: Bool { laneRestsOnCloud(snapshot.lane.id, sync: syncService) }
+  // MARK: Where the lane is
 
-  /// The lane lives on its own ADE Cloud computer: its delete is the
-  /// account's (the computer goes with it), never the host's.
-  private var cloudDelete: CloudLaneDeleteTarget? {
-    cloudLaneDeleteTarget(laneId: snapshot.lane.id, laneName: snapshot.lane.name, sync: syncService) { [dismiss, onDeleted, onComplete] in
-      dismiss()
-      if let onDeleted { await onDeleted() } else { await onComplete() }
-    }
+  /// The DAEX Cloud computer the lane lives on, awake or asleep.
+  private var cloudComputer: CloudServerInstance? {
+    cloudLaneComputer(snapshot.lane.id, sync: syncService)
+      ?? given.cloudTarget.flatMap { target in syncService.cloudServerInstances.first { $0.id == target.instanceId && !$0.isGone } }
   }
 
-  /// The ADE Cloud computer the lane lives on, awake or asleep.
-  private var cloudComputerId: String? { cloudLaneComputer(snapshot.lane.id, sync: syncService)?.id }
+  private var cloudComputerId: String? {
+    #if DEBUG
+    if let previewCloudComputerIdOverride { return previewCloudComputerIdOverride }
+    #endif
+    return cloudComputer?.id ?? given.cloudTarget?.instanceId
+  }
+
+  /// The lane is on DAEX Cloud and has no computer now.
+  private var keptLane: CloudLaneWithoutComputer? {
+    #if DEBUG
+    if let previewKeptLaneOverride { return previewKeptLaneOverride }
+    #endif
+    return cloudComputerId == nil ? syncService.keptCloudLane(snapshot.lane.id) : nil
+  }
+
+  private var isCloudLane: Bool { cloudComputerId != nil || keptLane != nil || restsOnCloud }
+
+  /// A cloud lane that nothing runs for now: its delete, its computer and its
+  /// archive go through the account, with no wake.
+  private var restsOnCloud: Bool {
+    #if DEBUG
+    if let previewCloudOpenedOverride { return previewCloudOpenedOverride.asleep }
+    if previewKeptLaneOverride != nil { return true }
+    #endif
+    return cloudComputer.map { !$0.isAwake } ?? (keptLane != nil || laneRestsOnCloud(snapshot.lane.id, sync: syncService))
+  }
+
+  /// The lane lives on its own DAEX Cloud computer: its delete is the
+  /// account's (the computer goes with it), never the host's.
+  private var cloudDelete: CloudLaneDeleteTarget? {
+    cloudLaneDeleteTarget(laneId: snapshot.lane.id, laneName: snapshot.lane.name, sync: syncService) ?? given.cloudTarget
+  }
 
   /// Live borrowed DAEX Cloud computers owned by chats in this lane.
   private var borrowedComputers: [CloudServerInstance] {
-    cloudDelete.map { syncService.cloudBorrowedInstances(onComputer: $0.instanceId, laneId: $0.laneId) }
+    if let keptLane {
+      return syncService.cloudBorrowedInstances(ofKeptLane: keptLane.laneId, chats: KeptCloudLane.savedChats(keptLane, sync: syncService))
+    }
+    return cloudDelete.map { syncService.cloudBorrowedInstances(onComputer: $0.instanceId, laneId: $0.laneId) }
       ?? syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id)
   }
 
+  // MARK: What works now
+
   private var availableTabs: [ManageLaneTab] {
-    // Appearance and archive run on the lane's computer.
-    if restsOnCloud { return [.delete] }
-    return [.delete, .appearance, .archive]
+    cloudComputerId == nil ? [.delete, .appearance, .archive] : [.delete, .computer, .appearance, .archive]
   }
 
+  /// Why a tab can't be opened now. Appearance is on the lane's own computer,
+  /// and saving it needs the tags and the icon that computer has.
+  private func blocked(_ tab: ManageLaneTab) -> String? {
+    guard tab == .appearance, isCloudLane else { return nil }
+    if keptLane != nil { return "Send the lane a message to change this" }
+    if restsOnCloud { return "\(cloudComputer?.isMac == true ? "Start" : "Wake") the lane to change this" }
+    return needsFacts ? "Open the lane to change this" : nil
+  }
+
+  private var isBusy: Bool { busyAction != nil || deletingCloudLane }
+
   private var canArchive: Bool { !isPrimary }
+
+  /// The account archives a cloud lane at rest; any other lane's computer has to answer.
+  private var canChangeArchive: Bool { restsOnCloud || canRunLiveActions }
 
   private var isLiveRemoteFleetLane: Bool {
     guard let remote = workParseRemoteLaneId(snapshot.lane.id),
@@ -92,7 +268,10 @@ struct LaneManageSheet: View {
   }
 
   private var canRunLiveActions: Bool {
-    laneAllowsLiveActions(
+    #if DEBUG
+    if isPreviewFixture { return true }
+    #endif
+    return laneAllowsLiveActions(
       laneId: snapshot.lane.id,
       focusedConnectionState: syncService.presentedConnectionState,
       focusedLaneStatus: syncService.status(for: .lanes),
@@ -102,7 +281,7 @@ struct LaneManageSheet: View {
   }
 
   private var showsRenameControl: Bool {
-    !restsOnCloud && LaneManageRename.showsRenameControl(
+    !restsOnCloud && !needsFacts && LaneManageRename.showsRenameControl(
       laneType: snapshot.lane.laneType,
       hostSupportsRename: isLiveRemoteFleetLane
         ? (workParseRemoteLaneId(snapshot.lane.id)
@@ -112,7 +291,10 @@ struct LaneManageSheet: View {
   }
 
   private var liveActionNoticePresentation: LaneEmptyStatePresentation? {
-    laneLiveActionNotice(
+    #if DEBUG
+    if isPreviewFixture { return nil }
+    #endif
+    return laneLiveActionNotice(
       connectionState: syncService.presentedConnectionState,
       laneStatus: syncService.status(for: .lanes),
       hasHostProfile: syncService.activeHostProfile != nil,
@@ -121,7 +303,165 @@ struct LaneManageSheet: View {
   }
 
   private var branchLabel: String {
-    normalizedPrBranchName(snapshot.lane.branchRef)
+    normalizedPrBranchName(deleteRisk?.branchRef ?? snapshot.lane.branchRef)
+  }
+
+  private var computerName: String {
+    #if DEBUG
+    if let previewComputerOverride { return previewComputerOverride }
+    #endif
+    if isCloudLane { return Brand.cloudName }
+    if let resolved = try? place.get() {
+      let name = syncService.machineName(of: resolved).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !name.isEmpty { return name }
+    }
+    return syncService.activeHostProfile?.hostName ?? "This computer"
+  }
+
+  private var visibleChats: [TerminalSessionSummary] {
+    #if DEBUG
+    if let previewChatsOverride { return previewChatsOverride }
+    #endif
+    if let keptLane {
+      return KeptCloudLane.savedChats(keptLane, sync: syncService).map { row in
+        TerminalSessionSummary(
+          id: row.chatId,
+          laneId: keptLane.laneId,
+          laneName: keptLane.laneName,
+          ptyId: nil,
+          tracked: false,
+          pinned: false,
+          manuallyNamed: false,
+          goal: nil,
+          toolType: row.toolType,
+          title: row.title ?? "Untitled chat",
+          status: "idle",
+          startedAt: row.lastActivityAt ?? "",
+          endedAt: nil,
+          lastActivityAt: row.lastActivityAt ?? "",
+          archivedAt: nil,
+          settledAt: nil,
+          exitCode: nil,
+          transcriptPath: "",
+          headShaStart: nil,
+          headShaEnd: nil,
+          lastOutputPreview: nil,
+          summary: nil,
+          runtimeState: "idle",
+          resumeCommand: nil,
+          resumeMetadata: nil,
+          chatIdleSinceAt: nil,
+          chatSessionId: nil,
+          pendingInputItemId: nil,
+          orchestrationParentSessionId: row.parentChatId,
+          spawnKind: nil,
+          lead: nil
+        )
+      }
+    }
+    return syncService.laneDeleteVisibleChats(for: snapshot.lane.id, at: try? place.get())
+  }
+
+  private var effectiveDeleteRisk: LaneDeleteRisk {
+    deleteRisk ?? LaneDeleteRisk(
+      branchRef: snapshot.lane.branchRef,
+      dirty: snapshot.lane.status.dirty,
+      remoteBranchExists: true
+    )
+  }
+
+  private var remoteBranchBlocked: String? {
+    deleteRisk?.remoteBranchBlocked
+  }
+
+  private var selectedExtraLocalBranches: [String] {
+    effectiveDeleteRisk.effectiveBranches(fallbackBranch: branchLabel)
+      .filter { $0.isLaneBranch != true && $0.isProtected != true && $0.existsLocal != false && extraBranches.local.contains($0.name) }
+      .map(\.name)
+  }
+
+  private var selectedExtraRemoteBranches: [String] {
+    guard !effectiveDeleteRisk.resolvedRemoteHostKind.isLocalOnly else { return [] }
+    return effectiveDeleteRisk.effectiveBranches(fallbackBranch: branchLabel)
+      .filter { $0.isLaneBranch != true && $0.isProtected != true && $0.existsRemote == true && extraBranches.remote.contains($0.name) }
+      .map(\.name)
+  }
+
+  private var deleteAssessment: LaneDeleteRowAssessment {
+    if keptLane != nil {
+      return LaneDeleteRowAssessment.goneChats(count: max(1, visibleChats.count))
+    }
+    if let cloudDelete {
+      return LaneDeleteRowAssessment.cloud(
+        laneName: displayedName,
+        unpushed: cloudOpenedRead?.unpushed ?? cloudDelete.unpushed,
+        asleep: cloudOpenedRead?.asleep ?? restsOnCloud,
+        copyKept: cloudOpenedRead?.keepsCopy ?? false
+      )
+    }
+    let protected = effectiveDeleteRisk.isPrimaryBranchProtected
+    return LaneDeleteRowAssessment.local(
+      laneName: displayedName,
+      branchName: branchLabel,
+      risk: deleteRiskFailed ? nil : effectiveDeleteRisk,
+      checkFailed: deleteRiskFailed,
+      deleteLocalBranch: deleteSelection.localBranch && !protected,
+      deleteRemoteBranch: deleteSelection.remoteBranch && !protected && remoteBranchBlocked == nil,
+      extraRemoteBranches: selectedExtraRemoteBranches
+    )
+  }
+
+  private var deleteSummaryLine: String {
+    let chatCount = visibleChats.count
+    if keptLane != nil {
+      if chatCount > 0 {
+        return "Deletes saved lane record and \(chatCount) chat\(chatCount == 1 ? "" : "s")"
+      }
+      return "Deletes saved lane record and saved work"
+    }
+    if cloudDelete != nil {
+      var parts = ["\(Brand.cloudName) computer", "lane"]
+      if !cloudKeepChats, chatCount > 0 {
+        parts.append("\(chatCount) chat\(chatCount == 1 ? "" : "s")")
+      }
+      let base = "Deletes " + parts.formatted(.list(type: .and))
+      return cloudKeepChats ? "\(base) · keeps saved chats in Work" : base
+    }
+    let protected = effectiveDeleteRisk.isPrimaryBranchProtected
+    let localCount = ((deleteSelection.localBranch && !protected) ? 1 : 0) + selectedExtraLocalBranches.count
+    let remoteCount = ((deleteSelection.remoteBranch && !protected && remoteBranchBlocked == nil && !effectiveDeleteRisk.resolvedRemoteHostKind.isLocalOnly) ? 1 : 0) + selectedExtraRemoteBranches.count
+    var parts = ["folder"]
+    if localCount > 0 {
+      parts.append(localCount == 1 ? "local branch" : "\(localCount) local branches")
+    }
+    if remoteCount > 0 {
+      let host = effectiveDeleteRisk.resolvedRemoteHostKind.displayName ?? "remote"
+      parts.append(remoteCount == 1 ? "\(host) branch" : "\(remoteCount) \(host) branches")
+    }
+    if chatCount > 0 {
+      parts.append("\(chatCount) chat\(chatCount == 1 ? "" : "s")")
+    }
+    return "Deletes " + parts.formatted(.list(type: .and))
+  }
+
+  private var showsDeleteFooterBar: Bool {
+    !isPrimary && activeTab == .delete && (keptLane != nil || cloudDelete != nil || !restsOnCloud)
+  }
+
+  private var isDeleteChecking: Bool {
+    if keptLane != nil { return false }
+    if cloudDelete != nil { return cloudOpenedRead == nil }
+    return deleteRiskLoading
+  }
+
+  private var canConfirmDelete: Bool {
+    if let keptLane {
+      return !isBusy && !KeptCloudLane.launchHolds(cloudLaunches.laneLaunch(for: keptLane))
+    }
+    if cloudDelete != nil {
+      return !isBusy && cloudOpenedRead != nil
+    }
+    return canRunLiveActions && !isBusy && !deleteRiskLoading && !deleteAssessment.isHardBlocked
   }
 
   var body: some View {
@@ -129,7 +469,7 @@ struct LaneManageSheet: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
           if !syncService.presentedConnectionState.isHostUnreachable,
-            !restsOnCloud,
+            !isCloudLane,
             let liveActionNoticePresentation
           {
             ADENoticeCard(
@@ -156,26 +496,31 @@ struct LaneManageSheet: View {
               .foregroundStyle(ADEColor.textMuted)
               .padding(.horizontal, 4)
             appearanceTab
-          } else if restsOnCloud {
-            // Asleep: the lane's computer and its delete, no tabs.
-            deleteTab
           } else {
             manageTabBar
             tabContent
           }
         }
         .padding(16)
-        .allowsHitTesting(busyAction == nil)
+        .allowsHitTesting(!isBusy)
       }
       .adeScreenBackground()
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        if showsDeleteFooterBar {
+          deleteFooterBar
+        }
+      }
       .overlay { busyOverlay }
       .adeNavigationGlass()
       .navigationTitle(displayedName)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
+        if isCloudLane {
+          ToolbarItem(placement: .principal) { cloudLaneName }
+        }
         ToolbarItem(placement: .cancellationAction) {
           Button("Close") { dismiss() }
-            .disabled(busyAction != nil)
+            .disabled(isBusy)
         }
         if showsRenameControl {
           ToolbarItem(placement: .confirmationAction) {
@@ -186,7 +531,7 @@ struct LaneManageSheet: View {
               Image(systemName: "pencil")
             }
             .accessibilityLabel("Rename lane")
-            .disabled(busyAction != nil || !canRunLiveActions)
+            .disabled(isBusy || !canRunLiveActions)
           }
         }
       }
@@ -203,20 +548,56 @@ struct LaneManageSheet: View {
       }
       .alert("Delete \(displayedName)?", isPresented: $confirmBorrowedDelete) {
         Button("Delete lane", role: .destructive) {
-          Task { await performDelete() }
+          Task { await executeConfirmedDelete() }
         }
         Button("Cancel", role: .cancel) {}
       } message: {
         Text(cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) ?? "")
       }
-      .onAppear {
-        if !availableTabs.contains(activeTab) {
-          activeTab = availableTabs.first ?? .appearance
-        }
+      .onChange(of: availableTabs.contains(activeTab) && blocked(activeTab) == nil, initial: true) { _, opens in
+        if !opens { activeTab = .delete }
+      }
+      .task(id: snapshot.lane.id) {
+        await loadDeleteRisk()
       }
     }
-    // A cloud lane's delete and its computer's page open over this sheet.
+    .interactiveDismissDisabled(deletingCloudLane)
+    // Awake now: its own computer has the facts the account doesn't keep.
+    .task(id: needsFacts && !restsOnCloud) { await readFacts() }
+    // A cloud lane's results show over this sheet.
     .cloudLaneActionsHost()
+  }
+
+  /// The lane's name with the cloud beside it, as in every list.
+  private var cloudLaneName: some View {
+    HStack(spacing: 5) {
+      Text(displayedName)
+        .font(.headline)
+        .lineLimit(1)
+      Image(systemName: ADECloudMachine.symbol)
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(ADEColor.textMuted)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("\(displayedName), on \(Brand.cloudName)")
+    .accessibilityAddTraits(.isHeader)
+  }
+
+  private func readFacts() async {
+    #if DEBUG
+    if isPreviewFixture { return }
+    #endif
+    guard needsFacts, !restsOnCloud, canRunLiveActions,
+          let found = try? await syncService.manageLaneSnapshots(of: snapshot.lane.id), !Task.isCancelled
+    else { return }
+    let lane = found.target.lane
+    read = (found.target, found.snapshots)
+    displayedName = lane.name
+    renameText = lane.name
+    colorText = lane.color ?? ""
+    iconText = lane.icon?.rawValue ?? ""
+    tagsText = lane.tags.joined(separator: ", ")
+    needsFacts = false
   }
 
   @ViewBuilder
@@ -224,6 +605,12 @@ struct LaneManageSheet: View {
     switch activeTab {
     case .delete:
       deleteTab
+    case .computer:
+      if let cloudComputerId {
+        CloudLaneComputerTab(syncService: syncService, instanceId: cloudComputerId, showsOpenWork: given.showsOpenWork) {
+          withAnimation(.smooth(duration: 0.2)) { activeTab = .delete }
+        }
+      }
     case .appearance:
       appearanceTab
     case .archive:
@@ -231,30 +618,52 @@ struct LaneManageSheet: View {
     }
   }
 
+  @ViewBuilder
   private var laneInfoHeader: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      metadataRow(
-        symbol: "arrow.triangle.branch",
-        value: branchLabel,
-        monospaced: true,
-        accessibilityNoun: "Branch",
-        lineLimit: 1,
-        dirty: snapshot.lane.status.dirty
-      ) {
-        if snapshot.lane.status.dirty {
-          ADEKitTag(text: "Dirty", tone: .warn)
+    let path = snapshot.lane.worktreePath
+    let showComputer = !computerName.isEmpty
+    if showComputer || !branchLabel.isEmpty || !path.isEmpty {
+      VStack(alignment: .leading, spacing: 10) {
+        if showComputer {
+          metadataRow(
+            symbol: isCloudLane ? ADECloudMachine.symbol : "desktopcomputer",
+            value: computerName,
+            monospaced: false,
+            accessibilityNoun: "Computer",
+            lineLimit: 1
+          ) {
+            if isCloudLane {
+              if keptLane != nil {
+                ADEKitTag(text: "Computer deleted", tone: .neutral)
+              } else if restsOnCloud {
+                ADEKitTag(text: "Asleep", tone: .neutral)
+              }
+            }
+          }
+        }
+        if !branchLabel.isEmpty {
+          metadataRow(
+            symbol: "arrow.triangle.branch",
+            value: branchLabel,
+            monospaced: true,
+            accessibilityNoun: "Branch",
+            lineLimit: 1,
+            dirty: snapshot.lane.status.dirty
+          )
+        }
+        if !path.isEmpty {
+          metadataRow(
+            symbol: "folder",
+            value: path,
+            monospaced: false,
+            accessibilityNoun: "Path",
+            lineLimit: 2
+          )
         }
       }
-      metadataRow(
-        symbol: "folder",
-        value: snapshot.lane.worktreePath,
-        monospaced: false,
-        accessibilityNoun: "Path",
-        lineLimit: 2
-      )
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .adeKitCard(padding: 12)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .adeKitCard(padding: 12)
   }
 
   private func metadataRow(
@@ -313,160 +722,426 @@ struct LaneManageSheet: View {
   }
 
   private var manageTabBar: some View {
-    HStack(spacing: 2) {
-      ForEach(availableTabs) { tab in
-        Button {
-          withAnimation(.smooth(duration: 0.2)) { activeTab = tab }
-        } label: {
-          let selected = activeTab == tab
-          HStack(spacing: 4) {
-            Image(systemName: tab.symbol)
-              .font(.system(size: 11, weight: .medium))
-            Text(tab.title)
-              .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-              .lineLimit(1)
-          }
-          // The kit segmented track; red marks only the selected Delete tab.
-          .foregroundStyle(selected ? (tab == .delete ? ADEColor.danger : ADEColor.textPrimary) : ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, minHeight: 30)
-          .background {
-            if selected {
-              ADEKitSegmentThumb()
-            }
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(activeTab == tab ? .isSelected : [])
-      }
-    }
-    .adeKitSegmentTrack()
+    LaneManageTabBar(tabs: availableTabs, active: $activeTab, blocked: blocked)
   }
 
   @ViewBuilder
   private var deleteTab: some View {
-    if let cloudDelete {
-      cloudDeleteCard(cloudDelete)
+    if let keptLane {
+      keptCloudDeleteTab(keptLane)
+    } else if let cloudDelete {
+      cloudDeleteTab(cloudDelete)
+        .id(cloudDelete.instanceId)
     } else if restsOnCloud {
-      ADESettingsNotice(message: "\(Brand.name) can't find this lane's computer on your account right now. Pull down on Lanes to refresh, then try again.", tone: .warn)
+      ADESettingsNotice(
+        message: "\(Brand.name) can't find this lane's computer on your account right now. Pull down on Lanes to refresh, then try again.",
+        tone: .warn
+      )
     } else {
       hostDeleteTab
     }
   }
 
-  /// A cloud lane's delete: the account deletes its computer, and the lane
-  /// and its chats with it. Its computer's page is one tap away.
-  private func cloudDeleteCard(_ target: CloudLaneDeleteTarget) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      let base = restsOnCloud
-        ? "This lane's computer is asleep. You can delete the lane or manage its computer without waking it."
-        : "This lane has its own \(Brand.cloudName) computer. Deleting the lane deletes the computer and the lane's chats too."
+  /// Cloud lane (awake or asleep) Delete tab using the unified flat Delete design.
+  private func cloudDeleteTab(_ target: CloudLaneDeleteTarget) -> some View {
+    let assessed = deleteAssessment
+    let unpushed = cloudOpenedRead?.unpushed ?? target.unpushed
+    return VStack(alignment: .leading, spacing: 14) {
+      if let failure = cloudDeleteFailure {
+        ADESettingsNotice(message: failure.message, tone: failure.tone, dismiss: { cloudDeleteFailure = nil })
+      }
       if let borrowedWarning = cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) {
         ADESettingsNotice(message: borrowedWarning, tone: .warn)
       }
-      Text(base)
-        .font(.system(size: 12.5))
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-      if let cloudComputerId {
-        Button {
-          CloudLaneActions.shared.manageComputer(instanceId: cloudComputerId)
-        } label: {
-          Label("Manage computer", systemImage: "slider.horizontal.3")
+
+      if cloudOpenedRead == nil {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Checking this lane’s saved work…")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
         }
-        .buttonStyle(ADEKitButtonStyle(wide: true))
-        .disabled(busyAction != nil)
+      } else if !assessed.reasons.isEmpty {
+        LaneDeleteRiskCallout(
+          laneName: displayedName,
+          assessment: assessed,
+          style: .standalone,
+          disabled: isBusy,
+          onCheckAgain: {
+            cloudOpenedRead = nil
+            cloudReadGeneration += 1
+          }
+        )
+        if unpushed != false {
+          CloudSavedWorkRow(syncService: syncService, laneId: target.laneId, machineKey: target.accountMachineKey)
+        }
       }
-      Button {
-        CloudLaneActions.shared.delete(target)
-      } label: {
-        Label("Delete lane", systemImage: "trash")
+
+      CloudLaneDeleteTargetsView(
+        hasComputer: true,
+        branchName: branchLabel,
+        disabled: isBusy,
+        keepChats: $cloudKeepChats,
+        offersKeepChats: true,
+        onSwitchToArchive: canArchive ? {
+          withAnimation(.smooth(duration: 0.2)) { activeTab = .archive }
+        } : nil
+      )
+
+      if !visibleChats.isEmpty {
+        singleLaneChatsSection
       }
-      .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
-      .disabled(busyAction != nil)
     }
-    .adeKitCard(padding: 14)
+    .task(id: cloudReadGeneration) {
+      guard cloudOpenedRead == nil else { return }
+      cloudOpenedRead = await readCloudOpened(target)
+    }
+  }
+
+  /// Kept cloud lane (computer already gone) Delete tab using the unified flat Delete design.
+  private func keptCloudDeleteTab(_ lane: CloudLaneWithoutComputer) -> some View {
+    let assessed = deleteAssessment
+    return VStack(alignment: .leading, spacing: 14) {
+      if let borrowedWarning = cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) {
+        ADESettingsNotice(message: borrowedWarning, tone: .warn)
+      }
+
+      if !assessed.reasons.isEmpty {
+        LaneDeleteRiskCallout(
+          laneName: displayedName,
+          assessment: assessed,
+          style: .standalone,
+          disabled: isBusy
+        )
+      }
+
+      CloudSavedWorkRow(syncService: syncService, laneId: lane.laneId)
+
+      CloudLaneDeleteTargetsView(
+        hasComputer: false,
+        branchName: branchLabel,
+        disabled: isBusy,
+        keepChats: .constant(false),
+        offersKeepChats: false,
+        onSwitchToArchive: canArchive ? {
+          withAnimation(.smooth(duration: 0.2)) { activeTab = .archive }
+        } : nil
+      )
+
+      if !visibleChats.isEmpty {
+        singleLaneChatsSection
+      }
+    }
   }
 
   private var hostDeleteTab: some View {
-    VStack(alignment: .leading, spacing: 12) {
+    VStack(alignment: .leading, spacing: 14) {
       if let borrowedWarning = cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) {
         ADESettingsNotice(message: borrowedWarning, tone: .warn)
       }
 
-      Text("Removes what you pick. Work only this lane holds is kept for 30 days: Lanes › Archived › Recently deleted.")
-        .font(.system(size: 12.5))
-        .foregroundStyle(ADEColor.textSecondary)
-
-      if snapshot.lane.status.dirty {
-        ADESettingsNotice(message: "Uncommitted changes on this lane.", tone: .warn)
+      if deleteRiskLoading {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Checking this lane for unsaved work…")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+      } else if deleteAssessment.isHardBlocked || !deleteAssessment.reasons.isEmpty {
+        LaneDeleteRiskCallout(
+          laneName: displayedName,
+          assessment: deleteAssessment,
+          style: .standalone,
+          disabled: isBusy,
+          onCheckAgain: { Task { await loadDeleteRisk() } },
+          onOpenDeletedSettings: {
+            dismiss()
+            syncService.presentDeletedArchived(.recentlyDeleted)
+          }
+        )
       }
 
-      deleteChecklist
+      LaneDeleteSingleTargetsView(
+        worktreePath: snapshot.lane.worktreePath,
+        risk: effectiveDeleteRisk,
+        fallbackBranch: branchLabel,
+        deleteLocalBranch: deleteSelection.localBranch,
+        deleteRemoteBranch: deleteSelection.remoteBranch,
+        extraBranches: extraBranches,
+        disabled: !canRunLiveActions || isBusy,
+        onSetLocalBranch: { deleteSelection.localBranch = $0 },
+        onSetRemoteBranch: { deleteSelection.remoteBranch = $0 },
+        onSetExtraBranch: { name, scope, on in
+          extraBranches.set(name, scope: scope, on: on)
+        },
+        onSwitchToArchive: canArchive ? {
+          withAnimation(.smooth(duration: 0.2)) { activeTab = .archive }
+        } : nil
+      )
 
-      Toggle("Force delete", isOn: $deleteForce)
-        .font(.system(size: 14.5))
-        .foregroundStyle(ADEColor.textPrimary)
-        .tint(ADEColor.danger)
+      if !visibleChats.isEmpty {
+        singleLaneChatsSection
+      }
+    }
+  }
 
-      Button {
+  private var singleLaneChatsSection: some View {
+    let shown = showAllChats || visibleChats.count <= 6 ? visibleChats : Array(visibleChats.prefix(5))
+    let foldedCount = max(0, visibleChats.count - shown.count)
+    let trailingNote: String = {
+      if keptLane != nil { return "Deleted with lane" }
+      if cloudDelete != nil { return cloudKeepChats ? "Kept in Work to read" : "Deleted with computer" }
+      return "Recoverable in Deleted & Archived"
+    }()
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Label("Chats in this lane (\(visibleChats.count))", systemImage: "bubble.left")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+        Spacer(minLength: 4)
+        Text(trailingNote)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+      }
+      .padding(.horizontal, 4)
+
+      VStack(spacing: 0) {
+        ForEach(Array(shown.enumerated()), id: \.element.id) { index, chat in
+          if index > 0 { Rectangle().fill(ADEKit.rule).frame(height: 0.75) }
+          let isTerminal = ["", "shell"].contains(chat.toolType?.trimmingCharacters(in: .whitespaces).lowercased() ?? "")
+          let provider = isTerminal ? nil : workChatProviderFamilyFromToolType(chat.toolType)
+          let phase = workSessionRowPresentation(session: chat, summary: nil).phase
+          let statusWord: (String, Color)? = (phase == .running || phase == .starting)
+            ? ("Running", ADEColor.workingText)
+            : phase == .settled ? ("Settled", ADEColor.textMuted)
+            : isTerminal ? ("Terminal", ADEColor.textMuted)
+            : nil
+          HStack(spacing: 9) {
+            WorkProviderBareLogo(
+              provider: provider,
+              fallbackSymbol: sessionSymbol(chat, provider: provider),
+              tint: providerTint(provider),
+              size: 14
+            )
+            .frame(width: 18)
+            .accessibilityHidden(true)
+            Text(nonEmptyTrimmed(chat.title) ?? "Untitled chat")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(1)
+            Spacer(minLength: 4)
+            if let statusWord {
+              Text(statusWord.0)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(statusWord.1)
+            }
+          }
+          .padding(.horizontal, 12)
+          .padding(.vertical, 9)
+        }
+        if foldedCount > 0 {
+          Rectangle().fill(ADEKit.rule).frame(height: 0.75)
+          Button("Show \(foldedCount) more") {
+            withAnimation(.smooth(duration: 0.2)) { showAllChats = true }
+          }
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accentText)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 9)
+          .buttonStyle(.plain)
+        }
+      }
+      .adeKitCard(padding: nil)
+    }
+  }
+
+  private var deleteFooterBar: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if deleteAssessment.isHardBlocked, let hard = deleteAssessment.hardBlockers.first {
+        Text(hard.title)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.danger)
+          .lineLimit(2)
+      } else {
+        Text(isDeleteChecking ? "Checking this lane…" : deleteSummaryLine)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(2)
+      }
+      Button(role: .destructive) {
         if !borrowedComputers.isEmpty {
           confirmBorrowedDelete = true
         } else {
-          Task { await performDelete() }
+          Task { await executeConfirmedDelete() }
         }
       } label: {
-        Label("Delete lane", systemImage: "trash")
+        if deletingCloudLane {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Deleting…")
+          }
+        } else {
+          Label(isDeleteChecking ? "Checking…" : "Delete lane", systemImage: "trash")
+        }
       }
       .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
-      .disabled(!canRunLiveActions || !deleteSelection.hasAny || busyAction != nil)
+      .disabled(!canConfirmDelete)
+      .adeInspectable("CloudLane.Delete.Confirm")
     }
-    .adeKitCard(padding: 14)
+    .padding(.horizontal, 16)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity)
+    .background(.bar)
+    .overlay(alignment: .top) {
+      Rectangle().fill(ADEKit.rule).frame(height: 0.75)
+    }
   }
 
-  private var deleteChecklist: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Button {
-        deleteSelection = deleteSelection.allSelected
-          ? .empty
-          : LaneDeleteSelection(worktree: true, localBranch: true, remoteBranch: true)
-      } label: {
-        HStack(spacing: 8) {
-          LaneDeleteTick(on: deleteSelection.allSelected ? true : (deleteSelection.hasAny ? nil : false))
-          Text("Select everything")
-            .font(.system(size: 13.5, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-          Spacer(minLength: 0)
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .disabled(!canRunLiveActions || busyAction != nil)
+  @MainActor
+  private func executeConfirmedDelete() async {
+    if let keptLane {
+      await performKeptCloudDelete(keptLane)
+    } else if let cloudDelete {
+      await performCloudDelete(cloudDelete)
+    } else {
+      await performDelete()
+    }
+  }
 
-      LaneDeleteChecklist(
-        worktree: deleteSelection.worktree,
-        localBranch: deleteSelection.localBranch,
-        remoteBranch: deleteSelection.remoteBranch,
-        branchLabel: branchLabel,
-        onToggle: toggleDeletePart
+  /// Non-waking read of a cloud lane's computer state and 30-day copy support.
+  private func readCloudOpened(_ target: CloudLaneDeleteTarget) async -> CloudLaneDeleteOpenedRead {
+    #if DEBUG
+    if let previewCloudOpenedOverride { return previewCloudOpenedOverride }
+    #endif
+    guard let client = await syncService.cloudServerClient() else {
+      return CloudLaneDeleteOpenedRead(unpushed: target.unpushed, restedAt: nil, asleep: restsOnCloud, keepsCopy: false)
+    }
+    async let instanceTask = try? client.instance(target.instanceId)
+    async let copyTask = client.keepsDeletedLanes()
+    let (instance, keepsCopy) = await (instanceTask, copyTask)
+    return CloudLaneDeleteOpenedRead(
+      unpushed: instance?.laneWork?.unpushed ?? target.unpushed,
+      restedAt: instance?.savedRestStamp,
+      asleep: instance?.isResting ?? restsOnCloud,
+      keepsCopy: keepsCopy
+    )
+  }
+
+  @MainActor
+  private func performCloudDelete(_ target: CloudLaneDeleteTarget) async {
+    guard !deletingCloudLane else { return }
+    deletingCloudLane = true
+    defer { deletingCloudLane = false }
+    let actions = CloudLaneActions.shared
+    func fail(_ why: String) {
+      ADEHaptics.error()
+      cloudDeleteFailure = (why, .crit)
+      actions.toast = ADEToastMessage(text: "Couldn't delete \(target.laneName)", kind: .failure, detail: why)
+    }
+    cloudDeleteFailure = nil
+    guard let client = await syncService.cloudServerClient() else {
+      fail("Sign in to \(Brand.name), then try again.")
+      return
+    }
+    if let why = await CloudLaneComputerDelete.notOnThisAccount(target.instanceId, client: client) {
+      fail(why)
+      return
+    }
+    let outcome = await CloudLaneComputerDelete.run(
+      client: client,
+      instanceId: target.instanceId,
+      accountMachineKey: target.accountMachineKey,
+      laneId: target.laneId,
+      name: target.laneName,
+      keepChats: cloudKeepChats,
+      onlyIfRestedAt: cloudOpenedRead?.restedAt,
+      sync: syncService
+    )
+    if outcome.keptByPerson {
+      return
+    }
+    if outcome.checkAgain {
+      cloudDeleteFailure = (
+        outcome.failure ?? "This computer was used after \(Brand.name) checked its work. Check again, then delete.",
+        .warn
       )
-      .disabled(!canRunLiveActions || busyAction != nil)
+      cloudOpenedRead = nil
+      cloudReadGeneration += 1
+      await syncService.refreshCloudServerInstances()
+      return
+    }
+    if let why = outcome.failure {
+      fail(why)
+      return
+    }
+    ADEHaptics.success()
+    actions.deleted(instanceId: target.instanceId)
+    let copyNote = (!outcome.withoutCopy && cloudOpenedRead?.keepsCopy == true && (cloudOpenedRead?.unpushed ?? target.unpushed) != false)
+      ? " A copy is kept for 30 days on your computer."
+      : ""
+    let detail: String
+    if cloudKeepChats {
+      detail = outcome.withoutCopy
+        ? "The lane and its computer are gone. Unsaved chats and recent messages may have been lost; check Work for saved chats."
+        : "The lane and its computer are gone. Saved chats stay in Work to read.\(copyNote)"
+    } else if outcome.chatsLeft {
+      detail = "The lane and its computer are gone. \(Brand.name) couldn't delete all its chats; remove the rest in Work.\(copyNote)"
+    } else {
+      detail = "The lane, its computer and its chats are gone.\(copyNote)"
+    }
+    actions.toast = ADEToastMessage(
+      text: "Deleted \(target.laneName)",
+      kind: (outcome.chatsLeft || (cloudKeepChats && outcome.withoutCopy)) ? .info : .success,
+      detail: detail
+    )
+    await syncService.refreshCloudServerInstances()
+    await closeDeleted()
+  }
+
+  @MainActor
+  private func performKeptCloudDelete(_ lane: CloudLaneWithoutComputer) async {
+    guard !deletingCloudLane else { return }
+    deletingCloudLane = true
+    defer { deletingCloudLane = false }
+    if await KeptCloudLane.delete(lane, sync: syncService) {
+      await closeDeleted()
     }
   }
 
-  private func toggleDeletePart(_ part: LaneDeleteChecklist.Part, _ next: Bool) {
-    switch part {
-    case .worktree:
-      deleteSelection = next
-        ? LaneDeleteSelection(worktree: true, localBranch: deleteSelection.localBranch, remoteBranch: deleteSelection.remoteBranch)
-        : .empty
-    case .localBranch:
-      deleteSelection.localBranch = next
-      if next { deleteSelection.worktree = true }
-    case .remoteBranch:
-      deleteSelection.remoteBranch = next
-      if next { deleteSelection.worktree = true }
+  @MainActor
+  private func closeDeleted() async {
+    dismiss()
+    if let onDeleted { await onDeleted() } else { await onComplete() }
+  }
+
+  @MainActor
+  private func loadDeleteRisk() async {
+    #if DEBUG
+    if isPreviewFixture { return }
+    #endif
+    guard !isPrimary, keptLane == nil, cloudDelete == nil, !restsOnCloud, canRunLiveActions else { return }
+    guard let resolvedPlace = try? place.get() else { return }
+    deleteRiskLoading = true
+    deleteRiskFailed = false
+    defer { deleteRiskLoading = false }
+    if let fetched = await syncService.laneDeleteRisk(for: snapshot.lane.id, at: resolvedPlace) {
+      deleteRisk = fetched
+      deleteRiskFailed = false
+      if fetched.remoteBranchBlocked != nil {
+        deleteSelection.remoteBranch = false
+      }
+      if !extraBranchesSeeded {
+        extraBranches = LaneDeleteExtraBranches.initial(
+          for: fetched.effectiveBranches(fallbackBranch: normalizedPrBranchName(fetched.branchRef ?? snapshot.lane.branchRef)),
+          branchMismatch: fetched.branchMismatch == true
+        )
+        extraBranchesSeeded = true
+      }
+    } else {
+      deleteRiskFailed = true
+      deleteSelection.remoteBranch = false
     }
   }
 
@@ -524,22 +1199,25 @@ struct LaneManageSheet: View {
           Text("Hide this lane from \(Brand.name)")
             .font(.system(size: 14.5, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
-          Text("Files stay on disk until you delete them.")
+          Text(isCloudLane
+            ? "Its work and chats stay. Bring it back from Lanes › Archived. Its next message picks up where it left off."
+            : "Files stay on disk until you delete them.")
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
 
       if snapshot.lane.archivedAt == nil {
         ADEKitActionButton(title: "Archive lane", symbol: "archivebox", tint: ADEColor.warning) {
-          perform("archive lane", laneArchiveChange(snapshot.lane.id, archived: true, at: place, sync: syncService))
+          perform("archive lane", onAccount: restsOnCloud, laneArchiveChange(snapshot.lane.id, archived: true, at: place, sync: syncService))
         }
-        .disabled(!canRunLiveActions || !canArchive)
+        .disabled(!canChangeArchive || !canArchive)
       } else {
         ADEKitActionButton(title: "Restore lane", symbol: "tray.and.arrow.up") {
-          perform("restore lane", laneArchiveChange(snapshot.lane.id, archived: false, at: place, sync: syncService))
+          perform("restore lane", onAccount: restsOnCloud, laneArchiveChange(snapshot.lane.id, archived: false, at: place, sync: syncService))
         }
-        .disabled(!canRunLiveActions)
+        .disabled(!canChangeArchive)
       }
     }
     .adeKitCard(padding: 14)
@@ -568,40 +1246,75 @@ struct LaneManageSheet: View {
 
   @MainActor
   private func performDelete() async {
-    guard deleteSelection.hasAny else { return }
-    guard canRunLiveActions else {
-      ADEHaptics.warning()
-      errorMessage = "Reconnect to machine before you delete lane."
-      return
-    }
+    guard canConfirmDelete else { return }
     errorMessage = nil
-    let place: SyncPlace
+    let resolvedPlace: SyncPlace
     do {
-      place = try self.place.get()
+      resolvedPlace = try self.place.get()
     } catch {
       ADEHaptics.error()
       errorMessage = error.localizedDescription
       return
     }
+    // Snapshot confirmed branch selections before suspending on preflight so
+    // live UI toggles cannot mutate scope while awaiting the host.
+    let capturedLocal = deleteSelection.localBranch
+    let capturedRemote = deleteSelection.remoteBranch
+    let capturedExtraLocal = selectedExtraLocalBranches
+    let capturedExtraRemote = selectedExtraRemoteBranches
+    let priorAssessment = deleteAssessment
+    busyAction = "deleting lane"
+    defer { busyAction = nil }
+    // Preflight right before deletion so newly discovered dirty files, commits,
+    // branch switches, or nested repos halt for review instead of being auto-approved.
+    if let fresh = await syncService.laneDeleteRisk(for: snapshot.lane.id, at: resolvedPlace) {
+      let protected = fresh.isPrimaryBranchProtected
+      let freshRemoteAllowed = !protected && fresh.remoteBranchBlocked == nil && !fresh.resolvedRemoteHostKind.isLocalOnly
+      let freshExtraRemoteAllowed = fresh.resolvedRemoteHostKind.isLocalOnly ? [] : capturedExtraRemote
+      let freshAssessment = LaneDeleteRowAssessment.local(
+        laneName: displayedName,
+        branchName: normalizedPrBranchName(fresh.branchRef ?? snapshot.lane.branchRef),
+        risk: fresh,
+        checkFailed: false,
+        deleteLocalBranch: capturedLocal && !protected,
+        deleteRemoteBranch: capturedRemote && freshRemoteAllowed,
+        extraRemoteBranches: freshExtraRemoteAllowed
+      )
+      deleteRisk = fresh
+      deleteRiskFailed = false
+      if freshAssessment.hasUnseenRiskCompared(to: priorAssessment) {
+        ADEHaptics.warning()
+        errorMessage = freshAssessment.hardBlockers.first?.title
+          ?? "This lane changed since it was checked. Review its warnings and try again."
+        return
+      }
+    } else if !priorAssessment.hasUnsavedOrUnknown {
+      deleteRiskFailed = true
+      ADEHaptics.warning()
+      errorMessage = "Couldn’t re-check this lane before deleting. Check your connection and try again."
+      return
+    }
+    let risk = effectiveDeleteRisk
+    let protected = risk.isPrimaryBranchProtected
+    let takesLocal = capturedLocal && !protected
+    let takesRemote = capturedRemote && !protected && risk.remoteBranchBlocked == nil && !risk.resolvedRemoteHostKind.isLocalOnly
+    let extraRemote = risk.resolvedRemoteHostKind.isLocalOnly ? [] : capturedExtraRemote
     guard syncService.beginLaneDeletion(
       snapshot.lane.id,
-      at: place,
-      deleteBranch: deleteSelection.localBranch,
-      deleteRemoteBranch: deleteSelection.remoteBranch,
-      force: deleteForce
+      at: resolvedPlace,
+      deleteBranch: takesLocal,
+      deleteRemoteBranch: takesRemote,
+      force: deleteAssessment.hasUnsavedOrUnknown,
+      allowBranchMismatch: deleteAssessment.hasBranchMismatch,
+      extraLocalBranches: capturedExtraLocal,
+      extraRemoteBranches: extraRemote,
+      expectedBranch: nonEmptyTrimmed(risk.branchRef) ?? normalizedPrBranchName(snapshot.lane.branchRef),
+      expectedRemoteCommit: takesRemote ? risk.remoteBranchCommit : nil
     ) else {
       return
     }
 
-    // Host cleanup stops sessions and removes the worktree, so it can be much
-    // slower than a UI transition. Leave this sheet and the lane detail now;
-    // SyncService owns the request until the host finishes.
-    dismiss()
-    if let onDeleted {
-      await onDeleted()
-    } else {
-      await onComplete()
-    }
+    await closeDeleted()
   }
 
   @MainActor
@@ -634,22 +1347,23 @@ struct LaneManageSheet: View {
     }
   }
 
-  private func perform(_ label: String, _ change: LaneChange) {
+  /// `onAccount`: the account makes the change, so no computer has to be connected.
+  private func perform(_ label: String, onAccount: Bool = false, _ change: LaneChange) {
     if let onChange {
       dismiss()
       onChange(change)
       return
     }
     Task {
-      guard await runLiveAction(label, operation: change.send) else { return }
+      guard await runLiveAction(label, onAccount: onAccount, operation: change.send) else { return }
       dismiss()
       await onComplete()
     }
   }
 
   @MainActor
-  private func runLiveAction(_ label: String, operation: () async throws -> Void) async -> Bool {
-    guard canRunLiveActions else {
+  private func runLiveAction(_ label: String, onAccount: Bool = false, operation: () async throws -> Void) async -> Bool {
+    guard onAccount || canRunLiveActions else {
       ADEHaptics.warning()
       errorMessage = "Reconnect to machine before you \(label)."
       return false
@@ -662,8 +1376,8 @@ struct LaneManageSheet: View {
       return true
     } catch {
       ADEHaptics.error()
-      errorMessage = error.localizedDescription
       busyAction = nil
+      errorMessage = error.localizedDescription
       return false
     }
   }
