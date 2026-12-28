@@ -546,6 +546,101 @@ extension SyncTransportSelectionTests {
   }
 
   @MainActor
+  func testMissingParentRosterReadWaitsForResumeAndSeparatesEmptyFailureAndStaleScope() async throws {
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    try database.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at) values
+      ('project-a', '/tmp/a', 'A', 'main', '2026-07-22T00:00:00.000Z', '2026-07-22T00:00:00.000Z'),
+      ('project-b', '/tmp/b', 'B', 'main', '2026-07-22T00:00:00.000Z', '2026-07-22T00:00:01.000Z');
+    """)
+    service.setActiveProjectForTesting(projectId: "project-a", rootPath: "/tmp/a")
+    let roster = try JSONDecoder().decode(RemoteRosterProject.self, from: Data("""
+      {"projectId":"project-a","rootPath":"/tmp/a","displayName":"A","booted":true,
+       "runningCount":0,"attentionCount":0,"lanes":[],"chatTotal":3,
+       "chats":[{"id":"child","laneId":"lane-a","toolType":"codex-chat","status":"idle"}]}
+      """.utf8))
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [roster]))
+    service.configureConnectingTransportForTesting()
+    service.setPresentedLink(.resuming)
+    service.beginOutboundEnvelopeCaptureForTesting()
+    func answer(_ requestId: String, _ chats: [[String: String]]) {
+      let rows = chats.map { ["laneId": "lane-a", "toolType": "codex-chat", "status": "idle"].merging($0) { _, new in new } }
+      service.completeCapturedRequestForTesting(requestId: requestId, result: [
+        "projectId": "project-a", "chats": rows, "hasMore": false, "total": 3,
+      ] as [String: Any])
+    }
+    let scope = MissingParentReadScope(service)
+    func nextRosterRequest(after count: Int) async throws -> String {
+      var ids: [String] = []
+      for _ in 0..<80 where ids.count <= count {
+        await Task.yield()
+        ids = service.capturedOutboundRequestIdsForTesting(type: "roster_chats_request")
+      }
+      return try XCTUnwrap(ids.count > count ? ids[count] : nil, "Expected roster read \(count + 1).")
+    }
+
+    // A return to the app leaves the link resuming; the read waits for the dial.
+    let waiting = Task {
+      await service.loadRosterChats(projectId: "project-a", ids: ["parent"], scope: scope)
+    }
+    for _ in 0..<5 { await Task.yield() }
+    XCTAssertEqual(service.capturedOutboundEnvelopeCountForTesting(type: "roster_chats_request"), 0)
+    service.configureConnectedTransportForTesting()
+    let loadedId = try await nextRosterRequest(after: 0)
+    answer(loadedId, [["id": "parent"]])
+    let loadedOutcome = await waiting.value
+    XCTAssertEqual(loadedOutcome, .loaded)
+    XCTAssertTrue(service.rosterProjectsIncludingOlderChats.contains { $0.chats.contains { $0.id == "parent" } })
+
+    // A host's empty answer is final for this task; a dropped request is retryable.
+    let empty = Task {
+      await service.loadRosterChats(projectId: "project-a", ids: ["deleted"], scope: scope)
+    }
+    let emptyId = try await nextRosterRequest(after: 1)
+    answer(emptyId, [])
+    let emptyOutcome = await empty.value
+    XCTAssertEqual(emptyOutcome, .unavailable)
+
+    let failed = Task {
+      await service.loadRosterChats(projectId: "project-a", ids: ["retry"], scope: scope)
+    }
+    let failedId = try await nextRosterRequest(after: 2)
+    service.failCapturedRequestForTesting(
+      requestId: failedId,
+      error: NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "Connection dropped."])
+    )
+    let failedOutcome = await failed.value
+    XCTAssertEqual(failedOutcome, .retryable)
+
+    // An older host may include a private identity session and its child in a page.
+    let hidden = Task {
+      await service.loadRosterChats(projectId: "project-a", ids: ["side"], scope: scope)
+    }
+    let hiddenId = try await nextRosterRequest(after: 3)
+    answer(hiddenId, [["id": "side", "chatSessionId": "identity"], ["id": "identity", "identityKey": "cto"]])
+    let hiddenOutcome = await hidden.value
+    XCTAssertEqual(hiddenOutcome, .unavailable)
+    XCTAssertFalse(service.rosterProjectsIncludingOlderChats.contains { $0.chats.contains { $0.id == "side" } })
+
+    // A read that returns after the open project changed is dropped, not applied.
+    let stale = Task {
+      await service.loadRosterChats(projectId: "project-a", ids: ["stale-parent"], scope: scope)
+    }
+    let staleId = try await nextRosterRequest(after: 4)
+    service.setActiveProjectForTesting(projectId: "project-b", rootPath: "/tmp/b")
+    answer(staleId, [["id": "stale-parent"]])
+    let staleOutcome = await stale.value
+    XCTAssertEqual(staleOutcome, .unavailable)
+    XCTAssertFalse(service.rosterProjectsIncludingOlderChats.contains { $0.chats.contains { $0.id == "stale-parent" } })
+  }
+
+  @MainActor
   func testConcurrentProofReadsShareOneScopedRequestWithAnEmptyPhoneCache() async throws {
     let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.remoteCommandDescriptors"]
     let defaults = UserDefaults.standard

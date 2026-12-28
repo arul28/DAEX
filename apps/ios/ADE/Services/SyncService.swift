@@ -5368,6 +5368,37 @@ struct HostSlashCommand: Codable, Equatable {
   let source: String?
 }
 
+/// Result of a by-id roster read for missing foreign parents. Only a
+/// transient failure is worth retrying; an empty answer means the parent is
+/// gone or belongs to another copy, and a stale read is dropped.
+enum RosterChatsLoadOutcome: Equatable {
+  case loaded
+  case retryable
+  case unavailable
+}
+
+/// The account/open-project state a missing-parent read belongs to. The read
+/// is dropped if any of it changed while it waited or was in flight.
+struct MissingParentReadScope: Equatable {
+  let accountGeneration: Int
+  let openScope: String?
+  let accountProject: String?
+  let workspaceMachineKey: String?
+
+  @MainActor
+  init(_ sync: SyncService) {
+    accountGeneration = sync.accountDataGeneration
+    openScope = sync.openProjectScope
+    accountProject = sync.activeAccountProjectId
+    workspaceMachineKey = sync.workspaceMachineKey
+  }
+
+  @MainActor
+  func isCurrent(in sync: SyncService) -> Bool {
+    self == MissingParentReadScope(sync)
+  }
+}
+
 @MainActor
 final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// What the screens show about the computer: `connectionState` is the socket,
@@ -38685,19 +38716,34 @@ extension SyncService {
   /// notification for an older chat). Returns true when any arrived.
   @discardableResult
   func loadRosterChats(projectId: String, ids: [String]) async -> Bool {
+    await loadRosterChats(projectId: projectId, ids: ids, scope: nil) == .loaded
+  }
+
+  /// Missing parents use the same by-id read as a deep link, but only
+  /// while the opening project still owns a partial roster. A real empty
+  /// answer is final. Only a failed read merits a bounded retry.
+  func loadRosterChats(
+    projectId: String, ids: [String], scope: MissingParentReadScope?
+  ) async -> RosterChatsLoadOutcome {
     let wanted = ids.filter { !$0.isEmpty }
-    guard !wanted.isEmpty, await canSendLiveRequestsAfterResuming(actsInOpenProject: false),
-          let project = rosterProjects.first(where: { $0.projectId == projectId }),
-          project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true]),
-          page.projectId == projectId,
-          !page.chats.isEmpty
-    else { return false }
+    func current() -> Bool {
+      guard let scope else { return true }
+      return !Task.isCancelled && scope.isCurrent(in: self) && hasMoreOlderRosterChats(projectId: projectId)
+    }
+    guard !wanted.isEmpty, current() else { return .unavailable }
+    let ready = await canSendLiveRequestsAfterResuming(actsInOpenProject: false)
+    guard current() else { return .unavailable }
+    guard ready else { return .retryable }
+    guard let project = rosterProjects.first(where: { $0.projectId == projectId }),
+          project.chatTotal != nil else { return .unavailable }
+    guard let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true])
+    else { return current() ? .retryable : .unavailable }
+    guard current(), page.projectId == projectId, !page.chats.isEmpty else { return .unavailable }
     RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     markRosterProjectsChanged([projectId])
-    return true
+    return .loaded
   }
 
   /// Every chat of every paged project, on this machine and the other
@@ -38731,13 +38777,14 @@ extension SyncService {
   /// than the rows the computer sends: ask for it by id, then for the list as
   /// it is now. The app root, Work and the Hub wait for one answer.
   func findUnlistedChat(for request: WorkSessionNavigationRequest) async {
-    guard !listsChat(of: request) else { return }
+    guard !Task.isCancelled, !listsChat(of: request) else { return }
     if let running = unlistedChatSearches[request.sessionId] { return await running.value }
     let search = Task { @MainActor in
       defer { unlistedChatSearches[request.sessionId] = nil }
       try? await waitForResumingLink(targetProjectId: nil, actsInOpenProject: false)
+      guard !Task.isCancelled else { return }
       await loadOlderRosterChatForNavigation(sessionId: request.sessionId)
-      guard !listsChat(of: request) else { return }
+      guard !Task.isCancelled, !listsChat(of: request) else { return }
       requestRosterSnapshot()
       // A list that arrives cancels the reads by id before it, so the second
       // one waits for it.
@@ -38745,9 +38792,9 @@ extension SyncService {
       let end = clock.now + .seconds(2)
       let revision = rosterOlderChatsGeneration
       while !listsChat(of: request), rosterOlderChatsGeneration == revision, clock.now < end {
-        try? await Task.sleep(for: .milliseconds(50))
+        do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
       }
-      guard !listsChat(of: request) else { return }
+      guard !Task.isCancelled, !listsChat(of: request) else { return }
       await loadOlderRosterChatForNavigation(sessionId: request.sessionId)
     }
     unlistedChatSearches[request.sessionId] = search
@@ -38783,7 +38830,7 @@ extension SyncService {
       guard generation == rosterOlderChatsGeneration,
             accountGeneration == accountDataGeneration
       else { return nil }
-      return page
+      return page?.excludingIdentityChats(known: knownIdentitySessionIds)
     } catch {
       syncConnectLog.info("roster chats request failed error=\(String(describing: error), privacy: .public)")
       return nil

@@ -114,12 +114,7 @@ final class LeadThreadTests: XCTestCase {
       #"{"type":"text","text":"Internal note","turnId":"followup","itemId":"internal","metadata":{"leadInternal":true}}"#,
       #"{"type":"done","status":"completed","turnId":"followup"}"#,
     ]
-    let wire = events.enumerated().map { i, event in
-      #"{"sessionId":"lead","timestamp":"2026-12-24T10:00:\#(String(format: "%02d", i)).000Z","sequence":\#(i + 1),"event":\#(event)}"#
-    }
-    let live = try wire.map { try JSONDecoder().decode(AgentChatEventEnvelope.self, from: Data($0.utf8)) }
-    let replay = parseWorkChatTranscript(wire.joined(separator: "\n"))
-    for transcript in [makeWorkChatTranscript(from: live), replay] {
+    for transcript in try transcriptsFromWire(events) {
       func rows(_ count: Int) -> [String] {
         let snapshot = buildWorkChatTimelineSnapshot(
           transcript: Array(transcript.prefix(count)), fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
@@ -143,6 +138,176 @@ final class LeadThreadTests: XCTestCase {
         "cross_machine_batch_move_approval", "render_video", "cloud_disk_limit", "cross_machine_move_approval", "Published",
       ])
     }
+  }
+
+  func testRestartNoticeQuietsTurnEndInLeadAndOrdinaryThreads() throws {
+    let notice = "\(Brand.name) restarted while this response was running. The agent picks up where it stopped."
+    let events = [
+      #"{"type":"user_message","text":"Fix the release","turnId":"t1"}"#,
+      #"{"type":"text","text":"Starting release","turnId":"t1","itemId":"step"}"#,
+      #"{"type":"system_notice","noticeKind":"info","message":"\#(notice)","turnId":"t1"}"#,
+      #"{"type":"done","turnId":"t1","status":"interrupted"}"#,
+    ]
+    for transcript in try transcriptsFromWire(events) {
+      let ordinary = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: false
+      )
+      let folded = workApplyingTurnFolds(ordinary.timeline)
+      let ordinaryMarker = try XCTUnwrap(folded.compactMap { entry -> WorkTurnEndMarker? in
+        if case .turnEndMarker(let marker) = entry.payload { return marker }
+        return nil
+      }.first)
+      XCTAssertTrue(ordinaryMarker.restartNotice)
+      XCTAssertTrue(folded.contains { entry in
+        if case .eventCard(let card) = entry.payload { return workIsRestartInterruptedNotice(card.title) }
+        return false
+      })
+
+      let leadSnapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
+      )
+      let rows = WorkLeadConversation(snapshot: leadSnapshot, isStreaming: false).rows(in: leadSnapshot.timeline)
+      let leadMarker = try XCTUnwrap(rows.compactMap { entry -> WorkTurnEndMarker? in
+        if case .turnEndMarker(let marker) = entry.payload { return marker }
+        return nil
+      }.first)
+      XCTAssertTrue(leadMarker.restartNotice)
+      XCTAssertTrue(rows.contains { entry in
+        if case .eventCard(let card) = entry.payload { return workIsRestartInterruptedNotice(card.title) }
+        return false
+      })
+    }
+  }
+
+  func testPendingInputAnswerKeepsBackgroundTurnClassification() throws {
+    let events = [
+      #"{"type":"user_message","text":"Check issues","turnId":"wake","metadata":{"scheduledWake":{"kind":"cron","scheduleId":"check"}}}"#,
+      #"{"type":"user_message","text":"Yes","turnId":"wake","metadata":{"pendingInputAnswer":{"itemId":"q1"}}}"#,
+      #"{"type":"text","text":"Done checking","turnId":"wake","itemId":"answer"}"#,
+      #"{"type":"done","turnId":"wake","status":"completed"}"#,
+    ]
+    for transcript in try transcriptsFromWire(events) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
+      )
+      XCTAssertTrue(snapshot.leadTurns?.background.contains("wake") == true)
+      let rows = WorkLeadConversation(snapshot: snapshot, isStreaming: false).rows(in: snapshot.timeline)
+      let texts = rows.compactMap { entry -> String? in
+        if case .message(let message) = entry.payload { return message.markdown }
+        return nil
+      }
+      XCTAssertEqual(texts, ["Done checking"])
+      XCTAssertFalse(rows.contains { entry in
+        if case .turnEndMarker = entry.payload { return true }
+        return false
+      })
+    }
+  }
+
+  func testPartialTailStaleToolCannotDisplaceKnownLiveWake() throws {
+    let events = [
+      #"{"type":"user_message","text":"Check issues","turnId":"wake","metadata":{"scheduledWake":{"kind":"cron","scheduleId":"check"}}}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
+      #"{"type":"text","text":"Checking","turnId":"wake","itemId":"interim"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"pwd"},"itemId":"late","turnId":"cut-off"}"#,
+    ]
+    for transcript in try transcriptsFromWire(events) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [],
+        isLead: true, hasOlderHistory: true
+      )
+      XCTAssertEqual(snapshot.leadTurns?.liveCandidate, "wake")
+      let activity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
+      XCTAssertEqual(activity.active?.members.map(\.id), ["tool:step"])
+      let rows = WorkLeadConversation(snapshot: snapshot, isStreaming: true).rows(in: snapshot.timeline, toolActivity: activity)
+      XCTAssertTrue(rows.isEmpty)
+    }
+    let finished = events + [
+      #"{"type":"done","status":"completed","turnId":"wake"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{},"itemId":"late-again","turnId":"cut-off"}"#,
+    ]
+    for transcript in try transcriptsFromWire(finished) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true, hasOlderHistory: true
+      )
+      XCTAssertNil(snapshot.leadTurns?.liveCandidate)
+    }
+    let toolsOnly = [
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"step","turnId":"wake"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"pwd"},"itemId":"late","turnId":"cut-off"}"#,
+    ]
+    for transcript in try transcriptsFromWire(toolsOnly) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [],
+        isLead: true, hasOlderHistory: true
+      )
+      XCTAssertEqual(snapshot.leadTurns?.liveCandidate, "wake")
+      let activity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
+      XCTAssertEqual(activity.active?.members.map(\.id), ["tool:step"])
+    }
+    let currentStream = [
+      #"{"type":"user_message","text":"Check issues","turnId":"first"}"#,
+      #"{"type":"text","text":"Done","turnId":"first"}"#,
+      #"{"type":"done","turnId":"first","status":"completed"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"next-step","turnId":"next"}"#,
+    ]
+    for transcript in try transcriptsFromWire(currentStream) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
+      )
+      XCTAssertEqual(snapshot.leadTurns?.liveCandidate, "next")
+    }
+  }
+
+  func testLegacyLeadMessagesWithoutTurnIdsKeepOnlyGroupAnswers() throws {
+    let events = [
+      #"{"type":"user_message","text":"Ship the release"}"#,
+      #"{"type":"text","text":"On it","itemId":"a1"}"#,
+      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"i1"}"#,
+      #"{"type":"text","text":"Checking the build log","itemId":"a2"}"#,
+      #"{"type":"text","text":"The release is out","itemId":"a3"}"#,
+      #"{"type":"done","turnId":"","status":"completed"}"#,
+      #"{"type":"user_message","text":"What changed?"}"#,
+      #"{"type":"text","text":"Still working","itemId":"a4"}"#,
+      #"{"type":"text","text":"All done","itemId":"a5"}"#,
+      #"{"type":"done","turnId":"","status":"completed"}"#,
+      #"{"type":"user_message","text":"Thanks"}"#,
+      #"{"type":"text","text":"You're welcome","itemId":"a6"}"#,
+    ]
+    for transcript in try transcriptsFromWire(events) {
+      let snapshot = buildWorkChatTimelineSnapshot(
+        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
+      )
+      let rows = WorkLeadConversation(snapshot: snapshot, isStreaming: false).rows(in: snapshot.timeline)
+      let texts = rows.compactMap { entry -> String? in
+        if case .message(let message) = entry.payload { return message.markdown }
+        return nil
+      }
+      XCTAssertEqual(texts, [
+        "Ship the release", "On it", "The release is out",
+        "What changed?", "Still working", "All done",
+        "Thanks", "You're welcome",
+      ])
+      let streaming = buildWorkChatTimelineSnapshot(
+        transcript: Array(transcript.prefix(5)), fallbackEntries: [], artifacts: [],
+        localEchoMessages: [WorkLocalEchoMessage(text: "Any news?", timestamp: "2026-12-24T10:00:06.000Z")],
+        isLead: true
+      )
+      let live = WorkLeadConversation(snapshot: streaming, isStreaming: true).rows(in: streaming.timeline)
+      XCTAssertEqual(live.compactMap { entry -> String? in
+        if case .message(let message) = entry.payload { return message.markdown }
+        return nil
+      }, ["Ship the release", "On it", "Any news?"])
+    }
+  }
+
+  private func transcriptsFromWire(_ events: [String]) throws -> [[WorkChatEnvelope]] {
+    let wire = events.enumerated().map { index, event in
+      #"{"sessionId":"lead-1","timestamp":"2026-12-24T10:00:\#(String(format: "%02d", index)).000Z","sequence":\#(index + 1),"event":\#(event)}"#
+    }
+    let live = try wire.map { try JSONDecoder().decode(AgentChatEventEnvelope.self, from: Data($0.utf8)) }
+    let replay = parseWorkChatTranscript(wire.joined(separator: "\n"))
+    return [makeWorkChatTranscript(from: live), replay]
   }
 
   private var leadThreadJSONL: String {

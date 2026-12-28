@@ -94,12 +94,14 @@ building, running and testing (`shared/devicePicks.ts`,
 - **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
   the person pressed Change. Restarts and lower prices don't ask. Closing the
   card leaves it unanswered. **No** holds until the person asks to retry or names a new choice.
-  Even after the 30-minute answer window, a new order or the exact name of a computer
-  on the declined card can replace a No. This also works after a restart. The
-  chat keeps the available destinations and whether each needs confirmation,
-  without saving the declined price or recommendation. You can quote the name
-  of a free computer. Quoted instructions, Markdown blockquotes and conflicting
-  destinations leave the question unanswered. A paid choice still needs confirmation.
+  After a restart or the 30-minute answer window, you can still name a computer
+  from the card or give an explicit order to use a newly available one. DAEX
+  checks its current identity and availability. An offered Expo Go choice applies
+  to previews only. The app decides whether it can run in Expo Go.
+  You can quote a free computer's name. Quoted instructions, conflicting
+  destinations and replies to unrelated questions leave the refusal in place.
+  “Show the iPhone picker” requests a fresh card the next time iPhone work needs
+  a choice. A previous paid choice still needs fresh confirmation after **No**.
 - **When it doesn't ask.** An automation, an always-allowed cloud computer,
   work on the chat's own computer with nothing picked, or iOS Simulator /
   Android Emulator checks on a verified non-Cloud local computer that has

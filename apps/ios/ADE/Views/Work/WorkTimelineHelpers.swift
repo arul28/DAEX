@@ -96,7 +96,7 @@ func buildWorkChatTimelineSnapshot(
     sourceList: sourceList,
     taskList: taskList,
     timeline: timeline,
-    leadTurns: isLead ? WorkLeadTurns(transcript) : nil
+    leadTurns: isLead ? WorkLeadTurns(transcript, hasOlderHistory: hasOlderHistory) : nil
   )
 }
 
@@ -211,6 +211,7 @@ struct WorkTimelineSignatureFold {
     hasher.combine(envelope.userMessageTurnId)
     hasher.combine(envelope.isGeneratedMedia)
     hasher.combine(envelope.userMessageWrittenByAde)
+    hasher.combine(envelope.userMessageIsCardAnswer)
     hasher.combine(envelope.doneQuiet)
     combineWorkChatEventSignature(envelope.event, into: &hasher)
   }
@@ -2627,10 +2628,11 @@ struct WorkLeadTurns: Equatable {
   private(set) var internalTextTails = Set<String>()
   private(set) var liveCandidate: String?
 
-  init(_ transcript: [WorkChatEnvelope]) {
+  init(_ transcript: [WorkChatEnvelope], hasOlderHistory: Bool = false) {
     var personal = Set<String>()
     var seen = Set<String>()
-    for envelope in transcript {
+    var deferredTools = Set<String>()
+    for envelope in sortedWorkChatEnvelopes(transcript) {
       let id: String?
       if case .subagentResult = envelope.event {
         id = normalizedWorkTurnId(envelope.userMessageTurnId)
@@ -2648,7 +2650,9 @@ struct WorkLeadTurns: Equatable {
         guard deliveryState?.lowercased() != "unprocessed", deliveryState?.lowercased() != "queued" else { continue }
         if envelope.userMessageWrittenByAde || envelope.leadInternal || envelope.userMessageProvenance?.source == .agent {
           background.insert(id)
-        } else if envelope.userMessageProvenance == nil {
+        } else if envelope.userMessageProvenance == nil, !envelope.userMessageIsCardAnswer {
+          // A card answer continues the turn that asked; it is not a new
+          // person turn that makes a background wake personal.
           personal.insert(id)
         }
       case .adeCard(let card):
@@ -2664,8 +2668,17 @@ struct WorkLeadTurns: Equatable {
         if case .assistantText(let text, _, _) = envelope.event, !text.allSatisfy(\.isWhitespace) {
           if hidden { internalTextTails.insert(id) } else { internalTextTails.remove(id) }
         }
-      case .status, .toolCall:
-        break
+      case .status(let status, _, _):
+        guard envelope.statusSilentTurn != true,
+              ["started", "active", "running", "inprogress", "in_progress", "in-progress"].contains(status.lowercased()) else { continue }
+      case .toolCall:
+        // A tail can start below an old turn's opening event. Do not let
+        // its tools claim the live slot, even after the current turn ends.
+        // A real opener for this id can still claim the slot later.
+        if hasOlderHistory, let current = liveCandidate, current != id {
+          deferredTools.insert(id)
+        }
+        if deferredTools.contains(id) { continue }
       default:
         continue
       }
@@ -2765,6 +2778,53 @@ private func workLeadShowsCard(_ card: WorkEventCardModel, quiet: Bool) -> Bool 
   }
 }
 
+/// Turn ids with a restart-interruption notice. A notice can sit on either
+/// side of its turn's `done`: before it when the pair is written together,
+/// after it when only the notice was added. Scan once so both orders quiet
+/// the same turn.
+private func workRestartInterruptedTurnIds(in entries: [WorkTimelineEntry], includeLegacy: Bool = false) -> Set<String> {
+  var turnIds = Set<String>()
+  var pendingLegacyNotice = false
+  for entry in entries {
+    switch entry.payload {
+    case .eventCard(let card) where card.kind == "notice" && workIsRestartInterruptedNotice(card.title):
+      if let id = normalizedWorkTurnId(entry.turnId) { turnIds.insert(id) }
+      else { pendingLegacyNotice = includeLegacy }
+    case .turnEndMarker(let marker) where pendingLegacyNotice:
+      // An old notice without an id can explain only the next interruption.
+      if marker.status.lowercased() == "interrupted" { turnIds.insert(marker.turnId) }
+      pendingLegacyNotice = false
+    case .message(let message) where pendingLegacyNotice && message.role == "user":
+      if !entry.id.hasPrefix("echo-"), !["sending", "queued", "unprocessed"].contains(message.deliveryState?.lowercased() ?? "") {
+        pendingLegacyNotice = false
+      }
+    default: break
+    }
+  }
+  return turnIds
+}
+
+private func workMarkRestartNoticedTurnEnds(
+  _ entries: [WorkTimelineEntry],
+  turnIds: Set<String>
+) -> [WorkTimelineEntry] {
+  guard !turnIds.isEmpty else { return entries }
+  return entries.map { entry in
+    guard case .turnEndMarker(var marker) = entry.payload,
+          let turnId = normalizedWorkTurnId(marker.turnId),
+          turnIds.contains(turnId),
+          !marker.restartNotice else { return entry }
+    marker.restartNotice = true
+    return WorkTimelineEntry(
+      id: entry.id,
+      timestamp: entry.timestamp,
+      rank: entry.rank,
+      payload: .turnEndMarker(marker),
+      turnId: entry.turnId
+    )
+  }
+}
+
 /// Desktop's leadTranscriptRows, after the timeline has put the messages in
 /// reading order. A local echo can follow the live message, and a hidden
 /// wake can start a new turn without adding a single visible row.
@@ -2772,24 +2832,34 @@ struct WorkLeadConversation {
   private let liveTurnId: String?
   private let background: Set<String>
   private let internalTextTails: Set<String>
-  private let liveAssistantId: String?
+  private let isStreaming: Bool
 
   init(snapshot: WorkChatTimelineSnapshot, isStreaming: Bool) {
     liveTurnId = isStreaming ? snapshot.leadTurns?.liveCandidate : nil
     background = snapshot.leadTurns?.background ?? []
     internalTextTails = snapshot.leadTurns?.internalTextTails ?? []
-    liveAssistantId = isStreaming ? snapshot.latestMessageAssistantId : nil
+    self.isStreaming = isStreaming
   }
 
   func rows(in entries: [WorkTimelineEntry], toolActivity: WorkTurnToolActivityIndex? = nil) -> [WorkTimelineEntry] {
     var owesReply = false
     var replies = Set<String>()
     var lastText = [String: String]()
+    var pendingLegacyAnswerId: String?
+    func flushLegacyAnswer() {
+      if let pendingLegacyAnswerId { replies.insert(pendingLegacyAnswerId) }
+      pendingLegacyAnswerId = nil
+    }
     for entry in entries {
+      if case .turnEndMarker = entry.payload {
+        flushLegacyAnswer()
+        continue
+      }
       guard case .message(let message) = entry.payload else { continue }
       if message.role.lowercased() == "user" {
         // An optimistic echo can arrive while a scheduled check is still writing.
         if !entry.id.hasPrefix("echo-"), !["sending", "queued", "unprocessed"].contains(message.deliveryState?.lowercased() ?? "") {
+          flushLegacyAnswer()
           owesReply = true
         }
         continue
@@ -2805,12 +2875,18 @@ struct WorkLeadConversation {
       }
       owesReply = false
       if let turnId = normalizedWorkTurnId(message.turnId) {
+        flushLegacyAnswer()
         lastText[turnId] = entry.id
-      } else if message.id != liveAssistantId {
-        // Older saved chats may have no turn ids to group their answers by.
-        replies.insert(entry.id)
+      } else {
+        // Older saved chats may have no turn ids: keep only the last answer
+        // between boundaries.
+        pendingLegacyAnswerId = entry.id
       }
     }
+    // An optimistic echo can replace the assistant at the tail while the
+    // turn is still live. Only a boundary or an idle host ends this group.
+    if !isStreaming { flushLegacyAnswer() }
+    let restartInterruptedTurnIds = workRestartInterruptedTurnIds(in: entries, includeLegacy: true)
     let shown = entries.filter { entry in
       switch entry.payload {
       case .message(let message):
@@ -2829,9 +2905,10 @@ struct WorkLeadConversation {
         return true
       }
     }
+    let quieted = workMarkRestartNoticedTurnEnds(shown, turnIds: restartInterruptedTurnIds)
     // The ordinary "Worked for" fold would fold the Lead's replies a second
     // time. Keep the common failure handling without adding that extra row.
-    let merged = workMergeFailedTurnEndMarkersIntoErrorCards(shown, toolActivity: toolActivity)
+    let merged = workMergeFailedTurnEndMarkersIntoErrorCards(quieted, toolActivity: toolActivity)
     return workFoldRepeatedErrorCards(merged, toolActivity: toolActivity)
   }
 }
@@ -3659,13 +3736,7 @@ func workApplyingTurnFolds(
   // A restart notice can sit on either side of its turn's `done`: before it
   // when the pair is written together, after it when only the notice was
   // added. Scan once so both orders suppress the same fold head.
-  var restartInterruptedTurnIds = Set<String>()
-  for entry in entries {
-    guard case .eventCard(let card) = entry.payload, card.kind == "notice",
-          workIsRestartInterruptedNotice(card.title),
-          let turnId = normalizedWorkTurnId(entry.turnId) else { continue }
-    restartInterruptedTurnIds.insert(turnId)
-  }
+  let restartInterruptedTurnIds = workRestartInterruptedTurnIds(in: entries)
   let rows = entries.map { workTurnFoldRow(for: $0, teamStartCardId: teamStartCardId) }
   var plans: [WorkTurnFoldPlan] = []
   var foldedTurnIds = Set<String>()
