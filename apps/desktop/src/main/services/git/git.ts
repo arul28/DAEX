@@ -558,16 +558,21 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
     return { exitCode: 130, stdout: "", stderr: "git was cancelled", cancelled: true };
   }
   opts.onStart?.();
+  if (opts.signal?.aborted) {
+    return { exitCode: 130, stdout: "", stderr: "git was cancelled", cancelled: true };
+  }
   return await new Promise<GitRunResult>((resolve) => {
     // A caller's env wins over GIT_READ_ENV and GIT_NO_PROMPT_ENV.
     const envPatch = { ...GIT_READ_ENV, ...GIT_NO_PROMPT_ENV, ...(opts.env ?? {}) };
     const spawnArgs = [...GIT_CONFIG_OVERRIDE_ARGS, ...configArgs, ...args];
-    // On Windows, CreateProcess runs on the calling thread, so a git spawned
-    // here blocks the event loop for 5-1,000 ms. See offThreadSpawn.ts.
-    const child: GitChild = offThreadSpawnEnabled()
+    // Windows spawns on the main thread in CreateProcess, and Linux forks on
+    // the main thread in uv_spawn. Git is the only Linux caller that opts in;
+    // macOS and every other service keep their existing routing.
+    const child: GitChild = offThreadSpawnEnabled(process.env, { linux: true })
       ? spawnOffThread(executable, spawnArgs, {
         cwd: opts.cwd,
         envPatch,
+        detached: process.platform !== "win32",
       })
       : spawn(executable, spawnArgs, {
         cwd: opts.cwd,
@@ -640,15 +645,21 @@ async function runGitOnce(args: string[], opts: GitRunOptions): Promise<GitRunRe
       terminationReason = reason;
       clearTimeout(onTimeout);
       if (idleTimer) clearTimeout(idleTimer);
-      // The off-thread worker does the Windows taskkill synchronously, then
-      // reports close. Do not let callers clean up a worktree while Git may
-      // still be writing to it. The fallback covers a stuck worker/taskkill.
       terminateChildTree();
       if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) {
         finishTermination();
         return;
       }
-      terminationFallback = setTimeout(finishTermination, 5_000);
+      const allowPipeDrain = () => {
+        terminationFallback = setTimeout(finishTermination, 5_000);
+      };
+      // Linux can still be blocked in spawn. Wait for confirmed Git exit
+      // before bounding the wait for pipes inherited by a background helper.
+      if (process.platform === "linux" && child instanceof OffThreadChild) {
+        child.once("exit", allowPipeDrain);
+      } else {
+        allowPipeDrain();
+      }
     };
 
     const onTimeout = setTimeout(() => terminateAndWait("timeout"), timeoutMs);
