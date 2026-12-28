@@ -33,6 +33,7 @@ import path from "node:path";
 
 import {
   CLAUDE_NATIVE_ONLY,
+  CODEX_NATIVE_ONLY,
   isHarnessPresetSubscriptionProvider,
   harnessBodyLabel,
   harnessSubagentInheritNote,
@@ -74,10 +75,8 @@ import {
 import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { noteLentLoginUse } from "../tools/agentToolDemand";
-import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, providerInstanceEnvPatch, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { isBaseProviderInstance } from "../../../shared/types/providerInstances";
-import { codexConfigHome as defaultCodexHome } from "../shared/providerConfigHomes";
-import { codexLoginInKeyring } from "../ai/codexKeyringAuth";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
   isProxySubscriptionHarness,
@@ -168,6 +167,8 @@ export type HarnessPresetLaunchPlan = {
   claudeAgents?: Record<string, ClaudeBuiltinAgentOverride>;
   /** The preset-owned `CODEX_HOME` ADE created and wrote `config.toml` into. */
   codexConfigHome?: string;
+  /** Generated Codex proxy `config.toml` content (used by dry preflight checks before writeConfig runs). */
+  codexConfigToml?: string;
   /** Provider block for OpenCode's config, when the preset is a key on OpenCode. */
   openCodeProvider?: HarnessPresetOpenCodeProvider;
   /** The ADE-owned OpenCode config file containing that provider block. */
@@ -241,6 +242,16 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 // The resolver
 // ---------------------------------------------------------------------------
 
+
+/** Before a session exists, an unqualified Codex launch uses the machine's
+ * selected default. An explicit route (including the base account) wins. */
+export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (provider === "codex" && !routeEnv) {
+    const instance = getMachineProviderInstanceStore().getDefault("codex");
+    return { ...process.env, ...providerInstanceEnvPatch(instance) };
+  }
+  return { ...process.env, ...routeEnv };
+}
 
 /**
  * A plan's base without the subagent settings.
@@ -476,7 +487,8 @@ export function resolveHarnessPresetPlan(
   const accountInstance = preset.source.kind === "account"
     ? (deps.resolveInstance ?? resolveProviderInstanceForLaunch)(preset.source.provider, preset.source.instanceId)
     : null;
-  if (preset.source.kind === "account" && !accountInstance) {
+  if (preset.source.kind === "account" && (!accountInstance
+    || (preset.source.provider === "codex" && accountInstance.id !== preset.source.instanceId))) {
     return {
       status: "unsupported",
       presetId: preset.id,
@@ -489,7 +501,12 @@ export function resolveHarnessPresetPlan(
     ? accountInstance.provider
     : preset.source.kind === "subscription" ? preset.source.provider : null;
   if (proxyProvider && !isHarnessPresetSubscriptionProvider(proxyProvider)) {
-    return { status: "unsupported", presetId: preset.id, provider: harness, unsupported: CLAUDE_NATIVE_ONLY };
+    return {
+      status: "unsupported",
+      presetId: preset.id,
+      provider: harness,
+      unsupported: proxyProvider === "claude" ? CLAUDE_NATIVE_ONLY : CODEX_NATIVE_ONLY,
+    };
   }
 
   if (accountInstance && !proxyProvider) {
@@ -528,19 +545,8 @@ export function resolveHarnessPresetPlan(
   if (proxyProvider) {
     const subscriptionProvider = proxyProvider;
     const borrowedInstanceId = accountInstance?.id ?? null;
-    // macOS only: elsewhere ADE reads Codex's keyring copy (codexKeyringAuth.ts).
-    const codexKeyringBlocksLending = (): boolean => {
-      if (subscriptionProvider !== "codex" || process.platform !== "darwin") return false;
-      const home = accountInstance && !isBaseProviderInstance(accountInstance)
-        ? accountInstance.configHome
-        : defaultCodexHome();
-      return codexLoginInKeyring(home);
-    };
     const unavailableMessage = (connection: ProxySubscriptionConnectionUnavailable | null): string => {
       if (connection?.reason === "proxy-stopped") return `${BRAND.NAME}'s proxy is stopped; start it and try again.`;
-      if (codexKeyringBlocksLending()) {
-        return `Codex keeps this login in the macOS Keychain, where only Codex can read it, so ${BRAND.NAME} cannot lend it to another harness. Set \`cli_auth_credentials_store = "file"\` in Codex's config.toml and sign in to Codex again.`;
-      }
       return borrowFailureMessage(subscriptionProvider);
     };
     const loginUnavailable = (
@@ -626,6 +632,7 @@ export function resolveHarnessPresetPlan(
     const env: Record<string, string> = { ...proxy.env, ...extras.env };
     const configureSubscriptionConfig = () => {
       let codexConfigHome: string | undefined;
+      let codexConfigToml: string | undefined;
       let openCodeProvider: HarnessPresetOpenCodeProvider | undefined;
       let openCodeConfigPath: string | undefined;
       if (proxy.codexConfigToml) {
@@ -634,11 +641,12 @@ export function resolveHarnessPresetPlan(
         // CODEX_HOME moves the whole directory, leaving the user's own sign-in
         // exactly where it was.
         codexConfigHome = presetConfigHome(adeHome, preset.id);
+        codexConfigToml = buildCodexProxyConfigToml(proxy.codexConfigToml, sourceSubagentLaunch);
         if (writeConfig) {
           ensurePrivateDirectory(codexConfigHome, security);
           writePrivateFile(
             path.join(codexConfigHome, "config.toml"),
-            buildCodexProxyConfigToml(proxy.codexConfigToml, sourceSubagentLaunch),
+            codexConfigToml,
             security,
           );
         }
@@ -672,7 +680,7 @@ export function resolveHarnessPresetPlan(
           : path.join(presetConfigHome(adeHome, preset.id), "opencode.json");
         env.OPENCODE_CONFIG = openCodeConfigPath;
       }
-      return { codexConfigHome, openCodeProvider, openCodeConfigPath };
+      return { codexConfigHome, codexConfigToml, openCodeProvider, openCodeConfigPath };
     };
     const guardedConfig = writeConfig
       ? guardedPrivateHomeWrite(configureSubscriptionConfig)
@@ -685,7 +693,7 @@ export function resolveHarnessPresetPlan(
         unsupported: guardedConfig.unsupported,
       };
     }
-    const { codexConfigHome, openCodeProvider, openCodeConfigPath } = guardedConfig.value;
+    const { codexConfigHome, codexConfigToml, openCodeProvider, openCodeConfigPath } = guardedConfig.value;
     return {
       ...base,
       ...sourceSubagentFields,
@@ -695,6 +703,7 @@ export function resolveHarnessPresetPlan(
       env,
       ...(extras.claudeAgents ? { claudeAgents: extras.claudeAgents } : {}),
       ...(codexConfigHome ? { codexConfigHome } : {}),
+      ...(codexConfigToml ? { codexConfigToml } : {}),
       ...(openCodeProvider ? { openCodeProvider } : {}),
       ...(openCodeConfigPath ? { openCodeConfigPath } : {}),
       ...(notes.length ? { notes } : {}),

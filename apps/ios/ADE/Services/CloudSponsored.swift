@@ -634,6 +634,7 @@ extension CloudServerClient {
   /// `termsVersion` nil is left out: no sheet was shown with the answer.
   private struct FreeConsentBody: Encodable { let consent: String; let termsVersion: Int? }
   private struct FreeSeenBody: Encodable { let chatId: String; let device: CloudSponsoredDevice }
+  private struct FreeSeenAnswer: Decodable { let ok: Bool }
   /// `POST /cloud/sponsored/started` (`CloudAdStartedRequest`).
   private struct StartedBody: Encodable { let instanceId: String; let startId: String }
   /// `POST /cloud/sponsored/sent` (`CloudAdSentRequest`); `instanceId` an explicit null for a chat on the person's own computer.
@@ -809,9 +810,9 @@ extension CloudServerClient {
 
   /// `POST /cloud/free-models/seen`: a person has this ADE Free Models chat on
   /// screen. The model runs only while someone does.
-  func freeModelsSeen(chatId: String, device: CloudSponsoredDevice) async throws {
+  func freeModelsSeen(chatId: String, device: CloudSponsoredDevice) async throws -> Bool {
     let body = try JSONEncoder().encode(FreeSeenBody(chatId: chatId, device: device))
-    _ = try await send("POST", "cloud/free-models/seen", body: body)
+    return try decode(FreeSeenAnswer.self, from: try await send("POST", "cloud/free-models/seen", body: body)).ok
   }
 }
 
@@ -1117,7 +1118,8 @@ final class CloudSponsoredStore: ObservableObject {
       }
       guard resets == resetCount else { return }
       let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
-      guard resets == resetCount, !hiddenTurns.contains(key) else { return }
+      guard resets == resetCount, !hiddenTurns.contains(key),
+            !pausedRecovery || AccountCloudStore.shared.account?.freeModels?.granted == true else { return }
       let displayNow = resolvedFormat != .inline && dockVisible()
         && appActive && placeFree(forChat: sessionId) && noticeTurns[key] == nil
       do {
@@ -1134,7 +1136,9 @@ final class CloudSponsoredStore: ObservableObject {
           format: displayNow ? .abovePrompt : resolvedFormat,
           cli: cli
         )
-        if displayNow, resets == resetCount, !hiddenTurns.contains(key), let ad = answer.shownAd {
+        if displayNow, resets == resetCount, !hiddenTurns.contains(key),
+           !pausedRecovery || AccountCloudStore.shared.account?.freeModels?.granted == true,
+           let ad = answer.shownAd {
           displayedAtSend.insert(key)
           noteAsked(turnKey: key, format: .abovePrompt)
           ads[key] = ad
@@ -1487,17 +1491,26 @@ final class CloudSponsoredStore: ObservableObject {
   }
 
   private func sendFreeModelsSeen(chatId: String, key: String, at now: Date) async {
+    guard lastSeenAt[key] == now else { return }
     guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else {
+      guard lastSeenAt[key] == now else { return }
       lastSeenAt[key] = nil
       lastSeenTracking[key] = nil
       return
     }
+    guard lastSeenAt[key] == now else { return }
     // The answer as it stands: Apple's question is asked only after its reason is on
     // screen (the consent sheet's Agree, the chat notice's Allow), never unexplained here.
     let device = CloudSponsoredDevice.current
     lastSeenTracking[key] = device.tracking
     do {
-      try await client.freeModelsSeen(chatId: chatId, device: device)
+      let accepted = try await client.freeModelsSeen(chatId: chatId, device: device)
+      // A 200 can still refuse this viewer. Retry on the next look and
+      // check for a change to consent on another device.
+      guard !accepted, lastSeenAt[key] == now else { return }
+      lastSeenAt[key] = nil
+      lastSeenTracking[key] = nil
+      _ = await AccountCloudStore.shared.readAccountForPage(client)
     } catch {
       // Not said: the next look tries again instead of waiting out the interval.
       if lastSeenAt[key] == now {

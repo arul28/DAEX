@@ -5,7 +5,9 @@ import {
   createService,
   mapPermissionToCodex,
   mockState,
+  path,
   readPersistedChatState,
+  tmpRoot,
   waitFor,
   waitForEvent,
   waitForFakeTimers,
@@ -851,45 +853,51 @@ describe("createAgentChatService", () => {
 
     // Lifting the stop restarts the goal: on an unattended chat nobody is watching.
     it("keeps Codex's goal budget stop on an automation chat", async () => {
+      vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+      vi.stubEnv("OPENAI_API_KEY", "test-automation-key");
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.5",
-        surface: "automation",
-      });
-      const notice = "does not restart goals on chats that run unattended";
-      await service.sendMessage({ sessionId: session.id, text: "Start working." }, { awaitDispatch: true });
-      await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope =>
-          event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1",
-      );
-      mockState.codexRequestPayloads = [];
-      const stopped = {
-        jsonrpc: "2.0",
-        method: "thread/goal/updated",
-        params: {
-          threadId: "thread-1",
-          turnId: "turn-1",
-          goal: { objective: "Ship CLI parity", status: "budgetLimited", tokenBudget: 5000, tokensUsed: 5000, timeUsedSeconds: 90, createdAt: 1_760_000_000, updatedAt: 1_760_000_001 },
-        },
-      };
-      mockState.emitCodexPayload(stopped);
-      mockState.emitCodexPayload(stopped);
+      try {
+        const session = await service.createSession({
+          laneId: "lane-1",
+          provider: "codex",
+          model: "gpt-5.5",
+          surface: "automation",
+        });
+        const notice = "does not restart goals on chats that run unattended";
+        await service.sendMessage({ sessionId: session.id, text: "Start working." }, { awaitDispatch: true });
+        await waitForEvent(
+          events,
+          (event): event is AgentChatEventEnvelope =>
+            event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1",
+        );
+        mockState.codexRequestPayloads = [];
+        const stopped = {
+          jsonrpc: "2.0",
+          method: "thread/goal/updated",
+          params: {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            goal: { objective: "Ship CLI parity", status: "budgetLimited", tokenBudget: 5000, tokensUsed: 5000, timeUsedSeconds: 90, createdAt: 1_760_000_000, updatedAt: 1_760_000_001 },
+          },
+        };
+        mockState.emitCodexPayload(stopped);
+        mockState.emitCodexPayload(stopped);
 
-      await vi.waitFor(() => {
-        expect(events.some((event) => event.event.type === "codex_goal_updated" && event.event.goal?.status === "budget_limited")).toBe(true);
-      });
-      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/goal/set")).toBe(false);
-      const notices = events.filter((event) => event.event.type === "system_notice" && String(event.event.message).includes("Goal paused at Codex's token budget"));
-      expect(notices).toHaveLength(1);
-      expect(String((notices[0]!.event as { message?: string }).message)).toContain(notice);
-      expect(readPersistedChatState(session.id).codexGoal).toMatchObject({ status: "budget_limited", tokenBudget: 5000 });
-      service.forceDisposeAll();
+        await vi.waitFor(() => {
+          expect(events.some((event) => event.event.type === "codex_goal_updated" && event.event.goal?.status === "budget_limited")).toBe(true);
+        });
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/goal/set")).toBe(false);
+        const notices = events.filter((event) => event.event.type === "system_notice" && String(event.event.message).includes("Goal paused at Codex's token budget"));
+        expect(notices).toHaveLength(1);
+        expect(String((notices[0]!.event as { message?: string }).message)).toContain(notice);
+        expect(readPersistedChatState(session.id).codexGoal).toMatchObject({ status: "budget_limited", tokenBudget: 5000 });
+      } finally {
+        service.forceDisposeAll();
+        vi.unstubAllEnvs();
+      }
     });
 
     it("backs off automatic Codex goal budget clearing after app-server failures", async () => {

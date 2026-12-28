@@ -25,6 +25,28 @@ final class CloudAccountRequestTests: XCTestCase {
   func testAccountCallBodiesMatchTheServerContract() async throws {
     let cases: [Case] = [
       Case(
+        name: "a successful HTTP response can still refuse a Free Models viewer",
+        path: "/cloud/free-models/seen",
+        answer: #"{"ok":false}"#,
+        call: {
+          let accepted = try await $0.freeModelsSeen(chatId: "chat-1", device: Self.device)
+          XCTAssertFalse(accepted)
+        },
+        expected: ["chatId": "chat-1"],
+        absent: ["messages"]
+      ),
+      Case(
+        name: "an accepted Free Models viewer can be remembered",
+        path: "/cloud/free-models/seen",
+        answer: #"{"ok":true}"#,
+        call: {
+          let accepted = try await $0.freeModelsSeen(chatId: "chat-1", device: Self.device)
+          XCTAssertTrue(accepted)
+        },
+        expected: ["chatId": "chat-1"],
+        absent: ["messages"]
+      ),
+      Case(
         name: "sent: a chat on a cloud computer",
         path: "/cloud/sponsored/sent",
         answer: #"{"counted":true}"#,

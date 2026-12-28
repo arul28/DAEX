@@ -112,7 +112,7 @@ Agent-focused command-line interface for DAEX.
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)
@@ -1162,7 +1162,7 @@ Agent-focused command-line interface for DAEX.
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)
@@ -1502,7 +1502,7 @@ Agent-focused command-line interface for DAEX.
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)

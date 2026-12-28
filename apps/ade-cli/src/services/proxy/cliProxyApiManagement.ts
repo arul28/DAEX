@@ -57,7 +57,7 @@ export type CliProxyApiManagementClientOptions = {
   timeoutMs?: number;
 };
 
-export type CliProxyApiProvider = "codex";
+export type CliProxyApiProvider = string;
 
 export type CliProxyApiCallInput = {
   authIndex?: string;
@@ -146,11 +146,8 @@ export class CliProxyApiManagementClient {
     throw new Error("CLIProxyAPI management returned an invalid auth-files response");
   }
 
-  async getAuthUrl(provider: CliProxyApiProvider): Promise<CliProxyApiAuthUrlResponse> {
-    if (provider !== "codex") throw new Error("Only Codex supports direct proxy sign-in.");
-    const endpoint = "/codex-auth-url";
-    // Only with this does the proxy listen on the localhost port the link comes back to.
-    return this.request<CliProxyApiAuthUrlResponse>(`${endpoint}?is_webui=true`);
+  async getAuthUrl(_provider: CliProxyApiProvider): Promise<CliProxyApiAuthUrlResponse> {
+    throw new Error("Direct proxy sign-in is retired for Claude and Codex.");
   }
 
   async getAuthStatus(state: string): Promise<CliProxyApiAuthStatusResponse> {

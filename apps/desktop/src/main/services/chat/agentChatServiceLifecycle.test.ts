@@ -1198,6 +1198,8 @@ describe("createAgentChatService", () => {
     it("terminates an automation Codex provider and cancels its open automation run", async () => {
       const processKillSpy = vi.spyOn(process, "kill").mockImplementation(() => true as any);
       const cancelRunForDeletedChat = vi.fn();
+      vi.stubEnv("CODEX_HOME", path.join(tmpRoot, ".codex"));
+      vi.stubEnv("OPENAI_API_KEY", "test-automation-key");
       vi.useFakeTimers();
       try {
         const { service, sessionService } = createService({
@@ -1216,10 +1218,7 @@ describe("createAgentChatService", () => {
           automationId: "release-ade",
           automationRunId: "run-release",
         });
-        await service.sendMessage({
-          sessionId: session.id,
-          text: "Run the release.",
-        }, { awaitDispatch: true });
+        await service.sendMessage({ sessionId: session.id, text: "Run the release." }, { awaitDispatch: true });
 
         await service.deleteSession({ sessionId: session.id });
 
@@ -1234,6 +1233,7 @@ describe("createAgentChatService", () => {
         await vi.advanceTimersByTimeAsync(1_500);
         await expectProcessTreeSignalled({ callIndex: appServer.callIndex, signal: "SIGKILL", processKill: processKillSpy });
       } finally {
+        vi.unstubAllEnvs();
         vi.useRealTimers();
       }
     });

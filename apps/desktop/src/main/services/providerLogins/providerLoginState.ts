@@ -98,10 +98,6 @@ export type ProviderLoginStateFile = {
   /** The "turn it on there" requests of other computers that this one took, by vault key, with the time each names. */
   turnedOnSeen?: Record<string, number>;
   codexAccounts?: Record<string, CodexAccountMark>;
-  /** Vault keys of Codex accounts the person turned on here, until each is an account here. */
-  codexWanted?: string[];
-  /** Codex accounts the person signed out of here after a copy came: hashed, never brought back by themselves. */
-  codexStaysOut?: string[];
 };
 
 /**
@@ -144,8 +140,6 @@ export function readSavedLoginState(adeDir: string): ProviderLoginStateFile | nu
     ...(isRecord(parsed.nextWhere) ? { nextWhere: parsed.nextWhere as NonNullable<ProviderLoginStateFile["nextWhere"]> } : {}),
     ...(isRecord(parsed.turnedOnSeen) ? { turnedOnSeen: parsed.turnedOnSeen as Record<string, number> } : {}),
     ...(isRecord(parsed.codexAccounts) ? { codexAccounts: parsed.codexAccounts as Record<string, CodexAccountMark> } : {}),
-    ...(Array.isArray(parsed.codexWanted) ? { codexWanted: parsed.codexWanted as string[] } : {}),
-    ...(Array.isArray(parsed.codexStaysOut) ? { codexStaysOut: parsed.codexStaysOut as string[] } : {}),
     ...(Array.isArray(parsed.whereSeen) ? { whereSeen: parsed.whereSeen as ProviderLoginProvider[] } : {}),
   };
 }

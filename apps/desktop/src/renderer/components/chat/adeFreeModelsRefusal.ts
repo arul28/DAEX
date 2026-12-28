@@ -1,6 +1,7 @@
 import { BRAND } from "../../../shared/brand";
 import {
   ADE_FREE_MODELS_CONNECT_GITHUB_CODE,
+  ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
   ADE_FREE_MODELS_NO_ADS_CODE,
   ADE_FREE_MODELS_PLAN_REQUIRED_CODE,
   ADE_FREE_MODELS_REFUSAL_CODE,
@@ -16,6 +17,8 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * reaches the transcript through OpenCode as its message (and, where OpenCode
  * keeps it, its code), so both are read. Any machine, any chat: the words are
  * the server's.
+ * - `consent`: the person can review the terms and retry the same message.
+ * - `tracking`: only the watching iPhone can fix it, never the terms sheet.
  * - `locked`: the GitHub rule holds them; a card (no charge) unlocks them.
  * - `no_cards`: a long stretch of work with no ad asked for; a message sent
  *   with the chat on screen asks for one and lets them run again.
@@ -32,7 +35,7 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * - `other`: any other `free_models_*` refusal (turned off, a country, the
  *   busy limit…): the server's own sentence, under a short title.
  */
-export type AdeFreeModelsRefusal = "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "metered_day_used" | "model_day_over" | "plan_required" | "other";
+export type AdeFreeModelsRefusal = "consent" | "tracking" | "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "metered_day_used" | "model_day_over" | "plan_required" | "other";
 
 /** Whether an ad shown now can end the refusal, so its failed turn still asks for one (`sponsoredTurn.ts`). */
 export const adeFreeModelsRefusalWantsAd = (refusal: AdeFreeModelsRefusal | null): boolean => refusal === "no_cards" || refusal === "no_ads";
@@ -54,6 +57,10 @@ export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined
     if (METERED_DAY_USED.test(text) && MODEL_DAY_OVER.test(text)) return "metered_day_used";
     return null;
   }
+  if (/(?:ADE|DAEX) Free Models need tracking allowed/i.test(text)) return "tracking";
+  if (text.includes("free_models_consent")
+    || /couldn't read your account's email when you turned on (?:ADE|DAEX) Free Models/i.test(text)
+    || /Turn on (?:ADE|DAEX) Free Models (?:in (?:ADE|DAEX) )?first/i.test(text)) return "consent";
   if (LOCKED.some((pattern) => pattern.test(text))) return "locked";
   if (NO_CARDS.some((pattern) => pattern.test(text))) return "no_cards";
   if (text.includes(ADE_FREE_MODELS_NO_ADS_CODE)) return "no_ads";
@@ -70,6 +77,16 @@ export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined
 export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, technicalDetail: string, serverMessage = "", at = Date.now()): ChatErrorPresentation {
   const message = serverMessage.trim();
   switch (refusal) {
+    case "tracking":
+      return { title: "Allow tracking on the iPhone", body: ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL, technicalDetail };
+    case "consent":
+      return {
+        title: `Review ${BRAND.NAME} Free Models`,
+        body: /couldn't read your account's email/i.test(message)
+          ? message
+          : "These models show ads in chat. Review the terms and agree to resend this message, or switch models.",
+        technicalDetail,
+      };
     case "used_up":
       return {
         title: `You've used today's ${BRAND.NAME} Free Models`,

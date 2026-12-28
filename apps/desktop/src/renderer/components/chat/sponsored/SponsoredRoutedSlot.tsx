@@ -217,7 +217,9 @@ export function SponsoredRoutedSlot({ cliTurn, instanceId, sessionId, events, tu
   const routedWhy: SponsoredWhyContext = { kind: "routed", chatId: card.routed.chatId, laneName: card.routed.laneName, proved: card.proved };
   return createPortal(
     gravityAd && isGravityUrl(gravityAd.clickUrl)
-      ? <SponsoredGravityCard ad={gravityAd} place="bottom_page" brand={card.ad.brand} onHide={hide} whyContext={routedWhy} feedback={{ chatId: card.routed.chatId, turnId: card.key }} />
+      ? <SponsoredGravityCard key={card.ad.id} ad={gravityAd} place="bottom_page" brand={card.ad.brand}
+          onRenderFailure={() => setCard((current) => current === card ? null : current)}
+          onHide={hide} whyContext={routedWhy} feedback={{ chatId: card.routed.chatId, turnId: card.key }} />
       : <SponsoredDockCard ad={card.ad} test={test} onHide={hide} whyContext={routedWhy} />,
     dock,
   );

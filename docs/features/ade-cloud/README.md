@@ -1794,6 +1794,18 @@ the inference keys and handles consent and country checks
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
+- **Sending and recovery on desktop and web.** Before a Free Model send,
+  the composer checks the account and asks for consent if needed. Closing
+  the sheet cancels the send. If the server still returns
+  `free_models_consent`, **Review and retry** reopens the sheet for that
+  message. **Switch model** lets the person choose another model instead.
+  A tracking refusal on the watching iPhone has its own instructions.
+  Only a viewer report that returns `ok: true` counts as a recent look.
+  A rejected report makes the next send refresh the account.
+- **Cards in the composer.** A visible desktop or web pane can claim a
+  card above the prompt while the turn runs. If the pane reopens while
+  the request is pending, it picks up the claimed card when the placement
+  is available. A dismissal still applies when the reply ends.
 - **Viewer and background slowdown.** Each call requires the switch, an
   unlocked account, consent, a chat ID and a viewer with an IP address. A
   viewer report is fresh for 15 minutes. From then through three hours

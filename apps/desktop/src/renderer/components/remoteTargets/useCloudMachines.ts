@@ -5,7 +5,7 @@ import { captureError } from "../../../shared/sentry/capture";
 import { extractError, ipcErrorMessage } from "../../lib/format";
 import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange } from "../../state/accountScopedStorage";
 import { cloudLaneIndexFresh, noteCloudLaneMachines } from "../../state/adeCloudLaneIndex";
-import { noteCloudAccountRead, setCloudAccountFed } from "../../state/cloudAccountStore";
+import { freeModelViewerGeneration, noteCloudAccountRead, setCloudAccountFed } from "../../state/cloudAccountStore";
 import { chatLaunchStore } from "../../state/chatLaunchStore";
 import { isChatLaunchSucceeded } from "../../../shared/chatLaunch";
 
@@ -105,14 +105,15 @@ function load(): void {
   if (!listMachines || listeners.size === 0) return;
   const current = ++generation;
   const account = accountReadStamp();
+  const viewer = freeModelViewerGeneration();
   lastReadAt = Date.now();
   publish({ loading: true });
   newestRead = listMachines().then(
     (result) => {
       if (current !== generation) return;
-      // A read the last account started (before a sign-out or another account)
-      // lands nowhere; the account signed in now is read again.
-      if (!isAccountReadCurrent(account)) {
+      // Re-read if the account or its Free Models consent changed while
+      // this request was pending. A stale grant must not undo an opt-out.
+      if (!isAccountReadCurrent(account) || (result?.state === "ok" && viewer !== freeModelViewerGeneration())) {
         load();
         return;
       }
@@ -241,11 +242,12 @@ function readAgain(): void {
   // One already out can predate what was just done: only this one's answer is used.
   const current = ++generation;
   const account = accountReadStamp();
+  const viewer = freeModelViewerGeneration();
   lastReadAt = Date.now();
   const run = listMachines().then(
     (result) => {
       if (current !== generation) return;
-      if (!isAccountReadCurrent(account)) {
+      if (!isAccountReadCurrent(account) || (result?.state === "ok" && viewer !== freeModelViewerGeneration())) {
         readAgain();
         return;
       }

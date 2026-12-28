@@ -39,8 +39,9 @@ import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
 import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
-import { usesClaudeCode } from "../../../shared/unattendedModel";
-import { unattendedClaudeRefusal } from "../bots/unattendedClaude";
+import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
+import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
+import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
 import { resolveAutomationModelRoute } from "./automationModelRoute";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
@@ -1156,9 +1157,21 @@ function normalizeDraft(args: {
     if (!config?.modelId) return;
     try {
       const route = resolveAutomationModelRoute(config);
-      if (route ? resolveProviderGroupForModel(route.descriptor) !== "claude" : !usesClaudeCode(config.modelId)) return;
+      const targetProvider = route
+        ? resolveProviderGroupForModel(route.descriptor)
+        : usesClaudeCode(config.modelId)
+          ? "claude"
+          : usesCodex(config.modelId)
+            ? "codex"
+            : null;
+      if (targetProvider !== "claude" && targetProvider !== "codex") return;
       const root = resolveAutomationCwdBase(args.projectRoot, args.laneService, laneId || execution.targetLaneId || null);
-      const message = unattendedClaudeRefusal("claude", { ...process.env, ...route?.env }, root);
+      const message = unattendedSubscriptionRefusal(
+        targetProvider,
+        harnessPreflightEnv(targetProvider, route?.env),
+        root,
+        { codexConfigToml: route?.codexConfigToml },
+      );
       if (message) issues.push({ level: "error", path, message });
     } catch (error) {
       issues.push({ level: "error", path, message: getErrorMessage(error) });

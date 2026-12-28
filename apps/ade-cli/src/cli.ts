@@ -2129,7 +2129,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex archive list | summary | restore | delete  Archived lanes, chats, and shells (delete needs --confirm)
     $ daex providers accounts list | add | remove | default
                                                     Manage this machine's Claude/Codex logins
-    $ daex proxy status | start | stop | login | logout
+    $ daex proxy status | start | stop | logout
                                                     Manage local subscription sign-ins
     $ daex secrets list | set | copy | request | delete | exec  This project's secrets, in Passwords & Secrets
     $ daex passwords list | status                    Saved logins agents can use (never a value)
@@ -4164,8 +4164,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   --step "<model>[:effort][@account|@auto]"   One step, repeat in order (at most 6).
         <model>   a model id from \`daex chat models --text\`
         :effort   optional reasoning effort (low, medium, high, xhigh, max ...)
-        @account  Claude and Codex only: an account email or id, or @auto for
-                  the account with the most room left. No @: the default account.
+        @account  A Claude or Codex account email or id. Omit for the default.
+        @auto     Claude only. Pick the account with the most room left.
   --end wait|stop          With no step left: wait for the reset and continue
                            (default), or stop and wait for the person.
   --return-when-reset      Go back to the model the chain left once its limit
@@ -5963,7 +5963,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   proxy: `${ADE_BANNER}
   ${BRAND.NAME} subscription proxy
 
-  The local proxy runs your Codex, Grok, Kimi, Devin and Muse sign-ins
+  The local proxy runs your Grok, Kimi, Devin and Muse sign-ins
   in other harnesses. It needs no sign-in of its own: ${BRAND.NAME} lends it each login
   you already have (access token only) and renews it through that provider's
   own CLI. The status view never prints proxy credentials.
@@ -5971,7 +5971,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex proxy status --text                   Show installation, runtime, and the logins it holds
     $ daex proxy start --text                    Install and start the proxy
     $ daex proxy stop --text                     Stop it
-    $ daex proxy login --provider codex --text   Optional: a separate Codex login only the proxy holds
     $ daex proxy logout <login-id> --text        Remove a separate proxy login (not a lent one)
 `,
   secrets: `${ADE_BANNER}
@@ -7968,7 +7967,6 @@ const REQUIRED_VALUE_HINTS: Readonly<Record<string, string>> = {
   workSessionId: "a chat, CLI or shell session id (`daex chat list --text` lists chats and CLI sessions; `daex terminal list --text` lists shells)",
   launchProvider: `a provider (--provider ${CHAT_PROVIDER_IDS.join(" | ")}), or shell for a plain terminal`,
   signInProvider: "the provider to sign in, as the first word (daex providers sign-in codex --remote)",
-  proxyProvider: "--provider codex",
   chatSessionId: "a chat id (`daex chat list --text` lists them)",
   prId: "a PR number or id (`daex prs list --text` lists them)",
   prUrlOrNumber: "a PR URL or number (`daex prs list --text` lists them)",
@@ -27612,16 +27610,7 @@ function buildProxyPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "login" || sub === "sign-in") {
-    const provider = requireValue(readValue(args, ["--provider"]), "proxyProvider").trim().toLowerCase();
-    if (provider !== "codex") {
-      throw new CliUsageError("proxy login --provider must be codex.");
-    }
-    return {
-      ...base,
-      label: "proxy login",
-      minTimeoutMs: 5 * 60_000,
-      steps: [actionStep("result", "proxy", "signIn", { provider })],
-    };
+    throw new CliUsageError("Direct proxy sign-in is retired. Sign in with the provider on this computer.");
   }
   if (sub === "logout" || sub === "sign-out") {
     const loginId = requireValue(
@@ -27634,7 +27623,7 @@ function buildProxyPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "proxy", "signOut", { loginId })],
     };
   }
-  throw new CliUsageError("proxy supports status, start, stop, login, or logout.");
+  throw new CliUsageError("proxy supports status, start, stop, or logout.");
 }
 
 /**
@@ -49096,7 +49085,7 @@ function formatProviderAccounts(value: unknown): string {
   if (settingsRecord && typeof settingsRecord.smartBalance === "boolean") {
     return renderKeyValues(`${BRAND.NAME} provider account settings`, [
       ["smart balance", settingsRecord.smartBalance ? "on" : "off"],
-      ["auto-start (Windows)", settingsRecord.autoStartWindows === true ? "on" : "off"],
+      ["auto-start windows", "off"],
     ]);
   }
   // rename / setDefault / setAccent → { instance }
