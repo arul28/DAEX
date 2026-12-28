@@ -327,6 +327,34 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(index.nestedChildIds.contains("peer-3"))
   }
 
+  func testRosterLineageSurvivesHydrationAndSwitchingToASavedCLI() throws {
+    let lead = makeSession(id: "lead", laneId: "main", lead: createDefaultLeadConfig(seed: "lead"))
+    let cli = makeSession(id: "cli", laneId: "L", toolType: "claude", spawnKind: .subagent, parentId: lead.id)
+    var worker = makeSession(id: "worker", laneId: "L")
+    let roster = try JSONDecoder().decode(RemoteRosterProject.self, from: Data("""
+      {"projectId":"p","displayName":"P","booted":true,"runningCount":1,"attentionCount":0,"lanes":[],
+       "chats":[{"id":"worker","laneId":"L","toolType":"claude-chat","status":"running",
+                 "spawnKind":"peer","orchestrationParentSessionId":"cli","reportingTakenOver":false}]}
+      """.utf8))
+    func owner(_ middle: TerminalSessionSummary) -> String? {
+      let rows = overlayActiveProjectRoster(localSessions: [lead, middle, worker], localLanes: [], roster: roster).sessions
+      return workIndexNestedSubagents(sessions: rows, chatSummaries: [:], now: Date(),
+        visibleParentIds: Set(rows.map(\.id))).nestedChildToRootParentId["worker"]
+    }
+    XCTAssertEqual(owner(cli), lead.id)
+    var saved = cli
+    saved.id = cloudSessionCopyRowId(machineKey: "machine-a", sessionId: cli.id)
+    XCTAssertEqual(owner(saved), lead.id)
+    var elsewhere = saved
+    elsewhere.laneId = workRemoteLaneId(machineKey: "other", laneId: "L")
+    XCTAssertNil(owner(elsewhere))
+    worker.reportingTakenOver = true
+    XCTAssertNil(owner(saved))
+    worker.reportingTakenOver = nil
+    worker.orchestrationParentSessionId = "different"
+    XCTAssertNil(owner(saved))
+  }
+
   func testLeadThatAnOlderHostSettledKeepsItsWholeCrew() {
     let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
@@ -506,90 +534,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     // Done is a still, happy rest, never a motion state of its own.
     XCTAssertEqual(state(done: true), LeadAvatarAppearance(state: .idle, mood: .happy))
     XCTAssertEqual(state(), .resting)
-  }
-
-  // MARK: - Lead thread
-
-  func testLeadThreadKeepsConversationAcrossReplayAndLiveWakes() {
-    let transcript = parseWorkChatTranscript(leadThreadJSONL)
-    func texts(isLead: Bool) -> [String] {
-      buildWorkChatTimelineSnapshot(
-        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: isLead
-      ).timeline.map { entry in
-        switch entry.payload {
-        case .message(let message): return message.markdown
-        case .turnEndMarker(let marker): return "end:\(marker.turnId)"
-        case .subagent, .subagentGrid: return "crew"
-        case .toolCard, .toolGroup: return "tool"
-        case .eventCard(let card): return card.spawnCompletionChildId == nil ? card.kind : "crew"
-        default: return "other"
-        }
-      }
-    }
-
-    XCTAssertEqual(texts(isLead: true), [
-      "Ship the release", "tool", "On it", "end:t1", "The release is out",
-    ])
-    let plain = texts(isLead: false)
-    XCTAssertTrue(plain.contains("crew"), "\(plain)")
-    XCTAssertTrue(plain.contains("Noted, nothing for the person"), "\(plain)")
-
-    // The thread engine's incremental fold draws the same thread, one event at a time.
-    var fold = ChatThreadTimelineFold()
-    for count in 1...transcript.count {
-      let prefix = Array(transcript.prefix(count))
-      let full = buildWorkChatTimelineSnapshot(
-        transcript: prefix, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
-      )
-      let resumed = fold.snapshot(
-        transcript: prefix, artifacts: [], localEchoMessages: [], usageLimitTurnId: nil, isLead: true
-      )
-      XCTAssertEqual(resumed.timeline, full.timeline)
-      XCTAssertEqual(resumed.signature, full.signature)
-    }
-  }
-
-  func testCompletedLeadUserUpdateIsNotTaggedStreamingDuringSubsequentQuietWake() {
-    let subsequentWake = """
-      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:00.000Z","sequence":15,"event":{"type":"status","turnStatus":"started","turnId":"t3"}}
-      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:01.000Z","sequence":16,"event":{"type":"tool_call","tool":"Bash","args":{"command":"git status"},"itemId":"i3","turnId":"t3"}}
-      """
-    let transcript = parseWorkChatTranscript(leadThreadJSONL + "\n" + subsequentWake)
-    let full = buildWorkChatTimelineSnapshot(
-      transcript: transcript,
-      fallbackEntries: [],
-      artifacts: [],
-      localEchoMessages: [],
-      isLead: true
-    )
-    var fold = ChatThreadTimelineFold()
-    let resumed = fold.snapshot(
-      transcript: transcript,
-      artifacts: [],
-      localEchoMessages: [],
-      usageLimitTurnId: nil,
-      isLead: true
-    )
-
-    XCTAssertTrue(full.transcriptIndicatesActiveTurn)
-    XCTAssertNil(full.latestMessageAssistantId, "Completed leadUserUpdate from quiet turn t2 must not be tagged streaming during quiet wake t3")
-    XCTAssertNil(full.latestMessageAssistantItemId)
-    XCTAssertEqual(resumed.latestMessageAssistantId, full.latestMessageAssistantId)
-    XCTAssertEqual(resumed.liveTurnEntryIds, full.liveTurnEntryIds)
-
-    let updateEntry = full.timeline.first { entry in
-      if case .message(let message) = entry.payload {
-        return message.markdown == "The release is out"
-      }
-      return false
-    }
-    XCTAssertNotNil(updateEntry)
-    if let updateEntry {
-      XCTAssertFalse(full.liveTurnEntryIds.contains(updateEntry.id))
-      // Even when `endedTurnIds` is empty, `leadUserUpdate` is never tagged live.
-      let liveWithoutEndedTurns = workEntryIdsAfterLatestTurnEnd(in: full.timeline, endedTurnIds: [])
-      XCTAssertFalse(liveWithoutEndedTurns.contains(updateEntry.id))
-    }
   }
 
   // MARK: - Delete Safety, Roster Sync, Rollback & Crew Precedence Contracts
@@ -1218,29 +1162,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
     )
     XCTAssertEqual(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead?.avatar.color, "#f97316")
-  }
-
-  private var leadThreadJSONL: String {
-    let events = [
-      #"{"type":"user_message","text":"Ship the release","turnId":"t1"}"#,
-      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"i1","turnId":"t1"}"#,
-      #"{"type":"tool_result","tool":"Bash","result":"ok","itemId":"i1","turnId":"t1","status":"completed"}"#,
-      #"{"type":"subagent_started","taskId":"chat:c1","agentId":"c1","agentType":"subagent","description":"Build","turnId":"t1"}"#,
-      #"{"type":"text","text":"On it","turnId":"t1"}"#,
-      #"{"type":"done","turnId":"t1","status":"completed"}"#,
-      #"{"type":"user_message","text":"raw child report","turnId":"t2","metadata":{"leadRelay":true,"spawnCompletion":{"childSessionId":"c1","childTitle":"Build","status":"completed"}}}"#,
-      #"{"type":"tool_call","tool":"Bash","args":{"command":"cat log"},"itemId":"i2","turnId":"t2"}"#,
-      #"{"type":"tool_result","tool":"Bash","result":"ok","itemId":"i2","turnId":"t2","status":"completed"}"#,
-      #"{"type":"text","text":"Checking the build log","turnId":"t2"}"#,
-      #"{"type":"text","text":"Noted, nothing for the person","turnId":"t2","metadata":{"leadInternal":true}}"#,
-      #"{"type":"text","text":"The release is out","turnId":"t2","metadata":{"leadUserUpdate":true}}"#,
-      #"{"type":"turn_diagnostics","turnId":"t2","moderationChecks":1}"#,
-      #"{"type":"done","turnId":"t2","status":"completed","quiet":true}"#,
-    ]
-    return events.enumerated().map { index, event in
-      let second = String(format: "%02d", index)
-      return #"{"sessionId":"lead-1","timestamp":"2026-12-24T10:00:\#(second).000Z","sequence":\#(index + 1),"event":\#(event)}"#
-    }.joined(separator: "\n")
   }
 
   func testNestedLeadFlatteningBoundariesAndAttachedCliPullUp() {

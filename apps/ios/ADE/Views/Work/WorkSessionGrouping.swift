@@ -2,8 +2,8 @@ import Foundation
 import SwiftUI
 
 /// The display-only projection used while the active project is represented by
-/// a lightweight remote roster. Local rows always take precedence because they
-/// carry the complete, hydrated Work state. Missing roster rows are appended in
+/// a lightweight remote roster. Local rows take precedence but can arrive
+/// before their spawn metadata. Missing roster rows are appended in
 /// their source order so repeated projections remain stable.
 struct WorkActiveProjectRosterProjection: Equatable {
   let sessions: [TerminalSessionSummary]
@@ -14,7 +14,8 @@ func overlayActiveProjectRoster(
   localSessions: [TerminalSessionSummary],
   localLanes: [LaneSummary],
   roster: RemoteRosterProject?,
-  identitySessionIds: Set<String> = []
+  identitySessionIds: Set<String> = [],
+  chatSummaries: [String: AgentChatSessionSummary] = [:]
 ) -> WorkActiveProjectRosterProjection {
   // Include eligible chat rows only (without truncating at 200 so explicitly
   // paged sessions and full rosters stay reachable). Roster terminal stubs
@@ -27,21 +28,24 @@ func overlayActiveProjectRoster(
   var sessionIds = Set<String>()
   var sessions: [TerminalSessionSummary] = []
   sessions.reserveCapacity(localSessions.count + rosterChats.count)
-  // Status only: this runs on the main actor on every roster delta, so keep
-  // it to one small map. It holds shells and CLI sessions too: the replica's
+  // Index once for both turn state and lineage. Include shells and CLI sessions: the replica's
   // `runtime_state` of a terminal row changes only on a full session refresh,
   // so a quiet shell read "Working" on the focused computer for minutes while
   // its brain (and every other computer's view, which reads the roster)
   // already said it was idle.
-  var rosterStatusById: [String: RemoteRosterChatStatus] = [:]
-  for chat in (roster?.chats ?? []) where chat.archived != true && !chat.isIdentityChat && rosterStatusById[chat.id] == nil {
-    rosterStatusById[chat.id] = chat.turnStatus
+  var rosterById: [String: RemoteRosterChat] = [:]
+  for chat in (roster?.chats ?? []) where chat.archived != true && !chat.isIdentityChat && rosterById[chat.id] == nil {
+    rosterById[chat.id] = chat
   }
   for session in localSessions
     where !identitySessionIds.contains(session.id) && sessionIds.insert(session.id).inserted
   {
-    if let status = rosterStatusById[session.id] {
-      sessions.append(status.applyingTurnState(to: session))
+    if let chat = rosterById[session.id] {
+      var row = chat.turnStatus.applyingTurnState(to: session)
+      if row.laneId == chat.laneId {
+        workFillRosterLineage(&row, summary: chatSummaries[row.id], from: chat)
+      }
+      sessions.append(row)
     } else {
       sessions.append(session)
     }
@@ -572,20 +576,14 @@ func buildWorkRootSessionPresentation(
   // Lead tiles.
   let visibleLeadIds = Set(displaySessions.lazy.filter(\.isLead).map(\.id))
   let spawnIndex: WorkSpawnNestingIndex
-  if organization == .byLane {
+  if organization == .byLane && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
     spawnIndex = workIndexNestedSubagents(
       sessions: displaySessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
-      // A filter that leaves out a chat on the way to a Lead leaves the ones
-      // under it in the list.
-      parentage: displaySessions.count == mergedSessions.count ? parentage : WorkSessionParents(
-        sessions: displaySessions,
-        chatSummaries: chatSummaries,
-        archivedSessionIds: archivedSessionIds,
-        focusedMachineKey: focusedMachineKey,
-        sharedChatIds: sharedChatIds
-      ),
+      // A filter can omit a link between a visible Lead and a visible worker.
+      // Search, like desktop, shows each matching chat directly.
+      parentage: parentage,
       now: now,
       visibleParentIds: displaySessionIds
     )

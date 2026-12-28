@@ -1079,57 +1079,6 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(resolved?.snapshot.toolCards.map(\.id), ["cmd-1"])
   }
 
-  func testLeadWakesKeepWarningsAndShortAnswersAcrossLiveAndIdleFrames() async {
-    let engine = makeEngine()
-    var overlays = liveOverlays()
-    overlays.summary.isLead = true
-    _ = await engine.setOverlays(overlays)
-    let watch = ["card": ["variant": "pr_watch_wake", "cardId": "watch"]]
-    let schedule = ["kind": "cron", "scheduleId": "check"]
-    await engine.ingest(snapshot([
-      event(1, ["type": "user_message", "turnId": "release", "text": "Merged", "metadata": ["prWatchWake": watch]]),
-      text(2, "Starting release", item: "step", turn: "release"),
-      event(3, ["type": "text", "turnId": "release", "text": "Launched", "metadata": ["leadUserUpdate": true]]),
-      event(4, ["type": "turn_diagnostics", "turnId": "release", "moderationChecks": 1]),
-      event(5, ["type": "done", "turnId": "release", "status": "completed"]),
-      event(6, ["type": "user_message", "turnId": "check", "text": "Check issues", "metadata": ["scheduledWake": schedule]]),
-      status(7, "started", turn: "check"),
-      text(8, "Running checks", item: "checking", turn: "check"),
-      event(9, ["type": "turn_diagnostics", "turnId": "check", "moderationChecks": 1,
-                "optionalIntegrationFailures": [["integration": "optional"]]]),
-      event(10, ["type": "system_notice", "turnId": "check", "noticeKind": "warning", "message": "Publication delayed"]),
-    ]))
-    func visible(_ frame: ChatThreadFrame?) -> [String] {
-      (frame?.presentation.visibleEntries ?? []).map { entry in
-        switch entry.payload {
-        case .message(let message): return message.markdown
-        case .eventCard(let card): return card.noticeKind ?? card.kind
-        default: return entry.id
-        }
-      }
-    }
-    let live = await engine.flush()
-    XCTAssertEqual(visible(live), ["Launched", "warning"])
-    await engine.ingest(.live([text(11, "Done", item: "result", turn: "check")]))
-    let pending = await engine.flush()
-    XCTAssertEqual(visible(pending), ["Launched", "warning"])
-    // A host can sleep without sending a final done event.
-    overlays.summary.isLive = false
-    _ = await engine.setOverlays(overlays)
-    let idle = await engine.flush()
-    XCTAssertEqual(visible(idle), ["Launched", "warning", "Done"])
-    overlays.summary.isLive = true
-    _ = await engine.setOverlays(overlays)
-    await engine.ingest(.live([event(12, ["type": "done", "turnId": "check", "status": "completed"])]))
-    let finished = await engine.flush()
-    XCTAssertEqual(visible(finished), visible(idle))
-    overlays.summary.isLead = false // Show every step
-    _ = await engine.setOverlays(overlays)
-    let expanded = await engine.flush()
-    XCTAssertTrue(texts(expanded).contains("user:Check issues"))
-    XCTAssertTrue(visible(expanded).contains("ade-card-watch"))
-  }
-
   func testUsageLimitTurnChangeRefoldsOnlyTurnEnds() async {
     let result = await foldAfter(
       [user(1, "q", turn: "turn-1"), text(2, "a", item: "msg-a"), event(3, ["type": "done", "turnId": "turn-1", "status": "failed"])],

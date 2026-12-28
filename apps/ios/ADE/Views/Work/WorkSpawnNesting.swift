@@ -157,6 +157,22 @@ private func workIsArchivedSession(_ session: TerminalSessionSummary, archivedSe
   return !archivedAt.isEmpty
 }
 
+/// Replica rows can precede the chat sidecar. Fill missing information only
+/// for the same relationship, never undoing a hand-over or a new parent.
+func workFillRosterLineage(
+  _ row: inout TerminalSessionSummary, summary: AgentChatSessionSummary?, from chat: RemoteRosterChat
+) {
+  guard let parentId = nonEmptyTrimmed(chat.orchestrationParentSessionId), parentId != row.id else { return }
+  let parent = workOrchestrationParentId(row, summary: summary)
+  guard parent == nil || parent == parentId else { return }
+  let kind = workSpawnKind(row, summary: summary)
+  if parent == nil { row.orchestrationParentSessionId = parentId }
+  if kind == nil { row.spawnKind = chat.spawnKind }
+  if (kind ?? chat.spawnKind) == .peer, chat.spawnKind == .peer, row.reportingTakenOver == nil {
+    row.reportingTakenOver = summary?.reportingTakenOver ?? chat.reportingTakenOver
+  }
+}
+
 /// Whose child a session is. The one rule for the Work list, Chat Info and the
 /// marks: a parent is one chat of one project on one computer. An id says that
 /// alone only while no folder was copied with its `.ade`, so where the listed
@@ -164,6 +180,7 @@ private func workIsArchivedSession(_ session: TerminalSessionSummary, archivedSe
 /// no parent and the child keeps a row of its own.
 final class WorkSessionParents {
   private let byId: [String: TerminalSessionSummary]
+  private let copiesBySessionId: [String: [String]]
   private let chatSummaries: [String: AgentChatSessionSummary]
   private let archivedSessionIds: Set<String>
   private let focusedMachineKey: String?
@@ -180,6 +197,13 @@ final class WorkSessionParents {
     sharedChatIds: Set<String> = []
   ) {
     byId = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var copies: [String: [String]] = [:]
+    for rowId in byId.keys {
+      if let saved = cloudSessionCopyRef(rowId: rowId) {
+        copies[saved.sessionId, default: []].append(rowId)
+      }
+    }
+    copiesBySessionId = copies
     self.chatSummaries = chatSummaries
     self.archivedSessionIds = archivedSessionIds
     self.focusedMachineKey = focusedMachineKey
@@ -201,13 +225,28 @@ final class WorkSessionParents {
   /// A plain id is a chat of the row's own copy of the project;
   /// `remote:<device>:<chat>` is one on the computer it names.
   func chat(_ reference: String?, namedBy session: TerminalSessionSummary) -> TerminalSessionSummary? {
-    guard let id = workParentChatRowId(reference), id != session.id, let chat = byId[id] else { return nil }
-    let copy = workSessionCopy(chat, focusedMachineKey: focusedMachineKey)
-    if let foreign = workParseForeignCallerSessionId(reference) {
-      let isNamed = copy.machineKey == HiddenMachineStore.fleetKey(deviceId: foreign.peerDeviceId)
-      return isNamed && !sharedChatIds.contains(id) ? chat : nil
+    guard let id = workParentChatRowId(reference), id != session.id else { return nil }
+    let foreign = workParseForeignCallerSessionId(reference)
+    func matches(_ chat: TerminalSessionSummary) -> Bool {
+      guard chat.id != session.id else { return false }
+      let copy = workSessionCopy(chat, focusedMachineKey: focusedMachineKey)
+      if let foreign {
+        return copy.machineKey == HiddenMachineStore.fleetKey(deviceId: foreign.peerDeviceId)
+          && !sharedChatIds.contains(id) && !sharedChatIds.contains(chat.id)
+      }
+      return copy.mayBe(workSessionCopy(session, focusedMachineKey: focusedMachineKey))
     }
-    return copy.mayBe(workSessionCopy(session, focusedMachineKey: focusedMachineKey)) ? chat : nil
+    if let live = byId[id], matches(live) { return live }
+    // A sleeping CLI has a distinct, read-only row id. Its children keep
+    // naming the live id. Never route a tap to that id or guess across copies.
+    guard let copies = copiesBySessionId[id] else { return nil }
+    var found: TerminalSessionSummary?
+    for rowId in copies {
+      guard let saved = byId[rowId], matches(saved) else { continue }
+      if found != nil { return nil }
+      found = saved
+    }
+    return found
   }
 
   /// The chat that files `session` as its subagent. An ordinary chat files the
@@ -307,7 +346,7 @@ func workIndexNestedSubagents(
          !workIsArchivedSession(session, archivedSessionIds: archivedSessionIds) { return false }
       return !pullsUp(session.id, from: parentId)
     }
-    if let spawnerId = parentage.filingParentId(of: session), holds(spawnerId) {
+    if let spawnerId = parentage.filingParentId(of: session), visibleParentIds.contains(spawnerId), holds(spawnerId) {
       nestUnderImmediate[session.id] = spawnerId
     } else if let leadId = parentage.crewLeadId(of: session), holds(leadId) {
       // Its own spawner does not file it (a peer, another lane, or a quiet

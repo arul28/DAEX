@@ -101,6 +101,17 @@ export const ROSTER_PRIORITY_REST_DELAY_MS = 3_000;
 /** A page request reuses a roster built this recently. */
 export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
 
+/** A chat can point to itself in the shell attachment column. In that
+ * case its spawn or launch link still needs to bring along its ancestors. */
+function rosterParentId(chat: SyncRosterChat | undefined): string | null {
+  if (!chat) return null;
+  for (const link of [chat.chatSessionId, chat.orchestrationParentSessionId, chat.launchedBySessionId]) {
+    const id = link?.trim();
+    if (id && id !== chat.id) return id;
+  }
+  return null;
+}
+
 /**
  * A project as a partial first snapshot (and a paged roster) carries it: every
  * chat a client shows in a column other than Done (running, waiting for input,
@@ -153,17 +164,11 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
     keep.add(chat.id);
   }
   for (const id of [...keep]) {
-    let parentId = byId.get(id)?.chatSessionId
-      ?? byId.get(id)?.orchestrationParentSessionId
-      ?? byId.get(id)?.launchedBySessionId
-      ?? null;
+    let parentId = rosterParentId(byId.get(id));
     // Each step adds a row, so a cycle ends too.
     while (parentId && byId.has(parentId) && !keep.has(parentId)) {
       keep.add(parentId);
-      parentId = byId.get(parentId)?.chatSessionId
-        ?? byId.get(parentId)?.orchestrationParentSessionId
-        ?? byId.get(parentId)?.launchedBySessionId
-        ?? null;
+      parentId = rosterParentId(byId.get(parentId));
     }
   }
   return { ...project, chats: project.chats.filter((chat) => keep.has(chat.id)) };
@@ -237,13 +242,13 @@ export function rosterChatsPage(
   const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
   const parents: SyncRosterChat[] = [];
   for (const chat of page) {
-    let parentId = chat.chatSessionId ?? chat.orchestrationParentSessionId ?? null;
+    let parentId = rosterParentId(chat);
     while (parentId && !headIds.has(parentId) && !pageIds.has(parentId)) {
       const parent = byId.get(parentId);
       if (!parent) break;
       parents.push(parent);
       pageIds.add(parentId);
-      parentId = parent.chatSessionId ?? parent.orchestrationParentSessionId ?? null;
+      parentId = rosterParentId(parent);
     }
   }
   const hasMore = start + limit < rest.length;

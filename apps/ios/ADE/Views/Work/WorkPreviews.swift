@@ -558,6 +558,7 @@ func workPreviewChatSessionView(
   pendingSettingsAfterBackground: [String]? = nil,
   reasoningEffortChange: AgentChatReasoningEffortChange? = nil,
   transcript: [WorkChatEnvelope] = WorkPreviewData.transcript,
+  isLead: Bool = false,
   isSideChat: Bool = false,
   onOpenSideChat: (() -> Void)? = nil,
   provider: String? = nil,
@@ -636,6 +637,7 @@ func workPreviewChatSessionView(
       artifacts: artifacts,
       provider: WorkPreviewData.chatSummary.provider,
       isStreaming: isStreaming,
+      isLead: isLead,
       chatGoal: chatGoal,
       hasOlderHistory: hasOlderHistory
     ),
@@ -829,6 +831,7 @@ func workPreviewThreadModel(
   artifacts: [ComputerUseArtifactSummary],
   provider: String,
   isStreaming: Bool = false,
+  isLead: Bool = false,
   chatGoal: ChatGoal? = nil,
   hasOlderHistory: Bool = false
 ) -> ChatThreadModel {
@@ -839,14 +842,16 @@ func workPreviewThreadModel(
     fallbackEntries: [],
     artifacts: artifacts,
     localEchoMessages: [],
-    usageLimitTurnId: nil
+    usageLimitTurnId: nil,
+    isLead: isLead
   )
   let toolActivity = workTurnToolActivityIndex(from: snapshot.timeline)
   let presentation = makeWorkTimelinePresentation(
-    timeline: workPresentedTimelineEntries(snapshot.timeline, provider: provider, toolActivity: toolActivity),
+    timeline: isLead ? snapshot.timeline : workPresentedTimelineEntries(snapshot.timeline, provider: provider, toolActivity: toolActivity),
     visibleCount: workTimelinePageSize,
     assistantPreviewCache: WorkAssistantPreviewCache(),
     streamingAssistantMessageId: nil,
+    lead: isLead ? WorkLeadConversation(liveAssistantId: isStreaming ? snapshot.latestMessageAssistantId : nil) : nil,
     toolActivity: toolActivity
   )
   let pending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: nil)
@@ -6808,7 +6813,32 @@ struct WorkFreeModelErrorPreviewHarness: View {
 private func workLeadPreview(_ leadId: String, status: String) -> some View {
   let fixture = WorkListPreviewData.leadsFixture()
   let now = Date()
-  var view = workPreviewChatSessionView()
+  // Run the same raw wake, diagnostics and reply through the Lead thread as
+  // a synced chat. The active preview ends mid-check, the resting one quietly.
+  var events = [
+    #"{"type":"user_message","text":"Keep an eye on the release. Let me know when it ships.","turnId":"a"}"#,
+    #"{"type":"text","text":"I’ll watch the build and check for new issues after publication.","turnId":"a"}"#,
+    #"{"type":"done","status":"completed","turnId":"a"}"#,
+    #"{"type":"user_message","text":"PR merged","metadata":{"prWatchWake":{"card":{"variant":"pr_watch_wake","cardId":"watch"}}},"turnId":"b"}"#,
+    #"{"type":"text","text":"The release notes merged after CI passed. I started the stable release at 6:58 p.m., 27 minutes early.","turnId":"b","metadata":{"leadUserUpdate":true}}"#,
+    #"{"type":"turn_diagnostics","moderationChecks":1,"turnId":"b"}"#,
+    #"{"type":"done","status":"completed","turnId":"b"}"#,
+    #"{"type":"user_message","text":"Check for new issues","metadata":{"scheduledWake":{"kind":"cron","scheduleId":"watch"}},"turnId":"c"}"#,
+    #"{"type":"status","turnStatus":"started","turnId":"c"}"#,
+    #"{"type":"text","text":"Checking five projects.","turnId":"c"}"#,
+    #"{"type":"turn_diagnostics","moderationChecks":1,"turnId":"c"}"#,
+  ]
+  if status == "idle" {
+    events.append(#"{"type":"text","text":"The release is live. No new issues came in.","turnId":"c","metadata":{"leadUserUpdate":true}}"#)
+    events.append(#"{"type":"done","status":"completed","quiet":true,"turnId":"c"}"#)
+  }
+  let jsonl = events.enumerated().map { index, event in
+    let time = ISO8601DateFormatter().string(from: now.addingTimeInterval(Double(index - events.count)))
+    return #"{"sessionId":"\#(workPreviewChatSessionId)","timestamp":"\#(time)","sequence":\#(index + 1),"event":\#(event)}"#
+  }.joined(separator: "\n")
+  var view = workPreviewChatSessionView(
+    transcript: parseWorkChatTranscript(jsonl), isLead: true, isStreaming: status == "active", artifacts: []
+  )
   view.leadConfig = fixture.sessions.first { $0.id == leadId }?.lead
   view.resolvedSessionStatus = status
   view.subagentSnapshots = workChatInfoSubagentsWithChildChats(
