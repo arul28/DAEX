@@ -23,6 +23,7 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { createUsageTrackingService, _testing as usageTesting } from "../usage/usageTrackingService";
 
 describe("createAgentChatService", () => {
   describe("compaction flush", () => {
@@ -432,73 +433,63 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
 
-    it("emits a rate-limit notice when the Claude SDK reports usage pressure", async () => {
+    it.each(["base", "secondary"])("updates only the %s Claude account across foreground and idle limits and warns once", async (account) => {
       vi.useFakeTimers();
+      const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+      const instanceId = account === "secondary"
+        ? getMachineProviderInstanceStore().create({ provider: "claude", label: "Work" }).instance.id
+        : undefined;
+      const accountId = `claude:${instanceId ?? "claude"}`;
       const send = vi.fn().mockResolvedValue(undefined);
       const close = vi.fn();
+      const result = { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
       let streamCall = 0;
       const stream = vi.fn(() => (async function* () {
         streamCall += 1;
         if (streamCall === 1) {
-          yield {
-            type: "result",
-            usage: { input_tokens: 1, output_tokens: 1 },
-          };
+          yield result;
           return;
         }
 
+        yield { type: "rate_limit_event" };
+        yield { type: "rate_limit_event", rate_limit_info: { status: "unknown" } };
         yield {
           type: "rate_limit_event",
           session_id: "sdk-session-rate-limit",
-          rate_limit_info: {
-            status: "allowed_warning",
-            utilization: 0.82,
-            resetsAt: 1_770_000_000,
-          },
+          rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.82, resetsAt },
         };
-        yield {
-          type: "result",
-          usage: { input_tokens: 1, output_tokens: 1 },
-        };
-        // The idle reader can receive the same provider warning after the
-        // foreground turn has ended. The producer must keep this at one notice.
+        yield result;
+        // End the foreground drain so the idle reader sees the next window.
+        yield { type: "mystery_unrecognized_frame" };
+        yield { type: "rate_limit_event", rate_limit_info: null };
         yield {
           type: "rate_limit_event",
           session_id: "sdk-session-rate-limit",
-          rate_limit_info: {
-            status: "allowed_warning",
-            utilization: 0.82,
-            resetsAt: 1_770_000_000,
-          },
+          rate_limit_info: { status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.91, resetsAt },
         };
       })());
-      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-        send,
-        stream,
-        close,
-        sessionId: "sdk-session-rate-limit",
-      } as any);
-      vi.mocked(claudeSdkResumeSessionCompat).mockReturnValue({
-        send,
-        stream,
-        close,
-        sessionId: "sdk-session-rate-limit",
-      } as any);
+      const sdkSession = { send, stream, close, sessionId: "sdk-session-rate-limit" };
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(sdkSession as any);
+      vi.mocked(claudeSdkResumeSessionCompat).mockReturnValue(sdkSession as any);
 
       const onEvent = vi.fn();
-      const { service } = createService({ onEvent });
+      const { service, logger } = createService({ onEvent });
+      const pollClaudeUsage = vi.fn();
+      const usage = createUsageTrackingService({ logger, dependencies: { pollClaudeUsage } });
       try {
         const session = await service.createSession({
           laneId: "lane-1",
           provider: "claude",
+          instanceId,
           model: "sonnet",
         });
 
-        await service.runSessionTurn({
+        const turn = await service.runSessionTurn({
           sessionId: session.id,
           text: "show usage pressure",
           timeoutMs: 15_000,
         });
+        expect(turn.status).toBe("completed");
 
         let rateLimitNotices = onEvent.mock.calls
           .map((call) => call[0])
@@ -516,6 +507,11 @@ describe("createAgentChatService", () => {
 
         await vi.advanceTimersByTimeAsync(6 * 60_000);
         expect(close).toHaveBeenCalledTimes(1);
+        expect(usage.getOwnLiveQuota().windows).toMatchObject([
+          { accountId, windowType: "five_hour", percentUsed: 82 },
+          { accountId, windowType: "weekly", percentUsed: 91 },
+        ]);
+        expect(pollClaudeUsage).not.toHaveBeenCalled();
 
         await service.runSessionTurn({
           sessionId: session.id,
@@ -531,6 +527,8 @@ describe("createAgentChatService", () => {
           options?.pathToClaudeCodeExecutable === "/usr/local/bin/claude",
         )).toBe(true);
       } finally {
+        usage.dispose();
+        usageTesting.resetAccountRateLimitsForTest();
         vi.useRealTimers();
       }
     });
