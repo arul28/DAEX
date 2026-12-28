@@ -213,7 +213,7 @@ import {
   resolveCanonicalCommandLineLaunch,
 } from "../../../shared/shell";
 import { claudeProjectSlugForCwd } from "../externalSessions/discoveryUtils";
-import { qwenProjectSlugForCwd, qwenSessionRoot } from "../externalSessions/discoverQwen";
+import { qwenConversationNeverWritten } from "../externalSessions/discoverQwen";
 import { discoverPiSessions } from "../externalSessions/discoverPi";
 import { cursorCliChatIdsCreatedBetween } from "../externalSessions/discoverCursor";
 import { droidProjectSlugForCwd, droidSessionAfterClears } from "../externalSessions/discoverDroid";
@@ -9968,11 +9968,7 @@ export function createPtyService({
         if (own) homes.push(own);
         return homes.every((home) => resolveClaudeSdkTranscriptPath(id, cwd, home) === null);
       }
-      if (provider === "qwen" && cwd) {
-        const roots = new Set([qwenSessionRoot({}), qwenSessionRoot({ env: { ...process.env, ...launchEnv } })]);
-        const slug = qwenProjectSlugForCwd(cwd);
-        return [...roots].every((root) => !fs.existsSync(path.join(root, "projects", slug, "chats", `${id}.jsonl`)));
-      }
+      if (provider === "qwen" && cwd) return qwenConversationNeverWritten(id, cwd, launchEnv);
       if (provider === "grok") return grokSessionDirs(id, launchEnv).length === 0;
       if (provider === "copilot") {
         const homes = [copilotConfigHome()];
