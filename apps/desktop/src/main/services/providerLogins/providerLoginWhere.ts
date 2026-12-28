@@ -31,7 +31,6 @@ import {
 import type { ParsedLogin } from "./providerLoginCarry";
 import { keyringLogin } from "./providerLoginAllow";
 import { antigravityKeychainAccount, decodeKeychainSecret, isKeyringPlatform, readKeychainSecret, type AntigravityKeychainSlot } from "./providerLoginKeychain";
-import { REWRITE_MS } from "./providerLoginCodexAccounts";
 import { notifyProviderLoginsChanged } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, providerLoginKey, shortHash, spareOriginIds, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { OffHereMark, ProviderLoginStateFile } from "./providerLoginState";
@@ -46,6 +45,7 @@ import {
   type VaultRow,
 } from "./providerLoginSyncShared";
 
+const REWRITE_MS = 8_000;
 const KEYRING_ASK_AGAIN_MS = 60 * 60_000;
 
 /** "Use it on", chosen just before a sign-in, is for that sign-in only. */
@@ -64,7 +64,7 @@ function withMachine(where: WhereScope, machineKey: string): WhereScope {
 
 /** The sign-ins of the account, by vault key. */
 export function loginRows(vault: ProviderLoginVault): Map<string, VaultRow> {
-  return new Map(vault.list(ACCOUNT_SCOPE_ALL).filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND).map((row) => [row.key, row]));
+  return new Map(vault.list(ACCOUNT_SCOPE_ALL).filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.key.startsWith("codex/")).map((row) => [row.key, row]));
 }
 
 /** A person turned an account on for this computer while it was off (`setOnComputer` on another one). */
@@ -365,7 +365,6 @@ export function createWhere(s: SyncShared) {
     const here = new Set([
       ...Object.keys(state.pushed),
       ...Object.values(applied.applied).map((entry) => entry.source),
-      ...Object.values(state.codexAccounts ?? {}).filter((mark) => !mark.off).map((mark) => mark.key),
     ]);
     for (const row of rows.values()) {
       if (!row.withheld || !row.readable || pending.has(row.key) || here.has(row.key)) continue;
@@ -384,35 +383,18 @@ export function createWhere(s: SyncShared) {
       for (const asked of turnedOnFor(machine.machineKey)) {
         const row = rows.get(asked.key);
         if (state.turnedOnSeen?.[asked.key] === asked.at || !row || row.deleted || row.withheld) continue;
-        turnOnHere(asked.key, state, applied);
+        turnOnHere(asked.key, applied);
         state.turnedOnSeen = { ...(state.turnedOnSeen ?? {}), [asked.key]: asked.at };
       }
     }
     if (JSON.stringify(state) !== before) saveState(state);
   }
 
-  /** The base Codex login here is an account that stays: one the account still has, for this computer too. */
-  function hasBaseCodexLogin(state: ProviderLoginStateFile): boolean {
-    const vault = deps.vault();
-    if (!vault) return false;
-    const rows = loginRows(vault);
-    return baseCodexKeys(state).some((key) => {
-      const row = rows.get(key);
-      return row !== undefined && !row.deleted && !row.withheld;
-    });
-  }
-
-  /** The next apply brings `key` here: into its place when that is free, else (Codex) as an account of its own. */
-  function turnOnHere(key: string, state: ProviderLoginStateFile, applied: AppliedStateFile): void {
+  function turnOnHere(key: string, applied: AppliedStateFile): void {
     const parsed = parseProviderLoginKey(key);
-    // Chosen for the base place, it would replace the account the chats there use.
-    if (parsed && !(parsed.provider === "codex" && hasBaseCodexLogin(state))) {
-      applied.chosen = { ...(applied.chosen ?? {}), [cloudChoiceKey(parsed.provider, parsed.slot)]: key };
-      s.saveApplied(applied);
-    }
-    if (key.startsWith("codex/")) {
-      state.codexWanted = [...new Set([...(state.codexWanted ?? []), key])];
-    }
+    if (!parsed || parsed.provider === "codex") return;
+    applied.chosen = { ...(applied.chosen ?? {}), [cloudChoiceKey(parsed.provider, parsed.slot)]: key };
+    s.saveApplied(applied);
   }
 
   /** The vault keys of the logins in the providers' own places here now: not the extra Codex homes. */
@@ -434,15 +416,8 @@ export function createWhere(s: SyncShared) {
     ];
   }
 
-  /** An extra home can hold a copy of another computer's base login, so a key's form does not say where it is. */
-  const baseCodexKeys = (state: ProviderLoginStateFile): string[] => placeKeys(state).filter((key) => key.startsWith("codex/"));
-
-  /** The vault keys of the logins on this computer now. */
   function presentKeys(state: ProviderLoginStateFile): Set<string> {
-    return new Set([
-      ...placeKeys(state),
-      ...Object.values(state.codexAccounts ?? {}).filter((mark) => !mark.off).map((mark) => mark.key),
-    ]);
+    return new Set(placeKeys(state).filter((key) => !key.startsWith("codex/")));
   }
 
   function offHereStatus(accountUserId: string | null, vault: ProviderLoginVault | null): ProviderLoginOffHere[] {
@@ -466,7 +441,7 @@ export function createWhere(s: SyncShared) {
   }
 
   return {
-    jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus, baseCodexKeys },
+    jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus },
     /** For the person's actions (`providerLoginWhereActions.ts`). */
     parts: { stuck, presentKeys, accountOf, turnOnHere },
   };

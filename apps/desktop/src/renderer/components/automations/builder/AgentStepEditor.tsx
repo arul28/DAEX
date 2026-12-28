@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
-import { defaultUnattendedModelId as defaultModelId, UNATTENDED_CLAUDE_NOTICE, usesClaudeCode } from "../../../../shared/unattendedModel";
+import { defaultUnattendedModelId as defaultModelId, unattendedSubscriptionNotice } from "../../../../shared/unattendedModel";
 import type { ModelConfig, ThinkingLevel } from "../../../../shared/types";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
@@ -175,7 +175,9 @@ export function AgentStepEditor({
         <PermissionPicker step={step} onChange={onChange} />
       </div>
 
-      {!step.modelConfig?.credentialId && !step.modelConfig?.presetId && usesClaudeCode(modelId) && <p className="text-xs text-muted-fg">{UNATTENDED_CLAUDE_NOTICE}</p>}
+      {!step.modelConfig?.credentialId && !step.modelConfig?.presetId && unattendedSubscriptionNotice(modelId) && (
+        <p className="text-xs text-muted-fg">{unattendedSubscriptionNotice(modelId)}</p>
+      )}
       <AgentLimits step={step} onChange={onChange} />
     </div>
   );

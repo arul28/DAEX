@@ -6028,6 +6028,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
     reason?: string;
     runAt?: string;
     cron?: string;
+    /** Explicit IANA zone for a cron. Without one the destination uses its local clock. */
+    timeZone?: string;
     expiresAt?: string;
     paused?: boolean;
   }>;
@@ -6158,7 +6160,8 @@ export type AgentChatCrossMachineCliMove = {
     /** A saved harness preset (synced with the account; a missing one falls back to the CLI's own sign-in). */
     presetId?: string | null;
   };
-  /** The CLI's account, by its signed-in email (account ids are per machine). */
+  /** The signed-in workspace id, independent of the local instance id. */
+  accountId?: string | null;
   accountEmail?: string | null;
   /** The source row's goal (its first prompt), kept on the destination row. */
   goal?: string | null;
@@ -6188,10 +6191,11 @@ export type AgentChatCrossMachineRoute = {
   credentialId?: string;
   /**
    * A Claude or Codex account. Account ids are per machine ("claude-2" can be
-   * another login elsewhere), so it travels as its signed-in email; null when
-   * the source never read it.
+   * another login elsewhere), so it travels as its signed-in email plus
+   * provider-level workspace/account id (when available) so two workspaces
+   * sharing one email never collide; null when the source never read it.
    */
-  account?: { email: string | null };
+  account?: { email: string | null; accountId?: string | null };
 };
 
 /** What a batch item's capsule says about its batch (`capsule.batchMove`). */

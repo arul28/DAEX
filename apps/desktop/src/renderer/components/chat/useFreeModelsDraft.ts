@@ -3,8 +3,7 @@ import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { isFreeModel, pickFreeDefaultModelId, zenFreeDefaultModelId } from "../../../shared/freeModels";
 import type { AiSettingsStatus, OpenProjectBinding } from "../../../shared/types";
 import type { DraftLaunchSnapshot } from "../../lib/draftLaunchJobs";
-import { cloudAccountNow } from "../../state/cloudAccountStore";
-import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { confirmFreeModelSend } from "./freeModelSendConsent";
 import { reconcileDraftModelControls } from "./draftModelControls";
 import { AI_STATUS_CACHE_UPDATED_EVENT } from "../../lib/aiDiscoveryCache";
 import { subscribeToolInstalled } from "../../lib/toolsCacheEvents";
@@ -188,6 +187,10 @@ export function useFreeModelsDraft(args: {
     });
   }, [composerIsRemote, freshDraft, nothingSignedIn, opencodeInstalled, refreshAvailableModels]);
 
+  // The ref blocks a second press immediately. State reruns both default
+  // effects when a pending account check or sheet releases the draft.
+  const askingAtSendRef = useRef(false);
+  const [askingAtSend, setAskingAtSend] = useState(false);
   /** The draft's opening model, and the free model ADE put in its place. */
   const freeDefaultRef = useRef<{ baseModelId: string | null; settled: boolean; appliedId: string | null }>({
     baseModelId: null,
@@ -200,6 +203,7 @@ export function useFreeModelsDraft(args: {
     freeDefaultRef.current = { baseModelId: null, settled: false, appliedId: null };
   }, [draftKey]);
   useEffect(() => {
+    if (askingAtSend || askingAtSendRef.current) return;
     const state = freeDefaultRef.current;
     // The answer moved while the draft still sits on the model it put there
     // (a DAEX Cloud account's `freeModels` read after its sign-ins and model
@@ -230,7 +234,7 @@ export function useFreeModelsDraft(args: {
     // After the change, which clears the flag as a person's pick would.
     draftKeepsMachineDefaultsRef.current = true;
     // `draftKey`: another draft on the same model decides again.
-  }, [adeModelChangeRef, catalogScopeKey, composerReady, defaultDraft, draftKey, draftKeepsMachineDefaultsRef, draftModelChosenRef, freeDefaultModelId, modelId, nothingSignedIn]);
+  }, [adeModelChangeRef, askingAtSend, catalogScopeKey, composerReady, defaultDraft, draftKey, draftKeepsMachineDefaultsRef, draftModelChosenRef, freeDefaultModelId, modelId, nothingSignedIn]);
 
   // Someone signed in on the machine (or, for a DAEX Cloud draft, on the
   // account) while the draft sat on ADE's free model: put back the model the
@@ -238,6 +242,7 @@ export function useFreeModelsDraft(args: {
   // Claude draft work). A status not read yet (null) is not a sign-in.
   const signedInNow = cloudDraft ? cloudDraft.nothingSignedIn === false : status != null && !status.nothingSignedIn;
   useEffect(() => {
+    if (askingAtSend || askingAtSendRef.current) return;
     const state = freeDefaultRef.current;
     if (!signedInNow || !defaultDraft || !state.appliedId || !state.baseModelId) return;
     if (draftModelChosenRef.current || modelId !== state.appliedId) {
@@ -246,7 +251,7 @@ export function useFreeModelsDraft(args: {
     }
     if (!availableModelIds.includes(state.baseModelId)) return;
     if (adeModelChangeRef.current?.(state.baseModelId)) state.appliedId = null;
-  }, [adeModelChangeRef, availableModelIds, defaultDraft, draftModelChosenRef, modelId, signedInNow]);
+  }, [adeModelChangeRef, askingAtSend, availableModelIds, defaultDraft, draftModelChosenRef, modelId, signedInNow]);
 
   const handleUseFreeModel = useCallback(() => {
     if (freeDefaultModelId) personModelChangeRef.current?.(freeDefaultModelId);
@@ -261,22 +266,21 @@ export function useFreeModelsDraft(args: {
 
   const sendInputsRef = useRef({ cloudModelIds, availableModelIds, catalogScopeKey });
   sendInputsRef.current = { cloudModelIds, availableModelIds, catalogScopeKey };
-  const askingAtSendRef = useRef(false);
   const confirmCloudFreeModelSend = useCallback(async (
     snapshot: DraftLaunchSnapshot,
     options: { stillWanted: () => boolean; onNoFreeModel: () => void },
   ): Promise<DraftLaunchSnapshot | null> => {
     // A second press while the sheet is open: that press sends nothing.
     if (askingAtSendRef.current) return null;
-    const free = cloudAccountNow()?.freeModels;
-    // Only while they can run for this person now; otherwise the send goes on as it is.
-    if (!isAdeFreeModelId(snapshot.modelId) || !free?.available || free.locked || free.consent === "granted") return snapshot;
+    if (!isAdeFreeModelId(snapshot.modelId)) return snapshot;
     askingAtSendRef.current = true;
-    let answer: Awaited<ReturnType<typeof askAdeFreeModelsConsentAnswer>>;
+    setAskingAtSend(true);
+    let answer;
     try {
-      answer = await askAdeFreeModelsConsentAnswer();
+      answer = await confirmFreeModelSend(options.stillWanted);
     } finally {
       askingAtSendRef.current = false;
+      setAskingAtSend(false);
     }
     if (!answer || !options.stillWanted()) return null;
     if (answer === "granted") return snapshot;

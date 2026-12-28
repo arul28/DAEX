@@ -206,9 +206,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex proxy stop --text",
     },
     signIn: {
-      description: "Sign in one Codex subscription for use in other harnesses (Custom providers, --via); DAEX opens the provider's sign-in page and waits for completion.",
-      input: "object { provider: \"codex\" }",
-      example: "daex actions run proxy.signIn --input-json '{\"provider\":\"codex\"}'",
+      description: "Retired: direct proxy sign-in is no longer supported for Claude or Codex. Sign in natively on each computer instead.",
+      input: "object { provider: string }",
+      example: "daex providers accounts list --text",
     },
     signOut: {
       description: "Remove one subscription sign-in from this machine.",
@@ -2337,14 +2337,14 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     setSettings: {
       description:
-        "Patch the per-provider account settings. Omitted fields keep their current value. compaction, "
-        + "mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage belong to one account and need instanceId; "
-        + "null clears them. mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage are Claude only.",
+        "Patch the per-provider account settings. Omitted fields keep their current value. smartBalance is Claude only "
+        + "(always false for Codex). compaction, mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage belong to one "
+        + "account and need instanceId; null clears them. mainPromptCacheTtl, subagentPromptCacheTtl and onExtraUsage are Claude only.",
       input: "object { provider: \"claude\" | \"codex\", instanceId?: string, settings: { smartBalance?: boolean, "
         + "autoStartWindows?: boolean, compaction?: object | null, mainPromptCacheTtl?: \"5m\" | \"1h\" | null, "
         + "subagentPromptCacheTtl?: \"1h\" | null, "
         + "onExtraUsage?: \"stop\" | null } }",
-      example: "daex actions run provider_instances.setSettings --input-json '{\"provider\":\"codex\",\"settings\":{\"smartBalance\":true}}' --text",
+      example: "daex actions run provider_instances.setSettings --input-json '{\"provider\":\"claude\",\"settings\":{\"smartBalance\":true}}' --text",
     },
     loginCommand: {
       description:

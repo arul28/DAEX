@@ -1478,6 +1478,7 @@ struct WorkStructuredQuestionCard: View {
   @State private var signInHost: ProviderAccountsHost?
   @State private var showClaudeLogin = false
   @State private var connectingClaude = false
+  @State private var claudeConnectionFailed = false
   @State private var verifiedClaudeLaunch: String?
   @State private var showingAlwaysAllowed = false
 
@@ -1593,15 +1594,21 @@ struct WorkStructuredQuestionCard: View {
         } else {
           ClaudeSignInCard(machineName: metadata["machineName"] ?? Brand.cloudName) {
             Button(connectingClaude ? "Connecting…" : "Sign in to Claude") {
+              claudeConnectionFailed = false
               connectingClaude = true
               Task {
                 signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId)
                 connectingClaude = false
+                claudeConnectionFailed = signInHost == nil
                 showClaudeLogin = signInHost != nil
               }
             }
             .buttonStyle(ADEKitButtonStyle(prominent: true))
             .disabled(connectingClaude)
+            if claudeConnectionFailed {
+              Text("Couldn’t connect. Try again.")
+                .font(.footnote).foregroundStyle(ADEColor.danger)
+            }
           }
           .sheet(isPresented: $showClaudeLogin) {
             if let signInHost {

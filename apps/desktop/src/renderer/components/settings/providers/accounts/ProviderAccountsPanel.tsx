@@ -348,11 +348,12 @@ export function ProviderAccountsPanel({
     async (instance: ProviderInstance) => {
       const api = pinnedProviderInstances(pinRef.current);
       if (!api) return;
-      if (!settings.smartBalance && instance.isDefault) return;
-      if (settings.smartBalance && !(await saveSettings({ smartBalance: false }))) return;
+      const smartBalanceActive = provider !== "codex" && settings.smartBalance;
+      if (!smartBalanceActive && instance.isDefault) return;
+      if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
       if (!instance.isDefault) await run(() => api.setDefault({ id: instance.id }));
     },
-    [run, saveSettings, settings.smartBalance],
+    [provider, run, saveSettings, settings.smartBalance],
   );
 
   /**
@@ -613,7 +614,7 @@ export function ProviderAccountsPanel({
                 pin={pin}
                 state={state}
                 badge={badge}
-                selectable={usable && !(!settings.smartBalance && instance.isDefault)}
+                selectable={usable && !(!(provider !== "codex" && settings.smartBalance) && instance.isDefault)}
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}

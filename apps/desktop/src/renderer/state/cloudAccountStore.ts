@@ -35,6 +35,10 @@ const CHECK_MS = 60_000;
 let account: CloudAccountState | null = null;
 /** When a list read last answered, from either writer: the timer reads only once this is 5 minutes old. */
 let lastAccountAt = 0;
+// Failed list reads keep the old account on screen but cannot renew a grant.
+let freeModelsReadAt = 0;
+let viewerGeneration = 0;
+
 let generation = 0;
 let reading = false;
 let readAgain = false;
@@ -59,18 +63,16 @@ function setReadFailed(next: boolean): void {
 
 function publish(next: CloudAccountState | null): void {
   if (next === account) return;
+  if (account?.freeModels?.consent !== next?.freeModels?.consent) viewerGeneration += 1;
   account = next;
   for (const listener of listeners) listener();
   publishRoutedParents(next);
 }
 
 registerAccountOwnedCache("cloud: account store", () => {
-  generation += 1;
   lastAccountAt = 0;
   reading = false;
-  readAgain = false;
-  readFailed = false;
-  publish(null);
+  forget();
 });
 
 /**
@@ -108,7 +110,10 @@ function take(result: CloudMachinesResult | null | undefined): void {
     return;
   }
   if (result.state === "not_connected" || result.state === "access_refused") publish(null);
-  else if (result.state === "ok" && hasCloudAccountHours(result.account)) publish(result.account);
+  else if (result.state === "ok" && hasCloudAccountHours(result.account)) {
+    freeModelsReadAt = Date.now();
+    publish(result.account);
+  }
   setReadFailed(account == null);
 }
 
@@ -157,8 +162,19 @@ export async function refreshCloudAccountNow(): Promise<CloudAccountState | null
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines) return null;
   const current = generation;
-  const result = await listMachines();
+  let viewer = viewerGeneration;
+  let result = await listMachines();
   if (current !== generation) return null;
+  // A save can win before this account has ever loaded. Fetch once more
+  // under the saved choice instead of treating the cold cache as a denial.
+  if (!account && viewer !== viewerGeneration && result?.state === "ok") {
+    viewer = viewerGeneration;
+    result = await listMachines();
+  }
+  if (current !== generation) return null;
+  // A consent save or a newer account read won the race. Never publish or
+  // return the stale grant to a pending send.
+  if (viewer !== viewerGeneration && result?.state === "ok") return account;
   take(result);
   refreshCloudAccount();
   return result?.state === "ok" && hasCloudAccountHours(result.account) ? result.account : null;
@@ -217,6 +233,22 @@ export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, co
   if (next.smallNeedsCards || next.smallOutsideUS) refreshCloudAccount();
 }
 
+/** A no removes the account's viewer records, even after a later yes. */
+export function freeModelViewerGeneration(): number {
+  return viewerGeneration;
+}
+
+/** A rejected viewer report can be the first sign the grant expired elsewhere. */
+export function invalidateFreeModelsRead(): void {
+  freeModelsReadAt = 0;
+}
+
+/** Send can run before the first account read, or after the window slept. */
+export async function freeModelsForSend(): Promise<CloudFreeModelsState | null> {
+  if (account?.freeModels && freeModelsReadAt > 0 && Date.now() - freeModelsReadAt < REFRESH_MS) return account.freeModels;
+  return (await refreshCloudAccountNow())?.freeModels ?? null;
+}
+
 /**
  * Saves the account's answer to the ADE Free Models sheet on the server, then
  * every surface here sees it. Throws when it couldn't save. Account level: the
@@ -224,7 +256,9 @@ export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, co
  * version of the sheet's text shown with this answer
  * (`ADE_FREE_MODELS_SHEET_TERMS_VERSION`); left out when no sheet was shown.
  */
-export async function setCloudFreeModelsConsent(consent: CloudSponsoredConsent, termsVersion?: number): Promise<CloudFreeModelsState> {
+export async function setCloudFreeModelsConsent(consent: CloudSponsoredConsent, termsVersion?: number, since = generation): Promise<CloudFreeModelsState> {
+  const accountChanged = () => new AdeExpectedError("The account changed. Reopen the chat and try again.", "user");
+  if (since !== generation) throw accountChanged();
   const set = window.ade?.cloud?.setFreeModelsConsent;
   if (!set) throw new Error(`${BRAND.NAME} can't save that here.`);
   const current = generation;
@@ -236,12 +270,16 @@ export async function setCloudFreeModelsConsent(consent: CloudSponsoredConsent, 
     throw error;
   }
   if (!next) throw new Error(`${BRAND.NAME} couldn't reach your account. Try again in a moment.`);
-  // Another account signed in meanwhile: this answer was the old account's.
-  if (current === generation) {
-    if (account) publish({ ...account, freeModels: next });
-    // Also drops a read that started before this answer, which would put the old one back.
-    refreshCloudAccount();
-  }
+  if (current !== generation) throw accountChanged();
+  freeModelsReadAt = Date.now();
+  // publish advances the generation on a changed answer. A save before the
+  // account loaded or a reconfirmation also invalidates earlier reports.
+  if (!account || account.freeModels?.consent === next.consent) viewerGeneration += 1;
+  if (account) publish({ ...account, freeModels: next });
+  // Also drops a read that started before this answer, which would put the old one back.
+  refreshCloudAccount();
+  // The server keeps a concurrent opt-out even when this window clicked Agree.
+  if (next.consent !== consent) throw new AdeExpectedError("Your Free Models choice changed. Check it and try again.", "user");
   return next;
 }
 
@@ -283,9 +321,10 @@ function read(): void {
   }
   reading = true;
   const current = generation;
+  const viewer = viewerGeneration;
   void list().then(
     (result) => {
-      if (current === generation) take(result);
+      if (current === generation && (viewer === viewerGeneration || result?.state !== "ok")) take(result);
     },
     () => {
       // A failed call still counts as this period's read: the next try is in 5 minutes.
@@ -331,6 +370,9 @@ function subscribe(listener: () => void): () => void {
 /** Access turned off (sign-out, lost access): drop the account and any read still running. */
 function forget(): void {
   generation += 1;
+  freeModelsReadAt = 0;
+  // Even a cold account may already have posted a viewer report.
+  if (account?.freeModels?.consent === undefined) viewerGeneration += 1;
   readAgain = false;
   readFailed = false;
   publish(null);

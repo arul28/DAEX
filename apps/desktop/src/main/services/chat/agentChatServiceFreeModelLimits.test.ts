@@ -88,6 +88,25 @@ const openChat = async (modelId: string) => {
   };
 };
 
+it("keeps the account's consent refusal recoverable in the transcript without retrying a blocked turn", async () => {
+  const chat = await openChat(FREE_MODEL_ID);
+  try {
+    const message = "Turn on DAEX Free Models in DAEX first.";
+    await chat.hitLimit({
+      type: "provider.permission",
+      status: 403,
+      message: "Forbidden",
+      response: { body: JSON.stringify({ error: { code: "free_models_consent", message } }) },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chat.errors()).toMatchObject([{ detail: "free_models_consent", message }]);
+    expect((await chat.summary()).usageLimitResume ?? null).toBeNull();
+    expect(chat.texts()).toEqual(["Start OpenCode.", "Fix the bug."]);
+  } finally {
+    chat.service.forceDisposeAll();
+  }
+});
+
 describe("a DAEX Free Model's daily limit", () => {
   it.each([
     ["another free model", OTHER_FREE_MODEL_ID],

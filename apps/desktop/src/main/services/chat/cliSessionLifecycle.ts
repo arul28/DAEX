@@ -173,6 +173,42 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** A bulk lane delete and a single delete must reopen the same CLI. */
+export function deletedCliInput(
+  row: Pick<TerminalSessionSummary, "id" | "laneId" | "toolType" | "title" | "goal" | "resumeCommand" | "resumeMetadata"
+    | "transcriptPath" | "startedAt" | "lastActivityAt" | "endedAt" | "orchestrationParentSessionId">,
+  laneName: string | null,
+  cwd: string | null,
+): RecordDeletedCliInput | null {
+  const provider = row.resumeMetadata?.provider ?? providerFromTool(row.toolType);
+  // A local Devin CLI has no provider history to import, but can relaunch fresh.
+  if (provider !== "devin" && !isExternalSessionProvider(provider)) return null;
+  const launch = row.resumeMetadata?.launch;
+  return {
+    id: row.id,
+    laneId: row.laneId,
+    laneName,
+    title: text(row.goal) ?? agentCliRowTitle(row.title, row.toolType),
+    provider,
+    externalId: text(row.resumeMetadata?.targetId),
+    modelId: text(launch?.model),
+    instanceId: text(row.resumeMetadata?.instanceId) ?? text(launch?.instanceId),
+    cwd,
+    createdAt: row.startedAt ?? null,
+    lastActiveAt: row.lastActivityAt ?? row.endedAt ?? null,
+    snapshot: {
+      toolType: row.toolType ?? "shell",
+      title: text(row.title),
+      goal: text(row.goal),
+      resumeCommand: text(row.resumeCommand),
+      resumeMetadata: row.resumeMetadata ?? null,
+      transcriptPath: text(row.transcriptPath),
+    },
+    // A spawned worker belongs to its parent and is not listed separately.
+    hidden: Boolean(row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId),
+  };
+}
+
 export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
   const { sessionService, logger } = deps;
 
@@ -206,31 +242,26 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     deps.ptyService.dispose({ ptyId, sessionId: row.id });
   };
 
-  /**
-   * The conversation id a stopped CLI left behind. Some CLIs (Codex, Droid,
-   * OpenCode) only name it in their output, which ADE reads as the process
-   * ends; this waits a moment for that read instead of losing the resume.
-   */
-  const settleResumeTarget = async (sessionId: string): Promise<TerminalSessionSummary | null> => {
+  // Codex, Droid and OpenCode may first name their conversation on exit.
+  // A whole lane shares one deadline and one batch of provider lookups.
+  const settleCliResumeTargets = async (sessionIds: string[]): Promise<void> => {
     const pty = deps.ptyService;
-    if (pty?.waitForResumeTargetBackfill || pty?.ensureResumeTargets) {
-      await withTimeout((async () => {
-        await pty.waitForResumeTargetBackfill?.(sessionId);
-        const row = sessionService.get(sessionId);
-        if (row && !row.resumeMetadata?.targetId) await pty.ensureResumeTargets?.([sessionId]);
-      })(), RESUME_TARGET_WAIT_MS);
-    }
-    return sessionService.get(sessionId);
+    if (!sessionIds.length || !pty) return;
+    await withTimeout((async () => {
+      await Promise.allSettled(sessionIds.map((id) => pty.waitForResumeTargetBackfill?.(id)));
+      if (!pty.ensureResumeTargets) return;
+      const missing = sessionIds.filter((id) => {
+        const row = sessionService.get(id);
+        return row && !row.resumeMetadata?.targetId;
+      });
+      if (missing.length) await pty.ensureResumeTargets(missing);
+    })(), RESUME_TARGET_WAIT_MS);
   };
 
-  const snapshotOf = (row: TerminalSessionSummary): DeletedCliSnapshot => ({
-    toolType: row.toolType ?? "shell",
-    title: text(row.title),
-    goal: text(row.goal),
-    resumeCommand: text(row.resumeCommand),
-    resumeMetadata: row.resumeMetadata ?? null,
-    transcriptPath: text(row.transcriptPath),
-  });
+  const settleResumeTarget = async (sessionId: string): Promise<TerminalSessionSummary | null> => {
+    await settleCliResumeTargets([sessionId]);
+    return sessionService.get(sessionId);
+  };
 
   /**
    * Deletes a tracked agent CLI: stops it, notes it in Recently deleted (when
@@ -248,30 +279,9 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     if (stillLive || peerOwned(settled)) {
       throw new Error("Running terminal sessions must be closed before they can be deleted.");
     }
-    const provider = settled.resumeMetadata?.provider ?? providerFromTool(settled.toolType ?? null);
-    let recoverable = false;
-    if (provider && isExternalSessionProvider(provider)) {
-      const lane = deps.getLane(settled.laneId);
-      const launch = settled.resumeMetadata?.launch ?? null;
-      const targetId = settled.resumeMetadata?.provider === provider ? text(settled.resumeMetadata?.targetId) : null;
-      recoverable = deps.rememberCli({
-        id: settled.id,
-        laneId: settled.laneId,
-        laneName: lane?.name ?? settled.laneName ?? null,
-        title: text(settled.goal) ?? agentCliRowTitle(settled.title, settled.toolType),
-        provider,
-        externalId: targetId,
-        modelId: text(launch?.model),
-        instanceId: text(settled.resumeMetadata?.instanceId) ?? text(launch?.instanceId),
-        cwd: lane?.worktreePath ?? null,
-        createdAt: settled.startedAt ?? null,
-        lastActiveAt: settled.lastActivityAt ?? settled.endedAt ?? null,
-        snapshot: snapshotOf(settled),
-        // Spawned by a chat as its worker: that chat owns it, so it is not listed.
-        hidden: !options.remember
-          || Boolean(settled.orchestrationParentSessionId ?? settled.resumeMetadata?.orchestrationParentSessionId),
-      });
-    }
+    const lane = deps.getLane(settled.laneId);
+    const input = deletedCliInput(settled, lane?.name ?? settled.laneName ?? null, lane?.worktreePath ?? null);
+    const recoverable = input ? deps.rememberCli({ ...input, hidden: !options.remember || input.hidden }) : false;
     sessionService.deleteSession(settled.id);
     return { recoverable };
   };
@@ -661,7 +671,7 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     return { mode: "fresh", notice: null };
   };
 
-  return { deleteCli, archiveCli, stopArchivedAfterTurn, unarchiveCli, reopenCli, readTerminalTail, withResumeTarget, handoffContext, stopForMove, launchMovedCli };
+  return { deleteCli, settleCliResumeTargets, archiveCli, stopArchivedAfterTurn, unarchiveCli, reopenCli, readTerminalTail, withResumeTarget, handoffContext, stopForMove, launchMovedCli };
 }
 
 export type CliSessionLifecycle = ReturnType<typeof createCliSessionLifecycle>;

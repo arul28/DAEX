@@ -206,7 +206,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     const read = signIns.reads.get(computer.id) ?? { state: "loading" as const };
     if (read.state === "loading") return row(held, "Checking…", true);
     if (read.state === "ok") {
-      if (provider !== "claude" && !read.status.offHere) return row(held, `Update ${BRAND.NAME} there to change this`, true);
+      if (provider !== "claude" && provider !== "codex" && !read.status.offHere) return row(held, `Update ${BRAND.NAME} there to change this`, true);
       const off = read.status.offHere?.find((entry) => (provider === "copilot" ? entry.provider === provider : account.keys.includes(entry.key) && !entry.removed));
       if (off) return row(false, provider === "copilot" ? `${BRAND.NAME} doesn't use it there` : "Signing out…");
       const brokenHere = !held && read.instances?.some((entry) =>
@@ -227,7 +227,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   };
 
   const rows = computers
-    .filter((computer) => computer.kind !== "cloud" || (provider !== "claude" && provider !== "muse"))
+    .filter((computer) => computer.kind !== "cloud" || (provider !== "claude" && provider !== "codex" && provider !== "muse"))
     .map((computer) => {
       const row = rowOf(computer);
       const move = moving.get(computer.id);
@@ -286,8 +286,8 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     return done;
   };
 
-  /** Claude's login is only on that computer, so signing out there is its own sign-out. */
-  const signOutClaude = async (computer: SignInComputer): Promise<boolean> => {
+  /** Claude and Codex logins are per-computer, so signing out there is its own sign-out. */
+  const signOutPerComputerInstance = async (computer: SignInComputer): Promise<boolean> => {
     const read = signIns.reads.get(computer.id);
     const reach = signIns.reach(computer.id);
     const instance: ProviderInstance | undefined = read?.state === "ok"
@@ -442,8 +442,8 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
       return;
     }
     void (async () => {
-      if (provider === "claude") {
-        await run(computer, on, async () => (await signOutClaude(computer) ? { result: "done", message: "" } : null));
+      if (provider === "claude" || provider === "codex") {
+        await run(computer, on, async () => (await signOutPerComputerInstance(computer) ? { result: "done", message: "" } : null));
         return;
       }
       // Signing out here can first read this Mac's Keychain: warn once, in whichever confirm comes first.
