@@ -10,15 +10,12 @@ import UIKit
 /// (`WorkProviderSignInCard`) draw the same parts over the same controller,
 /// which runs the provider's own sign-in on the machine it was given.
 
-/// "Sign in as you@example.com. Your browser can be on another account. Check
-/// the name on Codex's page before you approve." With no known account: "Check
-/// the account on Codex's page before you approve."
 func providerSignInAccountNote(provider: String, expected: String?) -> String {
   let label = workProviderSignInLabel(provider)
   if let expected, !expected.isEmpty {
-    return "Sign in as \(expected). Your browser can be on another account. Check the name on \(label)'s page before you approve."
+    return "Pick \(expected) when \(label) opens."
   }
-  return "Check the account on \(label)'s page before you approve."
+  return "\(label) opens in your browser so you can pick an account."
 }
 
 /// A sign-in link as a QR code, so another device can open it.
@@ -297,7 +294,12 @@ struct ProviderSignInSheet: View {
       banner
       ScrollView {
         VStack(alignment: .leading, spacing: 18) {
-          ADESettingsNotice(message: providerSignInAccountNote(provider: provider, expected: streamerMode ? nil : expected), tone: .warn)
+          if controller.phase != .done {
+            Text(providerSignInAccountNote(provider: provider, expected: streamerMode ? nil : expected))
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           ProviderSignInStepList(controller: controller, code: $code)
           if controller.phase == .done {
             endState

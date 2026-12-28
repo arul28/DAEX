@@ -494,6 +494,25 @@ final class TerminalSessionController: NSObject, ObservableObject {
 
   // MARK: - Terminal view
 
+  // Private logins never subscribe to the session transport or hydrate history.
+  private var authInput: ((String) -> Void)?
+  private var authResize: ((Int, Int) -> Void)?
+  private var authOutput: ((String) -> Void)?
+
+  func configureAuth(input: @escaping (String) -> Void, resize: @escaping (Int, Int) -> Void,
+                     output: @escaping (String) -> Void) {
+    fontSize = 11
+    authInput = input
+    authResize = resize
+    authOutput = output
+  }
+
+  func feedAuth(_ text: String) {
+    guard let authOutput else { return }
+    makeTerminalView().feed(byteArray: Array(text.utf8)[...])
+    authOutput(text)
+  }
+
   func makeTerminalView() -> ADESwiftTermView {
     if let terminalView {
       return terminalView
@@ -775,6 +794,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func enqueueInput(_ text: String) {
+    if let authInput { authInput(text); return }
     guard !text.isEmpty else { return }
     guard canSendInput else {
       if !hasExited {
@@ -814,7 +834,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func pasteFromClipboard() {
-    guard canSendInput else {
+    guard authInput != nil || canSendInput else {
       blockedInputPulse += 1
       return
     }
@@ -883,6 +903,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   #endif
 
   private func sendResizeIfNeeded(cols: Int, rows: Int) {
+    if let authResize { authResize(cols, rows); return }
     guard cols > 1, rows > 1, connectionServesSession else { return }
     if let lastSentSize, lastSentSize.cols == cols, lastSentSize.rows == rows {
       return
@@ -958,7 +979,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
     case .began:
       pinchBaseFontSize = fontSize
     case .changed:
-      let next = min(max(pinchBaseFontSize * gesture.scale, Self.minFontSize), Self.maxFontSize)
+      let next = min(max(pinchBaseFontSize * gesture.scale, authInput == nil ? Self.minFontSize : 9), authInput == nil ? Self.maxFontSize : 16)
       if abs(next - fontSize) >= 0.5 {
         fontSize = next
         // Font change recomputes cell metrics + cols/rows inside SwiftTerm,
@@ -1012,7 +1033,7 @@ extension TerminalSessionController: TerminalViewDelegate {
     let text = String(bytes: content, encoding: .utf8) ?? String(decoding: content, as: UTF8.self)
     MainActor.assumeIsolated {
       // Replayed history never copies again, and an oversized copy is dropped.
-      guard !feedingHistory, !content.isEmpty, content.count <= Self.maxClipboardCopyBytes else { return }
+      guard authInput == nil, !feedingHistory, !content.isEmpty, content.count <= Self.maxClipboardCopyBytes else { return }
       UIPasteboard.general.string = text
     }
   }

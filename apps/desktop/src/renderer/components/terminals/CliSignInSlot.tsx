@@ -47,8 +47,8 @@ export function CliSignInSlot({
   const binding = runtimePin ?? boundBinding ?? null;
   const machineName = useMachineLabelForBinding(binding);
   const runsHere = !isWebClientMode() && machineIdForBinding(binding) === THIS_MACHINE_ID;
-  const pinRef = useRef(runtimePin);
-  pinRef.current = runtimePin;
+  const pinRef = useRef(binding);
+  pinRef.current = binding;
   const sessionId = session.id;
   // Per wait: a new wait (another reason, a new launch) starts from its own state.
   const [openedKey, setOpenedKey] = useState<string | null>(null);
@@ -108,7 +108,7 @@ export function CliSignInSlot({
           <ProviderSignInCardHolder key={key} openedFromStrip={openedKey === key} onReturnFocus={() => undefined}>
             <ChatSignInCard
               need={{ provider: need.provider, reason: need.reason === "no-login" ? "no-login" : "failed-turn" }}
-              pin={runtimePin}
+              pin={binding}
               runsHere={runsHere}
               machineName={machineName}
               instanceId={instanceId}

@@ -10,6 +10,7 @@ import { BRAND } from "../../../../../shared/brand";
 import { openCodeOAuthUrlReturnsToLocalhost } from "../../../../../shared/opencodeOAuth";
 import { isWebClientMode } from "../../../../lib/webClientMode";
 import type { DialogAction } from "../../../ui/dialog";
+import { useSignInApiKey } from "../keys/SignInApiKey";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { formatSignInFailureReport } from "../providerDiagnosticsReport";
 import {
@@ -57,6 +58,8 @@ export function OpenCodeSheet({
 }) {
   const brand = useMemo(() => openCodeProviderBrand(providerId, providerName), [providerId, providerName]);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const { pin } = useSettingsMachineScope();
+  const key = useSignInApiKey("opencode", "OpenCode", pin, onClose);
   const shownKey = useRef(viewKey);
   useEffect(() => {
     if (shownKey.current === viewKey) return;
@@ -68,6 +71,7 @@ export function OpenCodeSheet({
     (root.querySelector<HTMLElement>("[data-sheet-focus]") ?? panel).focus({ preventScroll: true });
     root.querySelector(".ade-sis-body")?.scrollTo({ top: 0 });
   }, [viewKey]);
+  if (key.sheet) return key.sheet;
   return (
     <SignInSheetDialog
       providerId={providerId}
@@ -80,7 +84,7 @@ export function OpenCodeSheet({
       closeLabel="Close"
       onClose={onClose}
       footerStatus={status}
-      actions={actions}
+      actions={turn ? actions : [...key.actions, ...actions]}
       rootRef={rootRef}
     >
       {children}

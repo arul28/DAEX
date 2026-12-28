@@ -3695,10 +3695,17 @@ struct WorkChatSessionView: View, Equatable {
     ctoLive != nil && scoutTextedAt != nil && !isStreamingTurn && cloudHeld?.isWorking != true
   }
 
+  private var waitingForClaudeSignIn: Bool {
+    pendingInputs.contains { input in
+      if case .question(let model) = input { return model.claudeCloudSignIn != nil }
+      return false
+    }
+  }
+
   /// The working line's own row. A Lead's turn shows above the composer; its
   /// row stays only for a held message, which has no turn yet.
   private var showsStreamingStatusRow: Bool {
-    leadConfig == nil ? showsStreamingStatus : cloudHeldStartingOnly
+    waitingForClaudeSignIn || (leadConfig == nil ? showsStreamingStatus : cloudHeldStartingOnly)
   }
 
   /// A Lead's crew at work right now.
@@ -3733,7 +3740,7 @@ struct WorkChatSessionView: View, Equatable {
   @ViewBuilder
   private var leadWorkingFooter: some View {
     let waiting = leadConfig == nil ? [] : leadWaitingThreads
-    if let leadConfig, !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) {
+    if let leadConfig, !waitingForClaudeSignIn, !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) {
       let working = workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
         step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
@@ -3806,7 +3813,10 @@ struct WorkChatSessionView: View, Equatable {
 
   @ViewBuilder
   var streamingStatusSection: some View {
-    if isStreamingTurn, let ctoLive {
+    if waitingForClaudeSignIn {
+      Text("Waiting for Claude sign-in")
+        .font(.footnote).foregroundStyle(ADEColor.textSecondary)
+    } else if isStreamingTurn, let ctoLive {
       CtoWorkingLine(
         look: ctoLive.look,
         members: turnToolActivity.active?.members ?? [],

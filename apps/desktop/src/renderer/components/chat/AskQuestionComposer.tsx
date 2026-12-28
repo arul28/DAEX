@@ -330,12 +330,12 @@ export function OpenChildSessionCard({ child, reason }: {
 
 export function AskQuestionComposer(props: Parameters<typeof EditableQuestionComposer>[0]) {
   const { request } = props;
-  const launch = request.providerMetadata?.cloudLaunchSignIn as Pick<CloudSignInStepProps, "launchId" | "instanceId" | "signIn"> | undefined;
+  const launch = request.providerMetadata?.cloudLaunchSignIn as Pick<CloudSignInStepProps, "launchId" | "instanceId" | "machineKey" | "signIn"> | undefined;
   if (launch?.launchId && launch.signIn && request.subagent) {
     return (
       <div className="ade-pc flex flex-col gap-2 px-4 py-3">
         <div className="truncate font-semibold" title={request.subagent.name}>{request.subagent.name}</div>
-        <CloudSignInStep cli launchId={launch.launchId} instanceId={launch.instanceId} signIn={launch.signIn} className="text-sm" />
+        <CloudSignInStep cli launchId={launch.launchId} instanceId={launch.instanceId} machineKey={launch.machineKey ?? null} signIn={launch.signIn} className="text-sm" />
       </div>
     );
   }

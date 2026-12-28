@@ -523,6 +523,7 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var isCloudApproval: Bool = false
   /// Native DAEX Cloud approval card metadata, when present.
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
+  var claudeCloudSignIn: [String: String]? = nil
   /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.

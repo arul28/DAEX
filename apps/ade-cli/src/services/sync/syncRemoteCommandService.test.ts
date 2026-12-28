@@ -234,6 +234,11 @@ describe("createSyncRemoteCommandService", () => {
       .rejects.toThrow(/stop reason/);
   });
 
+  it("excludes private sign-in terminal replies from replay and their arguments from remote-use notifications", () => {
+    expect(isLiveSessionCommand("pty.createAuthTerminal")).toBe(true);
+    expect(isLiveSessionCommand("pty.authTerminal")).toBe(true);
+  });
+
   it("keeps every voice call command out of the replay ledger, a scout's included", () => {
     expect(isLiveSessionCommand("chat.getCodexRealtimeState")).toBe(true);
     expect(isLiveSessionCommand("bots.call", { method: "chat.syncGeminiVoiceState" })).toBe(true);

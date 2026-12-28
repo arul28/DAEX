@@ -1384,21 +1384,16 @@ export function createSyncService(args: SyncServiceArgs) {
       } else {
         releaseHostSingletonLease();
       }
-      const currentLocalDevice = deviceRegistryService.ensureLocalDevice();
-      deviceRegistryService.touchLocalDevice({
-        lastSeenAt: nowIso(),
-        lastHost: currentLocalDevice.ipAddresses[0] ?? currentLocalDevice.tailscaleIp ?? currentLocalDevice.lastHost,
-      });
+      deviceRegistryService.ensureLocalDevice();
       return;
     }
     if (hostService) {
       const currentLocalDevice = deviceRegistryService.ensureLocalDevice();
       const activePort = hostService.getPort();
-      deviceRegistryService.touchLocalDevice({
-        lastSeenAt: nowIso(),
-        lastHost: currentLocalDevice.ipAddresses[0] ?? currentLocalDevice.tailscaleIp ?? currentLocalDevice.lastHost,
-        lastPort: activePort,
-      });
+      // The registry already refreshes addresses and the heartbeat. Only port drift needs a write.
+      if (activePort != null && activePort !== currentLocalDevice.lastPort) {
+        deviceRegistryService.touchLocalDevice({ lastPort: activePort });
+      }
       hostService.refreshLanDiscovery?.();
       if (activePort != null && activePort !== DEFAULT_SYNC_HOST_PORT) {
         scheduleCanonicalPortMigrate(CANONICAL_SYNC_PORT_MIGRATE_FIRST_MS);

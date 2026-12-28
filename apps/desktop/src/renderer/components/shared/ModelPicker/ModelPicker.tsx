@@ -198,6 +198,7 @@ export type ModelPickerProps = {
   onServiceTierChange?: (next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
+  cloudChatMode?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether the Custom rail entry is offered at all. It shows in chat and CLI
@@ -310,6 +311,7 @@ export const ModelPicker = memo(function ModelPicker({
   onServiceTierChange,
   copilotContextTier = "default",
   onCopilotContextTierChange,
+  cloudChatMode = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -869,6 +871,7 @@ export const ModelPicker = memo(function ModelPicker({
                 refreshingProvider={accountOnly ? null : refreshingProvider}
                 refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
+                cloudChatMode={cloudChatMode}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
                 harnessLaunchMode={harnessLaunchMode}

@@ -975,6 +975,7 @@ import type { createRuntimeDiagnosticsService } from "../lanes/runtimeDiagnostic
 import type { LaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
 import type { createSessionService } from "../sessions/sessionService";
 import type { SessionDeltaService } from "../sessions/sessionDeltaService";
+import { createAuthTerminal } from "./ptyIpc";
 import type { createPtyService } from "../pty/ptyService";
 import {
   computeAppResourceUsageSnapshot,
@@ -12582,6 +12583,8 @@ export function registerIpc({
     return service;
   };
 
+  handle(IPC.ptyCreateAuthTerminal, (_event, args) => createAuthTerminal(requirePtyService(), args));
+  handle(IPC.ptyAuthTerminal, (_event, args) => requirePtyService().authTerminal(args));
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
     return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
   });
@@ -14218,6 +14221,7 @@ export function registerIpc({
     // Its items in this computer's brain, also with no project here: then the
     // brain opens only those (`accountVault.call`).
     vaultBridge: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
+    gitVaultBridge: accountVaultBridge,
     // ADE Cloud's sign-in setting: the end warning names only keys that are on for ADE Cloud.
     readCloudSignInSetting: async () => {
       const result = await accountSettingsSyncService.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);

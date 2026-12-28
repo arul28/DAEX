@@ -669,7 +669,7 @@
 .ade-pv-cdot[data-on] { background: var(--kit-ok); }
 
 /* ── The computer menus ("Add account ▾", "Details on ▾") ── */
-.ade-pv-cmenu { width: 320px; max-width: calc(100vw - 24px); }
+.ade-pv-cmenu { width: 320px; max-width: calc(100vw - 24px); max-height: min(52vh, 420px); overflow-y: auto; }
 .ade-pv-cmenu-head {
   display: grid;
   gap: 3px;

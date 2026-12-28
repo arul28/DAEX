@@ -1718,7 +1718,7 @@ struct WorkPendingInputStrip: View {
       case .signIn(let launch):
         VStack(alignment: .leading, spacing: 8) {
           Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(ADEColor.textPrimary)
-          CloudSignInStepDetail(signIn: launch.signIn, instanceId: launch.instanceId, launchId: launch.launchId) {
+          CloudSignInStepDetail(signIn: launch.signIn, instanceId: launch.instanceId, launchId: launch.launchId, isCli: true) {
             if let sync = SyncService.shared {
               await AccountCloudLaunchStore.shared.refresh(launch.launchId, using: sync)
             }

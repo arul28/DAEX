@@ -37,7 +37,7 @@ import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClie
 import { parseCodeHostRemote } from "../../../shared/codeHost";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, isCloudMacMachine } from "../../../shared/cloudMac";
 import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
-import { CLOUD_TIER_IDS, cloudAllSizes, cloudOfferedSize, cloudShapeOfSizeId, cloudSizeFields, cloudTier, cloudTierOfMachine, isCloudTierId, type CloudSizeId } from "../../../shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudAllSizes, cloudOfferedSize, cloudRunnerSizeId, cloudShapeOfSizeId, cloudSizeFields, cloudTier, cloudTierOfMachine, isCloudTierId, type CloudSizeId } from "../../../shared/cloudTiers";
 import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, isDevicePickKind } from "../../../shared/devicePicks";
@@ -171,7 +171,7 @@ function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunn
  * when it can: the size is a minimum, by kind, CPU and memory. A runner whose
  * shape isn't known is the server's to refuse.
  */
-function runnerTooSmall(runner: CloudRunnerSummary, wanted: CloudTierId | null): string | null {
+function runnerTooSmall(runner: CloudRunnerSummary, wanted: CloudSizeId | null): string | null {
   // A size's id says its shape, so this needs no account.
   const wants = wanted ? cloudShapeOfSizeId(wanted) : null;
   if (!wants || !runner.shape || cloudShapeHolds(runner.shape, wants)) return null;
@@ -296,7 +296,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     approval: CloudApproval,
     chatSessionId: string,
     os: CloudComputerOs,
-    requestedSize: CloudTierId | null,
+    requestedSize: CloudSizeId | null,
     attempt: RunnerAttempt,
   ): Promise<CloudRunnerSummary & { created: boolean; woke: boolean }> => {
     const checkStart = () => {
@@ -619,18 +619,16 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
           "user",
         );
       }
-      const rawSize = text(args, "size")?.toLowerCase().replace(/[\s-]+/g, "")
-        ?? text(args, "sizeId")?.toLowerCase().replace(/[\s-]+/g, "")
-        ?? null;
-      let requestedSize: CloudTierId | null = null;
+      const rawSize = (text(args, "size") ?? text(args, "sizeId"))?.toLowerCase();
+      let requestedSize: CloudSizeId | null = null;
       if (rawSize && rawSize !== "auto") {
         if (os === "mac") {
           throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} has one size: leave out --size.`, "user");
         }
-        if (!isCloudTierId(rawSize)) {
-          throw new AdeExpectedError(`Pick a size: ${CLOUD_TIER_IDS.join(", ")}.`, "user");
+        requestedSize = cloudRunnerSizeId(rawSize);
+        if (!requestedSize) {
+          throw new AdeExpectedError(`Choose ${CLOUD_TIER_IDS.join(", ")}, or a Linux shape id.`, "user");
         }
-        requestedSize = rawSize;
       }
 
       // Register before the first wait so Stop also reaches a pending permission check.

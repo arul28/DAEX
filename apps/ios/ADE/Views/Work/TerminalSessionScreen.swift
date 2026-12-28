@@ -186,6 +186,7 @@ struct TerminalSessionScreen: View {
                 var next = cliStatus
                 next.signIn = nil
                 liveStatus = next
+                if !messageBarOn { controller.makeTerminalView().becomeFirstResponder() }
               }
               .id([session.id, hold.provider, hold.reason, hold.since])
             } else if controller.hasExited {
@@ -199,7 +200,8 @@ struct TerminalSessionScreen: View {
               .equatable()
               .workComposerHidden(hidePrompt, reserveSpace: true)
             } else if controller.hasKeyboardFocus {
-              keyBarStack
+              TerminalSessionKeyBar(controller: controller, pasteboardHasStrings: pasteboardHasStrings,
+                                    showReconnectingCaption: showReconnectingCaption)
             }
           }
           .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { inputHeight = $0 }
@@ -593,20 +595,35 @@ struct TerminalSessionScreen: View {
     }
   }
 
-  // MARK: - Key bar
+}
 
-  private var keyBarStack: some View {
+/// The same SwiftTerm shortcuts for Work sessions and private sign-in terminals.
+struct TerminalSessionKeyBar: View {
+  @ObservedObject var controller: TerminalSessionController
+  let pasteboardHasStrings: Bool
+  var showReconnectingCaption = false
+  var status: String? = nil
+  var ready = true
+  var pasteTint = ADEColor.accent
+  var restart: (() -> Void)? = nil
+
+  var body: some View {
     VStack(spacing: 6) {
-      if showReconnectingCaption || pasteboardHasStrings {
+      if showReconnectingCaption || pasteboardHasStrings || status != nil {
         HStack {
-          if showReconnectingCaption {
+          if let status {
+            Text(status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+          } else if showReconnectingCaption {
             Text(controller.inputStatusMessage ?? "Reconnecting")
               .font(.caption2.weight(.medium))
               .foregroundStyle(ADEColor.warning)
           }
           Spacer(minLength: 0)
-          if pasteboardHasStrings {
-            pasteChip
+          if let restart {
+            Button("Restart", action: restart).font(.caption.weight(.medium))
+          }
+          if pasteboardHasStrings || restart != nil {
+            pasteChip.disabled(!ready || !pasteboardHasStrings)
           }
         }
         .padding(.horizontal, 12)
@@ -633,10 +650,10 @@ struct TerminalSessionScreen: View {
         Text("Paste")
           .font(.system(size: 12, weight: .semibold))
       }
-      .foregroundStyle(ADEColor.accent)
+      .foregroundStyle(pasteTint)
       .padding(.horizontal, 10)
       .padding(.vertical, 5)
-      .background(ADEColor.accent.opacity(0.12), in: Capsule())
+      .background(pasteTint.opacity(0.12), in: Capsule())
     }
     .buttonStyle(.plain)
   }
@@ -660,8 +677,8 @@ struct TerminalSessionScreen: View {
       dismissKeyboardButton
     }
     .padding(.horizontal, 6)
-    .disabled(controller.hasExited)
-    .opacity(controller.hasExited ? 0.4 : 1)
+    .disabled(controller.hasExited || !ready)
+    .opacity(controller.hasExited || !ready ? 0.4 : 1)
   }
 
   private func keyButton(_ label: String, sends data: String) -> some View {
@@ -995,17 +1012,27 @@ private struct TerminalSignInHold: View {
       } else {
         if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
         HStack {
-          if native {
-            Button("Sign in") { showingSignIn = true }
-              .buttonStyle(ADEKitButtonStyle(prominent: true))
-          } else {
-            Button("Settings") {
-              if let url = URL(string: "daex://settings/agents.providers") { DeepLinkRouter.shared.handle(url) }
+          if provider == "claude" {
+            if problem != nil {
+              Button("Retry resume") { release(signedIn: true) }
+            } else {
+              Button("Sign in to Claude") { showingSignIn = true }
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
+                .disabled(host?.providerAccountsConnected != true)
             }
+          } else {
+            if native {
+              Button("Sign in") { showingSignIn = true }
+                .buttonStyle(ADEKitButtonStyle(prominent: true))
+            } else {
+              Button("Settings") {
+                if let url = URL(string: "daex://settings/agents.providers") { DeepLinkRouter.shared.handle(url) }
+              }
+            }
+            Button("I’ve signed in") { release(signedIn: true) }
+            Spacer(minLength: 0)
+            Button("Open anyway") { release(signedIn: false) }
           }
-          Button("I’ve signed in") { release(signedIn: true) }
-          Spacer(minLength: 0)
-          Button("Open anyway") { release(signedIn: false) }
         }
         .buttonStyle(ADEKitButtonStyle())
         .disabled(releasing)
@@ -1016,11 +1043,17 @@ private struct TerminalSignInHold: View {
     .padding(10)
     .sheet(isPresented: $showingSignIn) {
       if let host {
-        ProviderSignInSheet(
-          provider: provider, machineName: machine, host: host, instanceId: instanceId,
-          expected: nil, readAccount: { nil }, onDone: { release(signedIn: true) }
-        )
-        .presentationDetents([.large])
+        if provider == "claude" {
+          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId) { _ in
+            release(signedIn: true)
+          }
+        } else {
+          ProviderSignInSheet(
+            provider: provider, machineName: machine, host: host, instanceId: instanceId,
+            expected: nil, readAccount: { nil }, onDone: { release(signedIn: true) }
+          )
+          .presentationDetents([.large])
+        }
       }
     }
   }

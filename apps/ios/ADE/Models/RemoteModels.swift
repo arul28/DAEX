@@ -8091,6 +8091,7 @@ struct AgentChatModelInfo: Codable, Equatable, Identifiable {
   var retiringNote: String? = nil
   /// Who supplies a Copilot custom model ("Contoso · Azure OpenAI").
   var copilotCustomSource: String? = nil
+  var credentialId: String? = nil
 }
 
 /// One Copilot Auto profile as the account's Copilot reports it (desktop

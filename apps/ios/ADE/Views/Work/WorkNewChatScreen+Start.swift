@@ -19,6 +19,7 @@ extension WorkNewChatScreen {
     issues: [RemoteJSONValue] = [],
     existingBranch: String? = nil
   ) async -> Bool {
+    guard !cloudClaude || sessionMode == .cli else { return false }
     var pick = cloudPick
     // Before anything starts: the time left, a CLI, or a sign-in only the desktop can make.
     if let refusal = pick.refusal(opener: opener, cloudStore: cloudStore) {

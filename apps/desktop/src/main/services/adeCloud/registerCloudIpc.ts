@@ -135,6 +135,8 @@ export function cloudAccountChanged(): void {
 export function registerCloudIpc(args: {
   /** `list` reads the account's pass store for the end warning (`cloudSignInEndWarning.ts`). */
   vaultBridge: Parameters<typeof cloudVaultFromBridge>[0] & { list?: CloudSignInEndList };
+  /** The projectless machine vault does not expose GitHub sign-ins. */
+  gitVaultBridge: Parameters<typeof cloudVaultFromBridge>[0];
   /** The account setting `providerLogins.cloud`, for the end warning's keys (only keys on for ADE Cloud). */
   readCloudSignInSetting?: CloudSignInSettingRead;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
@@ -275,7 +277,7 @@ export function registerCloudIpc(args: {
   const gitPreflight = (originUrl: string | null, options: { publicWithApp?: boolean } = {}): Promise<CloudGitPreflight> =>
     cloudGitPreflight({
       ...options,
-      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, key) : null),
+      vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.gitVaultBridge, key) : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
         baseUrl: directoryBaseUrl() || null,

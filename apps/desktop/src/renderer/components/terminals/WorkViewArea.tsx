@@ -1385,6 +1385,7 @@ const ParkedDraftLayer = memo(
               onOpenChatSession={onOpenChatSession}
               onLaunchPtySession={onLaunchPtySession}
               onShowChatDraft={showChatDraft}
+              onShowCliDraft={() => onPickStartMode("cli")}
               onImportedSession={onImportedSession}
               onOpenExistingImportedSession={onOpenExistingImportedSession}
               onDraftLaneChange={onDraftLaneChange}

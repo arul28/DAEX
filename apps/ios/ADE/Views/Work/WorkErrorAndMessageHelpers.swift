@@ -3047,6 +3047,7 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
+      claudeCloudSignIn: ((request["providerMetadata"] as? [String: Any])?["claude_cloud_sign_in"] as? [String: Any])?.compactMapValues { $0 as? String },
       applePlanCard: workReadApplePlanCard(request),
       scoutTextingCard: workReadScoutTextingCard(request),
       connectCard: workReadConnectCard(request)

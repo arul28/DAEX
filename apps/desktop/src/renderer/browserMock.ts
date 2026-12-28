@@ -107,7 +107,7 @@ import {
   type ChatThreadCommentCreateArgs,
   type ChatThreadCommentUpdateArgs,
 } from "../shared/threadComments";
-import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMessage } from "../shared/chatLaunch";
+import { buildLaneSetupCard, chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, toQueuedMessage } from "../shared/chatLaunch";
 // The fixture must demo the link the product actually opens, so it reads the
 // same source the host stamps onto every snapshot.
 import { usageProviderAccountUrl } from "../shared/types/usage";
@@ -232,6 +232,7 @@ import { markPrivacyPolicyNoticeSeen } from "./lib/privacyPolicyNotice";
 import { markUnaskedShown } from "./onboarding/unaskedBudget";
 import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid";
 import { createMockMacScreen } from "./browserMockMacScreen";
+import { mockClaudeAuthTerminals, mockClaudeChatId, mockClaudeLaunch, mockClaudeLaunchSnapshot, mockClaudePreview } from "./browserMockClaudeAuth";
 import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
 import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
@@ -1406,7 +1407,7 @@ const adeDbSnapshotByPath = import.meta.glob<any>(
 
 const ADE_DB_SNAPSHOT =
   adeDbSnapshotByPath["./browser-mock-ade-snapshot.generated.json"] ?? null;
-const USE_ADE_DB_SNAPSHOT = Boolean(ADE_DB_SNAPSHOT?.project);
+const USE_ADE_DB_SNAPSHOT = !mockClaudePreview && Boolean(ADE_DB_SNAPSHOT?.project);
 /**
  * The public demo (`scripts/demo/build-demo-snapshot.mjs`) marks its snapshot
  * `demo: true`. The preview then starts like a real, settled install: no
@@ -2346,6 +2347,10 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   }
   if (machineKey === BROWSER_MOCK_REMOTE_WORK_MACHINE_KEY) {
     return { ok: true, address: { kind: "remote", machineKey, targetId: BROWSER_MOCK_REMOTE_WORK_TARGET_ID, name: "MacBook Pro (97)" } };
+  }
+  const lane = mockCloudLaneTargets().find(target => target.pairedMachine.machineKey === machineKey);
+  if (lane) {
+    return { ok: true, address: { kind: "remote", machineKey, targetId: lane.id, name: BRAND.CLOUD_NAME, hostname: lane.hostname } };
   }
   if (machineKey === "mk_studio_mac") {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-remote", name: "Studio Mac" } };
@@ -4068,6 +4073,14 @@ const MOCK_SESSIONS: any[] = (browserMockFlag("mockNoChats") ? [] : [
   .map((session) => (browserMockFlag("mockNeedsYou") && session.id === "mock-session-claude-1"
     ? { ...session, attentionRequestedAt: new Date().toISOString() }
     : session));
+if (mockClaudePreview && !MOCK_SESSIONS.some(session => session.id === mockClaudeChatId)) {
+  const template = BUILTIN_MOCK_SESSIONS[0];
+  MOCK_SESSIONS.unshift({
+    ...template, id: mockClaudeChatId, startedAt: new Date().toISOString(),
+    title: "Claude · Checkout redesign", goal: "Review the checkout flow on mobile.",
+    resumeMetadata: { ...template.resumeMetadata, targetId: mockClaudeChatId },
+  });
+}
 const ADE_DB_CHAT_TRANSCRIPTS: Record<
   string,
   { events?: any[]; path?: string | null }
@@ -6097,7 +6110,7 @@ function setBrowserMockDemoChatRunning(sessionId: string, running: boolean): voi
  * surfaces that list machines can show "ADE Cloud" instead.
  */
 // Read once: the app routes away from the first URL and drops its query.
-const BROWSER_MOCK_CLOUD_LANE_MACHINE = browserMockFlag("mockCloudLaneMachine");
+const BROWSER_MOCK_CLOUD_LANE_MACHINE = mockClaudePreview || browserMockFlag("mockCloudLaneMachine");
 const MOCK_CLOUD_LANE_ORIGIN = "git@github.com:acme-labs/browser-preview.git";
 
 /** The lane and chat the cloud computer of `?mockCloudLaneMachine=1` reports. */
@@ -10326,7 +10339,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           connectedAt: Date.now(),
           // The Studio froze just before this reconnect (from its hello).
           // `?mockHealthyMachines` leaves the freeze out.
-          ...(browserMockFlag("mockHealthyMachines")
+          ...(mockClaudePreview || browserMockFlag("mockHealthyMachines")
             ? {}
             : { hostStall: { durationMs: 12_400, endedAt: Date.now() - 2 * 60_000, loadAverage1m: 21.3, cpuCount: 8 } }),
           // ?mockStorageWait: a project folder there waits on a macOS permission prompt.
@@ -14024,6 +14037,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         setDataSubscriptions: undefined,
       }),
       ...stubEvents<Ade["pty"]>("onData", "onExit"),
+      ...mockClaudeAuthTerminals(),
       getShellSettings: async () => ({ ...MOCK_TERMINAL_SHELL_SETTINGS }),
       setDefaultShell: async (args: { shellId?: string | null } | null | undefined) => {
         MOCK_TERMINAL_SHELL_SETTINGS.defaultShellId = args?.shellId ?? null;
@@ -15299,6 +15313,21 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockConnectCard(w.ade); // `?mockConnect=`: how connecting from the chat card goes
   applyBrowserMockAntigravitySignIn(w.ade); // `?mockAntigravitySignIn=`: the Antigravity sign-in states
   applyBrowserMockTrackers(w.ade); // `?mockTracker=`: states of the Linear and Jira pages
+  if (mockClaudePreview) {
+    const url = new URL(window.location.href);
+    if (mockClaudeLaunch) {
+      const launch = mockClaudeLaunchSnapshot();
+      browserMockChatLaunches.set(launch.launchId, launch);
+      // CLI launches have no synthetic chat row. Show the same lane setup
+      // event a parent chat gets, backed by the live launch in chatLaunch.list.
+      browserMockSentEvents.set(mockClaudeChatId, [{
+        sessionId: mockClaudeChatId, timestamp: launch.startedAt,
+        event: { type: "ade_card", ...buildLaneSetupCard(launch, Date.now()) },
+      }]);
+    }
+    url.searchParams.set("sessionId", mockClaudeChatId);
+    window.history.replaceState(window.history.state, "", url);
+  }
   applyBrowserMockCloud(w.ade, MOCK_SESSIONS); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockUpstream(w.ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect(w.ade); // `?mockGithubConnect=`: Connect GitHub and its repositories

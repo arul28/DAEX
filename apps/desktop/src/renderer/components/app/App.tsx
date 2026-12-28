@@ -121,7 +121,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { withOptionalChunkImport } from "../../lib/staleChunkReload";
 import { captureError } from "../../../shared/sentry/capture";
 import { whenBootPriorityOpen } from "../../webclient/adapter/infra/bootPriority";
-import { preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
+import { createRouteChunkLoader, preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
 import { hydrateFastModeEnabled } from "../../lib/fastModePolicy";
 import { cn } from "../ui/cn";
 import { isInParkedSurface, parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
@@ -154,20 +154,11 @@ function createPreloadableRoute<TProps extends object>(
   loadModule: () => Promise<{ default: React.ComponentType<TProps> }>,
 ) {
   let resolved: React.ComponentType<TProps> | null = null;
-  let loadPromise: Promise<{ default: React.ComponentType<TProps> }> | null = null;
-  const load = (background = false) => {
-    if (!loadPromise) {
-      // Share the reporting promise too, so an open during warmup can't
-      // start recovery before the failed download has been reported.
-      const request = background ? warmRouteChunk(loadModule) : loadModule();
-      loadPromise = request.then((module) => {
-        resolved = module.default;
-        return module;
-      });
-    }
-    return loadPromise;
-  };
-  const LazyComponent = React.lazy(() => load());
+  const { load, preload } = createRouteChunkLoader(() => loadModule().then((module) => {
+    resolved = module.default;
+    return module;
+  }), warmRouteChunk);
+  const LazyComponent = React.lazy(load);
   const Component = (props: TProps) => {
     const Resolved = resolved;
     const routeProps = props as object;
@@ -175,7 +166,7 @@ function createPreloadableRoute<TProps extends object>(
       ? React.createElement(Resolved as React.ComponentType<object>, routeProps)
       : React.createElement(LazyComponent as unknown as React.ComponentType<object>, routeProps);
   };
-  return { Component, preload: () => load(true) };
+  return { Component, preload };
 }
 
 // "What's new" (its pages and the bundled release notes) loads after the first

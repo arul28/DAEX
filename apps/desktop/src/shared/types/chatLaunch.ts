@@ -159,6 +159,8 @@ export type ChatLaunchCloudRefusal = {
  * runs on a machine that already exists.
  */
 export type ChatLaunchCloudState = {
+  /** The Claude login finished ahead of setup. */
+  claudeSignedIn?: boolean;
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
   /** The computer's size by its own id when it has no tier (picked, or its setup needed 16 GB); `sizeId` is then the tier nearest to it. */
