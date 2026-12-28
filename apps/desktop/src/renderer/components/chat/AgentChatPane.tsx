@@ -21559,19 +21559,22 @@ function AgentChatPaneContent({
     workSidebar.setTool("side-chat");
     // A side chat behind this chat holds the question and asks whether to
     // continue it or start fresh (the Side chat tool draws the choice).
+    const isOriginalComposer = () => paneMountedRef.current && selectedSessionIdRef.current === mainSessionId
+      && composerDraftStorageKeyRef.current === draftKey;
     let unsent = false;
     void requestSideChat({
       mainSessionId, prompt, runtimePin: pin, reuse: "ask", shownSideSessionId,
-      onUnsent: () => { unsent = true; },
+      onUnsent: () => {
+        // A replaced side chat can return a choice without sending or throwing.
+        unsent = true;
+        if (!isOriginalComposer()) return;
+        const latest = latestComposerDraftSnapshotRef.current;
+        if (latest?.storageKey === draftKey && !attachmentsRef.current.length && !draftHasContent(latest.snapshot)) {
+          updateComposerDraft(draftText);
+        }
+      },
     }).catch((startError: unknown) => {
-      // An opened side chat already offers Send again. Never put its question in both places.
-      if (!unsent || !paneMountedRef.current || selectedSessionIdRef.current !== mainSessionId
-        || composerDraftStorageKeyRef.current !== draftKey) return;
-      if (shownSideSessionId) setError(errorMessage(startError));
-      const latest = latestComposerDraftSnapshotRef.current;
-      if (latest?.storageKey === draftKey && !attachmentsRef.current.length && !draftHasContent(latest.snapshot)) {
-        updateComposerDraft(draftText);
-      }
+      if (unsent && shownSideSessionId && isOriginalComposer()) setError(errorMessage(startError));
     });
     return true;
   }, [isBoundScopePane, selectedSession, selectedSessionId, sessionProvider, updateComposerDraft, workSidebar]);

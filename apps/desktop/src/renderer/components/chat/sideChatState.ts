@@ -36,7 +36,12 @@ const SIDE_CHAT_TRUST_MS = 30_000;
 
 const entries = new Map<string, SideChatEntry>();
 // Only the newest start for a chat can publish its result or return a refused draft.
-const pendingStarts = new Map<string, { holdsQuestion: boolean; target: string | null }>();
+const pendingStarts = new Map<string, {
+  holdsQuestion: boolean;
+  target: string | null;
+  // A pointer change rules out updates to the side chat, but the composer may still need its draft.
+  sideChanged: boolean;
+}>();
 
 /**
  * What this window last heard of each main chat's side chat while it runs:
@@ -121,7 +126,7 @@ export function noteSideChat(mainSessionId: string, sideSessionId: string | null
   const previous = entries.get(mainSessionId);
   // A late answer about a replaced chat must not put its question on the new one.
   const pending = pendingStarts.get(mainSessionId);
-  if (pending?.target && pending.target !== sideSessionId) pendingStarts.delete(mainSessionId);
+  if (pending?.target && pending.target !== sideSessionId) pending.sideChanged = true;
   // Another side chat (or none): what was heard of the last one is moot.
   if (previous?.kind === "open" && previous.sideSessionId !== sideSessionId) liveStatus.delete(mainSessionId);
   if (previous?.kind !== "open" && sideSessionId) liveStatus.delete(mainSessionId);
@@ -145,7 +150,8 @@ export function noteSideChat(mainSessionId: string, sideSessionId: string | null
 
 /** This window ended `endedSessionId` (the id `endSideChat` answered). */
 export function noteSideChatEnded(mainSessionId: string, endedSessionId: string | null): void {
-  pendingStarts.delete(mainSessionId);
+  const pending = pendingStarts.get(mainSessionId);
+  if (pending) pending.sideChanged = true;
   entries.set(mainSessionId, { kind: "ended", sideSessionId: endedSessionId, at: Date.now() });
   liveStatus.delete(mainSessionId);
   choices.delete(mainSessionId);
@@ -217,8 +223,8 @@ export async function requestSideChat(args: {
   const openOnly = reuse === "ask" && !prompt;
   const active = pendingStarts.get(mainSessionId);
   // Showing the panel needs no second call while a start already owns the answer.
-  if (active && openOnly) return;
-  if (active?.holdsQuestion) {
+  if (active && !active.sideChanged && openOnly) return;
+  if (active?.holdsQuestion && !active.sideChanged) {
     // Only the running request can restore the question it took off the card or banner.
     if (reuse === "ask") args.onUnsent?.();
     throw new AdeExpectedError("Wait for the current side chat request to finish.", "user");
@@ -229,6 +235,7 @@ export async function requestSideChat(args: {
   const token = {
     holdsQuestion: reuse !== "ask" || Boolean(prompt && (previousChoice || previousUnsent)),
     target: startsNew ? null : shownSideSessionId,
+    sideChanged: false,
   };
   pendingStarts.set(mainSessionId, token);
   const hadChoice = !openOnly && choices.delete(mainSessionId);
@@ -243,6 +250,11 @@ export async function requestSideChat(args: {
       ...(reuse === "fresh" && shownSideSessionId ? { expectedSideSessionId: shownSideSessionId } : {}),
     }, chatPin));
     if (pendingStarts.get(mainSessionId) !== token) return result;
+    if (token.sideChanged) {
+      // A choice means the host did not send the question. The old card is no longer valid.
+      if (result.needsChoice && reuse === "ask" && prompt) args.onUnsent?.();
+      return result;
+    }
     noteSideChat(mainSessionId, result.session.id);
     noteSideChatStatus(mainSessionId, { turnsBehind: result.turnsBehind });
     if (result.needsChoice) {
@@ -257,6 +269,10 @@ export async function requestSideChat(args: {
     return result;
   } catch (error) {
     if (pendingStarts.get(mainSessionId) !== token) throw error;
+    if (token.sideChanged) {
+      if (reuse === "ask" && prompt) args.onUnsent?.();
+      throw error;
+    }
     const message = plainErrorText(error, `${BRAND.NAME} couldn't open the side chat.`);
     // The side chat opened (its pointer arrived) but the question did not go:
     // keep showing it, and say so, rather than cover it with a failed start.

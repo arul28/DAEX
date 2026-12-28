@@ -135,3 +135,57 @@ it.each(["ended", "replaced"])("does not restore a failed pick after its chat wa
   expect(sideChatChoiceNow(id)).toBeUndefined();
   expect(sideChatUnsentNow(id)).toBeUndefined();
 });
+
+it("returns the draft when the host clears a missing side chat and cannot fork", async () => {
+  const ask = start("missing", "question", "stale");
+  noteSideChat("missing", null);
+  await ask.fail();
+  expect(ask.onUnsent).toHaveBeenCalledTimes(1);
+  expect(resolveSideChatView("missing", "stale")).toEqual({ kind: "none" });
+  expect(sideChatChoiceNow("missing")).toBeUndefined();
+  expect(sideChatUnsentNow("missing")).toBeUndefined();
+});
+
+it.each(["refused", "choice", "delivered"])("returns only unsent questions after replacement (%s)", async (outcome) => {
+  const id = "replacement-" + outcome;
+  const ask = start(id, "question", "stale");
+  noteSideChat(id, "other");
+  if (outcome === "refused") await ask.fail();
+  else await ask.open("other", outcome === "choice");
+  expect(ask.onUnsent).toHaveBeenCalledTimes(outcome === "delivered" ? 0 : 1);
+  expect(resolveSideChatView(id, "stale")).toEqual({ kind: "open", sideSessionId: "other" });
+  expect(sideChatChoiceNow(id)).toBeUndefined();
+  expect(sideChatUnsentNow(id)).toBeUndefined();
+});
+
+it.each(["refused", "choice"])("ignores a superseded ask after the host cleared its pointer (%s)", async (outcome) => {
+  const id = "superseded-" + outcome;
+  const old = start(id, "old", "stale");
+  noteSideChat(id, null);
+  const next = start(id, "new");
+  if (outcome === "refused") {
+    await old.fail();
+    expect(resolveSideChatView(id, null)).toMatchObject({ kind: "starting", prompt: "new" });
+    await next.open("new-side");
+  } else {
+    await next.open("new-side");
+    await old.open("stale", true);
+  }
+  expect(old.onUnsent).not.toHaveBeenCalled();
+  expect(sideChatChoiceNow(id)).toBeUndefined();
+  expect(resolveSideChatView(id, null)).toEqual({ kind: "open", sideSessionId: "new-side" });
+});
+
+it("allows reopening after End while a previous Continue is still pending", async () => {
+  const id = "reopen-after-end";
+  await start(id, "held", "side").open("side", true);
+  const pick = start(id, "held", "side", "continue");
+  noteSideChatEnded(id, "side");
+  const reopen = start(id, "");
+  expect(reopen.dispatch).toHaveBeenCalledTimes(1);
+  await reopen.open("new-side");
+  await pick.fail();
+  expect(pick.onUnsent).not.toHaveBeenCalled();
+  expect(sideChatChoiceNow(id)).toBeUndefined();
+  expect(resolveSideChatView(id, null)).toEqual({ kind: "open", sideSessionId: "new-side" });
+});
