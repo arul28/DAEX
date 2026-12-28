@@ -1,5 +1,6 @@
 /**
- * The spend cap's check before a chat turn starts (ADE-233), for the chat
+ * Before a chat turn starts, enforce unattended sign-in rules even when no
+ * spend cap is set. The spend cap check (ADE-233) runs next for the chat
  * service. A send (or a rerun) on an idle chat asks the cap; a steer into a
  * running turn never does, because a turn already running always finishes.
  *
@@ -14,15 +15,17 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { providerInstanceLaunchEnv } from "../../../shared/cliLaunch";
 import type { AgentChatEvent, AgentChatSendArgs, AgentChatSession, AgentChatUsageAccount } from "../../../shared/types";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { billingOfAccount, type SpendCapBilling } from "../../../shared/spendCap";
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import { providerInstanceHasAccount } from "../../../shared/types/providerInstances";
 import { getModelDescriptorForPermissionMode } from "../../../shared/modelRegistry";
+import { unattendedClaudeTurnRefusal } from "../bots/unattendedClaude";
 import type { SpendCapDecision } from "../usage/budgetCapService";
 
-type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface">;
+type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId">;
 
 /** The chat service's spend cap hook (`budgetCapService.checkSpendCap`). */
 export type ChatSpendCapCheck = (args: {
@@ -35,7 +38,7 @@ export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
   check: ChatSpendCapCheck | null | undefined;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
   /** The chat's harness preset launch plan, or null with none. */
-  resolveLaunchPlan: (managed: M) => { instanceId?: string | null } | null;
+  resolveLaunchPlan: (managed: M) => { instanceId?: string | null; env?: NodeJS.ProcessEnv } | null;
   /** The provider login a Claude or Codex chat runs on. */
   lookupInstance: (provider: "claude" | "codex", instanceId: string | null) => ProviderInstance | null | undefined;
   emitEvent: (managed: M, event: AgentChatEvent) => void;
@@ -54,7 +57,7 @@ function routeOf(session: GateSession): string {
   return [session.provider, session.presetId ?? "", session.credentialId ?? "", session.instanceId ?? "", session.modelId ?? session.model ?? ""].join("\u0000");
 }
 
-export function createChatSpendCapGate<M extends { session: GateSession }>(deps: ChatSpendCapGateDeps<M>) {
+export function createChatSpendCapGate<M extends { session: GateSession; laneWorktreePath?: string }>(deps: ChatSpendCapGateDeps<M>) {
   const env = deps.env ?? process.env;
   const lastBilling = new Map<string, { route: string; billing: SpendCapBilling | "free" }>();
   const shownWarnings = new Set<string>();
@@ -90,6 +93,38 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
     return held && held.route === routeOf(managed.session) ? held.billing : billingFromSetup(managed);
   };
 
+  function refuseTurn(managed: M, sent: RefusedSend | null, message: string, cap?: SpendCapDecision): string {
+    const turnId = randomUUID();
+    if (sent) deps.emitRefusedUserMessage(managed, sent, turnId);
+    deps.logger.info(cap ? "agent_chat.spend_cap_refused_turn" : "agent_chat.unattended_claude_refused", { sessionId: managed.session.id, turnId, capSource: cap?.capSource });
+    const presentation: ChatErrorPresentation = cap ? {
+      title: "Spend cap reached",
+      body: message,
+      nextAction: "Change the spend cap in Settings › Usage, then send again.",
+    } : { title: "Choose another sign-in for unattended work", body: message };
+    deps.emitEvent(managed, {
+      type: "error",
+      message,
+      errorInfo: {
+        category: cap ? "budget" : "auth",
+        provider: managed.session.provider,
+        model: managed.session.model,
+        presentation,
+      },
+      turnId,
+    });
+    deps.emitEvent(managed, { type: "status", turnStatus: "failed", message, turnId });
+    deps.emitEvent(managed, {
+      type: "done",
+      turnId,
+      status: "failed",
+      model: managed.session.model,
+      ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+    });
+    deps.persist(managed);
+    return message;
+  }
+
   return {
     /** A turn settled: how it billed holds for the chat's next turn on the same route. */
     noteSettledTurn(managed: M, account: AgentChatUsageAccount | null | undefined): void {
@@ -108,6 +143,21 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
      * cap blocks (the chat already shows it), else null. Never throws.
      */
     async refuse(managed: M, sent: RefusedSend | null): Promise<string | null> {
+      // This pre-turn check sees the final route, including resumed Scouts
+      // and fallbacks. A wake or rule bound to a normal chat is still that
+      // chat, so scheduledWake and message metadata alone never trigger it.
+      const session = managed.session;
+      if (session.provider === "claude" && (session.identityKey === "cto" || session.surface === "automation"
+        || session.automationRunId || session.automationId)) {
+        const plan = deps.resolveLaunchPlan(managed);
+        const instance = deps.lookupInstance("claude", plan?.instanceId ?? session.instanceId ?? null);
+        const refusal = await unattendedClaudeTurnRefusal(session.provider, {
+          ...env,
+          ...providerInstanceLaunchEnv("claude", instance),
+          ...plan?.env,
+        }, managed.laneWorktreePath);
+        if (refusal) return refuseTurn(managed, sent, refusal);
+      }
       if (!deps.check) return null;
       const billing = billingFor(managed);
       // A local model is free and never capped.
@@ -132,35 +182,7 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
         deps.emitEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message: decision.message });
       }
       if (decision.action !== "block" || !decision.message) return null;
-      const turnId = randomUUID();
-      if (sent) deps.emitRefusedUserMessage(managed, sent, turnId);
-      deps.logger.info("agent_chat.spend_cap_refused_turn", { sessionId: managed.session.id, turnId, capSource: decision.capSource });
-      const presentation: ChatErrorPresentation = {
-        title: "Spend cap reached",
-        body: decision.message,
-        nextAction: "Change the spend cap in Settings › Usage, then send again.",
-      };
-      deps.emitEvent(managed, {
-        type: "error",
-        message: decision.message,
-        errorInfo: {
-          category: "budget",
-          provider: managed.session.provider,
-          model: managed.session.model,
-          presentation,
-        },
-        turnId,
-      });
-      deps.emitEvent(managed, { type: "status", turnStatus: "failed", message: decision.message, turnId });
-      deps.emitEvent(managed, {
-        type: "done",
-        turnId,
-        status: "failed",
-        model: managed.session.model,
-        ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-      });
-      deps.persist(managed);
-      return decision.message;
+      return refuseTurn(managed, sent, decision.message, decision);
     },
   };
 }

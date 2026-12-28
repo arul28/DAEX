@@ -23,9 +23,7 @@ import {
   ADE_CLOUD_REACH_LINE,
   ADE_CLOUD_TILE_ORDER,
   COPILOT_REPO_LINE,
-  accountPassUse,
   adeCloudPageLine,
-  readClaudePasses,
   adeCloudTile,
   cloudSignInsOn,
   keyringWords,
@@ -36,8 +34,6 @@ import { useSignInWrites } from "./signInWrites";
 import { useHeldWrites } from "./useHeldWrites";
 import { useAllowAntigravityKeychain } from "./useAllowKeychain";
 import { AdeCloudProviderPage } from "./AdeCloudProviderPage";
-import { AdeCloudClaudePage } from "./AdeCloudClaudePage";
-import { ClaudePassSignInSheet, type ClaudePassRequest } from "./ClaudePassSignInSheet";
 import "../../machines/machinesPage.css";
 import { settingsRouteFor } from "../../../../../shared/settingsManifest";
 import { BRAND } from "../../../../../shared/brand";
@@ -57,7 +53,6 @@ function withoutHeld(state: AdeCloudSignInsState, held: ReadonlySet<string>): Ad
       status: {
         ...state.account.status,
         signIns: state.account.status.signIns.filter((signIn) => !held.has(signIn.key)),
-        claudePasses: state.account.status.claudePasses?.filter((pass) => !held.has(pass.key)),
       },
     }
     : state.account;
@@ -69,7 +64,7 @@ export function AdeCloudProvidersView({
   providerParam = null,
   onProviderChange,
 }: {
-  /** `?provider=<id>`: that provider's ADE Cloud page. Claude's page is not built yet; it shows the list. */
+  /** `?provider=<id>`: that provider's ADE Cloud page. */
   providerParam?: string | null;
   onProviderChange?: (providerId: string | null) => void;
 } = {}) {
@@ -77,8 +72,7 @@ export function AdeCloudProvidersView({
   // Remove waits on its toast; the page and the list share one set, so leaving either runs it.
   const heldWrites = useHeldWrites();
   const signIns = useMemo(() => withoutHeld(readSignIns, heldWrites.held), [heldWrites.held, readSignIns]);
-  const { account, cloud, saved, signInStatus, candidates, reporting, accountPin, keyringIsThisComputer } = signIns;
-  const passUse = useMemo(() => accountPassUse(signInStatus?.passes), [signInStatus?.passes]);
+  const { account, cloud, saved, candidates, reporting, accountPin, keyringIsThisComputer } = signIns;
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -108,13 +102,12 @@ export function AdeCloudProvidersView({
         cloud,
         saved,
         keyringIsThisComputer,
-        passUse,
         now,
       }),
     })),
     // `now` changes every render; the tiles only need it when a read lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [account, cloud, descriptors, keyringIsThisComputer, passUse, saved],
+    [account, cloud, descriptors, keyringIsThisComputer, saved],
   );
 
   // ── The order: set while the place opens and on Re-check, never by a switch or a change event ──
@@ -178,39 +171,6 @@ export function AdeCloudProvidersView({
   const keyringStore = account.state === "ok" ? account.status.providers.find((row) => row.provider === "antigravity")?.keychain?.store : null;
   const storeWords = keyringWords(keyringStore);
 
-  // ── The Claude pass approve: one sheet for the tile and Claude's page ──
-  const [passRequest, setPassRequest] = useState<ClaudePassRequest | null>(null);
-  const closePassSheet = useCallback(() => setPassRequest(null), []);
-  const passSheet = passRequest ? (
-    <ClaudePassSignInSheet
-      request={passRequest}
-      status={signInStatus}
-      applyStatus={signIns.applySaved}
-      reload={signIns.reloadSignInStatus}
-      onSaved={signIns.refreshAccount}
-      onClose={closePassSheet}
-    />
-  ) : null;
-  /** A Renew is for the pass's own account. */
-  const renewRequest = (renewKey: string | null): ClaudePassRequest => {
-    const pass = renewKey && account.state === "ok"
-      ? readClaudePasses(account.status).find((row) => row.key === renewKey)
-      : null;
-    return { renewKey, forEmail: pass && !pass.unreadable ? pass.email : null };
-  };
-
-  // `?renew=<pass key>` (the end warning's Renew): open the approve for that pass once the account is read, then drop the param.
-  const renewParam = searchParams.get("renew");
-  useEffect(() => {
-    if (!renewParam || account.state === "loading") return;
-    if (account.state === "ok") setPassRequest(renewRequest(renewParam));
-    const next = new URLSearchParams(searchParams);
-    next.delete("renew");
-    navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash }, { replace: true });
-    // `renewRequest` reads the same account read; only the param and the read's state decide.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [renewParam, account.state]);
-
   // Sign in for a carried provider runs on this computer: its own provider page has the sign-in.
   const openOnThisComputer = useCallback((providerId: string) => {
     const next = new URLSearchParams(searchParams);
@@ -254,13 +214,6 @@ export function AdeCloudProvidersView({
         return onProviderChange
           ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label} on the cloud computer`, run: () => onProviderChange(descriptor.id) }
           : null;
-      case "claude-pass":
-        return {
-          kind: "button",
-          label: action.renewKey ? "Renew" : "Sign in",
-          aria: action.renewKey ? `Renew your Claude pass for ${BRAND.CLOUD_NAME}` : `Sign in to Claude for ${BRAND.CLOUD_NAME}`,
-          run: () => setPassRequest(renewRequest(action.renewKey)),
-        };
       default:
         return null;
     }
@@ -269,29 +222,7 @@ export function AdeCloudProvidersView({
   const line = adeCloudPageLine(account, cloud);
   const signInsOn = cloudSignInsOn(account);
 
-  // One provider's page; Claude's has the passes.
   const opened = providerParam ? rows.find((row) => row.descriptor.id === providerParam) ?? null : null;
-  if (opened?.descriptor.id === "claude") {
-    return (
-      <div className="ade-pv-page">
-        {/* The anchor a provider page opens at (its top), as on a computer's page. */}
-        <div id={`${PROVIDER_ANCHOR_PREFIX}claude`}>
-          <AdeCloudClaudePage
-            descriptor={opened.descriptor}
-            tile={opened.tile}
-            signIns={signIns}
-            busy={busy}
-            runWrite={runWrite}
-            setSwitch={setSwitch}
-            heldWrites={heldWrites}
-            recheck={() => void recheck()}
-            openPassSheet={setPassRequest}
-          />
-        </div>
-        {passSheet}
-      </div>
-    );
-  }
   if (opened) {
     const providerRow = account.state === "ok"
       ? account.status.providers.find((entry) => entry.provider === opened.descriptor.id) ?? null
@@ -357,25 +288,25 @@ export function AdeCloudProvidersView({
         <div className="ade-pvl-grid">
           {tiles.map(({ descriptor, tile }) => {
             const brand = providerBrand(descriptor.id);
+            const perComputer = descriptor.id === "claude";
             return (
               <ProviderTileView
                 key={descriptor.id}
                 descriptor={descriptor}
                 state={tile.state}
-                chipLabel={tile.chipLabel}
+                chipLabel={perComputer ? null : tile.chipLabel}
                 chipTone={tile.chipTone}
-                facts={tile.facts}
+                facts={perComputer ? [{ text: tile.chipLabel }] : tile.facts}
                 accent={brand.neutral ? "var(--color-fg)" : brand.accent}
                 action={tileAction(descriptor, tile)}
                 row={tile.row}
                 wrapFacts
-                onOpen={onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
+                onOpen={!perComputer && onProviderChange ? () => onProviderChange(descriptor.id) : undefined}
               />
             );
           })}
         </div>
       </section>
-      {passSheet}
     </div>
   );
 }

@@ -5,7 +5,7 @@ import {
   CLOUD_SIGN_IN_KEY_KIND,
   CLOUD_SIGN_IN_VAULT_SCOPE,
   LEGACY_CLAUDE_SIGN_IN_KEY,
-  claudePassPayload,
+  CLAUDE_PASS_RETIRED,
   cleanCloudCloudKey,
   cloudSignInVaultKey,
   encodeCloudSignIn,
@@ -18,7 +18,6 @@ import {
 } from "../../../desktop/src/shared/cloudSignIns";
 import { CLAUDE_PASS_KEY_PREFIX, isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting, type ProviderLoginsCloudSetting } from "../../../desktop/src/shared/providerLoginsCloudSetting";
-import { randomHex } from "../githubApp/seal";
 import { reportOperationalFailure } from "../operationalFailures";
 import type { CloudAccountSignIn, CloudAccountSignInId, CloudAccountSignInsWithCarried, CloudCarriedSignIns, CloudCarriedSignInsOn } from "./contract";
 import { callerRelayFetch, readVaultItem, readVaultKeyList, type RelayEnv, type VaultKeyRecord } from "./accountVault";
@@ -295,12 +294,13 @@ function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
 export async function routeAccountSignIns(request: Request, path: string, env: RelayEnv, now: number): Promise<Response> {
   const authorization = request.headers.get("authorization");
   if (!authorization) return fail("unauthorized", "Sign in to DAEX to use DAEX Cloud.", 401);
-  if (!callerRelayFetch(env, authorization)) return unavailable();
   const rest = path.split("/").slice(3);
+  const id = rest.length === 1 ? signInIdOf(rest[0]) : null;
+  if (request.method === "PUT" && id === "claude") return fail("bad_request", CLAUDE_PASS_RETIRED, 410);
+  if (!callerRelayFetch(env, authorization)) return unavailable();
   if (rest.length === 0) {
     return request.method === "GET" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   }
-  const id = rest.length === 1 ? signInIdOf(rest[0]) : null;
   if (!id) return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
 
   if (request.method === "PUT") {
@@ -308,21 +308,11 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
     if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
     const cleaned = cleanCloudCloudKey(body.key);
     if (!cleaned.ok) return fail("bad_request", cleaned.message, 400);
-    let landed: boolean;
-    if (id === "claude") {
-      if (!isPastedClaudeToken(cleaned.key)) {
-        return fail("bad_request", "That isn't a Claude pass. Run `claude setup-token` and paste the token it prints (sk-ant-oat…).", 400);
-      }
-      // The account it is for isn't known here: the pass is unchecked, made on no computer.
-      const value = JSON.stringify(claudePassPayload({ token: cleaned.key, createdAt: now }));
-      landed = await writeItem(env, authorization, { kind: PASS_KIND, key: `${CLAUDE_PASS_KEY_PREFIX}${randomHex(6)}`, value });
-    } else {
-      landed = await writeItem(env, authorization, { kind: KEY_KIND, key: cloudSignInVaultKey(id), value: encodeCloudSignIn(cleaned.key, now) });
-      // Saved but not in the one store: cloud computers would keep the older key, so the person is told to try again.
-      if (landed && !(await mirrorCloudKeyToApiStore(apiStoreOf(env, authorization), id, cleaned.key))) {
-        logCloud("cloud.cloud_key_mirror_failed", { id });
-        return unavailable();
-      }
+    const landed = await writeItem(env, authorization, { kind: KEY_KIND, key: cloudSignInVaultKey(id), value: encodeCloudSignIn(cleaned.key, now) });
+    // Saved but not in the one store: cloud computers would keep the older key.
+    if (landed && !(await mirrorCloudKeyToApiStore(apiStoreOf(env, authorization), id, cleaned.key))) {
+      logCloud("cloud.cloud_key_mirror_failed", { id });
+      return unavailable();
     }
     if (!landed) return unavailable();
     logCloud("cloud.sign_in_saved", { id });

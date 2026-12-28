@@ -1,7 +1,6 @@
 /**
  * How new chats pick among a provider's accounts on one computer: Smart
- * balance and Auto-start. The Accounts panel, each computer's Details and the
- * DAEX Cloud Claude page draw the same switches.
+ * balance and Auto-start. The Accounts panel and each computer's Details draw the same switches.
  */
 import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { SettingsToggle } from "../../primitives/SettingsControls";
@@ -47,8 +46,7 @@ export function RoutingSwitch({
 /**
  * Which routing switches mean something: Smart balance with two logins of
  * their own (a copy of another account's login adds no room), and also while
- * it is on, so it can be turned off; Auto-start where the provider has 5-hour
- * windows.
+ * it is on, so it can be turned off; Auto-start for Codex only.
  */
 export function routingSwitchesShown(
   provider: ProviderInstanceProvider,
@@ -58,7 +56,7 @@ export function routingSwitchesShown(
 ): { smartBalance: boolean; autoStart: boolean } {
   return {
     smartBalance: countProviderLogins(instances) >= 2 || settings.smartBalance === true,
-    autoStart: providerOffersAutoStart(snapshot, provider),
+    autoStart: provider === "codex" && providerOffersAutoStart(snapshot, provider),
   };
 }
 

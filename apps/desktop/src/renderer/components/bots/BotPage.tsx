@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
+import { getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
 import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
@@ -132,12 +133,14 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
   const raw = value as Record<string, unknown>;
   const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : typeof raw.id === "string" ? raw.id : null;
   if (!sessionId) return null;
+  const modelId = typeof raw.modelId === "string" ? raw.modelId : bot.brain?.modelId;
+  const descriptor = modelId ? getModelById(modelId) : null;
   return {
     ...(raw as Partial<AgentChatSessionSummary>),
     sessionId,
     identityKey: typeof raw.identityKey === "string" && raw.identityKey ? raw.identityKey : "cto",
     laneId: typeof raw.laneId === "string" ? raw.laneId : "",
-    provider: (raw.provider as AgentChatSessionSummary["provider"]) ?? "claude",
+    provider: (raw.provider as AgentChatSessionSummary["provider"]) ?? (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "codex"),
     model: typeof raw.model === "string" ? raw.model : bot.brain?.modelId ?? "",
     status: (raw.status as AgentChatSessionSummary["status"]) ?? "idle",
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : typeof raw.createdAt === "string" ? raw.createdAt : bot.createdAt,
@@ -152,10 +155,10 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
  * the home applies its own brain when the send lands.
  */
 function registrySummary(bot: BotSummary): AgentChatSessionSummary {
-  const modelId = bot.brain?.modelId || getAppDefaultModelDescriptor()?.id || "";
-  // The model's own agent (Codex, Grok, ...); Claude only for an id this build does not know.
+  const modelId = bot.brain?.modelId || defaultUnattendedModelId();
+  // The model's own agent (Codex, Grok, ...); Codex when the id is unknown.
   const descriptor = modelId ? getModelById(modelId) : null;
-  const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "claude") as AgentChatSessionSummary["provider"];
+  const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "codex") as AgentChatSessionSummary["provider"];
   return {
     sessionId: bot.status?.sessionId ?? `bot-pending:${bot.id}`,
     identityKey: "cto",

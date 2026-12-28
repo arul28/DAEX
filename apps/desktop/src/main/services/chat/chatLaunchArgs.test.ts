@@ -28,6 +28,19 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
     expect(() => parseChatLaunchArgs(null)).toThrow(/object payload/);
   });
 
+  it("preserves Cloud automation identity through the wire round trip and discards invalid ids", () => {
+    const launch = (automationId: unknown, automationRunId: unknown) => rawLaunch({
+      create: { provider: "claude", automationId, automationRunId },
+      message: { text: "Run this rule" },
+    });
+    const parsed = parseChatLaunchArgs(launch(" rule-1 ", " run-1 "));
+    const received = parseChatLaunchArgs(JSON.parse(JSON.stringify(parsed)));
+    expect(received.chat?.create).toMatchObject({ automationId: "rule-1", automationRunId: "run-1" });
+    const invalid = parseChatLaunchArgs(launch("  ", { id: "run" }));
+    expect(invalid.chat?.create).not.toHaveProperty("automationId");
+    expect(invalid.chat?.create).not.toHaveProperty("automationRunId");
+  });
+
   it("keeps what the desktop composer sends: harness ids, context-only messages, cursor runtime", () => {
     const parsed = parseChatLaunchArgs(rawLaunch({
       create: {
