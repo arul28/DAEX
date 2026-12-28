@@ -966,7 +966,14 @@ drift).
 - **A Lead keeps its crew** at any depth, in any lane and on any computer
   (`WorkSessionParents.crewLeadId`, the copy of `crewLeadIdOf`). A peer leaves
   when the host says `reportingTakenOver: true`. A host that does not send the
-  field leaves its peers as rows of their own.
+  field leaves its peers as rows of their own. Roster pages include the parent
+  chain. While the phone loads local rows, the roster can fill missing parent
+  links. A saved CLI copy can still connect a worker to its Lead. Search lists
+  matching chats individually, even when the Lead also matches.
+- **Lead conversations** keep replies, milestones, proof, questions, approvals
+  and problems visible. Routine checks, crew reports and the starts of scheduled
+  tasks stay out of the conversation. A short last reply appears when the turn
+  ends or the host goes idle. **Show every step** restores the full timeline.
 - **One parent rule** (`WorkSessionParents`) for the Work list and Chat Info: a
   parent is one chat of one project on one computer. When the listed chat with
   that id is another copy's, or two projects on the named computer have the id,

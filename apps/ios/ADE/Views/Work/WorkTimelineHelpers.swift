@@ -2396,7 +2396,7 @@ private func workLeadShowsCard(_ card: WorkEventCardModel, quiet: Bool) -> Bool 
     return !card.isInProgress
   case "notice":
     if card.spawnCompletionChildId != nil { return false }
-    if card.tint == .danger || workIsRestartInterruptedNotice(card.title) { return true }
+    if card.tint == .danger || card.noticeKind == workContinuityNoticeKind || workIsRestartInterruptedNotice(card.title) { return true }
     switch card.noticeKind {
     case "auth", "rate_limit", "provider_health", "thread_error", "warning", "error", "model_fallback":
       return true
@@ -2413,10 +2413,20 @@ private func workLeadShowsCard(_ card: WorkEventCardModel, quiet: Bool) -> Bool 
 }
 
 /// Desktop's leadTranscriptRows, after the timeline has put the messages in
-/// reading order. The snapshot excludes ended turns from its live assistant
-/// id even when a background turn's end line was hidden.
+/// reading order. A local echo can follow the live message, and a hidden
+/// wake can start a new turn without adding a single visible row.
 struct WorkLeadConversation {
-  let liveAssistantId: String?
+  private let liveTurnId: String?
+  private let liveEntryIds: Set<String>
+  private let liveAssistantId: String?
+
+  init(transcript: [WorkChatEnvelope], snapshot: WorkChatTimelineSnapshot, isStreaming: Bool) {
+    liveTurnId = isStreaming ? transcript.reversed().lazy.compactMap {
+      normalizedWorkTurnId(workTurnId(for: $0.event))
+    }.first : nil
+    liveEntryIds = isStreaming ? snapshot.liveTurnEntryIds : []
+    liveAssistantId = isStreaming ? snapshot.latestMessageAssistantId : nil
+  }
 
   func rows(in entries: [WorkTimelineEntry], toolActivity: WorkTurnToolActivityIndex? = nil) -> [WorkTimelineEntry] {
     var owesReply = false
@@ -2449,8 +2459,8 @@ struct WorkLeadConversation {
       switch entry.payload {
       case .message(let message):
         if message.role.lowercased() == "user" || replies.contains(entry.id) { return true }
-        guard message.id != liveAssistantId, let turnId = normalizedWorkTurnId(message.turnId) else { return false }
-        return lastText[turnId] == entry.id
+        guard let turnId = normalizedWorkTurnId(message.turnId) else { return false }
+        return lastText[turnId] == entry.id && !(turnId == liveTurnId && liveEntryIds.contains(entry.id))
       case .toolCard(let card):
         return workLeadImageResult(card)
       case .commandCard, .fileChangeCard, .toolGroup, .changedFiles:

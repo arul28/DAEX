@@ -93,7 +93,8 @@ building, running and testing (`shared/devicePicks.ts`,
   a Stop it waits for the person's next message).
 - **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
   the person pressed Change. Restarts and lower prices don't ask. Closing the
-  card is not a No; only No is, and it holds until the person writes again.
+  card leaves it unanswered. **No** holds until the person writes again.
+  Asking why the picker appeared leaves that refusal in place.
 - **When it doesn't ask.** An automation, an always-allowed cloud computer,
   work on the chat's own computer with nothing picked, or iOS Simulator /
   Android Emulator checks on a verified non-Cloud local computer that has

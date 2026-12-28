@@ -269,8 +269,10 @@ describe("the person's device pick", () => {
     const declined = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
-    at.service.host.onPersonMessage("main", "Why are you asking me again? Didn't I say use my Mac Studio?");
-    await expect(at.service.host.askNow({ sessionId: "main", kind: "ios" })).resolves.toMatchObject({ state: "no" });
+    for (const message of ["Why are you asking me? Didn't I say use my Mac Studio?", "Why did you ask again?", "Stop asking me"]) {
+      at.service.host.onPersonMessage("main", message);
+      await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
+    }
     await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
     await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     expect(at.cards).toHaveLength(2);
@@ -291,6 +293,11 @@ describe("the person's device pick", () => {
     await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
     at.automations.add("main");
     await expect(useHere()).rejects.toThrow(/picked Mac Studio.*--machine <name>/);
+    at.automations.delete("main");
+    at.service.host.onPersonMessage("main", "Can you show the picker again?");
+    const retry = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Choose again" });
+    await (await at.card()).answer(pick(`machine:${STUDIO}`, "chat"));
+    await expect(retry).resolves.toMatchObject({ state: "picked" });
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {
@@ -456,7 +463,7 @@ describe("the person's device pick", () => {
     await expect(afterRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
     // Re-test clearing via a person message after restart.
     const afterRestart2 = setUp({ restartOf: beforeRestart });
-    afterRestart2.service.host.onPersonMessage("main", "ok try again");
+    afterRestart2.service.host.onPersonMessage("main", "I asked you to run the tests, can you do it now?");
     const afterWriteRestart = setUp({ restartOf: afterRestart2 });
     await expect(afterWriteRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
 

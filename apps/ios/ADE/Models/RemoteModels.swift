@@ -4263,6 +4263,7 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   case providerHealth = "provider_health"
   case queueRecovery = "queue_recovery"
   case threadError = "thread_error"
+  case subagentAnswerUnsent = "subagent_answer_unsent"
   case warning
   case error
   case config
@@ -4359,6 +4360,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
   case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
+  case AgentChatNoticeKind.subagentAnswerUnsent.rawValue: return .subagentAnswerUnsent
   default: return nil
   }
 }

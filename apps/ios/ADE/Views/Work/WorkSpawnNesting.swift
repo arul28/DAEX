@@ -169,7 +169,7 @@ func workFillRosterLineage(
   if parent == nil { row.orchestrationParentSessionId = parentId }
   if kind == nil { row.spawnKind = chat.spawnKind }
   if (kind ?? chat.spawnKind) == .peer, chat.spawnKind == .peer, row.reportingTakenOver == nil {
-    row.reportingTakenOver = summary?.reportingTakenOver ?? chat.reportingTakenOver
+    row.reportingTakenOver = chat.reportingTakenOver
   }
 }
 

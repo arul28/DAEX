@@ -136,6 +136,10 @@ final class LeadThreadTests: XCTestCase {
       envelope(9, ["type": "turn_diagnostics", "turnId": "check", "moderationChecks": 1,
                    "optionalIntegrationFailures": [["integration": "optional"]]]),
       envelope(10, ["type": "system_notice", "turnId": "check", "noticeKind": "warning", "message": "Publication delayed"]),
+      envelope(11, ["type": "system_notice", "turnId": "check", "noticeKind": "info",
+                    "status": "subagent_answer_unsent", "message": "Answer not sent"]),
+      envelope(12, ["type": "system_notice", "turnId": "check", "noticeKind": "thread_error", "message": "Disconnected",
+                    "detail": ["kind": "continuity_recovery", "state": "required", "autoRecovery": "failed"]]),
     ]
     let snapshot = try XCTUnwrap(chatThreadDecodeSnapshot(
       ["sessionId": "lead-1", "events": events, "historyGeneration": 1], hostSupportsChatLogV2: true))
@@ -150,18 +154,31 @@ final class LeadThreadTests: XCTestCase {
       }
     }
     let live = await engine.flush()
-    XCTAssertEqual(visible(live), ["Launched", "warning"])
-    await engine.ingest(.live([try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(11, ["type": "text", "text": "Done", "itemId": "result", "turnId": "check"])))]))
+    let expected = ["Launched", "warning", "subagent_answer_unsent", "continuity_recovery"]
+    XCTAssertEqual(visible(live), expected)
+    overlays.localEchoMessages = [WorkLocalEchoMessage(text: "Any news?", timestamp: "2026-12-24T10:00:12.500Z")]
+    _ = await engine.setOverlays(overlays)
+    let echoed = await engine.flush()
+    XCTAssertEqual(visible(echoed), expected + ["Any news?"])
+    overlays.localEchoMessages = []
+    _ = await engine.setOverlays(overlays)
+    let result = try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(13, [
+      "type": "text", "text": "Done", "itemId": "result", "turnId": "check",
+    ])))
+    await engine.ingest(.live([result]))
     let pending = await engine.flush()
-    XCTAssertEqual(visible(pending), ["Launched", "warning"])
+    XCTAssertEqual(visible(pending), expected)
     // A host can sleep without sending a final done event.
     overlays.summary.isLive = false
     _ = await engine.setOverlays(overlays)
     let idle = await engine.flush()
-    XCTAssertEqual(visible(idle), ["Launched", "warning", "Done"])
+    XCTAssertEqual(visible(idle), expected + ["Done"])
     overlays.summary.isLive = true
     _ = await engine.setOverlays(overlays)
-    await engine.ingest(.live([try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(12, ["type": "done", "turnId": "check", "status": "completed"])))]))
+    let done = try XCTUnwrap(chatThreadDecodeLiveEvent(envelope(14, [
+      "type": "done", "turnId": "check", "status": "completed",
+    ])))
+    await engine.ingest(.live([done]))
     let finished = await engine.flush()
     XCTAssertEqual(visible(finished), visible(idle))
     overlays.summary.isLead = false // Show every step

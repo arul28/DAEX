@@ -512,6 +512,18 @@ export function isTypedNo(message: string): boolean {
   return /^(?:no|nope|nah|no thanks?|no thank you|not now|dont)[\s.!]*$/.test(plain(message));
 }
 
+/** Asking why a device prompt appeared doesn't lift an earlier No. This
+ * check can only keep a refusal, never select a device or grant permission. */
+export function keepsDevicePickRefusal(message: string): boolean {
+  const text = plain(message);
+  if (isTypedNo(text)) return true;
+  const prompt = /\b(?:ask(?:ing|ed)?|prompt(?:ing|ed)?|picker|card)\b/;
+  if (!prompt.test(text)) return false;
+  return /\b(?:stop|quit|dont|do not|never)\s+(?:keep\s+)?(?:ask|prompt|show)(?:ing)?\b/.test(text)
+    || /\b(?:why|how come)\b[^.!?？\n]{0,80}\b(?:ask(?:ing|ed)?|prompt(?:ing|ed)?|picker|card)\b/.test(text)
+    || /\b(?:asked|prompted|asking|prompting)\s+(?:me\s+)?again\b/.test(text);
+}
+
 /**
  * "use my @mac:<key> from now on" with no card open: the one computer the
  * person told the agent to use, or null. A question or a "don't" never counts.
