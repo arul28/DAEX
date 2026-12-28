@@ -4364,6 +4364,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     projectStateKey: string;
     accountStamp: ReturnType<typeof accountReadStamp>;
     roster: TerminalRoster;
+    missingOwners: Map<string, string>;
   } | null>(null);
   const boundRestingRowsRef = useRef<{
     projectStateKey: string;
@@ -4391,15 +4392,18 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const candidates = new Set([...(view?.openItemIds ?? []), view?.activeItemId, view?.selectedItemId,
       ...(view?.gridSets ?? []).flatMap((grid) => grid.sessionIds)]);
     const roster = { sessionsById, slices: retainedCrossMachineSlices, boundRemoteTargetId };
-    const previous = previousTerminalRosterRef.current;
+    const last = previousTerminalRosterRef.current;
+    const previous = last?.projectStateKey === projectStateKey && isAccountReadCurrent(last.accountStamp) ? last : null;
+    const missingOwners = previous?.missingOwners ?? new Map<string, string>();
     const terminalSwaps = terminalTabSwaps(
       candidates,
       roster,
-      previous?.projectStateKey === projectStateKey && isAccountReadCurrent(previous.accountStamp) ? previous.roster : null,
+      previous?.roster ?? null,
       (target) => accountMachineKeyForTargetId(target) ?? savedChatsMachineKey(target),
       machineOnline,
+      missingOwners,
     );
-    previousTerminalRosterRef.current = { projectStateKey, accountStamp: accountReadStamp(), roster };
+    previousTerminalRosterRef.current = { projectStateKey, accountStamp: accountReadStamp(), roster, missingOwners };
     const boundRestingSlice = boundRemoteTargetId
       ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
       : null;

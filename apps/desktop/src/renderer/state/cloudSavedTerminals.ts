@@ -74,14 +74,15 @@ export type TerminalRoster = {
   boundRemoteTargetId: string | null;
 };
 
-/** A bare terminal id belongs to the computer that listed that exact row.
- * On sleep only the previous roster still knows which computer that was. */
+/** Remember the computer that listed each missing open terminal. A bound
+ * computer can lose its pin several refreshes before the saved rows arrive. */
 export function terminalTabSwaps(
   candidates: ReadonlySet<string | null | undefined>,
   current: TerminalRoster,
   previous: TerminalRoster | null,
   keyForTarget: (target: string) => string | null,
   machineOnline: (target: string) => boolean,
+  missingOwners: Map<string, string>,
 ): Map<string, string> {
   const owner = (roster: TerminalRoster, id: string, requireOnline: boolean) => {
     const row = roster.sessionsById.get(id);
@@ -92,7 +93,9 @@ export function terminalTabSwaps(
     return source?.accountMachineKey ?? keyForTarget(target);
   };
   const swaps = new Map<string, string>();
-  const missing = new Map<string, string>();
+  for (const id of missingOwners.keys()) {
+    if (!candidates.has(id) || current.sessionsById.has(id)) missingOwners.delete(id);
+  }
   for (const id of candidates) {
     if (!id) continue;
     const saved = savedTerminalAddress(id);
@@ -101,14 +104,17 @@ export function terminalTabSwaps(
       if (sameMachineKey(owner(current, saved.sessionId, true), saved.machineKey)) swaps.set(id, saved.sessionId);
     } else if (previous && !current.sessionsById.has(id)) {
       const key = owner(previous, id, false);
-      if (key) missing.set(id, key);
+      if (key) missingOwners.set(id, key);
     }
   }
-  if (missing.size) {
+  if (missingOwners.size) {
     for (const row of current.sessionsById.values()) {
       if (!row.cloudSavedCopy || row.archivedAt) continue;
       const saved = savedTerminalAddress(row.id);
-      if (saved && sameMachineKey(missing.get(saved.sessionId), saved.machineKey)) swaps.set(saved.sessionId, row.id);
+      if (saved && sameMachineKey(missingOwners.get(saved.sessionId), saved.machineKey)) {
+        swaps.set(saved.sessionId, row.id);
+        missingOwners.delete(saved.sessionId);
+      }
     }
   }
   return swaps;
