@@ -209,6 +209,7 @@ jobs:
           src/main/services/externalSessions/discoveryUtils.test.ts
           src/main/services/externalSessions/externalSessionsService.test.ts
           src/main/services/git/daexAutoSaveService.test.ts
+          src/main/services/usage/usageStatsDbWorker.test.ts
           src/main/services/lanes/laneEnvironmentService.test.ts
           src/main/services/chat/scheduledWorkCheck.test.ts
           src/main/services/lanes/laneStorageLifecycle.test.ts
