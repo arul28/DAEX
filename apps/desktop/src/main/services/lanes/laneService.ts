@@ -2,6 +2,8 @@ import { parseGitWorktreePorcelain, type GitWorktreeInfo } from "./gitWorktreePo
 import fs from "node:fs";
 import os from "node:os";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
+import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
+import { parseCodeHostRemote, type CodeHostKind } from "../../../shared/codeHost";
 import { DELETED_LANE_KEEP_DAYS } from "../../../shared/laneCleanup";
 import { normalizeLaneBranchVarValues, stripDefaultLaneBranchPrefix } from "../../../shared/laneBranchName";
 import path from "node:path";
@@ -33,7 +35,7 @@ import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } fro
 import { isGitObjectId, readHeadSymbolicRefViaFs, readRefShaViaFs, resolveGitDirViaFs } from "../git/gitHeadFs";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { reviewIgnoredLaneFiles } from "../git/ignoredWorktreeFiles";
-import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, readWorktreeWork, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
+import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, readWorktreeWork, readWorktreeWorkDetails, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
 import {
   applySavedLaneFiles,
   createRestoredLaneBranches,
@@ -153,6 +155,7 @@ import type {
   RestoreDeletedLaneResult,
   RestoredLaneChats,
   RestoredLaneChatsArgs,
+  LaneDeleteBranchInfo,
   LaneDeleteEvent,
   LaneDeleteLeftoverWorktree,
   LaneLifecycleEvent,
@@ -6300,7 +6303,9 @@ export function createLaneService({
     }
     // A checkout outside DAEX can move before the lane row catches up.
     // Detached HEAD has no substitute branch. Its work is saved as usual.
+    // Callers that explicitly surface the mismatch to the user pass `allowBranchMismatch: true`.
     const checkCheckout = async (stage: "pre_delete" | "git_status" | "post_save") => {
+      if (args.allowBranchMismatch === true) return;
       const head = (await readHeadSymbolicRef(row.worktree_path))?.trim();
       if (head !== "HEAD" && head !== "refs/heads/" + branchNameForDelete(row.branch_ref, remoteName)) {
         try {
@@ -6372,12 +6377,43 @@ export function createLaneService({
     const stepNames: LaneDeleteStepName[] = [];
     if (hasWorktree) stepNames.push("git_status");
     stepNames.push("stop_chats", "stop_ptys", "stop_watchers", "cleanup_env");
+    const primaryBranchName = (() => {
+      const primary = laneServiceApi.getPrimaryLane();
+      return primary?.branchRef ? branchNameForDelete(primary.branchRef, remoteName) : null;
+    })();
+    const protectedBranchNames = new Set<string>(["main", "master"]);
+    if (primaryBranchName) protectedBranchNames.add(primaryBranchName);
+    if (row.base_ref) protectedBranchNames.add(branchNameForDelete(row.base_ref, remoteName));
+    const laneBranchNameForDelete = row.branch_ref ? branchNameForDelete(row.branch_ref, remoteName) : "";
+    const isSafeExtraBranchRef = (name: string): boolean => (
+      name.length > 0
+      && name !== "HEAD"
+      && !name.startsWith("-")
+      && !name.startsWith("/")
+      && !name.endsWith("/")
+      && !name.endsWith(".")
+      && !name.endsWith(".lock")
+      && !name.includes("..")
+      && !name.includes("//")
+      && !name.includes("@{")
+      && !/[\x00-\x20\x7f~^:?*[\\\]]/.test(name)
+    );
+    const normalizedExtraLocalBranches = Array.from(new Set(
+      (Array.isArray(args.extraLocalBranches) ? args.extraLocalBranches : [])
+        .map((name) => (typeof name === "string" ? branchNameForDelete(name, remoteName) : ""))
+        .filter((name) => isSafeExtraBranchRef(name) && name !== laneBranchNameForDelete && !protectedBranchNames.has(name)),
+    ));
+    const normalizedExtraRemoteBranches = Array.from(new Set(
+      (Array.isArray(args.extraRemoteBranches) ? args.extraRemoteBranches : [])
+        .map((name) => (typeof name === "string" ? branchNameForDelete(name, remoteName) : ""))
+        .filter((name) => isSafeExtraBranchRef(name) && name !== laneBranchNameForDelete && !protectedBranchNames.has(name)),
+    ));
     if (hasWorktree) stepNames.push("git_worktree_remove");
-    if (deleteBranch && row.branch_ref) stepNames.push("git_branch_delete");
+    if ((deleteBranch && row.branch_ref) || normalizedExtraLocalBranches.length > 0) stepNames.push("git_branch_delete");
     // The remote branch is a network call. Unless the caller requires it, it
     // runs after the local delete, and a failure there retries in the
     // background instead of holding the lane in the list.
-    const remoteBranchStep = deleteRemoteBranch && Boolean(row.branch_ref);
+    const remoteBranchStep = (deleteRemoteBranch && Boolean(row.branch_ref)) || normalizedExtraRemoteBranches.length > 0;
     const remoteBranchAfterLocal = !requireRemoteBranchDelete;
     if (remoteBranchStep && !remoteBranchAfterLocal) stepNames.push("git_remote_branch_delete");
     stepNames.push("pack_dir_remove", "database_cleanup");
@@ -6739,7 +6775,14 @@ export function createLaneService({
       // failures are only warnings: a failed save must stop the delete.
       if (!hasWorktree) {
         refuseIfKept();
-        if (deleteBranch || deleteRemoteBranch) await ensureWorkSaved();
+        if (
+          deleteBranch
+          || deleteRemoteBranch
+          || normalizedExtraLocalBranches.length > 0
+          || normalizedExtraRemoteBranches.length > 0
+        ) {
+          await ensureWorkSaved();
+        }
       }
 
       if (hasWorktree) {
@@ -7099,21 +7142,61 @@ export function createLaneService({
         setDeleteStoppable(false);
       }
 
-      if (deleteBranch && row.branch_ref) {
+      if ((deleteBranch && row.branch_ref) || normalizedExtraLocalBranches.length > 0) {
         refuseIfKept();
         await runStep("git_branch_delete", async () => {
           await ensureWorkSaved();
-          const branchName = branchNameForDelete(row.branch_ref, remoteName);
-          const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
-            cwd: projectRoot,
-            timeoutMs: 8_000,
-          });
-          if (refCheck.exitCode !== 0) return { detail: "ref not found" };
-          const tip = (await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd: projectRoot, timeoutMs: 8_000 })).stdout.trim();
-          checkSessions?.();
-          await runGitOrThrow(["branch", "-D", branchName], { cwd: projectRoot, timeoutMs: 30_000 });
-          if (tip) deletedBranch = { name: branchName, tip };
-          return { detail: branchName };
+          const deletedNames: string[] = [];
+          const skippedReasons: string[] = [];
+          if (deleteBranch && row.branch_ref) {
+            const branchName = branchNameForDelete(row.branch_ref, remoteName);
+            const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+              cwd: projectRoot,
+              timeoutMs: 8_000,
+            });
+            if (refCheck.exitCode === 0) {
+              const tip = (await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd: projectRoot, timeoutMs: 8_000 })).stdout.trim();
+              checkSessions?.();
+              await runGitOrThrow(["branch", "-D", "--", branchName], { cwd: projectRoot, timeoutMs: 30_000 });
+              if (tip) deletedBranch = { name: branchName, tip };
+              deletedNames.push(branchName);
+            }
+          }
+          if (normalizedExtraLocalBranches.length > 0) {
+            const activeWorktrees = await listGitWorktrees().catch((error: unknown) => {
+              logger.warn("lane.delete.list_worktrees_failed", {
+                laneId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return [] as GitWorktreeInfo[];
+            });
+            const checkedOutElsewhere = new Set(
+              activeWorktrees
+                .map((wt) => (wt.branch ? branchNameForDelete(wt.branch, remoteName) : ""))
+                .filter(Boolean),
+            );
+            for (const extraName of normalizedExtraLocalBranches) {
+              if (checkedOutElsewhere.has(extraName)) {
+                skippedReasons.push(`${extraName} is checked out in another lane`);
+                continue;
+              }
+              const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${extraName}`], {
+                cwd: projectRoot,
+                timeoutMs: 8_000,
+              });
+              if (refCheck.exitCode !== 0) continue;
+              try {
+                await runGitOrThrow(["branch", "-D", "--", extraName], { cwd: projectRoot, timeoutMs: 30_000 });
+                deletedNames.push(extraName);
+              } catch (error) {
+                skippedReasons.push(`${extraName}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+          }
+          if (skippedReasons.length > 0) {
+            recordNonFatalFailure("git_branch_delete", skippedReasons.join("; "));
+          }
+          return { detail: deletedNames.length ? deletedNames.join(", ") : "ref not found" };
         }, { fatal: requireRemoteBranchDelete });
       }
 
@@ -7124,9 +7207,21 @@ export function createLaneService({
        * remote still has that commit: a background retry must never delete a
        * branch someone pushed again since.
        */
-      const deleteRemoteBranchOnce = async (expectedSha?: string): Promise<{ detail: string }> => ({
-        detail: `${remote}/${remoteBranchName}${await deleteBranchOnRemote(remote, remoteBranchName, expectedSha) ? "" : " not found"}`,
-      });
+      const deleteRemoteBranchOnce = async (expectedSha?: string): Promise<{ detail: string }> => {
+        const details: string[] = [];
+        if (deleteRemoteBranch && remoteBranchName) {
+          details.push(`${remote}/${remoteBranchName}${await deleteBranchOnRemote(remote, remoteBranchName, expectedSha) ? "" : " not found"}`);
+        }
+        for (const extraRemote of normalizedExtraRemoteBranches) {
+          try {
+            const deletedExtra = await deleteBranchOnRemote(remote, extraRemote);
+            details.push(`${remote}/${extraRemote}${deletedExtra ? "" : " not found"}`);
+          } catch (error) {
+            recordNonFatalFailure("git_remote_branch_delete", `${remote}/${extraRemote}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        return { detail: details.join(", ") || "none" };
+      };
       const runRemoteBranchStep = (): Promise<void> => runStep("git_remote_branch_delete", async () => {
         await ensureWorkSaved();
         if (!remoteBranchAfterLocal) return deleteRemoteBranchOnce();
@@ -10366,14 +10461,147 @@ export function createLaneService({
       const cwd = worktreeUsable ? row.worktree_path : projectRoot;
       // Side by side: the dialog waits for these, and ls-remote is a network
       // round trip that needs nothing from the two local reads.
-      const [work, unpushed, remoteCheck] = await Promise.all([
-        worktreeUsable ? readWorktreeWork(row.worktree_path, 6_000) : { dirty: false, files: 0 },
-        riskBranchName
+      const [work, headSymbolicRef, reflogBranches, localBranchSet, activeWorktrees, originUrlRes] = await Promise.all([
+        worktreeUsable
+          ? readWorktreeWorkDetails(row.worktree_path, 6_000)
+          : { dirty: false, files: 0, changedFiles: [] as string[], nestedRepoWarning: null as string | null },
+        worktreeUsable ? readHeadSymbolicRef(row.worktree_path) : null,
+        worktreeUsable
+          ? runGit(["reflog", "show", "--format=%gs", "-n", "40", "HEAD"], { cwd: row.worktree_path, timeoutMs: 4_000 })
+              .then((res) => {
+                if (res.exitCode !== 0) return [] as string[];
+                const found: string[] = [];
+                for (const line of res.stdout.split(/\r?\n/)) {
+                  const match = /^checkout:\s+moving from\s+(\S+)\s+to\s+(\S+)/.exec(line.trim());
+                  if (!match) continue;
+                  for (const candidate of [match[2]!, match[1]!]) {
+                    const cleaned = branchNameForDelete(candidate, "origin");
+                    if (!cleaned || /^[0-9a-f]{7,40}$/i.test(cleaned) || cleaned === "HEAD") continue;
+                    if (!found.includes(cleaned)) found.push(cleaned);
+                  }
+                }
+                return found;
+              }, (error: unknown) => {
+                logger.warn("lane.delete_risk.reflog_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+                return [] as string[];
+              })
+          : Promise.resolve([] as string[]),
+        runGit(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], { cwd: projectRoot, timeoutMs: 4_000 })
+          .then((res) => new Set(
+            res.exitCode === 0 ? res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [],
+          ), (error: unknown) => {
+            logger.warn("lane.delete_risk.for_each_ref_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+            return new Set<string>();
+          }),
+        listGitWorktrees().catch((error: unknown) => {
+          logger.warn("lane.delete_risk.list_worktrees_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+          return [] as GitWorktreeInfo[];
+        }),
+        runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 4_000 })
+          .then((res) => (res.exitCode === 0 ? res.stdout.trim() : null), (error: unknown) => {
+            logger.warn("lane.delete_risk.remote_url_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+            return null;
+          }),
+      ]);
+      const trimmedHead = headSymbolicRef?.trim() ?? "";
+      const expectedHeadRef = riskBranchName ? `refs/heads/${riskBranchName}` : null;
+      const branchMismatch = Boolean(
+        worktreeUsable
+        && expectedHeadRef
+        && trimmedHead !== "HEAD"
+        && trimmedHead !== expectedHeadRef,
+      );
+      const checkedOutBranchRef = worktreeUsable && expectedHeadRef
+        ? (trimmedHead.startsWith("refs/heads/")
+          ? trimmedHead.slice("refs/heads/".length)
+          : trimmedHead === "HEAD"
+            ? null
+            : trimmedHead || null)
+        : undefined;
+
+      // Protected branches (base/main/master/primary) are never auto-deleted.
+      const primaryLane = laneServiceApi.getPrimaryLane();
+      const protectedBranches = new Set<string>(["main", "master"]);
+      if (primaryLane?.branchRef) protectedBranches.add(branchNameForDelete(primaryLane.branchRef, "origin"));
+      if (row.base_ref) protectedBranches.add(branchNameForDelete(row.base_ref, "origin"));
+
+      // Build ordered list of branches worked on in this lane:
+      // 1) Checked-out branch (if switched), 2) Lane's recorded branch, 3) Recent reflog branches that still exist locally.
+      const candidateBranches: string[] = [];
+      const addBranchCandidate = (name: string | null | undefined) => {
+        const clean = name ? branchNameForDelete(name, "origin") : "";
+        if (!clean || candidateBranches.includes(clean)) return;
+        candidateBranches.push(clean);
+      };
+      if (checkedOutBranchRef) addBranchCandidate(checkedOutBranchRef);
+      if (riskBranchName) addBranchCandidate(riskBranchName);
+      for (const reflogName of reflogBranches) {
+        if (candidateBranches.length >= 6) break;
+        if (!localBranchSet.has(reflogName) || protectedBranches.has(reflogName)) continue;
+        addBranchCandidate(reflogName);
+      }
+
+      // Compute other lanes using each candidate branch (via SQLite lanes table + active git worktrees).
+      const otherLaneRows = db.all<{ id: string; name: string; branch_ref: string | null; worktree_path: string | null }>(
+        "select id, name, branch_ref, worktree_path from lanes where project_id = ? and id != ?",
+        [projectId, laneId],
+      );
+      const otherLanesByBranch = new Map<string, Set<string>>();
+      const recordOtherLane = (branch: string | null | undefined, label: string) => {
+        const clean = branch ? branchNameForDelete(branch, "origin") : "";
+        if (!clean) return;
+        let set = otherLanesByBranch.get(clean);
+        if (!set) {
+          set = new Set();
+          otherLanesByBranch.set(clean, set);
+        }
+        set.add(label);
+      };
+      for (const other of otherLaneRows) recordOtherLane(other.branch_ref, other.name);
+      const selfPathKey = row.worktree_path ? pathKey(canonicalPath(normAbs(row.worktree_path))) : null;
+      for (const wt of activeWorktrees) {
+        if (!wt.branch || wt.isBare) continue;
+        const wtPathKey = pathKey(canonicalPath(normAbs(wt.path)));
+        if (selfPathKey && wtPathKey === selfPathKey) continue;
+        const matched = otherLaneRows.find((other) => other.worktree_path && pathKey(canonicalPath(normAbs(other.worktree_path))) === wtPathKey);
+        recordOtherLane(wt.branch, matched?.name ?? path.basename(wt.path));
+      }
+
+      const remoteHostKind: CodeHostKind = originUrlRes
+        ? (parseCodeHostRemote(originUrlRes)?.kind ?? "other_git")
+        : "local";
+      const hasRemoteOrigin = remoteHostKind !== "local";
+
+      // Side by side: unpushed commit check + one batched ls-remote across all candidate branches.
+      const [unpushed, remoteCheck] = await Promise.all([
+        (riskBranchName || checkedOutBranchRef)
           ? (async (): Promise<CommitsNotOnGithub & { folderOnly?: number }> => {
-              // A branch that is gone holds nothing. One that can't be read is not "saved".
-              const refs = await hasLocalBranch(cwd, riskBranchName) ? [`refs/heads/${riskBranchName}`] : [];
+              const refs: string[] = [];
+              if (riskBranchName && (localBranchSet.has(riskBranchName) || await hasLocalBranch(cwd, riskBranchName))) {
+                refs.push(`refs/heads/${riskBranchName}`);
+              }
+              if (checkedOutBranchRef && checkedOutBranchRef !== riskBranchName && (localBranchSet.has(checkedOutBranchRef) || await hasLocalBranch(cwd, checkedOutBranchRef))) {
+                refs.push(`refs/heads/${checkedOutBranchRef}`);
+              }
               // A folder on no branch (a stopped rebase): only the folder holds its commits.
               if (worktreeUsable && (await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd, timeoutMs: 8_000 })).exitCode === 1) refs.push("HEAD");
+              if (!hasRemoteOrigin) {
+                // Local-only project (no remote yet): count commits on these branches not yet in the base/primary branch.
+                const baseCandidate = row.base_ref
+                  ? branchNameForDelete(row.base_ref, "origin")
+                  : (primaryLane?.branchRef ? branchNameForDelete(primaryLane.branchRef, "origin") : null);
+                const baseExists = Boolean(baseCandidate && (localBranchSet.has(baseCandidate) || await hasLocalBranch(cwd, baseCandidate)));
+                const counts = await Promise.all(refs.map(async (ref) => {
+                  const args = baseExists && baseCandidate
+                    ? ["rev-list", "--count", ref, "--not", `refs/heads/${baseCandidate}`]
+                    : ["rev-list", "--count", ref];
+                  const res = await runGit(args, { cwd, timeoutMs: 8_000 });
+                  return res.exitCode === 0 ? (Number.parseInt(res.stdout.trim(), 10) || 0) : 0;
+                }));
+                const maxCount = Math.max(0, ...counts);
+                const folderOnly = refs.at(-1) === "HEAD" ? counts.at(-1) : undefined;
+                return { count: maxCount, unchecked: false, ...(folderOnly ? { folderOnly } : {}) };
+              }
               const pullRequests = lanePullRequestHeads(laneId);
               const answers = await Promise.all(refs.map((ref) => commitsNotOnGithub({
                 cwd, ref, timeoutMs: 8_000, pullRequests,
@@ -10383,24 +10611,54 @@ export function createLaneService({
               const folder = refs.at(-1) === "HEAD" ? answers.at(-1)! : null;
               if (!folder || (folder.count === 0 && !folder.unchecked)) return all;
               const besides = await runGit(["rev-list", "--count", "HEAD", ...(refs.length > 1 ? ["--not", refs[0]!] : ["--not", "--remotes"])], { cwd, timeoutMs: 8_000 });
-              // One that can't be counted is not on the branch for all DAEX knows.
               return { ...all, folderOnly: besides.exitCode === 0 ? Number.parseInt(besides.stdout.trim(), 10) || 0 : Math.max(1, folder.count) };
             })().catch((error: unknown): CommitsNotOnGithub & { folderOnly?: number } => {
               logger.warn("lane.delete_risk_commits_unread", { laneId, error: error instanceof Error ? error.message : String(error) });
               return { count: 0, unchecked: true };
             })
           : null,
-        riskBranchName
+        hasRemoteOrigin && candidateBranches.length > 0
           ? runGitWithGithubAuthFallback(
-              ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
-              { cwd: projectRoot, timeoutMs: 8_000 }
+              ["ls-remote", "--heads", "origin", ...candidateBranches.map((name) => `refs/heads/${name}`)],
+              { cwd: projectRoot, timeoutMs: 8_000 },
             )
           : null,
       ]);
+
+      const remoteFoundRefs = new Set<string>();
+      if (remoteCheck?.exitCode === 0) {
+        for (const line of remoteCheck.stdout.split(/\r?\n/)) {
+          const tab = line.indexOf("\t");
+          if (tab < 0) continue;
+          const ref = line.slice(tab + 1).trim();
+          if (ref.startsWith("refs/heads/")) remoteFoundRefs.add(ref.slice("refs/heads/".length));
+        }
+      }
+      const githubSlug = parseGithubRemoteUrl(originUrlRes);
+      const repoGithubUrl = githubSlug ? `https://github.com/${githubSlug.owner}/${githubSlug.repo}` : null;
+      const remoteBranchUnchecked = hasRemoteOrigin && remoteCheck != null && remoteCheck.exitCode !== 0;
+      const remoteBranchExists = hasRemoteOrigin && Boolean(riskBranchName) && remoteCheck?.exitCode === 0 && remoteFoundRefs.has(riskBranchName);
+      const relatedBranches: LaneDeleteBranchInfo[] = candidateBranches.map((name) => {
+        const existsRemote = !hasRemoteOrigin
+          ? false
+          : remoteCheck == null ? null : remoteBranchUnchecked ? null : remoteFoundRefs.has(name);
+        const githubUrl = repoGithubUrl && existsRemote === true
+          ? `${repoGithubUrl}/tree/${name.split("/").map(encodeURIComponent).join("/")}`
+          : null;
+        return {
+          name,
+          ...(checkedOutBranchRef === name ? { isCheckedOut: true } : {}),
+          ...(riskBranchName === name ? { isLaneBranch: true } : {}),
+          existsLocal: localBranchSet.has(name),
+          existsRemote,
+          otherLaneNames: [...(otherLanesByBranch.get(name) ?? [])],
+          ...(protectedBranches.has(name) ? { isProtected: true } : {}),
+          ...(githubUrl ? { githubUrl } : {}),
+        };
+      });
       const unpushedCommitCount = unpushed?.count ?? 0;
       // Not checked is not saved: every reader of this flag asks before it goes on.
       const hasUnpushedCommits = unpushedCommitCount > 0 || unpushed?.unchecked === true;
-      const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
       const activePtyCount = teardownDeps?.ptyService?.countActiveForLane(laneId) ?? 0;
       const activeWatcherCount = teardownDeps?.fileWatcherService?.countActiveForWorkspace(laneId) ?? 0;
@@ -10409,11 +10667,19 @@ export function createLaneService({
         branchRef: row.branch_ref ?? null,
         dirty: work.dirty,
         ...(work.files > 0 ? { changedFileCount: work.files } : {}),
+        ...(work.changedFiles.length > 0 ? { changedFiles: work.changedFiles } : {}),
+        ...(checkedOutBranchRef !== undefined ? { checkedOutBranchRef } : {}),
+        ...(branchMismatch ? { branchMismatch: true } : {}),
+        ...(relatedBranches.length > 0 ? { relatedBranches } : {}),
+        ...(repoGithubUrl ? { repoGithubUrl } : {}),
+        remoteHostKind,
+        ...(work.nestedRepoWarning ? { nestedRepoWarning: work.nestedRepoWarning } : {}),
         hasUnpushedCommits,
         unpushedCommitCount,
         ...(unpushed?.unchecked ? { unpushedUnchecked: true } : {}),
         ...(unpushed?.folderOnly ? { folderOnlyCommitCount: unpushed.folderOnly } : {}),
         remoteBranchExists,
+        ...(remoteBranchUnchecked ? { remoteBranchUnchecked: true } : {}),
         activeChatCount,
         activePtyCount,
         activeWatcherCount,

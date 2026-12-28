@@ -22,7 +22,7 @@ import { dismissToast, showToast, type ToastInput } from "../../app/toast/toastS
 import { removeCloudLane } from "../../cloudLane/cloudLaneRemoval";
 import { withChatPin } from "../../chat/chatMachinePin";
 import { runLaneDeleteBatchWithConcurrency } from "../lanePageModel";
-import { branchName, laneDeleteLoss, type LaneDeletePick } from "./laneDeletePlan";
+import { branchName, laneDeleteLoss, readLaneDeleteWork, remoteHostDisplayName, type LaneDeletePick, type LaneDeleteWork } from "./laneDeletePlan";
 
 /** What one lane's delete did. */
 export type LaneDeleteOutcome = {
@@ -51,12 +51,92 @@ function errorText(error: unknown, options?: { leadProtected?: boolean }): strin
     return `Update ${BRAND.NAME} on that computer to delete this lane from Delete Lead.`;
   }
   // The check found nothing, and something changed since. A refusal that a second look can't change has no such advice.
-  if (/enable force delete/i.test(text)) return "It has new changes since the check. Delete it again to see them.";
+  if (/enable force delete/i.test(text)) return "It has new changes since the check. Review its warning and try again.";
   return plainErrorText(error, `${BRAND.NAME} didn't get an answer. Try again in a moment.`);
 }
 
 function count(value: number, noun: string): string {
   return `${value} ${noun}${value === 1 ? "" : "s"}`;
+}
+
+function lossFingerprint(pick: LaneDeletePick, answer: LaneDeleteWork): string {
+  return JSON.stringify(
+    laneDeleteLoss(pick.target, answer, pick.choices)
+      .map(({ kind, laneId, branchRef, dirty, files, ahead, reason }) =>
+        JSON.stringify([kind, laneId, branchRef, dirty, files, ahead, reason]))
+      .sort(),
+  );
+}
+
+/**
+ * Checks a single lane's fresh risk against what the person confirmed.
+ * Returns null when safe to proceed, or the specific blocker reason.
+ */
+export function comparePreflightWork(pick: LaneDeletePick, fresh: LaneDeleteWork): string | null {
+  const { target, work, choices } = pick;
+  if (target.place.kind === "local") {
+    // Only stop preflight if the worktree switched branches AFTER the dialog previewed it.
+    if (fresh.branchMismatch && (!work.branchMismatch || fresh.checkedOutBranchRef !== work.checkedOutBranchRef)) {
+      const expected = branchName(target.branchRef) || "this lane's branch";
+      return fresh.checkedOutBranchRef
+        ? `Folder switched to "${branchName(fresh.checkedOutBranchRef)}" instead of "${expected}". Review the branches and try again.`
+        : `Checked-out branch changed from "${expected}". Review the branches and try again.`;
+    }
+    if (fresh.nestedRepoWarning) return fresh.nestedRepoWarning;
+    if (target.branchRef != null && fresh.checkedBranchRef !== target.branchRef) {
+      return `The branch for ${target.laneName} changed. Review it before trying again.`;
+    }
+    if (work.canBindBranch && !fresh.canBindBranch) {
+      return `This computer couldn't confirm branch protections for ${target.laneName}. Review it before trying again.`;
+    }
+  }
+  if (choices.keepChats && !fresh.canKeepChats) {
+    return `This computer can't keep chats for ${target.laneName}. Review its options before trying again.`;
+  }
+  const restedChanged = work.restedAt != null && fresh.restedAt !== work.restedAt;
+  if (
+    (fresh.unchecked && (!work.unchecked || !work.asleep || !fresh.asleep))
+    || restedChanged
+    || fresh.asleep !== work.asleep
+    || (work.copyKept && !fresh.copyKept)
+    || fresh.running > work.running
+    || lossFingerprint(pick, fresh) !== lossFingerprint(pick, work)
+  ) {
+    return `The work or state of ${target.laneName} changed since it was checked. Review it before trying again.`;
+  }
+  return null;
+}
+
+export type LaneDeletePreflightResult = {
+  ok: boolean;
+  /** Per-row failure messages for rows that failed preflight. */
+  issues: Record<string, string>;
+  /** Updated work readings captured during preflight so the dialog immediately reflects fresh risk. */
+  freshWork: Record<string, LaneDeleteWork>;
+};
+
+/**
+ * Preflights all selected lane targets BEFORE starting any destructive delete.
+ * Catches branch mismatches, nested repo blockers, newly dirty files, new commits,
+ * and changed running state across the whole selection so no earlier lane is deleted
+ * before a later lane blocks. Execution-time checks still run for races.
+ */
+export async function preflightLaneDeletePicks(picks: readonly LaneDeletePick[]): Promise<LaneDeletePreflightResult> {
+  const issues: Record<string, string> = {};
+  const freshWork: Record<string, LaneDeleteWork> = {};
+  const checkable = picks.filter((pick) => pick.target.place.kind === "local" || pick.target.place.kind === "cloud");
+  await runLaneDeleteBatchWithConcurrency(checkable, async (pick) => {
+    const { target } = pick;
+    try {
+      const fresh = await readLaneDeleteWork(target, { throwOnReadError: target.place.kind === "local" });
+      freshWork[target.key] = fresh;
+      const problem = comparePreflightWork(pick, fresh);
+      if (problem) issues[target.key] = problem;
+    } catch (error) {
+      issues[target.key] = errorText(error, { leadProtected: target.expectedSessionIds !== undefined });
+    }
+  });
+  return { ok: Object.keys(issues).length === 0, issues, freshWork };
 }
 
 type RowMark = {
@@ -94,11 +174,11 @@ function markRow(store: AppStoreApi, pin: OpenProjectBinding, laneId: string): R
   };
 }
 
-function whatStayed(result: DeleteLaneResult, branch: string): string[] {
+function whatStayed(result: DeleteLaneResult, branch: string, hostLabel: string | null): string[] {
   return (result.warnings ?? []).map(({ step, message }) => {
     const why = plainErrorText(new Error(message), "Try again in a moment.");
     if (step === "git_branch_delete") return `The branch ${branch} stays on that computer: ${why}`;
-    if (step === "git_remote_branch_delete") return `The branch ${branch} stays on GitHub: ${why}`;
+    if (step === "git_remote_branch_delete") return `The branch ${branch} stays on ${hostLabel ?? "remote"}: ${why}`;
     return why;
   });
 }
@@ -124,6 +204,9 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   }
   const common = {
     expectedBranchRef: target.branchRef,
+    ...(pick.work.branchMismatch ? { allowBranchMismatch: true } : {}),
+    ...(pick.extraLocalBranches?.length ? { extraLocalBranches: [...pick.extraLocalBranches] } : {}),
+    ...(pick.extraRemoteBranches?.length ? { extraRemoteBranches: [...pick.extraRemoteBranches] } : {}),
     force: pick.takeWork,
     deleteBranch: choices.localBranch,
     ...(choices.githubBranch ? { deleteRemoteBranch: true, remoteName: "origin" } : {}),
@@ -169,11 +252,11 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
       chatPin.kind === "remote" ? check : undefined,
     ));
     row.leaveWhenGone();
-    const stays = whatStayed(result, branchName(target.branchRef));
+    const stays = whatStayed(result, branchName(target.branchRef), remoteHostDisplayName(pick.work.remoteHostKind));
     const kept = result.keptChats?.reopened.length ?? 0;
     const lost = result.keptChats?.failed ?? 0;
     if (choices.keepChats && (!result.keptChats || lost > 0)) {
-      stays.push(`${kept > 0 ? count(lost, "chat") : "Its chats"} couldn't move to the main checkout. They are in Settings › Deleted & Archived.`);
+      stays.push(`${kept > 0 ? count(lost, "chat") : "Its chats"} couldn't move to Main checkout. They are in Settings › Deleted & Archived.`);
     }
     return {
       pick,
@@ -181,7 +264,7 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
       stays,
       copied: result.savedWork != null,
       saved: result.savedWork ?? null,
-      keptChats: kept > 0 ? `${kept === 1 ? "Its chat goes" : `Its ${kept} chats go`} on in the main checkout.` : null,
+      keptChats: kept > 0 ? `${kept === 1 ? "Its chat continues" : `Its ${kept} chats continue`} in Main checkout.` : null,
     };
   } catch (error) {
     // The answer was lost, not the delete: a lane that left the list was deleted after all.
@@ -351,17 +434,46 @@ export function laneDeleteStoreInFront(): AppStoreApi {
   return workViewStoreForProject(root.projectBinding?.key ?? root.project?.rootPath);
 }
 
+export type RunLaneDeletesOptions = {
+  /** Run a preflight check across all selected picks before deleting anything. Defaults to true when not a Lead run (Lead runs its own full preflight). */
+  preflight?: boolean;
+  /** Suppress failure toast when the calling dialog stays open and shows inline row errors. */
+  inlineFailures?: boolean;
+};
+
+export type RunLaneDeletesResult = {
+  outcomes: LaneDeleteOutcome[];
+  done: boolean;
+  subjectError?: string | null;
+  preflightFailed?: boolean;
+  freshWork?: Record<string, LaneDeleteWork>;
+};
+
 /**
  * Deletes the lanes the person confirmed and says how it went: one toast that
  * follows it and turns into the result (what went, what stayed and why), and a
- * "deleting" mark on each lane's row. Delete Lead can stay open for a retry. `subject`
- * goes last, and only when every lane went. Resolves with what each lane did.
+ * "deleting" mark on each lane's row. Dialogs stay open on partial failure so
+ * completed items collapse and failed items explain themselves inline.
  */
 export async function runLaneDeletes(
   store: AppStoreApi,
   picks: readonly LaneDeletePick[],
   subject?: LaneDeleteSubject,
-): Promise<{ outcomes: LaneDeleteOutcome[]; done: boolean; subjectError?: string | null }> {
+  options?: RunLaneDeletesOptions,
+): Promise<RunLaneDeletesResult> {
+  const shouldPreflight = options?.preflight === true && picks.length > 0;
+  if (shouldPreflight) {
+    const check = await preflightLaneDeletePicks(picks);
+    if (!check.ok) {
+      const outcomes: LaneDeleteOutcome[] = picks.map((pick) => ({
+        pick,
+        deleted: false,
+        stays: check.issues[pick.target.key] ? [check.issues[pick.target.key]!] : [],
+      }));
+      return { outcomes, done: false, preflightFailed: true, freshWork: check.freshWork };
+    }
+  }
+
   const id = laneDeleteToastId(picks);
   const outcomes = new Map<LaneDeletePick, LaneDeleteOutcome>();
   const what = subject?.name ?? (picks.length === 1 ? picks[0]!.target.laneName : count(picks.length, "lane"));
@@ -401,12 +513,17 @@ export async function runLaneDeletes(
       subjectError = errorText(error);
     }
   }
-  // A blocked Lead was never attempted. Its row errors belong to those
-  // rows, not to a second failure of the Lead chat itself.
-  const reason = rowsDone ? subjectError : "Not all of its lanes or chats were deleted. Try again to finish.";
-  // With no lanes, the chat's own "Deleted" notice with its Undo says it.
-  const result = subject && !picks.length && !subjectError ? null : resultToast(all, subject ? { name: subject.name, error: reason } : null);
-  if (result) showToast({ id, ...result });
-  else dismissToast(id);
-  return { outcomes: all, done: rowsDone && subjectError == null, ...(subject ? { subjectError } : {}) };
+  const done = rowsDone && subjectError == null;
+  const reason = rowsDone ? subjectError : "Not all of its lanes or chats were deleted. Review the remaining items, then retry.";
+  // When the calling dialog stays open to show inline progress + row errors, dismiss the
+  // transient progress toast instead of overlapping the dialog footer with a clipped error toast.
+  if (!done && options?.inlineFailures) {
+    dismissToast(id);
+  } else {
+    // With no lanes, the chat's own "Deleted" notice with its Undo says it.
+    const result = subject && !picks.length && !subjectError ? null : resultToast(all, subject ? { name: subject.name, error: reason } : null);
+    if (result) showToast({ id, ...result });
+    else dismissToast(id);
+  }
+  return { outcomes: all, done, ...(subject ? { subjectError } : {}) };
 }

@@ -1192,6 +1192,14 @@ struct CloudLaneDeleteSheet: View {
     return target.unpushed
   }
 
+  private var assessment: LaneDeleteRowAssessment {
+    LaneDeleteRowAssessment.cloud(
+      laneName: target.laneName,
+      unpushed: unpushed,
+      asleep: opened?.restedAt != nil
+    )
+  }
+
   var body: some View {
     NavigationStack {
       ScrollView {
@@ -1203,19 +1211,24 @@ struct CloudLaneDeleteSheet: View {
           if let borrowedWarning = cloudBorrowedDeleteSentence(borrowed, subject: .lane) {
             ADESettingsNotice(message: borrowedWarning, tone: .warn)
           }
-          Text("\(Brand.name) deletes the lane, its computer and its chats.")
+          Text("\(Brand.name) deletes this lane, its \(Brand.cloudName) computer, and its chats.")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
-          if unpushed != false {
-            ADESettingsNotice(
-              message: unpushed == true
-                ? "This lane has work that isn't on GitHub. Deleting the lane deletes \(Brand.cloudName)'s saved copy too."
-                : "\(Brand.name) can't tell whether all of this lane's work is on GitHub. Deleting the lane deletes \(Brand.cloudName)'s saved copy too.",
-              tone: .warn
+          if !assessment.reasons.isEmpty {
+            LaneDeleteRiskCallout(
+              laneName: target.laneName,
+              assessment: assessment,
+              style: .standalone,
+              disabled: deleting || opened == nil
             )
             CloudSavedWorkRow(syncService: syncService, laneId: target.laneId, machineKey: target.accountMachineKey)
           }
+        }
+        .padding(16)
+      }
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
           Button(role: .destructive) {
             Task { await delete() }
           } label: {
@@ -1225,14 +1238,18 @@ struct CloudLaneDeleteSheet: View {
                 Text("Deleting…")
               }
             } else {
-              Label("Delete lane", systemImage: "trash")
+              Label(opened == nil ? "Checking…" : "Delete lane", systemImage: "trash")
             }
           }
           .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
           .disabled(deleting || opened == nil)
           .adeInspectable("CloudLane.Delete.Confirm")
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Rectangle().fill(ADEKit.rule).frame(height: 0.75) }
       }
       .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
       .navigationTitle("Delete \(target.laneName)?")

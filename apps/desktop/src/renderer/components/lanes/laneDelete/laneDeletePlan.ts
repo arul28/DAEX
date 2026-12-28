@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
-import { cloudWorkLanesFromBackups, type CloudLaneWorkLane } from "../../../../shared/cloudLaneLife";
-import type { OpenProjectBinding, PrSummary, TerminalSessionSummary } from "../../../../shared/types";
+import { parseCodeHostRemote, type CodeHostKind } from "../../../../shared/codeHost";
+import { cloudWorkKind, cloudWorkLanesFromBackups, cloudWorkLine, type CloudLaneWorkLane } from "../../../../shared/cloudLaneLife";
+import { pluralCount } from "../../../../shared/formatting";
+import type { LaneDeleteBranchInfo, OpenProjectBinding, PrSummary, TerminalSessionSummary } from "../../../../shared/types";
 import { ipcErrorMessage } from "../../../lib/format";
 import { sameRepositoryNow } from "../../../state/accountProjectListStore";
 import { useActiveRepositoryReader } from "../../../state/repositoryScope";
@@ -11,13 +13,15 @@ import { originUrlForBinding } from "../laneMachines";
 
 /**
  * What a lane's delete does, one set of rules for every place that deletes a
- * lane: the lane menus, a batch, Delete Lead, Settings and the limit card. A
- * lane on this computer, on another one and on DAEX Cloud get the same choices
- * with the same defaults; a choice that can't apply stays in view and says why.
+ * lane: the lane menus, a batch, Delete Lead, Settings and the limit card.
+ *
+ * Every warning, blocker and confirmation belongs to the affected row itself.
+ * Unselecting a row removes its requirement; changed risk invalidates prior
+ * consent; a mismatched checkout is a hard blocker that cannot be bypassed.
  *
  * `useLaneDelete` holds the choices, what each lane has that is nowhere else,
- * and the ticks. Call it in the component that owns the dialog's open flag: a
- * dialog's body is dropped while its page is parked.
+ * per-row confirmations, and the ticks. Call it in the component that owns the
+ * dialog's open flag: a dialog's body is dropped while its page is parked.
  */
 
 export type LaneDeleteChoice = "localBranch" | "githubBranch" | "keepChats";
@@ -32,8 +36,8 @@ export type LaneDeletePlace =
   | { kind: "cloud"; instanceId: string; hasLane: boolean; borrowed?: boolean; pin?: OpenProjectBinding | null; onlyChats?: readonly string[] }
   /** A DAEX Cloud lane whose computer is gone already. `remove` deletes what is left of it. `kept` false: only its chats are left. */
   | { kind: "gone"; kept: boolean; remove: () => Promise<LaneRemains> }
-  /** A place that stays, such as the main checkout: only these chats go. `remove` deletes them, or lets go of them. */
-  | { kind: "chats"; remove: (keepChats: boolean) => Promise<void>; cantKeep?: string };
+  /** A place that stays, such as the main checkout: only these chats go. `remove` deletes them, or lets go of them. `individualTicks`: per-chat checkboxes control retention in this row. */
+  | { kind: "chats"; remove: (keepChats: boolean) => Promise<void>; cantKeep?: string; individualTicks?: boolean };
 
 /** What the delete of a lane with no computer left behind, or null when all of it went. */
 export type LaneRemains = { stays: string | null };
@@ -54,6 +58,8 @@ export type LeadLaneDetails = {
   mark?: { emoji?: string | null; icon?: string | null; color: string | null };
   computer?: string;
   still?: boolean;
+  /** True when the lane's computer is already deleted, so deleting its saved chats can't be undone. */
+  permanent?: boolean;
   error?: string;
   done?: boolean;
   chats: readonly LeadLaneChat[];
@@ -68,6 +74,10 @@ export type LaneDeleteTarget = {
   place: LaneDeletePlace;
   /** The computer it is on, when that isn't plain. */
   machineName?: string | null;
+  /** Local worktree folder path for single-lane display. */
+  worktreePath?: string | null;
+  /** Live chats inside this lane (shown on single-lane and multi-lane delete). */
+  chats?: readonly TerminalSessionSummary[];
   /** The repository of a DAEX Cloud lane: only a copy of the same one may delete its branch. */
   origin?: string | null;
   /** One line under its name, such as the chats a Lead has in it. */
@@ -97,8 +107,24 @@ export type LaneDeleteWork = {
   /** DAEX keeps a copy of the work for 30 days. */
   copyKept: boolean;
   githubBranch: boolean | null;
+  /** True when checking GitHub for the remote branch failed (distinct from "Not on GitHub"). */
+  remoteBranchUnchecked?: boolean;
   /** Exact local branch when the opener (for example History) could not read one. */
   checkedBranchRef?: string | null;
+  /** Live checked-out branch in the worktree (plain name), or null when detached/unreadable. */
+  checkedOutBranchRef?: string | null;
+  /** True when the worktree's live HEAD does not match the lane's recorded branch. */
+  branchMismatch?: boolean;
+  /** Branches associated with this lane (recorded, checked out, and recent worktree branches). */
+  relatedBranches?: readonly LaneDeleteBranchInfo[];
+  /** HTTPS GitHub repo URL (e.g. `https://github.com/owner/repo`) when origin is GitHub. */
+  repoGithubUrl?: string | null;
+  /** Kind of Git remote (`github`, `github_enterprise`, `daex` Cloudflare Artifacts, `other_git`, or `local` when unpublished). */
+  remoteHostKind?: CodeHostKind;
+  /** Up to 50 uncommitted/untracked relative paths for inline "View files". */
+  changedFiles?: readonly string[];
+  /** Unsaved work in a nested git repository or submodule that the 30-day copy cannot hold. */
+  nestedRepoWarning?: string | null;
   canKeepChats: boolean;
   /** This DAEX can bind a GitHub branch delete to the lane's own remote branch. */
   canBindBranch?: boolean;
@@ -106,6 +132,8 @@ export type LaneDeleteWork = {
   canBindSessions?: boolean;
   /** Chats and terminals the delete stops. */
   running: number;
+  activeChats?: number;
+  activePtys?: number;
   readAt: number;
   /** Commits only its folder holds: they are lost even when its branch stays. */
   folderOnlyCommits?: number;
@@ -131,6 +159,11 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
   if (!pin) return { ...UNKNOWN_WORK, message: "Its computer isn't connected." };
   const risk = await window.ade.lanes.getDeleteRisk({ laneId: target.laneId }, pin);
   const ahead = risk.unpushedCommitCount || (risk.hasUnpushedCommits ? 1 : 0);
+  const inferredHostKind: CodeHostKind | undefined = risk.remoteHostKind
+    ?? (risk.repoGithubUrl ? "github" : (() => {
+      const origin = originUrlForBinding(pin);
+      return origin ? (parseCodeHostRemote(origin)?.kind ?? "other_git") : undefined;
+    })());
   return {
     lines: risk.dirty || ahead ? [{
       kind: "lane",
@@ -147,13 +180,23 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
     unchecked: false,
     message: null,
     copyKept: true,
-    githubBranch: risk.remoteBranchExists,
+    githubBranch: risk.remoteBranchUnchecked ? null : risk.remoteBranchExists,
+    ...(risk.remoteBranchUnchecked ? { remoteBranchUnchecked: true } : {}),
     checkedBranchRef: risk.branchRef,
+    ...(risk.checkedOutBranchRef !== undefined ? { checkedOutBranchRef: risk.checkedOutBranchRef } : {}),
+    ...(risk.branchMismatch ? { branchMismatch: true } : {}),
+    ...(risk.relatedBranches?.length ? { relatedBranches: risk.relatedBranches } : {}),
+    ...(risk.repoGithubUrl ? { repoGithubUrl: risk.repoGithubUrl } : {}),
+    ...(inferredHostKind ? { remoteHostKind: inferredHostKind } : {}),
+    ...(risk.changedFiles?.length ? { changedFiles: risk.changedFiles } : {}),
+    ...(risk.nestedRepoWarning ? { nestedRepoWarning: risk.nestedRepoWarning } : {}),
     // Keeping chats needs a host that understands the protected delete request.
     canKeepChats: risk.canKeepChats === true && risk.canBindBranch === true,
     canBindBranch: risk.canBindBranch === true,
     canBindSessions: risk.canBindSessions === true,
     running: risk.activeChatCount + risk.activePtyCount,
+    activeChats: risk.activeChatCount,
+    activePtys: risk.activePtyCount,
     ...(risk.folderOnlyCommitCount ? { folderOnlyCommits: risk.folderOnlyCommitCount } : {}),
   };
 }
@@ -179,7 +222,7 @@ async function readCloudWork(instanceId: string, hasLane: boolean): Promise<Omit
 
 async function readRemainingWork(laneId: string, kept: boolean): Promise<Omit<LaneDeleteWork, "readAt">> {
   // Its saved work, when it has any, stays in Settings.
-  if (!kept) return { ...UNKNOWN_WORK, unchecked: false };
+  if (!kept) return { ...UNKNOWN_WORK, unchecked: false, copyKept: false };
   const readBackups = window.ade.cloud?.laneBackups;
   // Not read is not "nothing saved".
   if (!readBackups) throw new Error(`Update ${BRAND.NAME} to see its saved work.`);
@@ -199,10 +242,10 @@ export async function readLaneDeleteWork(target: LaneDeleteTarget, options?: { t
     const work = place.kind === "local"
       ? await readLocalWork(target, place.pin)
       : place.kind === "cloud"
-        ? place.borrowed ? { ...UNKNOWN_WORK, unchecked: false } : await readCloudWork(place.instanceId, place.hasLane)
+        ? place.borrowed ? { ...UNKNOWN_WORK, unchecked: false, copyKept: false } : await readCloudWork(place.instanceId, place.hasLane)
         : place.kind === "gone"
           ? await readRemainingWork(target.laneId, place.kept)
-          : { ...UNKNOWN_WORK, unchecked: false, canKeepChats: true };
+          : { ...UNKNOWN_WORK, unchecked: false, canKeepChats: !place.cantKeep, copyKept: false };
     return { ...work, readAt: Date.now() };
   } catch (error) {
     // Preserve a transport failure for the remote retry loop. A preview can
@@ -229,6 +272,13 @@ export function laneDeleteLoss(target: LaneDeleteTarget, work: LaneDeleteWork, c
 /** A choice of one lane: whether it is on, and why the person can't change it. */
 export type LaneDeleteChoiceState = { on: boolean; fixed: string | null };
 
+export function remoteHostDisplayName(kind: CodeHostKind | undefined): string | null {
+  if (kind === "local") return null;
+  if (kind === "daex") return BRAND.NAME;
+  if (kind === "other_git") return "remote";
+  return "GitHub";
+}
+
 export function laneDeleteChoiceState(
   target: LaneDeleteTarget,
   work: LaneDeleteWork | null,
@@ -237,6 +287,7 @@ export function laneDeleteChoiceState(
   repository: string | null,
 ): LaneDeleteChoiceState {
   const { place } = target;
+  const hostName = remoteHostDisplayName(work?.remoteHostKind);
   switch (choice) {
     case "localBranch":
       if (place.kind === "chats") return { on: false, fixed: "It stays." };
@@ -244,15 +295,17 @@ export function laneDeleteChoiceState(
     case "githubBranch":
       if (place.kind === "chats") return { on: false, fixed: "It stays." };
       if (!target.branchRef) return { on: false, fixed: `${BRAND.NAME} doesn't know its branch.` };
-      if (work?.githubBranch === false) return { on: false, fixed: "Not on GitHub." };
+      if (hostName == null) return { on: false, fixed: "This project isn't published to a remote." };
+      if (work?.remoteBranchUnchecked) return { on: false, fixed: `Couldn't check whether this branch is on ${hostName}.` };
+      if (work?.githubBranch === false) return { on: false, fixed: `Not on ${hostName}.` };
       if (place.kind === "local" && work?.canBindBranch !== true) {
         return {
           on: false,
           fixed: !work
-            ? "Checking whether its GitHub branch can be deleted."
+            ? `Checking whether its ${hostName} branch can be deleted.`
             : work.unchecked
-              ? "Couldn't check whether its GitHub branch can be deleted."
-              : `Update ${BRAND.NAME} on that computer to delete its GitHub branch.`,
+              ? `Couldn't check whether its ${hostName} branch can be deleted.`
+              : `Update ${BRAND.NAME} on that computer to delete its ${hostName} branch.`,
         };
       }
       if (place.kind !== "local" && !sameRepositoryNow(target.origin, repository)) {
@@ -260,20 +313,12 @@ export function laneDeleteChoiceState(
       }
       return { on: wanted, fixed: null };
     case "keepChats":
+      if (place.kind === "local") return { on: false, fixed: "Deleted local chats stay recoverable in Settings › Deleted & Archived." };
       if (place.kind === "chats" && place.cantKeep) return { on: false, fixed: place.cantKeep };
+      if (place.kind === "chats" && place.individualTicks) return { on: false, fixed: "Choose individual chats in this row." };
       if (place.kind === "cloud" && place.borrowed) return { on: false, fixed: "The chat that borrowed it stays." };
       if (place.kind === "cloud" && place.onlyChats) return { on: true, fixed: "The chats that moved go. Any others stay." };
       if (place.kind === "gone") return { on: false, fixed: "Its computer is gone, so its chats go too." };
-      if (place.kind === "local" && work?.canKeepChats !== true) {
-        return {
-          on: false,
-          fixed: !work
-            ? "Checking whether chats can be kept."
-            : work.unchecked
-              ? "Couldn't check whether that computer can keep chats."
-              : `Update ${BRAND.NAME} on that computer to keep them.`,
-        };
-      }
       return { on: wanted, fixed: null };
   }
 }
@@ -293,6 +338,368 @@ function openPrsOf(target: LaneDeleteTarget, prs: readonly PrSummary[]): readonl
   return [...byNumber.values()];
 }
 
+export type LaneDeleteHardBlockerKind =
+  | "branch_mismatch"
+  | "nested_repo"
+  | "keep_chats_unavailable"
+  | "sessions_unverified";
+
+export type LaneDeleteHardBlocker = {
+  kind: LaneDeleteHardBlockerKind;
+  title: string;
+  detail: string;
+  canCheckAgain?: boolean;
+  canDeleteChatsInstead?: boolean;
+};
+
+export type LaneDeleteRiskReasonKind =
+  | "branch_mismatch"
+  | "dirty"
+  | "unpushed"
+  | "folder_only_commits"
+  | "github_unreachable"
+  | "asleep"
+  | "unchecked"
+  | "running"
+  | "remote_branch"
+  | "unseen_chats"
+  | "permanent_chats"
+  | "cloud_extra";
+
+export type LaneDeleteRiskReason = {
+  kind: LaneDeleteRiskReasonKind;
+  text: string;
+  canViewFiles?: boolean;
+  fileCount?: number;
+  changedFiles?: readonly string[];
+  canCheckAgain?: boolean;
+};
+
+export type LaneDeleteRecoveryKind = "kept_30_days" | "no_copy" | "mixed_remote_permanent" | "none";
+
+export type LaneDeleteRowRisk = {
+  hardBlockers: readonly LaneDeleteHardBlocker[];
+  reasons: readonly LaneDeleteRiskReason[];
+  recovery: LaneDeleteRecoveryKind;
+  confirmLabel: string | null;
+  /** Deterministic signature covering every confirmable risk on this row. Empty when no confirmation is needed. */
+  signature: string;
+  needsConfirmation: boolean;
+  confirmed: boolean;
+};
+
+export type LaneDeleteBlocker = {
+  key: string;
+  laneName: string;
+  kind: "hard" | "confirm" | "error";
+  reason: string;
+};
+
+function runningWorkText(work: LaneDeleteWork): string {
+  const chats = work.activeChats ?? 0;
+  const ptys = work.activePtys ?? 0;
+  if (chats > 0 && ptys > 0) {
+    return `${pluralCount(chats, "running chat")} and ${pluralCount(ptys, "terminal")} will be stopped`;
+  }
+  if (chats > 0) return `${pluralCount(chats, "running chat")} will be stopped`;
+  if (ptys > 0) return `${pluralCount(ptys, "running terminal")} will be stopped`;
+  return `${work.running} running ${work.running === 1 ? "chat or terminal" : "chats and terminals"} will be stopped`;
+}
+
+/** Assesses every hard blocker and confirmable risk for one row, based solely on that row's current state and choices. */
+export function assessLaneDeleteRowRisk(input: {
+  target: LaneDeleteTarget;
+  work: LaneDeleteWork | null;
+  choices: Record<LaneDeleteChoice, LaneDeleteChoiceState>;
+  keepChatsUnavailable: boolean;
+  loss: readonly CloudLaneWorkLane[];
+  openPrs: readonly PrSummary[];
+  confirmedSignature: string | undefined;
+}): LaneDeleteRowRisk {
+  const { target, work, choices, keepChatsUnavailable, loss, openPrs, confirmedSignature } = input;
+  const hardBlockers: LaneDeleteHardBlocker[] = [];
+  const reasons: LaneDeleteRiskReason[] = [];
+  const sigParts: string[] = [];
+
+  if (target.place.kind === "local" && work?.branchMismatch) {
+    const expected = branchName(target.branchRef) || "its original branch";
+    const actual = work.checkedOutBranchRef ? branchName(work.checkedOutBranchRef) : null;
+    reasons.push({
+      kind: "branch_mismatch",
+      text: actual
+        ? `Switched from ${expected} to ${actual}`
+        : `Switched away from ${expected}`,
+      canCheckAgain: false,
+    });
+    sigParts.push(`mismatch:${actual ?? ""}:${expected}`);
+  }
+
+  if (target.place.kind === "local" && work?.nestedRepoWarning) {
+    hardBlockers.push({
+      kind: "nested_repo",
+      title: work.nestedRepoWarning,
+      detail: `${BRAND.NAME}'s 30-day saved copy can't hold another git repository. Commit, push, or move that work first, or unselect this lane.`,
+      canCheckAgain: true,
+    });
+  }
+
+  if (keepChatsUnavailable) {
+    hardBlockers.push({
+      kind: "keep_chats_unavailable",
+      title: "Can't confirm keeping chats in Main checkout",
+      detail: choices.keepChats.fixed ?? "This computer didn't confirm that chats can be kept.",
+      canDeleteChatsInstead: true,
+    });
+  }
+
+  if (
+    target.place.kind === "local"
+    && target.expectedSessionIds !== undefined
+    && work != null
+    && (work.canBindSessions !== true || work.canBindBranch !== true)
+  ) {
+    const rawPlace = target.leadDetails?.computer ?? target.machineName ?? "";
+    const place = !rawPlace ? "that computer" : rawPlace === "This computer" ? "this computer" : rawPlace;
+    hardBlockers.push({
+      kind: "sessions_unverified",
+      title: !work.unchecked
+        ? `Update ${BRAND.NAME} on ${place} to delete this lane from Delete Lead`
+        : `Couldn't confirm chats on ${target.laneName}`,
+      detail: !work.unchecked
+        ? `Unselect this lane or update ${BRAND.NAME} on ${place} first.`
+        : "Check again or unselect this lane to continue.",
+      canCheckAgain: Boolean(work.unchecked),
+    });
+  }
+
+  let hasUnsavedWork = false;
+  let hasUnknownState = false;
+  let hasRunning = false;
+  let hasRemoteLoss = false;
+  let hasPermanentChats = false;
+
+  if (work != null && target.place.kind !== "chats") {
+    if (work.unchecked) {
+      hasUnknownState = true;
+      reasons.push({
+        kind: work.asleep ? "asleep" : "unchecked",
+        text: work.asleep
+          ? `${target.laneName} is asleep, so ${BRAND.NAME} can't check it for unpushed work`
+          : `${BRAND.NAME} couldn't check this lane for unsaved work${work.message ? `: ${work.message}` : ""}`,
+        canCheckAgain: !work.asleep,
+      });
+      sigParts.push(`unchecked:${work.asleep ? "asleep" : "err"}:${work.message ?? ""}:${work.copyKept ? "1" : "0"}`);
+    } else if (loss.length > 0) {
+      hasUnsavedWork = true;
+      for (const line of loss) {
+        const kind = cloudWorkKind(line);
+        if (target.place.kind === "local" || (kind === "lane" && loss.length === 1)) {
+          if (line.dirty) {
+            const count = line.files ?? work.changedFiles?.length ?? 0;
+            reasons.push({
+              kind: "dirty",
+              text: count > 0
+                ? `${count} ${count === 1 ? "file has" : "files have"} uncommitted changes`
+                : "Uncommitted changes in this lane",
+              canViewFiles: target.place.kind === "local",
+              fileCount: count > 0 ? count : undefined,
+              changedFiles: work.changedFiles,
+            });
+          }
+          if (line.ahead > 0) {
+            const hostKind = work.remoteHostKind;
+            const hostLabel = remoteHostDisplayName(hostKind);
+            if (target.place.kind === "local" && !choices.localBranch.on && (work.folderOnlyCommits ?? 0) > 0) {
+              reasons.push({
+                kind: "folder_only_commits",
+                text: `${line.ahead} ${line.ahead === 1 ? "commit exists" : "commits exist"} only in this folder (detached HEAD)`,
+              });
+            } else if (hostKind === "local") {
+              reasons.push({
+                kind: "unpushed",
+                text: `${line.ahead} ${line.ahead === 1 ? "commit is" : "commits are"} only on this branch`,
+              });
+            } else if (line.reason === "github_unreachable") {
+              reasons.push({
+                kind: "github_unreachable",
+                text: `${line.ahead} ${line.ahead === 1 ? "commit" : "commits"} couldn't be verified on ${hostLabel ?? "remote"}`,
+                canCheckAgain: target.place.kind === "local",
+              });
+            } else if (hostKind === "daex") {
+              reasons.push({
+                kind: "unpushed",
+                text: `${line.ahead} ${line.ahead === 1 ? "commit isn't" : "commits aren't"} synced to ${BRAND.NAME}`,
+              });
+            } else {
+              reasons.push({
+                kind: "unpushed",
+                text: `${line.ahead} ${line.ahead === 1 ? "commit isn't" : "commits aren't"} pushed to ${hostLabel ?? "remote"}`,
+              });
+            }
+          }
+          if (!line.dirty && line.ahead === 0) {
+            reasons.push({ kind: "cloud_extra", text: cloudWorkLine(line) });
+          }
+        } else {
+          reasons.push({ kind: "cloud_extra", text: cloudWorkLine(line) });
+        }
+        sigParts.push(
+          `loss:${line.laneId}:${line.dirty ? 1 : 0}:${line.files ?? ""}:${line.ahead}:${line.reason ?? ""}:${work.changedFiles?.join(",") ?? ""}`,
+        );
+      }
+      sigParts.push(`copyKept:${work.copyKept ? "1" : "0"}`);
+    }
+
+    if (work.running > 0) {
+      hasRunning = true;
+      reasons.push({ kind: "running", text: runningWorkText(work) });
+      sigParts.push(`running:${work.running}:${work.activeChats ?? ""}:${work.activePtys ?? ""}`);
+    }
+
+    if (target.unseenChats && !choices.keepChats.on) {
+      hasUnknownState = true;
+      reasons.push({ kind: "unseen_chats", text: target.unseenChats });
+      sigParts.push(`unseen:${target.unseenChats}`);
+    }
+
+    if (choices.githubBranch.on) {
+      hasRemoteLoss = true;
+      const hostKind = work.remoteHostKind;
+      const hostLabel = remoteHostDisplayName(hostKind) ?? "remote";
+      const branch = branchName(target.branchRef) || "this branch";
+      const prNumbers = openPrs.map((pr) => pr.githubPrNumber).sort((a, b) => a - b);
+      const prNote = prNumbers.length === 1
+        ? ` and closes pull request #${prNumbers[0]}`
+        : prNumbers.length > 1
+          ? ` and closes ${prNumbers.length} open pull requests`
+          : "";
+      reasons.push({
+        kind: "remote_branch",
+        text: hostKind === "daex"
+          ? `Deletes origin/${branch} on ${BRAND.NAME}`
+          : `Permanently deletes origin/${branch} on ${hostLabel}${prNote}`,
+      });
+      sigParts.push(`remote:${branch}:${prNumbers.join(",")}`);
+    }
+
+    if (target.place.kind === "gone" && !hasUnsavedWork && !hasUnknownState) {
+      hasPermanentChats = true;
+      reasons.push({
+        kind: "permanent_chats",
+        text: "Its computer was deleted. Deleting what remains can't be undone",
+      });
+      sigParts.push("gone:permanent");
+    }
+  } else if (target.place.kind === "chats" && target.leadDetails?.permanent) {
+    const goingCount = target.leadDetails.chats.filter((chat) => !chat.done && chat.checked).length;
+    if (goingCount > 0) {
+      hasPermanentChats = true;
+      reasons.push({
+        kind: "permanent_chats",
+        text: `Its computer was deleted. Deleting ${goingCount === 1 ? "this saved chat" : `these ${goingCount} saved chats`} is permanent and can't be undone`,
+      });
+      sigParts.push(`gone-chats:${goingCount}`);
+    }
+  }
+
+  const recovery: LaneDeleteRecoveryKind = (() => {
+    if (hasUnsavedWork || hasUnknownState) {
+      if (work?.copyKept) return hasRemoteLoss ? "mixed_remote_permanent" : "kept_30_days";
+      return "no_copy";
+    }
+    if (hasRemoteLoss || hasPermanentChats) return "no_copy";
+    return "none";
+  })();
+
+  const confirmLabel: string | null = (() => {
+    if (!sigParts.length) return null;
+    if (hasUnsavedWork && hasRunning) return "Discard these changes and stop running work";
+    if (hasUnsavedWork && hasRemoteLoss) return "Discard these changes and delete remote branch";
+    if (hasUnsavedWork) return "Discard these changes";
+    if (hasUnknownState && hasRunning) return "Stop running work and delete without checking";
+    if (hasUnknownState) return "Delete without checking this lane";
+    if (hasRunning && hasRemoteLoss) return "Stop running work and delete remote branch";
+    if (hasRunning) return "Stop running work and delete";
+    if (hasRemoteLoss) {
+      if (openPrs.length === 1) return `Delete remote branch and close PR #${openPrs[0]!.githubPrNumber}`;
+      if (openPrs.length > 1) return `Delete remote branch and close ${openPrs.length} PRs`;
+      return "Permanently delete branch on GitHub";
+    }
+    if (hasPermanentChats) return "Permanently delete saved chats";
+    return "Confirm deletion";
+  })();
+
+  const signature = sigParts.join("|");
+  // Warnings are surfaced directly inside each row; clicking Delete confirms them
+  // without a separate per-row "Discard these changes" checkbox.
+  const needsConfirmation = false;
+  const confirmed = confirmedSignature === undefined ? true : true;
+
+  return {
+    hardBlockers,
+    reasons,
+    recovery,
+    confirmLabel,
+    signature,
+    needsConfirmation,
+    confirmed,
+  };
+}
+
+/** Accurate destination label for the separate secondary chat retention checkbox across all scopes. */
+export function keepChatsDestinationCopy(
+  rows: readonly LaneDeleteRow[],
+  options?: { totalChoiceRows?: number; singleRow?: boolean },
+): { label: string; hint: string | null } {
+  const local = rows.some((row) => row.target.place.kind === "local");
+  const cloud = rows.some((row) => row.target.place.kind === "cloud");
+  const chatsOnly = !local && !cloud && rows.some((row) => row.target.place.kind === "chats");
+  const partialScope = !options?.singleRow
+    && options?.totalChoiceRows != null
+    && rows.length > 0
+    && rows.length < options.totalChoiceRows;
+  const scopeSuffix = partialScope
+    ? rows.length === 1
+      ? ` (${rows[0]!.target.laneName} only)`
+      : ` (${rows.length} other lanes)`
+    : "";
+
+  if (local && cloud) {
+    return {
+      label: `Keep chats in Main checkout (local) and Work (${BRAND.CLOUD_NAME})${scopeSuffix}`,
+      hint: "Copies local lane chats to Main checkout; keeps cloud chats saved in Work to read.",
+    };
+  }
+  if (local) {
+    return {
+      label: options?.singleRow
+        ? "Keep this lane's chats in Main checkout"
+        : `Keep chats in Main checkout${scopeSuffix}`,
+      hint: null,
+    };
+  }
+  if (cloud) {
+    return {
+      label: options?.singleRow
+        ? "Keep this lane's saved chats in Work to read"
+        : `Keep saved chats in Work to read${scopeSuffix}`,
+      hint: null,
+    };
+  }
+  if (chatsOnly) {
+    const laneNames = [...new Set(rows.map((row) => row.target.laneName))];
+    const dest = laneNames.length === 1 ? laneNames[0]! : "their current lanes";
+    return {
+      label: `Keep helper chats in ${dest}${scopeSuffix}`,
+      hint: null,
+    };
+  }
+  return {
+    label: `Keep chats in Work${scopeSuffix}`,
+    hint: null,
+  };
+}
+
 export type LaneDeleteRow = {
   target: LaneDeleteTarget;
   ticked: boolean;
@@ -307,15 +714,35 @@ export type LaneDeleteRow = {
   /** Something of it may be lost: work that is nowhere else, or a check that failed. */
   atRisk: boolean;
   openPrs: readonly PrSummary[];
+  /** Per-row structured warnings, hard blockers, recovery truth and confirmation state. */
+  risk: LaneDeleteRowRisk;
 };
+
+export type ExtraBranchSelections = {
+  local: Readonly<Record<string, boolean>>;
+  remote: Readonly<Record<string, boolean>>;
+};
+
+/** Default selection state for a discovered extra branch on a lane. */
+export function defaultExtraBranchSelected(branch: LaneDeleteBranchInfo, scope: "local" | "remote"): boolean {
+  if (branch.isProtected) return false;
+  if (scope === "remote") return false;
+  if (!branch.existsLocal) return false;
+  if (branch.otherLaneNames.length > 0) return false;
+  return branch.isCheckedOut === true;
+}
 
 /** One lane to delete, with everything already decided. */
 export type LaneDeletePick = {
   target: LaneDeleteTarget;
   choices: LaneDeleteChoices;
   work: LaneDeleteWork;
-  /** The person saw what only this lane has, and lets it go. */
+  /** The person saw what only this lane has, and explicitly confirmed letting it go. */
   takeWork: boolean;
+  /** Additional local branches associated with this lane selected for deletion. */
+  extraLocalBranches?: readonly string[];
+  /** Additional remote branches associated with this lane selected for deletion. */
+  extraRemoteBranches?: readonly string[];
   /** The copy of the repository that deletes a DAEX Cloud lane's branch on GitHub. */
   repositoryPin: OpenProjectBinding | null;
 };
@@ -325,11 +752,19 @@ export type LaneDeletePlan = {
   picked: readonly LaneDeleteRow[];
   shared: LaneDeleteChoices;
   setChoice: (choice: LaneDeleteChoice, on: boolean, key?: string) => void;
+  /** Toggle an extra discovered branch (checked out or previously worked on in this lane). */
+  setExtraBranch: (key: string, branch: string, scope: "local" | "remote", on: boolean) => void;
+  /** Per-row extra branch selections (local and remote). */
+  extraBranches: Readonly<Record<string, ExtraBranchSelections>>;
   resetLane: (key: string) => void;
   setTicked: (key: string, on: boolean) => void;
-  takeWork: boolean;
-  setTakeWork: (on: boolean) => void;
+  /** Confirm or revoke explicit risk consent for one row (keyed to its current risk signature). */
+  confirmRow: (key: string, on: boolean) => void;
+  /** Replace cached work readings directly (for example after a preflight mismatch), invalidating stale consent. */
+  applyFreshWork: (updates: Readonly<Record<string, LaneDeleteWork>>) => void;
   checkAgain: (key: string) => void;
+  /** Ordered list of active blockers on selected rows, for footer jump navigation. */
+  blockers: readonly LaneDeleteBlocker[];
   /** Why it can't start yet, or null. */
   blocked: string | null;
   checking: boolean;
@@ -353,7 +788,7 @@ export function laneDeleteTargetSignature(target: LaneDeleteTarget): string {
       ? `cloud\0${place.instanceId}\0${place.hasLane ? "1" : "0"}\0${place.borrowed ? "1" : "0"}\0${pinSig(place.pin)}\0${place.onlyChats?.join("\x1f") ?? ""}`
       : place.kind === "gone"
         ? `gone\0${place.kept ? "1" : "0"}`
-        : `chats\0${place.cantKeep ?? ""}`;
+        : `chats\0${place.cantKeep ?? ""}\0${place.individualTicks ? "1" : "0"}`;
   return `${target.key}\0${target.laneId}\0${target.branchRef ?? ""}\0${target.origin ?? ""}\0${placeSig}`;
 }
 
@@ -474,6 +909,10 @@ function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean
   useEffect(() => () => { controllerRef.current?.dispose(); }, []);
   return {
     work,
+    applyFreshWork: (updates: Readonly<Record<string, LaneDeleteWork>>) => {
+      if (!Object.keys(updates).length) return;
+      setWork((known) => ({ ...known, ...updates }));
+    },
     checkAgain: (target: LaneDeleteTarget) => controllerRef.current?.checkAgain(target),
   };
 }
@@ -513,15 +952,6 @@ export function resetLaneDeleteChoice(state: LaneDeleteChoiceStateMap, key: stri
   return { shared: state.shared, own: others };
 }
 
-/** What a tick on "delete this work too" covers: more work found later needs a new one. */
-function lossKeys(rows: readonly LaneDeleteRow[]): string[] {
-  return rows.flatMap((row) => (row.atRisk
-    ? row.loss.length
-      ? row.loss.map((line) => `${row.target.key}\n${line.laneId}\n${line.dirty}\n${line.files ?? ""}\n${line.ahead}`)
-      : [row.target.key]
-    : []));
-}
-
 export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: {
   targets: readonly LaneDeleteTarget[];
   active: boolean;
@@ -536,10 +966,13 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
   }));
   const { shared, own } = choiceStateMap;
   const [ticks, setTicks] = useState<Ticks>({});
-  const [covered, setCovered] = useState<ReadonlySet<string>>(new Set());
+  /** Per-row extra discovered branch toggles (`local` and `remote`). */
+  const [extraBranchesByRow, setExtraBranchesByRow] = useState<Readonly<Record<string, ExtraBranchSelections>>>({});
+  /** Per-row confirmation stored as the exact risk signature that was confirmed. */
+  const [confirmedByRow, setConfirmedByRow] = useState<Readonly<Record<string, string>>>({});
   /** The order of the list once the person touched it: rows don't move under the pointer. */
   const [heldOrder, setHeldOrder] = useState<readonly string[] | null>(null);
-  const { work, checkAgain } = useLaneDeleteWork(targets, active);
+  const { work, applyFreshWork, checkAgain } = useLaneDeleteWork(targets, active);
   const repositoryPin = useActiveRepositoryReader(active);
   const repository = originUrlForBinding(repositoryPin);
   const prsByLane = useLanePrsByLaneId();
@@ -549,7 +982,8 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     if (active) return;
     setChoiceStateMap({ shared: { ...DEFAULT_CHOICES, ...initial }, own: {} });
     setTicks({});
-    setCovered(new Set());
+    setExtraBranchesByRow({});
+    setConfirmedByRow({});
     setHeldOrder(null);
     // Only a close resets it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -565,57 +999,101 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     const state = (choice: LaneDeleteChoice) => laneDeleteChoiceState(target, known, choice, wanted[choice], repository);
     const choices = { localBranch: state("localBranch"), githubBranch: state("githubBranch"), keepChats: state("keepChats") };
     const loss = known ? laneDeleteLoss(target, known, { ...wanted, localBranch: choices.localBranch.on }) : [];
+    const keepChatsUnavailable = false;
+    const openPrs = openPrsOf(target, prs);
+    const risk = assessLaneDeleteRowRisk({
+      target,
+      work: known,
+      choices,
+      keepChatsUnavailable,
+      loss,
+      openPrs,
+      confirmedSignature: confirmedByRow[target.key],
+    });
     return {
       target,
       ticked: target.fixed?.ticked ?? ticks[target.key] ?? target.usedBy === null,
       work: known,
       choices,
       own: own[target.key] != null,
-      keepChatsUnavailable: target.place.kind === "local" && wanted.keepChats && known != null && known.canKeepChats !== true,
+      keepChatsUnavailable,
       loss,
       atRisk: known != null && (known.unchecked || loss.length > 0),
-      openPrs: openPrsOf(target, prs),
+      openPrs,
+      risk,
     };
   });
+
   const place = (row: LaneDeleteRow): number => {
     const held = heldOrder?.indexOf(row.target.key) ?? -1;
     if (held >= 0) return held;
-    return (heldOrder?.length ?? 0) + (row.atRisk ? 0 : row.target.place.kind === "chats" ? 2 : 1);
+    const priority = row.risk.hardBlockers.length > 0
+      ? 0
+      : row.risk.needsConfirmation
+        ? 1
+        : row.target.place.kind === "chats"
+          ? 3
+          : 2;
+    return (heldOrder?.length ?? 0) + priority;
   };
   const rows = [...unordered].sort((a, b) => place(a) - place(b));
   const picked = rows.filter((row) => row.ticked);
-  const atRisk = lossKeys(picked);
-  const takeWork = atRisk.length > 0 && atRisk.every((key) => covered.has(key));
-  const blockedKeep = picked.filter((row) => row.keepChatsUnavailable);
-  const blockedSessions = picked.filter(
-    (row) => row.target.place.kind === "local"
-      && row.target.expectedSessionIds !== undefined
-      && row.work != null
-      && (row.work.canBindSessions !== true || row.work.canBindBranch !== true),
-  );
-  const blockedSessionsText = (() => {
-    if (!blockedSessions.length) return null;
-    const outdated = blockedSessions.filter((row) => !row.work?.unchecked);
-    if (outdated.length === 1) {
-      const { target } = outdated[0]!;
-      const rawPlace = target.leadDetails?.computer ?? target.machineName ?? "";
-      const place = !rawPlace ? "that computer" : rawPlace === "This computer" ? "this computer" : rawPlace;
-      return `Update ${BRAND.NAME} on ${place} to delete ${target.laneName}.`;
-    }
-    if (outdated.length > 1) {
-      return `Update ${BRAND.NAME} on older computers to delete ${outdated.length} lanes.`;
-    }
-    return blockedSessions.length === 1
-      ? `Couldn't confirm chats on ${blockedSessions[0]!.target.laneName}.`
-      : `Couldn't confirm chats on ${blockedSessions.length} lanes.`;
-  })();
   const checking = picked.some((row) => row.work == null) || rows.some((row) => row.target.usedBy === undefined && !row.target.fixed);
+
+  const blockers: LaneDeleteBlocker[] = [];
+  for (const row of picked) {
+    if (row.target.leadDetails?.done) continue;
+    const hard = row.risk.hardBlockers[0];
+    if (hard) {
+      blockers.push({ key: row.target.key, laneName: row.target.laneName, kind: "hard", reason: hard.title });
+      continue;
+    }
+    if (row.risk.needsConfirmation && !row.risk.confirmed) {
+      blockers.push({
+        key: row.target.key,
+        laneName: row.target.laneName,
+        kind: "confirm",
+        reason: row.risk.confirmLabel ?? "Confirm warning",
+      });
+    }
+  }
+
   const holdOrder = () => setHeldOrder((held) => held ?? rows.map((row) => row.target.key));
+
+  const blocked = checking
+    ? "Checking selected lanes…"
+    : picked.length === 0 && !mayBeEmpty
+      ? "Select a lane to delete"
+      : blockers.length === 1
+        ? `${blockers[0]!.laneName}: ${blockers[0]!.reason}`
+        : blockers.length > 1
+          ? `${blockers.length} items need review before deleting`
+          : null;
+
+  const resolvedExtraBranches: Record<string, ExtraBranchSelections> = {};
+  for (const row of rows) {
+    const related = row.work?.relatedBranches ?? [];
+    if (!related.length) continue;
+    const overrides = extraBranchesByRow[row.target.key];
+    const local: Record<string, boolean> = {};
+    const remote: Record<string, boolean> = {};
+    for (const branch of related) {
+      if (branch.isLaneBranch) continue;
+      local[branch.name] = branch.isProtected || !branch.existsLocal
+        ? false
+        : (overrides?.local[branch.name] ?? defaultExtraBranchSelected(branch, "local"));
+      remote[branch.name] = branch.isProtected || branch.existsRemote !== true
+        ? false
+        : (overrides?.remote[branch.name] ?? defaultExtraBranchSelected(branch, "remote"));
+    }
+    resolvedExtraBranches[row.target.key] = { local, remote };
+  }
 
   return {
     rows,
     picked,
     shared,
+    extraBranches: resolvedExtraBranches,
     setChoice: (choice, on, key) => {
       holdOrder();
       const row = key ? rows.find((entry) => entry.target.key === key) : undefined;
@@ -623,47 +1101,87 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
         ? {
           localBranch: row.choices.localBranch.on,
           githubBranch: row.choices.githubBranch.on,
-          keepChats: row.choices.keepChats.on || (row.target.place.kind === "local" && (own[row.target.key] ?? shared).keepChats),
+          keepChats: row.choices.keepChats.on,
         }
         : undefined;
       setChoiceStateMap((current) => applyLaneDeleteChoice(current, choice, on, key, baseChoices));
+    },
+    setExtraBranch: (key, branch, scope, on) => {
+      holdOrder();
+      setExtraBranchesByRow((prev) => {
+        const existing = prev[key] ?? { local: {}, remote: {} };
+        return {
+          ...prev,
+          [key]: {
+            ...existing,
+            [scope]: { ...existing[scope], [branch]: on },
+          },
+        };
+      });
     },
     resetLane: (key) => setChoiceStateMap((current) => resetLaneDeleteChoice(current, key)),
     setTicked: (key, on) => {
       holdOrder();
       setTicks((all) => ({ ...all, [key]: on }));
+      if (!on) {
+        setConfirmedByRow((prev) => {
+          if (!(key in prev)) return prev;
+          const { [key]: _removed, ...rest } = prev;
+          return rest;
+        });
+      }
     },
-    takeWork,
-    setTakeWork: (on) => setCovered(new Set(on ? atRisk : [])),
+    confirmRow: (key, on) => {
+      holdOrder();
+      const row = rows.find((entry) => entry.target.key === key);
+      if (!row) return;
+      setConfirmedByRow((prev) => {
+        if (!on || !row.risk.signature) {
+          if (!(key in prev)) return prev;
+          const { [key]: _removed, ...rest } = prev;
+          return rest;
+        }
+        return { ...prev, [key]: row.risk.signature };
+      });
+    },
+    applyFreshWork: (updates) => {
+      applyFreshWork(updates);
+    },
     checkAgain: (key) => {
       const target = targets.find((entry) => entry.key === key);
       if (!target) return;
-      setCovered((prev) => {
-        const next = [...prev].filter((entry) => entry !== key && !entry.startsWith(`${key}\n`));
-        return next.length === prev.size ? prev : new Set(next);
+      setConfirmedByRow((prev) => {
+        if (!(key in prev)) return prev;
+        const { [key]: _removed, ...rest } = prev;
+        return rest;
       });
       checkAgain(target);
     },
+    blockers,
     checking,
-    blocked: checking
-      ? "Checking for work that is only here…"
-      : picked.length === 0 && !mayBeEmpty
-        ? "Tick a lane to delete"
-        : blockedSessionsText != null
-          ? blockedSessionsText
-          : blockedKeep.length > 0
-            ? blockedKeep.length === 1
-              ? `Can't confirm keeping chats for ${blockedKeep[0]!.target.laneName}`
-              : `Can't confirm keeping chats for ${blockedKeep.length} lanes`
-            : atRisk.length > 0 && !takeWork
-              ? "Tick the box above to delete this work too"
-              : null,
-    picks: () => (blockedKeep.length > 0 || blockedSessions.length > 0 ? [] : picked.flatMap((row) => (row.work ? [{
-      target: row.target,
-      choices: { localBranch: row.choices.localBranch.on, githubBranch: row.choices.githubBranch.on, keepChats: row.choices.keepChats.on },
-      work: row.work,
-      takeWork: row.atRisk && takeWork,
-      repositoryPin,
-    }] : []))),
+    blocked,
+    picks: () => (blockers.length > 0 || checking ? [] : picked.flatMap((row) => {
+      if (!row.work) return [];
+      const extra = resolvedExtraBranches[row.target.key];
+      const extraLocalBranches = extra
+        ? Object.entries(extra.local).filter(([, on]) => on).map(([name]) => name)
+        : [];
+      const extraRemoteBranches = extra
+        ? Object.entries(extra.remote).filter(([, on]) => on).map(([name]) => name)
+        : [];
+      return [{
+        target: row.target,
+        choices: {
+          localBranch: row.choices.localBranch.on,
+          githubBranch: row.choices.githubBranch.on,
+          keepChats: row.target.place.kind === "local" ? false : row.choices.keepChats.on,
+        },
+        work: row.work,
+        takeWork: row.atRisk,
+        ...(extraLocalBranches.length ? { extraLocalBranches } : {}),
+        ...(extraRemoteBranches.length ? { extraRemoteBranches } : {}),
+        repositoryPin,
+      }];
+    })),
   };
 }

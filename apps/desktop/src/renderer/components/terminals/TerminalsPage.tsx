@@ -1064,10 +1064,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         message: borrowedLead(runnerWarning, (
           <>
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
-            <span className="block whitespace-nowrap">
+            <span className="block break-words">
               {permanent ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
             </span>
-            <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
+            <span className="block break-words">Its subagents are deleted too.</span>
           </>
         )),
         icon: <Trash size={16} weight="duotone" />,

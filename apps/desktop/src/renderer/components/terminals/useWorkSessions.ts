@@ -1307,6 +1307,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hydratedLocalSessionsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   /** Retained hydrated IDs queued for authoritative revalidation after Work returns from hidden. */
   const pendingHydratedRevalidationIdsRef = useRef<Set<string>>(new Set());
+  /** Cooldown stamps for background verification of missing retained local rows. */
+  const retainedLocalVerifyAtMsRef = useRef<Map<string, number>>(new Map());
   /** History explicitly loaded while this Work list is visible. */
   const olderLocalRowsRef = useRef<Map<string, TerminalSessionSummary>>(new Map());
   const localSettledPagingEpochRef = useRef(0);
@@ -2827,8 +2829,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         }
       }
       const pendingRevalidations = pendingHydratedRevalidationIdsRef.current;
+      const pageIds = new Set(rows.map((session) => session.id));
+      for (const presentId of pageIds) retainedLocalVerifyAtMsRef.current.delete(presentId);
       if (pendingRevalidations.size > 0) {
-        const pageIds = new Set(rows.map((session) => session.id));
         for (const hydratedId of [...pendingRevalidations]) {
           if (pageIds.has(hydratedId) || !hydratedLocal.has(hydratedId)) {
             pendingRevalidations.delete(hydratedId);
@@ -2836,6 +2839,32 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             openTabIdsToVerify.push(hydratedId);
           }
         }
+      }
+      // Revalidate missing Leads / live / unsettled rows in hydratedLocal or olderLocal
+      // (and missing settled hydratedLocal rows on a slower cooldown) so a missed
+      // delete event can never resurrect a deleted chat across full list refreshes.
+      if (hydratedLocal.size > 0 || olderLocal.size > 0) {
+        const nowMs = Date.now();
+        const queued = new Set(openTabIdsToVerify);
+        const missingCandidates: Array<{ id: string; urgent: boolean; verifiedAtMs: number }> = [];
+        const considerMissing = (entry: TerminalSessionSummary, includeSettled: boolean) => {
+          if (pageIds.has(entry.id) || queued.has(entry.id)) return;
+          const urgent = entry.lead != null
+            || entry.runtimeState === "running"
+            || entry.runtimeState === "waiting-input"
+            || Boolean(entry.pendingInputItemId)
+            || !entry.settledAt;
+          if (!urgent && !includeSettled) return;
+          const verifiedAtMs = retainedLocalVerifyAtMsRef.current.get(entry.id) ?? 0;
+          const cooldownMs = urgent ? 30_000 : 60_000;
+          if (verifiedAtMs > 0 && nowMs - verifiedAtMs < cooldownMs) return;
+          queued.add(entry.id);
+          missingCandidates.push({ id: entry.id, urgent, verifiedAtMs });
+        };
+        for (const entry of hydratedLocal.values()) considerMissing(entry, true);
+        for (const entry of olderLocal.values()) considerMissing(entry, false);
+        missingCandidates.sort((a, b) => (Number(b.urgent) - Number(a.urgent)) || (a.verifiedAtMs - b.verifiedAtMs));
+        for (const item of missingCandidates.slice(0, 6)) openTabIdsToVerify.push(item.id);
       }
       if (hydratedLocal.size > 0 || olderLocal.size > 0) {
         const rowById = new Map(rows.map((session) => [session.id, session] as const));
@@ -2881,17 +2910,22 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
                 return;
               }
               pendingHydratedRevalidationIdsRef.current.delete(verifyId);
+              retainedLocalVerifyAtMsRef.current.set(verifyId, Date.now());
               const verified = fresh && !fresh.archivedAt ? applyPendingLocalWorkGroupToRow(fresh, Date.now()) : null;
               updateRetainedRow(verifyId, verified);
               if (!verified) {
                 hydratedLocalSessionsRef.current.delete(verifyId);
+                retainedLocalVerifyAtMsRef.current.delete(verifyId);
                 setHostSessions((prev) => prev.filter((item) => item.id !== verifyId));
               } else {
-                touchLruMapEntry(hydratedLocalSessionsRef.current, verified.id, verified, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                if (hydratedLocalSessionsRef.current.has(verifyId)) {
+                  touchLruMapEntry(hydratedLocalSessionsRef.current, verified.id, verified, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                }
                 setHostSessions((prev) => upsertSessionByStartedAt(prev, verified));
               }
             })
             .catch(() => {
+              retainedLocalVerifyAtMsRef.current.set(verifyId, Date.now());
               // Keep open tab and keep ID in pendingHydratedRevalidationIdsRef for retry on next refresh.
             });
         }
@@ -3429,6 +3463,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
+    retainedLocalVerifyAtMsRef.current.clear();
     olderLocalRowsRef.current.clear();
     boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
@@ -3511,6 +3546,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
+    retainedLocalVerifyAtMsRef.current.clear();
     olderLocalRowsRef.current.clear();
     boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
@@ -3575,6 +3611,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     for (const hydratedId of hydratedLocalSessionsRef.current.keys()) {
       pendingHydratedRevalidationIdsRef.current.add(hydratedId);
     }
+    retainedLocalVerifyAtMsRef.current.clear();
     olderLocalRowsRef.current.clear();
     localSettledCursorRef.current = null;
     localSettledExhaustedRef.current = false;

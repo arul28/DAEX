@@ -144,23 +144,59 @@ async function readSessions(source: LeadSource): Promise<TerminalSessionSummary[
 const pending = new Map<string, Promise<TerminalSessionSummary[]>>();
 
 export async function readLeadSource(source: LeadSource, current: () => readonly LeadSource[]) {
-  requireSource(source, current());
+  const beforeWait = requireSource(source, current());
   const key = source.pin.key;
   while (pending.has(key)) {
     await withinCheck(pending.get(key)!.catch(() => undefined));
     requireSource(source, current());
   }
+  // Snapshot every session ID already in the local cache before this authoritative
+  // read begins. A remote machine's cached slice lags behind deletions; any session
+  // already known locally that is absent from the owning computer's authoritative
+  // `answer` is stale and must never be resurrected into the review.
+  const beforeStart = requireSource(source, current());
+  const knownBeforeIds = new Set<string>();
+  for (const session of source.sessions) knownBeforeIds.add(session.id);
+  for (const session of beforeWait.sessions) knownBeforeIds.add(session.id);
+  for (const session of beforeStart.sessions) knownBeforeIds.add(session.id);
+
   const request = readSessions(source);
   pending.set(key, request);
   const forget = () => { if (pending.get(key) === request) pending.delete(key); };
   void request.then(forget, forget);
   const answer = await withinCheck(request);
   const now = requireSource(source, current());
-  // A live row can arrive while the list is in flight. Include it in the review,
-  // but only the owning computer's answer can authorize an individual deletion.
-  const sessions = new Map(now.sessions.map((session) => [session.id, session]));
-  for (const session of answer) sessions.set(session.id, session);
+  // Start from the owning computer's authoritative answer. Only merge a row from
+  // `now.sessions` when it was NOT already known before the read (i.e. it genuinely
+  // arrived while the read was in flight), so newly spawned chats still surface for
+  // review while deleted chats are never resurrected from stale remote slices.
+  const sessions = new Map(answer.map((session) => [session.id, session]));
+  for (const session of now.sessions) {
+    if (!sessions.has(session.id) && !knownBeforeIds.has(session.id)) {
+      sessions.set(session.id, session);
+    }
+  }
   return { answer, source: { ...source, sessions: [...sessions.values()] } };
+}
+
+/**
+ * Reads the IDs of chats confirmed in Recently Deleted on a live computer.
+ * Returns `null` for non-live sources or if the list cannot be read (fail closed:
+ * an unreadable list must never classify a missing chat as confirmed deleted).
+ */
+export async function readConfirmedDeletedChatIds(source: LeadSource): Promise<ReadonlySet<string> | null> {
+  if (source.state !== "live") return null;
+  const listDeleted = window.ade.agentChat?.listDeleted;
+  if (typeof listDeleted !== "function") return null;
+  try {
+    const result = await withinCheck(listDeleted({}, source.pin));
+    const chats = Array.isArray(result?.chats) ? result.chats : null;
+    if (!chats) return null;
+    return new Set(chats.map((chat) => chat.id));
+  } catch (error) {
+    console.warn("[leads] reading Recently Deleted chats for reconciliation failed", error);
+    return null;
+  }
 }
 
 /** Follow only subagent edges. A chat taken over by a person starts another family. */
@@ -214,7 +250,9 @@ export function buildLeadLaneRows(lead: TerminalSessionSummary, leadPin: OpenPro
       const lane = source.lanes.find((item) => item.id === laneId);
       const first = group[0]!;
       const primary = (lane?.laneType ?? first.laneType) === "primary" && !whole;
-      const kind = own || primary || source.state === "gone" ? "chats"
+      // Main checkout can never be deleted; when a Lead lives in its own worktree
+      // lane, allow deleting that lane right from Delete Lead too.
+      const kind = primary || source.state === "gone" ? "chats"
         : whole ? "cloud" : source.cloud || !lane ? "unknown" : "lane";
       const chats = group.flatMap((session): LeadRowChat[] => {
         const role = session.id === lead.id ? "lead" : crew.has(session.id) ? "crew" : "other";

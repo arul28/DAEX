@@ -18,9 +18,164 @@ enum CloudBorrowedPreviews {
       return screen(lane: lanes[1]) {
         LaneBatchManageSheet(snapshots: [lanes[1], lanes[2]], onComplete: {})
       }
+    case "duo-delete-ux-single-lane":
+      let target = lanes[1]
+      let risk = LaneDeleteRisk(
+        branchRef: "refs/heads/\(target.lane.branchRef)",
+        dirty: true,
+        changedFileCount: 2,
+        changedFiles: ["apps/ios/ADE/Services/SyncService.swift", "apps/ios/ADE/Views/Lanes/LaneManageSheet.swift"],
+        unpushedCommitCount: 2,
+        remoteBranchExists: true,
+        activeChatCount: 1,
+        relatedBranches: [
+          LaneDeleteBranchInfo(
+            name: target.lane.branchRef,
+            isLaneBranch: true,
+            isCheckedOut: true,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/\(target.lane.branchRef)"
+          ),
+        ],
+        repoGithubUrl: "https://github.com/acme/daex",
+        remoteHostKind: .github
+      )
+      let previewChats = [
+        previewChat(id: "dux-chat-1", lane: target.lane, title: "Fix sync retry loop", toolType: "codex-chat", running: true),
+        previewChat(id: "dux-chat-2", lane: target.lane, title: "Review reconnect backoff", toolType: "claude-chat", running: false),
+      ]
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneManageSheet(
+              previewSnapshot: target,
+              allLaneSnapshots: lanes,
+              previewRisk: risk,
+              previewChats: previewChats,
+              previewComputerName: "MacBook Pro"
+            )
+          }
+      )
+    case "duo-delete-ux-batch-lanes":
+      let syncLane = lanes[1]
+      let otherLane = lanes[2]
+      let syncRisk = LaneDeleteRisk(
+        branchRef: "refs/heads/\(syncLane.lane.branchRef)",
+        dirty: true,
+        changedFileCount: 2,
+        changedFiles: ["apps/ios/ADE/Services/SyncService.swift", "apps/ios/ADE/Views/Lanes/LaneBatchManageSheet.swift"],
+        checkedOutBranchRef: "feat/hotfix-sync",
+        branchMismatch: true,
+        unpushedCommitCount: 1,
+        remoteBranchExists: true,
+        relatedBranches: [
+          LaneDeleteBranchInfo(
+            name: "feat/hotfix-sync",
+            isLaneBranch: false,
+            isCheckedOut: true,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/feat/hotfix-sync"
+          ),
+          LaneDeleteBranchInfo(
+            name: syncLane.lane.branchRef,
+            isLaneBranch: true,
+            isCheckedOut: false,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/\(syncLane.lane.branchRef)"
+          ),
+          LaneDeleteBranchInfo(
+            name: "feat/shared-sync",
+            isLaneBranch: false,
+            isCheckedOut: false,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: ["iphone-leads"],
+            githubUrl: "https://github.com/acme/daex/tree/feat/shared-sync"
+          ),
+        ],
+        repoGithubUrl: "https://github.com/acme/daex",
+        remoteHostKind: .github
+      )
+      let cleanRisk = LaneDeleteRisk(
+        branchRef: "refs/heads/\(otherLane.lane.branchRef)",
+        dirty: false,
+        unpushedCommitCount: 0,
+        remoteBranchExists: true,
+        relatedBranches: [
+          LaneDeleteBranchInfo(
+            name: otherLane.lane.branchRef,
+            isLaneBranch: true,
+            isCheckedOut: true,
+            existsLocal: true,
+            existsRemote: true,
+            otherLaneNames: [],
+            githubUrl: "https://github.com/acme/daex/tree/\(otherLane.lane.branchRef)"
+          ),
+        ],
+        repoGithubUrl: "https://github.com/acme/daex",
+        remoteHostKind: .github
+      )
+      return AnyView(
+        ADEColor.pageBackground.ignoresSafeArea()
+          .sheet(isPresented: .constant(true)) {
+            LaneBatchManageSheet(
+              previewSnapshots: [syncLane, otherLane],
+              previewRisksByLaneId: [syncLane.lane.id: syncRisk, otherLane.lane.id: cleanRisk],
+              previewExpandedIds: [syncLane.lane.id]
+            )
+          }
+      )
     default:
       return nil
     }
+  }
+
+  private static func previewChat(
+    id: String,
+    lane: LaneSummary,
+    title: String,
+    toolType: String,
+    running: Bool
+  ) -> TerminalSessionSummary {
+    TerminalSessionSummary(
+      id: id,
+      laneId: lane.id,
+      laneName: lane.name,
+      ptyId: nil,
+      tracked: false,
+      pinned: false,
+      manuallyNamed: false,
+      goal: nil,
+      toolType: toolType,
+      title: title,
+      status: running ? "running" : "idle",
+      startedAt: DuoSplitFixtureData.iso(1800),
+      endedAt: nil,
+      lastActivityAt: DuoSplitFixtureData.iso(running ? 15 : 600),
+      archivedAt: nil,
+      settledAt: nil,
+      exitCode: nil,
+      transcriptPath: "",
+      headShaStart: nil,
+      headShaEnd: nil,
+      lastOutputPreview: nil,
+      summary: nil,
+      runtimeState: running ? "running" : "idle",
+      resumeCommand: nil,
+      resumeMetadata: nil,
+      chatIdleSinceAt: nil,
+      chatSessionId: nil,
+      pendingInputItemId: nil,
+      orchestrationParentSessionId: nil,
+      spawnKind: nil,
+      lead: nil
+    )
   }
 
   @MainActor

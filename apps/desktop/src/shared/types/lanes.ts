@@ -13,6 +13,7 @@ import type {
 } from "./git";
 import type { TerminalSessionSummary } from "./sessions";
 import type { LaneStart, NewLaneDefaults } from "../laneStart";
+import type { CodeHostKind } from "../codeHost";
 
 // ---------------------------------------------------------------------------
 // Lane types
@@ -666,6 +667,12 @@ export type DeleteLaneArgs = {
   laneId: string;
   /** Exact branch shown at confirmation. Omitted by legacy callers. */
   expectedBranchRef?: string | null;
+  /** Allow deleting a lane whose worktree has a different Git branch checked out. */
+  allowBranchMismatch?: boolean;
+  /** Additional local branch names worked on in this lane to delete too (never deletes protected or checked-out branches). */
+  extraLocalBranches?: string[];
+  /** Additional remote branch names on `remoteName` to delete too (never deletes protected branches). */
+  extraRemoteBranches?: string[];
   /** Maximum session roster confirmed for a protected whole-lane Delete Lead request. */
   expectedSessionIds?: string[];
   deleteBranch?: boolean;
@@ -974,12 +981,46 @@ export type CloudStartBranchArgs = {
   branchRef?: string | null;
 };
 
+/** One Git branch associated with a lane being deleted (recorded, checked out, or previously checked out here). */
+export type LaneDeleteBranchInfo = {
+  /** Plain branch name (no `refs/heads/` prefix). */
+  name: string;
+  /** True when currently checked out in this lane's worktree. */
+  isCheckedOut?: boolean;
+  /** True when this is the lane's recorded/saved branch. */
+  isLaneBranch?: boolean;
+  /** True when the local ref `refs/heads/<name>` currently exists. */
+  existsLocal: boolean;
+  /** True when `origin/<name>` exists, false when confirmed absent, null when remote couldn't be read. */
+  existsRemote: boolean | null;
+  /** Names of other lanes in this project referencing or checking out this branch (empty = only this lane). */
+  otherLaneNames: string[];
+  /** True for the repository base/default branch or primary lane's branch (never auto-deleted). */
+  isProtected?: boolean;
+  /** Direct GitHub web URL to inspect the branch when origin is GitHub and the remote branch exists. */
+  githubUrl?: string | null;
+};
+
 export type LaneDeleteRisk = {
   laneId: string;
   branchRef: string | null;
   dirty: boolean;
   /** How many files `dirty` means. Absent from an older DAEX, and when the work is inside a submodule. */
   changedFileCount?: number;
+  /** Up to 50 uncommitted/untracked relative paths for inline "View files" disclosure. Absent from older hosts. */
+  changedFiles?: string[];
+  /** Live checked-out branch in the worktree (plain name), or null when detached/unreadable. Absent from older hosts. */
+  checkedOutBranchRef?: string | null;
+  /** True when the worktree's live HEAD does not match `branchRef` (and is not detached HEAD). */
+  branchMismatch?: boolean;
+  /** Branches associated with this lane (recorded, checked-out, and recent worktree branches) with usage & GitHub links. */
+  relatedBranches?: LaneDeleteBranchInfo[];
+  /** HTTPS GitHub repository root URL (e.g. `https://github.com/owner/repo`) when origin points to GitHub. */
+  repoGithubUrl?: string | null;
+  /** What kind of remote `origin` points to (`github`, `github_enterprise`, `daex` Cloudflare Artifacts, `other_git`, or `local` when unpublished). */
+  remoteHostKind?: CodeHostKind;
+  /** Unsaved work inside a nested git repo or submodule that DAEX's 30-day copy cannot hold. */
+  nestedRepoWarning?: string | null;
   hasUnpushedCommits: boolean;
   unpushedCommitCount: number;
   /**
@@ -991,6 +1032,8 @@ export type LaneDeleteRisk = {
   /** Commits only the folder holds (it is on no branch): they go with it even when the branch stays. */
   folderOnlyCommitCount?: number;
   remoteBranchExists: boolean;
+  /** True when checking origin for the remote branch failed (distinct from "not on GitHub"). */
+  remoteBranchUnchecked?: boolean;
   activeChatCount: number;
   activePtyCount: number;
   activeWatcherCount: number;

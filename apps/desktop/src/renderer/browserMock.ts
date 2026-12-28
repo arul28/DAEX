@@ -207,6 +207,7 @@ import {
 import { createMockExternalSessionsApi } from "./browserMockExternalSessions";
 import { applyBrowserMockToolsPane } from "./browserMockToolsPane";
 import { applyBrowserMockToolUse } from "./browserMockToolUse";
+import { applyBrowserMockDeleteUx } from "./browserMockDeleteUx";
 import { attachBrowserRuntimeBridge } from "./browserRuntimeBridge";
 import { rendererPlatformAttribute } from "./lib/platform";
 import { applyHostedWebZoom } from "./lib/webZoom";
@@ -9792,8 +9793,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         if (BROWSER_MOCK_DEMO && !browserMockFirstRun()) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
         // `?mockFirstRun` previews first-run setup on top of the gate.
         if (browserMockFirstRun()) return { ...state, completedAt: null, dismissedAt: null };
-        // The gate's previews and the ADE Cloud dashboard preview (`?mockCloud=`) skip the welcome.
-        return (browserMockGateState() || browserMockFlag("mockCloud")) && !state.completedAt && !state.dismissedAt
+        // The gate's previews and preview scenarios (`?mockCloud=`, `?mockDeleteUx=`) skip the welcome.
+        return (browserMockGateState() || browserMockFlag("mockCloud") || browserMockFlag("mockDeleteUx")) && !state.completedAt && !state.dismissedAt
           ? { ...state, dismissedAt: new Date().toISOString() }
           : state;
       },
@@ -15289,6 +15290,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockToolsPane(w.ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   // `?mockToolUse=`: the tools each session uses now (row, chat and CLI header marks).
   applyBrowserMockToolUse(w.ade, { sessions: MOCK_SESSIONS });
+  applyBrowserMockDeleteUx(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS }); // `?mockDeleteUx=1`: synthetic delete/manage UX fixture
   void attachBrowserRuntimeBridge();
   if (browserMockBrainDownScenario() === "updating") {
     // After the mock project has opened; that open clears transition errors.

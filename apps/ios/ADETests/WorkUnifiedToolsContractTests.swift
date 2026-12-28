@@ -262,4 +262,142 @@ final class WorkUnifiedToolsContractTests: XCTestCase {
     XCTAssertNil(model.tab)
     XCTAssertEqual(openTransitions, [true, false])
   }
+
+  @MainActor
+  func testLeadDeletePerRowConsentInvalidationAndBranchMismatchBlocking() throws {
+    let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("ade-lead-risk-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    let service = SyncService(database: database)
+    defer {
+      service.disconnect(clearCredentials: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+
+    // Legacy host omitting new optional risk fields decodes cleanly alongside full modern payload.
+    let legacy = try JSONDecoder().decode(LaneDeleteRisk.self, from: Data(#"{"branchRef":"refs/heads/a","dirty":false}"#.utf8))
+    XCTAssertNil(legacy.branchMismatch)
+    XCTAssertNil(legacy.changedFiles)
+    XCTAssertNil(legacy.relatedBranches)
+    XCTAssertEqual(legacy.resolvedRemoteHostKind, .github)
+
+    let modern = try JSONDecoder().decode(
+      LaneDeleteRisk.self,
+      from: Data(#"{"branchRef":"refs/heads/feat/x","dirty":true,"changedFileCount":2,"changedFiles":["a.swift","b.swift"],"checkedOutBranchRef":"other","branchMismatch":true,"remoteHostKind":"github","repoGithubUrl":"https://github.com/acme/repo","relatedBranches":[{"name":"other","isLaneBranch":false,"isCheckedOut":true,"existsLocal":true,"existsRemote":true,"otherLaneNames":[]},{"name":"feat/x","isLaneBranch":true,"isCheckedOut":false,"existsLocal":true,"existsRemote":true,"otherLaneNames":[]},{"name":"shared","isLaneBranch":false,"isCheckedOut":false,"existsLocal":true,"existsRemote":true,"otherLaneNames":["iphone-leads"]}]}"#.utf8)
+    )
+    XCTAssertEqual(modern.branchMismatch, true)
+    XCTAssertEqual(modern.changedFiles, ["a.swift", "b.swift"])
+    XCTAssertEqual(modern.relatedBranches?.count, 3)
+
+    // Host-aware copy for unpublished local repos and DAEX-hosted Cloudflare Artifacts repos.
+    let localOnlyRisk = LaneDeleteRisk(
+      branchRef: "refs/heads/local-work",
+      dirty: false,
+      unpushedCommitCount: 2,
+      remoteBranchExists: false,
+      remoteHostKind: .local
+    )
+    let localOnlyAssessment = LaneDeleteRowAssessment.local(
+      laneName: "local-work",
+      branchName: "local-work",
+      risk: localOnlyRisk,
+      checkFailed: false,
+      deleteLocalBranch: true,
+      deleteRemoteBranch: false
+    )
+    XCTAssertNotNil(localOnlyRisk.remoteBranchBlocked)
+    XCTAssertEqual(localOnlyAssessment.reasons.first?.text, "2 commits are only on this branch")
+    XCTAssertFalse(localOnlyAssessment.reasons.contains { $0.text.localizedCaseInsensitiveContains("GitHub") })
+
+    let daexHostedRisk = LaneDeleteRisk(
+      branchRef: "refs/heads/artifacts-work",
+      dirty: false,
+      unpushedCommitCount: 1,
+      remoteBranchExists: true,
+      remoteHostKind: .daex
+    )
+    let daexAssessment = LaneDeleteRowAssessment.local(
+      laneName: "artifacts-work",
+      branchName: "artifacts-work",
+      risk: daexHostedRisk,
+      checkFailed: false,
+      deleteLocalBranch: true,
+      deleteRemoteBranch: true
+    )
+    XCTAssertEqual(daexHostedRisk.resolvedRemoteHostKind.remoteCheckLabel, "Delete on \(Brand.name)")
+    XCTAssertTrue(daexAssessment.reasons.contains { $0.text.contains("synced to \(Brand.name)") })
+    XCTAssertFalse(daexAssessment.reasons.contains { $0.text.localizedCaseInsensitiveContains("GitHub") })
+
+    let lead = TerminalSessionSummary(
+      id: "lead", laneId: "own", laneName: "own", ptyId: nil, tracked: false, pinned: false, manuallyNamed: false,
+      goal: nil, toolType: "claude-chat", title: "Lead", status: "idle", startedAt: "2026-12-27T09:00:00Z",
+      endedAt: nil, lastActivityAt: "2026-12-27T09:59:00Z", archivedAt: nil, settledAt: nil, exitCode: nil,
+      transcriptPath: "", headShaStart: nil, headShaEnd: nil, lastOutputPreview: nil, summary: nil,
+      runtimeState: "idle", resumeCommand: nil, resumeMetadata: nil, chatIdleSinceAt: nil, chatSessionId: nil,
+      pendingInputItemId: nil, orchestrationParentSessionId: nil, spawnKind: nil,
+      lead: createDefaultLeadConfig(seed: "lead", promotedAt: "2026-12-27T09:00:00Z")
+    )
+    let helperInOwn = TerminalSessionSummary(
+      id: "helper-own", laneId: "own", laneName: "own", ptyId: nil, tracked: false, pinned: false, manuallyNamed: false,
+      goal: nil, toolType: "codex-chat", title: "Helper in Lead lane", status: "idle", startedAt: "2026-12-27T09:10:00Z",
+      endedAt: nil, lastActivityAt: "2026-12-27T09:58:00Z", archivedAt: nil, settledAt: nil, exitCode: nil,
+      transcriptPath: "", headShaStart: nil, headShaEnd: nil, lastOutputPreview: nil, summary: nil,
+      runtimeState: "idle", resumeCommand: nil, resumeMetadata: nil, chatIdleSinceAt: nil, chatSessionId: nil,
+      pendingInputItemId: nil, orchestrationParentSessionId: "lead", spawnKind: .subagent, lead: nil
+    )
+    let mac = SyncPlace(machineKey: nil, projectId: "p", rootPath: nil)
+    let ownRow = WorkLeadDeleteRow(
+      id: "own", kind: .lane, own: true, name: "lead-lane", branch: "feat/lead", computer: "Mac",
+      place: mac, laneId: "own", listedLaneId: "own", target: nil, cloud: nil, crew: [helperInOwn]
+    )
+    let mismatchRow = WorkLeadDeleteRow(
+      id: "mismatch", kind: .lane, own: false, name: "mismatch-lane", branch: "feat/x", computer: "Mac",
+      place: mac, laneId: "mismatch", listedLaneId: "mismatch", target: nil, cloud: nil, crew: []
+    )
+    let nestedRow = WorkLeadDeleteRow(
+      id: "nested", kind: .lane, own: false, name: "nested-lane", branch: "feat/nested", computer: "Mac",
+      place: mac, laneId: "nested", listedLaneId: "nested", target: nil, cloud: nil, crew: []
+    )
+    let cleanOwnRisk = LaneDeleteRisk(branchRef: "refs/heads/feat/lead", dirty: false, remoteBranchExists: true)
+    let nestedRisk = LaneDeleteRisk(
+      branchRef: "refs/heads/feat/nested",
+      dirty: true,
+      nestedRepoWarning: "Nested git repository at vendor/submod"
+    )
+    let model = WorkLeadDeleteModel(
+      previewPlan: WorkLeadDeletePlan(lead: lead, place: mac, threads: [helperInOwn], threadPlaces: ["helper-own": mac], threadCount: 1),
+      sync: service,
+      rows: [ownRow, mismatchRow, nestedRow],
+      work: ["own": .lane(cleanOwnRisk), "mismatch": .lane(modern), "nested": .lane(nestedRisk)],
+      listed: ["own": [lead, helperInOwn], "mismatch": [], "nested": []]
+    )
+
+    // Branch mismatch is non-blocking with plain-English "Switched from ... to ..."; NO Discard checkbox.
+    let mismatchAssessment = model.assessment(for: mismatchRow)
+    XCTAssertFalse(mismatchAssessment.isHardBlocked)
+    XCTAssertFalse(mismatchAssessment.needsConfirmation)
+    XCTAssertTrue(mismatchAssessment.hasBranchMismatch)
+    XCTAssertTrue(mismatchAssessment.reasons.contains { $0.text == "Switched from feat/x to other" })
+
+    // Exclusive checked-out branch on mismatch defaults selected locally; shared branch does NOT.
+    XCTAssertEqual(model.selectedExtraLocalBranches(for: mismatchRow), ["other"])
+    XCTAssertEqual(model.selectedExtraRemoteBranches(for: mismatchRow), [])
+
+    // Nested git repo remains a hard blocker until unselected.
+    XCTAssertTrue(model.assessment(for: nestedRow).isHardBlocked)
+    XCTAssertFalse(model.canConfirm)
+    model.toggle(nestedRow, false)
+    XCTAssertFalse(model.assessment(for: nestedRow).isHardBlocked)
+    XCTAssertTrue(model.canConfirm)
+
+    // Unchecking Lead's own worktree lane auto-expands it and enables individual helper-chat selection.
+    model.toggle(ownRow, false)
+    XCTAssertTrue(model.opened.contains(ownRow.id))
+    XCTAssertTrue(model.allowsPerChatSelection(ownRow))
+    let helperChat = try XCTUnwrap(model.chats[ownRow.id]?.first { $0.id == "helper-own" })
+    XCTAssertFalse(model.goes(helperChat, in: ownRow))
+    model.toggle(helperChat, in: ownRow, true)
+    XCTAssertTrue(model.goes(helperChat, in: ownRow))
+  }
 }

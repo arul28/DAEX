@@ -24,12 +24,23 @@ export async function describeUnsavedWorktreeWork(worktreePath: string, timeoutM
   return await describeUnsavedSubmoduleWork(worktreePath, timeoutMs);
 }
 
+/** Maximum changed file paths returned by preflight risk checks for "View files". */
+const MAX_REPORTED_CHANGED_FILES = 50;
+
+function parsePorcelainV1Path(line: string): string {
+  const raw = line.slice(3).trim();
+  if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length >= 2) {
+    return raw.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  return raw;
+}
+
 /**
- * How many files of the checkout are not in a commit: what `git status`
- * lists, without what DAEX or the lane's setup wrote. A new folder counts as
- * one. Throws when git can't say.
+ * How many files of the checkout are not in a commit, plus up to 50 of their
+ * relative paths: what `git status` lists, without what DAEX or the lane's
+ * setup wrote. A new folder counts as one. Throws when git can't say.
  */
-export async function countUnsavedFiles(worktreePath: string, timeoutMs = 8_000): Promise<number> {
+export async function listUnsavedFiles(worktreePath: string, timeoutMs = 8_000): Promise<{ count: number; paths: string[] }> {
   const result = await runGit(["status", "--porcelain=v1", "--ignore-submodules=none"], { cwd: worktreePath, timeoutMs });
   if (result.exitCode !== 0) {
     // Git's own reason (a timeout, a missing folder, an index lock), so the
@@ -44,14 +55,27 @@ export async function countUnsavedFiles(worktreePath: string, timeoutMs = 8_000)
     throw result.timedOut ? markExpected(refusal, "environment") : refusal;
   }
   const lines = nonEmptyLines(result.stdout);
-  if (lines.length === 0) return 0;
+  if (lines.length === 0) return { count: 0, paths: [] };
   // ADE's own `.ade/` scaffold, as ADE wrote it, is no one's work: a cloud
   // computer's main checkout of a repository that never committed it would
   // otherwise always read as unsaved, and its lane could never be freed.
   // So is what the setup of a new lane left behind.
   const left = await withoutSetupFiles(worktreePath, lines);
-  // Unknown counts as work.
-  return left.length === 0 ? 0 : await countChangedFilesOutsideAdeScaffold(worktreePath, left.join("\n"), timeoutMs) ?? left.length;
+  if (left.length === 0) return { count: 0, paths: [] };
+  const outside = await listChangedFilesOutsideAdeScaffold(worktreePath, left.join("\n"), timeoutMs);
+  if (outside == null) {
+    return { count: left.length, paths: left.slice(0, MAX_REPORTED_CHANGED_FILES).map(parsePorcelainV1Path) };
+  }
+  return outside;
+}
+
+/**
+ * How many files of the checkout are not in a commit: what `git status`
+ * lists, without what DAEX or the lane's setup wrote. A new folder counts as
+ * one. Throws when git can't say.
+ */
+export async function countUnsavedFiles(worktreePath: string, timeoutMs = 8_000): Promise<number> {
+  return (await listUnsavedFiles(worktreePath, timeoutMs)).count;
 }
 
 function nonEmptyLines(raw: string): string[] {
@@ -128,7 +152,11 @@ async function trackedFolderGone(checkoutPath: string, folder: string): Promise<
  * unless it is exactly a file of ADE's scaffold. Any other tracked change counts.
  * Null when git fails.
  */
-export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, statusStdout: string, timeoutMs: number): Promise<number | null> {
+export async function listChangedFilesOutsideAdeScaffold(
+  checkoutPath: string,
+  statusStdout: string,
+  timeoutMs: number,
+): Promise<{ count: number; paths: string[] } | null> {
   const linkIsOurs = legacyFolderIsLink(checkoutPath);
   const listed = nonEmptyLines(statusStdout).filter((line) => !(linkIsOurs && UNTRACKED_LEGACY_LINK_LINE.test(line)));
   // One look per folder, however many of its files are gone.
@@ -141,14 +169,30 @@ export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, 
   const oldBuild = await Promise.all(listed.map((line) => isOldBuildOpenChange(checkoutPath, line, folderGone)));
   const lines = listed.filter((_, index) => !oldBuild[index]);
   const others = lines.filter((line) => !UNTRACKED_ADE_LINE.test(line));
-  if (others.length === lines.length) return lines.length;
+  if (others.length === lines.length) {
+    return {
+      count: lines.length,
+      paths: others.slice(0, MAX_REPORTED_CHANGED_FILES).map(parsePorcelainV1Path),
+    };
+  }
   const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "--", ...ADE_DIR_NAMES], { cwd: checkoutPath, timeoutMs });
   if (untracked.exitCode !== 0) return null;
   const files = nonEmptyLines(untracked.stdout)
     .map((line) => line.trim())
     .filter((file) => !(linkIsOurs && file === LEGACY_ADE_DIR_NAME));
   const scaffold = await Promise.all(files.map((file) => isAdeScaffoldFile(checkoutPath, file)));
-  return others.length + scaffold.filter((isScaffold) => !isScaffold).length;
+  const nonScaffoldFiles = files.filter((_, index) => !scaffold[index]);
+  return {
+    count: others.length + nonScaffoldFiles.length,
+    paths: [
+      ...others.map(parsePorcelainV1Path),
+      ...nonScaffoldFiles,
+    ].slice(0, MAX_REPORTED_CHANGED_FILES),
+  };
+}
+
+export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, statusStdout: string, timeoutMs: number): Promise<number | null> {
+  return (await listChangedFilesOutsideAdeScaffold(checkoutPath, statusStdout, timeoutMs))?.count ?? null;
 }
 
 /** True when removing the worktree would lose work; see describeUnsavedWorktreeWork. */
@@ -160,6 +204,23 @@ export async function readWorktreeDirty(worktreePath: string, timeoutMs = 8_000)
 export async function readWorktreeWork(worktreePath: string, timeoutMs = 8_000): Promise<{ dirty: boolean; files: number }> {
   const files = await countUnsavedFiles(worktreePath, timeoutMs);
   return { files, dirty: files > 0 || (await describeUnsavedSubmoduleWork(worktreePath, timeoutMs)) !== null };
+}
+
+/** Detailed worktree risk for delete preflight: file count, capped file list, and nested-repo blocker. */
+export async function readWorktreeWorkDetails(
+  worktreePath: string,
+  timeoutMs = 8_000,
+): Promise<{ dirty: boolean; files: number; changedFiles: string[]; nestedRepoWarning: string | null }> {
+  const { count, paths } = await listUnsavedFiles(worktreePath, timeoutMs);
+  const submoduleWarning = count > 0 ? null : await describeUnsavedSubmoduleWork(worktreePath, timeoutMs);
+  const dirty = count > 0 || submoduleWarning !== null;
+  const nestedRepoWarning = dirty ? await describeWorkInOtherRepos(worktreePath, timeoutMs) : null;
+  return {
+    dirty,
+    files: count,
+    changedFiles: paths,
+    nestedRepoWarning,
+  };
 }
 
 const SUBMODULE_INSPECT_MAX_DEPTH = 4;
