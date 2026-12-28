@@ -11,7 +11,10 @@ const mockState = vi.hoisted(() => ({
 vi.mock("node:child_process", () => ({
   spawn: (...args: unknown[]) => mockState.spawn(...args),
 }));
+vi.mock("./cursorSdkAuth", () => ({ getCursorSdkAuthSnapshot: async () => ({ adeKeyPresent: false }) }));
+vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
+import { buildProviderConnections } from "./providerConnectionStatus";
 import {
   claudeKeychainServiceName,
   probeClaudeKeychainLogin,
@@ -127,6 +130,20 @@ describe("per-account credential reads", () => {
     expect(await readClaudeFileLogin(configHome)).toEqual({ source: "claude-credentials-file" });
     expect(asked).toEqual([path.join(configHome, ".credentials.json")]);
     expect(mockState.spawn).not.toHaveBeenCalled();
+  });
+
+  it("reports a Keychain-only Claude login from item attributes without requesting the secret", async () => {
+    setPlatform("darwin");
+    fileReader({});
+    mockState.spawn.mockImplementation(() => fakeSecurityChild(""));
+
+    const { claude } = await buildProviderConnections([]);
+
+    expect(claude.sources[0]).toEqual({ kind: "local-credentials", detected: true, source: "macos-keychain" });
+    expect(mockState.spawn).toHaveBeenCalledTimes(1);
+    expect(mockState.spawn.mock.calls[0]?.[1]).toEqual([
+      "find-generic-password", "-a", expect.any(String), "-s", "Claude Code-credentials",
+    ]);
   });
 
   it("reads Codex auth from the account's home, outranking CODEX_HOME", async () => {

@@ -270,8 +270,9 @@ export async function buildProviderConnections(
   const claudeKeychain = !claudeDefaultCreds && !brokenDefaultProviders?.has("claude") && process.platform === "darwin"
     ? await probeClaudeKeychainLogin()
     : null;
+  const claudeLocalSource = claudeDefaultCreds ?? (claudeKeychain === "present" ? { source: "macos-keychain" as const } : null);
   const claudeEnvAuth = CLAUDE_AUTH_ENV_KEYS.some((key) => Boolean(process.env[key]?.trim()));
-  const claudeSavedLogin = Boolean(claudeDefaultCreds) || claudeKeychain === "present" || claudeEnvAuth || signedInAccounts?.has("claude") === true;
+  const claudeSavedLogin = Boolean(claudeLocalSource) || claudeEnvAuth || signedInAccounts?.has("claude") === true;
   // A helper alone keeps Claude usable, but the read cannot say whether its
   // key works, so the tile reads "Unknown" until a chat or a Re-check runs it.
   const claudeHelperOnly = claudeApiKeyHelper && !claudeSavedLogin;
@@ -287,10 +288,12 @@ export async function buildProviderConnections(
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
   const piRuntimeHealth = getProviderRuntimeHealth("pi");
 
+  type LocalCredentialSource = { source?: "claude-credentials-file" | "macos-keychain" | "codex-auth-file" } | null;
+
   const deriveProviderFlags = (
     provider: "claude" | "codex",
     cli: CliAuthStatus | null,
-    localCreds: Awaited<ReturnType<typeof readClaudeFileLogin>> | Awaited<ReturnType<typeof readCodexCredentials>>,
+    localCreds: LocalCredentialSource,
     otherEvidence: boolean,
   ) => {
     // `installed` is ADE's own pinned copy, the only one chats run on.
@@ -311,7 +314,7 @@ export async function buildProviderConnections(
     return { runtimeDetected, cliAuthenticated, cliExplicitlyUnauthenticated, localCredsDetected, authAvailable, runtimeAvailable };
   };
 
-  const claudeFlags = deriveProviderFlags("claude", claudeCli, claudeDefaultCreds, claudeDiskEvidence);
+  const claudeFlags = deriveProviderFlags("claude", claudeCli, claudeLocalSource, claudeDiskEvidence);
   const codexFlags = deriveProviderFlags("codex", codexCli, codexDefaultCreds, codexDiskEvidence);
   const codexUsageAvailable = Boolean(codexDefaultCreds && !isCodexTokenStale(codexDefaultCreds));
 
@@ -373,7 +376,7 @@ export async function buildProviderConnections(
     flags: ReturnType<typeof deriveProviderFlags>;
     usageAvailable: boolean;
     cli: CliAuthStatus | null;
-    localCreds: Awaited<ReturnType<typeof readClaudeFileLogin>> | Awaited<ReturnType<typeof readCodexCredentials>>;
+    localCreds: LocalCredentialSource;
     credentialExtras?: Record<string, unknown>;
     label: string;
     loginHint: string;
@@ -428,9 +431,9 @@ export async function buildProviderConnections(
   const claude = buildStatus({
     provider: "claude",
     flags: claudeFlags,
-    usageAvailable: Boolean(claudeDefaultCreds) || claudeKeychain === "present",
+    usageAvailable: Boolean(claudeLocalSource),
     cli: claudeCli,
-    localCreds: claudeDefaultCreds,
+    localCreds: claudeLocalSource,
     label: "Claude",
     loginHint: "claude auth login or set ANTHROPIC_API_KEY",
     health: claudeRuntimeHealth,
