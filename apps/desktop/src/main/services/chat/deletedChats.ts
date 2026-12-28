@@ -14,7 +14,7 @@ import type {
 import type { RestoredLaneChats, RestoredLaneChatsArgs } from "../../../shared/types/lanes";
 import type { AgentChatEventEnvelope, AgentChatImportExternalSessionArgs, AgentChatImportExternalSessionResult } from "../../../shared/types/chat";
 import { retractedMessageIds } from "../../../shared/chatTranscript";
-import type { TerminalResumeMetadata } from "../../../shared/types/sessions";
+import type { TerminalResumeMetadata, TrackedAgentCliToolType } from "../../../shared/types/sessions";
 import type { ExternalSessionDetail } from "../../../shared/types/externalSessionDetail";
 import { importProviderLabel } from "../../../shared/externalSessionPolicy";
 import {
@@ -34,6 +34,9 @@ import { getErrorMessage } from "../shared/utils";
 import { createDeletedChatLocator, type DeletedChatSource, type LoggerLike } from "./deletedChatLocator";
 import { DELETED_CHAT_FILES_KEEP_DAYS, pruneKeptChatFiles } from "./deletedChatFiles";
 import { markFeatureFound } from "../onboarding/featureFound";
+import { TRACKED_AGENT_CLI_TOOL_TYPES } from "../../../shared/cliChildSession";
+import { readStoredSessionMetadata } from "../sessions/sessionService";
+import { deletedCliInput } from "./cliSessionLifecycle";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -255,7 +258,7 @@ export type RecordDeletedCliInput = {
  * Saves one deleted agent CLI terminal. Unlike a chat it is kept even without
  * a conversation id: reopening it still brings the CLI back in its lane, fresh.
  */
-function recordDeletedCli(db: DeletedChatsDb, input: RecordDeletedCliInput): boolean {
+function recordDeletedCli(db: DeletedChatsDb, input: RecordDeletedCliInput, origin: "delete" | "lane_delete" = "delete"): boolean {
   const deletedAt = input.deletedAt ?? new Date().toISOString();
   const externalId = input.externalId && isWellFormedExternalSessionId(input.provider, input.externalId)
     ? input.externalId
@@ -266,7 +269,7 @@ function recordDeletedCli(db: DeletedChatsDb, input: RecordDeletedCliInput): boo
        model_id, reasoning_effort, instance_id, config_home, cwd,
        created_at, last_active_at, deleted_at, origin, hidden_at, hidden_reason, reopened_chat_id,
        kind, cli_json
-     ) values (?, ?, ?, ?, ?, ?, ?, ?, null, ?, null, ?, ?, ?, ?, 'delete', ?, ?, null, 'cli', ?)
+     ) values (?, ?, ?, ?, ?, ?, ?, ?, null, ?, null, ?, ?, ?, ?, ?, ?, ?, null, 'cli', ?)
      on conflict(id) do update set
        lane_id = excluded.lane_id,
        lane_name = excluded.lane_name,
@@ -302,6 +305,7 @@ function recordDeletedCli(db: DeletedChatsDb, input: RecordDeletedCliInput): boo
       input.createdAt,
       input.lastActiveAt,
       deletedAt,
+      origin,
       input.hidden ? deletedAt : null,
       input.hidden ? "internal" : null,
       JSON.stringify(input.snapshot),
@@ -420,6 +424,25 @@ export function recordChatsDeletedWithLane(db: DeletedChatsDb, args: {
       origin: "lane_delete",
       record,
     })) recorded += 1;
+  }
+  // A CLI has no chat JSON. The terminal row itself holds its launch and
+  // conversation, including the resume target learned as its process stopped.
+  const terminals = db.all<{
+    id: string; laneId: string; toolType: TrackedAgentCliToolType; title: string; goal: string | null;
+    resumeCommand: string | null; resumeMetadataJson: string | null; transcriptPath: string;
+    startedAt: string; endedAt: string | null; lastActivityAt: string | null;
+  }>(
+    `select id, lane_id as laneId, tool_type as toolType, title, goal,
+            resume_command as resumeCommand, resume_metadata_json as resumeMetadataJson,
+            transcript_path as transcriptPath, started_at as startedAt, ended_at as endedAt, last_output_at as lastActivityAt
+       from terminal_sessions where lane_id = ? and tracked = 1
+        and tool_type in (${TRACKED_AGENT_CLI_TOOL_TYPES.map(() => "?").join(", ")})`,
+    [args.laneId, ...TRACKED_AGENT_CLI_TOOL_TYPES],
+  );
+  for (const row of terminals) {
+    const { resumeMetadata, lineage } = readStoredSessionMetadata(row.resumeMetadataJson);
+    const input = deletedCliInput({ ...row, ...lineage, resumeMetadata }, args.laneName, args.worktreePath);
+    if (input && recordDeletedCli(db, input, "lane_delete") && !input.hidden) recorded += 1;
   }
   return recorded;
 }
@@ -1080,11 +1103,11 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
       // Oldest first, so the newest chat is the newest in the lane again.
       rows = db.all<DeletedChatRow>(
         `select ${ROW_COLUMNS} from deleted_chats d
-          where d.lane_id = ? and d.origin = 'lane_delete' and d.kind is null
+          where d.lane_id = ? and d.origin = 'lane_delete' and (d.kind is null or d.kind = 'cli')
             and d.hidden_at is null and ${CHAT_GONE_SQL}
           order by coalesce(d.last_active_at, d.created_at, d.deleted_at) asc`,
         [args.fromLaneId],
-      ).filter((row) => isExternalProvider(row.externalProvider) && Boolean(row.externalId));
+      ).filter((row) => isExternalProvider(row.externalProvider) && (isCliRow(row) || Boolean(row.externalId)));
     } catch (error) {
       deps.logger.warn("deleted_chats.restored_lane_read_failed", { laneId: args.fromLaneId, error: error instanceof Error ? error.message : String(error) });
       return out;
@@ -1103,10 +1126,10 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
       return new Set<string>();
     });
     for (const row of rows) {
-      if (live.has(`${row.externalProvider}:${row.externalId}`)) continue;
+      if (row.externalId && live.has(`${row.externalProvider}:${row.externalId}`)) continue;
       try {
-        // Neither the agent's copy nor DAEX's kept history: it stays here, as listed.
-        if (!(await reopenSourceFor(row))) {
+        // A CLI can launch fresh in the new folder without a provider copy.
+        if (!isCliRow(row) && !(await reopenSourceFor(row))) {
           out.failed += 1;
           continue;
         }

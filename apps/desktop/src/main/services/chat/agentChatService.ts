@@ -68676,11 +68676,10 @@ export function createAgentChatService(args: {
 
   // Wakes for tracked agent CLIs: typed at the CLI's prompt at a turn
   // boundary (`agentCliWakes.ts`). The later helpers are read at call time.
-  // The native card can outlive every renderer showing this CLI.
+  // A mirrored question belongs to the child. Only the CLI's own cards
+  // hold typed input, even when no renderer is showing the CLI.
   const hasBlockingCliCard = (id: string) =>
-    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request))
-    || collectMirroredChildPendingInputsForParentId(id, { cacheExternal: false, remember: false })
-      .some((request) => !isNonBlockingPendingRequest(request));
+    cliCardInputs.list(id).some((request) => !isNonBlockingPendingRequest(request));
   const {
     agentCliWakeDeferred,
     agentCliTypingDeferred,
@@ -75505,6 +75504,47 @@ export function createAgentChatService(args: {
     };
   };
 
+  // Chats and tracked CLIs share the same capsule and job limits. Only a move
+  // carries schedules. A history-only cloud save must never create another timer.
+  const scheduledWorkForMove = async (
+    sourceSessionId: string,
+    portableText: (value: string) => string,
+    options: { batchMove: boolean; historyOnly: boolean; freeModelPausedWork?: string[] },
+  ): Promise<AgentChatCrossMachineHandoffCapsule["scheduledWork"]> => {
+    // Loaded first, or a move during startup would see no jobs to carry.
+    await scheduledWorkReady;
+    const scheduler = scheduledWorkScheduler;
+    // A batch promises its scheduled work travels; a single move without a
+    // scheduler simply carries none (and so cancels none here).
+    if (!scheduler && options.batchMove) {
+      throw new Error("Scheduled work is not ready yet. Try the batch move again in a moment.");
+    }
+    if (!scheduler || options.historyOnly) return undefined;
+    const activeSchedules = scheduler.list(sourceSessionId)
+      .filter((item) => (item.status === "scheduled" || item.status === "paused") && !item.terminalAt);
+    if (activeSchedules.length > 50) {
+      throw new Error("This session has more than 50 active scheduled jobs. Reduce them before moving it.");
+    }
+    const carried = activeSchedules.map((item) => {
+      const prompt = portableText(item.prompt);
+      if (Buffer.byteLength(prompt, "utf8") > 8_192) {
+        throw new Error(`Scheduled work '${item.id}' has a prompt longer than 8 KB. Shorten it before moving the session.`);
+      }
+      return {
+        id: item.id,
+        kind: item.kind,
+        prompt,
+        ...(item.reason ? { reason: portableText(item.reason).slice(0, 500) } : {}),
+        ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
+        ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
+        ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
+        // DAEX's own pause on an ADE Free Model stays here: the destination makes its own at the next wake.
+        ...((item.pausedFlag && !options.freeModelPausedWork?.includes(item.id)) || item.madeElsewhere ? { paused: true } : {}),
+      };
+    });
+    return carried.length ? carried : undefined;
+  };
+
   const prepareCrossMachineHandoff = async (
     args: AgentChatPrepareCrossMachineHandoffArgs,
     // A lane share move sends the bundle in chunks (`prepareLaneShareMove`),
@@ -75734,44 +75774,9 @@ export function createAgentChatService(args: {
     // lane is named after its branch instead.
     const rawSourceLaneName = lane.laneType === "primary" ? branchRef : lane.name;
     const sourceLaneName = portableText(rawSourceLaneName).slice(0, 200);
-    // Every move carries the chat's live scheduled work (wakeups, crons,
-    // loops); the destination recreates it, and the source cancels only what
-    // the destination says it recreated.
-    let scheduledWork: NonNullable<AgentChatCrossMachineHandoffCapsule["scheduledWork"]> | undefined;
-    // Loaded first, or a move during startup would see no jobs to carry.
-    await scheduledWorkReady;
-    const scheduler = scheduledWorkScheduler;
-    // A batch promises its scheduled work travels; a single move without a
-    // scheduler simply carries none (and so cancels none here).
-    if (!scheduler && args.batchMove) {
-      throw new Error("Scheduled work is not ready yet. Try the batch move again in a moment.");
-    }
-    // A history-only capsule only seeds the provider's history; its restore makes no jobs.
-    if (scheduler && !historyOnly) {
-      const activeSchedules = scheduler.list(sourceSessionId)
-        .filter((item) => (item.status === "scheduled" || item.status === "paused") && !item.terminalAt);
-      if (activeSchedules.length > 50) {
-        throw new Error("This chat has more than 50 active scheduled jobs. Reduce them before moving it.");
-      }
-      const carried = activeSchedules.slice(0, 50).map((item) => {
-        const prompt = portableText(item.prompt);
-        if (Buffer.byteLength(prompt, "utf8") > 8_192) {
-          throw new Error(`Scheduled work '${item.id}' has a prompt longer than 8 KB. Shorten it before moving the chat.`);
-        }
-        return {
-          id: item.id,
-          kind: item.kind,
-          prompt,
-          ...(item.reason ? { reason: portableText(item.reason).slice(0, 500) } : {}),
-          ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
-          ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
-          ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
-          // DAEX's own pause on an ADE Free Model stays here: the destination makes its own at the next wake.
-          ...((item.pausedFlag && !managed.freeModelPausedWork?.includes(item.id)) || item.madeElsewhere ? { paused: true } : {}),
-        };
-      });
-      if (carried.length) scheduledWork = carried;
-    }
+    const scheduledWork = await scheduledWorkForMove(sourceSessionId, portableText, {
+      batchMove: Boolean(args.batchMove), historyOnly, freeModelPausedWork: managed.freeModelPausedWork,
+    });
     // Its live PR watches travel too, each PR by its GitHub coordinates. The
     // destination starts the ones it can; the source stops exactly those and
     // says which stay here. What a watch told rides along while it is small.
@@ -76263,6 +76268,7 @@ export function createAgentChatService(args: {
     const localMachineKey = localCrossMachineKey();
     const parentId = metadata?.orchestrationParentSessionId?.trim() || null;
     const batchMove = args.batchMove;
+    const scheduledWork = await scheduledWorkForMove(row.id, portableText, { batchMove: Boolean(batchMove), historyOnly });
     const capsule: AgentChatCrossMachineHandoffCapsule = {
       version: 1,
       handoffId,
@@ -76302,6 +76308,7 @@ export function createAgentChatService(args: {
       linearIssues: [],
       continuationPrompt: continuationPrompt || CROSS_MACHINE_HANDOFF_DEFAULT_PROMPT,
       ...(gitBundle ? { gitBundle } : {}),
+      ...(scheduledWork ? { scheduledWork } : {}),
       cli: {
         toolType: current.toolType ?? provider,
         provider,
@@ -77473,8 +77480,7 @@ export function createAgentChatService(args: {
       } as unknown as AgentChatSession,
       reusedLane: args.reusedLane,
       reusedSession: args.reusedSession,
-      // A CLI's scheduled work stays on the source machine.
-      scheduledWorkIds: [],
+      scheduledWorkIds: crossMachineScheduledWorkIds(args.capsule),
       cli: args.arrival,
       ...(finished.result.childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
     };
@@ -77500,7 +77506,8 @@ export function createAgentChatService(args: {
     const sessionId = crossMachineDestinationSessionId(handoffId);
     const existing = sessionService.get(sessionId);
     if (existing) {
-      // A retry after the CLI started: the row is the answer.
+      // A retry may find the CLI already started but its schedules only partly restored.
+      await crossMachineDestination.recreateScheduledWork(capsule, sessionId);
       crossMachineDestination.persistHandoffRecord({
         ...args.record,
         state: "complete",
@@ -77587,6 +77594,7 @@ export function createAgentChatService(args: {
     if (launched.notice) notices.push(launched.notice);
     const arrivedGroup = normalizeSessionWorkGroup(capsule.source.workGroup);
     if (arrivedGroup) sessionService.setWorkGroup(sessionId, arrivedGroup);
+    await crossMachineDestination.recreateScheduledWork(capsule, sessionId);
     crossMachineDestination.persistHandoffRecord({
       ...args.record,
       state: "complete",
@@ -101305,7 +101313,7 @@ export function createAgentChatService(args: {
       throw new Error(`Agent session '${normalizedSessionId}' was not found.`);
     }
     const chatBacked = isChatToolType(row.toolType);
-    if (chatBacked) assertChatNotMovedAway(normalizedSessionId, "scheduled_work");
+    assertChatNotMovedAway(normalizedSessionId, "scheduled_work");
     const summary = chatBacked ? await summarizeSessionRow(row) : null;
     if (row.archivedAt || summary?.status === "ended") {
       throw new Error(`Agent session '${normalizedSessionId}' is ended or archived.`);
@@ -116869,11 +116877,8 @@ export function createAgentChatService(args: {
       if (ctoHold) return { reason: ctoHold };
       const row = sessionService.get(schedule.sessionId);
       if (row?.tracked && isTrackedAgentCliToolType(row.toolType)) {
-        // A quiet-output heuristic is not a turn boundary: a CLI can think for
-        // longer than the idle timer without printing. The PTY service checks
-        // provider-specific visible composer markers plus a short quiet window.
-        // The wake is typed text, so background agents alone do not hold it.
-        return ptyService?.canTakeTypedMessage(schedule.sessionId) !== true;
+        // Same as a typed wake: wait for the CLI's prompt and its own blocking cards.
+        return agentCliTypingDeferred(schedule.sessionId);
       }
       // Another live brain runs this chat and fires the row at its own turn
       // boundary; firing it here would start a second provider process. A

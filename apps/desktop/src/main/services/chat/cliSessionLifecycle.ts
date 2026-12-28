@@ -173,6 +173,42 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** A bulk lane delete and a single delete must reopen the same CLI. */
+export function deletedCliInput(
+  row: Pick<TerminalSessionSummary, "id" | "laneId" | "toolType" | "title" | "goal" | "resumeCommand" | "resumeMetadata"
+    | "transcriptPath" | "startedAt" | "lastActivityAt" | "endedAt" | "orchestrationParentSessionId">,
+  laneName: string | null,
+  cwd: string | null,
+): RecordDeletedCliInput | null {
+  const provider = row.resumeMetadata?.provider ?? providerFromTool(row.toolType);
+  // A local Devin CLI has no provider history to import, but can relaunch fresh.
+  if (provider !== "devin" && !isExternalSessionProvider(provider)) return null;
+  const launch = row.resumeMetadata?.launch;
+  return {
+    id: row.id,
+    laneId: row.laneId,
+    laneName,
+    title: text(row.goal) ?? agentCliRowTitle(row.title, row.toolType),
+    provider,
+    externalId: text(row.resumeMetadata?.targetId),
+    modelId: text(launch?.model),
+    instanceId: text(row.resumeMetadata?.instanceId) ?? text(launch?.instanceId),
+    cwd,
+    createdAt: row.startedAt ?? null,
+    lastActiveAt: row.lastActivityAt ?? row.endedAt ?? null,
+    snapshot: {
+      toolType: row.toolType ?? "shell",
+      title: text(row.title),
+      goal: text(row.goal),
+      resumeCommand: text(row.resumeCommand),
+      resumeMetadata: row.resumeMetadata ?? null,
+      transcriptPath: text(row.transcriptPath),
+    },
+    // A spawned worker belongs to its parent and is not listed separately.
+    hidden: Boolean(row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId),
+  };
+}
+
 export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
   const { sessionService, logger } = deps;
 
@@ -223,15 +259,6 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     return sessionService.get(sessionId);
   };
 
-  const snapshotOf = (row: TerminalSessionSummary): DeletedCliSnapshot => ({
-    toolType: row.toolType ?? "shell",
-    title: text(row.title),
-    goal: text(row.goal),
-    resumeCommand: text(row.resumeCommand),
-    resumeMetadata: row.resumeMetadata ?? null,
-    transcriptPath: text(row.transcriptPath),
-  });
-
   /**
    * Deletes a tracked agent CLI: stops it, notes it in Recently deleted (when
    * `remember`, a person's delete), removes the row. `recoverable` is true when
@@ -248,30 +275,9 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
     if (stillLive || peerOwned(settled)) {
       throw new Error("Running terminal sessions must be closed before they can be deleted.");
     }
-    const provider = settled.resumeMetadata?.provider ?? providerFromTool(settled.toolType ?? null);
-    let recoverable = false;
-    if (provider && isExternalSessionProvider(provider)) {
-      const lane = deps.getLane(settled.laneId);
-      const launch = settled.resumeMetadata?.launch ?? null;
-      const targetId = settled.resumeMetadata?.provider === provider ? text(settled.resumeMetadata?.targetId) : null;
-      recoverable = deps.rememberCli({
-        id: settled.id,
-        laneId: settled.laneId,
-        laneName: lane?.name ?? settled.laneName ?? null,
-        title: text(settled.goal) ?? agentCliRowTitle(settled.title, settled.toolType),
-        provider,
-        externalId: targetId,
-        modelId: text(launch?.model),
-        instanceId: text(settled.resumeMetadata?.instanceId) ?? text(launch?.instanceId),
-        cwd: lane?.worktreePath ?? null,
-        createdAt: settled.startedAt ?? null,
-        lastActiveAt: settled.lastActivityAt ?? settled.endedAt ?? null,
-        snapshot: snapshotOf(settled),
-        // Spawned by a chat as its worker: that chat owns it, so it is not listed.
-        hidden: !options.remember
-          || Boolean(settled.orchestrationParentSessionId ?? settled.resumeMetadata?.orchestrationParentSessionId),
-      });
-    }
+    const lane = deps.getLane(settled.laneId);
+    const input = deletedCliInput(settled, lane?.name ?? settled.laneName ?? null, lane?.worktreePath ?? null);
+    const recoverable = input ? deps.rememberCli({ ...input, hidden: !options.remember || input.hidden }) : false;
     sessionService.deleteSession(settled.id);
     return { recoverable };
   };

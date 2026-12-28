@@ -234,6 +234,7 @@ import { createLaneBranchNaming } from "./laneBranchNaming";
 import { createLaneUpstreamPushes } from "./laneUpstreamPush";
 
 import { appleLaneDerivedDataPath, endLaneDeviceOnDisk, releaseLaneAppleDevice } from "../ios/laneDeviceRelease";
+import { isTrackedAgentCliToolType, type TerminalToolType } from "../../../shared/types/sessions";
 import { isChatToolType, sessionActiveKind } from "../../../shared/sessionSpawnNesting";
 import { anotherLaneHoldsUdid, readLaneAppleDeviceRecord } from "../ios/laneDeviceRows";
 import { bareSimulatorPowerOff } from "../ios/simulatorPower";
@@ -5246,29 +5247,26 @@ export function createLaneService({
    * keeps its record and DAEX transcript: they are the chat's only full
    * history, and a reopen or a restore of the lane (`refs/ade/deleted-lanes`)
    * puts it back. They move to the kept folder (`deletedChatFiles.ts`) until
-   * the chat leaves Recently deleted or the keep window ends. The rest go: the
-   * files of chats nothing can reopen (subagents, side chats, chats that never
-   * reached their agent), a terminal's log and snapshot (a lane's CLIs and
-   * shells are not offered in Recently deleted), and every reopen claim. The
-   * agents' own copies stay, as does a CLI deleted on its own before the lane:
-   * its row is gone, so it is not listed here, and Recently deleted previews
-   * its log.
+   * the chat leaves Recently deleted or the keep window ends. A listed
+   * CLI keeps its log in place for the same preview as a single CLI delete.
+   * Shell logs, terminal snapshots and reopen claims go with the lane.
    *
    * Only paths inside this project's `.ade` folder are returned.
    */
   type LaneSessionFiles = {
     sessionIds: string[];
-    /** Each chat's own files, kept or removed as one. */
-    chats: Array<{ id: string; files: string[] }>;
+    /** Each chat's own files or a tracked CLI's recording. */
+    chats: Array<{ id: string; files: string[]; cli: boolean }>;
     /** Terminal files, always removed. */
     files: string[];
   };
   const collectLaneSessionFiles = (laneId: string): LaneSessionFiles => {
     const layout = resolveAdeLayout(projectRoot);
-    let rows: Array<{ id: string; toolType: string | null; transcriptPath: string | null }>;
+    type FileRow = { id: string; tracked: number; toolType: TerminalToolType | null; transcriptPath: string | null };
+    let rows: FileRow[];
     try {
-      rows = db.all<{ id: string; toolType: string | null; transcriptPath: string | null }>(
-        "select id, tool_type as toolType, transcript_path as transcriptPath from terminal_sessions where lane_id = ?",
+      rows = db.all<FileRow>(
+        "select id, tracked, tool_type as toolType, transcript_path as transcriptPath from terminal_sessions where lane_id = ?",
         [laneId],
       );
     } catch (error) {
@@ -5288,21 +5286,22 @@ export function createLaneService({
     const chats: LaneSessionFiles["chats"] = [];
     for (const row of rows) {
       const isChat = isChatToolType(row.toolType);
+      const cli = row.tracked === 1 && isTrackedAgentCliToolType(row.toolType);
       const own = new Set<string>();
-      const add = (candidate: string | null | undefined): void => {
+      const add = (candidate: string, files = isChat || cli ? own : terminalFiles): void => {
         const resolved = inAde(candidate);
-        if (resolved) (isChat ? own : terminalFiles).add(resolved);
+        if (resolved) files.add(resolved);
       };
       if (isChat) {
         for (const file of chatOwnFilePaths(layout, row.id)) add(file);
       } else {
-        add(path.join(layout.cacheDir, "terminal-snapshots", `${safeName(row.id)}.json`));
+        add(path.join(layout.cacheDir, "terminal-snapshots", `${safeName(row.id)}.json`), terminalFiles);
       }
       const transcript = row.transcriptPath?.trim();
       if (transcript) {
         for (const suffix of ["", ".gz", ".rollover.json", ".rollover.pending.json", ".rollover.previous"]) add(`${transcript}${suffix}`);
       }
-      if (isChat) chats.push({ id: row.id, files: [...own] });
+      if (isChat || cli) chats.push({ id: row.id, files: [...own], cli });
     }
     return { sessionIds: rows.map((row) => row.id), chats, files: [...terminalFiles] };
   };
@@ -5340,6 +5339,7 @@ export function createLaneService({
     }
     for (const chat of collected.chats) {
       if (listed.has(chat.id)) {
+        if (chat.cli) continue;
         try {
           keepDeletedChatFiles(layout, chat.id);
         } catch (error) {

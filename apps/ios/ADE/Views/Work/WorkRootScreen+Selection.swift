@@ -1,14 +1,19 @@
 import SwiftUI
 import UIKit
 
+/// The host accepts chat.archive, chat.unarchive and chat.delete for these rows.
+func isWorkAgentSession(_ session: TerminalSessionSummary) -> Bool {
+  isChatSession(session) || terminalIsAgentCli(session)
+}
+
 extension WorkRootListScreen {
   var bulkSelectedSessions: [TerminalSessionSummary] {
     mergedSessions.filter { selectedSessionIds.contains($0.id) }
   }
 
-  /// The selected chats, each with where it is as the person asks.
+  /// The selected agent sessions, each with where it is as the person asks.
   func bulkTargets(where matches: (TerminalSessionSummary) -> Bool = { _ in true }) -> [WorkSessionTarget] {
-    bulkSelectedSessions.filter { isChatSession($0) && matches($0) }
+    bulkSelectedSessions.filter { isWorkAgentSession($0) && matches($0) }
       .map { WorkSessionTarget(session: $0, place: syncService.place(ofRow: $0)) }
   }
 
@@ -20,28 +25,24 @@ extension WorkRootListScreen {
 
   /// Deleting a Lead takes its threads along, so the question says so.
   var bulkDeleteMessage: String {
-    let base = "This permanently removes the saved chat history from \(Brand.name)."
+    let base = "This removes the saved session history from \(Brand.name)."
     let threads = bulkDeleteTargets.compactMap { leadDeletePlan(for: $0.session, at: $0.place)?.threadCount }.reduce(0, +)
     guard threads > 0 else { return base }
     return "\(base) The \(threads) chat\(threads == 1 ? "" : "s") your selected Leads manage go too."
   }
 
   var bulkSelectedDeletableCount: Int {
-    bulkSelectedSessions.filter { session in
-      isChatSession(session)
-    }.count
+    bulkSelectedSessions.filter(isWorkAgentSession).count
   }
 
   var bulkSelectedArchivableCount: Int {
-    bulkSelectedSessions.filter { session in
-      isChatSession(session) && !archivedSessionIds.contains(session.id)
-    }.count
+    let archived = archivedSessionIds
+    return bulkSelectedSessions.filter { isWorkAgentSession($0) && !archived.contains($0.id) }.count
   }
 
   var bulkSelectedRestorableCount: Int {
-    bulkSelectedSessions.filter { session in
-      isChatSession(session) && archivedSessionIds.contains(session.id)
-    }.count
+    let archived = archivedSessionIds
+    return bulkSelectedSessions.filter { isWorkAgentSession($0) && archived.contains($0.id) }.count
   }
 
   func startSelection(_ session: TerminalSessionSummary) {
@@ -133,7 +134,8 @@ extension WorkRootListScreen {
 
   @MainActor
   func performBulkArchive() async {
-    let targets = bulkTargets { !archivedSessionIds.contains($0.id) }
+    let archived = archivedSessionIds
+    let targets = bulkTargets { !archived.contains($0.id) }
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
@@ -163,14 +165,15 @@ extension WorkRootListScreen {
     }
     await reload(refreshRemote: true)
     if failed > 0 {
-      actionErrorMessage = "Archive failed for \(failed) chat\(failed == 1 ? "" : "s")."
+      actionErrorMessage = "Archive failed for \(failed) session\(failed == 1 ? "" : "s")."
     }
     exitSelectionMode()
   }
 
   @MainActor
   func performBulkRestore() async {
-    let targets = bulkTargets { archivedSessionIds.contains($0.id) }
+    let archived = archivedSessionIds
+    let targets = bulkTargets { archived.contains($0.id) }
     guard !targets.isEmpty else { return }
     bulkBusy = true
     defer { bulkBusy = false }
@@ -200,7 +203,7 @@ extension WorkRootListScreen {
     }
     await reload(refreshRemote: true)
     if failed > 0 {
-      actionErrorMessage = "Restore failed for \(failed) chat\(failed == 1 ? "" : "s")."
+      actionErrorMessage = "Restore failed for \(failed) session\(failed == 1 ? "" : "s")."
     }
     exitSelectionMode()
   }
@@ -239,7 +242,7 @@ extension WorkRootListScreen {
     }
     await reload(refreshRemote: true)
     if failed > 0 {
-      actionErrorMessage = "Delete failed for \(failed) chat\(failed == 1 ? "" : "s")."
+      actionErrorMessage = "Delete failed for \(failed) session\(failed == 1 ? "" : "s")."
     }
     exitSelectionMode()
   }
