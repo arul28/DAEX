@@ -42,7 +42,9 @@ let nodeCronModule: typeof NodeCronModule | null = null;
 let mp4MuxerModule: typeof Mp4MuxerModule | null = null;
 
 function loadYaml(): typeof YamlModule {
-  yamlModule ??= loadPackage("yaml") as typeof YamlModule;
+  // A literal require lets Brain bundle YAML. Desktop still loads it on first use,
+  // and unbundled ES modules use the file-relative loader.
+  yamlModule ??= (typeof require === "function" ? require("yaml") : loadPackage("yaml")) as typeof YamlModule;
   return yamlModule;
 }
 
