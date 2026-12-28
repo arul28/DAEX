@@ -888,6 +888,96 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect(startedSlots).toEqual(["default", "b", "c"]);
   });
 
+  it.each([
+    { scenario: "recovery", polls: 3, error: null },
+    { scenario: "last call interval", polls: 1, error: null },
+    { scenario: "failed stop during backoff", polls: 3, error: null, stopAt: 0 },
+    { scenario: "failed stop while busy", polls: 3, error: null, stopAt: 1_000 },
+    { scenario: "failed stop during call readback", polls: 3, error: null, stopAt: 2_000 },
+    { scenario: "exhaustion", polls: 4, error: "outcome_unknown" },
+    { scenario: "other 503", polls: 1, error: "service_unavailable" },
+    { scenario: "stop during backoff", polls: 1, error: "job_cancelled" },
+  ])("keeps the accepted test job and its status key through $scenario", async ({ scenario, polls, error, stopAt }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-status-"));
+    dirs.push(dir);
+    const file = path.join(dir, "project.tar.gz");
+    fs.writeFileSync(file, "packed");
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "nomac", token: "token", apiBase: "https://nomac.example",
+      renewBy: Date.now() + 3_600_000, device: "iphone", checkedAt: Date.now(), account: "account-1",
+      minutes: { included: 100, used: 0, left: 100 }, points: null,
+    };
+    const keys: Array<string | null> = [];
+    const cancel = Promise.withResolvers<Response>();
+    let deadline = 0;
+    let readbacks = 0;
+    const warnings: string[] = [];
+    const reply = (text: string) => Response.json({ result: { content: [{ type: "text", text }] } });
+    const accepted = () => reply('Next: job_status {job_id: "job-1"}');
+    let submissions = 0;
+    let cancels = 0;
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://upload.example/put" });
+      if (url === "https://upload.example/put") return new Response(null);
+      if (url.endsWith("/sync/fetch")) return Response.json({ state: "done", root: "/work/demo" });
+      if (url.endsWith("/tools/tests_run")) {
+        submissions += 1;
+        if (scenario !== "last call interval") return accepted();
+        deadline = Date.now() + 15 * 60_000;
+        vi.setSystemTime(deadline - 400);
+        return Response.json({ state: "running", id: "initial" });
+      }
+      if (url.endsWith("/tools/job_cancel")) {
+        cancels += 1;
+        return stopAt == null ? reply("Cancelled.") : cancel.promise;
+      }
+      if (url.endsWith("/calls/initial")) {
+        expect(Date.now()).toBe(deadline);
+        return accepted();
+      }
+      if (url.endsWith("/calls/call-1")) {
+        readbacks += 1;
+        return reply("All tests passed.");
+      }
+      if (!url.endsWith("/tools/job_status")) throw new Error(`Unexpected call ${url}`);
+      expect(JSON.parse(String(init?.body))).toEqual({ job_id: "job-1" });
+      keys.push(new Headers(init?.headers).get("idempotency-key"));
+      if (scenario === "last call interval") return reply("All tests passed.");
+      if (!error && keys.length === 2) return Response.json({ error: "phone_busy" }, { status: 429 });
+      if (!error && keys.length === 3) return Response.json({ state: "running", id: "call-1" }, { status: 202 });
+      const code = scenario === "other 503" ? "service_unavailable" : "outcome_unknown";
+      return Response.json({ error: { code } }, { status: 503 });
+    };
+    const driver = createNomacDriver({
+      fetcher, touched: () => undefined, client: async () => { throw new Error("unused"); },
+      logger: { warn: (event) => warnings.push(event) },
+    });
+    vi.useFakeTimers();
+    try {
+      const result = driver.test!(phone, { project: { file, size: 6, sha256: "a".repeat(64) }, name: "demo" })
+        .catch((failure: unknown) => failure);
+      await vi.advanceTimersByTimeAsync(stopAt ?? 0);
+      if (stopAt != null) {
+        const stopping = driver.cancelRunningJob!(phone);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect([keys.length, readbacks]).toEqual([1 + stopAt / 1_000, 0]);
+        cancel.resolve(new Response(null, { status: 503 }));
+        expect(await stopping).toBe(false);
+      }
+      if (error === "job_cancelled") expect(await driver.cancelRunningJob!(phone)).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      if (error) expect(await result).toMatchObject({ name: "CloudPhoneError", code: error });
+      else expect(await result).toMatchObject({ failed: false, text: "All tests passed." });
+      expect([submissions, keys.length, cancels]).toEqual([1, polls, error || stopAt != null ? 1 : 0]);
+      expect(keys[0]).toBeTruthy();
+      expect(new Set(keys).size).toBe(1);
+      if (error === "outcome_unknown") expect(warnings).toEqual(expect.arrayContaining(["cloud_phone.call_failed", "cloud_phone.job_abandoned"]));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("never replays a NoMac command on job_status 404 and marks failed terminal jobs as failed", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-job-term-"));
     dirs.push(dir);

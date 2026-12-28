@@ -70,6 +70,7 @@ function phoneEnv(text: string): { env: string } | { refused: CloudPhoneToolAnsw
 
 const CALL_POLL_MS = 1_000;
 const PHONE_BUSY_WAIT_MS = 60_000;
+const JOB_STATUS_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 /** Parts of a project (pages of its file list, pieces of its files) sent at a time: more, and the phone refuses them, or the calls of another chat. */
 const SYNC_CALLS_AT_ONCE = 2;
 /**
@@ -254,6 +255,7 @@ function whyOf(answer: NomacAnswer, otherwise: unknown): string {
 }
 
 const isPhoneBusy = (answer: NomacAnswer): boolean => answer.status === 429 && errorCodeOf(answer) === "phone_busy";
+const isOutcomeUnknown = (answer: NomacAnswer): boolean => answer.status === 503 && errorCodeOf(answer) === "outcome_unknown";
 
 /** Why and when a NoMac session ended, as it answers it. */
 function endOf(session: Record<string, unknown>): CloudPhoneRunEnd {
@@ -411,8 +413,10 @@ function packSingleFileTarGz(filename: string, bytes: Buffer): Buffer {
   return gzipSync(tar);
 }
 
+type ShouldStop = () => boolean | Promise<boolean>;
+
 /** How long a call waits for a phone that is busy: `busyWaitMs` (0: not at all), and never past `by`. */
-type BusyWait = { busyWaitMs?: number; by?: number };
+type BusyWait = { busyWaitMs?: number; by?: number; shouldStop?: ShouldStop };
 
 export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDriver {
   const { fetcher } = ctx;
@@ -428,8 +432,9 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const response = await fetcher(url, { ...init, signal: AbortSignal.timeout(90_000), redirect: "error" });
       const parsed = await response.json().catch(() => null) as unknown;
       const answer: NomacAnswer = { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
-      if (!isPhoneBusy(answer) || Date.now() + CALL_POLL_MS > by) return answer;
+      if (!isPhoneBusy(answer) || await wait.shouldStop?.() || Date.now() + CALL_POLL_MS > by) return answer;
       await sleep(CALL_POLL_MS);
+      if (wait.shouldStop && (await wait.shouldStop() || Date.now() >= by)) return answer;
     }
   }
 
@@ -536,14 +541,35 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   }
 
   /** A tool call NoMac held past 45 s answers `running` with its id: read it back until it ends, within `by`. */
-  async function calledThrough(phone: CloudPhoneHeld, first: NomacAnswer, doing: string, by: number): Promise<NomacAnswer> {
+  async function calledThrough(phone: CloudPhoneHeld, first: NomacAnswer, doing: string, by: number, shouldStop?: ShouldStop): Promise<NomacAnswer> {
     let answer = first;
-    while (answer.status === 200 && answer.body?.state === "running" && typeof answer.body.id === "string") {
-      if (Date.now() >= by) throw new CloudPhoneError(`${doing} is still running at its time limit.`, "tool_timeout");
-      await sleep(CALL_POLL_MS);
-      answer = await nomac(phone, "GET", `/calls/${encodeURIComponent(answer.body.id)}`, undefined, undefined, { by });
+    while ((answer.status === 200 || answer.status === 202) && answer.body?.state === "running" && typeof answer.body.id === "string") {
+      if (await shouldStop?.()) return answer;
+      // A call finishing in the last interval may carry the only copy of the job ID.
+      const remaining = by - Date.now();
+      if (remaining <= 0) throw new CloudPhoneError(`${doing} is still running at its time limit.`, "tool_timeout");
+      await sleep(Math.min(CALL_POLL_MS, remaining));
+      if (await shouldStop?.()) return answer;
+      answer = await nomac(phone, "GET", `/calls/${encodeURIComponent(answer.body.id)}`, undefined, undefined, { by, shouldStop });
     }
     return answer;
+  }
+
+  // Only retry the status question. Reuse its key so a lost response can
+  // be read back without resubmitting the build or test command.
+  async function readJobStatus(
+    phone: CloudPhoneHeld, jobId: string, doing: string, by: number, shouldStop: ShouldStop,
+  ): Promise<NomacAnswer> {
+    const key = newKey();
+    const ask = () => nomac(phone, "POST", "/tools/job_status", { job_id: jobId }, key, { by, shouldStop });
+    let answer = await ask();
+    for (const delay of JOB_STATUS_RETRY_DELAYS_MS) {
+      if (!isOutcomeUnknown(answer) || await shouldStop() || Date.now() + delay >= by) break;
+      await sleep(delay);
+      if (await shouldStop() || Date.now() >= by) break;
+      answer = await ask();
+    }
+    return calledThrough(phone, answer, doing, by, shouldStop);
   }
 
   /**
@@ -643,7 +669,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const read = await readPhone(phone);
       if (read.state === "gone" || read.state === "ended") return "gone";
       const by = Date.now() + 60_000;
-      const answer = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: job }, newKey(), { by }), "Reading the previous build", by);
+      const shouldStop = () => isJobFinished(phone, job);
+      if (shouldStop()) return "ended";
+      const answer = await readJobStatus(phone, job, "Reading the previous build", by, shouldStop);
+      if (shouldStop()) return "ended";
       if (answer.status === 404 || answer.status === 410) {
         markJobFinished(phone, job);
         return "ended";
@@ -707,10 +736,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const by = Date.now() + TOOL_WAIT_MS;
       let answer = await nomac(phone, "POST", `/tools/${name}`, body, newKey());
       if (await isGone(phone, answer)) throw new CloudPhoneGoneError();
-      const commandAccepted = answer.status === 200;
+      const commandAccepted = answer.status === 200 || answer.status === 202;
       if (commandAccepted) ctx.touched(phone);
       answer = await calledThrough(phone, answer, doing, by);
-      // Once the initial POST /tools/<name> was accepted (200), ANY subsequent phone-loss or stopping response
+      // Once the initial POST /tools/<name> was accepted (200 or 202), ANY subsequent phone-loss or stopping response
       // (including `/calls/<id>` returning `phone_stopping`) must NOT trigger replay via CloudPhoneGoneError (#27).
       if (commandAccepted && await isGone(phone, answer)) {
         throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the command was running.`, "phone_ended");
@@ -734,15 +763,19 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         slot.known();
       }
       if (job && slot) report(result.text);
+      // A failed cancel leaves this job running. Resume the same read in that case.
+      const checkCancellation = async () => {
+        while (slot?.cancelling) await slot.cancelling;
+        if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
+      };
       while (job) {
+        await checkCancellation();
         // v0.19.4 discipline: never re-poll a job already known to be finished on this phone.
         if (isJobFinished(phone, job)) {
           job = null;
           if (slot) slot.job = null;
           break;
         }
-        // A newer build or a stop cancelled this one.
-        if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
         if (Date.now() >= jobBy) {
           // Stopping the wait alone left the build running on the phone, and the
           // next build there queued behind it until it timed out too: cancel it.
@@ -762,11 +795,14 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         // job_status is a tool call too: one that runs past 45 s is read back like any other.
         const currentJob = job;
+        const shouldStop = async () => {
+          await checkCancellation();
+          return isJobFinished(phone, currentJob);
+        };
         const askedAt = Date.now();
-        const next = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: currentJob }, newKey(), { by: jobBy }), doing, jobBy);
+        const next = await readJobStatus(phone, currentJob, doing, jobBy, shouldStop);
         // Cancelled while that read waited: its answer is the cancel's, not the build's.
-        if (slot?.cancelling) await slot.cancelling;
-        if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
+        await checkCancellation();
         // Once a command was accepted and assigned a job ID, NEVER throw CloudPhoneGoneError on ANY
         // subsequent phone-loss/stopping/404/409/410 response so `withPhone` never replays an already-accepted
         // side-effecting command on a fresh phone (#27).
