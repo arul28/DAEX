@@ -42580,14 +42580,32 @@ async function runServe(
           if (syncEnabled) getAccountProjectSync().afterHeartbeat(event);
           // A computer this account removed or wiped may still hold a pairing
           // with this one. Drop it, and close it if it is connected.
-          const droppedIds = [...new Set([...event.wipedDeviceIds, ...(event.removedDeviceIds ?? [])])];
-          for (const deviceId of droppedIds) {
-            const paired = brainMachineSyncStores.pairingStore.hasPairingRecord(deviceId);
-            if (paired) brainMachineSyncStores.pairingStore.revoke(deviceId);
+          const droppedIds = [...new Set(
+            [...event.wipedDeviceIds, ...(event.removedDeviceIds ?? [])]
+              .map((id) => id.trim())
+              .filter(Boolean),
+          )];
+          if (droppedIds.length === 0) return;
+          let revokedIds: string[] = [];
+          try {
+            revokedIds = brainMachineSyncStores.pairingStore.revokeMany(droppedIds);
+          } finally {
             // The projectless ingress: its sockets never reread the store, and
             // it remembers every id so a hello in flight cannot pair it again.
-            for (const listener of droppedDeviceListeners) listener(deviceId);
-            if (!paired) continue;
+            for (const deviceId of droppedIds) {
+              for (const listener of droppedDeviceListeners) {
+                try {
+                  listener(deviceId);
+                } catch (error) {
+                  // One failed close must not skip the other devices already revoked on disk.
+                  headlessProjectLogger.warn("account.on_published_failed", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                }
+              }
+            }
+          }
+          for (const deviceId of revokedIds) {
             void activeSyncHostScopeWithoutBooting()
               .then((scope) => scope?.runtime.syncService?.forgetDevice(deviceId))
               .catch((error: unknown) => {
