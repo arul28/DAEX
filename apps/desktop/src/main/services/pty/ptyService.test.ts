@@ -859,6 +859,21 @@ function createDetachedResumableSession(
 // Tests
 // ---------------------------------------------------------------------------
 
+async function hookedCli(sessionId: string, provider: "claude" | "codex" = "claude") {
+  const harness = createHarness({
+    runtimeSocketPath: "/tmp/ade-test-runtime.sock",
+    getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
+  });
+  const created = await harness.service.create({
+    sessionId, allowNewSessionId: true, laneId: "lane-1", title: provider === "claude" ? "Claude CLI" : "Codex CLI",
+    cols: 80, rows: 24, tracked: true, toolType: provider, runtimeCliLaunch: { provider, permissionMode: "default" },
+  });
+  const spawn = (harness.loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
+  const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv })?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
+  expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+  return { ...harness, created, token };
+}
+
 describe("ptyService", () => {
   afterEach(() => {
     setPlatform(originalPlatform);
@@ -1131,26 +1146,105 @@ describe("ptyService", () => {
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
+    it.each(["claude", "codex"] as const)("keeps a private %s login out of agent work and ad proofs", async (provider) => {
+      const { service, mockPty, sessionService } = createHarness();
+      const activity = vi.fn();
+      service.onCliTurnActivity(activity);
+      const { sessionId, ptyId } = await service.create({
+        laneId: "lane-1", title: "Sign in", cols: 80, rows: 24, toolType: provider,
+        command: provider, args: provider === "claude" ? ["auth", "login"] : ["login"],
+      }, { authOnly: true });
+      service.write({ ptyId, data: "code\r", inputOrigin: { clientId: "desktop" } });
+      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07ctrl+c to stop");
+      expect(service.reportCliTurnHookEvent({ sessionId, provider, payload: { hook_event_name: "UserPromptSubmit" } })).toBe(false);
+      expect(sessionService.get(sessionId)).toMatchObject({ tracked: false, transcriptPath: "" });
+      expect(service.listBusyFacts()).toMatchObject([{ authOnly: true, foregroundArgs: null }]);
+      expect(service.getTrackedCliTurn(sessionId)).toBeNull();
+      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+      expect(activity).not.toHaveBeenCalled();
+    });
+
+    it.each(["person", "agent"] as const)("attributes an argv prompt only on a confirmed %s launch", async (actor) => {
+      const { service, mockPty } = createHarness();
+      const { sessionId } = await service.create({
+        laneId: "lane-1", title: "Codex CLI", cols: 80, rows: 24, tracked: true,
+        command: "codex", args: ["fix"], firstPrompt: "fix", promptSubmittedAtLaunch: true, toolType: "codex",
+      }, actor === "person" ? { openingSubmit: { origin: "cloud", messageId: "opening" } } : undefined);
+      expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+      mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
+      expect(service.getCliAdTurnSnapshot(sessionId)).toEqual(
+        actor === "person" ? expect.objectContaining({ turnId: "opening", active: true }) : null);
+    });
+
+    it("correlates stamped Codex Enter with OSC, excluding automatic writes, startup replay and the late Stop hook", async () => {
+      const { service, sessionService, mockPty, token, created: { sessionId, ptyId } } = await hookedCli("session-osc", "codex");
+      const events: string[] = [];
+      service.onCliTurnActivity((event) => events.push(event.kind));
+      const osc = (state: string) => mockPty._emitter.emit("data", `\x1b]7501;state=${state}:app=codex\x07`);
+      osc("working");
+      osc("done");
+      service.writeBySessionId(sessionId, "automated wake\r");
+      osc("working");
+      osc("done");
+      expect(events).toEqual([]);
+      service.write({ ptyId, data: "private prompt" });
+      service.write({ ptyId, data: "\r", inputOrigin: { clientId: "desktop" } });
+      osc("working");
+      expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ origin: "desktop", active: true });
+      const projected = () => service.enrichSessions([sessionService.get(sessionId)!])[0]?.cliAdTurn;
+      const live = projected();
+      expect(live).toEqual({ turnId: expect.any(String), submittedAt: expect.any(Number), origin: "desktop", active: true });
+      osc("done");
+      expect(service.reportCliTurnHookEvent({ sessionId, token, provider: "codex", payload: { hook_event_name: "Stop", last_assistant_message: "done" } })).toBe(true);
+      expect(service.getCliAdTurnSnapshot(sessionId)).toEqual(projected());
+      expect(events).toEqual(["cliTurnSubmit", "cliTurnActive", "cliTurnEnded"]);
+      expect(projected()).toEqual({ ...live, active: false, endedAt: expect.any(Number), stopped: false });
+    });
+
+    it.each(["now", "work", "mobile", "web", "agent"] as const)("attributes only trusted %s typed lines to a CLI turn", async (via) => {
+      const { service, sessionService, logger, mockPty, token, created: { sessionId } } = await hookedCli("typed");
+      const shared = { sessionService, ptyService: service, isTrackedAgentCliSession: () => true, isDisposed: () => false };
+      const wakes = createAgentCliWakes({
+        ...shared, hasBlockingCliCard: () => false, logger: logger as never, messageSession: async () => {}, notifyParentOfCliChildSpawn: () => {},
+      });
+      const typing = createAgentCliTyping({
+        ...shared, getChatWaits: () => null, preparePrompt: async (_row, { text }) => text, ...wakes,
+      });
+      const submits: string[] = [];
+      service.onCliTurnActivity((event) => { if (event.kind === "cliTurnSubmit") submits.push(event.origin); });
+      vi.useFakeTimers();
+      try {
+        mockPty._emitter.emit("data", "╭────────────╮\n│ >          │\n╰────────────╯\n");
+        await vi.advanceTimersByTimeAsync(700);
+        const text = "review this\nthen summarize";
+        const send = via === "agent" ? service.sendToSession({ sessionId, text }) : typing.typeIntoAgentCliWhenFree({
+          sessionId, text, when: via === "now" ? "now" : "free",
+          inputOrigin: via === "now" || via === "work" ? { clientId: "trusted" } : undefined,
+        }, via === "mobile" ? { trustedOrigin: "mobile" } : via === "web" ? { trustedOrigin: "desktop" } : undefined);
+        await vi.advanceTimersByTimeAsync(3_000);
+        const result = await send;
+        if (via !== "agent") expect(result).toMatchObject({ outcome: "delivered" });
+        service.reportCliTurnHookEvent({ sessionId, token, provider: "claude", payload: { hook_event_name: "UserPromptSubmit" } });
+        expect(submits).toEqual(via === "agent" ? [] : [via === "mobile" ? "mobile" : "desktop"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("ends the human turn before a queued agent wake takes over", async () => {
+      const { service, token, created: { sessionId, ptyId } } = await hookedCli("queued");
+      const hook = (hook_event_name: string) => service.reportCliTurnHookEvent({ sessionId, provider: "claude", token, payload: { hook_event_name } });
+      service.write({ ptyId, data: "review this\r", inputOrigin: { clientId: "desktop" } });
+      hook("UserPromptSubmit");
+      expect(service.getCliAdTurnSnapshot(sessionId)?.active).toBe(true);
+      service.writeBySessionId(sessionId, "automated follow-up\r");
+      hook("Stop");
+      expect(service.getTrackedCliTurn(sessionId)?.phase).toBe("working");
+      expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ active: false, endedAt: expect.any(Number) });
+    });
+
     it("takes a Claude turn hook's report only with its own launch's token", async () => {
-      const cliPath = path.resolve("/opt/ade/bin/ade");
-      const { service, loadPty } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: cliPath }),
-      });
-      await service.create({
-        sessionId: "session-hooked",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const opts = spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
-      const token = opts?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
-      expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+      const { service, token } = await hookedCli("session-hooked");
       const started = { hook_event_name: "UserPromptSubmit", prompt_id: "p-1" };
 
       // Another CLI under the same chat knows the session id but not the token.
@@ -1169,23 +1263,7 @@ describe("ptyService", () => {
     // person's text must wait. A CLI whose prompt ADE cannot read takes text at
     // once: waiting for a prompt ADE never sees would hold it for good.
     it("holds typed text while a CLI shows a menu, and types at once into a CLI whose prompt it cannot read", async () => {
-      const { service, loadPty, mockPty, sessionService } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
-      });
-      await service.create({
-        sessionId: "session-menu",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
-      expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+      const { service, mockPty, sessionService, token } = await hookedCli("session-menu");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "session-menu", provider: "claude", payload, token });
       const box = "╭────────────╮\n│ >          │\n╰────────────╯\n";
@@ -1217,18 +1295,11 @@ describe("ptyService", () => {
         afterStop.mockRestore();
       }
 
-      await service.create({
-        sessionId: "session-qwen",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Qwen CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "qwen",
-        command: "qwen",
-        args: [],
-        startupCommand: "qwen",
+      const createVendor = (toolType: "qwen" | "devin", title: string) => service.create({
+        sessionId: `session-${toolType}`, allowNewSessionId: true, laneId: "lane-1", title, cols: 80, rows: 24,
+        toolType, command: toolType, args: [], startupCommand: toolType,
       });
+      await createVendor("qwen", "Qwen CLI");
       mockPty._emitter.emit("data", "Qwen is thinking...\n");
       expect(service.canAcceptScheduledTurn("session-qwen"), "a relaunch still needs a readable prompt").toBe(false);
       expect(service.canTakeTypedMessage("session-qwen"), "Qwen's prompt cannot be read").toBe(true);
@@ -1239,18 +1310,7 @@ describe("ptyService", () => {
       expect(written, "one paste, then Enter").toContain("\x1b[200~first line\nsecond line\x1b[201~");
 
       // A Devin terminal names its provider; its prompt cannot be read, so it takes text at once.
-      await service.create({
-        sessionId: "session-devin",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Devin CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "devin",
-        command: "devin",
-        args: [],
-        startupCommand: "devin",
-      });
+      await createVendor("devin", "Devin CLI");
       expect(sessionService.get("session-devin")?.resumeMetadata?.provider ?? null, "setup: the provider").toBe("devin");
       expect(service.canTakeTypedMessage("session-devin"), "Devin's prompt cannot be read").toBe(true);
       (mockPty.write as ReturnType<typeof vi.fn>).mockClear();
@@ -1260,23 +1320,7 @@ describe("ptyService", () => {
     });
 
     it("keeps a Claude CLI's background agents as background work until each reports its stop", async () => {
-      const { service, loadPty, mockPty, onSessionRuntimeSignal, sessionService } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
-      });
-      const created = await service.create({
-        sessionId: "session-agents",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
-      expect(token.length, "the hooked launch carries a token").toBeGreaterThan(0);
+      const { service, mockPty, onSessionRuntimeSignal, sessionService, token, created } = await hookedCli("session-agents");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "session-agents", provider: "claude", payload, token });
       const agentCount = () => service.getTrackedCliTurn("session-agents")?.backgroundAgentCount;
@@ -3464,7 +3508,7 @@ describe("ptyService", () => {
         const screen = (composer: string) => `\x1b[2J\x1b[HOpenAI Codex\r\nmodel: gpt-5.4 medium\r\n› ${composer}`;
         const enters = () => vi.mocked(mockPty.write).mock.calls.filter(([data]) => data === "\r").length;
 
-        await service.create({
+        const { sessionId } = await service.create({
           laneId: "lane-1",
           title: "Codex CLI",
           cols,
@@ -3473,8 +3517,9 @@ describe("ptyService", () => {
           command: "codex",
           args: ["--no-alt-screen"],
           startupCommand: "codex --no-alt-screen",
+          firstPrompt: prompt,
           initialInput: prompt,
-        });
+        }, { openingSubmit: { origin: "mobile" } });
         mockPty._emitter.emit("data", `${screen("Ask Codex to do anything")}\x1b]7501;state=idle:app=codex\x07`);
         await vi.advanceTimersByTimeAsync(650);
         expect(mockPty.write).toHaveBeenLastCalledWith(`\x1b[200~${prompt}\x1b[201~`);
@@ -3489,6 +3534,9 @@ describe("ptyService", () => {
         await vi.advanceTimersByTimeAsync(5_000);
         expect(enters(), "the composer still holds the paste: Enter again").toBe(2);
 
+        expect(service.getCliAdTurnSnapshot(sessionId)).toBeNull();
+        mockPty._emitter.emit("data", "\x1b]7501;state=working:app=codex\x07");
+        expect(service.getCliAdTurnSnapshot(sessionId)).toMatchObject({ turnId: sessionId, origin: "mobile" });
         mockPty._emitter.emit("data", screen("Ask Codex to do anything"));
         await vi.advanceTimersByTimeAsync(10_000);
         expect(enters()).toBe(2);
@@ -3592,6 +3640,11 @@ describe("ptyService", () => {
       }
     });
 
+    const claudeWithInitialInput = (initialInput: string) => ({
+      laneId: "lane-1", title: "Claude Code", cols: 80, rows: 24, toolType: "claude" as const,
+      command: "claude", args: [], startupCommand: "claude", initialInput, initialInputReadyTimeoutMs: 20_000,
+    });
+
     // Regression: Claude Code's Windows TUI never renders the `❯` glyph the
     // readiness check originally required. Captured from claude.exe under
     // ConPTY, the only non-ASCII characters in a full startup were box drawing,
@@ -3603,18 +3656,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Claude Code",
-          cols: 80,
-          rows: 24,
-          toolType: "claude",
-          command: "claude",
-          args: [],
-          startupCommand: "claude",
-          initialInput: "ADE_CLAUDE_BOX_MARKER",
-          initialInputReadyTimeoutMs: 20_000,
-        });
+        await service.create(claudeWithInitialInput("ADE_CLAUDE_BOX_MARKER"));
 
         // No ❯ anywhere — exactly what the real CLI emits on Windows.
         mockPty._emitter.emit("data", [
@@ -3636,18 +3678,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Claude Code",
-          cols: 80,
-          rows: 24,
-          toolType: "claude",
-          command: "claude",
-          args: [],
-          startupCommand: "claude",
-          initialInput: "ADE_CLAUDE_UNREADY_MARKER",
-          initialInputReadyTimeoutMs: 20_000,
-        });
+        await service.create(claudeWithInitialInput("ADE_CLAUDE_UNREADY_MARKER"));
 
         // Top border only: the box is still being painted, and the first-run
         // "do you trust this folder?" gate draws no box at all.
@@ -3673,18 +3704,7 @@ describe("ptyService", () => {
       try {
         const { service, mockPty } = createHarness();
 
-        await service.create({
-          laneId: "lane-1",
-          title: "Claude Code",
-          cols: 80,
-          rows: 24,
-          toolType: "claude",
-          command: "claude",
-          args: [],
-          startupCommand: "claude",
-          initialInput: "ADE_CLAUDE_SPLIT_BORDER_MARKER",
-          initialInputReadyTimeoutMs: 20_000,
-        });
+        await service.create(claudeWithInitialInput("ADE_CLAUDE_SPLIT_BORDER_MARKER"));
 
         // The previous box's closing border, then a new box that stops after
         // its opening border. No complete box is on screen.
@@ -5456,7 +5476,7 @@ describe("ptyService", () => {
       service.write({ ptyId: created.ptyId, data: "draft" });
       expect(submitted).toEqual([]);
       service.write({ ptyId: created.ptyId, data: "\r" });
-      service.writeBySessionId(created.sessionId, "web\r");
+      service.writeBySessionId(created.sessionId, "web\r", "desktop");
       expect(submitted).toEqual([created.sessionId, created.sessionId]);
     });
 
@@ -8037,23 +8057,7 @@ describe("ptyService", () => {
       ["sent Stop with no background agent", false, false],
     ])("a planned stop records a Claude CLI that %s as mid-turn: %s", async (_label, startAgent, midTurn) => {
       mocks.writeFileSync.mockClear();
-      const { service, loadPty } = createHarness({
-        runtimeSocketPath: "/tmp/ade-test-runtime.sock",
-        getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/opt/ade/bin/ade") }),
-      });
-      await service.create({
-        sessionId: "cli-planned",
-        allowNewSessionId: true,
-        laneId: "lane-1",
-        title: "Claude CLI",
-        cols: 80,
-        rows: 24,
-        tracked: true,
-        toolType: "claude",
-        runtimeCliLaunch: { provider: "claude", permissionMode: "default" },
-      });
-      const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
-      const token = (spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ADE_CLI_TURN_HOOK_TOKEN ?? "";
+      const { service, token } = await hookedCli("cli-planned");
       const hook = (payload: Record<string, string>) =>
         service.reportCliTurnHookEvent({ sessionId: "cli-planned", provider: "claude", payload, token });
 

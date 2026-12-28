@@ -10088,6 +10088,7 @@ export function registerIpc({
     }
     const agentChatService = ctx.agentChatService;
     return launchAgentChatCli(withoutRendererRuntimeActor(arg), {
+      openingSubmit: { origin: "desktop" },
       laneService: ctx.laneService,
       ptyService: ctx.ptyService,
       logger: ctx.logger,
@@ -10181,7 +10182,7 @@ export function registerIpc({
       attachments: arg?.attachments,
       holdUntilFree: arg?.holdUntilFree === true,
       ...(typeof arg?.clientMessageId === "string" ? { clientMessageId: arg.clientMessageId } : {}),
-    });
+    }, { trustedOrigin: "desktop" });
   });
 
   handle(IPC.agentChatHandoff, async (_event, arg: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {
@@ -12582,7 +12583,7 @@ export function registerIpc({
   };
 
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
-    return await requirePtyService().create(arg);
+    return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
   });
 
   handle(IPC.ptyResumeSession, async (_event, arg: PtyResumeSessionArgs): Promise<PtyResumeSessionResult> => {
@@ -12607,7 +12608,7 @@ export function registerIpc({
     const text = (arg.expandMentions || arg.attachments?.length) && ctx.agentChatService
       ? await ctx.agentChatService.expandCliContinuation(arg)
       : arg.text;
-    const result = await requirePtyService().sendToSession({ ...arg, text });
+    const result = await requirePtyService().sendToSession({ ...arg, text }, undefined, "desktop");
     if (result.resumed) {
       try {
         ctx.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });

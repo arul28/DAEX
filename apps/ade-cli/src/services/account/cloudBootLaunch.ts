@@ -1158,7 +1158,9 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         return underGrantedParent(buildArgs(), request.launch);
       };
       await launches.start(continuing ? args : underGrantedParent(args, request.launch),
-        agent && deps.providerReady ? beforeAgent : undefined);
+        agent && deps.providerReady ? beforeAgent : undefined,
+        request.cli && (!request.madeBy || request.madeBy.kind === "person")
+          ? { origin: "cloud", messageId: request.cli.messageId ?? launchId } : undefined);
       if (continuing && request.chat) {
         pendingContinue = {
           fromMachineKey: continuing.machineKey,

@@ -681,7 +681,6 @@ import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudAccountNow, useCloudAccount, useCloudAccountPhonePriced } from "../../state/cloudAccountStore";
 import { readCloudPhoneStatus, useCloudPhoneForAd, useCloudPhoneHeldBy } from "../../state/cloudPhoneLive";
 import { noteCloudAdsSent, noteCloudAdsSentInChat, type CloudAdsProofTarget } from "../../state/cloudAdsSent";
-import { askCloudCliStart } from "../cloudLane/cloudCliStartNotice";
 import { useFollowLaneMoves } from "../cloudLane/useFollowLaneMoves";
 import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
 import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
@@ -5780,7 +5779,6 @@ function AgentChatPaneContent({
   workDraftKind?: "chat" | "cli";
   draftIsLead?: boolean;
   onLaunchCliSession?: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
-  /** Work's draft: switch it to a chat, keeping the prompt (Pricing v3's CLI notice, "Open as a chat"). */
   onShowChatDraft?: () => void;
   onOpenShellSession?: (
     laneId: string,
@@ -19686,17 +19684,6 @@ function AgentChatPaneContent({
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.
       if (cloudSend.notice) return;
-      // Pricing v3: a person's CLI on a cloud computer uses the full price while
-      // ads are on. Asked every time, before any computer is made; a chat
-      // keeps the prompt.
-      if (kind === "cli") {
-        const choice = await askCloudCliStart(cloudAccountNow());
-        if (choice !== "cli") {
-          if (choice === "chat") onShowChatDraft?.();
-          return;
-        }
-        if (!paneMountedRef.current) return;
-      }
       const cloudLane = cloudSend.lane;
       const cloudRequestKey = `ade-cloud:${cloudLane?.laneId ?? "new"}:${draftLaunchRequestKey({
         kind,
@@ -19945,7 +19932,6 @@ function AgentChatPaneContent({
     launchDraftIntoNewLane,
     modelId,
     onLaunchCliSession,
-    onShowChatDraft,
     openHarnessSettings,
     openLaunchedDraftSession,
     patchDraftLaunchJob,
@@ -25137,7 +25123,6 @@ function AgentChatPaneContent({
   const adeCloud = useAdeCloudDraft({
     enabled: showDraftLaunchControls,
     originUrl: originUrlForBinding(projectBinding),
-    // A CLI session pays the full price whatever the ads; a chat gets the price with ads.
   });
   // A saved draft's size comes back without writing the saved size.
   const restoreAdeCloudTier = adeCloud.restoreTier;
@@ -31093,7 +31078,6 @@ function AgentChatPaneContent({
                                   hoursLeftMilli={adeCloud.hoursLeftMilli}
                                   words={adeCloud.words}
                                   priced={adeCloud.priced}
-                                  fullPrice={isWorkCliLaunchDraft}
                                   macOffer={adeCloud.macOffer}
                                   os={adeCloud.os}
                                   onChooseOs={adeCloud.chooseOs}

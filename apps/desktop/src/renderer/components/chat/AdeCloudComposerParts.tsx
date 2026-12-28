@@ -65,7 +65,6 @@ export function CloudSizeButton({
   hoursLeftMilli = null,
   words = CLOUD_CREDIT_WORDS,
   priced = null,
-  fullPrice = false,
   macOffer = null,
   os = "linux",
   onChooseOs,
@@ -80,8 +79,6 @@ export function CloudSizeButton({
   words?: CloudUnitWords;
   /** Pricing v3 (the account has `pricing`): each size's two prices under its row. Null shows today's menu. */
   priced?: { view: CloudAdsView | null } | null;
-  /** The start pays the full price whatever the ads (a CLI session): every price and the time left are at it. */
-  fullPrice?: boolean;
   /** The DAEX Cloud Mac offer: with it, the picker has a third kind and the button says which computer. */
   macOffer?: CloudMacOffer | null;
   os?: CloudComputerOs;
@@ -99,8 +96,7 @@ export function CloudSizeButton({
   // Keep the trigger anchored on the saved size while the person browses.
   const mac = onMac ? macOffer : null;
   const previewMac = preview.shown.mac && macShown;
-  // The prices this start pays: a CLI session never shows the ones with ads.
-  const view = fullPrice ? null : priced?.view ?? null;
+  const view = priced?.view ?? null;
   const portalContainer = usePortalContainer();
   const current = tiers.find((tier) => tier.id === tierId) ?? null;
   const label = current ? cloudSizeShortLabel(current) : "Small";
@@ -180,7 +176,6 @@ export function CloudSizeButton({
             leftMilli={hoursLeftMilli}
             words={words}
             priced={priced}
-            fullPrice={fullPrice}
             extraKind={macShown && macOffer ? cloudMacKind({
               compact: true,
               offer: macOffer,
@@ -189,7 +184,6 @@ export function CloudSizeButton({
               leftMilli: hoursLeftMilli,
               words,
               view: priced?.view ?? null,
-              fullPrice,
             }) : null}
           />
           {/* One height with the buttons and without: over a prompt box at the foot of the window the arrows should stay in place. */}

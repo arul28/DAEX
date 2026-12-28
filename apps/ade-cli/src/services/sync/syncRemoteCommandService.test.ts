@@ -173,6 +173,34 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("attributes CLI typing to the paired phone or browser and ignores origin claims on the wire", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-origin-"));
+    const typeIntoAgentCliWhenFree = vi.fn(async () => ({ outcome: "delivered" }));
+    const { service, logger } = createService({ agentChatService: { typeIntoAgentCliWhenFree } });
+    const ingress = createBrainRoutedCommandHandler({
+      router: {
+        resolveProjectId: () => "project-1", listDescriptors: async () => [],
+        getDescriptor: async (_id, action) => service.getDescriptor(action),
+        execute: (payload, context) => service.execute(payload, context),
+      },
+      send: () => true, onRosterDirty: () => {}, ledgerPath: path.join(dir, "ledger.json"), logger,
+    });
+    try {
+      const args = { sessionId: "s", text: "review", cliOrigin: "desktop", inputOrigin: { clientId: "claimed" } };
+      for (const peerDeviceType of ["phone", "browser", "desktop"]) {
+        const peer = { ws: {} as never, metadata: { deviceId: peerDeviceType } as never, pairingRecord: { peerDeviceType } as never };
+        await ingress.handle(peer, peerDeviceType, {
+          commandId: peerDeviceType, projectId: "project-1", action: "chat.typeIntoCli", args,
+        }, null, () => true);
+      }
+      expect(typeIntoAgentCliWhenFree.mock.calls).toEqual(["mobile", "desktop", undefined].map((origin) => [
+        { sessionId: "s", text: "review", holdUntilFree: true }, origin ? { trustedOrigin: origin } : undefined,
+      ]));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("requires a live controller and the brain token for remote voice mutations", async () => {
     const stopGeminiVoice = vi.fn();
     const stopCodexRealtime = vi.fn();

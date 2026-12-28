@@ -906,6 +906,7 @@ describe("createSyncRemoteCommandService", () => {
           command: "codex",
           startupCommand: expect.stringContaining("codex"),
         }),
+        undefined,
       );
       const createCall = ptyService.create.mock.calls.at(-1)?.[0];
       expect(createCall?.args).toEqual(expect.arrayContaining(["--model", "gpt-5.5", "-c", "model_reasoning_effort=\"xhigh\"", "-c", "service_tier=\"default\""]));
@@ -979,6 +980,7 @@ describe("createSyncRemoteCommandService", () => {
         expect.not.objectContaining({
           startupCommand: "rm -rf nope",
         }),
+        undefined,
       );
       expect(ptyService.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -986,6 +988,7 @@ describe("createSyncRemoteCommandService", () => {
           title: "Shell",
           toolType: "shell",
         }),
+        undefined,
       );
       const call = ptyService.create.mock.calls.at(-1)?.[0];
       expect(call?.command).toBeTruthy();

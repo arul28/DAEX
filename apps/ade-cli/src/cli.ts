@@ -984,6 +984,7 @@ import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState }
 import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
+import type { CloudRestSave } from "./services/cloudChats/cloudRestSave";
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { clearCloudScoutsArriving, cloudMovingOut, cloudMoveSendRefusal, cloudScoutsArriving, cloudScoutsToTakeFile, isCloudMoveRefusal, isRemoteTurnStart, isScoutTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
@@ -39478,6 +39479,7 @@ async function runServe(
     "status",
     "delegation_state",
   ]);
+  let saveCloudCli: CloudRestSave["saveCli"] | undefined;
   const cloudBusyWatchedRuntimes = new WeakSet<object>();
   const cloudBusyWatchCleanups = new Set<() => void>();
   const cloudBusyProjectCleanups = new Map<string, () => void>();
@@ -39492,10 +39494,24 @@ async function runServe(
       }));
     }
     if (typeof runtime.ptyService?.onTrackedCliTurnStarted === "function") {
-      unsubs.push(runtime.ptyService.onTrackedCliTurnStarted(() => keepAwake.refreshState()));
+      unsubs.push(runtime.ptyService.onTrackedCliTurnStarted(({ sessionId }) => {
+        keepAwake.refreshState();
+        if (projectId) void saveCloudCli?.(runtime, projectId, sessionId, "start");
+      }));
     }
     if (typeof runtime.ptyService?.onTrackedCliTurnEnded === "function") {
-      unsubs.push(runtime.ptyService.onTrackedCliTurnEnded(() => keepAwake.refreshState()));
+      unsubs.push(runtime.ptyService.onTrackedCliTurnEnded(({ sessionId, outcome }) => {
+        keepAwake.refreshState();
+        if (projectId && outcome !== "needs-input") void saveCloudCli?.(runtime, projectId, sessionId, "end");
+      }));
+    }
+    // A heuristic CLI can already look busy from a redraw when its work
+    // indicator confirms the prompt. There may be no new Work row transition.
+    if (projectId && typeof runtime.ptyService?.onCliTurnActivity === "function") {
+      unsubs.push(runtime.ptyService.onCliTurnActivity((event) => {
+        if (event.kind === "cliTurnSubmit") void saveCloudCli?.(runtime, projectId, event.sessionId, "start", event.turnId);
+        else if (event.confidence === "heuristic" && event.kind === "cliTurnEnded") void saveCloudCli?.(runtime, projectId, event.sessionId, "end");
+      }));
     }
     if (typeof runtime.eventBuffer?.subscribe === "function") {
       unsubs.push(runtime.eventBuffer.subscribe((event) => {
@@ -39529,7 +39545,9 @@ async function runServe(
     for (const scope of scopeRegistry.listReady()) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
     void personalChatScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
     if (scouts) {
-      void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
+      void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime, scouts.projectId)).catch((error: unknown) => {
+        headlessProjectLogger.warn("cloud.scout_activity_watch_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
     }
   };
   if (cloudKeepAwake) {
@@ -40939,6 +40957,7 @@ async function runServe(
         logger: headlessProjectLogger,
       }),
     });
+    saveCloudCli = restSave.saveCli;
     // A saved part that cites proof: its pictures go up a few seconds later
     // (one save for the chats noted meanwhile), so a client shows them from
     // the account and never wakes this computer for them.

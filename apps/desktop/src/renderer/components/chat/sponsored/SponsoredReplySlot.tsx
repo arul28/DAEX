@@ -1,6 +1,6 @@
 import { useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import type { AgentChatEventEnvelope } from "../../../../shared/types";
+import type { AgentChatEventEnvelope, TerminalSessionSummary } from "../../../../shared/types";
 import { isGravityUrl, type CloudAccountState, type CloudFreeModelsThrottle, type CloudSponsoredAd, type CloudSponsoredAdAnswer, type CloudSponsoredCardRules, type CloudSponsoredConsent, type CloudSponsoredFormat } from "../../../../shared/adeCloud";
 import { cloudAdsViewOf, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
 import { TIMED_NO_TURN_TRIES, TIMED_RETRY_MS, chatCardAnchor, noteChatCardAnchor, onNextInput, personActiveWithin, timedDueIn, timedNext } from "../../../state/sponsoredPresence";
@@ -14,7 +14,7 @@ import { SponsoredRoutedSlot } from "./SponsoredRoutedSlot";
 import { holdSponsoredPlace, releaseSponsoredPlace, useOnScreen, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
 import { SponsoredOutletsContext, useSponsoredOutlet } from "./sponsoredOutlets";
 import { forgetReadyAd, getReadyAd, prefetchTurnAd, rememberReadyAd, sponsoredSurface } from "./sponsoredPrefetch";
-import { SPONSORED_TURN_FRESH_MS, lastFinishedTurn, runningTurnMessages, sentMessageText, sentTurn, sponsoredDevice, turnStartedAt } from "./sponsoredTurn";
+import { SPONSORED_STOPPED_MIN_MS, SPONSORED_TURN_FRESH_MS, lastFinishedTurn, runningTurnMessages, sentMessageText, sentTurn, sponsoredDevice, turnStartedAt } from "./sponsoredTurn";
 import { evictOldest, hiddenSponsoredKeys, whyContextFor } from "./sponsoredView";
 import { noteFreeModelChatSend, useDocumentVisible, useSponsoredViewer } from "./useSponsoredViewer";
 import { captureCloudAds } from "../../../lib/cloudAdsAnalytics";
@@ -187,6 +187,8 @@ function askOnce(key: string, ask: () => Promise<CloudSponsoredAdAnswer>): Promi
 }
 
 export type SponsoredReplySlotProps = {
+  /** Undefined for chats, null for a tracked CLI with no human turn yet. */
+  cliTurn?: TerminalSessionSummary["cliAdTurn"] | null;
   /** The ADE Cloud lane computer the chat runs on (`useAdeCloudLaneForBinding` of its pin); null on the person's own machine. */
   instanceId: string | null;
   sessionId: string | null;
@@ -227,6 +229,7 @@ export function SponsoredReplySlot(props: SponsoredReplySlotProps) {
   const routedRules = rules?.routed;
   const routed = routedRules && routedRules.parentChats.includes(sessionId) && view?.available && view.on && (view.noticeSeen || view.noticeDue === false) ? (
     <SponsoredRoutedSlot
+      cli={props.cliTurn !== undefined}
       instanceId={instanceId}
       sessionId={sessionId}
       events={events}
@@ -248,7 +251,7 @@ export function SponsoredReplySlot(props: SponsoredReplySlotProps) {
 }
 
 /** The chat's own cards: a reply's, and under timed cards a running turn's. */
-function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisible, freeModelChat = false, phoneId = null, isRunner = false, chatTitle = null, tailDetached = false, account }: SponsoredReplySlotProps & { sessionId: string; account: CloudAccountState | null }) {
+function SponsoredOwnSlot({ cliTurn, instanceId, sessionId, events, turnActive, paneVisible, freeModelChat = false, phoneId = null, isRunner = false, chatTitle = null, tailDetached = false, account }: SponsoredReplySlotProps & { sessionId: string; account: CloudAccountState | null }) {
   const sponsored = account?.sponsored;
   const cardRules = account?.sponsoredCards ?? null;
   // The Free plan's cards on this ADE Cloud computer: the Index still hears that someone watches it.
@@ -307,7 +310,8 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
         test={sponsored?.test === true}
         smallNeedsCards={false}
         confirmYes={false}
-        format={sponsored?.format ?? "below_reply"}
+        cliTurn={cliTurn}
+        format={cliTurn !== undefined ? "above_prompt" : sponsored?.format ?? "below_reply"}
         pricingV3
         adsNotice={view.noticeSeen ? null : { view, account }}
         noticeDelivers={delivers}
@@ -333,12 +337,14 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
       test={sponsored.test}
       smallNeedsCards={sponsored.smallNeedsCards === true}
       confirmYes={sponsored.confirmYes === true}
-      format={sponsored.format ?? "below_reply"}
+      cliTurn={cliTurn}
+      format={cliTurn !== undefined ? "above_prompt" : sponsored.format ?? "below_reply"}
     />
   );
 }
 
 function SponsoredReplySlotOn({
+  cliTurn,
   instanceId,
   viewerInstanceId,
   sessionId,
@@ -394,7 +400,8 @@ function SponsoredReplySlotOn({
   const docVisible = useDocumentVisible();
   const visible = docVisible && paneVisible;
   const adBlocker = useSponsoredAdBlocker();
-  const hasFinishedTurn = useMemo(() => events.some((entry) => entry.event.type === "done"), [events]);
+  const cli = cliTurn !== undefined;
+  const hasFinishedTurn = useMemo(() => !!cliTurn?.endedAt || events.some((entry) => entry.event.type === "done"), [cliTurn, events]);
   // A timed card's ask needs a person at this window (`sponsoredPresence.ts`). The ask at the send and the
   // reply's ask (its proof) never do: they are as before timed cards, whatever the settings.
   // Allow timed cards for active `freeModelChat` when `cardRules.timed` is set (and fall back to 15 min so
@@ -408,8 +415,13 @@ function SponsoredReplySlotOn({
   const allowStoppedLongTurn = Boolean(instanceId || phoneId);
   // The scan runs only between turns; while one streams there is no card.
   const turn = useMemo(
-    () => (turnActive ? null : lastFinishedTurn(events, { pausedRecovery, allowStoppedLongTurn })),
-    [events, turnActive, pausedRecovery, allowStoppedLongTurn],
+    () => {
+      if (turnActive) return null;
+      if (cliTurn === undefined) return lastFinishedTurn(events, { pausedRecovery, allowStoppedLongTurn });
+      if (!cliTurn?.endedAt || (cliTurn.stopped && cliTurn.endedAt - cliTurn.submittedAt < SPONSORED_STOPPED_MIN_MS)) return null;
+      return { turnId: cliTurn.turnId, finishedAt: cliTurn.endedAt, startedAt: cliTurn.submittedAt, messages: [], stopped: cliTurn.stopped };
+    },
+    [cliTurn, events, turnActive, pausedRecovery, allowStoppedLongTurn],
   );
   const fresh = turn != null && Date.now() - turn.finishedAt < SPONSORED_TURN_FRESH_MS;
   const turnKey = turn ? `${sessionId}:${turn.turnId}` : null;
@@ -418,7 +430,10 @@ function SponsoredReplySlotOn({
   const sendRunning = turnKey !== null && sentAsks.get(turnKey) === true;
   // The turn running now: its card is asked for at once, in parallel with the model, while the window and
   // pane are visible (parked background tabs rely on turn-end prefetch instead of burning send quota).
-  const runningSent = useMemo(() => (turnActive ? sentTurn(events) : null), [events, turnActive]);
+  const runningSent = useMemo(() => {
+    if (!turnActive) return null;
+    return cliTurn ? { turnId: cliTurn.turnId, index: -1 } : sentTurn(events);
+  }, [cliTurn, events, turnActive]);
   const activeSentKey = runningSent?.turnId ? `${sessionId}:${runningSent.turnId}` : null;
   const mayAskAtSend = turnActive && consent === "granted" && visible && !(noticeDelivers && noticeDue);
   const [hidden, setHidden] = useState(() => (turnKey ? hiddenSponsoredKeys.has(turnKey) : false));
@@ -518,7 +533,7 @@ function SponsoredReplySlotOn({
   // Once per turn (`sentAsks`): a turn with no id at its send, or one already asked for, is done here.
   useEffect(() => {
     const { sent, events: sentEvents, placeFree: placeFreeNow, dock: dockNow, visible: visibleNow } = sentRef.current;
-    if (!mayAskAtSend || !sent?.turnId || !activeSentKey) return;
+    if ((cli && !dockNow) || !mayAskAtSend || !sent?.turnId || !activeSentKey) return;
     const key = activeSentKey;
     const sentTurnId = sent.turnId;
     if (sentAsks.has(key)) return;
@@ -540,9 +555,9 @@ function SponsoredReplySlotOn({
       phase: "send" as const,
       ...(canDisplayAtSend ? { displayNow: true } : {}),
       ...(pausedRecovery ? { freeModels: true } : {}),
-      messages: sentMessageText(sentEvents, sent),
+      messages: cli ? [] : sentMessageText(sentEvents, sent),
       device: sponsoredDevice(),
-      format: resolvedFormat,
+      format: cli ? "cli_top" as const : resolvedFormat,
       surface: sponsoredSurface(),
       renderer: "web1" as const,
     };
@@ -602,13 +617,13 @@ function SponsoredReplySlotOn({
     return () => {
       cancelled = true;
     };
-  }, [mayAskAtSend, activeSentKey, sessionId, instanceId, phoneId, format, sendFormat, pausedRecovery, slotId]);
+  }, [cli, dock, mayAskAtSend, activeSentKey, sessionId, instanceId, phoneId, format, sendFormat, pausedRecovery, slotId]);
 
   // Quiet background turn-end pre-fetch: if a turn finishes (even in a background pane, a `claude-idle-*`
   // continuation, Codex, or after `phase: "send"` got `no_fill_send`), warm D1 now without writing proofs,
   // marking `shown_by`, or painting before this surface claims it on screen.
   useEffect(() => {
-    if (consent !== "granted" || !fresh || !turn || !turnKey || sendRunning || hidden || notice !== undefined) return;
+    if (cli || consent !== "granted" || !fresh || !turn || !turnKey || sendRunning || hidden || notice !== undefined) return;
     if (noticeDelivers && noticeDue) return;
     const prefetchFormat = askedFormats.get(turnKey) ?? shownFormat;
     if (getReadyAd(turnKey, prefetchFormat)) return;
@@ -623,7 +638,7 @@ function SponsoredReplySlotOn({
       stopped: turn.stopped,
       turnStartedAt: turn.startedAt,
     });
-  }, [consent, fresh, turn, turnKey, sendRunning, hidden, notice, noticeDelivers, noticeDue, shownFormat, visible, seen, targetReady, placeFree, instanceId, phoneId, sessionId]);
+  }, [cli, consent, fresh, turn, turnKey, sendRunning, hidden, notice, noticeDelivers, noticeDue, shownFormat, visible, seen, targetReady, placeFree, instanceId, phoneId, sessionId]);
 
   // The card renderer's code loads once a chat that can show a card is open, not when the first card comes.
   useEffect(() => {
@@ -697,7 +712,7 @@ function SponsoredReplySlotOn({
       ...(turn.stopped ? { stopped: true } : {}),
       messages: turn.messages,
       device: sponsoredDevice(),
-      format: askedFormat,
+      format: cli ? "cli_top" as const : askedFormat,
       surface: sponsoredSurface(),
       renderer: "web1" as const,
     };
@@ -739,7 +754,7 @@ function SponsoredReplySlotOn({
       live = false;
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [showAdBlockerCard, consent, notice, fresh, visible, wanted, seen, targetReady, placeFree, turn, turnKey, sendRunning, instanceId, phoneId, sessionId, notCloudRetry, shownFormat, pausedRecovery, noticeDelivers, noticeDue]);
+  }, [cli, showAdBlockerCard, consent, notice, fresh, visible, wanted, seen, targetReady, placeFree, turn, turnKey, sendRunning, instanceId, phoneId, sessionId, notCloudRetry, shownFormat, pausedRecovery, noticeDelivers, noticeDue]);
 
   // Timed cards (`CloudSponsoredCardRules.timed`): while a turn runs in this chat and a person is here,
   // one card docked above the prompt box every so many minutes after the chat's last card request or
@@ -749,8 +764,8 @@ function SponsoredReplySlotOn({
     // A new turn: the last turn's timed card is done; its own comes after the minutes.
     if (turnActive) setTimedAd(null);
   }, [turnActive]);
-  const timedRef = useRef({ events, placeFree });
-  timedRef.current = { events, placeFree };
+  const timedRef = useRef({ events, placeFree, cliTurn });
+  timedRef.current = { events, placeFree, cliTurn };
   const mayTime = timedEveryMs != null && presenceMs != null && turnActive && consent === "granted" && visible && dock !== null && !(noticeDelivers && noticeDue);
   useEffect(() => {
     if (!mayTime || timedEveryMs == null || presenceMs == null) return;
@@ -770,7 +785,8 @@ function SponsoredReplySlotOn({
       cancelSent = null;
       if (!live || timedEveryMs == null || presenceMs == null) return;
       const { events: now, placeFree: free } = timedRef.current;
-      const running = sentTurn(now);
+      const current = timedRef.current.cliTurn;
+      const running = current ? { turnId: current.turnId, index: -1 } : sentTurn(now);
       if (!running) return later(TIMED_RETRY_MS);
       // A turn that named no id has no ask at its send on the server: no timed card in it.
       if (!running.turnId) return;
@@ -790,7 +806,7 @@ function SponsoredReplySlotOn({
       }
       // The minutes count from the turn's own start (its first message, from the chat's events) or the chat's
       // last card request in this window, whichever is later; the server's own clock decides (`too_soon`).
-      const due = timedDueIn(chatCardAnchor(sessionId), turnStartedAt(now, running), timedEveryMs, Date.now());
+      const due = timedDueIn(chatCardAnchor(sessionId), current?.submittedAt ?? turnStartedAt(now, running), timedEveryMs, Date.now());
       if (due > 0) return later(due);
       if (!personActiveWithin(presenceMs)) {
         cancelInput = onNextInput(() => {
@@ -806,9 +822,9 @@ function SponsoredReplySlotOn({
         chatId: sessionId,
         turnId,
         phase: "timed",
-        messages: runningTurnMessages(now, running),
+        messages: current ? [] : runningTurnMessages(now, running),
         device: sponsoredDevice(),
-        format: "above_prompt",
+        format: current ? "cli_top" : "above_prompt",
         surface: sponsoredSurface(),
         renderer: "web1",
       })
@@ -864,7 +880,7 @@ function SponsoredReplySlotOn({
         turnId: "probe:adblock",
         messages: [],
         device: sponsoredDevice(),
-        format: probeFormat,
+        format: cli ? "cli_top" : probeFormat,
         surface: sponsoredSurface(),
         renderer: "web1",
       }).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));
@@ -898,7 +914,7 @@ function SponsoredReplySlotOn({
               ...(turn.stopped ? { stopped: true } : {}),
               messages: turn.messages,
               device: sponsoredDevice(),
-              format: realFormat,
+              format: cli ? "cli_top" : realFormat,
               surface: sponsoredSurface(),
               renderer: "web1",
             }));
@@ -924,9 +940,9 @@ function SponsoredReplySlotOn({
               phase: "send",
               ...(canDisplay ? { displayNow: true } : {}),
               ...(pausedRecovery ? { freeModels: true } : {}),
-              messages: sentMessageText(events, runningSent),
+              messages: cli ? [] : sentMessageText(events, runningSent),
               device: sponsoredDevice(),
-              format: realFormat,
+              format: cli ? "cli_top" : realFormat,
               surface: sponsoredSurface(),
               renderer: "web1",
             }).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));

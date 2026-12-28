@@ -221,6 +221,7 @@ import type {
   LaneListSnapshot,
   LanePreviewInfo,
   ListSessionsArgs,
+  PtyCreateArgs,
   PtyDisposeArgs,
   PtySendToSessionArgs,
   ListLanesArgs,
@@ -385,6 +386,7 @@ import {
   toRuntimeFileWatchArgs,
 } from "./actionArgs";
 import { createSessionBoardMoveActions } from "./sessionBoardMove";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
 import { answerProjectSecretRequestWithSaved, requestProjectSecretFromUser } from "../secrets/projectSecretRequest";
 import { runWithSecrets } from "../secrets/secretExec";
@@ -1434,7 +1436,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     // New-lane launches (shared/types/chatLaunch.ts). Brain-owned end to end;
     // payloads go through the same parser as the sync `chat.startLaunch` …
     // commands (chat/chatLaunchArgs.ts), and the service auto-picks an empty model.
-    startLaunch: (args?: unknown) => launches().start(parseChatLaunchArgs(args)),
+    startLaunch: (args?: unknown) => {
+      const { inputOrigin, ...launch } = readObjectActionArg(args, "chat.startLaunch");
+      return launches().start(parseChatLaunchArgs(launch), undefined, parseSessionInputOrigin(inputOrigin) ? { origin: "desktop" } : undefined);
+    },
     getLaunch: (args?: unknown) =>
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
     listLaunches: () => runtime.chatLaunchService?.list() ?? [],
@@ -1452,7 +1457,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       );
     },
     launchCli: async (
-      args: AgentChatLaunchCliArgs,
+      args: AgentChatLaunchCliArgs & { inputOrigin?: unknown },
     ): Promise<AgentChatLaunchCliResult> => {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
@@ -1462,6 +1467,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         : null;
       try {
         const result = await launchAgentChatCli(args, {
+          openingSubmit: parseSessionInputOrigin(args.inputOrigin) ? { origin: "desktop" } : undefined,
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",
@@ -1743,8 +1749,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         text,
         attachments: parseAgentChatFileRefs(record.attachments),
         holdUntilFree: record.holdUntilFree === true,
-        // A `now` line: typed at once, with the sender's stamp on its Enter.
-        ...(record.when === "now" ? { when: "now" as const, inputOrigin } : {}),
+        // Both the Work box and older direct lines carry the preload stamp.
+        inputOrigin,
+        ...(record.when === "now" ? { when: "now" as const } : {}),
         ...(typeof record.clientMessageId === "string" && record.clientMessageId.trim()
           ? { clientMessageId: record.clientMessageId.trim().slice(0, 128) }
           : {}),
@@ -6386,6 +6393,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       }
       return { kind: "chat", id: chatSessionId, label: summary?.title?.trim() || holder.sessions?.get(chatSessionId)?.title?.trim() || null };
     },
+    isTrackedCli: async (id) => (await chatHolding(id))?.chat.isTrackedAgentCliSession?.(id) === true,
     isAutomationRun: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -7708,12 +7716,15 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
-      async sendToSession(args: PtySendToSessionArgs) {
+      create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
+        return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      },
+      async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
         if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
         const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
           ? await runtime.agentChatService.expandCliContinuation(args)
           : args.text;
-        return runtime.ptyService.sendToSession({ ...args, text });
+        return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
       },
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true

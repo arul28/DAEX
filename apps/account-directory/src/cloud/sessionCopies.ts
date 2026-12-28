@@ -1,3 +1,5 @@
+import { requestNetwork } from "./sponsoredConsent";
+import { requestMachineKey } from "../machineGrants";
 import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
 import type { CloudWaitUntil } from "./analytics";
@@ -295,6 +297,28 @@ function lastLines(text: string): { text: string; lines: number } {
 async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, userId: string, machineKey: string, sessionId: string, now: number): Promise<Response> {
   const body = await readCappedJson(request, CLOUD_SESSION_MAX_BYTES + BODY_OVERHEAD_BYTES);
   if (!body.ok) return body.tooLarge ? fail("copy_too_large", "That session copy is too large to save.", 413) : unreadable();
+  // The live edge carries IDs only. A real copy (including its encrypted
+  // screen) is still written only by the normal rest/save path.
+  if (body.value.kind === "cli_activity") {
+    const computer = await callingComputer(env, request, userId, body.value.instanceId);
+    if (!computer || computer.machine_key !== machineKey || requestMachineKey(request) !== machineKey
+      || request.headers.get(CLOUD_INSTANCE_HEADER) !== computer.instance_id) return notFound();
+    // When the computer has joined, require its independently observed
+    // network as well as the signed-in account and registered machine.
+    const network = computer.join_asn ?? computer.net_asn;
+    if (network != null && requestNetwork(request) !== network) return notFound();
+    const submit = body.value.submitId ?? null;
+    if (submit !== null && (typeof submit !== "string" || submit.length > 150 || !ROW_ID.test(submit))) return unreadable();
+    await env.DB.prepare(`
+      insert into cloud_cli_activity (user_id, instance_id, session_id, updated_at, submit_id, submitted_at)
+      values (?1, ?2, ?3, ?4, ?5, case when ?5 is not null then ?4 end)
+      on conflict(user_id, session_id, instance_id) do update set
+        updated_at = excluded.updated_at,
+        submit_id = coalesce(excluded.submit_id, submit_id),
+        submitted_at = coalesce(excluded.submitted_at, submitted_at)
+    `).bind(userId, computer.instance_id, sessionId, now, submit).run();
+    return json({ ok: true });
+  }
   const [computer, keys] = await Promise.all([
     callingComputer(env, request, userId, body.value.instanceId),
     userKeys(env, userId, now),

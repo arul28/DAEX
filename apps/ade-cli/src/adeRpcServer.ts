@@ -9437,6 +9437,14 @@ async function runTool(args: {
     // scalar `arg` object, or positional `argsList[0]`).
     let dispatchArgsList = argsList;
     let dispatchScalarArg: unknown = toolArgs.arg;
+    if (agentCaller) {
+      const first = dispatchArgsList ? dispatchArgsList[0] : dispatchScalarArg;
+      if (isRecord(first) && "inputOrigin" in first) {
+        const { inputOrigin: _untrusted, ...clean } = first;
+        if (dispatchArgsList) dispatchArgsList = [clean, ...dispatchArgsList.slice(1)];
+        else dispatchScalarArg = clean;
+      }
+    }
     let laneCreateAdmission: AgentLaneCreateReservation | null = null;
     let claimedActiveLaunchId: string | null = null;
     let claimedAdmissionScope: LaunchLaneAdmissionScope | null = null;

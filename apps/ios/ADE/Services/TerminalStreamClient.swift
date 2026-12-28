@@ -3,6 +3,33 @@
 
 import Foundation
 
+/// A host-confirmed human turn. Never inferred from SwiftTerm bytes or history.
+struct TerminalCliTurn: Codable, Equatable {
+  let turnId: String
+  let submittedAt: Double
+  let active: Bool
+  let endedAt: Double?
+  let stopped: Bool?
+  let submit: Bool
+
+  var start: Date { Date(timeIntervalSince1970: submittedAt / 1000) }
+  var sent: CloudSponsoredSentTurn? {
+    active ? CloudSponsoredSentTurn(turnId: turnId, startedAt: start, messages: []) : nil
+  }
+  var finished: CloudSponsoredTurn? {
+    guard let endedAt else { return nil }
+    let end = Date(timeIntervalSince1970: endedAt / 1000)
+    if stopped == true && end.timeIntervalSince(start) < cloudSponsoredMinStoppedTurnSeconds { return nil }
+    return CloudSponsoredTurn(turnId: turnId, finishedAt: end, messages: [], stopped: stopped == true, startedAt: start)
+  }
+
+  static func decode(_ payload: [String: Any]) -> Self? {
+    guard let fields = payload["cliAdTurn"] as? [String: Any],
+          let data = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
+    return try? JSONDecoder().decode(Self.self, from: data)
+  }
+}
+
 /// Delivery events for the full-screen terminal. The active screen attaches a
 /// handler per session id and receives hydration snapshots, ordered live
 /// chunks, and process exit without polling `terminalBuffers`.
@@ -13,6 +40,7 @@ enum TerminalStreamEvent {
   /// `text` is SerializeAddon CSI, not the transcript window — do not page
   /// history through it.
   case hydrate(text: String, replacing: Bool, startOffset: Int?, endOffset: Int?, paintFromScreen: Bool)
+  case cliTurn(TerminalCliTurn?)
   case chunk(text: String, endOffset: Int?)
   case exit(code: Int?)
   case inputFailure(message: String)
@@ -191,6 +219,8 @@ final class TerminalStreamClient {
         paintFromScreen: snapshot.hasScreenPaint
       ))
     }
+    // Replace, even for a zero-byte delta. An older host has no active turn to restore.
+    handler?(.cliTurn(snapshot.cliAdTurn))
     if snapshot.live == false {
       // No PTY behind the session: show the ended state, not a prompt.
       handler?(.exit(code: nil))

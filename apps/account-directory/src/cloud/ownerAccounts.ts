@@ -379,6 +379,7 @@ async function resetAdsChoice(env: CloudEnv, userId: string, freeModels: boolean
       ? [
           env.DB.prepare("delete from cloud_free_model_consent where user_id = ?").bind(userId),
           env.DB.prepare("delete from cloud_ad_proofs where user_id = ?").bind(userId),
+          env.DB.prepare("delete from cloud_cli_activity where user_id = ?").bind(userId),
         ]
       : []),
     ownerLogStatement(env, now, "ads_reset", userId, { freeModels }),

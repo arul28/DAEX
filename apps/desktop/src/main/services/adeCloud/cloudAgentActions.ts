@@ -191,6 +191,8 @@ export type CloudChatApprovals = {
   callerIdentity?: (chatSessionId: string) => Promise<CloudCallerIdentity | null>;
   /** An automation that the person saved runs the chat, so it may spend without a card. */
   isAutomationRun(chatSessionId: string): Promise<boolean>;
+  /** Verified by the runtime holding the caller, never by a launch argument. */
+  isTrackedCli?(sessionId: string): Promise<boolean>;
   /** Any automation runs the chat, also one that an agent saved, or the chat can't be read. */
   runsInAutomation(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
@@ -639,7 +641,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         })
       : false);
     // Written on a new machine: who made it, so its chat may delete it later.
-    const maker: CloudAgentMaker = viaAdeMcp ? "mcp" : automation ? "automation" : "chat";
+    const maker: CloudAgentMaker = viaAdeMcp ? "mcp" : automation ? "automation"
+      : chatSessionId && await approvals?.isTrackedCli?.(chatSessionId) ? "cli" : "chat";
     if (level === "plan") {
       notice(`${BRAND.NAME} said no to "${card.title}" for this chat: plan mode changes nothing.`);
       throw new CloudDeclined(`${card.title}: declined, because this chat is in plan mode.`);
@@ -886,9 +889,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     // A late answer must not grant future starts after this one was stopped.
     stillWanted?.();
     const answer = response.answers.decision?.[0] ?? "";
-    const approvedMaker: CloudAgentMaker = viaAdeMcp ? "mcp" : "chat";
     // The person said yes to an agent's ask: still an agent's new machine.
-    if (response.decision === "accept" && answer === "yes") return { maker: approvedMaker, choice: "confirm" };
+    if (response.decision === "accept" && answer === "yes") return { maker, choice: "confirm" };
     if (response.decision === "accept" && laneStart && isCloudLaneApprovalAlwaysValue(answer)) {
       if (response.byPerson !== true) {
         throw new CloudDeclined(`${card.title}: only your own click in ${BRAND.NAME} can save an always-allow rule, so nothing was saved or started.`);
@@ -937,9 +939,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           notice(`Starting this lane once, but ${BRAND.NAME} couldn't save your always-allow choice to your account right now. Check Settings › ${BRAND.CLOUD_NAME}.`);
         }
       }
-      return { maker: approvedMaker, choice: "confirm" };
+      return { maker, choice: "confirm" };
     }
-    if (response.decision === "accept" && answer === "alternative" && card.alternative) return { maker: approvedMaker, choice: "alternative" };
+    if (response.decision === "accept" && answer === "alternative" && card.alternative) return { maker, choice: "alternative" };
     if (response.timedOut) throw new CloudDeclined(`${card.title}: nobody answered in 5 minutes, so nothing was done.`);
     // Closed with no answer: the chat's turn ended, or its computer stopped
     // or moved (a size change saves the work and stops the turns first). The

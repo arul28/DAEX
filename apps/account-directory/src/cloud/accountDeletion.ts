@@ -215,6 +215,7 @@ export async function deleteCloudAccount(
     env.DB.prepare("update cloud_free_model_holds set user_id = ? where user_id = ?").bind(gone, userId),
     // Pricing v3 (`adPrice.ts`): the proofs and what decides each computer's and phone's price.
     env.DB.prepare("delete from cloud_ad_proofs where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_cli_activity where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_ad_targets where user_id = ?").bind(userId),
     // The owner's change log of the account test tool (`ownerAccounts.ts`).
     env.DB.prepare("delete from cloud_owner_log where user_id = ?").bind(userId),

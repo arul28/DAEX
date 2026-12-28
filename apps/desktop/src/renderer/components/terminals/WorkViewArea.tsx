@@ -1,6 +1,6 @@
 import { DEFAULT_ATTACHMENT_ONLY_PROMPT } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalViewer";
+import { CliSponsoredOverlay } from "../chat/sponsored/CliSponsoredOverlay";
 import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -845,7 +845,7 @@ function CliSessionSurface({
             className="isolate h-full w-full"
           />
           {inputBoxAvailable ? <CliActionsSidePane /> : null}
-          {inputBoxAvailable ? <SponsoredTerminalViewer pin={runtimePin ?? boundBinding} visible={pageActive && terminalVisible} /> : null}
+          {inputBoxAvailable ? <CliSponsoredOverlay key={`sponsored:${session.id}`} session={session} pin={runtimePin ?? boundBinding} visible={surfaceActive && terminalVisible && !session.signInNeeded} /> : null}
         </CliTerminalRegion>
         {/* Signed out on the CLI's machine: the chat's sign-in strip and card. */}
         {inputBoxAvailable && session.signInNeeded ? <CliSignInSlot session={session} runtimePin={runtimePin} /> : null}
