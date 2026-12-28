@@ -6554,7 +6554,7 @@ export function createMultiProjectRpcRequestHandler(
         if (source) delete source.workspaceId;
         if (actionArgs) delete actionArgs.workspaceId;
         if (forwardedAction) delete forwardedAction.workspaceId;
-        const laneId = (source || fileRequest || readDevice) && callerChat && located?.scope.kind === "project"
+        const laneId = (source || fileRequest || readDevice) && callerChat && located?.scope?.kind === "project"
           ? await resolveCloudRunnerLaneForChat(located.runtime, callerChat, located.scope.kind) : null;
         if (laneId && located) {
           const { sourceWorkspaceId } = await import("./services/account/workspaceSource");

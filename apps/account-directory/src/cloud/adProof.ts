@@ -79,7 +79,7 @@ async function proveSent(
     purpose: input.wake ? "start" : "message",
     ...(input.wake ? { requireRequested: true } : {}),
   });
-  const laneCli = laneTarget?.kind === "cli" && input.cli === true;
+  const laneCli = laneTarget?.kind === "cli";
   const free = copy.cli || laneCli ? null : await freeModelAdGate(env, userId, input.chatId, who, now);
   const freeModel = free != null && !("reason" in free) && free.verifiedChat;
   if (!freeModel) {
@@ -122,7 +122,7 @@ async function proveSent(
   // Wake messages are themselves the existing Start proof. A live CLI
   // renewal must match a recent, independently reported PTY submit; a tracked
   // CLI on a local lane uses the authenticated brain's verified membership.
-  if (!input.wake && (copy.cli || input.cli)) {
+  if (!input.wake && (copy.cli || laneCli || input.cli)) {
     const verifiedLocalCli = laneTarget?.kind === "cli" && input.cli === true;
     if (!instanceId || (!verifiedLocalCli && (!copy.cli || !await env.DB.prepare(
       "select 1 from cloud_cli_activity where user_id = ? and instance_id = ? and session_id = ? and submit_id = ? and submitted_at >= ?"
