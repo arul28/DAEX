@@ -802,8 +802,8 @@ function beginLaunchSignIn(
   report: ReportStages,
   sleep: (ms: number) => Promise<void>,
 ) {
-  // Claude SDK routes use the host's key checks. Only a CLI can prompt for a subscription.
-  const target = request.chat?.provider === "claude" && request.continueChat?.kind !== "cli"
+  // Claude and Codex SDK routes use the host's key checks. Only a CLI can prompt for a subscription.
+  const target = (request.chat?.provider === "claude" || request.chat?.provider === "codex") && request.continueChat?.kind !== "cli"
     ? null : request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
@@ -875,6 +875,10 @@ function beginLaunchSignIn(
         if (request.chat) {
           request.chat.effort = null;
           request.chat.fast = false;
+          if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex")) {
+            await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
+            return;
+          }
         }
       }
       throw new Error("Too many model switches during sign-in. Start again with the model you want.");

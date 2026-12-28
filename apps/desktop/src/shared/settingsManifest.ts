@@ -2729,7 +2729,7 @@ export function settingsScopeForAnchor(anchor: string): SettingScope | null {
 
 type CloudComputerTest = (machine: { targetId: string; machineKey: string }) => boolean;
 
-/** Claude has one Cloud tab. Only the renderer knows which saved connections belong to it. */
+/** Claude and Codex have one Cloud tab. Only the renderer knows which saved connections belong to it. */
 export function claudeMachineParam(id: string, isCloudComputer?: CloudComputerTest): string {
   const slot = machineIdOfSlot(id);
   return slot === "cloud" || slot === "ade-cloud" || slot === ADE_CLOUD_MACHINE_ID
@@ -2740,7 +2740,7 @@ export function claudeMachineParam(id: string, isCloudComputer?: CloudComputerTe
 export function settingsEntryPath(entry: SettingEntry, machineId?: string, isCloudComputer?: CloudComputerTest): `/${string}` {
   // A card on a computer's own page needs a computer; the list has no such card.
   const id = machineId ?? (entry.onMachinePage ? THIS_MACHINE_ID : null);
-  if (entry.id === "agents.provider.claude" && id) {
+  if ((entry.id === "agents.provider.claude" || entry.id === "agents.provider.codex") && id) {
     return `/settings?tab=agents&on=${encodeURIComponent(claudeMachineParam(id, isCloudComputer))}#${entry.anchor}`;
   }
   const machine = id && isMachineSelectableSettingsTab(entry.tab) ? `&machine=${encodeURIComponent(id)}` : "";

@@ -388,9 +388,10 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // Some CLIs can detect a saved login without verifying it. Claude must
-  // explicitly confirm its login on the first probe and every subsequent poll.
-  const ready = (state: ProviderReadiness) => provider === "claude" ? state === "ready" : state !== "missing";
+  // Some CLIs can detect a saved login without verifying it. Claude and Codex
+  // must explicitly confirm their login on the first probe and every poll.
+  const terminalProvider = provider === "claude" || provider === "codex";
+  const ready = (state: ProviderReadiness) => terminalProvider ? state === "ready" : state !== "missing";
   let accountId = hooks.route?.instanceId?.trim();
   const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { ...hooks.route, fresh, model, onResolvedInstance: id => { accountId = id; } }).catch((error: unknown) => {
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
@@ -456,7 +457,7 @@ export async function waitForSignIn(
     startFailed = false;
     if (!remoteSignIn) {
       const step = signInOf(provider, null, null, deadline);
-      if (provider === "claude" && accountId && accountId !== provider) step.providerInstanceId = accountId;
+      if (terminalProvider && accountId && accountId !== provider) step.providerInstanceId = accountId;
       return step;
     }
     try {
@@ -486,12 +487,12 @@ export async function waitForSignIn(
     await remoteSignIn.cancel(signIn.jobId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
   let restarts = 0;
-  // Claude checks its local login every two seconds. Only the slower
-  // refresh reads cancellation and model changes from the account server.
-  const refreshMs = provider === "claude" ? 12_000 : SIGN_IN_REFRESH_MS;
+  // Claude and Codex check their local login every two seconds. Only the
+  // slower refresh reads cancellation and model changes from the account server.
+  const refreshMs = terminalProvider ? 12_000 : SIGN_IN_REFRESH_MS;
   let nextRefresh = Date.now() + refreshMs;
   while (Date.now() < deadline) {
-    await sleep(Math.min(deadline - Date.now(), provider === "claude" ? 2_000 : SIGN_IN_POLL_MS));
+    await sleep(Math.min(deadline - Date.now(), terminalProvider ? 2_000 : SIGN_IN_POLL_MS));
     if (Date.now() >= deadline) break;
     if (hooks.signal?.aborted) {
       await stopSignIn();

@@ -12,7 +12,7 @@ func workLaunchCredential(_ modelId: String, option: WorkModelOption?, catalog: 
 }
 
 func workCloudClaudeRequiresCli(onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil) -> Bool {
-  onCloud && provider == "claude" && credentialId == nil && presetId == nil
+  onCloud && (provider == "claude" || provider == "codex") && credentialId == nil && presetId == nil
 }
 
 // MARK: - The request

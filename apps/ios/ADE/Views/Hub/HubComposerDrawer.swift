@@ -621,8 +621,8 @@ struct HubInlineComposer: View {
     .onChange(of: canStartNewProject) { _, _ in reconcileDestination() }
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
-    .onChange(of: cloudClaude, initial: true) { _, required in
-      if required { sessionMode = .cli }
+    .onChange(of: cloudCliProvider, initial: true) { _, required in
+      if required != nil { sessionMode = .cli }
     }
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
@@ -1875,6 +1875,10 @@ struct HubInlineComposer: View {
 
   var cloudClaude: Bool {
     workCloudClaudeRequiresCli(onCloud: pickedMachineIsCloud, provider: provider, credentialId: cloudCredentialId)
+  }
+
+  private var cloudCliProvider: String? {
+    cloudClaude ? (provider == "codex" ? "codex" : "claude") : nil
   }
 
   private var pickedMachineIsCloud: Bool {

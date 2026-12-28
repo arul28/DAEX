@@ -35,7 +35,7 @@ import { settingsEntryById } from "../../../shared/settingsManifest";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { openExternalUrl } from "../../lib/openExternal";
-import { ClaudeTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
+import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { providerBrand } from "../settings/providers/providerBrand";
@@ -704,16 +704,18 @@ export function ProviderSignInComposer({
       ? `${pageName} shows a code once you approve. Paste it below.`
       : `${host ?? "The sign-in page"} opens in your browser. Approve there.`;
 
-  if (need.provider === "claude" && !browserOnHost(runsHere)) {
+  if ((need.provider === "claude" || need.provider === "codex") && !browserOnHost(runsHere)) {
+    const terminalProvider = need.provider;
+    const terminalLabel = terminalProvider === "codex" ? "Codex" : "Claude";
     return (
-      <ProviderCardFrame brandId="claude" heading="Sign in to Claude" provider="claude" signInCard
-        testId="claude-terminal-recovery" onKeyDown={cardEscapeHandler({ responding: terminalOpen, onDecline: onDismiss })}
+      <ProviderCardFrame brandId={terminalProvider} heading={`Sign in to ${terminalLabel}`} provider={terminalProvider} signInCard
+        testId={`${terminalProvider}-terminal-recovery`} onKeyDown={cardEscapeHandler({ responding: terminalOpen, onDecline: onDismiss })}
         tools={<button type="button" className="ade-icc-close" aria-label="Not now" onClick={onDismiss}><X size={13} /></button>}>
         <p className="ade-icc-reason">{keySaved ? "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription." : `Sign in on ${where} to continue.`}</p>
         <div className="ade-psc-footer">
-          <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to Claude</button>
+          <button type="button" autoFocus className="ade-icc-primary ade-icc-primary-brand" onClick={() => setTerminalOpen(true)}>Sign in to {terminalLabel}</button>
         </div>
-        {terminalOpen && <ClaudeTerminalSignInSheet pin={pin} machineName={machineName} instanceId={instanceId}
+        {terminalOpen && <ProviderTerminalSignInSheet provider={terminalProvider} pin={pin} machineName={machineName} instanceId={instanceId}
           expectedEmail={accountEmail} onClose={(ok, savedKey) => {
             setTerminalOpen(false);
             if (savedKey) setKeySaved(true);

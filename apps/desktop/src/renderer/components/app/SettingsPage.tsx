@@ -6,6 +6,7 @@ import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, op
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
 import { SettingsMachinesContext, settingsMachineNames, type ProviderPageLink, type SettingsMachinesValue } from "../settings/machines/settingsMachinesContext";
 import { settingsProviderLabel } from "../settings/providers/providerLabels";
+import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { BRAND } from "../../../shared/brand";
 import { MachinePicker, reachableMachines } from "../settings/ProvidersMachinePicker";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
@@ -123,14 +124,15 @@ export function SettingsPage({
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
   const onComputer = searchParams.get(PROVIDER_COMPUTER_PARAM);
   const requestedComputer = onComputer ?? requestedMachine;
-  const providerComputer = openProvider === "claude" && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
-  const legacyCloudClaude = openProvider === "claude" && (tabParam === "cloud" || tabParam === "ade-cloud"
+  const machineFirstProvider = isProviderInstanceProvider(openProvider) ? openProvider : null;
+  const providerComputer = machineFirstProvider && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
+  const legacyCloudClaude = Boolean(machineFirstProvider) && (tabParam === "cloud" || tabParam === "ade-cloud"
     || (providerComputer === "cloud" && (onComputer !== "cloud" || requestedMachine != null || tabParam !== "agents")));
   const machineParam = legacyCloudClaude ? null : requestedMachine;
   const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
-  const webClaude = !machinesEnabled && openProvider === "claude";
+  const webClaude = !machinesEnabled && Boolean(machineFirstProvider);
   const { machines: projectMachines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && (machinesEnabled || webClaude), { ownOnly: true });
   // The web client has no local computer. Its own computers are all remote targets.
   const machines = useMemo(() => webClaude ? projectMachines.filter((machine) => !machine.isThisMachine) : projectMachines, [projectMachines, webClaude]);
@@ -308,10 +310,12 @@ export function SettingsPage({
     navigate({ pathname: location.pathname, search: `?${nextParams.toString()}`, hash: location.hash }, { replace: true });
   }, [active, linkedToMachinePage, location.hash, location.pathname, navigate, searchParams, section]);
 
-  // Claude signs in per computer. Older Cloud links, including ones without a tab, open its provider settings.
+  // Claude and Codex sign in per computer. Older Cloud links, including ones without a tab, open their provider settings.
   useEffect(() => {
-    if (active && legacyCloudClaude) navigate(settingsRouteFor("agents.provider.claude", "cloud"), { replace: true });
-  }, [active, legacyCloudClaude, navigate]);
+    if (active && legacyCloudClaude && machineFirstProvider) {
+      navigate(settingsRouteFor(`agents.provider.${machineFirstProvider}`, "cloud"), { replace: true });
+    }
+  }, [active, legacyCloudClaude, machineFirstProvider, navigate]);
 
   // ADE Cloud was an Integrations page (`?integration=cloud`); it is its own tab now. Kept for old links from outside the app.
   useEffect(() => {
@@ -484,7 +488,7 @@ export function SettingsPage({
       : oneMachine ? "only" : machineNamed ? "computer" : "everywhere";
   // The machines are still being read: the page waits for the one it names,
   // and for the first list, so "one computer" is never a guess.
-  const cloudClaude = openProvider === "claude" && (legacyCloudClaude || providerComputer === "cloud");
+  const cloudClaude = Boolean(machineFirstProvider) && (legacyCloudClaude || providerComputer === "cloud");
   const machinePending = !cloudClaude && (webClaude
     ? !machinesListed
     : machinesEnabled && !adeCloudPlace && isMachineSelectableSettingsTab(section)

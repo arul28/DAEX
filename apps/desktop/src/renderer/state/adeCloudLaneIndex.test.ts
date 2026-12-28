@@ -157,7 +157,9 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
         expect(settingsRouteFor(provider, id)).toBe(cloudRoute);
       }
       expect(settingsRouteFor(provider, "studio")).toBe("/settings?tab=agents&on=studio#ai-provider-claude");
-      expect(settingsRouteFor("agents.provider.codex", "relay")).toBe("/settings?tab=agents&machine=relay#ai-provider-codex");
+      expect(settingsRouteFor("agents.provider.codex", "relay")).toBe("/settings?tab=agents&on=cloud#ai-provider-codex");
+      expect(settingsRouteFor("agents.provider.codex", "studio")).toBe("/settings?tab=agents&on=studio#ai-provider-codex");
+      expect(settingsRouteFor("agents.provider.grok", "relay")).toBe("/settings?tab=agents&machine=relay#ai-provider-grok");
     } finally {
       replaceCloudConnectionTargets([]);
     }

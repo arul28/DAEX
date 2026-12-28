@@ -332,7 +332,7 @@ struct WorkModelPickerSheet: View {
   @State private var selectedCopilotContextTier: String
   @State private var selectedCopilotAutoTier: String?
   @State private var fallbackLoginLanes: [LaneSummary] = []
-  @State private var showClaudeLogin = false
+  @State private var terminalLoginProvider: String? = nil
   @State private var piLoginBusy = false
   @State private var piLoginError: String?
   /// The chat machine's free-models answer; nil = someone is signed in there.
@@ -738,9 +738,9 @@ struct WorkModelPickerSheet: View {
                   guard commandScope == .project else { return }
                   picker.toggleFavorite(modelId, syncService: syncService)
                 },
-                // Claude signs in on the catalog host. Pi requires the workspace connection.
-                onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { showClaudeLogin = true } : nil,
-                isClaudeLoginBusy: showClaudeLogin,
+                // Claude and Codex sign in on the catalog host. Pi requires the workspace connection.
+                onClaudeLogin: commandScope == .project && claudeLoginHost != nil ? { provider in terminalLoginProvider = provider } : nil,
+                isClaudeLoginBusy: terminalLoginProvider != nil,
                 claudeLoginError: nil,
                 onPiLogin: commandScope == .project && !catalogFromOtherLink ? { Task { await openPiLoginTerminal() } } : nil,
                 isPiLoginBusy: piLoginBusy,
@@ -826,10 +826,13 @@ struct WorkModelPickerSheet: View {
     } message: {
       Text(workAdeFreeModelsReportingChatMessage)
     }
-    .sheet(isPresented: $showClaudeLogin) {
-      if let host = claudeLoginHost {
-        ClaudeTerminalSignInSheet(host: host, machineName: (host as? MachineConnection)?.hostName ?? syncService.machineDisplayName) { _ in
-          Task { _ = await refreshCatalog(for: "claude") }
+    .sheet(isPresented: Binding(
+      get: { terminalLoginProvider != nil },
+      set: { if !$0 { terminalLoginProvider = nil } }
+    )) {
+      if let loginProvider = terminalLoginProvider, let host = claudeLoginHost {
+        ClaudeTerminalSignInSheet(provider: loginProvider, host: host, machineName: (host as? MachineConnection)?.hostName ?? syncService.machineDisplayName) { _ in
+          Task { _ = await refreshCatalog(for: loginProvider) }
         }
       }
     }
@@ -2019,7 +2022,7 @@ struct ModelPickerContentPane: View {
   let onSelectCopilotAutoTier: (WorkModelOption, String) -> Void
   let onSelectProviderTab: (String) -> Void
   let onToggleFavorite: (String) -> Void
-  let onClaudeLogin: (() -> Void)?
+  let onClaudeLogin: ((String) -> Void)?
   let isClaudeLoginBusy: Bool
   let claudeLoginError: String?
   let onPiLogin: (() -> Void)?
@@ -2060,17 +2063,20 @@ struct ModelPickerContentPane: View {
     }
   }
 
-  private var showsClaudeLoginAction: Bool {
-    guard onClaudeLogin != nil else { return false }
+  private var terminalLoginBannerProvider: String? {
+    guard onClaudeLogin != nil else { return nil }
     if case .providerGroup(let key, _) = selection {
-      // The row's runtime group decides which sign-in fixes it. A Claude login
-      // cannot make an OpenCode-routed row available, even when the model's
-      // maker is Anthropic — and the brand rewrite made those rows report
-      // "claude" as their provider.
-      guard providerFamilyKey(key) == "claude" else { return false }
-      return models.contains { !$0.isAvailable }
+      let family = providerFamilyKey(key)
+      guard family == "claude" || family == "codex" else { return nil }
+      return models.contains { !$0.isAvailable } ? family : nil
     }
-    return models.contains { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey($0.provider) == "claude" }) { return "claude" }
+    if models.contains(where: { !$0.isAvailable && providerFamilyKey($0.provider) == "codex" }) { return "codex" }
+    return nil
+  }
+
+  private var showsClaudeLoginAction: Bool {
+    terminalLoginBannerProvider != nil
   }
 
   private var showsPiLoginAction: Bool {
@@ -2178,7 +2184,7 @@ struct ModelPickerContentPane: View {
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
           suppressAdSupportedBadge: cheapestFirst,
-          cloudCliOnly: cloudChat && model.credentialId == nil && providerFamilyKey(model.provider) == "claude"
+          cloudCliOnly: cloudChat && model.credentialId == nil && (providerFamilyKey(model.provider) == "claude" || providerFamilyKey(model.provider) == "codex")
         )
       }
       .adeKitCard(padding: nil)
@@ -2281,16 +2287,18 @@ struct ModelPickerContentPane: View {
 
   @ViewBuilder
   private var claudeLoginBanner: some View {
+    let loginProvider = terminalLoginBannerProvider ?? "claude"
+    let loginLabel = loginProvider == "codex" ? "Codex" : "Claude"
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .center, spacing: 10) {
         WorkProviderBareLogo(
-          provider: "claude",
-          fallbackSymbol: providerIcon("claude"),
-          tint: providerTint("claude"),
+          provider: loginProvider,
+          fallbackSymbol: providerIcon(loginProvider),
+          tint: providerTint(loginProvider),
           size: 18
         )
         VStack(alignment: .leading, spacing: 2) {
-          Text("Claude is signed out")
+          Text("\(loginLabel) is signed out")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text("Finish sign-in in a terminal.")
@@ -2300,7 +2308,7 @@ struct ModelPickerContentPane: View {
         }
         Spacer(minLength: 8)
         Button {
-          onClaudeLogin?()
+          onClaudeLogin?(loginProvider)
         } label: {
           HStack(spacing: 6) {
             if isClaudeLoginBusy {
@@ -2311,14 +2319,14 @@ struct ModelPickerContentPane: View {
               Image(systemName: "arrow.right.circle.fill")
                 .font(.caption.weight(.bold))
             }
-            Text("Login to Claude")
+            Text("Login to \(loginLabel)")
               .font(.caption.weight(.bold))
               .lineLimit(1)
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
         .disabled(isClaudeLoginBusy)
-        .accessibilityLabel("Login to Claude")
+        .accessibilityLabel("Login to \(loginLabel)")
       }
       if let claudeLoginError, !claudeLoginError.isEmpty {
         Text(claudeLoginError)
@@ -2591,7 +2599,7 @@ struct ModelPickerListRow: View {
   var onToggleCopilotContext: (String) -> Void = { _ in }
   var onSelectCopilotAutoTier: (String) -> Void = { _ in }
   let onToggleFavorite: () -> Void
-  let onClaudeLogin: (() -> Void)?
+  let onClaudeLogin: ((String) -> Void)?
   let isClaudeLoginBusy: Bool
   let onPiLogin: (() -> Void)?
   let isPiLoginBusy: Bool
@@ -2646,8 +2654,13 @@ struct ModelPickerListRow: View {
       && selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "persistent"
   }
 
+  private var rowTerminalLoginProvider: String? {
+    let family = providerFamilyKey(model.provider)
+    return !model.isAvailable && (family == "claude" || family == "codex") && onClaudeLogin != nil ? family : nil
+  }
+
   private var showsClaudeLoginAction: Bool {
-    !model.isAvailable && providerFamilyKey(model.provider) == "claude" && onClaudeLogin != nil
+    rowTerminalLoginProvider != nil
   }
 
   private var showsPiLoginAction: Bool {
@@ -2828,8 +2841,10 @@ struct ModelPickerListRow: View {
 
   @ViewBuilder
   private var claudeLoginButton: some View {
+    let loginProvider = rowTerminalLoginProvider ?? "claude"
+    let loginLabel = loginProvider == "codex" ? "Codex" : "Claude"
     Button {
-      onClaudeLogin?()
+      onClaudeLogin?(loginProvider)
     } label: {
       HStack(spacing: 6) {
         if isClaudeLoginBusy {
@@ -2840,14 +2855,14 @@ struct ModelPickerListRow: View {
           Image(systemName: "terminal.fill")
             .font(.caption.weight(.semibold))
         }
-        Text("Login to Claude")
+        Text("Login to \(loginLabel)")
           .font(.caption.weight(.bold))
           .lineLimit(1)
       }
     }
     .buttonStyle(ADEKitButtonStyle())
     .disabled(isClaudeLoginBusy)
-    .accessibilityLabel("Login to Claude")
+    .accessibilityLabel("Login to \(loginLabel)")
   }
 
   @ViewBuilder

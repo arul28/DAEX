@@ -41,7 +41,8 @@ export function CloudSignInModelSwitcher({
 }) {
   const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
-    ...catalog, providers: catalog.providers.filter(provider => provider.provider !== "claude"),
+    ...catalog,
+    providers: catalog.providers.filter(provider => cli || (provider.provider !== "claude" && provider.provider !== "codex")),
   }).filter((id) => !cli || !isAdeFreeModelId(id)), [catalog, cli]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

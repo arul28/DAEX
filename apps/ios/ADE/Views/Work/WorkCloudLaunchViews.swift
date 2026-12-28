@@ -438,7 +438,8 @@ struct WorkCloudLaunchPendingScreen: View {
     .safeAreaInset(edge: .bottom, spacing: 0) {
       if !entry.isLane {
         VStack(spacing: 0) {
-          if let signIn = entry.record?.signIn, signIn.provider == "claude" {
+          if let signIn = entry.record?.signIn,
+             signIn.provider == "claude" || signIn.provider == "codex" || signIn.kind == "terminal" {
             CloudSignInStepDetail(signIn: signIn, instanceId: entry.record?.instanceId, launchId: entry.launchId, isCli: entry.kind == "cli") {
               await launches.refresh(entry.launchId, using: syncService)
             }
@@ -681,14 +682,15 @@ struct WorkCloudLaunchSetupCard: View {
         }
         .padding(.top, 6)
       }
-      if let signIn = record?.signIn, !docksClaude || signIn.provider != "claude" {
+      if let signIn = record?.signIn,
+         !docksClaude || !(signIn.provider == "claude" || signIn.provider == "codex" || signIn.kind == "terminal") {
         CloudSignInStepDetail(signIn: signIn, instanceId: record?.instanceId, launchId: entry.launchId, isCli: entry.kind == "cli") {
           await launches.refresh(entry.launchId, using: syncService)
         }
         .padding(.top, 8)
       } else if let record, record.signIn == nil, ["joined", "running"].contains(record.state),
-                record.stages.contains(where: { $0.id == "sign_in" && $0.status == "done" && $0.detail?.lowercased() == "claude" }) {
-        Text("Signed in to Claude · Waiting for setup…")
+                let stage = record.stages.first(where: { $0.id == "sign_in" && $0.status == "done" && ($0.detail?.lowercased() == "claude" || $0.detail?.lowercased() == "codex") }) {
+        Text("Signed in to \(stage.detail?.lowercased() == "codex" ? "Codex" : "Claude") · Waiting for setup…")
           .font(.caption).foregroundStyle(.green)
       }
       if detailsExpanded {

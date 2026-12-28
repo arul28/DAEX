@@ -1114,27 +1114,38 @@ struct WorkNewChatScreen: View {
       provider: provider, credentialId: cloudCredentialId, presetId: selectedPreset?.id)
   }
 
+  private var cloudCliProvider: String? {
+    cloudClaude ? (provider == "codex" ? "codex" : "claude") : nil
+  }
+
   private var cloudClaudeControls: some View {
-    let tint = providerTint("claude")
+    let cliProvider = provider == "codex" ? "codex" : "claude"
+    let isCodex = cliProvider == "codex"
+    let label = isCodex ? "Codex" : "Claude"
+    let tint = providerTint(cliProvider)
     let paused = sessionMode != .cli
     return VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 5) {
-        WorkProviderBareLogo(provider: "claude", fallbackSymbol: "terminal", tint: tint, size: 13)
+        WorkProviderBareLogo(provider: cliProvider, fallbackSymbol: "terminal", tint: tint, size: 13)
         ViewThatFits(in: .horizontal) {
-          Text("Claude can only run as CLI on DAEX Cloud").fixedSize()
-          Text("Claude: CLI only on Cloud")
+          Text("\(label) can only run as CLI on \(Brand.cloudName)").fixedSize()
+          Text("\(label): CLI only on Cloud")
         }
         .foregroundStyle(ADEColor.textPrimary)
         Button { showClaudeCloudDetails = true } label: {
           Image(systemName: "questionmark.circle").frame(width: 24, height: 24)
         }
         .foregroundStyle(ADEColor.textSecondary)
-        .accessibilityLabel("Why does Claude run as CLI on Cloud?")
+        .accessibilityLabel("Why does \(label) run as CLI on Cloud?")
         .popover(isPresented: $showClaudeCloudDetails) {
           VStack(alignment: .leading, spacing: 10) {
-            Text("Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
+            Text(isCodex
+              ? "OpenAI doesn't allow ChatGPT subscriptions in hosted App Server services, so Codex runs in a CLI session on \(Brand.cloudName). You can also use an OpenAI API key or run on your own computer."
+              : "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.")
             if paused { Text("Switch to CLI or pick another model to use Chat.").foregroundStyle(ADEColor.textSecondary) }
-            Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
+            if !isCodex {
+              Link("Anthropic Legal & Compliance ↗", destination: URL(string: "https://code.claude.com/docs/en/legal-and-compliance")!)
+            }
           }
           .font(.subheadline)
           .lineLimit(nil)
@@ -1182,7 +1193,7 @@ struct WorkNewChatScreen: View {
         Text(title)
       }
       .font(.caption2.weight(.semibold))
-      .foregroundStyle(primary ? providerTint("claude") : ADEColor.textSecondary)
+      .foregroundStyle(primary ? providerTint(provider == "codex" ? "codex" : "claude") : ADEColor.textSecondary)
       .frame(minHeight: 32)
       .contentShape(Rectangle())
     }
@@ -1624,8 +1635,8 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
-    .onChange(of: cloudClaude, initial: true) { _, required in
-      if required { sessionMode = .cli }
+    .onChange(of: cloudCliProvider, initial: true) { _, required in
+      if required != nil { sessionMode = .cli }
     }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
@@ -3608,7 +3619,7 @@ private struct WorkNewChatComposerBar: View {
       sendEnabled: canSend && !busy,
       sending: busy,
       disabledSendAccessibilityLabel: cloudClaudePaused
-        ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat."
+        ? "\(provider == "codex" ? "Codex" : "Claude") can only run as CLI on \(Brand.cloudName). Switch to CLI or pick another model to use Chat."
         : "Enter a message to send",
       cloudSuggestions: cloudSuggestions,
       dictationTargetId: dictationTargetId,

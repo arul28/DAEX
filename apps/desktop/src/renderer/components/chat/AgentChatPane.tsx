@@ -1,4 +1,4 @@
-import { isClaudeSubscriptionSource } from "../../../shared/harnessPresets";
+import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -9381,11 +9381,16 @@ function AgentChatPaneContent({
     for (const id of [chatLaunch?.launchId, ...setupIds]) {
       if (!id) continue;
       const launch = state.entries[id]?.snapshot;
-      if (launch?.cloud?.signIn?.provider === "claude" && launch.phase !== "failed" && launch.phase !== "cancelled" && launch.phase !== "completed") return launch;
+      const signIn = launch?.cloud?.signIn;
+      const isTerminal = signIn?.provider === "claude" || signIn?.provider === "codex" || signIn?.kind === "terminal";
+      if (isTerminal && launch.phase !== "failed" && launch.phase !== "cancelled" && launch.phase !== "completed") return launch;
     }
     return null;
   }, Object.is);
-  const awaitingClaude = Boolean(composerPendingInput?.providerMetadata?.claude_cloud_sign_in);
+  const awaitingTerminalSignIn: "claude" | "codex" | false = composerPendingInput?.providerMetadata?.claude_cloud_sign_in
+    ? ((composerPendingInput.providerMetadata.claude_cloud_sign_in as { provider?: string })?.provider === "codex" ? "codex" : "claude")
+    : false;
+  const awaitingClaude = awaitingTerminalSignIn;
   // A card whose agent stopped waiting, until the person sends a message or the turn ends.
   const timedOut = useTimedOutCard(composerSessionId, composerSessionId ? pendingInputsBySession[composerSessionId] : undefined);
   const selectedSessionHasUnresolvedBrainWait = selectedSessionId != null
@@ -10143,9 +10148,13 @@ function AgentChatPaneContent({
     if (!selectedSessionId && !selectedSession && draftLaunchTarget) return draftLaunchTarget.harness;
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget]);
-  const claudeSubscriptionDraft = sessionProvider === "claude" && !draftCredentialId && (
-    !activeHarnessPresetId || isClaudeSubscriptionSource(draftLaunchTarget?.source)
-  );
+  const cloudSubscriptionProvider: "claude" | "codex" | null =
+    (sessionProvider === "claude" || sessionProvider === "codex")
+    && !draftCredentialId
+    && (!activeHarnessPresetId || isProviderSubscriptionSource(sessionProvider, draftLaunchTarget?.source))
+      ? (sessionProvider === "codex" ? "codex" : "claude")
+      : null;
+  const claudeSubscriptionDraft = cloudSubscriptionProvider !== null;
   // The provider the transcript reads. `selectedSession` trails a prop-driven
   // switch by one render, so for that render the list was handed the outgoing
   // chat's provider, and every row it had just mounted rendered again once the
@@ -25300,14 +25309,18 @@ function AgentChatPaneContent({
   const cloudClaudeCli = adeCloudMode && showDraftLaunchControls && !selectedSessionId
     && !parallelChatMode && claudeSubscriptionDraft;
   // Switch once on a new pick. Explicitly returning to Chat keeps the draft paused.
-  const wasCloudClaude = useRef(false);
+  const wasCloudClaude = useRef<string | null>(null);
   const cloudClaudePaused = cloudClaudeCli && workDraftKind !== "cli";
-  const cloudClaudeBlock = cloudClaudePaused ? "Claude can only run as CLI on DAEX Cloud. Switch to CLI or pick another model to use Chat." : null;
+  const cloudCliProviderLabel = cloudSubscriptionProvider === "codex" ? "Codex" : "Claude";
+  const cloudClaudeBlock = cloudClaudePaused
+    ? `${cloudCliProviderLabel} can only run as CLI on ${BRAND.CLOUD_NAME}. Switch to CLI or pick another model to use Chat.`
+    : null;
   useEffect(() => {
     if (!isTileVisible) return;
-    if (!wasCloudClaude.current && cloudClaudePaused) onShowCliDraft?.();
-    wasCloudClaude.current = cloudClaudeCli;
-  }, [cloudClaudeCli, cloudClaudePaused, isTileVisible, onShowCliDraft]);
+    const key = cloudClaudeCli ? cloudSubscriptionProvider : null;
+    if (key && wasCloudClaude.current !== key && cloudClaudePaused) onShowCliDraft?.();
+    wasCloudClaude.current = key;
+  }, [cloudClaudeCli, cloudClaudePaused, cloudSubscriptionProvider, isTileVisible, onShowCliDraft]);
   adeCloudAccountRef.current = adeCloud.account;
   // A new chat on ADE Cloud lists the account server's catalog (`GET /cloud/models`;
   // see `resolveAdeCloudDraftModelIds`).
@@ -26905,8 +26918,9 @@ function AgentChatPaneContent({
           ) : null}
           {modelUpgradeStrip}
           {cutShortStrip}
-          {cloudClaudeCli && (
+          {cloudClaudeCli && cloudSubscriptionProvider && (
             <ClaudeCloudCliNote
+              provider={cloudSubscriptionProvider}
               paused={cloudClaudePaused}
               onCli={() => onShowCliDraft?.()}
               onOffload={() => offloadDraft(
@@ -26963,6 +26977,7 @@ function AgentChatPaneContent({
     accountSwitchShown,
     cloudClaudeCli,
     cloudClaudePaused,
+    cloudSubscriptionProvider,
     adeCloud.os,
     adeCloud.tierId,
     onShowCliDraft,

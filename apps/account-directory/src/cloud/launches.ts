@@ -623,6 +623,9 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     // No Retry runs a prompt that its agent may have taken (`restartFailedLaunch`), so the error promises none.
     : agent && agent !== "pending" && agent !== "skipped" ? COMPUTER_DELETED_AT_AGENT_START : row.error;
   const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
+  const terminalSignInStage = isSignInNeverFinished(error)
+    ? stages.find(stage => stage.id === SIGN_IN_STAGE_ID && (stage.detail?.toLowerCase() === "claude" || stage.detail?.toLowerCase() === "codex"))
+    : undefined;
   return {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : cancelled ? "cancelled" : row.state as CloudLaunchState,
@@ -642,8 +645,8 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     // (`pending`, drawn as a step not done) on one the person cancelled, which failed nowhere.
     stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
-    error: isSignInNeverFinished(error) && stages.some(stage => stage.id === SIGN_IN_STAGE_ID && stage.detail?.toLowerCase() === "claude")
-      ? `Claude sign-in timed out after ${isMacLaunch(row) ? 10 : 15} minutes. Start again to sign in.${computerInUse ? " " + CLOUD_LAUNCH_COMPUTER_KEPT : ""}`
+    error: terminalSignInStage
+      ? `${terminalSignInStage.detail?.toLowerCase() === "codex" ? "Codex" : "Claude"} sign-in timed out after ${isMacLaunch(row) ? 10 : 15} minutes. Start again to sign in.${computerInUse ? " " + CLOUD_LAUNCH_COMPUTER_KEPT : ""}`
       : ended && computerInUse ? keptComputerError(error, row.kind) : error,
     ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
@@ -2634,21 +2637,22 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
   const record = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   const row = cloudRemoteSignInOf(record?.provider);
   if (!record || !row) return undefined;
-  const kind = row.provider === "claude" ? "terminal" : typeof record.kind === "string" && SIGN_IN_KINDS.has(record.kind) ? record.kind as CloudLaunchSignIn["kind"] : row.remoteSignIn;
+  const isTerminalProvider = row.provider === "claude" || row.provider === "codex";
+  const kind = isTerminalProvider ? "terminal" : typeof record.kind === "string" && SIGN_IN_KINDS.has(record.kind) ? record.kind as CloudLaunchSignIn["kind"] : row.remoteSignIn;
   const url = typeof record.url === "string" && record.url.length <= 2_000 && /^https:\/\/[^\s]+$/i.test(record.url.trim()) ? record.url.trim() : null;
   const jobId = typeof record.jobId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(record.jobId) ? record.jobId : null;
   return {
     provider: row.provider,
     label: row.label,
     kind,
-    ...(row.provider === "claude" && typeof record.providerInstanceId === "string"
-      && /^[A-Za-z0-9_-]{1,128}$/.test(record.providerInstanceId) && record.providerInstanceId !== "claude"
+    ...(isTerminalProvider && typeof record.providerInstanceId === "string"
+      && /^[A-Za-z0-9_-]{1,128}$/.test(record.providerInstanceId) && record.providerInstanceId !== row.provider
       ? { providerInstanceId: record.providerInstanceId } : {}),
     jobId: kind === "terminal" ? null : jobId,
     url: kind === "terminal" ? null : url,
     userCode: kind === "terminal" ? null : shortString(record.userCode, 64),
     needsPastedCode: kind !== "terminal" && record.needsPastedCode === true,
-    signInId: kind === "api_key" ? row.accountSignIn : shortString(record.signInId, 40),
+    signInId: kind === "api_key" ? row.accountSignIn : shortString(record.signInId, 40) ?? (isTerminalProvider ? row.accountSignIn : null),
     reason: kind === "terminal" ? null : clippedText(record.reason, 300),
     // A newer computer names when its wait ends; it also means its brain reports its terminals (`signInWait.ts`).
     ...(typeof record.expiresAt === "number" && Number.isFinite(record.expiresAt) && record.expiresAt > 0 ? { expiresAt: Math.round(record.expiresAt) } : {}),

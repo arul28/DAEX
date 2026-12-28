@@ -4,15 +4,17 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { promisify } from "node:util";
 import { codedError } from "../../../shared/codedError";
-import type { AuthTerminalFrame, AuthTerminalRequest, PtyCreateArgs, PtyCreateResult } from "../../../shared/types";
+import type { AuthTerminalFrame, AuthTerminalProvider, AuthTerminalRequest, PtyCreateArgs, PtyCreateResult } from "../../../shared/types";
 import { spawnLoginPty, stopLoginPty, type LoginPty } from "../shared/cliLoginPty";
-import { refreshClaudeTerminalLogin } from "../providerAccounts/machineProviderLoginRunner";
+import { codexTerminalConfigHome, refreshClaudeTerminalLogin, refreshCodexTerminalLogin } from "../providerAccounts/machineProviderLoginRunner";
+import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import { requirePinnedProviderCli } from "./pinnedProviderCli";
 
 const prefix = "auth-pty-";
 const newAuthTerminalId = () => prefix + randomUUID();
 const maxTerminals = 6;
 const bufferLimit = 128 * 1024;
+const CODEX_STRIPPED_ENV_KEY = /^(?:OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL|OPENAI_ORG_ID|OPENAI_PROJECT_ID|CODEX_HOME)$/i;
 
 export function denyAuthTerminal(target: unknown): void {
   const ids = target as Record<string, unknown> | null;
@@ -53,21 +55,37 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
   };
 
   async function create(args: PtyCreateArgs): Promise<PtyCreateResult> {
-    const cli = await requirePinnedProviderCli("claude");
+    const provider: AuthTerminalProvider = args.authProvider === "codex" ? "codex" : "claude";
+    const cli = await requirePinnedProviderCli(provider);
     // Check after resolving the binary, with no await before the map insertion.
     if (terminals.size >= maxTerminals) {
       throw codedError("Close another sign-in window before starting a new one.", "auth_terminal_limit");
     }
     const env: NodeJS.ProcessEnv = { ...process.env, ...cli.env };
-    if (args.env?.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = args.env.CLAUDE_CONFIG_DIR;
-    // Do not let an inherited key or an old subscription satisfy a new login.
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.CLAUDE_CODE_OAUTH_TOKEN;
-    delete env.CLAUDE_CODE_USE_BEDROCK;
-    delete env.CLAUDE_CODE_USE_VERTEX;
+    let codexHome: string | undefined;
+    if (provider === "codex") {
+      // Do not let an inherited API key or endpoint override satisfy a new subscription login.
+      for (const key of Object.keys(env)) {
+        if (CODEX_STRIPPED_ENV_KEY.test(key)) delete env[key];
+      }
+      codexHome = args.env?.CODEX_HOME?.trim() || codexTerminalConfigHome();
+      env.CODEX_HOME = codexHome;
+      env.TERM = "xterm-256color";
+      env.BROWSER = "true";
+    } else {
+      if (args.env?.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = args.env.CLAUDE_CONFIG_DIR;
+      // Do not let an inherited key or an old subscription satisfy a new login.
+      delete env.ANTHROPIC_API_KEY;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      delete env.CLAUDE_CODE_OAUTH_TOKEN;
+      delete env.CLAUDE_CODE_USE_BEDROCK;
+      delete env.CLAUDE_CODE_USE_VERTEX;
+    }
     const ptyId = newAuthTerminalId();
-    const pty = spawnLoginPty(cli.command, ["auth", "login"], env, clamp(args.cols, args.rows));
+    const loginArgs = provider === "codex"
+      ? [...(cli.leadingArgs ?? []), "login", "--device-auth"]
+      : [...(cli.leadingArgs ?? []), "auth", "login"];
+    const pty = spawnLoginPty(cli.command, loginArgs, env, clamp(args.cols, args.rows));
     let observedSignedOut = false;
     let verifying: ReturnType<PrivateTerminal["verify"]> | undefined;
     const entry: PrivateTerminal = {
@@ -78,6 +96,15 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
       },
     };
     async function verify() {
+      if (provider === "codex") {
+        const account = await readNativeCodexAccount(codexHome!).catch(() => undefined);
+        if (account === null || (account !== undefined && account.type !== "chatgpt")) observedSignedOut = true;
+        const verified = account?.type === "chatgpt" && terminals.has(ptyId)
+          && (entry.exitCode === 0 || (entry.exitCode === null && observedSignedOut));
+        if (verified) await refreshCodexTerminalLogin(codexHome).catch(() => {});
+        const email = account?.email;
+        return { verified, email: verified && typeof email === "string" ? email : null };
+      }
       const { stdout } = await promisify(execFile)(cli.command, ["auth", "status", "--json"], {
         cwd: os.homedir(), env, timeout: 8_000, windowsHide: true,
       }).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? "" }));

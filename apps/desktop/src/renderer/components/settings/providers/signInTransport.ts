@@ -418,3 +418,60 @@ export function claudeLoginUrl(output: string): string | null {
   }
   return null;
 }
+
+const CODEX_DEVICE_CODE_EXACT = /^[A-Z0-9]{4}-[A-Z0-9]{4,6}$/;
+const CODEX_DEVICE_CODE_ALL = /\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b/g;
+
+// Work on the accumulated stream from `codex login --device-auth`. Only publish
+// a URL or device code once a subsequent line completes it so wrapped or
+// half-streamed tokens are never surfaced prematurely.
+export function codexDeviceAuthPrompt(output: string): { url: string | null; code: string | null } {
+  const normalized = output
+    .replace(/\u001b\[\d*(?:;\d*)?[Hf]/g, "\n")
+    .replace(/\u001b\[\d*[ABEFde]/g, "\n")
+    .replace(/\u001b\[\d*[CDGa`]/g, " ");
+  const text = stripAnsiSequences(normalized).replace(/\r\n?/g, "\n");
+  const lines = text.split("\n");
+
+  let url: string | null = null;
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const start = lines[i]!.match(/https:\/\/[^\s<>"']*/i)?.[0];
+    if (!start) continue;
+    let link = start;
+    let next = i + 1;
+    while (next < lines.length) {
+      const part = lines[next]!.trim();
+      if (!part || CODEX_DEVICE_CODE_EXACT.test(part) || !/^[\w%&+./=?#~:-]+$/.test(part)) break;
+      link += part;
+      next++;
+    }
+    if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
+    if (next === lines.length - 1 && !lines[next]!.trim()) continue;
+    link = link.replace(/[).,;\]]+$/, "");
+    try {
+      const parsed = new URL(link);
+      if (!parsed.username && !parsed.password && !parsed.port
+        && /(^|\.)(openai\.com|chatgpt\.com)$/i.test(parsed.hostname)
+        && (/(?:device|auth|login|codex|oauth)/i.test(parsed.pathname) || parsed.hostname.toLowerCase().startsWith("auth."))) {
+        url = parsed.toString();
+        break;
+      }
+    } catch { /* Another output chunk may finish the link. */ }
+  }
+
+  let code: string | null = null;
+  // Only inspect completed lines (terminated by a newline) so a partial code at
+  // the end of the buffer is never published before its remaining characters arrive.
+  const completed = lines.slice(0, -1).join("\n").replace(/https:\/\/[^\s<>"']+/gi, " ");
+  const matches = completed.match(CODEX_DEVICE_CODE_ALL);
+  if (matches?.length) {
+    code = matches[matches.length - 1]!;
+  } else if (url) {
+    try {
+      const param = new URL(url).searchParams.get("user_code")?.trim();
+      if (param && CODEX_DEVICE_CODE_EXACT.test(param)) code = param;
+    } catch { /* ignore */ }
+  }
+
+  return { url, code };
+}

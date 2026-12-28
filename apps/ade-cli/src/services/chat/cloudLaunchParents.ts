@@ -392,8 +392,9 @@ export function createCloudLaunchParents(deps: {
       const parentSessionId = child.parentChatSessionId;
       const childItemId = "cli-cloud-sign-in";
       const login = launch.cloud?.signIn;
-      // Claude signs in on a private terminal. Only mirror its routing information.
-      const privateLogin = login?.provider === "claude" || login?.kind === "terminal";
+      // Claude and Codex sign in on a private terminal. Only mirror routing information.
+      const privateLogin = login?.provider === "claude" || login?.provider === "codex" || login?.kind === "terminal";
+      const terminalProvider = login?.provider === "codex" ? "codex" : "claude";
       const terminal = privateLogin ? launch.cloud?.instanceId : null;
       const waiting = (launch.kind === "cli" || terminal) && launch.phase === "running" && !launch.agentStarted && login;
       const cloudLaunchSignIn = waiting && !privateLogin ? {
@@ -412,9 +413,11 @@ export function createCloudLaunchParents(deps: {
       }
       if (waiting && changed) {
         waitingForLogin.set(childId, { parentSessionId, signature });
-        const title = terminal ? "Sign in to Claude" : "Sign in needed on DAEX Cloud";
+        const title = terminal
+          ? `Sign in to ${terminalProvider === "codex" ? "Codex" : "Claude"}`
+          : "Sign in needed on DAEX Cloud";
         const request = terminal
-          ? claudeCloudSignInRequest(terminal, { accountId: login?.providerInstanceId, itemId: childItemId, launchId: launch.launchId, machineKey: launch.cloud?.machineKey })
+          ? claudeCloudSignInRequest(terminal, { provider: terminalProvider, accountId: login?.providerInstanceId, itemId: childItemId, launchId: launch.launchId, machineKey: launch.cloud?.machineKey })
           : cliChildWaitRequest(childId, childItemId, title);
         chats.router?.mirrorChildPendingInput?.({
           kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",

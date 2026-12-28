@@ -433,7 +433,7 @@ struct CloudCatalogFree: Decodable, Equatable, Hashable {
 struct CloudCatalogProvider: Decodable, Equatable {
   let provider: String
   let label: String
-  /// `device`, `url_paste`, `api_key` or `desktop`.
+  /// `device`, `url_paste`, `terminal`, `api_key` or `desktop`.
   let remoteSignIn: String
   let defaultModelId: String?
   let models: [CloudCatalogModel]

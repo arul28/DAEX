@@ -1801,7 +1801,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                           onCopilotContextTierChange: rowCopilotContextTierChange,
                         } : {})}
                         omitProviderInDetail={providerScopedList && m.family === activeProviderFamily}
-                        cloudCliOnly={cloudChatMode && !m.credentialId && resolveProviderGroupForModel(m) === "claude"}
+                        cloudCliOnly={cloudChatMode && !m.credentialId && (resolveProviderGroupForModel(m) === "claude" || resolveProviderGroupForModel(m) === "codex")}
                         freeBadge={freeModelEntry(m)?.badge ?? null}
                         {...(isNoBar ? { adeFreeNoBar: true } : {})}
                         {...(isMeteredAtZero && adeFreeResetLabel ? { adeFreeExhaustedLine: adeFreeResetLabel } : {})}

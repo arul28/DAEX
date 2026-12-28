@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { SpinnerGap, Terminal, X } from "@phosphor-icons/react";
-import type { OpenProjectBinding } from "../../../shared/types";
-import { ClaudeTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
+import type { AuthTerminalProvider, OpenProjectBinding } from "../../../shared/types";
+import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { cn } from "../ui/cn";
 
 type WorkNavigate = (path: string) => void;
@@ -48,6 +48,7 @@ function clearDismissed(storageKey: string): void {
 }
 
 export function ClaudeLoginPromptButton({
+  provider = "claude",
   visible,
   storageKey,
   instanceId,
@@ -55,6 +56,7 @@ export function ClaudeLoginPromptButton({
   dismissible = true,
   className,
 }: {
+  provider?: AuthTerminalProvider;
   visible: boolean;
   storageKey: string;
   instanceId?: string | null;
@@ -62,6 +64,7 @@ export function ClaudeLoginPromptButton({
   dismissible?: boolean;
   className?: string;
 }) {
+  const providerLabel = provider === "codex" ? "Codex" : "Claude";
   const [dismissed, setDismissed] = useState(() => readDismissed(storageKey));
   const [opening, setOpening] = useState(false);
 
@@ -90,25 +93,25 @@ export function ClaudeLoginPromptButton({
           onClick={() => setOpening(true)}
           disabled={opening}
           className="inline-flex h-full items-center gap-1.5 px-2 font-sans text-[10px] font-semibold text-tone-[#ffd7c2] transition-colors hover:bg-[#d97757]/18 disabled:cursor-not-allowed disabled:opacity-55"
-          title="Open a private Claude sign-in terminal"
-          aria-label="Login to Claude"
+          title={`Open a private ${providerLabel} sign-in terminal`}
+          aria-label={`Login to ${providerLabel}`}
         >
           {opening ? <SpinnerGap size={12} className="animate-spin" aria-hidden /> : <Terminal size={12} weight="bold" aria-hidden />}
-          <span className="whitespace-nowrap">Login to Claude</span>
+          <span className="whitespace-nowrap">Login to {providerLabel}</span>
         </button>
         {dismissible ? (
           <button
             type="button"
             onClick={dismiss}
             className="inline-flex h-full w-5 items-center justify-center border-l border-[#d97757]/25 text-tone-[#ffd7c2]/65 transition-colors hover:bg-[#d97757]/18 hover:text-tone-[#ffe4d5]"
-            aria-label="Dismiss Claude login prompt"
+            aria-label={`Dismiss ${providerLabel} login prompt`}
             title="Dismiss"
           >
             <X size={10} weight="bold" aria-hidden />
           </button>
         ) : null}
       </div>
-      {opening && <ClaudeTerminalSignInSheet pin={runtimePin} instanceId={instanceId}
+      {opening && <ProviderTerminalSignInSheet provider={provider} pin={runtimePin} instanceId={instanceId}
         machineName={runtimePin?.displayName || "this computer"} onClose={(ok, savedKey) => {
           setOpening(false);
           if (ok || savedKey) dismiss();

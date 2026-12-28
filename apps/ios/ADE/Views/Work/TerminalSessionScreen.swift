@@ -1071,8 +1071,8 @@ private struct TerminalSignInHold: View {
     .padding(10)
     .sheet(isPresented: $showingSignIn) {
       if let host {
-        if provider == "claude" {
-          ClaudeTerminalSignInSheet(host: host, machineName: machine, instanceId: instanceId, onKeySaved: { savedClaudeKey = true }) { _ in
+        if provider == "claude" || provider == "codex" {
+          ClaudeTerminalSignInSheet(provider: provider, host: host, machineName: machine, instanceId: instanceId, onKeySaved: { savedClaudeKey = true }) { _ in
             release(signedIn: true)
           }
         } else {

@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, ClipboardText, Copy } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretRight, Check, ClipboardText, Copy } from "@phosphor-icons/react";
 import type { Terminal } from "@xterm/xterm";
-import { claudeLoginUrl } from "./signInTransport";
-import type { AuthTerminalRequest, OpenProjectBinding } from "../../../../shared/types";
+import { claudeLoginUrl, codexDeviceAuthPrompt } from "./signInTransport";
+import type { AuthTerminalProvider, AuthTerminalRequest, OpenProjectBinding } from "../../../../shared/types";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { plainErrorText } from "../../../lib/plainError";
+import { useStreamerMode } from "../../../lib/streamerMode";
 import { useMachineSlotHold } from "../../../lib/machineSlotHolds";
 import { SignInMismatch, SignInSheetDialog, SignInSuccess, signInAccountMismatch } from "./signInSheetParts";
 import { useSuccessHold } from "./signInSheetFrame";
@@ -13,8 +14,10 @@ import { useSignInApiKey } from "./keys/SignInApiKey";
 import "./signInSheet.css";
 
 const TerminalView = React.lazy(() => import("../../terminals/TerminalView").then(m => ({ default: m.AuthTerminalView })));
+const CHATGPT_SECURITY_SETTINGS_URL = "https://chatgpt.com/#settings/Security";
 
 type Props = {
+  provider?: AuthTerminalProvider;
   pin: OpenProjectBinding | null;
   machineName: string;
   instanceId?: string | null;
@@ -22,8 +25,11 @@ type Props = {
   onClose: (verified: boolean, savedKey?: boolean) => void;
 };
 
-export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expectedEmail, onClose }: Props) {
-  const key = useSignInApiKey("claude", "Claude", pin, () => {
+export function ProviderTerminalSignInSheet({ provider = "claude", pin, machineName, instanceId, expectedEmail, onClose }: Props) {
+  const isCodex = provider === "codex";
+  const providerLabel = isCodex ? "Codex" : "Claude";
+  const streamerMode = useStreamerMode();
+  const key = useSignInApiKey(provider, providerLabel, pin, () => {
     invalidateAiDiscoveryCache();
     onClose(false, true);
   });
@@ -31,6 +37,9 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
   const [attempt, setAttempt] = useState(0);
   const [ready, setReady] = useState(false);
   const [url, setUrl] = useState<string | null>(null);
+  const [deviceCode, setDeviceCode] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [showTerminal, setShowTerminal] = useState(!isCodex);
   const [failure, setFailure] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [reconnecting, setReconnecting] = useState(false);
@@ -67,6 +76,8 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
     let writes = Promise.resolve();
     raw.current = "";
     setUrl(null);
+    setDeviceCode(null);
+    setCopiedCode(false);
     setReady(false);
     setNotice("");
     setFailure(null);
@@ -92,9 +103,9 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
           finished = true;
           dispose();
           setSuccess({ email: result.email ?? null });
-          void window.ade.providerInstances.refresh({ provider: "claude", instanceId: instanceId ?? undefined }, at).catch(() => {});
+          void window.ade.providerInstances.refresh({ provider, instanceId: instanceId ?? undefined }, at).catch(() => {});
         } else if (result.exitCode != null && (result.exitCode !== 0 || ++failedChecks >= 3)) {
-          fail("Claude didn’t finish signing in. Restart to get a new link.");
+          fail(`${providerLabel} didn’t finish signing in. Restart to get a new link.`);
         }
       } catch {
         if (!cancelled) setReconnecting(true);
@@ -111,7 +122,13 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
         if (frame.output) {
           raw.current = (raw.current + frame.output).slice(-131072);
           term.current?.write(frame.output);
-          setUrl(claudeLoginUrl(raw.current));
+          if (isCodex) {
+            const parsed = codexDeviceAuthPrompt(raw.current);
+            if (parsed.url) setUrl(parsed.url);
+            if (parsed.code) setDeviceCode(parsed.code);
+          } else {
+            setUrl(claudeLoginUrl(raw.current));
+          }
         }
         if (frame.exitCode != null) {
           exited = true;
@@ -126,13 +143,13 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
         if (!id || cancelled || finished) return;
         await window.ade.pty.authTerminal({ ...request, ptyId: id }, at);
         void read();
-      }).catch(() => { if (!cancelled) setNotice("Couldn’t send to Claude. Try again."); });
+      }).catch(() => { if (!cancelled) setNotice(`Couldn’t send to ${providerLabel}. Try again.`); });
     };
     if (typeof window.ade?.pty?.createAuthTerminal !== "function" || typeof window.ade?.pty?.authTerminal !== "function") {
-      fail("Update DAEX on this computer to open the Claude sign-in terminal.");
+      fail(`Update DAEX on this computer to open the ${providerLabel} sign-in terminal.`);
       return;
     }
-    void window.ade.pty.createAuthTerminal({ provider: "claude", instanceId, cols: 92, rows: 24 }, at)
+    void window.ade.pty.createAuthTerminal({ provider, authProvider: provider, instanceId, cols: 92, rows: 24 }, at)
       .then(created => {
         id = created.ptyId;
         if (cancelled) return dispose();
@@ -140,7 +157,7 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
         void read();
         void verify();
       }).catch(error => {
-        if (!cancelled) fail(plainErrorText(error, "Couldn’t start Claude on this computer."));
+        if (!cancelled) fail(plainErrorText(error, `Couldn’t start ${providerLabel} on this computer.`));
       });
     const focus = () => { term.current?.focus(); void read(); void verify(); };
     window.addEventListener("focus", focus);
@@ -154,7 +171,7 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
       input.current = () => {};
       dispose();
     };
-  }, [addingKey, attempt, instanceId, pin?.key]);
+  }, [addingKey, attempt, instanceId, isCodex, pin?.key, provider, providerLabel]);
 
   const restart = () => setAttempt(n => n + 1);
   const dismiss = () => onClose(!!success && !mismatch);
@@ -162,6 +179,17 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
     if (!url) return;
     try { await navigator.clipboard.writeText(url); setNotice("Link copied"); }
     catch { setNotice("Clipboard unavailable. Select the link in the terminal."); }
+  };
+  const copyCode = async () => {
+    if (!deviceCode) return;
+    try {
+      await navigator.clipboard.writeText(deviceCode);
+      setCopiedCode(true);
+      setNotice("Code copied");
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      setNotice("Clipboard unavailable. Open the terminal to view the code.");
+    }
   };
   const paste = async () => {
     const active = term.current;
@@ -173,26 +201,80 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
 
   if (key.sheet) return key.sheet;
   return (
-    <SignInSheetDialog terminal testId="claude-terminal-sign-in" providerId="claude" title="Sign in to Claude" place={`on ${machineName}`} width={730}
-      turn={!!success && !mismatch} running={!failure && !success} onClose={dismiss} closeLabel="Close Claude sign-in"
-      footerStatus={failure || success ? null : reconnecting ? "Reconnecting…" : !ready ? "Starting Claude…" : notice || "Waiting for Claude…"}
+    <SignInSheetDialog
+      terminal
+      testId={isCodex ? "codex-terminal-sign-in" : "claude-terminal-sign-in"}
+      providerId={provider}
+      title={`Sign in to ${providerLabel}`}
+      place={`on ${machineName}`}
+      width={730}
+      turn={!!success && !mismatch}
+      running={!failure && !success}
+      onClose={dismiss}
+      closeLabel={`Close ${providerLabel} sign-in`}
+      footerStatus={failure || success ? null : reconnecting ? "Reconnecting…" : !ready ? `Starting ${providerLabel}…` : notice || `Waiting for ${providerLabel}…`}
       actions={success ? [] : [...key.actions,
-        ...(failure ? [{ label: "Restart sign-in", variant: "solid" as const, onClick: restart }] : [])]}>
+        ...(isCodex && !failure ? [{ label: "Restart", onClick: restart }] : []),
+        ...(failure ? [{ label: "Restart sign-in", variant: "solid" as const, onClick: restart }] : [])]}
+    >
       {mismatch ? <SignInMismatch expected={expectedEmail!} actual={success!.email!} onTryAgain={restart} onKeep={finish} />
-        : success ? <SignInSuccess providerLabel="Claude" account={success.email} />
+        : success ? <SignInSuccess providerLabel={providerLabel} account={success.email} />
         : failure ? <p role="alert">{failure}</p> : (
           <>
-            {expectedEmail && <p className="ade-sis-hint" data-ph-mask="">Use {expectedEmail} when Claude asks.</p>}
+            {expectedEmail && <p className="ade-sis-hint" data-ph-mask="">Use {expectedEmail} when {providerLabel} asks.</p>}
             <div className="ade-sis-claude-actions">
               <button disabled={!url} onClick={() => url && openExternalUrl(url)}><ArrowSquareOut />Start sign-in</button>
               <button aria-label="Copy link" title="Copy link" disabled={!url} onClick={() => void copy()}><Copy /><span>Copy link</span></button>
-              <button disabled={!ready || reconnecting} onClick={() => void paste()}><ClipboardText />Paste to terminal</button>
+              {!isCodex && <button disabled={!ready || reconnecting} onClick={() => void paste()}><ClipboardText />Paste to terminal</button>}
             </div>
-            <React.Suspense fallback={<div className="ade-sis-claude-terminal" />}>
-              {ready ? <TerminalView key={attempt} bind={bind} send={send} resize={resize} /> : <div className="ade-sis-claude-terminal" />}
-            </React.Suspense>
+            {isCodex && (
+              <>
+                <div className="ade-sis-code-row">
+                  <button
+                    type="button"
+                    className="ade-sis-code"
+                    disabled={!deviceCode}
+                    onClick={() => void copyCode()}
+                    aria-label={deviceCode ? (streamerMode ? "Copy device code (hidden in streamer mode)" : `Copy device code ${deviceCode}`) : "Waiting for device code"}
+                    data-ph-mask=""
+                  >
+                    <span>{!deviceCode ? "Waiting for code…" : streamerMode ? "Code hidden · Click to copy" : deviceCode}</span>
+                    {copiedCode ? <Check size={15} aria-hidden /> : <Copy size={15} aria-hidden />}
+                  </button>
+                </div>
+                <p className="ade-sis-hint">
+                  Device code login must be turned on in{" "}
+                  <button
+                    type="button"
+                    className="underline underline-offset-2 hover:text-fg"
+                    onClick={() => openExternalUrl(CHATGPT_SECURITY_SETTINGS_URL)}
+                  >
+                    ChatGPT security settings
+                  </button>{" "}
+                  (workspace admins manage this on Business/Enterprise).
+                </p>
+                <button
+                  type="button"
+                  className="ade-sis-output-toggle"
+                  aria-expanded={showTerminal}
+                  onClick={() => setShowTerminal(open => !open)}
+                >
+                  <CaretRight size={12} aria-hidden />
+                  {showTerminal ? "Hide terminal" : "Show terminal"}
+                </button>
+              </>
+            )}
+            {showTerminal && (
+              <React.Suspense fallback={<div className="ade-sis-claude-terminal" />}>
+                {ready ? <TerminalView key={attempt} bind={bind} send={send} resize={resize} /> : <div className="ade-sis-claude-terminal" />}
+              </React.Suspense>
+            )}
           </>
         )}
     </SignInSheetDialog>
   );
+}
+
+export function ClaudeTerminalSignInSheet(props: Props) {
+  return <ProviderTerminalSignInSheet {...props} />;
 }

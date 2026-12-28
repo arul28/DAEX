@@ -1588,12 +1588,14 @@ struct WorkStructuredQuestionCard: View {
   var body: some View {
     Group {
       if let metadata = question.claudeCloudSignIn, let instanceId = metadata["instanceId"] {
+        let signInProvider = metadata["provider"] == "codex" ? "codex" : "claude"
+        let signInLabel = signInProvider == "codex" ? "Codex" : "Claude"
         if let launchId = metadata["launchId"], launchId == verifiedClaudeLaunch {
-          Label("Signed in to Claude · Waiting for setup…", systemImage: "checkmark.circle.fill")
+          Label("Signed in to \(signInLabel) · Waiting for setup…", systemImage: "checkmark.circle.fill")
             .font(.footnote).foregroundStyle(.green)
         } else {
-          ClaudeSignInCard(machineName: metadata["machineName"] ?? Brand.cloudName) {
-            Button(connectingClaude ? "Connecting…" : "Sign in to Claude") {
+          ClaudeSignInCard(provider: signInProvider, machineName: metadata["machineName"] ?? Brand.cloudName) {
+            Button(connectingClaude ? "Connecting…" : "Sign in to \(signInLabel)") {
               claudeConnectionFailed = false
               connectingClaude = true
               Task {
@@ -1612,7 +1614,7 @@ struct WorkStructuredQuestionCard: View {
           }
           .sheet(isPresented: $showClaudeLogin) {
             if let signInHost {
-              ClaudeTerminalSignInSheet(host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"], onKeySaved: {
+              ClaudeTerminalSignInSheet(provider: signInProvider, host: signInHost, machineName: metadata["machineName"] ?? Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"], onKeySaved: {
                 if let launchId = metadata["launchId"] {
                   Task { await AccountCloudLaunchStore.shared.refresh(launchId, using: SyncMenuSafePublisher.shared.service) }
                 }

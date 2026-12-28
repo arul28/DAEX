@@ -606,8 +606,9 @@ struct WorkProviderSignInCard: View {
   private var linkHost: String? { controller.url.flatMap { URL(string: $0)?.host }.map { $0.replacingOccurrences(of: "www.", with: "") } }
 
   var body: some View {
-    if provider == "claude" {
-      ClaudeSignInCard(machineName: machineName, onClose: {
+    if provider == "claude" || provider == "codex" {
+      let shortLabel = provider == "codex" ? "Codex" : "Claude"
+      ClaudeSignInCard(provider: provider, machineName: machineName, onClose: {
         controller.close()
         onDismiss()
       }) {
@@ -615,12 +616,12 @@ struct WorkProviderSignInCard: View {
           Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
             .font(.caption)
         }
-        Button("Sign in to Claude") { showTerminal = true }
+        Button("Sign in to \(shortLabel)") { showTerminal = true }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled(authHost?.providerAccountsConnected != true)
           .sheet(isPresented: $showTerminal) {
             if let authHost {
-              ClaudeTerminalSignInSheet(host: authHost, machineName: machineName, instanceId: authInstanceId, onKeySaved: { savedClaudeKey = true }) { _ in onSignedIn() }
+              ClaudeTerminalSignInSheet(provider: provider, host: authHost, machineName: machineName, instanceId: authInstanceId, onKeySaved: { savedClaudeKey = true }) { _ in onSignedIn() }
             }
           }
         if let onUseFreeModel { freeModelOffer(onUseFreeModel) }

@@ -55,7 +55,9 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(outcome).toEqual({ kind: "ready", waited: true });
   });
 
-  it.each(["missing", "unknown", "failed"] as const)("Claude waits for a native terminal login after a %s first probe", async first => {
+  it.each([
+    ["claude", "missing"], ["claude", "unknown"], ["claude", "failed"], ["codex", "missing"], ["codex", "unknown"],
+  ] as const)("%s waits for a native terminal login after a %s first probe", async (provider, first) => {
     const shown: unknown[] = [];
     let checks = 0;
     const isCancelled = vi.fn(async () => false);
@@ -70,16 +72,16 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
           if (first === "failed") throw new Error("Probe unavailable");
           return first;
         },
-        waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); },
+        ...(provider === "claude" ? { waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); } } : {}),
       },
-      "claude",
+      provider,
       {
         show: async (signIn) => {
           shown.push(signIn);
           return true;
         },
         isCancelled,
-        logMeta: { chatId: "chat-2" }, route: { instanceId: "claude-2" },
+        logMeta: { chatId: "chat-2" }, route: { instanceId: `${provider}-2` },
       },
       async (ms) => {
         elapsed += ms;
@@ -91,6 +93,6 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(isCancelled).toHaveBeenCalledTimes(1);
 
     expect(outcome).toEqual({ kind: "ready", waited: true });
-    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", providerInstanceId: "claude-2", jobId: null, url: null, needsPastedCode: false })]);
+    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider, providerInstanceId: `${provider}-2`, jobId: null, url: null, needsPastedCode: false })]);
   });
 });

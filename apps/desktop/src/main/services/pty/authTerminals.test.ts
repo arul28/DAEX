@@ -1,12 +1,16 @@
 import { EventEmitter } from "node:events";
 import { expect, it, vi } from "vitest";
 import { createAuthTerminal } from "../ipc/ptyIpc";
+import * as loginRunner from "../providerAccounts/machineProviderLoginRunner";
 import * as loginPty from "../shared/cliLoginPty";
+import * as nativeAccounts from "../usage/providerAccountIdentity";
 import { createPtyService } from "./ptyService";
 
 vi.mock("./pinnedProviderCli", async (original) => ({
   ...await original<typeof import("./pinnedProviderCli")>(),
-  requirePinnedProviderCli: async () => ({ command: "/ade-test/tools/claude/claude", env: {} }),
+  requirePinnedProviderCli: async (provider: string) => provider === "codex"
+    ? { command: "/ade-test/tools/codex/codex", leadingArgs: ["-c", "check_for_update_on_startup=false"], env: {} }
+    : { command: "/ade-test/tools/claude/claude", leadingArgs: [], env: {} },
 }));
 
 const statusProbe = vi.hoisted(() => vi.fn(async () => ({ stdout: '{"loggedIn":tru' })));
@@ -133,9 +137,54 @@ it("keeps native Claude login outside Work and refuses both kinds of terminal RP
   }
 });
 
+it("spawns pinned Codex device-auth in a private terminal, strips API env, and verifies via native account/read", async () => {
+  const { service, events, spawn, stop, broadcastData, sessionService } = setup();
+  const readAccount = vi.spyOn(nativeAccounts, "readNativeCodexAccount")
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ type: "chatgpt", email: "codex@example.com" });
+  const refresh = vi.spyOn(loginRunner, "refreshCodexTerminalLogin").mockResolvedValue(undefined);
+  vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
+  vi.stubEnv("openai_base_url", "https://proxy.example");
+  vi.stubEnv("CODEX_API_KEY", "sk-codex");
+  vi.stubEnv("OPENAI_ORG_ID", "org-1");
+  vi.stubEnv("OPENAI_PROJECT_ID", "proj-1");
+  try {
+    const { ptyId } = await createAuthTerminal(service, {
+      provider: "codex", cols: 80, rows: 24, env: { CODEX_HOME: "/untrusted/override" },
+    });
+    expect(spawn).toHaveBeenCalledWith(
+      "/ade-test/tools/codex/codex",
+      ["-c", "check_for_update_on_startup=false", "login", "--device-auth"],
+      expect.objectContaining({ TERM: "xterm-256color", BROWSER: "true", CODEX_HOME: expect.any(String) }),
+      { cols: 80, rows: 24 },
+    );
+    const spawnedEnv = spawn.mock.calls[0]![2] as Record<string, string | undefined>;
+    expect(spawnedEnv.CODEX_HOME).not.toBe("/untrusted/override");
+    for (const key of ["OPENAI_API_KEY", "openai_base_url", "CODEX_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]) {
+      expect(spawnedEnv[key]).toBeUndefined();
+    }
+    events.emit("data", "https://auth.openai.com/codex/device\r\n\r\nABCD-12345\r\n");
+    expect(broadcastData).not.toHaveBeenCalled();
+    expect(sessionService.create).not.toHaveBeenCalled();
+    expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({ verified: false, email: null });
+    expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({ verified: true, email: "codex@example.com" });
+    expect(refresh).toHaveBeenCalledWith(spawnedEnv.CODEX_HOME);
+    await expect(service.readTerminal({ ptyId })).rejects.toMatchObject({ code: "auth_terminal_forbidden" });
+    await service.authTerminal({ ptyId, dispose: true });
+  } finally {
+    vi.unstubAllEnvs();
+    readAccount.mockRestore();
+    refresh.mockRestore();
+    spawn.mockRestore();
+    stop.mockRestore();
+  }
+});
+
 it.each([
   { provider: "shell", command: "/bin/sh" },
+  { provider: "claude", authProvider: "codex", cols: 80, rows: 24 },
   { provider: "claude", instanceId: { configHome: "/override" } },
+  { provider: "codex", instanceId: { configHome: "/override" } },
 ])("rejects invalid auth terminal selections before starting a process", async input => {
   const service = { create: vi.fn() };
   await expect(async () => createAuthTerminal(service, input)).rejects.toThrow();

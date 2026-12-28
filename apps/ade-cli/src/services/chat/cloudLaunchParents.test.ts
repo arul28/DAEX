@@ -147,8 +147,8 @@ it("a chat started on a computer that did not exist yet reports to its parent, a
   expect(kept).toEqual([expect.objectContaining({ childSessionId: LAUNCH, machineKey: "key-cloud", cloud: true })]);
 });
 
-it.each(["claude", "codex"])("links a %s Cloud CLI and updates the parent's sign-in card", async (provider) => {
-  const terminal = provider === "claude";
+it.each(["claude", "codex", "grok"])("links a %s Cloud CLI and updates the parent's sign-in card", async (provider) => {
+  const terminal = provider === "claude" || provider === "codex";
   const cli = { spawnKind: "subagent", model: "opus", reasoningEffort: "high" } as const;
   const { here, parents, link } = await linkedPair({ ...launchArgs(), chat: undefined, kind: "cli", provider, cli: { ...cli, permissionMode: "default" } });
   expect(link.grant).toMatchObject({ parentSessionId: FOREIGN_PARENT, spawnKind: cli.spawnKind, wakeToken: expect.any(String) });
@@ -157,7 +157,7 @@ it.each(["claude", "codex"])("links a %s Cloud CLI and updates the parent's sign
   }));
   const launch = { launchId: LAUNCH, kind: "cli", phase: "running", laneName: "Fix", agentStarted: false };
   const update = (userCode: string | null, machineKey?: string, next = provider) => parents.launchChanged({
-    ...launch, cloud: { instanceId: "vm", machineKey, signIn: userCode ? { provider: next, providerInstanceId: next === "claude" ? "claude-2" : undefined, userCode } : null },
+    ...launch, cloud: { instanceId: "vm", machineKey, signIn: userCode ? { provider: next, providerInstanceId: next === "claude" || next === "codex" ? `${next}-2` : undefined, userCode } : null },
   } as never, false);
   const waiting = () => here.service.router.collectExternalChildPendingInputs!(PARENT);
   const received = (count: number) => vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(count));
@@ -170,16 +170,16 @@ it.each(["claude", "codex"])("links a %s Cloud CLI and updates the parent's sign
     cloudLaunchSignIn: { launchId: LAUNCH, instanceId: "vm", machineKey: null, laneName: "Fix", signIn: { userCode: "first" } },
   } } }]);
   update("PRIVATE-LOGIN-CODE", terminal ? "key-cloud" : undefined);
-  const providerMetadata = terminal ? { claude_cloud_sign_in: { instanceId: "vm", accountId: "claude-2", machineKey: "key-cloud", launchId: LAUNCH } }
+  const providerMetadata = terminal ? { claude_cloud_sign_in: { provider, instanceId: "vm", accountId: `${provider}-2`, machineKey: "key-cloud", launchId: LAUNCH } }
     : { cloudLaunchSignIn: { signIn: { userCode: "PRIVATE-LOGIN-CODE" } } };
   expect(waiting()).toMatchObject([{ request: { providerMetadata } }]);
   if (terminal) expect(JSON.stringify(waiting())).not.toContain("PRIVATE-LOGIN-CODE");
   await received(3);
-  update("next", undefined, terminal ? "codex" : "claude");
+  update("next", undefined, terminal ? "grok" : "codex");
   await received(5);
   expect(waiting()).toMatchObject([{ request: { providerMetadata: terminal
-    ? { cloudLaunchSignIn: { signIn: { provider: "codex", userCode: "next" } } }
-    : { claude_cloud_sign_in: { instanceId: "vm" } } } }]);
+    ? { cloudLaunchSignIn: { signIn: { provider: "grok", userCode: "next" } } }
+    : { claude_cloud_sign_in: { provider: "codex", instanceId: "vm" } } } }]);
   update(null);
   expect(waiting()).toEqual([]);
   await received(6);

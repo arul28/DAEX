@@ -5185,7 +5185,7 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
  * and the web show `reason`.
  */
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
-  { provider: "codex", label: "Codex", remoteSignIn: "device", reason: null, accountSignIn: "codex" },
+  { provider: "codex", label: "Codex", remoteSignIn: "terminal", reason: "Codex requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: "codex" },
   { provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", reason: null, accountSignIn: "copilot" },
   { provider: "grok", label: "Grok", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
   { provider: "kimi", label: "Kimi Code", remoteSignIn: "device", reason: null, accountSignIn: null },

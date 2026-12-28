@@ -11,6 +11,20 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     XCTAssertEqual(claudeLoginURL(in: start + "\nPaste code here: ")?.absoluteString, start)
   }
 
+  func testCodexDeviceAuthPromptParsesURLAndCodeWithoutPartialTokens() {
+    let wrapped = "1. Open this link:\r\n   \u{1b}[36mhttps://auth.openai.com/codex/\r\ndevice\u{1b}[0m\r\n"
+    XCTAssertNil(codexDeviceAuthPrompt(in: wrapped).url)
+    XCTAssertNil(codexDeviceAuthPrompt(in: wrapped).code)
+    let partialCode = wrapped + "\r\n2. Enter this code:\r\n   ABCD-12"
+    XCTAssertEqual(codexDeviceAuthPrompt(in: partialCode).url?.absoluteString, "https://auth.openai.com/codex/device")
+    XCTAssertNil(codexDeviceAuthPrompt(in: partialCode).code)
+    let full = partialCode + "345\r\nDevice codes are a common phishing target.\r\n"
+    let parsed = codexDeviceAuthPrompt(in: full)
+    XCTAssertEqual(parsed.url?.absoluteString, "https://auth.openai.com/codex/device")
+    XCTAssertEqual(parsed.code, "ABCD-12345")
+    XCTAssertNil(codexDeviceAuthPrompt(in: "https://evil.example/codex/device\n\nWXYZ-9876\n").url)
+  }
+
   @MainActor
   private final class Session {
     let stream = TerminalStreamClient(hooks: TerminalStreamClientHooks(

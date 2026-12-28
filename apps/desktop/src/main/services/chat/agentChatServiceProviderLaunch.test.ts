@@ -54,6 +54,32 @@ it("checks the inherited Claude CLI model before either automation handoff path"
   } finally { vi.unstubAllEnvs(); }
 });
 
+it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPENAI_API_KEY, while allowing pure API-key routes", async () => {
+  const { service } = createService();
+  const codexHome = fs.mkdtempSync(path.join(tmpRoot, "codex-cloud-sub-"));
+  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+  vi.stubEnv("CODEX_HOME", codexHome);
+  vi.stubEnv("OPENAI_API_KEY", "");
+  try {
+    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
+      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
+
+    // Saved ChatGPT auth.json must still be refused even when an ambient OPENAI_API_KEY exists.
+    fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "t" } }));
+    vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
+    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
+      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
+
+    // Removing ChatGPT auth.json allows the pure ambient OPENAI_API_KEY route.
+    fs.unlinkSync(path.join(codexHome, "auth.json"));
+    const allowed = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+    expect(allowed.provider).toBe("codex");
+  } finally {
+    vi.unstubAllEnvs();
+    service.forceDisposeAll();
+  }
+});
+
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
   const doneFor = (sessionId: string) => (event: AgentChatEventEnvelope): event is DoneEnvelope =>

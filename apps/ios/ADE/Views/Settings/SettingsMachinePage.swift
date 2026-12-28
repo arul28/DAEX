@@ -397,7 +397,7 @@ struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var isCloud = false
   var syncService: SyncService? = nil
-  @State private var claudeSignIn = false
+  @State private var terminalSignInProvider: String? = nil
 
   private var claudeHost: ProviderAccountsHost? {
     guard let key = machine.machineKey else { return nil }
@@ -466,17 +466,24 @@ struct SettingsMachinePageContent<Screens: View>: View {
         )
 
         if machine.isLive, let claudeHost {
-          let signedIn = (machine.account?.inventory?.providers.first { $0.provider == "claude" }?.accounts ?? 0) > 0
-          HStack {
-            WorkProviderLogo(provider: "claude", tint: providerTint("claude"), size: 22)
-            Text("Claude")
-            Spacer()
-            Button(signedIn ? "Sign in again" : "Sign in") { claudeSignIn = true }
-              .buttonStyle(ADEKitButtonStyle())
+          ForEach(["claude", "codex"], id: \.self) { signInProvider in
+            let signedIn = (machine.account?.inventory?.providers.first { $0.provider == signInProvider }?.accounts ?? 0) > 0
+            HStack {
+              WorkProviderLogo(provider: signInProvider, tint: providerTint(signInProvider), size: 22)
+              Text(signInProvider == "codex" ? "Codex" : "Claude")
+              Spacer()
+              Button(signedIn ? "Sign in again" : "Sign in") { terminalSignInProvider = signInProvider }
+                .buttonStyle(ADEKitButtonStyle())
+            }
           }
-          .sheet(isPresented: $claudeSignIn) {
-            ClaudeTerminalSignInSheet(host: claudeHost, machineName: machine.title) { _ in
-              Task { await onRefresh?() }
+          .sheet(isPresented: Binding(
+            get: { terminalSignInProvider != nil },
+            set: { if !$0 { terminalSignInProvider = nil } }
+          )) {
+            if let signInProvider = terminalSignInProvider {
+              ClaudeTerminalSignInSheet(provider: signInProvider, host: claudeHost, machineName: machine.title) { _ in
+                Task { await onRefresh?() }
+              }
             }
           }
         }

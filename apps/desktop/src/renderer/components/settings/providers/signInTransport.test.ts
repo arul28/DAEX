@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { codedError, ACTION_NOT_CALLABLE_CODE, MACHINE_NEEDS_UPDATE_CODE } from "../../../../shared/codedError";
 import { REMOTE_CONNECT_STOPPED_NOTICE } from "../../../../shared/runtimeErrors";
-import { claudeLoginUrl, isPreDispatchSignInError, isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
+import { claudeLoginUrl, codexDeviceAuthPrompt, isPreDispatchSignInError, isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
 
 describe("signInTransport", () => {
   it("waits for the end of a wrapped OAuth parameter before offering the link", () => {
@@ -11,6 +11,25 @@ describe("signInTransport", () => {
     expect(claudeLoginUrl(start + "\r\nsecond\nPaste code here: ")).toBe(start + "second");
     expect(claudeLoginUrl(start + "\n\n")).toBe(start);
     expect(claudeLoginUrl(start + "\nPaste code here: ")).toBe(start);
+  });
+
+  it("parses Codex device-auth URL and one-time code cleanly without partial output", () => {
+    const wrapped = "1. Open this link:\r\n   \u001b[36mhttps://auth.openai.com/codex/\r\ndevice\u001b[0m\r\n";
+    expect(codexDeviceAuthPrompt(wrapped)).toEqual({ url: null, code: null });
+    const withCodePartial = wrapped + "\r\n2. Enter this code:\r\n   ABCD-12";
+    expect(codexDeviceAuthPrompt(withCodePartial)).toEqual({
+      url: "https://auth.openai.com/codex/device",
+      code: null,
+    });
+    const full = withCodePartial + "345\r\nDevice codes are a common phishing target.\r\n";
+    expect(codexDeviceAuthPrompt(full)).toEqual({
+      url: "https://auth.openai.com/codex/device",
+      code: "ABCD-12345",
+    });
+    expect(codexDeviceAuthPrompt("https://evil.example/codex/device\n\nWXYZ-9876\n")).toEqual({
+      url: null,
+      code: "WXYZ-9876",
+    });
   });
 
   it("classifies transport/reconnect errors as transient and host refusals as permanent", () => {

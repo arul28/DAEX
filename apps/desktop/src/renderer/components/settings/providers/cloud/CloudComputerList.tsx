@@ -43,7 +43,7 @@ type Provider = { provider: ProviderInstanceProvider; label: string };
 type LaneProps = Provider & { lane: DashLane; expanded: boolean; toggle: () => void };
 
 export function CloudComputerList({ provider, label, lanes }: Provider & { lanes: ReturnType<typeof useProviderCloudLanes> }) {
-  const name = provider === "claude" ? "Claude" : label;
+  const name = provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : label;
   const [selected, setSelected] = useState<string | null>(null);
   if (!lanes.enabled) return <div className="kit-card ade-pv-machine-note">{ADE_CLOUD_SIGNED_OUT_SENTENCE}</div>;
   return (

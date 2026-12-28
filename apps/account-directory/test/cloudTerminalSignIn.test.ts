@@ -70,11 +70,39 @@ describe("Claude CLI launch sign-in", () => {
     });
   });
 
-  it("directs remote Claude link requests to the private terminal", async () => {
+  it("directs remote Claude and Codex link requests to the private terminal", async () => {
     const { instanceId } = await (await harness.send(OWNER, "GET", path)).json() as { instanceId: string };
-    const reply = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins`, { provider: "claude" });
-    expect(reply.status).toBe(409);
-    expect(await reply.json()).toMatchObject({ error: { code: "sign_in_elsewhere", message: expect.stringMatching(/terminal/i) } });
+    for (const provider of ["claude", "codex"] as const) {
+      const reply = await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/sign-ins`, { provider });
+      expect(reply.status).toBe(409);
+      expect(await reply.json()).toMatchObject({ error: { code: "sign_in_elsewhere", message: expect.stringMatching(/terminal/i) } });
+    }
+  });
+
+  it("treats Codex CLI sign-in waits as terminal while keeping optional codex signInId", async () => {
+    const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "waiting_for_sign_in",
+      signIn: {
+        provider: "codex", kind: "device", providerInstanceId: "codex-2", jobId: "job-bbbbbbbb",
+        url: "https://auth.openai.com/codex/device", userCode: "ABCD-12345",
+        reason: "Private login output", needsPastedCode: false, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS,
+      },
+      stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Codex" }],
+    });
+    expect(waiting.status).toBe(200);
+    const read = await harness.send(OWNER, "GET", path);
+    expect(await read.json()).toMatchObject({
+      signIn: {
+        provider: "codex", kind: "terminal", providerInstanceId: "codex-2", signInId: "codex",
+        url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false,
+      },
+    });
+    clock += CLOUD_SIGN_IN_WAIT_MS;
+    const ended = await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
+    expect(ended.status).toBe(200);
+    expect(await (await harness.send(OWNER, "GET", path)).json()).toMatchObject({
+      state: "failed", error: expect.stringMatching(/^Codex sign-in timed out after 15 minutes\./),
+    });
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {
