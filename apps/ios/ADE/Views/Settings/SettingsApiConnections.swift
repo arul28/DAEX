@@ -310,6 +310,7 @@ struct SettingsApiConnectionEditorSheet: View {
   @Environment(\.dismiss) private var dismiss
 
   @State private var step: Step = .connection
+  @State private var leavingConnection = false
   @State private var name: String
   @State private var formatId: String
   @State private var baseUrl: String
@@ -431,6 +432,10 @@ struct SettingsApiConnectionEditorSheet: View {
         .padding(.bottom, 36)
       }
       .id(step)
+      .onChange(of: leavingConnection) { _, leaving in
+        guard leaving else { return }
+        withAnimation(.snappy(duration: 0.22)) { step = .models }
+      }
       .scrollDismissesKeyboard(.interactively)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle(navigationTitleText)
@@ -440,6 +445,7 @@ struct SettingsApiConnectionEditorSheet: View {
           if step == .models {
             Button("Back") {
               cancelInFlightIfNotSaving()
+              leavingConnection = false
               step = .connection
               errorMessage = nil
             }
@@ -479,6 +485,15 @@ struct SettingsApiConnectionEditorSheet: View {
   }
 
   // MARK: Step 1 — Connection details
+
+  // iOS can interpret a populated secure field leaving the screen as a
+  // successful login. Empty the control first, keeping the draft for Back.
+  private func credentialField(_ value: Binding<String>) -> Binding<String> {
+    Binding(
+      get: { leavingConnection ? "" : value.wrappedValue },
+      set: { if !leavingConnection { value.wrappedValue = $0 } }
+    )
+  }
 
   @ViewBuilder
   private var step1Content: some View {
@@ -537,6 +552,7 @@ struct SettingsApiConnectionEditorSheet: View {
           .font(.adeMono(14))
           .foregroundStyle(ADEColor.textPrimary)
           .keyboardType(.URL)
+          .textContentType(.URL)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled(true)
           .onChange(of: baseUrl) { oldValue, newValue in
@@ -560,11 +576,9 @@ struct SettingsApiConnectionEditorSheet: View {
             .foregroundStyle(ADEColor.textSecondary)
           SecureField(
             "",
-            text: $key,
+            text: credentialField($key),
             prompt: Text(keyPlaceholder).foregroundStyle(ADEColor.textMuted)
           )
-          // Keep the value masked without offering to save it as a site password.
-          .textContentType(.oneTimeCode)
           .font(.adeMono(14))
           .foregroundStyle(ADEColor.textPrimary)
           .textInputAutocapitalization(.never)
@@ -737,10 +751,9 @@ struct SettingsApiConnectionEditorSheet: View {
 
       SecureField(
         "",
-        text: row.value,
+        text: credentialField(row.value),
         prompt: Text(keepSaved ? "Leave blank to keep saved value" : "Header value").foregroundStyle(ADEColor.textMuted)
       )
-      .textContentType(.oneTimeCode)
       .font(.adeMono(13.5))
       .foregroundStyle(ADEColor.textPrimary)
       .textInputAutocapitalization(.never)
@@ -1160,9 +1173,7 @@ struct SettingsApiConnectionEditorSheet: View {
       return
     }
     errorMessage = nil
-    withAnimation(.snappy(duration: 0.22)) {
-      step = .models
-    }
+    leavingConnection = true
   }
 
   private func updateModels(_ next: [String]) {
