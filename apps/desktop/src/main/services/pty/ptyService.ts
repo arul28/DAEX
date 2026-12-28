@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import { applyDaexEnvAliases, withDaexEnvAliases } from "../../../shared/envAliases";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
+import { externalChatContext } from "../chat/externalChats";
+import { resolveCodeHostKindForCwd } from "../ai/tools/systemPrompt";
 import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
@@ -83,6 +85,7 @@ import {
 import { isReallyInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, withAdeTerminalIdentityEnv } from "../shared/hostRuntimeEnv";
 import type { TerminalShellPreferenceStore } from "./terminalShells";
+import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
 import { detectDevServersInChunk, devServerRegistry } from "../devServers/devServerRegistry";
 import { noteSessionInputOrigin } from "../chat/sessionInputOrigins";
@@ -420,6 +423,7 @@ export function materializeRuntimeCliLaunch(
     ...runtimeCliLaunch,
     provider,
     laneWorktreePath,
+    codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
     ...(sessionId ? { sessionId } : {}),
     ...(instance ? { instance } : {}),
     ...(trackedPreset?.preset
@@ -920,6 +924,10 @@ function withAdeTerminalContextEnv(env: NodeJS.ProcessEnv, args: {
     next.ADE_WORKSPACE_ROOT = args.workCopy.path;
     for (const key of WORK_COPY_FOREIGN_IDENTITY_ENV_KEYS) delete next[key];
   }
+  for (const key of ["PARENT_MACHINE", "WORK_GROUP_ID", "WORK_GROUP_NAME"]) {
+    delete next[`ADE_${key}`];
+    delete next[`DAEX_${key}`];
+  }
   const terminalOwnerSessionId = args.chatSessionId ?? args.ownerSessionId ?? null;
   if (terminalOwnerSessionId) {
     next.ADE_CHAT_SESSION_ID = terminalOwnerSessionId;
@@ -929,6 +937,8 @@ function withAdeTerminalContextEnv(env: NodeJS.ProcessEnv, args: {
   if (args.spawnLineage) {
     next.ADE_PARENT_CHAT_SESSION_ID = args.spawnLineage.parentChatSessionId;
     next.ADE_SPAWN_KIND = args.spawnLineage.spawnKind ?? "";
+    const machine = externalChatContext(args.spawnLineage.parentChatSessionId)?.machineName;
+    if (machine) next.ADE_PARENT_MACHINE = machine;
   } else {
     // The daemon itself may run inside a spawned agent shell that inherited
     // these; without lineage they must not leak into unrelated terminals.
@@ -1238,6 +1248,9 @@ type PtyEntry = {
   aiTitleTimer: ReturnType<typeof setTimeout> | null;
   /** Retry timer for the open-handle resume-target capture; cleared on close. */
   sessionHandleCaptureTimer: ReturnType<typeof setTimeout> | null;
+  firstMessageGuidance?: string;
+  /** Host-known origin of a pure turn. Cleared by every subsequent input. */
+  cliReportOrigin?: "delegation" | AgentChatEventMetadata;
   startupTimer: ReturnType<typeof setTimeout> | null;
   initialInputTimer: ReturnType<typeof setTimeout> | null;
   /** Cancels a readiness wait that is not a plain timer (Pi's quiescence wait). */
@@ -7748,6 +7761,7 @@ export function createPtyService({
     for (const listener of cliTurnEndedListeners) {
       try { listener(event); } catch { /* a listener's failure is its own */ }
     }
+    if (event.outcome !== "needs-input") entry.cliReportOrigin = undefined;
   };
 
   /** Raise the Work row's hand for what the CLI said it waits on; an agent's own ask is left alone. */
@@ -10037,6 +10051,7 @@ export function createPtyService({
       anchorTurnStart(entry.sessionId);
     }
     entry.lastUserInputAt = Date.now();
+    entry.cliReportOrigin = undefined;
     entry.userInputGeneration += 1;
     entry.initialInputUserKey?.(entry.userInputGeneration - 1);
     if (submitted) {
@@ -10117,6 +10132,30 @@ export function createPtyService({
     },
   });
 
+  // Run inside the terminal's serialized input flight. Keep instructions and
+  // Cloud notices pending through slash commands and failed submissions.
+  const withCliNotes = async (
+    entry: PtyEntry, text: string, send: (line: string) => Promise<boolean>,
+  ): Promise<boolean> => {
+    if (!text.trim() || text.trimStart().startsWith("/")) return send(text);
+    const note = sessionService.cliNote?.(entry.sessionId);
+    const extra = [entry.firstMessageGuidance, note].filter(Boolean).join("\n\n");
+    if (!extra) return send(text);
+    const sent = await send([text, "---", extra.replace(/\r\n?/g, "\n").replace(/\x1b/g, "\u241b")].join("\n\n"));
+    if (sent) {
+      entry.firstMessageGuidance = undefined;
+      if (note) {
+        try {
+          sessionService.clearCliNote(entry.sessionId, note);
+        } catch (error) {
+          // The Enter landed. Retrying would also repeat the person's task.
+          logger.warn("pty.cli_note_clear_failed", { sessionId: entry.sessionId, error: String(error) });
+        }
+      }
+    }
+    return sent;
+  };
+
   /**
    * A line typed at once (`chat.typeIntoCli` with `when: "now"`, from older
    * desktops): its text into the CLI's input, then Enter after the CLI's
@@ -10135,8 +10174,8 @@ export function createPtyService({
     const live = liveEntryBySessionId(sessionId);
     if (!live) return false;
     const [ptyId, entry] = live;
-    const line = text.replace(/\r\n?/g, "\n").replace(/\x1b/g, "\u241b");
-    if (!line.trim()) return false;
+    const clean = text.replace(/\r\n?/g, "\n").replace(/\x1b/g, "\u241b");
+    if (!clean.trim()) return false;
     const session = sessionService.get(entry.sessionId);
     const toolType = session?.toolType ?? entry.toolTypeHint;
     // A line is a CLI prompt, never a shell command: an ordinary shell would
@@ -10145,11 +10184,11 @@ export function createPtyService({
     const provider = session?.resumeMetadata?.provider ?? providerFromTool(toolType);
     // A pasted tab is text, not the CLI's completion key, and a line break must
     // stay one message: both go as a bracketed paste.
-    const needsPaste = line.includes("\n") || line.includes("\t");
     const previous = submitInputFlights.get(entry.sessionId) ?? Promise.resolve(true);
     const flight = previous
       .catch(() => true)
-      .then(async () => {
+      .then(() => withCliNotes(entry, clean, async (line) => {
+        const needsPaste = line.includes("\n") || line.includes("\t");
         if (entry.disposed) return false;
         const written = await writeAgentCliText((data) => {
           if (entry.disposed) return false;
@@ -10165,7 +10204,7 @@ export function createPtyService({
         await delay(agentCliSubmitDelayMs(provider, needsPaste));
         if (entry.disposed) return false;
         return service.write({ ptyId, data: AGENT_CLI_LINE_SUBMIT_KEY, inputOrigin });
-      });
+      }));
     submitInputFlights.set(entry.sessionId, flight);
     try {
       return await flight;
@@ -10820,6 +10859,16 @@ export function createPtyService({
         spawnLineage: effectiveSpawnLineage,
         workCopy: workCopyOwnerId ? { laneId: remoteWorkLaneIdFor(workCopyOwnerId), path: cwd } : null,
       });
+      if (tracked && isTrackedAgentCliToolType(toolTypeHint)) {
+        delete contextLaunchEnv.DAEX_WORKSPACE_ROOT;
+        contextLaunchEnv.ADE_WORKSPACE_ROOT = workCopyOwnerId ? cwd : worktreePath;
+        const group = sessionService.get(sessionId)?.workGroup ?? (effectiveArgs.env?.ADE_WORK_GROUP_ID && effectiveArgs.env.ADE_WORK_GROUP_NAME
+          ? { id: effectiveArgs.env.ADE_WORK_GROUP_ID, name: effectiveArgs.env.ADE_WORK_GROUP_NAME } : null);
+        if (group) {
+          contextLaunchEnv.ADE_WORK_GROUP_ID = group.id;
+          contextLaunchEnv.ADE_WORK_GROUP_NAME = group.name;
+        }
+      }
       let launchEnv = withInteractiveTerminalColorEnv(
         getAdeCliAgentEnv?.(contextLaunchEnv) ?? contextLaunchEnv,
         { preserveNoColor: explicitNoColor },
@@ -10999,6 +11048,7 @@ export function createPtyService({
         setPathEnvValue(launchEnv, getPathEnvValue(await withResolvedCliLaunchPath({ ...launchEnv, SHELL: chosenShell })) ?? "");
       }
       let launchedDirectCommand = false;
+      let shellInstructions: { flag: string; suffix: boolean } | undefined;
       // Set when the launch names a provider CLI: its pinned copy runs, and a
       // caller's per-shell Windows lines (bare words) no longer apply.
       let pinnedCliApplied = false;
@@ -11643,6 +11693,26 @@ export function createPtyService({
           }
         }
         if (!created && (!directCommand || startupCommand)) {
+          // The compact typed line omits multiline guidance (cmd rewrites
+          // it). Pass it as one quoted environment expansion in shells that
+          // support that, keeping the original prompt off the environment.
+          if (opts.env && tracked && isTrackedAgentCliToolType(toolTypeHint) && !startupCommand.includes("## DAEX")) {
+            const original = effectiveArgs.args ?? [];
+            const position = original.findIndex((arg) => arg.includes("## DAEX"));
+            const flag = original[position - 1];
+            const value = original[position];
+            if (flag && value && (flag === "--append-system-prompt" || flag === "--rules"
+              || (flag === "-c" && value.startsWith("developer_instructions=")))) {
+              opts.env.DAEX_CLI_INSTRUCTIONS = value;
+              shellInstructions = { flag, suffix: false };
+            } else if (value && (flag === "-i" || flag === "--") && (toolTypeHint === "devin" || toolTypeHint === "antigravity")) {
+              const offset = value.indexOf("\n\n---\n\nDAEX session guidance");
+              if (offset >= 0) {
+                opts.env.DAEX_CLI_INSTRUCTIONS = value.slice(offset);
+                shellInstructions = { flag, suffix: true };
+              }
+            }
+          }
           for (const shell of shellCandidates) {
             try {
               created = await spawnPtyWhenReady(() => ptyLib.spawn(shell.file, shell.args, {
@@ -11847,6 +11917,7 @@ export function createPtyService({
         runtimeWindowTitleAdopted: false,
         aiTitleTimer: null,
         sessionHandleCaptureTimer: null,
+        firstMessageGuidance: tracked ? effectiveArgs.env?.DAEX_CLI_GUIDANCE : undefined,
         startupTimer: null,
         initialInputTimer: null,
         initialInputCancel: null,
@@ -11874,6 +11945,8 @@ export function createPtyService({
         // A reopened session already ran turns; its idle row is Done. Not one
         // whose conversation holds none (it never got a prompt): that is Ready.
         cliTurnRan: priorEndState != null && effectiveArgs.reopenNeverPrompted !== true,
+        cliReportOrigin: !existingSession && effectiveSpawnLineage?.spawnKind === "subagent"
+          && (runtimeCliLaunch?.initialPrompt ?? effectiveArgs.firstPrompt)?.trim() ? "delegation" : undefined,
         cliTurnSeenThisLaunch: false,
         cliPromptLine: "",
         cliPromptInPaste: false,
@@ -12348,7 +12421,26 @@ export function createPtyService({
       if (selectedStartupCommand && !launchedDirectCommand && selectedShell) {
         const callerLine = Boolean(selectedWindowsShellKind && !pinnedCliApplied
           && effectiveArgs.windowsStartupCommands?.[selectedWindowsShellKind]);
-        if (callerLine || !cmdRefusesLaunchLine(startupCommand)) scheduleStartupLine(selectedStartupCommand);
+        let line = selectedStartupCommand;
+        if (shellInstructions && !callerLine && selectedWindowsShellKind !== "cmd") {
+          const launch = resolveCanonicalCommandLineLaunch(startupCommand);
+          if (launch && !launch.env) {
+            const render = (parts: string[]) => renderForSelectedShell(commandArrayToLine(parts, { platform: "linux" }));
+            const variable = selectedWindowsShellKind ? '"$env:DAEX_CLI_INSTRUCTIONS"' : '"$DAEX_CLI_INSTRUCTIONS"';
+            if (shellInstructions.suffix && launch.args.at(-2) === shellInstructions.flag) {
+              // In PowerShell concatenation requires an expression.
+              const prefix = render([launch.command, ...launch.args.slice(0, -1)]);
+              if (!selectedWindowsShellKind) line += variable;
+              else if (line.startsWith(prefix + " ")) line = prefix + " (" + line.slice(prefix.length + 1) + " + " + variable + ")";
+            } else if (!shellInstructions.suffix) {
+              const command = render([launch.command]);
+              if (line.startsWith(command + " ") || line === command) {
+                line = command + " " + shellInstructions.flag + " " + variable + line.slice(command.length);
+              }
+            }
+          }
+        }
+        if (callerLine || !cmdRefusesLaunchLine(startupCommand)) scheduleStartupLine(line);
       }
       // Sign-in (cliSignInGate.ts): what a relaunch after a sign-in needs, and
       // the watch for a CLI that opens signed out though the disk said yes.
@@ -12931,7 +13023,7 @@ export function createPtyService({
         && agentCliMainTurnEndedAndSettled(live[1]);
     },
 
-    async sendToSession(args: PtySendToSessionArgs): Promise<PtySendToSessionResult> {
+    async sendToSession(args: PtySendToSessionArgs, wake?: AgentChatEventMetadata): Promise<PtySendToSessionResult> {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       const text = typeof args.text === "string" ? args.text.trim() : "";
       if (!sessionId) throw new Error("Session id is required.");
@@ -12976,20 +13068,35 @@ export function createPtyService({
               );
               if (!ready) return false;
             }
-            const textWritten = await writeAgentCliInput(
-              (data) => service.writeBySessionId(targetSessionId, data),
-              inputText,
-              provider,
-            );
-            if (!textWritten) return false;
-            if (provider === "codex") {
-              const codexEntry = liveEntryBySessionId(targetSessionId)?.[1];
-              if (!codexEntry) return false;
-              return await submitCodexPaste(codexEntry, inputText, () =>
-                service.writeBySessionId(targetSessionId, submitKey));
-            }
-            await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, inputText)));
-            return service.writeBySessionId(targetSessionId, submitKey);
+            const entry = liveEntryBySessionId(targetSessionId)?.[1];
+            if (!entry || entry.disposed) return false;
+            return withCliNotes(entry, inputText, async (line) => {
+              // Only the host passes wake metadata. Interleaved input or a
+              // steer into a running turn makes the report wake by default.
+              let pureWake = wake && !cliTurnInProgress(entry) ? wake : undefined;
+              let generation = entry.userInputGeneration;
+              const write = (data: string) => {
+                if (entry.userInputGeneration !== generation) pureWake = undefined;
+                const ok = service.writeBySessionId(targetSessionId, data);
+                generation = entry.userInputGeneration;
+                if (ok && data === submitKey) entry.cliReportOrigin = pureWake;
+                return ok;
+              };
+              const textWritten = await writeAgentCliInput(
+                write,
+                line,
+                provider,
+              );
+              if (!textWritten) return false;
+              if (provider === "codex") {
+                const codexEntry = liveEntryBySessionId(targetSessionId)?.[1];
+                if (!codexEntry) return false;
+                return await submitCodexPaste(codexEntry, line, () =>
+                  write(submitKey));
+              }
+              await delay(agentCliSubmitDelayMs(provider, agentCliTextNeedsPaste(provider, line)));
+              return write(submitKey);
+            });
           });
         submitInputFlights.set(targetSessionId, flight);
         try {
@@ -13581,6 +13688,10 @@ export function createPtyService({
     readCliReplyText(sessionId: string): string | null {
       const live = liveEntryBySessionId(sessionId);
       return live?.[1].cliReplyText ?? null;
+    },
+
+    cliReportOrigin(sessionId: string): PtyEntry["cliReportOrigin"] {
+      return liveEntryBySessionId(sessionId)?.[1].cliReportOrigin;
     },
 
     /**

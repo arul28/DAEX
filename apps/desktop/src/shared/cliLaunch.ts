@@ -1403,6 +1403,7 @@ export function buildTrackedCliLaunchCommand(args: {
    * that spawns the CLI (`cloudMacCliGuidance` on a DAEX Cloud Mac); null elsewhere.
    */
   machineGuidance?: string | null;
+  codeHostKind?: import("./codeHost").CodeHostKind;
 }): TrackedCliLaunchCommand {
   const permissionMode = clampLaunchProfilePermissionMode(args.provider, args.permissionMode ?? "default");
   validateLaunchProfilePermissionMode(args.provider, permissionMode);
@@ -1410,11 +1411,11 @@ export function buildTrackedCliLaunchCommand(args: {
   const skillRoots = args.laneWorktreePath
     ? filterAdeAgentSkillRoots(getAgentSkillRootCandidates({ cwd: args.laneWorktreePath }))
     : getAdeAgentSkillRootsForPrompt();
-  const sessionGuidance = buildAdeCliSessionGuidance(skillRoots, args.spawnLineage, args.machineGuidance);
+  const sessionGuidance = buildAdeCliSessionGuidance(skillRoots, args.spawnLineage, args.machineGuidance, args.codeHostKind);
   // The preset lands LAST so it outranks the account env: a preset that names
   // its own config home must win over the instance patch, or a key-sourced
   // preset would run inside the user's own signed-in directory.
-  const agentSkillEnv = mergeLaunchEnv(
+  let agentSkillEnv = mergeLaunchEnv(
     mergeLaunchEnv(
       adeAgentSkillEnv(skillRoots),
       providerInstanceLaunchEnv(args.provider, args.instance),
@@ -1432,6 +1433,14 @@ export function buildTrackedCliLaunchCommand(args: {
     hasInitialPrompt: Boolean(initialPrompt),
     sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
   });
+
+  // These TUIs take instructions in the first message. An empty launch
+  // must stay idle until a person or parent actually sends a task.
+  if (!initialPrompt && ["cursor", "muse", "kimi", "devin", "antigravity"].includes(args.provider)) {
+    agentSkillEnv = mergeLaunchEnv(agentSkillEnv, {
+      DAEX_CLI_GUIDANCE: cliSystemGuidanceBlock(sessionGuidance, activityGuidance),
+    });
+  }
 
   if (args.provider === "claude") {
     const commandArgs: string[] = [];

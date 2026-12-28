@@ -620,6 +620,31 @@ describe("createAgentChatService", () => {
       expect(hasExitListener()).toBe(false);
     });
 
+    it("delivers child turns to a CLI parent once and keeps explicit progress quiet across the outbox", async () => {
+      const { service, sessionService, ptyService, fireTurnEnded } = createCliHarness();
+      const parent = seedCliChild(sessionService, { id: "cli-manager" });
+      const child = seedCliChild(sessionService, { id: "cli-worker", parentId: parent.id });
+      ptyService.canTakeTypedMessage.mockReturnValue(true);
+      ptyService.canAcceptScheduledTurn.mockReturnValue(true);
+      ptyService.sendToSession.mockResolvedValue({ sessionId: parent.id, resumed: false });
+      fireTurnEnded(child.id, CLI_ENDED_AT);
+      await vi.waitFor(() => expect(ptyService.sendToSession).toHaveBeenCalledWith({
+        sessionId: parent.id, text: expect.stringContaining("All 12 tests passed."),
+      }));
+      const report = {
+        parentSessionId: parent.id, childSessionId: "chat-worker", childTitle: "Chat", childProvider: "claude",
+        spawnKind: "subagent", resultStatus: "completed", summary: "Checked", wakeText: "Checked",
+        spawnCompletion: { childSessionId: "chat-worker", childTitle: "Chat", spawnKind: "subagent", status: "completed", childTurnId: "turn-1" },
+      } as const;
+      expect(await service.deliverExternalChildCompletion({
+        ...report, routeQuietly: true, spawnCompletion: { ...report.spawnCompletion, quietProgress: true },
+      })).toBe("delivered");
+      expect(ptyService.sendToSession).toHaveBeenCalledTimes(1);
+      expect(await service.deliverExternalChildCompletion(report)).toBe("delivered");
+      expect(ptyService.sendToSession).toHaveBeenLastCalledWith({ sessionId: parent.id, text: "Checked" });
+      await service.disposeAll();
+    });
+
     it("answers status, list, and read for a CLI child id", async () => {
       mockIdleClaudeParent("sdk-cli-parent-status");
       const { service, sessionService } = createCliHarness({ runtimeState: "waiting-input" });

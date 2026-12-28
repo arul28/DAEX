@@ -470,6 +470,9 @@ export type PushPublisherSources = {
     chatSessionId?: string | null;
     status?: string | null;
     runtimeState?: string | null;
+    attentionSource?: string | null;
+    attentionRequestedAt?: string | null;
+    attentionMessage?: string | null;
     settledAt?: string | null;
     settleOverride?: "settled" | "active" | null;
   } | null;
@@ -2632,10 +2635,46 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     });
   };
 
+  function handleSessionAttentionRequested(
+    scopeKey: string,
+    request: PushSessionAttentionRequest,
+  ): void {
+    if (disposed || !request.sessionId) return;
+    const existing = runs.get(request.sessionId);
+    if (request.kind === "cli" && existing?.phase === "waiting_for_input" && existing.detail === request.message) return;
+    const run = ensureRun(request.sessionId, scopeKey, request.kind);
+    run.title = request.title.trim() || `${BRAND.NAME} session`;
+    run.lane = request.laneId
+      ? scopes.get(scopeKey)?.resolveLaneName?.(request.laneId) ?? request.laneId
+      : run.lane;
+    run.detail = request.message;
+    markRunUpdated(run);
+    setRunPhase(run, "waiting_for_input");
+    run.metaResolved = true;
+    // An explicit ask supersedes any pending approval on the same session:
+    // clear the stale approval item + its queued alert/dedupe so the next
+    // flush can't pair obsolete approval state with the new question.
+    run.itemId = null;
+    dropApprovalAlerts(request.sessionId);
+    clearAlertDedupe(`alert:${request.sessionId}:question`);
+    enqueueAlert({
+      sessionId: request.sessionId,
+      dedupeKey: `alert:${request.sessionId}:question`,
+      render: () => ({
+        title: request.alertTitle?.trim() || `${runSubject(run)} needs you`,
+        body: request.alertBody?.trim() || request.message,
+      }),
+      deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://session/${request.sessionId}`,
+      threadId: request.sessionId,
+      phase: "waiting",
+      interruptionLevel: "time-sensitive",
+    });
+    scheduleFlush(true);
+  }
+
   /**
-   * Terminal runtime state for tracked CLI sessions. Prompt/marker inference
-   * must never raise attention: only an explicit `ade chat ask` or a
-   * provider-structured pending input may publish `waiting_for_input`.
+   * Only a confirmed cli_prompt hand can recover an alert here. A plain
+   * prompt marker also reads waiting-input and must stay quiet.
    */
   const onCliRuntimeSignal = (scopeKey: string, signal: PushCliRuntimeSignal): void => {
     if (disposed || !signal.sessionId) return;
@@ -2689,6 +2728,15 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     // lifecycle event that resolves it. PTY heartbeats are observational and
     // must not erase a real request.
     if (existing?.phase === "waiting_for_input" || existing?.phase === "waiting_for_approval") return;
+    if (signal.runtimeState === "waiting-input" && session?.status === "running"
+      && session.attentionSource === "cli_prompt" && session.attentionRequestedAt
+      && !session.chatSessionId && existing?.kind !== "chat" && isTrackedAgentCliToolType(session.toolType as TerminalToolType)) {
+      handleSessionAttentionRequested(scopeKey, {
+        sessionId: signal.sessionId, kind: "cli", laneId: signal.laneId,
+        title: session.title || "CLI", message: session.attentionMessage || "A terminal prompt needs your answer.",
+      });
+      return;
+    }
     // A CLI that reports its own turn ended it: Done, as a chat's turn end is.
     if (signal.exactTurnState && signal.runtimeState === "idle") {
       if (existing?.kind === "chat") return;
@@ -3140,40 +3188,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       onCliRuntimeSignal(scopeKey, signal);
     },
 
-    handleSessionAttentionRequested(
-      scopeKey: string,
-      request: PushSessionAttentionRequest,
-    ): void {
-      if (disposed || !request.sessionId) return;
-      const run = ensureRun(request.sessionId, scopeKey, request.kind);
-      run.title = request.title.trim() || `${BRAND.NAME} session`;
-      run.lane = request.laneId
-        ? scopes.get(scopeKey)?.resolveLaneName?.(request.laneId) ?? request.laneId
-        : run.lane;
-      run.detail = request.message;
-      markRunUpdated(run);
-      setRunPhase(run, "waiting_for_input");
-      run.metaResolved = true;
-      // An explicit ask supersedes any pending approval on the same session:
-      // clear the stale approval item + its queued alert/dedupe so the next
-      // flush can't pair obsolete approval state with the new question.
-      run.itemId = null;
-      dropApprovalAlerts(request.sessionId);
-      clearAlertDedupe(`alert:${request.sessionId}:question`);
-      enqueueAlert({
-        sessionId: request.sessionId,
-        dedupeKey: `alert:${request.sessionId}:question`,
-        render: () => ({
-          title: request.alertTitle?.trim() || `${runSubject(run)} needs you`,
-          body: request.alertBody?.trim() || request.message,
-        }),
-        deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://session/${request.sessionId}`,
-        threadId: request.sessionId,
-        phase: "waiting",
-        interruptionLevel: "time-sensitive",
-      });
-      scheduleFlush(true);
-    },
+    handleSessionAttentionRequested,
 
     /**
      * A one-off alert that is not a chat's "needs you": a move to another

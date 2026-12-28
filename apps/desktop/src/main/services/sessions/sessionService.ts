@@ -385,7 +385,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
 }
 
 /** Who launched a CLI session, and as what. Stored with the session's metadata. */
-type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind">;
+type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind"> & { reportingTakenOver?: boolean };
 
 /**
  * The spawn lineage in a stored metadata record, whether or not the record is
@@ -410,6 +410,7 @@ function normalizeSpawnLineage(raw: unknown): SessionSpawnLineage {
     ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
     ...(spawnKind ? { spawnKind } : {}),
+    ...(spawnKind === "peer" && record.reportingTakenOver === true ? { reportingTakenOver: true } : {}),
   };
 }
 
@@ -1192,8 +1193,8 @@ export function createSessionService({
       // Read from the stored record, not the resume metadata: a CLI ADE
       // cannot resume (Devin) still has the parent that launched it.
       ...(isTrackedAgentCliToolType(toolType) ? lineage : {}),
-      // A CLI has no takeover: a peer was started as one.
-      ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
+      // Older CLI peers were launched without reporting.
+      ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: lineage.reportingTakenOver === true } : {}),
     });
   };
 
@@ -2935,6 +2936,37 @@ export function createSessionService({
         [trimmedId, trimmedId],
       );
       return row ? mapRow(row) as TerminalSessionSummary : null;
+    },
+
+    // A Cloud change must not start a turn of its own while it waits for
+    // the agent to go idle. Keep the note through a CLI restart.
+    queueCliNote(id: string, note: string): void {
+      const key = `tracked-cli.note.${id}`;
+      db.setJson(key, [db.getJson<string>(key), note].filter(Boolean).join("\n").slice(-8192));
+    },
+    cliNote(id: string): string | null {
+      return db.getJson<string>(`tracked-cli.note.${id}`) ?? null;
+    },
+    clearCliNote(id: string, sent: string): void {
+      const key = `tracked-cli.note.${id}`;
+      if (db.getJson<string>(key) === sent) db.setJson(key, null);
+    },
+
+    // Unlike a resume-target backfill this replaces lineage, including on
+    // CLIs without resumable metadata. Keep the parent index in step.
+    setCliLineage(sessionId: string, lineage: SessionSpawnLineage): void {
+      const row = this.get(sessionId);
+      if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType)) throw new Error("Expected a tracked CLI session.");
+      const metadata = { ...row.resumeMetadata, ...lineage };
+      delete metadata.launchedBySessionId;
+      if (lineage.spawnKind !== "peer" || lineage.reportingTakenOver !== true) delete metadata.reportingTakenOver;
+      if (!lineage.orchestrationParentSessionId) {
+        delete metadata.orchestrationParentSessionId;
+        delete metadata.spawnKind;
+      }
+      db.run("update terminal_sessions set resume_metadata_json = ? where id = ?", [JSON.stringify(metadata), sessionId]);
+      upsertSpawnLineage([{ sessionId, ...lineage }]);
+      emitChanged({ sessionId, reason: "meta-updated" });
     },
 
     updateMeta(args: UpdateSessionMetaArgs): TerminalSessionSummary | null {

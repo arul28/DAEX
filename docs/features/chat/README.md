@@ -2878,13 +2878,14 @@ in `SyncService.hostAuthoredChatMessageMetadataKeys`.
 
 ### CLI children
 
-A `--mode cli` child is a tracked PTY with no turns, so it reports once per run
-at process exit (`ptyService.onExit` → `deliverChildCompletionToParent`; rules
-in `cliChildSessions.ts`): exit 0 finished, non-zero failed, closed stopped
-unless it already wrote a closing message. The report is its last assistant
-message (Codex rollout, Claude Code session file) or the terminal tail. Use
-`--mode chat` for a subagent that must report every turn. Both child types get
-`ADE_PARENT_CHAT_SESSION_ID` and `ADE_SPAWN_KIND`.
+Chat and tracked CLI children can report to either a chat or a tracked CLI.
+A CLI reports each detected finished turn and its process exit. An approval
+prompt leaves the turn open. The report uses the last assistant message or
+the terminal tail. An exit repeating the last reported reply stays quiet.
+A CLI parent receives reports at its next free prompt. A child can use
+`daex chat note --quiet-report` for progress with a live watch or wakeup,
+or `--alert-parent` to flag a blocker. Both child types receive
+`ADE_PARENT_CHAT_SESSION_ID` and `ADE_SPAWN_KIND` at launch.
 
 ### Inline card vs. quiet pill
 

@@ -21,6 +21,7 @@ import { useAppStore, type WorkSidebarTab } from "../../state/appStore";
 import { laneCloudProvider } from "../../../shared/cloudLanes";
 import {
   useWorkToolContextInsertion,
+  workToolSessionId,
   type WorkSidebarContextTarget,
 } from "./workToolContextInsertion";
 import { useLanesForPin, usePinTargetsTab } from "../../state/crossMachineLanes";
@@ -247,10 +248,10 @@ export function WorkSidebar({
   const laneCloud = useAppStore((state) => laneCloudProvider(state.lanes.find((lane) => lane.id === laneId)));
   // The Side chat tool belongs to the chat the pane serves, and only while that
   // chat has a side chat: another chat in the same lane gets no Side chat tab.
-  const panelChatSessionId = contextTarget?.kind === "chat" ? contextTarget.sessionId : null;
+  const panelSessionId = workToolSessionId(contextTarget, activeSession);
   const sideChat = useSideChatView(
-    panelChatSessionId,
-    activeSession && activeSession.id === panelChatSessionId ? activeSession.sideChatSessionId ?? null : null,
+    contextTarget?.kind === "chat" ? panelSessionId : null,
+    activeSession && activeSession.id === panelSessionId ? activeSession.sideChatSessionId ?? null : null,
   );
   const hasSideChat = sideChat.kind !== "none";
   // Where this chat's devices are now, and what it left elsewhere
@@ -264,7 +265,7 @@ export function WorkSidebar({
   const machinePin = useStableBinding(runtimePin);
   const toolMachines = useToolMachines(runtimePin, active, feedsToolContext.hostPlatform ?? null);
   const catalogState = useWorkToolCatalogState({
-    sessionId: panelChatSessionId,
+    sessionId: panelSessionId,
     chatPin,
     active,
     machines: toolMachines.machines,
@@ -283,11 +284,11 @@ export function WorkSidebar({
     || chatOnAdeCloud;
   const { remoteMacDesktopPlatform, hasRemoteWindowsDesktop } = remoteDesktopToolContext(chosenRemote.screen?.platform);
   const hasRemoteAppControl = Boolean(chosenRemote.app);
-  const toolActivity = useChatToolActivity(panelChatSessionId, chatPin, active, catalogState.refreshDeviceSources);
-  const browserAgentPresenceActive = Boolean(useAgentBrowserPresenceSince(panelChatSessionId));
+  const toolActivity = useChatToolActivity(panelSessionId, chatPin, active, catalogState.refreshDeviceSources);
+  const browserAgentPresenceActive = Boolean(useAgentBrowserPresenceSince(panelSessionId));
   const remoteShellCount = useRemoteShellCount({
     active,
-    remoteWork: activeSession && activeSession.id === panelChatSessionId ? activeSession.remoteWork : null,
+    remoteWork: activeSession && activeSession.id === panelSessionId ? activeSession.remoteWork : null,
     refreshKey: toolActivity.byTool.terminal?.at ?? null,
     fallback: toolActivity.remoteShellsRunning,
   });
@@ -426,7 +427,6 @@ export function WorkSidebar({
 
   // Status now spans every tool, not just the one on screen: the picker cards
   // and the header's activity dots both report on tools nobody is looking at.
-  const panelSessionId = contextTarget?.kind === "chat" ? contextTarget.sessionId : null;
   // A bump re-reads the lane's Apple device after the card menu boots, releases,
   // or deletes it — the web client gets no `apple.device.state` events.
   const [appleDeviceRefreshKey, setAppleDeviceRefreshKey] = useState(0);
@@ -473,18 +473,18 @@ export function WorkSidebar({
   // A turn of the chat the pane serves runs now: the row says so, or one of
   // its tool calls is still out.
   const turnRunning = Boolean(
-    (activeSession?.id === panelChatSessionId && activeSession?.runtimeState === "running")
+    (activeSession?.id === panelSessionId && activeSession?.runtimeState === "running")
     || Object.values(toolActivity.byTool).some((entry) => entry?.running),
   );
   const handoff = useToolHandoff({
-    sessionId: panelChatSessionId,
+    sessionId: panelSessionId,
     pin: chatPin,
-    session: activeSession && activeSession.id === panelChatSessionId ? activeSession : null,
+    session: activeSession && activeSession.id === panelSessionId ? activeSession : null,
     turnRunning,
     active,
     openTools: availableOpenTools,
     effectiveTool,
-    laneId: activeSession && activeSession.id === panelChatSessionId ? activeSession.laneId ?? null : null,
+    laneId: activeSession && activeSession.id === panelSessionId ? activeSession.laneId ?? null : null,
   });
   const heldTool = handoff.heldTool;
   const { askAgent } = handoff;
@@ -505,7 +505,7 @@ export function WorkSidebar({
     activity: toolActivity,
     probes: remoteProbes,
     remoteWork,
-    panelSessionId: panelChatSessionId,
+    panelSessionId,
     hasSideChat,
     appControlSession: feedsAppControlSession,
     iosSession: feedsIosSession,
@@ -560,7 +560,7 @@ export function WorkSidebar({
     addContextAttachment,
     attachBrowserTab,
     insertDraft,
-  } = useWorkToolContextInsertion({ contextTarget, contextDisabledReason, runtimePin });
+  } = useWorkToolContextInsertion({ trackedSessionId: panelSessionId, contextTarget, contextDisabledReason, runtimePin });
 
   // Resuming from here is the same call the Work row's Resume makes; the pane
   // owns it because the pane is where you notice the session is gone.
@@ -631,7 +631,7 @@ export function WorkSidebar({
     onAddIosContext: addIosContext,
     onAddContextAttachment: addContextAttachment,
     onInsertDraft: insertDraft,
-    onAskAgent: panelChatSessionId ? askAgent : null,
+    onAskAgent: panelSessionId ? askAgent : null,
     deviceChoice,
     onResumeEndedSession: resumeEndedSession,
     onToolChange,
@@ -665,7 +665,6 @@ export function WorkSidebar({
     selectedPath,
     askAgent,
     deviceChoice,
-    panelChatSessionId,
     paneOwnerSessionId,
     shouldPersistPanelAttachment,
     toolContext,
@@ -754,7 +753,7 @@ export function WorkSidebar({
   }, [effectiveTool]);
   useEffect(() => {
     const kind = openTile?.kind;
-    if (!toolFrame || !openTile || !kind || !panelChatSessionId) return;
+    if (!toolFrame || !openTile || !kind || !panelSessionId) return;
     const onDeviceInput = (event: Event) => {
       const continuous = (event as CustomEvent<{ continuous?: boolean }>).detail?.continuous === true;
       // The agent works in short calls: between two of them the device is still its own.
@@ -763,7 +762,7 @@ export function WorkSidebar({
     };
     toolFrame.addEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
     return () => toolFrame.removeEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
-  }, [activityByTool, openTile, panelChatSessionId, toolFrame, touch, turnRunning]);
+  }, [activityByTool, openTile, panelSessionId, toolFrame, touch, turnRunning]);
   const takeOverOpenTile = useCallback(() => { if (openTile) takeOver(openTile); }, [openTile, takeOver]);
   const panelBar = openTile ? (
     <WorkToolPanelBar
@@ -779,7 +778,7 @@ export function WorkSidebar({
       onChooseMachine={catalogState.chooseDeviceMachine}
       onAskMachine={handoff.askMachine}
       // A screen's picture keeps its own take-control too; this one also stops the agent at the brain.
-      onTakeOver={panelChatSessionId ? takeOverOpenTile : null}
+      onTakeOver={panelSessionId ? takeOverOpenTile : null}
       onHandBack={handoff.handBack}
     />
   ) : null;

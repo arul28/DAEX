@@ -9,6 +9,7 @@ import { isProviderSlashCommandInput } from "../../shared/chatSlashCommands";
 import { stripElectronErrorWrapper } from "../../shared/codedError";
 import { cursorOwnsSessionName as cursorOwnsCloudAgentId } from "../../shared/cursorCloudNaming";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
+import { isTrackedAgentCliToolType } from "../../shared/types/sessions";
 import { BRAND } from "../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../shared/brandNames";
 
@@ -33,18 +34,7 @@ export function cursorOwnsSessionName(
  * context insertion target.
  */
 export function isPtyContextInsertableToolType(toolType: TerminalSessionSummary["toolType"]): boolean {
-  return toolType === "claude"
-    || toolType === "codex"
-    || toolType === "cursor-cli"
-    || toolType === "droid"
-    || toolType === "muse"
-    || toolType === "opencode"
-    || toolType === "qwen"
-    || toolType === "kimi"
-    || toolType === "grok"
-    || toolType === "copilot"
-    || toolType === "devin"
-    || toolType === "antigravity";
+  return isTrackedAgentCliToolType(toolType);
 }
 
 const OWNED_BY_ANOTHER_RUNTIME = new RegExp(`is still owned by another ${PRODUCT_NAME_PATTERN} runtime`, "i");
