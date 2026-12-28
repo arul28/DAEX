@@ -68,6 +68,7 @@ export type LaunchRoute = {
   credentialId?: string | null;
   instanceId?: string | null;
   cli?: boolean;
+  onResolvedInstance?: (id: string) => void;
   useStoredKey?: (credentialId: string) => void;
 };
 export type ProviderReady = (provider: string, options?: LaunchRoute & { fresh?: boolean; model?: string | null }) => Promise<ProviderReadiness>;
@@ -174,6 +175,7 @@ export function createProviderReady(
       }
       if (!plan.instanceId) return "ready";
       instanceId = plan.instanceId;
+      options.onResolvedInstance?.(instanceId);
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
@@ -380,7 +382,8 @@ export async function waitForSignIn(
   // Some CLIs can detect a saved login without verifying it. Claude must
   // explicitly confirm its login on the first probe and every subsequent poll.
   const ready = (state: ProviderReadiness) => provider === "claude" ? state === "ready" : state !== "missing";
-  const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { ...hooks.route, fresh, model }).catch((error: unknown) => {
+  let accountId = hooks.route?.instanceId?.trim();
+  const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { ...hooks.route, fresh, model, onResolvedInstance: id => { accountId = id; } }).catch((error: unknown) => {
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
     return fresh ? "unknown" : "missing";
   });
@@ -436,7 +439,11 @@ export async function waitForSignIn(
   let startRetries = 0;
   const start = async (): Promise<CloudLaunchSignIn> => {
     startFailed = false;
-    if (!remoteSignIn) return signInOf(provider, null, null, deadline);
+    if (!remoteSignIn) {
+      const step = signInOf(provider, null, null, deadline);
+      if (provider === "claude" && accountId && accountId !== provider) step.providerInstanceId = accountId;
+      return step;
+    }
     try {
       // One link for the whole wait: the runner lives until the wait's own end.
       const started = signInOf(provider, await remoteSignIn.start(provider, { timeoutMs: Math.max(60_000, deadline - Date.now()) }), null, deadline);

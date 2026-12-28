@@ -2,6 +2,15 @@ import XCTest
 @testable import ADE
 
 final class TerminalStreamRecoveryTests: XCTestCase {
+  func testClaudeLoginURLWaitsForTheEndOfWrappedOAuthOutput() {
+    let start = "https://claude.ai/oauth/authorize?client_id=test&state=first"
+    XCTAssertNil(claudeLoginURL(in: start + "\r\n"))
+    XCTAssertNil(claudeLoginURL(in: start + "\r\nsecond\n"))
+    XCTAssertEqual(claudeLoginURL(in: start + "\r\nsecond\nPaste code here: ")?.absoluteString, start + "second")
+    XCTAssertEqual(claudeLoginURL(in: start + "\n\n")?.absoluteString, start)
+    XCTAssertEqual(claudeLoginURL(in: start + "\nPaste code here: ")?.absoluteString, start)
+  }
+
   @MainActor
   private final class Session {
     let stream = TerminalStreamClient(hooks: TerminalStreamClientHooks(

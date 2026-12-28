@@ -2257,6 +2257,7 @@ struct WorkNewChatScreen: View {
       if option.isCloud { selectedLaneId = workAutoCreateLaneSentinelId }
       return
     }
+    if selectedMachineKey != option.machineKey { selectedModelOption = nil }
     selectedMachineKey = option.machineKey
     // The account id and issue links name things on the previous machine;
     // neither may ride along to the next launch.
@@ -3011,6 +3012,7 @@ struct WorkNewChatScreen: View {
 
   /// A new lane, and nothing that names the previous project or its computer.
   private func clearPlacePicks() {
+    selectedModelOption = nil
     errorMessage = nil
     machineModelHint = nil
     unreachedPlace = nil

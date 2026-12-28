@@ -403,7 +403,7 @@ export function createCloudLaunchParents(deps: {
         laneName: launch.laneName ?? null,
         signIn: waiting,
       } : null;
-      const signature = JSON.stringify(cloudLaunchSignIn ?? [terminal, launch.cloud?.machineKey, login?.provider, login?.kind, login?.expiresAt]);
+      const signature = JSON.stringify(cloudLaunchSignIn ?? [terminal, launch.cloud?.machineKey, login?.provider, login?.kind, login?.providerInstanceId, login?.expiresAt]);
       const previous = waitingForLogin.get(childId);
       const changed = previous?.parentSessionId !== parentSessionId || previous.signature !== signature;
       if (previous && (!waiting || changed)) {
@@ -414,7 +414,7 @@ export function createCloudLaunchParents(deps: {
         waitingForLogin.set(childId, { parentSessionId, signature });
         const title = terminal ? "Sign in to Claude" : "Sign in needed on DAEX Cloud";
         const request = terminal
-          ? claudeCloudSignInRequest(terminal, { itemId: childItemId, launchId: launch.launchId, machineKey: launch.cloud?.machineKey })
+          ? claudeCloudSignInRequest(terminal, { accountId: login?.providerInstanceId, itemId: childItemId, launchId: launch.launchId, machineKey: launch.cloud?.machineKey })
           : cliChildWaitRequest(childId, childItemId, title);
         chats.router?.mirrorChildPendingInput?.({
           kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",

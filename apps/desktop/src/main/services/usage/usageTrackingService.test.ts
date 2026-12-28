@@ -527,13 +527,19 @@ describe("Claude CLI /usage probe", () => {
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
-  it("takes Yes on a trust menu that defaults to 'No, exit' and reads a cursor-placed panel", async () => {
+  it.each(["legacy", "claude"])("reads the %s account's cursor-placed panel after accepting the trust menu", async id => {
     // Claude Code 2.1 as ConPTY draws it: words placed with cursor moves, no
     // spaces, the pointer on "No, exit". Enter there quits the CLI.
     mockState.probeClaude.mockResolvedValueOnce(null); // This binary lacks get_usage.
-    const configHome = path.join(tempHome, "claude-home");
+    const configHome = id === "claude" ? path.join(tempHome, "provider-homes", "claude", "default") : path.join(tempHome, "claude-home");
+    if (id === "claude") {
+      vi.stubEnv("ADE_HOME", tempHome);
+      vi.stubEnv("ADE_RUNTIME_PROFILE", "embedded");
+      vi.stubEnv("ADE_EMBEDDED_PROVIDER_LOGINS", "isolated");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempHome, "host"));
+    }
     const poll = _testing.pollClaudeUsage(createLogger(), { reason: "automatic" }, [
-      { id: "legacy", label: "Older CLI", configHome, isDefault: true },
+      { id, label: "Older CLI", configHome, isDefault: true },
     ]);
     await vi.waitFor(() => expect(terminals).toHaveLength(1));
     const tui = terminals[0]!;
@@ -565,6 +571,7 @@ describe("Claude CLI /usage probe", () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
     const result = await poll;
+    expect(mockState.probeClaude).toHaveBeenCalledWith(configHome);
     expect(mockState.ptySpawn.mock.calls[0]![2].env.CLAUDE_CONFIG_DIR).toBe(configHome);
     expect(tui.writes.filter((chunk) => chunk === "/usage\r")).toHaveLength(1);
     expect(result.errors).toEqual([]);

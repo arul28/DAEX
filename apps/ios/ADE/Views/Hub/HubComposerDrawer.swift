@@ -661,6 +661,7 @@ struct HubInlineComposer: View {
     }
     .onChange(of: selectedLaneId) { _, _ in rememberLiveSelection() }
     .onChange(of: pickedMachineKey) { _, _ in
+      selectedModelOption = nil
       rememberLiveSelection()
       // Issue links name things on the previous machine (Work's rule).
       launchIssues.removeAll()
@@ -856,6 +857,7 @@ struct HubInlineComposer: View {
   private func move(to copy: HubComposerCopy) {
     guard !isPicked(copy) else { return }
     copyFirst = nil
+    if pickedMachineKey != copy.machineKey { selectedModelOption = nil }
     pickedMachineKey = copy.machineKey
     pickedProjectId = copy.project.id
   }

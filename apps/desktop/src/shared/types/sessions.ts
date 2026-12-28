@@ -835,6 +835,8 @@ export type AuthTerminalCreateArgs = {
 
 /** Live, controller-only traffic. Never queue, persist or replay a write. */
 export type AuthTerminalRequest = {
+  /** Monotonic per terminal. A repeated batch only reads the current frame. */
+  inputSeq?: number;
   ptyId: string;
   offset?: number;
   data?: string;
@@ -1050,7 +1052,7 @@ export type PtyDisposeResult = {
  * typed at its prompt only while the prompt is free: never over a turn that is
  * still running, and never into a CLI whose process has ended.
  */
-export type AgentCliTypeArgs = {
+export type AgentCliTypeArgs = PtyAutomationOrigin & {
   sessionId: string;
   attachments?: AgentChatFileRef[];
   text: string;
@@ -1232,7 +1234,7 @@ export type ChatTerminalReadResult = {
   exitCode?: number | null;
 };
 
-export type ChatTerminalWriteArgs = {
+export type ChatTerminalWriteArgs = PtyAutomationOrigin & {
   terminalId?: string | null;
   ptyId?: string | null;
   chatSessionId?: string | null;

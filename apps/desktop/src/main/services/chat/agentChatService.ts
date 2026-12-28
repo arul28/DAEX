@@ -74210,9 +74210,9 @@ export function createAgentChatService(args: {
   const automationOrigin = (args: Pick<AgentChatCreateArgs, "automationId" | "automationRunId">) =>
     args.automationId ? { automationId: args.automationId, automationRunId: args.automationRunId, surface: "automation" as const } : {};
 
-  const guardAutomationHandoff = async (args: AgentChatHandoffArgs, provider: string, laneId: string) => {
+  const guardAutomationHandoff = async (args: AgentChatHandoffArgs, provider: string, laneId: string, instanceId?: string) => {
     if (!args.automationId || (provider !== "claude" && provider !== "codex")) return;
-    const refusal = await unattendedSubscriptionTurnRefusal(provider, harnessPreflightEnv(provider), laneService.getLaneBaseAndBranch(laneId).worktreePath);
+    const refusal = await unattendedSubscriptionTurnRefusal(provider, harnessPreflightEnv(provider, undefined, instanceId), laneService.getLaneBaseAndBranch(laneId).worktreePath);
     if (refusal) throw new Error(refusal);
   };
 
@@ -74262,7 +74262,9 @@ export function createAgentChatService(args: {
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
-    await guardAutomationHandoff(args, targetProvider, targetLaneId);
+    if (handoffMode !== "fork" || !context.provider || !context.conversationId || handoffNote) {
+      await guardAutomationHandoff(args, targetProvider, targetLaneId);
+    }
     const cliTargetLaneChanged = targetLaneId !== row.laneId;
     if (cliTargetLaneChanged) {
       const targetLaneSummary = await laneService.getSummary(targetLaneId, { includeStatus: false }).catch(() => null);
@@ -74492,7 +74494,6 @@ export function createAgentChatService(args: {
       resolvedTargetLaneId = requestedTargetLaneId;
     }
     const targetLaneId = resolvedTargetLaneId;
-    if (handoffMode === "brief" || args.handoffNote?.trim()) await guardAutomationHandoff(args, targetProvider, targetLaneId);
     const targetLaneChanged = targetLaneId !== sourceLaneId;
     const forkIntoDifferentLane = handoffMode === "fork" && targetLaneChanged;
     if (ended && targetLaneId === sourceLaneId && (await laneService.getSummary(targetLaneId))?.archivedAt) {
@@ -74533,6 +74534,12 @@ export function createAgentChatService(args: {
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
       && (!forkFromEarlierTurn || codexForkBeforeTurnId != null || sourceProvider === "copilot" || sourceProvider === "pi");
+    // A native fork resumes the source's provider thread, which lives in the
+    // source account's config home, so the fork must run as that same account.
+    const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
+    if (handoffMode === "brief" || args.handoffNote?.trim()) {
+      await guardAutomationHandoff(args, targetProvider, targetLaneId, forkInstanceId);
+    }
     // Cursor's "native" fork is native only in the sense that it stays on the
     // same provider — there is no SDK fork API, so the new chat starts on a
     // fresh agent and needs the same full transcript replay a cross-provider
@@ -74679,9 +74686,6 @@ export function createAgentChatService(args: {
       throw new Error(`This chat is too long to hand off to ${targetModelLabel}. Start a new chat on ${targetModelLabel} instead.`);
     }
 
-    // A native fork resumes the source's provider thread, which lives in the
-    // source account's config home, so the fork must run as that same account.
-    const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
     // A handoff starts a new chat, so it starts at Standard unless the caller
     // chose Fast for the new chat. Inheriting the source chat's Fast made a
     // one-off Fast turn follow the work into every handoff, fork and

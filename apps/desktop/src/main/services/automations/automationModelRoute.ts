@@ -22,7 +22,7 @@ export async function unattendedSubscriptionModelRefusal(modelId: string | undef
  * must never authorize a native subscription. The environment is for the
  * preflight only. Chat receives the ids and resolves them again at turn start.
  */
-export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
+export function resolveAutomationModelRoute(config: ModelConfig | undefined, cliProvider?: string) {
   if (!config) return null;
   const modelId = config.modelId.trim();
   const presetId = config.presetId?.trim();
@@ -37,7 +37,7 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined) {
   const harness = modelId.split(":", 1)[0];
   const prefix = harness + ":" + credentialId + ":";
   const catalogRow = credentialId && isHarnessPresetBody(harness) && modelId.startsWith(prefix);
-  const provider = catalogRow ? harness : base ? resolveProviderGroupForModel(base) : config.provider ?? "";
+  const provider = cliProvider || (catalogRow ? harness : base ? resolveProviderGroupForModel(base) : config.provider ?? "");
   const selection = presetId ? { presetId } : { credentialId };
   const plan = resolveLaunchBrain({ provider, ...selection }, { writeConfig: false });
   if (!plan) throw new AdeExpectedError("Choose a provider for this automation’s API key.", "user");
@@ -82,6 +82,9 @@ export function automationChatAction(domain: string, action: string, args: unkno
     ...(!handoff && text(create.presetId) ? { presetId: text(create.presetId) } : {}),
   };
   return {
+    // Only the host knows whether a fork reuses an account or sends a summary.
+    fork: handoff && create.mode === "fork",
+    cliProvider: cli && provider ? provider : undefined,
     create, config, cloud, cli, launch: nested ? launch : create,
     provider,
     instanceId: handoff ? undefined : text(create.instanceId) || undefined,

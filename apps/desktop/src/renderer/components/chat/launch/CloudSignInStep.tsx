@@ -141,7 +141,7 @@ export function CloudSignInStep(props: CloudSignInStepProps) {
 
   // One sign-in on one launch. Not the model: the launch shows a switch seconds
   // after the click, long before the computer reads it.
-  const stepKey = `${launchId ?? ""}:${instanceId}:${signIn.expiresAt}:${signIn.kind}:${signIn.provider}:${signIn.jobId ?? ""}`;
+  const stepKey = `${launchId ?? ""}:${instanceId}:${signIn.expiresAt}:${signIn.kind}:${signIn.provider}:${signIn.providerInstanceId ?? ""}:${signIn.jobId ?? ""}`;
   return (
     <CloudSignInStepBody
       key={stepKey}
@@ -223,6 +223,8 @@ function CloudSignInStepBody({
     return (
       <CloudClaudeSignIn
         instanceId={instanceId}
+        accountId={signIn.providerInstanceId}
+        onKeySaved={onChanged}
         machineKey={machineKey}
         testId={testId}
         className={className}
@@ -439,7 +441,7 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn, testId, className, metaClassName }: {
+export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
   testId?: string;
   className?: string;
   metaClassName?: string;
@@ -451,6 +453,7 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
   expectedEmail?: string;
   launchId?: string;
   onSignedIn: () => void;
+  onKeySaved?: () => void;
 }) {
   const [verifiedLaunch, setVerifiedLaunch] = useState<string | null>(null);
   const { machines } = useProjectMachines(true);
@@ -513,7 +516,8 @@ export function CloudClaudeSignIn({ instanceId, machineKey: launchKey, accountId
         </div>
         {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={(ok, savedKey) => {
           setOpen(null);
-          if (ok || savedKey) {
+          if (savedKey) onKeySaved?.();
+          if (ok) {
             if (launchId) setVerifiedLaunch(launchId);
             onSignedIn();
           }

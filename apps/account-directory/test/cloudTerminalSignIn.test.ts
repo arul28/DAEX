@@ -30,7 +30,7 @@ describe("Claude CLI launch sign-in", () => {
     clock += 12 * MINUTE;
     const waiting = await harness.send(OWNER, "PUT", path + "/stages", {
       state: "waiting_for_sign_in",
-      signIn: { provider: "claude", kind: "terminal", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
+      signIn: { provider: "claude", kind: "terminal", providerInstanceId: "claude-2", jobId: "job-aaaaaaaa", url: "https://auth.example.test/device",
         userCode: "ABCD-1234", reason: "Private login output", needsPastedCode: true, expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
       stages: [{ id: "clone", status: "running" }, { id: "sign_in", status: "running", detail: "Claude" }],
     });
@@ -65,7 +65,7 @@ describe("Claude CLI launch sign-in", () => {
   it("keeps login data off the launch while clone is running", async () => {
     const read = await harness.send(OWNER, "GET", path);
     expect(await read.json()).toMatchObject({
-      signIn: { kind: "terminal", url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
+      signIn: { kind: "terminal", providerInstanceId: "claude-2", url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false, expiresAt: clock + 15 * MINUTE },
       stages: expect.arrayContaining([expect.objectContaining({ id: "clone", status: "running" })]),
     });
   });

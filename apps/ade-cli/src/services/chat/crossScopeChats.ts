@@ -3854,7 +3854,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       const changed = existing.fromPeer !== card.fromPeer || existing.description !== card.description
         || existing.eventKind !== card.eventKind || existing.requestKind !== card.requestKind
         || JSON.stringify(existing.request) !== JSON.stringify(card.request);
-      Object.assign(existing, card, { parentSessionId, childProjectRoot: "" });
+      Object.assign(existing, card, { parentSessionId, childProjectRoot: "", fromPeer: card.fromPeer });
       if (changed) delete existing.shownRuntime;
       // Only suppress repeat pushes when the live coordinator runtime already
       // accepted this card; if the parent was promoted/warmed since the first

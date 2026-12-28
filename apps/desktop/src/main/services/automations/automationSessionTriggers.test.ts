@@ -237,7 +237,7 @@ function createService(args: {
     projectRoot: "/tmp",
     laneService: {
       getLaneBaseAndBranch: () => ({ baseRef: "main", branchRef: "feat/demo", worktreePath: "/tmp" }),
-      getLaneWorktreePath: () => "/tmp",
+      getLaneWorktreePath: (id: string) => id.startsWith("lane-new-") ? path.join("/tmp", id) : "/tmp",
       list: async () => [{ id: "lane-1", name: "Demo lane" }],
       create: async ({ name }: { name: string }) => {
         const lane = {
@@ -437,12 +437,13 @@ describe("unattended session approval", () => {
     });
     const { service } = createService({
       adeActionRegistry: {
-        isAllowed: () => true, getService: () => ({ lane_launch: launch, startLaunch: launch, createSession: launch }),
+        isAllowed: () => true, getService: () => ({ lane_launch: launch, startLaunch: launch, createSession: launch, launchCli: launch }),
         listDomains: () => [], listActions: () => [],
       },
       rules: [
         actionRule("cloud", "lane_launch", { launch: { chat: { create: { provider: "claude", model: "sonnet" } } } }),
         actionRule("chat", "startLaunch", { chat: { create: { provider: "codex", instanceId: account.id } } }),
+        actionRule("chat", "launchCli", { provider: "opencode", model: "fable-5-2" }),
         actionRule("chat", "createSession", { provider: "claude", model: "custom-model", credentialId: "work" }),
         rule("native", { modelId: "anthropic/claude-sonnet-5" }),
         rule("key", { modelId: "claude:work:custom-model", credentialId: "work" }),
@@ -468,6 +469,8 @@ describe("unattended session approval", () => {
       expect(launch.mock.calls[1]?.[0]).toMatchObject({ chat: { create: { instanceId: account.id, automationId: "startLaunch" } } });
       await service.triggerManually({ id: "createSession", laneId: "lane-1" });
       expect(launch.mock.calls[2]?.[0]).toMatchObject({ provider: "claude", model: "custom-model", credentialId: "work" });
+      await service.triggerManually({ id: "launchCli", laneId: "lane-1" });
+      expect(launch.mock.calls[3]?.[0]).toMatchObject({ provider: "opencode", model: "fable-5-2", automationId: "launchCli" });
     } finally {
       service.dispose();
       summary.mockRestore();
@@ -547,6 +550,10 @@ describe("unattended session approval", () => {
         } })).ok;
       expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(true);
       expect(await validateAction("chat", "createSession", create)).toBe(false);
+      expect(await validateAction("chat", "launchCli", { provider: "opencode", model: "fable-5-2" })).toBe(true);
+      for (const provider of ["claude", "codex"]) {
+        expect(await validateAction("chat", "launchCli", { provider, model: "xai/grok-4-6" })).toBe(false);
+      }
       const store = getMachineProviderInstanceStore();
       const account = store.create({ provider: "codex", label: "Automation" }).instance;
       try {

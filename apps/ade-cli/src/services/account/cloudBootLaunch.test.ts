@@ -1399,7 +1399,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
           return true;
         },
         isCancelled,
-        logMeta: { chatId: "chat-2" },
+        logMeta: { chatId: "chat-2" }, route: { instanceId: "claude-2" },
       },
       async (ms) => {
         elapsed += ms;
@@ -1411,7 +1411,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
     expect(isCancelled).toHaveBeenCalledTimes(1);
 
     expect(outcome).toEqual({ kind: "ready", waited: true });
-    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", jobId: null, url: null, needsPastedCode: false })]);
+    expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", providerInstanceId: "claude-2", jobId: null, url: null, needsPastedCode: false })]);
   });
 });
 

@@ -4896,6 +4896,8 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
  * - `desktop`: this provider signs in only in ADE desktop (`reason` says why).
  */
 export type CloudLaunchSignIn = {
+  /** Named provider account on the target computer, distinct from the Cloud instance. */
+  providerInstanceId?: string;
   provider: string;
   label: string;
   kind: CloudRemoteSignInKind;

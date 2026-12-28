@@ -1154,17 +1154,17 @@ async function normalizeDraft(args: {
   // Reject before saving, including agent steps that inherit the rule's model.
   // A bound session keeps its own login. The executing computer checks again
   // at turn start because its credentials can differ or change after save.
-  const checkModel = async (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null, provider?: string, instanceId?: string) => {
+  const checkModel = async (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null, provider?: string, instanceId?: string, cliProvider?: string) => {
     if (!config || (!config.modelId && !provider)) return;
     try {
-      const route = resolveAutomationModelRoute(config);
-      const targetProvider = route
+      const route = resolveAutomationModelRoute(config, cliProvider);
+      const targetProvider = cliProvider || (route
         ? resolveProviderGroupForModel(route.descriptor)
         : usesClaudeCode(config.modelId)
           ? "claude"
           : usesCodex(config.modelId)
             ? "codex"
-            : provider;
+            : provider);
       if (targetProvider !== "claude" && targetProvider !== "codex") return;
       const targetLane = laneId || execution.targetLaneId;
       // Trigger values are available only at dispatch.
@@ -1191,8 +1191,8 @@ async function normalizeDraft(args: {
       } else if (action.type === "ade-action" && action.adeAction) {
         const { domain, action: name, args: payload } = action.adeAction;
         const chat = automationChatAction(domain, name, payload, args.automationSource);
-        if (chat && !chat.cloud) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId);
-      } else if (action.type === "handoff" && action.targetModelId && (action.handoffMode !== "fork" || action.promptTemplate)) {
+        if (chat && !chat.cloud && !chat.fork) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId, chat.cliProvider);
+      } else if (action.type === "handoff" && action.targetModelId && action.handoffMode !== "fork") {
         await checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
       }
     }

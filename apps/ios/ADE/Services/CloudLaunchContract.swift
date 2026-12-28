@@ -58,6 +58,7 @@ struct CloudLaunchMessage: Decodable, Equatable, Identifiable {
 
 /// What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
 struct CloudLaunchSignIn: Decodable, Equatable {
+  let providerInstanceId: String?
   let provider: String
   let label: String
   /// `device`, `url_paste`, `api_key` or `desktop`.
@@ -81,7 +82,7 @@ struct CloudLaunchSignIn: Decodable, Equatable {
 
   // Charge and explanatory copy can change during the same sign-in.
   var attemptIdentity: [String?] {
-    [provider, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
+    [provider, providerInstanceId, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
   }
 
   struct FreeModel: Decodable, Equatable {
@@ -103,11 +104,12 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case provider, label, kind, jobId, url, userCode, needsPastedCode, signInId, reason, expiresAt, freeModel, ownComputer, charge
+    case providerInstanceId, provider, label, kind, jobId, url, userCode, needsPastedCode, signInId, reason, expiresAt, freeModel, ownComputer, charge
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    providerInstanceId = c.lenient(String.self, forKey: .providerInstanceId).flatMap { nonEmptyTrimmed($0) }
     provider = c.lenient(String.self, forKey: .provider) ?? ""
     label = c.lenient(String.self, forKey: .label) ?? ""
     kind = c.lenient(String.self, forKey: .kind) ?? "device"

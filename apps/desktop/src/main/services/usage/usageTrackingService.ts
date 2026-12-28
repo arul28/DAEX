@@ -81,7 +81,9 @@ import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
 } from "./providerAccountIdentity";
+import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLoginIsolation";
 import {
+  baseClaudeLoginHome,
   claudeConfigHome,
   codexConfigHome,
   factoryConfigHome,
@@ -591,7 +593,11 @@ function scopedConfigHome(
   provider: QuotaInstanceProvider,
   instance: QuotaInstance,
 ): string | undefined {
-  return isBaseProviderInstance({ id: instance.id, provider }) ? undefined : instance.configHome;
+  if (!isBaseProviderInstance({ id: instance.id, provider })) return instance.configHome;
+  // The ordinary base probe inherits the host's environment. Only isolation
+  // needs an override to keep the SDK and CLI out of the host's login.
+  return provider === "claude" && shouldIsolateEmbeddedProviderLogins(process.env.ADE_RUNTIME_PROFILE)
+    ? baseClaudeLoginHome(process.env) : undefined;
 }
 
 /**

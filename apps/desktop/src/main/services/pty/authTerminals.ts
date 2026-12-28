@@ -24,6 +24,7 @@ export function denyAuthTerminal(target: unknown): void {
 type PrivateTerminal = {
   pty: LoginPty;
   startedAt: number;
+  lastInputSeq: number;
   output: string;
   offset: number;
   exitCode: number | null;
@@ -70,7 +71,7 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
     let observedSignedOut = false;
     let verifying: ReturnType<PrivateTerminal["verify"]> | undefined;
     const entry: PrivateTerminal = {
-      pty, startedAt: Date.now(), output: "", offset: 0, exitCode: null,
+      pty, startedAt: Date.now(), lastInputSeq: -1, output: "", offset: 0, exitCode: null,
       expiry: setTimeout(() => dispose(ptyId), 15 * 60_000),
       verify() {
         return verifying ??= verify().finally(() => { verifying = undefined; });
@@ -117,7 +118,16 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
         const size = clamp(request.cols, request.rows);
         entry.pty.resize(size.cols, size.rows);
       }
-      if (typeof request.data === "string" && request.data) entry.pty.write(request.data);
+      if (typeof request.data === "string" && request.data) {
+        const seq = request.inputSeq;
+        if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) {
+          throw codedError("Invalid terminal input sequence.", "invalid_argument");
+        }
+        if (seq === undefined || seq > entry.lastInputSeq) {
+          entry.pty.write(request.data);
+          if (seq !== undefined) entry.lastInputSeq = seq;
+        }
+      }
     }
     const status = request.verify === true ? await entry.verify() : undefined;
     const start = Math.max(0, (request.offset ?? entry.offset) - entry.offset + entry.output.length);

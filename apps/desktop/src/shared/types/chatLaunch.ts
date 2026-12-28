@@ -245,6 +245,7 @@ export type ChatLaunchCloudState = {
    * Absent otherwise.
    */
   signIn?: {
+    providerInstanceId?: string;
     /** Absent from older hosts. Only known non-code steps can show their instructions in Streamer mode. */
     kind?: CloudRemoteSignInKind;
     label: string;

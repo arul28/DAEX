@@ -351,7 +351,11 @@ struct CloudSignInStepDetail: View {
     .sheet(isPresented: $showTerminal) {
       let token = attempt
       if let terminalHost {
-        ClaudeTerminalSignInSheet(host: terminalHost, machineName: Brand.cloudName) { _ in
+        ClaudeTerminalSignInSheet(host: terminalHost, machineName: Brand.cloudName,
+                                  instanceId: signIn.providerInstanceId, onKeySaved: {
+          guard token == attempt else { return }
+          Task { await onDone() }
+        }) { _ in
           guard token == attempt else { return }
           verified = true
           Task { await onDone() }

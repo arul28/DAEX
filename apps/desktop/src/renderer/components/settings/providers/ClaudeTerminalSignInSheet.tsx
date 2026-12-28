@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowSquareOut, ClipboardText, Copy } from "@phosphor-icons/react";
 import type { Terminal } from "@xterm/xterm";
-import { stripAnsiSequences } from "../../../../shared/ansiStrip";
+import { claudeLoginUrl } from "./signInTransport";
 import type { AuthTerminalRequest, OpenProjectBinding } from "../../../../shared/types";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { plainErrorText } from "../../../lib/plainError";
@@ -13,34 +13,6 @@ import { useSignInApiKey } from "./keys/SignInApiKey";
 import "./signInSheet.css";
 
 const TerminalView = React.lazy(() => import("../../terminals/TerminalView").then(m => ({ default: m.AuthTerminalView })));
-
-// Work on the accumulated stream, never on individual packets. Claude prints
-// a blank line or its next prompt after the link. Do not publish a partial URL.
-export function claudeLoginUrl(output: string): string | null {
-  const text = stripAnsiSequences(output).replace(/\r\n?/g, "\n");
-  const lines = text.split("\n");
-  for (let i = lines.length - 2; i >= 0; i--) {
-    const start = lines[i]!.match(/https:\/\/[^\s<>"']*/i)?.[0];
-    if (!start) continue;
-    let link = start;
-    let next = i + 1;
-    while (next < lines.length && /^[\w%&+./=?#~:-]+$/.test(lines[next]!.trim())) {
-      link += lines[next++]!.trim();
-    }
-    if (next >= lines.length || /%(?:[\da-f]?)$/i.test(link)) continue;
-    try {
-      const url = new URL(link);
-      // A single newline may be the first half of a wrapped OAuth link.
-      if (next === lines.length - 1 && !lines[next]!.trim()) {
-        const query = url.searchParams;
-        if (!query.get("client_id") || !(query.get("code_challenge") || query.get("state"))) continue;
-      }
-      if (!url.username && !url.password && !url.port && /(^|\.)(claude\.ai|anthropic\.com)$/i.test(url.hostname)
-        && url.search && /auth|login/i.test(url.pathname)) return link;
-    } catch { /* Another output chunk may finish the link. */ }
-  }
-  return null;
-}
 
 type Props = {
   pin: OpenProjectBinding | null;

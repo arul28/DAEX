@@ -2641,6 +2641,9 @@ export function parseSignIn(value: unknown): CloudLaunchSignIn | null | undefine
     provider: row.provider,
     label: row.label,
     kind,
+    ...(row.provider === "claude" && typeof record.providerInstanceId === "string"
+      && /^[A-Za-z0-9_-]{1,128}$/.test(record.providerInstanceId) && record.providerInstanceId !== "claude"
+      ? { providerInstanceId: record.providerInstanceId } : {}),
     jobId: kind === "terminal" ? null : jobId,
     url: kind === "terminal" ? null : url,
     userCode: kind === "terminal" ? null : shortString(record.userCode, 64),

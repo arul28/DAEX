@@ -805,7 +805,6 @@ function beginLaunchSignIn(
   // Claude SDK routes use the host's key checks. Only a CLI can prompt for a subscription.
   const target = request.chat?.provider === "claude" && request.continueChat?.kind !== "cli"
     ? null : request.chat ?? request.cli;
-  const deadline = Math.min(existing?.expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
   const controller = new AbortController();
   let progress = startStages;
   let storedKey: string | undefined;
@@ -836,7 +835,8 @@ function beginLaunchSignIn(
     }
     return send(update, reporter);
   };
-  const check = async (current: AbortController): Promise<void> => {
+  const check = async (current: AbortController, expiresAt?: number | null): Promise<void> => {
+    const deadline = Math.min(expiresAt ?? Infinity, Date.now() + cloudSignInWaitMsFor(request));
     const signal = AbortSignal.any([controller.signal, current.signal]);
     if (!target || !deps.providerReady) return;
     const signInReport: ReportStages = (update) => {
@@ -891,9 +891,9 @@ function beginLaunchSignIn(
   };
   // Capture a rejection even if the clone is still running. A retry after a
   // setup failure starts a fresh check instead of using an aborted one.
-  const start = () => check(attempt)
+  const start = (expiresAt?: number | null) => check(attempt, expiresAt)
     .then(() => null, (error: unknown) => new Error(errorText(error)));
-  let signIn = start();
+  let signIn = start(existing?.expiresAt);
   return {
     controller, setupReport, get storedKey() { return storedKey; }, settled: () => reports,
     ready: async (signal: AbortSignal) => {

@@ -138,7 +138,7 @@ import { BRAND } from "../../../shared/brand";
 import { cloudSizeFieldsOf } from "../../../shared/cloudTiers";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
-import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME_PATTERN, isAtOwnPlace, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 
 const execFileAsync = promisify(execFile);
 
@@ -994,7 +994,8 @@ export function scopeAutomationAdeActionArgs(
   runId?: string,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
-  if (domain === "pty" && (action === "create" || action === "sendToSession")) {
+  if ((domain === "pty" && (action === "create" || action === "sendToSession" || action === "write"))
+    || (domain === "terminal" && action === "write") || (domain === "chat" && action === "typeIntoCli")) {
     const input = candidates[0];
     if (isRecord(input)) {
       const origin = { automationId: ruleId, automationRunId: runId, surface: "automation" };
@@ -4185,10 +4186,10 @@ export function createAutomationService({
       const chat = automationChatAction(domain, actionName, resolvedArgs, automationSource);
       if (chat) {
         // A Cloud launch uses the executing computer's key store and turn gate.
-        if (!chat.cloud) {
-          const route = resolveAutomationModelRoute(chat.config);
+        if (!chat.cloud && !chat.fork) {
+          const route = resolveAutomationModelRoute(chat.config, chat.cliProvider);
           const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
-          await checkAutomationRoute(descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider, route, chat.laneId || null, chat.instanceId);
+          await checkAutomationRoute(chat.cliProvider || (descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider), route, chat.laneId || null, chat.instanceId);
         }
       }
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
@@ -4440,7 +4441,7 @@ export function createAutomationService({
         targetLaneId = trimToNull(trigger.laneId);
       }
       try {
-        if ((mode === "brief" || handoffNote) && (usesClaudeCode(targetModelId) || usesCodex(targetModelId))) {
+        if (mode === "brief" && (usesClaudeCode(targetModelId) || usesCodex(targetModelId))) {
           const laneId = targetLaneId || automationSource(sourceSessionId)?.laneId
             || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
           const refusal = await unattendedSubscriptionModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
@@ -4494,7 +4495,13 @@ export function createAutomationService({
           trigger.laneName = triggerLaneBeforeCreate.laneName;
           trigger.branch = triggerLaneBeforeCreate.branch;
           try {
-            await laneService.delete({ laneId: createdLaneId });
+            const checkout = laneService.getLaneWorktreePath(createdLaneId);
+            // Missing checkouts only need their lane record removed. A redirected
+            // checkout (including a dangling symlink) must never be followed.
+            if (fs.lstatSync(checkout, { throwIfNoEntry: false }) && !isAtOwnPlace(projectRoot, checkout)) {
+              throw new Error("The handoff checkout is no longer at its original location.");
+            }
+            await laneService.delete({ laneId: createdLaneId }, { automatic: true });
           } catch (cleanupError) {
             // A failed cleanup must not replace the real failure below: the
             // handoff error is what the user needs to see. Record the orphan
