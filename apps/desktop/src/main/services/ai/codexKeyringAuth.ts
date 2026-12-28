@@ -42,23 +42,35 @@ public static class AdeCred {
 [Console]::Out.Write([int][AdeCred]::Exists($env:ADE_CODEX_CRED_TARGET))
 `;
 
+export type CodexCredentialsStore = "keyring" | "auto" | "file";
+
+/**
+ * Read `cli_auth_credentials_store` from `<codexHome>/config.toml`.
+ * Returns `null` when absent, unreadable, or unrecognized.
+ */
+export function codexCredentialsStore(codexHome: string): CodexCredentialsStore | null {
+  try {
+    const config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
+    try {
+      const store = parseProviderConfigToml(config).cli_auth_credentials_store;
+      return store === "keyring" || store === "auto" || store === "file" ? store : null;
+    } catch {
+      // The lightweight parser may not recognize unrelated Codex settings.
+      const match = /^\s*["']?cli_auth_credentials_store["']?\s*=\s*["'](keyring|auto|file)["']/m.exec(config);
+      return (match?.[1] as CodexCredentialsStore | undefined) ?? null;
+    }
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Whether Codex checks the OS keyring first for this CODEX_HOME rather
  * than `auth.json` (`cli_auth_credentials_store = "keyring"` or `"auto"`).
  */
 export function codexLoginInKeyring(codexHome: string): boolean {
-  try {
-    const config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
-    try {
-      const store = parseProviderConfigToml(config).cli_auth_credentials_store;
-      return store === "auto" || store === "keyring";
-    } catch {
-      // The lightweight parser may not recognize unrelated Codex settings.
-      return /^\s*["']?cli_auth_credentials_store["']?\s*=\s*["'](keyring|auto)["']/m.test(config);
-    }
-  } catch {
-    return false;
-  }
+  const store = codexCredentialsStore(codexHome);
+  return store === "auto" || store === "keyring";
 }
 
 /** Check for a saved item without starting Codex. Cache only the verdict, briefly for sign-in polling. */

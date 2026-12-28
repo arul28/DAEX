@@ -151,6 +151,8 @@ final class ProviderAccountSignInController: ObservableObject {
 struct ProviderAccountSignInSheet: View {
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var controller: ProviderAccountSignInController
+  let expectedEmail: String?
+  let onKeySaved: (() -> Void)?
   let onDone: (String?) -> Void
   private let authHost: ProviderAccountsHost?
   @Environment(\.dismiss) private var dismiss
@@ -163,16 +165,26 @@ struct ProviderAccountSignInSheet: View {
   @State private var addingKey = false
   @FocusState private var codeFocused: Bool
 
-  init(account: ProviderAccount, host: ProviderAccountsHost?, onDone: @escaping (String?) -> Void) {
+  init(
+    account: ProviderAccount,
+    host: ProviderAccountsHost?,
+    expectedEmail: String? = nil,
+    onKeySaved: (() -> Void)? = nil,
+    onDone: @escaping (String?) -> Void
+  ) {
     _controller = StateObject(wrappedValue: ProviderAccountSignInController(account: account, host: host))
     authHost = host
+    self.expectedEmail = expectedEmail
+    self.onKeySaved = onKeySaved
     self.onDone = onDone
   }
 
   #if DEBUG
-  init(controller: ProviderAccountSignInController) {
+  init(controller: ProviderAccountSignInController, expectedEmail: String? = nil) {
     _controller = StateObject(wrappedValue: controller)
     authHost = nil
+    self.expectedEmail = expectedEmail
+    self.onKeySaved = nil
     self.onDone = { _ in }
   }
   #endif
@@ -182,12 +194,31 @@ struct ProviderAccountSignInSheet: View {
   private var machineName: String? {
     (authHost as? MachineConnection)?.hostName ?? (authHost as? SyncService)?.hostName
   }
+  private var resolvedExpectedEmail: String? {
+    nonEmptyTrimmed(expectedEmail) ?? nonEmptyTrimmed(account.account?.email)
+  }
+  private var signedInEmail: String? {
+    nonEmptyTrimmed(login?.email)
+  }
+  private var hasAccountMismatch: Bool {
+    guard login?.state == "succeeded",
+          let expected = resolvedExpectedEmail,
+          let actual = signedInEmail else { return false }
+    return expected.caseInsensitiveCompare(actual) != .orderedSame
+  }
 
   @ViewBuilder var body: some View {
     if account.provider == "claude" || account.provider == "codex" {
       if let authHost {
-        ClaudeTerminalSignInSheet(provider: account.provider, host: authHost, machineName: machineName ?? "This computer", instanceId: account.id,
-                                  expectedEmail: account.account?.email, onSignedIn: onDone)
+        ClaudeTerminalSignInSheet(
+          provider: account.provider,
+          host: authHost,
+          machineName: machineName ?? "This computer",
+          instanceId: account.id,
+          expectedEmail: resolvedExpectedEmail,
+          onKeySaved: onKeySaved,
+          onSignedIn: onDone
+        )
       } else {
         Text("Connect to this computer to sign in.")
       }
@@ -205,7 +236,10 @@ struct ProviderAccountSignInSheet: View {
             Button("Use API key instead") { addingKey = true }
               .font(.footnote).foregroundStyle(.secondary)
               .sheet(isPresented: $addingKey) {
-                ProviderSignInKeySheet(provider: account.provider, host: authHost, onSaved: { dismiss() })
+                ProviderSignInKeySheet(provider: account.provider, host: authHost, onSaved: {
+                  onKeySaved?()
+                  dismiss()
+                })
               }
           }
           stepList
@@ -239,16 +273,17 @@ struct ProviderAccountSignInSheet: View {
         if awaiting { codeFocused = true }
       }
       .onChange(of: login?.state) { _, state in
-        if state == "succeeded" { ADEHaptics.success() }
+        if state == "succeeded" && !hasAccountMismatch { ADEHaptics.success() }
       }
       .animation(.snappy, value: login)
     }
     // Every way out (Cancel, a swipe down, Done) ends a sign-in still running
     // on the host, so its login CLI does not linger until the timeout, and a
-    // sign-in that succeeded is reported however the sheet closed.
+    // sign-in that succeeded is reported however the sheet closed (never while
+    // an unconfirmed wrong-account mismatch is awaiting user confirmation).
     .onDisappear {
       controller.cancel()
-      if login?.state == "succeeded" { reportDone() }
+      if login?.state == "succeeded" && !hasAccountMismatch { reportDone() }
     }
   }
 
@@ -276,8 +311,8 @@ struct ProviderAccountSignInSheet: View {
           .font(.caption.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)
       }
-      Text(addingAccount || account.email != nil
-        ? providerSignInAccountNote(provider: account.provider, expected: streamerMode ? nil : account.email)
+      Text(addingAccount || resolvedExpectedEmail != nil
+        ? providerSignInAccountNote(provider: account.provider, expected: streamerMode ? nil : resolvedExpectedEmail)
         : controller.provider.signInSubtitle)
         .font(.caption)
         .foregroundStyle(ADEColor.textSecondary)
@@ -340,7 +375,11 @@ struct ProviderAccountSignInSheet: View {
   @ViewBuilder
   private var content: some View {
     if login?.state == "succeeded" {
-      successCard
+      if hasAccountMismatch {
+        mismatchCard
+      } else {
+        successCard
+      }
     } else if login?.state == "verifying" {
       progressCard("Checking the new login on your computer…")
     } else if let login, login.isLive {
@@ -479,6 +518,41 @@ struct ProviderAccountSignInSheet: View {
       .disabled(!hasCode || controller.submitting)
       .padding(.top, 4)
     }
+  }
+
+  private var mismatchCard: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(
+        streamerMode
+          ? "You signed in to a different account."
+          : "Signed in as \(signedInEmail ?? "another account") instead of \(resolvedExpectedEmail ?? "the expected account")."
+      )
+      .font(.system(size: 15, weight: .semibold))
+      .foregroundStyle(ADEColor.danger)
+      .fixedSize(horizontal: false, vertical: true)
+      if !streamerMode, let actual = signedInEmail {
+        Text("\(controller.provider.title) on \(machineName ?? "this computer") now uses \(actual).")
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      HStack(spacing: 10) {
+        Button("Try again") {
+          openedPage = false
+          code = ""
+          copied = false
+          Task { await controller.start() }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        Button("Keep") {
+          reportDone()
+          dismiss()
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .adeKitCard()
   }
 
   private var successCard: some View {

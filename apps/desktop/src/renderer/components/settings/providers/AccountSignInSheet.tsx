@@ -308,19 +308,20 @@ function AccountSignInSheet({
   // An account is called by its email. One that has never signed in has none
   // yet: the machine's own login is just "the provider" to the person signing
   // in (first run, the provider card), any other is "this account".
+  const explicitExpected = expectedEmail?.trim() || null;
   const existingName = existingInstance
     ? existingInstance.account?.email?.trim() || (existingInstance.isDefault ? providerLabel : null)
     : null;
-  const accountName = existingName ?? expectedEmail ?? "this account";
-  // The account ADE knew before: the one being signed in again, or the one a
-  // new account is meant for.
-  const expectedAccount = existingInstance?.account?.email?.trim() || expectedEmail?.trim() || null;
+  const accountName = explicitExpected ?? existingName ?? "this account";
+  // The account ADE knew before: an explicit target (e.g. restoring a replaced
+  // login into a copy slot), else the existing account being signed in again.
+  const expectedAccount = explicitExpected ?? existingInstance?.account?.email?.trim() ?? null;
   const signedInEmail = signedInAs?.trim() || null;
   const wrongAccount = phase === "success" && signInAccountMismatch(expectedAccount, signedInEmail);
   // The header already names the target computer on a remote sign-in.
   const title = phase === "form"
     ? isThisMachine ? "Add a new account to this computer" : "Add a new account"
-    : resuming ? `Sign in to ${existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
+    : resuming ? `Sign in to ${explicitExpected ?? existingName ?? providerLabel}` : `Add a ${providerLabel} account`;
   const host = linkHost(login?.url ?? null);
 
   const stage: SignInStage = phase === "form"
@@ -453,7 +454,7 @@ export function useAccountSignInSheet({
   const element = target ? queue.frame(
     <AccountSignInSheet
       // A new target is a new sheet, never the old one's state.
-      key={`${target.machine?.pin?.key ?? ""}:${target.existing?.id ?? `new:${target.email ?? ""}`}`}
+      key={`${target.machine?.pin?.key ?? ""}:${target.existing?.id ?? `new:${target.email ?? ""}`}:${target.email ?? ""}`}
       provider={provider}
       providerLabel={providerLabel}
       existingInstance={target.existing}

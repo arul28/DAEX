@@ -401,7 +401,7 @@ export function ProviderAccountsView({
       const slot = instances.find((candidate) => (
         candidate.sameLoginAs === instance.id && !isBaseProviderInstance(candidate)
       ));
-      if (slot) openSheet({ existing: slot });
+      if (slot) openSheet({ existing: slot, email });
       else openSheet({ existing: null, email });
     },
     [instances, openSheet],

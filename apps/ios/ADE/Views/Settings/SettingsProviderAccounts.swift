@@ -423,17 +423,27 @@ struct ProviderAccountsScreen: View {
       await store.load(refresh: true)
       await machine.loadQuota(refresh: true)
     }
-    .task(id: ObjectIdentifier(store)) {
+    .task(id: "\(provider.rawValue):\(ObjectIdentifier(store))") {
       if !store.loaded && !store.loading { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
     .adeToast($toast)
     .sheet(item: $signIn) { route in
-      ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in
-        signIn = nil
-        toast = ADEToastMessage(text: streamerMode ? "Signed in" : email.map { "Signed in as \($0)" } ?? "Signed in")
-        Task { await store.refreshAfterSignIn(id: route.account.id) }
-      }
+      ProviderAccountSignInSheet(
+        account: route.account,
+        host: machine.host,
+        expectedEmail: route.expectedEmail,
+        onKeySaved: {
+          signIn = nil
+          toast = ADEToastMessage(text: "API key saved")
+          Task { await store.load(refresh: true) }
+        },
+        onDone: { email in
+          signIn = nil
+          toast = ADEToastMessage(text: streamerMode ? "Signed in" : email.map { "Signed in as \($0)" } ?? "Signed in")
+          Task { await store.refreshAfterSignIn(id: route.account.id) }
+        }
+      )
       .presentationDetents([.large])
     }
     .alert(
@@ -579,13 +589,13 @@ struct ProviderAccountsScreen: View {
     }
   }
 
-  private func addAccount() {
+  private func addAccount(expectedEmail: String? = nil) {
     guard !adding else { return }
     adding = true
     Task {
       let created = await store.create()
       adding = false
-      if let created { signIn = ProviderAccountSignInRoute(account: created) }
+      if let created { signIn = ProviderAccountSignInRoute(account: created, expectedEmail: expectedEmail) }
     }
   }
 
@@ -611,10 +621,11 @@ struct ProviderAccountsScreen: View {
   /// account is the natural slot: signing it in to the replaced email makes
   /// two accounts again. Without one, a new account is added for it.
   private func restoreReplaced(_ account: ProviderAccount) {
+    let replacedEmail = account.replacedAccount?.email
     if let slot = store.accounts.first(where: { $0.sameLoginAs == account.id && !$0.isMachineLogin }) {
-      signIn = ProviderAccountSignInRoute(account: slot)
+      signIn = ProviderAccountSignInRoute(account: slot, expectedEmail: replacedEmail)
     } else {
-      addAccount()
+      addAccount(expectedEmail: replacedEmail)
     }
   }
 
@@ -631,6 +642,7 @@ struct ProviderAccountsScreen: View {
 
 struct ProviderAccountSignInRoute: Identifiable {
   let account: ProviderAccount
+  var expectedEmail: String? = nil
   var id: String { account.id }
 }
 

@@ -124,6 +124,10 @@ export function codexAuthModeFromAccountRead(response: unknown): { authMode: str
       return { authMode: "chatgpt", planType };
     case "amazonBedrock":
       return { authMode: "amazonBedrock", planType: null };
+    case "bedrockApiKey":
+      return { authMode: "bedrockApiKey", planType: null };
+    case "bedrockAccessKeys":
+      return { authMode: "bedrockAccessKeys", planType: null };
     case "gcp":
       return { authMode: "gcp", planType: null };
     default:

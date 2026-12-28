@@ -244,10 +244,21 @@ export function createProviderReady(
         return "missing";
       } else if (await savedSignInPresent(provider, loginEnv)) {
         return "ready";
+      } else if (provider === "codex") {
+        const { codexCustomProviderRouteConfigured } = await import("../../../../desktop/src/main/services/ai/codexCustomProviderRoute");
+        const routeEnv: NodeJS.ProcessEnv = { ...loginEnv };
+        if (instanceId && instanceId !== "codex") {
+          delete routeEnv.OPENAI_API_KEY;
+          delete routeEnv.CODEX_API_KEY;
+        }
+        if (await codexCustomProviderRouteConfigured(routeEnv)) return "ready";
       }
     }
     if (await tryStoredKey()) return "ready";
-    if (spec && (!instanceId || instanceId === provider) && env[spec.env]?.trim()) return "ready";
+    if (spec && (!instanceId || instanceId === provider)
+      && (env[spec.env]?.trim() || (provider === "codex" && env.CODEX_API_KEY?.trim()))) {
+      return "ready";
+    }
     if (provider === "claude" || provider === "codex") return "missing";
     // An agent CLI not downloaded yet: its sign-in on disk (a shared one, a saved key) still reads.
     // Signed in, a guess is `unknown` (the chat goes on); nothing at all is `missing` (the step shows).

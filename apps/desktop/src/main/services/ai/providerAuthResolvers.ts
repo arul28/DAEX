@@ -155,7 +155,7 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
     } catch {
       // Fall through to the next rung.
     }
-    if (envKeyPresent(context.env, "OPENAI_API_KEY")) {
+    if (envKeyPresent(context.env, "OPENAI_API_KEY", "CODEX_API_KEY")) {
       return { authenticated: true, authMethod: "api-key" };
     }
     const cached = isolated ? null : cachedCliVerdict("codex");

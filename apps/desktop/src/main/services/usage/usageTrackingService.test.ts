@@ -460,6 +460,22 @@ describe("pollCodexViaCliRpc", () => {
     }
   });
 
+  it("treats Bedrock API-key and access-key accounts as valid no-plan routes", async () => {
+    setPlatform("linux");
+    mockState.resolveCodexExecutable.mockReturnValue({
+      path: "/ade-test/tools/codex",
+      source: "tools-cache",
+    });
+    for (const type of ["bedrockApiKey", "bedrockAccessKeys"] as const) {
+      const fake = createFakeCodexChild({
+        stdout: `${JSON.stringify({ jsonrpc: "2.0", id: 2, result: { account: { type } } })}\n`,
+      });
+      mockState.spawn.mockReturnValueOnce(fake.child);
+      const result = await pollCodexViaCliRpc(createLogger() as any);
+      expect(result).toEqual({ source: "cli", login: "ok", noPlan: true, windows: [], errors: [] });
+    }
+  });
+
   it("kills a hung app-server at the deadline", async () => {
     vi.useFakeTimers();
     try {

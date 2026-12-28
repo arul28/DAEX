@@ -17,7 +17,8 @@ vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) 
 import * as codexRpc from "../usage/codexAppServerRpc";
 import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import { codexKeyringAccount, probeCodexKeyringLogin } from "./codexKeyringAuth";
-import { buildProviderConnections, savedSignInPresent } from "./providerConnectionStatus";
+import { buildProviderConnections, probeSavedCodexLogin, savedSignInPresent } from "./providerConnectionStatus";
+import { claudeKeychainProbeHome } from "../shared/providerConfigHomes";
 import { reportProviderRuntimeAuthFailure, reportProviderRuntimeReady, resetProviderRuntimeHealth } from "./providerRuntimeHealth";
 import { computerStatus, signInStatusView } from "../../../renderer/components/settings/providers/providerSignInView";
 import {
@@ -94,6 +95,37 @@ describe("claudeKeychainServiceName", () => {
       expect(claudeKeychainServiceName("/tmp/ade-claude-account"))
         .toBe("Claude Code-credentials-9a35bdb5");
     }
+  });
+
+  it("resolves base Claude account to the unscoped Keychain service and secondary/preset homes to scoped services", () => {
+    const baseHome = path.join(os.tmpdir(), "default-claude-home");
+    const secondaryHome = path.join(os.tmpdir(), "secondary-claude-home");
+    const presetHome = path.join(os.tmpdir(), "preset-claude-home");
+
+    expect(claudeKeychainProbeHome({
+      instance: { id: "claude", configHome: baseHome },
+      env: {},
+    })).toBeUndefined();
+    expect(claudeKeychainServiceName(claudeKeychainProbeHome({
+      instance: { id: "claude", configHome: baseHome },
+      env: {},
+    }))).toBe("Claude Code-credentials");
+
+    expect(claudeKeychainProbeHome({
+      instance: { id: "claude", configHome: baseHome },
+      env: { CLAUDE_CONFIG_DIR: presetHome },
+    })).toBe(path.resolve(presetHome));
+
+    expect(claudeKeychainProbeHome({
+      instance: { id: "claude-2", configHome: secondaryHome },
+      env: {},
+    })).toBe(secondaryHome);
+
+    expect(claudeKeychainProbeHome({
+      presetConfigDir: presetHome,
+      instance: { id: "claude", configHome: baseHome },
+      env: {},
+    })).toBe(presetHome);
   });
 });
 
@@ -226,6 +258,69 @@ describe("per-account credential reads", () => {
     await expect(readCodexCredentials()).resolves.toEqual(
       expect.objectContaining({ accessToken: "env-token" }),
     );
+  });
+
+  it("ignores stale auth.json in strict Codex keyring mode and honors custom config.toml routes and CODEX_API_KEY", async () => {
+    setPlatform("darwin");
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-strict-keyring-"));
+    try {
+      vi.stubEnv("CODEX_HOME", codexHome);
+      vi.stubEnv("OPENAI_API_KEY", "");
+      vi.stubEnv("CODEX_API_KEY", "");
+      fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ tokens: { access_token: "stale-token" } }));
+      fs.writeFileSync(path.join(codexHome, "config.toml"), 'cli_auth_credentials_store = "keyring"\n');
+
+      let codexExitCode = 44;
+      mockState.spawn.mockImplementation((_cmd: unknown, args: unknown) => {
+        const list = Array.isArray(args) ? args : [];
+        return fakeSecurityChild("", list.includes("Codex Auth") ? codexExitCode : 44);
+      });
+
+      // Strict keyring absent must NOT fall back to stale auth.json.
+      codexExitCode = 44;
+      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("absent");
+      await expect(savedSignInPresent("codex", { CODEX_HOME: codexHome })).resolves.toBe(false);
+      await expect(readCliLaunchSignIn("codex", { CODEX_HOME: codexHome })).resolves.toBe("signed-out");
+      const absentConn = await buildProviderConnections([]);
+      expect(absentConn.codex.authAvailable).toBe(false);
+      expect(absentConn.codex.signInState).toBe("signed-out");
+
+      // Strict keyring unreadable must report unknown, not signed-in from stale auth.json.
+      codexExitCode = 2;
+      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("unreadable");
+      const unreadableConn = await buildProviderConnections([]);
+      expect(unreadableConn.codex.authAvailable).toBe(false);
+      expect(unreadableConn.codex.signInState).toBe("unknown");
+
+      // Auto mode still falls back to auth.json when keyring has no item.
+      fs.writeFileSync(path.join(codexHome, "config.toml"), 'cli_auth_credentials_store = "auto"\n');
+      codexExitCode = 44;
+      await expect(probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true })).resolves.toBe("present");
+
+      // Custom/local config.toml provider routes satisfy CLI sign-in gate and provider connections without OpenAI auth.
+      fs.unlinkSync(path.join(codexHome, "auth.json"));
+      fs.writeFileSync(path.join(codexHome, "config.toml"), 'model_provider = "ollama"\n');
+      await expect(readCliLaunchSignIn("codex", { CODEX_HOME: codexHome })).resolves.toBe("signed-in");
+      const ollamaConn = await buildProviderConnections([]);
+      expect(ollamaConn.codex.authAvailable).toBe(true);
+      expect(ollamaConn.codex.signInState).toBe("signed-in");
+
+      fs.writeFileSync(
+        path.join(codexHome, "config.toml"),
+        'model_provider = "work"\n[model_providers.work]\nbase_url = "https://gateway.example.org/v1"\n',
+      );
+      await expect(readCliLaunchSignIn("codex", { CODEX_HOME: codexHome })).resolves.toBe("signed-in");
+
+      // CODEX_API_KEY satisfies provider connection status identically to OPENAI_API_KEY.
+      fs.unlinkSync(path.join(codexHome, "config.toml"));
+      vi.stubEnv("CODEX_API_KEY", "sk-codex-env");
+      const envKeyConn = await buildProviderConnections([]);
+      expect(envKeyConn.codex.authAvailable).toBe(true);
+      expect(envKeyConn.codex.signInState).toBe("signed-in");
+    } finally {
+      setPlatform(originalPlatform);
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    }
   });
 });
 
