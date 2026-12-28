@@ -17,6 +17,7 @@ import {
   tmpRoot,
   waitForFakeTimers,
   writePersistedChatState,
+  writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
 import { gzipSync } from "node:zlib";
 import * as transcript from "./chatTranscriptFileRead";
@@ -395,6 +396,132 @@ describe("a restart that cuts off a managed subagent", () => {
     expect(heard.at(-1)).toEqual(["0:stopped"]);
   });
 
+  // Exercise the real chunk reader. Intervene after the read, before the
+  // service decides whether these rows still belong to the selected chat.
+  async function observeHydration(
+    sessionId: string,
+    afterRead?: (attempt: number, signal?: AbortSignal) => void | Promise<void>,
+  ) {
+    const real = await vi.importActual<typeof transcript>("./chatTranscriptFileRead");
+    const sync = vi.spyOn(transcript, "readTranscriptFileSync");
+    let reads = 0;
+    const read = vi.spyOn(transcript, "readTranscriptFile").mockImplementation(async (file, id, options) => {
+      const result = await real.readTranscriptFile(file, id, options);
+      if (id === sessionId && !options?.lineMayMatch && options?.newestBytes == null) {
+        reads += 1;
+        await afterRead?.(reads, options?.signal);
+      }
+      return result;
+    });
+    ends.push(() => { read.mockRestore(); sync.mockRestore(); });
+    return {
+      reads: () => reads,
+      blockingReads: () => sync.mock.calls.filter(([, id]) => id === sessionId).length,
+    };
+  }
+
+  describe("opening a cold chat before the startup pass", () => {
+    it("repairs a detached turn exactly once for concurrent history readers", async () => {
+      const run = await cutOff();
+      await run.stop(run.before);
+      const id = run.childId;
+      const { service, events } = await run.start(false);
+      const observed = await observeHydration(id);
+      const snapshots = await Promise.all([service.getChatEventHistory(id), service.getChatEventHistory(id)]);
+      const closed = events.filter(({ sessionId, event }) => sessionId === id && event.type === "done");
+      expect(closed).toHaveLength(1);
+      for (const snapshot of snapshots) {
+        expect(snapshot.events.filter(({ event }) => event.type === "done")).toMatchObject([
+          { sequence: closed[0]!.sequence, event: { status: "interrupted" } },
+        ]);
+      }
+      expect(observed.blockingReads()).toBe(0);
+      expect(observed.reads()).toBe(1);
+    });
+
+    it.each(["append", "plain replaces gzip", "locked"])(
+      "keeps the saved approval and never blocks while opening history (%s)", async (mode) => {
+        const run = await cutOff();
+        await run.stop(run.before);
+        const id = run.childId;
+        const file = dedicatedTranscriptPath(id);
+        const original = fs.readFileSync(file);
+        if (mode === "plain replaces gzip") {
+          fs.writeFileSync(file + ".gz", gzipSync(original));
+          fs.unlinkSync(file);
+        }
+        writePersistedChatState(id, { ...readPersistedChatState(id), awaitingInput: true });
+        const { service, events } = await run.start(false);
+        const observed = await observeHydration(id, (attempt) => {
+          if (mode === "locked") throw Object.assign(new Error("locked"), { code: "EBUSY" });
+          if (attempt !== 1) return;
+          if (mode === "plain replaces gzip") fs.writeFileSync(file, original);
+          appendApproval(file, 1_000_000);
+        });
+        await service.getChatEventHistory(id);
+        await settle();
+        expect(observed.blockingReads()).toBe(0);
+        expect(observed.reads()).toBeGreaterThan(0);
+        expect(readPersistedChatState(id).awaitingInput).toBe(true);
+        expect(run.continueRow()).toBeUndefined();
+        if (mode !== "locked") {
+          expect(events.find((entry) => entry.sessionId === id && entry.event.type === "done")?.sequence).toBeGreaterThan(1_000_000);
+        }
+      },
+    );
+
+    it.each(["abort", "delete", "dispose", "completed", "moving file"])(
+      "does not commit a superseded recovery (%s)", async (mode) => {
+        const run = await cutOff();
+        await run.stop(run.before);
+        const id = run.childId;
+        const { service, events } = await run.start(false);
+        const controller = new AbortController();
+        const observed = await observeHydration(id, () => {
+          if (mode === "moving file") throw new Error("chat_history_changed_during_read");
+          if (mode === "abort") controller.abort();
+          if (mode === "delete") mockState.sessions.delete(id);
+          if (mode === "dispose") service.forceDisposeAll();
+          if (mode === "completed") mockState.sessions.get(id)!.status = "completed";
+        });
+        const opening = service.getChatEventHistory(id, { signal: controller.signal });
+        if (mode === "abort") await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+        else {
+          const snapshot = await opening;
+          if (mode === "delete" || mode === "dispose") expect(snapshot.sessionFound).toBe(false);
+          else expect(snapshot.events.some(({ event }) => event.type === "user_message")).toBe(true);
+        }
+        expect(observed.blockingReads()).toBe(0);
+        expect(observed.reads()).toBe(mode === "moving file" ? 2 : 1);
+        if (mode === "delete") expect(mockState.sessions.has(id)).toBe(false);
+        else expect(mockState.sessions.get(id)?.status).toBe(mode === "completed" ? "completed" : "detached");
+        expect(events.filter((entry) => entry.sessionId === id)).toEqual([]);
+        expect(run.continueRow()).toBeUndefined();
+      },
+    );
+
+    it("retires a rested parent's unresolved quiet card without a blocking read", async () => {
+      const run = await cutOff();
+      await run.stop(run.before);
+      const id = run.parentId;
+      const timestamp = new Date().toISOString();
+      writeTestTranscriptEnvelopes(id, [
+        { sessionId: id, timestamp, sequence: 1, event: {
+          type: "turn_health", sourceSessionId: run.childId, turnId: "old-turn", provider: "claude", state: "stalled",
+          supportedActions: ["wait"], reason: "no_output", message: "Quiet", detectedAt: timestamp,
+          lastProgressAt: timestamp, turnStartedAt: timestamp, recoveryCount: 0, automaticRecoveryAttempted: false,
+        } },
+      ]);
+      const { service } = await run.start(false);
+      const observed = await observeHydration(id);
+      const history = await service.getChatEventHistory(id);
+      expect(history.events.filter(({ event }) => event.type === "turn_recovery")).toMatchObject([
+        { event: { state: "recovered", sourceSessionId: run.childId, turnId: "old-turn" } },
+      ]);
+      expect(observed.blockingReads()).toBe(0);
+    });
+  });
+
   describe("the startup report pass", () => {
     const childTurns = (run: Awaited<ReturnType<typeof cutOff>>, events: AgentChatEventEnvelope[]) => events.filter(({ sessionId, event }) =>
       run.children.includes(sessionId) && event.type === "status" && event.turnStatus === "started").length;
@@ -402,41 +529,36 @@ describe("a restart that cuts off a managed subagent", () => {
 
     // Exercise the real chunk reader, holding its first result while the chat changes.
     async function suspendSweep(run: Awaited<ReturnType<typeof cutOff>>) {
-      const real = await vi.importActual<typeof transcript>("./chatTranscriptFileRead");
       let release!: (error?: Error) => void;
       const gate = new Promise<void>((resolve, reject) => {
         release = (error) => error ? reject(error) : resolve();
       });
       let ready!: (signal: AbortSignal | undefined) => void;
       const started = new Promise<AbortSignal | undefined>((resolve) => { ready = resolve; });
-      const sync = vi.spyOn(transcript, "readTranscriptFileSync");
       let sweepSignal: AbortSignal | undefined;
       let retried!: () => void;
       const retryRead = new Promise<void>((resolve) => { retried = resolve; });
-      const read = vi.spyOn(transcript, "readTranscriptFile").mockImplementation(async (file, id, options) => {
-        const result = await real.readTranscriptFile(file, id, options);
+      const { blockingReads } = await observeHydration(run.childId, async (_attempt, signal) => {
         // Only the same sweep can satisfy the retry or inherit the error.
         // A foreground read must be free to finish while the first result waits.
-        if (id === run.childId && options?.signal) {
+        if (signal) {
           if (!sweepSignal) {
-            sweepSignal = options.signal;
+            sweepSignal = signal;
             ready(sweepSignal);
             await gate;
-          } else if (options.signal === sweepSignal) {
+          } else if (signal === sweepSignal) {
             retried();
             await gate;
           }
         }
-        return result;
       });
-      ends.push(() => { release(); read.mockRestore(); sync.mockRestore(); });
-      const blockingReads = () => sync.mock.calls.filter(([, id]) => id === run.childId).length;
+      ends.push(() => release());
       await settle(3_100);
       expect(blockingReads()).toBe(0);
       return { release, blockingReads, retryRead, signal: await started };
     }
 
-    it.each(["unloaded", "already loaded", "foreground", "disposed", "archived"])(
+    it.each(["unloaded", "already loaded", "foreground", "foreground page", "disposed", "archived"])(
       "recovers the detached turn once unless superseded (%s)", async (mode) => {
         const run = await cutOff();
         run.host.paused = true;
@@ -455,8 +577,10 @@ describe("a restart that cuts off a managed subagent", () => {
         }
         const pending = await suspendSweep(run);
         expect(run.continueRow()).toBeUndefined();
-        if (mode === "foreground") {
-          await service.getChatTranscript({ sessionId: run.childId });
+        const foreground = mode === "foreground" || mode === "foreground page";
+        if (foreground) {
+          if (mode === "foreground page") await service.getChatTranscriptPage({ sessionId: run.childId });
+          else await service.getChatTranscript({ sessionId: run.childId });
           expect(row.status).toBe("running");
         }
         if (mode === "archived") row.archivedAt = new Date().toISOString();
@@ -474,9 +598,9 @@ describe("a restart that cuts off a managed subagent", () => {
           const closed = events.filter(({ sessionId, event }) => sessionId === run.childId && event.type === "done");
           expect(closed).toHaveLength(1);
           expect(closed[0]?.event).not.toMatchObject({ turnId: "private" });
-          if (mode !== "foreground") expect(run.reports(events)).toEqual(["0:stopped"]);
+          if (!foreground) expect(run.reports(events)).toEqual(["0:stopped"]);
         }
-        if (mode !== "foreground") expect(pending.blockingReads()).toBe(0);
+        expect(pending.blockingReads()).toBe(0);
       },
     );
 

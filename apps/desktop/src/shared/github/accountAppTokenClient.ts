@@ -322,7 +322,17 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       ? entry.accessToken
       : null;
 
-  const writeEntry = async (userId: string, next: Omit<AccountAppCacheEntry, "v" | "accountUserId">): Promise<void> => {
+  type CacheWrite = { userId: string; lockTimeout: Error | null };
+  const writeEntry = async (
+    { userId, lockTimeout }: CacheWrite,
+    next: Omit<AccountAppCacheEntry, "v" | "accountUserId">,
+  ): Promise<void> => {
+    if (lockTimeout) {
+      if (options.getAccountUserId() === userId) {
+        options.logger?.warn?.("github.account_app_cache_write_failed", { error: lockTimeout.message });
+      }
+      return;
+    }
     try {
       await updateAsync((current) => {
         const existing = parseAccountAppCacheEntry(current);
@@ -420,14 +430,14 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
   };
 
   const negative = async (
-    userId: string,
+    cache: CacheWrite,
     state: Exclude<AccountAppCacheEntry["state"], "active">,
     retryInMs: number,
     reason: string | null,
     keep: AccountAppCacheEntry | null,
   ): Promise<AccountAppTokenResult> => {
     const retryAtEpochMs = now() + retryInMs;
-    await writeEntry(userId, {
+    await writeEntry(cache, {
       state,
       stateReason: reason,
       retryAtEpochMs,
@@ -440,7 +450,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
 
   /** Asks the server for the current token and records the answer. */
   const fetchToken = async (
-    userId: string,
+    cache: CacheWrite,
     rejectedSha: string | null,
     previous: AccountAppCacheEntry | null,
   ): Promise<AccountAppTokenResult> => {
@@ -456,7 +466,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       if (answer.error === "no_directory") {
         return { ok: false, state: "unsupported", reason: "no_directory", retryAtEpochMs: null };
       }
-      return await negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "network", previous);
+      return await negative(cache, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "network", previous);
     }
     const code = errorCodeOf(answer.body);
     if (answer.status === 200 && isRecord(answer.body)) {
@@ -466,7 +476,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         const receivedAt = now();
         const githubLogin = shortString(answer.body.githubLogin, 100);
         const generation = finiteNumber(answer.body.generation);
-        await writeEntry(userId, {
+        await writeEntry(cache, {
           state: "active",
           accessToken,
           useUntilEpochMs: Math.min(accountAppUseUntil(receivedAt, useForSec, holdMarginMs), receivedAt + (route?.maxHoldMs ?? Infinity)),
@@ -483,29 +493,33 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         });
         return { ok: true, token: accessToken, githubLogin, generation, verified: answer.body.verified === true };
       }
-      return await negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "bad_answer", previous);
+      return await negative(cache, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "bad_answer", previous);
     }
     if (answer.status === 404 && code === "not_connected") {
-      return await negative(userId, "not_connected", RETRY_NOT_CONNECTED_MS, null, null);
+      return await negative(cache, "not_connected", RETRY_NOT_CONNECTED_MS, null, null);
     }
     if (answer.status === 409 && code === "needs_reauth") {
-      return await negative(userId, "needs_reauth", route?.retryEndedMs ?? RETRY_NEEDS_REAUTH_MS, errorReasonOf(answer.body), previous);
+      return await negative(cache, "needs_reauth", route?.retryEndedMs ?? RETRY_NEEDS_REAUTH_MS, errorReasonOf(answer.body), previous);
     }
     if (answer.status === 503 && code === "github_app_not_configured") {
-      return await negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "not_configured", previous);
+      return await negative(cache, "unsupported", RETRY_UNSUPPORTED_MS, "not_configured", previous);
     }
     // A route the server does not know: a directory older than the GitHub App
     // routes. The machine behaves as before them.
     if ((answer.status === 404 || answer.status === 405) && code !== "not_connected") {
-      return await negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "old_server", previous);
+      return await negative(cache, "unsupported", RETRY_UNSUPPORTED_MS, "old_server", previous);
     }
     if (answer.status === 429 || answer.status === 503) {
-      return await negative(userId, "unavailable", retryAfterMs(answer.retryAfterSec), code, previous);
+      return await negative(cache, "unavailable", retryAfterMs(answer.retryAfterSec), code, previous);
     }
-    return await negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, `http_${answer.status}`, previous);
+    return await negative(cache, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, `http_${answer.status}`, previous);
   };
 
-  type LeaseAttempt = { kind: "cached"; token: string; entry: AccountAppCacheEntry } | { kind: "held" } | { kind: "acquired" };
+  type LeaseAttempt =
+    | { kind: "cached"; token: string; entry: AccountAppCacheEntry }
+    | { kind: "held" }
+    | { kind: "acquired" }
+    | { kind: "uncoordinated"; lockTimeout: Error | null };
 
   const acquireLease = async (userId: string, rejectedSha: string | null, rejectedToken: string | null): Promise<LeaseAttempt> => {
     let result: LeaseAttempt = { kind: "acquired" };
@@ -536,9 +550,12 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         next.fetchLeaseUntil = at + FETCH_LEASE_MS;
         return JSON.stringify(next);
       });
-    } catch {
+    } catch (error) {
       // A store that refuses the write cannot coordinate; ask anyway.
-      result = { kind: "acquired" };
+      return {
+        kind: "uncoordinated",
+        lockTimeout: error instanceof Error && error.name === "CredentialFileLockTimeoutError" ? error : null,
+      };
     }
     return result;
   };
@@ -592,10 +609,15 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     // Still held after the wait: the peer is slow. The server answers two
     // askers with the same token, so asking now costs one request, not a
     // second refresh.
+
+    // If an ordinary miss already timed out on the store lock, return
+    // the live answer without waiting on that same lock again.
+    // Explicit refreshes and rejected tokens still need a replacement write.
+    const lockTimeout = lease.kind === "uncoordinated" && !force && !rejectedToken ? lease.lockTimeout : null;
     try {
-      return await fetchToken(userId, rejectedSha, entry);
+      return await fetchToken({ userId, lockTimeout }, rejectedSha, entry);
     } finally {
-      await releaseLease();
+      if (lease.kind === "acquired") await releaseLease();
     }
   };
 
