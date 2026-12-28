@@ -94,6 +94,52 @@ describe("sync SSH pairing trust", () => {
     expect(store.countPairingRecords()).toBe(0);
   });
 
+  it("revokes the paired subset of a heartbeat in one read and one write", () => {
+    const { store, filePath, pinStore } = createStore();
+    for (const deviceId of ["first", "second", "kept"]) {
+      store.pairPeerViaLocalTrust({
+        deviceId, deviceName: deviceId, platform: "macOS", deviceType: "desktop", siteId: deviceId, dbVersion: 0,
+      });
+    }
+    const announced: string[][] = [];
+    const stopBad = onSyncPairingsRevoked(() => { throw new Error("listener failed"); });
+    const stop = onSyncPairingsRevoked((ids) => {
+      announced.push([...ids]);
+      ids.reverse();
+    });
+    const reads = vi.spyOn(fs, "readFileSync");
+    // Count writes, since Windows may retry the rename of the same temp file.
+    const writes = vi.spyOn(fs, "writeFileSync");
+    try {
+      const removed = store.revokeMany([" first ", "unknown", "first", "second", " ", "toString"]);
+      expect(removed).toEqual(["first", "second"]);
+      expect(reads.mock.calls.filter(([file]) => file === filePath)).toHaveLength(1);
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(store.revokeMany([])).toEqual([]);
+      expect(store.revokeMany(["first", "second", "unknown", "constructor"])).toEqual([]);
+      expect(reads.mock.calls.filter(([file]) => file === filePath)).toHaveLength(2);
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(announced).toEqual([["first", "second"]]);
+    } finally {
+      reads.mockRestore();
+      writes.mockRestore();
+      stop();
+      stopBad();
+    }
+    const reopened = createSyncPairingStore({ filePath, pinStore });
+    expect(["first", "second", "kept"].map((id) => reopened.hasPairingRecord(id))).toEqual([false, false, true]);
+    if (process.platform !== "win32") expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
+  });
+
+  it("leaves malformed pairing registries intact on heartbeat cleanup", () => {
+    const { filePath, store } = createStore();
+    for (const contents of ["null", "[]", "not json"]) {
+      fs.writeFileSync(filePath, contents);
+      expect(store.revokeMany(["first"])).toEqual([]);
+      expect(fs.readFileSync(filePath, "utf8")).toBe(contents);
+    }
+  });
+
   it("does not treat an unreadable pairing registry as empty", () => {
     const { filePath, store } = createStore();
     fs.writeFileSync(filePath, "not json");
