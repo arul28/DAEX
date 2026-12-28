@@ -2437,11 +2437,17 @@ describe("per-account quota attribution", () => {
       expect(refreshed.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(0);
       await poll("automatic");
       expect(mockState.spawn).toHaveBeenCalledTimes(3);
+      // Explicit remote refresh (Web/iOS) bypasses live cache reuse just like local manual refresh.
+      codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 39 }, secondary: { usedPercent: 64 } }, rateLimitResetCredits: { availableCount: 1 } });
+      const remoteExplicit = await service.forceRefresh({ allowInteractiveAuth: false });
+      expect(remoteExplicit.windows.map((w) => w.percentUsed)).toEqual([39, 64]);
+      expect(remoteExplicit.accounts?.find((a) => a.id === "codex:work")?.resetCredits?.availableCount).toBe(1);
+      expect(mockState.spawn).toHaveBeenCalledTimes(4);
       // A weekly-only plan is complete, but a stale weekly window never is.
       codexChild(chatgpt, { rateLimits: { primary: { usedPercent: 15, windowDurationMins: 10080 } } });
       await poll("user");
       expect((await poll("remote")).windows).toMatchObject([{ windowType: "weekly", percentUsed: 15 }]);
-      expect(mockState.spawn).toHaveBeenCalledTimes(4);
+      expect(mockState.spawn).toHaveBeenCalledTimes(5);
     } finally {
       service.dispose();
       vi.useRealTimers();
@@ -2464,6 +2470,24 @@ describe("per-account quota attribution", () => {
     const throttled = await poll(snapshot);
     expect(throttled.errorKind).toBe("rate_limited");
     expect(JSON.stringify(throttled)).not.toContain("sensitive");
+    const singleService = createUsageTrackingService({
+      logger, dependencies: { ...scannerStubs(), listProviderInstances: (provider) => provider === "codex" ? [instances[1]!] : [] },
+    });
+    try {
+      // A sparse live chat update publishes live percentages without clearing the 429 cooldown.
+      const spawnsBeforePush = mockState.spawn.mock.calls.length;
+      expect(noteLiveCodexRateLimit("work", { rateLimits: { primary: { usedPercent: 45 } } })).toBe(true);
+      expect(_testing.accountRateLimitNextAttemptAtMs("codex:work")).toBeGreaterThan(Date.now());
+      expect(singleService.getOwnLiveQuota().windows).toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect((await singleService.poll()).windows).toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect((await singleService.forceRefresh({ allowInteractiveAuth: false })).windows)
+        .toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect((await singleService.forceRefresh()).windows)
+        .toMatchObject([{ accountId: "codex:work", percentUsed: 45 }]);
+      expect(mockState.spawn).toHaveBeenCalledTimes(spawnsBeforePush);
+    } finally {
+      singleService.dispose();
+    }
     codexChild(chatgpt, { rateLimits: limits });
     const carried = await poll(snapshot);
     expect(carried.windows.map((w) => w.accountId)).toEqual(["codex:codex", "codex:codex", "codex:work", "codex:work"]);
@@ -2648,6 +2672,10 @@ describe("per-account quota attribution", () => {
       const manual = await service.forceRefresh();
       expect(mockState.probeClaude).toHaveBeenCalledTimes(4);
       expect(manual.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([20, 95]);
+      // Explicit remote refresh (Web/iOS) also bypasses Claude's cached live windows.
+      const remoteExplicit = await service.forceRefresh({ allowInteractiveAuth: false });
+      expect(mockState.probeClaude).toHaveBeenCalledTimes(6);
+      expect(remoteExplicit.windows.filter((w) => w.windowType === "five_hour").map((w) => w.percentUsed)).toEqual([20, 95]);
       expect(ingestClaudeStatusLineUsage("work", "{")).toBe(false);
       expect(ingestClaudeStatusLineUsage("work", { rate_limits: { five_hour: { used_percentage: null } } })).toBe(false);
       expect(noteLiveClaudeRateLimit("work", { rateLimitType: "five_hour", utilization: 0.5, resetsAt: 1 })).toBe(false);

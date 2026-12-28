@@ -1048,17 +1048,33 @@ function mergeInstancePollResults(
  * reports a preserved state rather than a fresh empty one, so the scheduler's
  * failure count does not grow over attempts deliberately not taken.
  */
+function isExplicitRefresh(context: UsageProviderPollContext): boolean {
+  return context.reason === "user" || context.explicitRefresh === true;
+}
+
+function hasActiveAccountRateLimit(provider: QuotaInstanceProvider, nowMs = Date.now()): boolean {
+  const prefix = `${provider}:`;
+  for (const id of accountRateLimits.keys()) {
+    if (id.startsWith(prefix) && accountRateLimitNextAttemptAtMs(id, nowMs) > 0) return true;
+  }
+  for (const [id, entry] of quotaBackoff) {
+    if (id.startsWith(prefix) && entry.rateLimited && entry.nextAttemptAtMs > nowMs) return true;
+  }
+  return false;
+}
+
 async function pollQuotaInstances(
   logger: Logger,
   provider: QuotaInstanceProvider,
   context: UsageProviderPollContext,
   instances: readonly QuotaInstance[],
 ): Promise<UsageProviderPollResult> {
+  const explicitRefresh = isExplicitRefresh(context);
   let skippedForRateLimit = 0;
   const entries = await Promise.all(instances.map(async (instance) => {
     const accountId = usageAccountId({ provider, instanceId: instance.id });
     if (accountRateLimitNextAttemptAtMs(accountId) > 0
-      || (context.reason !== "user" && (quotaBackoff.get(accountId)?.nextAttemptAtMs ?? 0) > Date.now())) {
+      || (!explicitRefresh && (quotaBackoff.get(accountId)?.nextAttemptAtMs ?? 0) > Date.now())) {
       skippedForRateLimit += 1;
       return { instance, result: null };
     }
@@ -1090,9 +1106,10 @@ type CodexMetadata = {
 };
 const codexMetadata = new Map<string, CodexMetadata>();
 const recentAfterLoginReads = new Map<string, NativeUsageReading>();
+type QuotaBackoffEntry = AccountRateLimitEntry & { rateLimited?: boolean };
 const quotaInFlight = new Map<string, Promise<NativeUsageReading | null>>();
 const quotaReads = new Map<string, { at: number; reading: NativeUsageReading }>();
-const quotaBackoff = new Map<string, AccountRateLimitEntry>();
+const quotaBackoff = new Map<string, QuotaBackoffEntry>();
 const liveQuotaWindows = new Map<string, UsageWindow[]>();
 const liveQuotaListeners = new Set<(accountId: string) => void>();
 
@@ -1183,8 +1200,12 @@ export function noteLiveCodexRateLimit(instanceId: string | null | undefined, pa
 function recordLiveQuota(accountId: string, id: string, updates: UsageWindow[]): boolean {
   if (!quotaReads.get(accountId)?.reading.windows.length) quotaReads.delete(accountId);
   liveQuotaWindows.set(accountId, mergeQuotaWindows(liveQuotaWindows.get(accountId) ?? [], updates));
-  accountRateLimits.delete(accountId);
-  quotaBackoff.delete(accountId);
+  // Live chat pushes never prove a 429 cooldown has lifted; keep active
+  // rate-limit deadlines intact so subsequent refreshes do not hammer the RPC.
+  const backoff = quotaBackoff.get(accountId);
+  if (backoff && !(backoff.rateLimited && backoff.nextAttemptAtMs > Date.now()) && accountRateLimitNextAttemptAtMs(accountId) === 0) {
+    quotaBackoff.delete(accountId);
+  }
   if (accountLogins.get(accountId) !== "ok") noteAccountLogin(accountId, id, "ok");
   notifyLiveQuota(accountId);
   return true;
@@ -1325,7 +1346,11 @@ function readNativeQuota(
         quotaReads.delete(id);
       }
       const failureCount = (quotaBackoff.get(id)?.failureCount ?? 0) + 1;
-      quotaBackoff.set(id, { failureCount, nextAttemptAtMs: at + providerBackoffMs(result, failureCount) });
+      quotaBackoff.set(id, {
+        failureCount,
+        nextAttemptAtMs: at + providerBackoffMs(result, failureCount),
+        ...(result.errorKind === "rate_limited" ? { rateLimited: true } : {}),
+      });
     }
     return result;
   })().finally(() => {
@@ -1349,9 +1374,10 @@ async function pollNativeInstance(
   const cached = quotaReads.get(id);
   const knownLogin = hadLogin(instance, previous)
     || (provider === "codex" && Boolean(cached?.reading.windows.length || liveQuotaWindows.get(id)?.length));
+  const explicitRefresh = isExplicitRefresh(context);
   const now = Date.now();
   if (cached?.reading.noPlan || (cached?.reading.login === "signed_out" && !knownLogin)) {
-    if (context.reason !== "user" && now - cached.at < MAX_POLL_INTERVAL_MS) {
+    if (!explicitRefresh && now - cached.at < MAX_POLL_INTERVAL_MS) {
       return { disposition: "not_signed_in", windows: [], errors: [] };
     }
     quotaReads.delete(id);
@@ -1378,7 +1404,7 @@ async function pollNativeInstance(
       extraUsage: overage && extraUsage ? { ...extraUsage, utilization: overage.percentUsed } : extraUsage,
     };
   };
-  if (context.reason !== "user") {
+  if (!explicitRefresh) {
     // A busy chat may report only one limit forever. Both Smart Balance
     // windows must have been measured within this account's poll interval.
     const live = freshLive();
@@ -5067,8 +5093,13 @@ export function createUsageTrackingService({
   const onLiveQuota = (id: string) => {
     const provider = id.startsWith("codex:") ? "codex" : "claude";
     if (disposed || providersOff().has(provider)) return;
-    providerFailureCount[provider] = 0;
-    providerNextRetryAtMs[provider] = 0;
+    const rateLimited = hasActiveAccountRateLimit(provider)
+      || (lastSnapshot.providerStatus?.[provider]?.errorKind === "rate_limited"
+        && (providerNextRetryAtMs[provider] ?? 0) > Date.now());
+    if (!rateLimited) {
+      providerFailureCount[provider] = 0;
+      providerNextRetryAtMs[provider] = 0;
+    }
     const updated = withLiveTurn(lastSnapshot, id, Date.now() - nextPollDelayMs());
     if (updated !== lastSnapshot) publishSnapshot(updated);
   };
@@ -5534,7 +5565,7 @@ export function createUsageTrackingService({
     const reason = options.reason ?? "automatic";
     const personAsked = options.personAsked === true;
     while (inFlightPoll) {
-      if (reason === "automatic" || (inFlightPollReason === "user" && (inFlightPersonAsked || !personAsked))) {
+      if (reason === "automatic" || ((inFlightPollReason === "user" || inFlightPollReason === reason) && (inFlightPersonAsked || !personAsked))) {
         return await inFlightPoll;
       }
       await inFlightPoll.catch(() => null);
@@ -5586,6 +5617,7 @@ export function createUsageTrackingService({
               // A sign-in recheck already read quota. Reuse it when its
               // unattended refresh immediately follows.
               reason: isQuotaInstanceProvider(strategy.provider) && reason === "user" && options.personAsked === false ? "automatic" : reason,
+              ...(personAsked ? { explicitRefresh: true } : {}),
               previousSnapshot: lastSnapshot,
               pollIntervalMs: nextPollDelayMs(),
               ...(strategy.provider === "codex" ? { signal: serviceAbortController.signal } : {}),
@@ -6663,7 +6695,7 @@ export function createUsageTrackingService({
   }
 
   const onAccountLoginChanged = (accountId: string) => {
-    if (accountId.startsWith("codex:") && accountLogins.get(accountId) === "ok") {
+    if (accountId.startsWith("codex:") && accountLogins.get(accountId) === "ok" && !hasActiveAccountRateLimit("codex")) {
       providerFailureCount.codex = 0;
       providerNextRetryAtMs.codex = 0;
     }

@@ -13,6 +13,8 @@ export type UsageRefreshReason = "automatic" | "remote" | "user";
 
 export type UsageProviderPollContext = {
   reason: UsageRefreshReason;
+  /** A person pressed Refresh (locally or from Web/iOS), bypassing cached live/unmetered reuse while honoring rate-limit cooldowns. */
+  explicitRefresh?: boolean;
   /** A disposed tracker releases its interest in a shared native probe. */
   signal?: AbortSignal;
   /** Last published snapshot, used to retain facts for a preserved account. */
