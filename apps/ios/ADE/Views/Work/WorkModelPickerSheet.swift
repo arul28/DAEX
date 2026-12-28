@@ -151,6 +151,7 @@ struct WorkModelPickerSheet: View {
   let fastModeAllowed: Bool
   let availableModelIds: [String]?
   let cursorAvailabilityMode: WorkCursorAvailabilityMode
+  let onSwitchToChat: (() -> Void)?
   let lanes: [LaneSummary]
   let isBusy: Bool
   let commandScope: WorkModelPickerScope
@@ -217,6 +218,7 @@ struct WorkModelPickerSheet: View {
     fastModeAllowed: Bool = true,
     availableModelIds: [String]? = nil,
     cursorAvailabilityMode: WorkCursorAvailabilityMode = .chat,
+    onSwitchToChat: (() -> Void)? = nil,
     lanes: [LaneSummary] = [],
     commandScope: WorkModelPickerScope = .project,
     personalMachineKey: String? = nil,
@@ -254,6 +256,7 @@ struct WorkModelPickerSheet: View {
     self.fastModeAllowed = fastModeAllowed
     self.availableModelIds = availableModelIds
     self.cursorAvailabilityMode = cursorAvailabilityMode
+    self.onSwitchToChat = onSwitchToChat
     self.lanes = lanes
     self.commandScope = commandScope
     self.personalMachineKey = personalMachineKey
@@ -582,8 +585,23 @@ struct WorkModelPickerSheet: View {
   /// The Free page works with no main catalog: it lists free models, or a
   /// reachable machine can list or set them up.
   private var showsFreeEntry: Bool {
-    if !scopedFreeGroups.isEmpty { return true }
+    if !scopedFreeGroups.isEmpty || canSwitchToChat { return true }
     return cloudCatalog == nil && modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil && freeModelsHost != nil
+  }
+
+  private var canSwitchToChat: Bool {
+    cursorAvailabilityMode == .cli && onSwitchToChat != nil
+  }
+
+  private var freeChatAction: (() -> Void)? {
+    guard canSwitchToChat, effectiveSelection == .free, !isSearching, let onSwitchToChat else { return nil }
+    return {
+      // Keep the picker open while the parent's mode change refreshes its catalog.
+      userPickedRail = true
+      selection = .free
+      selectedProviderTabKey = workAdeFreeModelsSource
+      onSwitchToChat()
+    }
   }
 
   /// The Free page's source tab: the one picked, else the one holding the
@@ -730,6 +748,7 @@ struct WorkModelPickerSheet: View {
                 onPiLogin: commandScope == .project && !catalogOffPrimary ? { Task { await openPiLoginTerminal() } } : nil,
                 isPiLoginBusy: piLoginBusy,
                 piLoginError: piLoginError,
+                onSwitchToChat: freeChatAction,
                 freeSetupPhase: freeSetup.phase,
                 freeCatalogRefreshing: freeCatalogRefreshing,
                 onGetFreeModels: {
@@ -2011,6 +2030,7 @@ struct ModelPickerContentPane: View {
   let onPiLogin: (() -> Void)?
   let isPiLoginBusy: Bool
   let piLoginError: String?
+  var onSwitchToChat: (() -> Void)?
   /// The Free page's setup, shown while it lists nothing.
   var freeSetupPhase: WorkFreeModelsSetup.Phase = .idle
   var freeCatalogRefreshing = false
@@ -2078,7 +2098,7 @@ struct ModelPickerContentPane: View {
         piLoginBanner
       }
       Divider().overlay(ADEKit.rule)
-      if models.isEmpty {
+      if models.isEmpty && onSwitchToChat == nil {
         emptyState
       } else {
         modelList
@@ -2090,6 +2110,40 @@ struct ModelPickerContentPane: View {
   private var modelList: some View {
     let favoriteIds = Set(favorites)
     return ScrollView {
+      if let onSwitchToChat {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "bubble.left.and.bubble.right.fill")
+              .font(.system(size: 16, weight: .medium))
+              .foregroundStyle(ADEColor.accent)
+              .frame(width: 34, height: 34)
+              .background(ADEColor.accent.opacity(0.1), in: Circle())
+              .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+              Text("\(Brand.name) Free Models")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text("Available in Chats only, not CLI")
+                .minimumScaleFactor(0.9)
+                .font(.footnote)
+                .foregroundStyle(ADEColor.textSecondary)
+            }
+            .lineLimit(1)
+          }
+          if let usage = freeModels?.usage {
+            WorkFreeModelsDayBar(
+              usage: usage, syncService: syncService,
+              hasNoBarModels: freeModels?.noBarModelIds?.isEmpty == false
+            )
+          }
+          Button("Switch to Chat", action: onSwitchToChat)
+            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, adaptive: true))
+            .disabled(isBusy)
+        }
+        .adeKitCard(padding: 14)
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+      }
       if cheapestFirst, let usage = freeModels?.usage {
         WorkFreeModelsDayBar(usage: usage, syncService: syncService, hasNoBarModels: models.contains {
           workDaexFreeModelSkipsBar($0.id, free: freeModels)

@@ -331,16 +331,30 @@ export function createCloudLaneLaunchBrainHost(deps: {
       };
       // A chat's own child, exactly as `machines.call` decides it; any other parent named is dropped.
       const parentChat = input.caller.chatSessionId;
-      const linkParent = !known && !!parents && !!parentChat && input.args.chat?.create.orchestrationParentSessionId === parentChat
+      const child = input.args.kind === "cli" ? input.args.cli : input.args.chat?.create;
+      const linkParent = !known && !!parents && !!parentChat && !child?.noParent && child?.orchestrationParentSessionId === parentChat
         ? { parents, parentChat }
         : null;
-      const isParentedSubagent = Boolean(linkParent) && input.args.chat?.create.spawnKind !== "peer";
+      const isParentedSubagent = Boolean(linkParent) && child?.spawnKind !== "peer";
+      // Older parent registries read child details from chat.create. Supply
+      // that view only to link(), never to the launch sent to the computer.
+      const { cli, provider, modelId } = input.args;
+      const linkArgs: ChatLaunchArgs = input.args.kind === "cli" && cli && provider ? {
+        ...input.args,
+        chat: {
+          create: {
+            provider, model: modelId ?? cli.model ?? "", reasoningEffort: cli.reasoningEffort ?? undefined,
+            orchestrationParentSessionId: cli.orchestrationParentSessionId, spawnKind: cli.spawnKind,
+          },
+          message: { text: input.args.prompt },
+        },
+      } : input.args;
       const linkResult = linkParent
         ? await linkParent.parents.link({
           launchId,
           parentChatSessionId: linkParent.parentChat,
           permissionLevel: input.caller.permissionLevel,
-          args: input.args,
+          args: linkArgs,
           ...(typeof input.requestedAt === "number" ? { requestedAt: input.requestedAt } : {}),
         })
           .catch((error: unknown) => {

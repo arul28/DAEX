@@ -62,8 +62,8 @@ export function adeCloudLaunchProblem(input: {
   originUrl: string | null;
   account: CloudAccountState | null;
 }): string | null {
-  // A chat launch carries the person's first message (Pricing v3's proof); a CLI or an empty lane does not.
-  return cloudLaneStartBlock(input.account, { newLane: true, sizeId: cloudSizeOfFields(input.args.cloud), personMessage: input.args.kind === "chat", os: input.args.cloud?.os ?? null })?.message
+  // Both agent surfaces carry the person's first message.
+  return cloudLaneStartBlock(input.account, { newLane: true, sizeId: cloudSizeOfFields(input.args.cloud), personMessage: input.args.kind !== "lane", os: input.args.cloud?.os ?? null })?.message
     ?? cloudLaneLaunchStartRefusal({ args: input.args, originUrl: input.originUrl })?.message
     ?? null;
 }
@@ -74,8 +74,8 @@ export function adeCloudLaunchProblem(input: {
  * all the plan's computers in use, or no hours for a size that uses them.
  * Unknown (no account read yet) is never a block: main still refuses each.
  */
-export function adeCloudCapacityProblem(account: CloudAccountState | null, sizeId: string | null = null, os: "linux" | "mac" | null = null): string | null {
-  return cloudLaneStartBlock(account, { newLane: true, sizeId, os })?.message ?? null;
+export function adeCloudCapacityProblem(account: CloudAccountState | null, sizeId: string | null = null, os: "linux" | "mac" | null = null, personMessage = false): string | null {
+  return cloudLaneStartBlock(account, { newLane: true, sizeId, os, personMessage })?.message ?? null;
 }
 
 /**

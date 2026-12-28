@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import { createCloudChatMessageQueue } from "./cloudChatMessageQueue";
 import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from "./cloudChatRestore";
 
@@ -336,3 +337,62 @@ describe("a queued message for a chat that is not here", () => {
       : ["m1 delivered", "m2 delivered", "send m1 to c1", "send m2 to c1"]]);
   });
 });
+
+it.each(["ready", "cancel", "timeout", "deferred", "ended", "fatal"])(
+  "drains sleeping CLI prompts in sequence with individual claims and reports (%s)", async (scenario) => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-batch-"));
+    const rows = [3, 1, 2].map((seq) => ({
+      seq, messageId: String(seq), text: String(seq), state: "queued", machineKey: "m", chatId: "cli", targetKind: "cli",
+    }));
+    const claims = new Map<string, string>();
+    const reports: string[] = [];
+    const typed: string[] = [];
+    let first = true;
+    const api = {
+      computerMessages: async () => rows.filter((row) => ["queued", "sending"].includes(row.state)),
+      claimComputerMessage: async (_: string, id: string, claim: string) => {
+        const row = rows.find((item) => item.messageId === id)!;
+        if (claims.has(id)) expect(claims.get(id)).toBe(claim);
+        claims.set(id, claim);
+        if (id === "2" && first) {
+          if (scenario === "timeout") throw new CloudApiError("timeout", "timeout", 408);
+          if (scenario === "cancel") {
+            row.state = "cancelled";
+            throw new CloudApiError("taken", "message_taken", 409);
+          }
+        }
+        row.state = "sending";
+      },
+      reportComputerMessage: async (_: string, id: string, report: { state: string; claimId: string }) => {
+        expect(report.claimId).toBe(claims.get(id));
+        reports.push(id + " " + report.state);
+        rows.find((row) => row.messageId === id)!.state = report.state;
+      },
+    };
+    const queue = createCloudChatMessageQueue({
+      instanceId: "computer", adeHome, logger: { info: () => {}, warn: () => {} }, api: async () => api as never,
+      locateChat: async () => ({ projectId: "project", rootPath: adeHome }),
+      sessionKind: async () => "cli", chatProvider: async () => "claude",
+      waitForChatIdle: async () => true, sendChatMessage: async () => { throw new Error("unexpected chat"); },
+      typeIntoCli: async (_, __, { text }) => {
+        typed.push(text);
+        if (scenario === "fatal") throw new Error("CLI unavailable");
+        if (scenario === "deferred" && first) return "deferred";
+        return scenario === "ended" ? "ended" : "delivered";
+      },
+    });
+    try {
+      const retry = scenario === "timeout" || scenario === "deferred";
+      expect((await queue.drain("wake")).done).toBe(!retry);
+      first = false;
+      if (retry) expect((await queue.drain("next")).done).toBe(true);
+      const all = "1\n\n2\n\n3";
+      expect(typed).toEqual(scenario === "cancel" ? ["1\n\n3"] : scenario === "timeout" ? ["1", "2\n\n3"]
+        : scenario === "deferred" ? [all, all] : [all]);
+      const result = scenario === "ended" || scenario === "fatal" ? "failed" : "delivered";
+      expect(reports).toEqual((scenario === "cancel" ? ["1", "3"] : ["1", "2", "3"]).map((id) => id + " " + result));
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+  },
+);

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ChatLaunchChatArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, LaneCreator } from "../../../shared/types";
+import type { ChatLaunchArgs, ChatLaunchChatArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, LaneCreator } from "../../../shared/types";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
 import { normalizeLaneStart, type LaneStart } from "../../../shared/laneStart";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
@@ -18,6 +18,7 @@ import { BRAND } from "../../../shared/brand";
 export type ChatLaunchRecord = {
   snapshot: ChatLaunchSnapshot;
   chat: ChatLaunchChatArgs | null;
+  cli?: ChatLaunchArgs["cli"];
   /**
    * Where the new lane starts, fixed when the launch began (the config's own
    * start, else the project's default then). Null for an existing branch.

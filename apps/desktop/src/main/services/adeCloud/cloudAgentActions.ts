@@ -462,17 +462,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
    * composer show. An account it couldn't read goes on: the server decides,
    * and an unattended agent is still refused for unknown hours in `approve()`.
    */
-  const newComputerCheck = async (sizeId: string | null = null, os: "mac" | null = null): Promise<CloudAccountState | null> => {
+  const newComputerCheck = async (sizeId: string | null = null, os: "mac" | null = null, personMessage = false): Promise<CloudAccountState | null> => {
     const account = await readAccount();
-    const block = cloudLaneStartBlock(account, { newLane: true, sizeId, os });
+    const block = cloudLaneStartBlock(account, { newLane: true, sizeId, os, personMessage });
     if (block) throw new AdeExpectedError(block.message, "user");
     return account;
   };
 
   /** A retry's account check: the hours only, as its replacement's disk is checked by the server once the failed computer is gone. */
-  const retryCheck = async (sizeId: string | null = null, os: "mac" | null = null): Promise<CloudAccountState | null> => {
+  const retryCheck = async (sizeId: string | null = null, os: "mac" | null = null, personMessage = false): Promise<CloudAccountState | null> => {
     const account = await readAccount();
-    const block = cloudLaneStartBlock(account, { newLane: false, sizeId, os });
+    const block = cloudLaneStartBlock(account, { newLane: false, sizeId, os, personMessage });
     if (block) throw new AdeExpectedError(block.message, "user");
     return account;
   };
@@ -1296,11 +1296,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const requestedAt = Date.now();
       const args = record(rawArgs);
       const asked = record(args.launch) as unknown as ChatLaunchArgs;
-      // A CLI session needs a window to start its terminal in, which a brain
-      // doesn't have: it starts from the ADE app.
-      if (asked.kind === "cli") {
-        throw new AdeExpectedError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex chat create --machine cloud) or the lane alone (daex lanes create --machine cloud).`, "user");
-      }
       // No size asked for: the size the person saved for new lanes, then Small.
       // That is ADE's default for this launch, so ADE may move it up when its
       // setup needs more memory (`CLOUD_AUTO_SIZE_STEPS`); a size asked for stays.
@@ -1327,13 +1322,16 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const byAutomation = approval.by === "agent" && (approval.automation
         || (chatSessionId != null && asked.chat?.create?.lead != null && deps.approvals != null
           && await deps.approvals.runsInAutomation(chatSessionId)));
-      const createWorkGroup = asked.chat?.create
+      const cli = asked.kind === "cli" ? asked.cli : undefined;
+      const cliGroup = cli ? readRequestedWorkGroup(cli.workGroup) : undefined;
+      const createWorkGroup = !cli && asked.chat?.create
         ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
           leadBy: approval.by === "person" ? "person" : byAutomation ? "automation" : "agent",
         })
         : null;
       const launch: ChatLaunchArgs = {
         ...asked,
+        ...(cli ? { cli: { ...cli, workGroup: cliGroup } } : {}),
         ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
         cloud: { ...cloudSizeFields(size), sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
@@ -1388,7 +1386,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");
-      const account = saved ? await retryCheck(startSize, startsMac ? "mac" : null) : await newComputerCheck(startSize, startsMac ? "mac" : null);
+      const personMessage = approval.by === "person" && !startsLaneOnly && Boolean(saved?.prompt?.text?.trim() || launch.prompt?.trim() || launch.attachments?.length);
+      const account = await (saved ? retryCheck : newComputerCheck)(startSize, startsMac ? "mac" : null, personMessage);
       await outsideAgentCheck(approval, account);
       const repoLabel = startArgs.originUrl ? shortCloudProjectLabel(startArgs.originUrl) : null;
       const laneLabel = typeof launch.laneName === "string" && launch.laneName.trim() ? launch.laneName.trim() : null;
@@ -1405,18 +1404,18 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const startCloudLaunch = async (madeByAgent: CloudAgentMaker | null) => {
         const canInheritWorkGroup = !existing
           && !laneOnly
-          && Boolean(launch.chat?.create)
+          && Boolean(launch.kind === "cli" ? launch.cli : launch.chat?.create)
           && approval.by === "agent"
           && Boolean(chatSessionId)
           && !approval.automation
           && !approval.viaAdeMcp
-          && !createWorkGroup?.noParent
-          && createWorkGroup?.requestedWorkGroup === undefined
+          && !(cli ? cli.noParent : createWorkGroup?.noParent)
+          && (cli ? cliGroup : createWorkGroup?.requestedWorkGroup) === undefined
           && typeof deps.approvals?.planWorkGroup === "function";
         const runStart = async () => {
           let launchForStart = launch;
           let plannedWorkGroup: { group: SessionWorkGroup; createdForParent: boolean } | null = null;
-          if (canInheritWorkGroup && chatSessionId && launch.chat?.create) {
+          if (canInheritWorkGroup && chatSessionId) {
             const isAutomation = await deps.approvals!.isAutomationRun(chatSessionId).catch((error: unknown) => {
               logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
               return true;
@@ -1426,7 +1425,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
                 logger.warn?.("cloud.lane_launch_work_group_plan_failed", { chatSessionId, error: getErrorMessage(error) });
                 return null;
               });
-              if (plannedWorkGroup?.group) {
+              if (plannedWorkGroup?.group && launch.kind === "cli" && launch.cli) {
+                launchForStart = { ...launch, cli: { ...launch.cli, workGroup: plannedWorkGroup.group } };
+              } else if (plannedWorkGroup?.group && launch.chat?.create) {
                 launchForStart = {
                   ...launch,
                   chat: {
@@ -1466,8 +1467,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         const offer = cloudMacOfferOf(account);
         if (!offer) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer a Mac on this account. Start the lane on Linux.`, "user");
         // A provider the server lists as not running on a Mac is refused before the question, in its words.
-        const macProvider = startsLaneOnly ? null : launch.chat?.create?.provider ?? null;
-        const providerRefusal = cloudMacProviderRefusal(offer, macProvider, "chat");
+        const macProvider = startsLaneOnly ? null : launch.chat?.create?.provider ?? launch.provider ?? null;
+        const providerRefusal = cloudMacProviderRefusal(offer, macProvider, launch.kind === "cli" ? "cli" : "chat");
         if (providerRefusal) throw new AdeExpectedError(providerRefusal, "user");
         const macRate = cloudMacRateText(offer, cloudUnitWords(account), cloudAdsViewOf(account));
         const macSpecsLine = `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}`;

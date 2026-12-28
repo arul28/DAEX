@@ -210,7 +210,8 @@ export async function refreshAdeCloudChatQueue(machineKey: string, chatId: strin
   const current = states.get(key) ?? EMPTY;
   try {
     const messages = await read({ machineKey, chatId });
-    if (!messages || !isAccountReadCurrent(stamp)) return;
+    // A newer send or take-back can land while this read is in flight.
+    if (!messages || !isAccountReadCurrent(stamp) || (states.get(key) ?? EMPTY) !== current) return;
     // The chat came back on another computer, which has its saved copy now: read its new address, once per message.
     const elsewhere = (rows: CloudChatQueuedMessage[]) => rows.filter((message) => message.machineKey.toLowerCase() !== machineKey.toLowerCase());
     const seen = new Set(elsewhere((states.get(key) ?? current).messages).map((message) => message.messageId));
@@ -493,6 +494,8 @@ function startWakeChecks(machineKey: string, chatId: string, launchSince: number
  * ADE Cloud's status changes (a launch that carries a message ended).
  */
 export function useAdeCloudChatQueue(args: {
+  /** Saved CLI copies already carry the account address, independent of the live binding. */
+  savedMachineKey?: string;
   pin: OpenProjectBinding | null | undefined;
   sessionId: string | null | undefined;
   /** The chat is on screen (its pane is visible): only then a new computer's wait is read again. */
@@ -508,7 +511,7 @@ export function useAdeCloudChatQueue(args: {
 } {
   const { pin, sessionId, onScreen } = args;
   // Subscribed, not only read: the list with the saved copy, or a send, can come after the pane last rendered.
-  const machineKey = useSyncExternalStore(subscribeQueueMachineKey, () => queueMachineKeyOf(pin, sessionId), () => null);
+  const machineKey = useSyncExternalStore(subscribeQueueMachineKey, () => args.savedMachineKey ?? queueMachineKeyOf(pin, sessionId), () => null);
   const chatId = machineKey ? sessionId ?? null : null;
   const key = machineKey && chatId ? keyOf(machineKey, chatId) : null;
   const state = useSyncExternalStore(subscribeAdeCloudChatQueue, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
@@ -543,9 +546,14 @@ export function useAdeCloudChatQueue(args: {
   const visible = useDocumentVisible();
   const launch = state.messages.find((message) => message.launchId && queuedMessageOpen(message));
   const launchSince = launch?.createdAt ?? null;
+  // The live chat stream normally clears a sending row. A saved CLI has no
+  // stream, so follow it through delivery while its copy is visible.
+  const followSending = args.savedMachineKey && onScreen && visible;
   const followId = launch
     ? (onScreen && visible ? launch.messageId : null)
-    : (waking ? state.messages.find((message) => message.state === "queued")?.messageId : null);
+    : state.messages.find((message) =>
+      (waking && message.state === "queued") || (followSending && message.state === "sending"),
+    )?.messageId;
   useEffect(() => {
     if (!followId || !machineKey || !chatId) return;
     return followCloudQueueWake(machineKey, chatId, followId, launchSince);

@@ -43,6 +43,9 @@ export type AgentCliWakeDeps = {
 
 export function createAgentCliWakes(deps: AgentCliWakeDeps) {
   const { logger, sessionService } = deps;
+  // A submit can leave the old prompt visible until the provider's first
+  // turn signal. Cover that gap both inside the flight and in the wait registry.
+  const submitting = new Set<string>();
 
   /**
    * True while a tracked agent CLI is mid-turn or run by another live ADE
@@ -58,7 +61,7 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
    * free while only background agents run (`canTakeTypedMessage`).
    */
   const agentCliTypingDeferred = (sessionId: string): boolean =>
-    deps.isTrackedAgentCliSession(sessionId) && deps.ptyService?.canTakeTypedMessage(sessionId.trim()) !== true;
+    deps.isTrackedAgentCliSession(sessionId) && (submitting.has(sessionId.trim()) || deps.ptyService?.canTakeTypedMessage(sessionId.trim()) !== true);
 
   /** Whether another live ADE runtime runs this tracked agent CLI's terminal. */
   const agentCliOwnedByAnotherRuntime = (sessionId: string): boolean => {
@@ -83,12 +86,14 @@ export function createAgentCliWakes(deps: AgentCliWakeDeps) {
     const { ptyService } = deps;
     // Checked again here, inside the per-CLI queue: an earlier wake may have
     // just started a turn.
-    if (!ptyService || ptyService.canTakeTypedMessage(sessionId) !== true) return "deferred";
+    if (!ptyService || submitting.has(sessionId) || ptyService.canTakeTypedMessage(sessionId) !== true) return "deferred";
     beforeTyping?.();
     try {
       const sent = metadata?.prWatchWake || metadata?.scheduledWake || metadata?.hostContinuation
         ? await ptyService.sendToSession({ sessionId, text }, metadata)
         : await ptyService.sendToSession({ sessionId, text });
+      submitting.add(sessionId);
+      setTimeout(() => submitting.delete(sessionId), 2_500).unref?.();
       // sendToSession relaunches an ended CLI, as for scheduled work; its own
       // parent's card closed when that process exited and reopens here.
       if (sent.resumed) {

@@ -20,6 +20,8 @@ struct WorkQueuedSteerDetailSheet: View {
   let onBeginEdit: () -> Void
   let onCancel: @MainActor () async -> Void
 
+  var cloudSending: Bool? = nil
+
   @Environment(\.dismiss) private var dismiss
   @State private var actionInFlight = false
 
@@ -34,10 +36,14 @@ struct WorkQueuedSteerDetailSheet: View {
           attachmentChips(attachments)
         }
         VStack(spacing: 8) {
-          sendNowRow
-          interruptRow
-          editRow
-          cancelRow
+          if cloudSending == nil {
+            sendNowRow
+            interruptRow
+          }
+          if cloudSending != true {
+            editRow
+            cancelRow
+          }
         }
         if !isLive {
           Text("Reconnect to this chat to change a staged message.")
@@ -107,13 +113,17 @@ struct WorkQueuedSteerDetailSheet: View {
   }
 
   private var stateTitle: String {
-    turnActive ? "Queued" : "Waiting to send"
+    if cloudSending == true { return "Sending…" }
+    return turnActive ? "Queued" : "Waiting to send"
   }
 
   /// Names the provider and says what actually happens next. A Claude steer is
   /// picked up at the next tool step, not parked until the turn ends, and the
   /// strip's one-line disposition had no room to say so.
   private var stateDetail: String {
+    if let cloudSending {
+      return cloudSending ? "The computer has taken this message." : "Sends when the CLI is ready. Saving an edit moves it to the end of the queue."
+    }
     let staged = "Staged \(relativeTimestamp(steer.timestamp))."
     let disposition = workQueuedSteerDisposition(
       capability: capability,
@@ -192,7 +202,7 @@ struct WorkQueuedSteerDetailSheet: View {
       systemImage: "xmark",
       tint: ADEColor.danger,
       title: "Cancel",
-      description: "Remove it from the queue. The turn keeps running.",
+      description: cloudSending == nil ? "Remove it from the queue. The turn keeps running." : "Remove it from the queue.",
       unavailableReason: nil,
       identifier: "Work.Chat.StagedStrip.DetailSheet.Cancel"
     ) {

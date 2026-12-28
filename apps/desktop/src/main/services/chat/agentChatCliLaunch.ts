@@ -1,3 +1,4 @@
+import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import { randomUUID } from "node:crypto";
 import {
   buildCliIdentityResumeMetadata,
@@ -96,6 +97,7 @@ export async function launchAgentChatCli(
   // undefined tool type/title (a silent misclassification or a cryptic DB error).
   // "shell" is a launch profile but not an agent provider, so reject it too.
   const providerKey = String(provider);
+  assertCliModelAllowed(arg.model);
   if (!isLaunchProfile(providerKey) || providerKey === "shell") {
     throw new Error(`agentChat.launchCli: unsupported provider '${providerKey}'.`);
   }
@@ -128,6 +130,7 @@ export async function launchAgentChatCli(
     presetId: arg.presetId ?? null,
     credentialId: arg.credentialId ?? null,
   });
+  assertCliModelAllowed(trackedPreset?.model);
   const presetPlan = trackedPreset?.preset;
   if (trackedPreset?.gateReason) {
     deps.logger?.info("agentChat.launchCli.preset_gated", {

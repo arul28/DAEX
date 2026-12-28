@@ -422,7 +422,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
    */
   const showChat = (record: HeldLaunch): void => {
     const { snapshot, server } = record;
-    if (snapshot.kind !== "chat" || !server?.sessionId || !snapshot.cloud.binding || snapshot.sessionCreated) return;
+    if (snapshot.kind === "lane" || !server?.sessionId || !snapshot.cloud.binding || snapshot.sessionCreated) return;
     snapshot.sessionId = server.sessionId;
     snapshot.laneCreated = snapshot.sessionCreated = true;
     snapshot.agentStarted ||= cloudLaunchAgentStarted(server);
@@ -721,7 +721,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       }
       return moved;
     }
-    if (record.launch?.kind === "chat" && server.sessionId && server.state !== "joined") record.chatReadyAt ??= Date.now();
+    if (record.launch?.kind !== "lane" && server.sessionId && server.state !== "joined") record.chatReadyAt ??= Date.now();
     void bind(record);
     if (!isCloudLaunchCloned(server)) return true;
     record.clonedAt ??= Date.now();
@@ -810,7 +810,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       publish(record);
     }
     // The card shows the server's sign-in link while the launch waits on it.
-    if (record.server.state === "waiting_for_sign_in") return;
+    if (record.server.state === "waiting_for_sign_in"
+      || record.server.stages.some((stage) => stage.id === "sign_in" && stage.status === "pending")) return;
     record.lastBindBlocker = "brain.get";
     let brain: ChatLaunchSnapshot | null = null;
     try {
@@ -1187,7 +1188,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     // These rows ended before this tab looked, so it has no times for them.
     for (const stage of record.snapshot.stages) if (isFinishedStage(stage) || stage.status === "failed") stage.startedAt = stage.endedAt = null;
     publish(record);
-    if (snapshot.kind === "chat") await readMessages(record);
+    if (snapshot.kind !== "lane") await readMessages(record);
   };
 
   /** A failed card takes what became of its launch on the server since: another device's Retry, or its computer's end. */
