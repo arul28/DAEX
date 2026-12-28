@@ -373,6 +373,8 @@ export type SessionActiveGoal = {
 };
 
 export type TerminalSessionSummary = {
+  /** Private provider login terminal. Never expose to agents or saved screens. */
+  authOnly?: boolean;
   id: string;
   /** A row built from an ADE Cloud computer's saved chats, because the computer isn't connected. */
   cloudSavedCopy?: boolean;
@@ -841,6 +843,8 @@ export type PtyCreateArgs = {
   freshRun?: boolean;
   /** Parent chat lineage to export to a spawned agent CLI process. */
   spawnLineage?: AgentSpawnLineage | null;
+  /** Initial group of a newly tracked CLI. A resume keeps the existing group. */
+  workGroup?: SessionWorkGroup | null;
   laneId: string;
   cwd?: string;
   cols: number;

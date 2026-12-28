@@ -23,7 +23,7 @@ const QUEUED_DELIVERY_BACKOFF_MS = [2_000, 10_000, 30_000];
 
 export function createQueuedMessageDelivery(deps: {
   logger: Logger;
-  sendMessage(args: AgentChatSendArgs, options: { awaitDispatch?: boolean; routeActiveToSteer: true }): Promise<unknown>;
+  sendMessage(args: AgentChatSendArgs, options: { awaitDispatch?: boolean; routeActiveToSteer: true }, kind: LaunchRecord["snapshot"]["kind"]): Promise<unknown>;
   stateFor: (launchId: string) => QueuedDeliveryState;
   publish: (record: LaunchRecord) => void;
   isDisposed: () => boolean;
@@ -36,6 +36,7 @@ export function createQueuedMessageDelivery(deps: {
   const send = (
     sessionId: string,
     message: Pick<ChatLaunchQueueMessageArgs, "text" | "displayText" | "attachments" | "contextAttachments"> & { clientSendId?: string },
+    kind: LaunchRecord["snapshot"]["kind"],
   ): Promise<unknown> => deps.sendMessage(
     {
       sessionId,
@@ -46,6 +47,7 @@ export function createQueuedMessageDelivery(deps: {
       ...(message.clientSendId ? { clientSendId: message.clientSendId } : {}),
     },
     { awaitDispatch: false, routeActiveToSteer: true },
+    kind,
   );
 
   /**
@@ -67,7 +69,7 @@ export function createQueuedMessageDelivery(deps: {
       while (record.snapshot.queuedMessages.length > 0 && record.snapshot.phase !== "cancelled" && !deps.isDisposed()) {
         const next = record.snapshot.queuedMessages[0]!;
         try {
-          await send(sessionId, { ...next, clientSendId: next.id });
+          await send(sessionId, { ...next, clientSendId: next.id }, record.snapshot.kind);
         } catch (error) {
           const message = getErrorMessage(error);
           deps.logger.warn("chat_launch.queued_message_failed", { launchId: record.snapshot.launchId, attempt: state.deliveryAttempts, error: message });

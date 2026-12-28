@@ -1,3 +1,4 @@
+import { assertCliModelAllowed } from "../../../../desktop/src/shared/adeFreeModels";
 import { reportBrainFailure } from "../../sentry/brainFailures";
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { readDeleteLaneTarget } from "../../../../desktop/src/shared/laneDeleteFollow";
@@ -5377,6 +5378,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.startCliSession", { viewerAllowed: false, controllerAllowed: true, queueable: true }, async (payload) => {
     const parsed = parseStartCliSessionArgs(payload);
+    assertCliModelAllowed(parsed.model, parsed.modelId);
     const cols = clampCliDimension(parsed.cols, DEFAULT_CLI_COLS, 20, MAX_CLI_COLS);
     const rows = clampCliDimension(parsed.rows, DEFAULT_CLI_ROWS, 4, MAX_CLI_ROWS);
     const { provider } = parsed;
@@ -5409,6 +5411,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       presetId: parsed.presetId,
       credentialId: parsed.credentialId,
     });
+    assertCliModelAllowed(trackedPreset?.model);
     const remotePreset = trackedPreset?.preset;
     // A named account wins; otherwise a new CLI session starts where a new
     // chat would. A resolved preset or a stored key brings its own sign-in.
@@ -5567,6 +5570,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ptyId: result.ptyId,
       session: enriched,
     } satisfies SyncStartCliSessionResult;
+  });
+  register("work.releaseSignInHold", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const value = (payload ?? {}) as Record<string, unknown>;
+    const sessionId = requireString(value.sessionId, "work.releaseSignInHold requires sessionId.");
+    const action = value.action;
+    if (action !== "signed-in" && action !== "open-anyway") throw new Error("Invalid sign-in action.");
+    if (args.sessionService.get(sessionId)?.authOnly) return { released: false };
+    return args.ptyService.releaseSignInHold({ sessionId, action });
   });
   register("work.resumeCliSession", { viewerAllowed: true, queueable: true }, async (payload) => {
     // Mirror of the desktop resume affordance: relaunch an ended/orphaned

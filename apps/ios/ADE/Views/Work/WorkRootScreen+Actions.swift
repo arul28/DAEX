@@ -1349,6 +1349,22 @@ extension WorkRootListScreen {
     )
   }
 
+  /// Only hand off an open copy when the same computer actually lists its
+  /// terminal on a live link. Phone and Duo share this sheet and route.
+  func liveTerminalForCloudCopy(_ row: CloudSessionRow, fleetKey key: String) -> TerminalSessionSummary? {
+    guard cloudSessionCopyRow?.id == row.id, !navigationMutationPending else { return nil }
+    if syncService.focusedMachineKey == key, syncService.presentedLink.showsLive, syncService.projectHostIsLive {
+      return syncService.localSession(id: row.sessionId)
+    }
+    if let found = syncService.workShownRemoteChat(sessionId: row.sessionId, machineKey: key) {
+      let session = workRemoteChatRow(found.chat, in: found.repo)
+      if remoteTerminalContext(for: session) != nil { return session }
+    }
+    return mergedSessions.first { session in
+      session.id == row.sessionId && remoteTerminalContext(for: session)?.machineKey == key
+    }
+  }
+
   /// The saved CLI/shell row for a resting DAEX Cloud computer, or nil when
   /// the session is on a live computer (or non-cloud machine). Never wakes a
   /// sleeping cloud computer just to view a cached CLI/shell row.

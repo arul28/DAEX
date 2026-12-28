@@ -154,6 +154,7 @@ struct LinearLaunchScreen: View {
         currentCodexFastMode: codexFastMode,
         fastModeAllowed: fastModeAllowed,
         cursorAvailabilityMode: sessionType == .cli ? .cli : .chat,
+        onSwitchToChat: { sessionType = .chat },
         isBusy: false,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           selectedModelOption = option
@@ -192,6 +193,15 @@ struct LinearLaunchScreen: View {
         ForEach([LinearLaunchSessionType.chat, .cli]) { type in
           let isSelected = sessionType == type
           Button {
+            if type == .cli && workIsAdeFreeModel(modelId) {
+              let pick = workDefaultModelIdForAvailabilityMode(preferredProvider: provider, mode: .cli)
+              modelId = pick?.modelId ?? ""
+              provider = pick?.provider ?? provider
+              modelName = linearPrettyModelName(modelId)
+              selectedModelOption = nil
+              reasoningEffort = ""
+              codexFastMode = false
+            }
             withAnimation(.snappy(duration: 0.16)) { sessionType = type }
           } label: {
             HStack(spacing: 6) {

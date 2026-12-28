@@ -1,38 +1,11 @@
-/**
- * Lend ADE's subscription proxy the logins this machine already has (every
- * Claude and Codex account, and the Grok, Kimi, Devin and Muse CLI logins), so
- * a subscription runs in another harness with no second sign-in. Antigravity is
- * never lent: its CLI keeps only a refresh token.
- *
- * Only the ACCESS token is lent. Each vendor rotates the refresh token on every
- * use, so a proxy holding a copy of it would sign the user's own CLI out the
- * first time either side renewed. The CLI stays the one owner of its login:
- * when a lent token nears expiry, ADE asks ADE's pinned copy of that CLI to
- * renew it (Codex: app-server `account/read` with `refreshToken: true`; Claude
- * Code: the SDK-mode startup handshake, which renews a near-expiry token
- * before it answers; Grok: `grok models`, which renews one inside its last few
- * minutes), then lends the new token. None makes a model request.
- *
- * Checked on 2026-10-30 against CLIProxyAPI 7.3.7 and 8.0.48, Codex 0.164.0 and
- * Claude Code 2.1.310: an auth file with no refresh token loads as active, is
- * never refreshed by the proxy, and is re-read when rewritten.
- *
- * A lent login lives in the proxy's auth folder as
- * `ade-borrow-<provider>-<account>.json` with a routing prefix of
- * `ade-<provider>-<account>`. A login the user signed in to the proxy itself
- * (the older flow) is never touched here.
- */
+/** Lend only access tokens of supported subscriptions. Their own CLIs retain
+ * the refresh tokens and handle renewals. Claude Code always signs in natively. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import {
-  invalidateCachedClaudeCredentials,
-  readClaudeCredentials,
-} from "../../../../desktop/src/main/services/ai/providerCredentialSources";
-import { resolveClaudeCodeExecutable } from "../../../../desktop/src/main/services/ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../../../../desktop/src/main/services/ai/codexExecutable";
 import { readCodexKeyringAuth } from "../../../../desktop/src/main/services/ai/codexKeyringAuth";
 import { resolveGrokExecutable } from "../../../../desktop/src/main/services/ai/acpExecutables";
@@ -92,14 +65,7 @@ export type BorrowedLoginOutcome = {
 };
 
 const BORROWED_FILE_PREFIX = "ade-borrow-";
-/**
- * Ask the CLI to renew a token this close to expiry. Codex renews on request
- * at any time; its tokens last 10 days. Claude Code renews only inside the last
- * ~2 minutes of its ~8-hour token (measured on 2.1.310: yes at 110 s left, no
- * at 170 s), so ADE asks at 100 s, on a timer aimed at each token's expiry.
- */
 export const BORROW_RENEW_AHEAD_MS: Record<BorrowableProvider, number> = {
-  claude: 100_000,
   codex: 24 * 60 * 60_000,
   // Grok CLI 1.0.46 renews its 6-hour token only near expiry (yes at 240 s
   // left, no at 1200 s).
@@ -114,7 +80,6 @@ export const BORROW_RENEW_AHEAD_MS: Record<BorrowableProvider, number> = {
 
 /** The proxy's own name for each provider's auth file `type` (CLIProxyAPI 8.0.48). */
 const PROXY_AUTH_TYPE: Record<BorrowableProvider, string> = {
-  claude: "claude",
   codex: "codex",
   grok: "xai",
   kimi: "kimi",
@@ -123,8 +88,7 @@ const PROXY_AUTH_TYPE: Record<BorrowableProvider, string> = {
 };
 /**
  * A lent token closer to expiry than this is not handed to a launch; the
- * launch's prepare step renews it first. Kept below Claude's renew-ahead so a
- * token the launch refuses is always one a renewal pass will renew.
+ * launch's prepare step renews it first.
  */
 export const BORROW_MIN_REMAINING_MS = 60_000;
 const RENEW_TIMEOUT_MS = 30_000;
@@ -216,22 +180,6 @@ async function readCodexLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv
     email: stringField(jwtClaims(idToken), "email") ?? null,
     ...(idToken ? { idToken } : {}),
     ...(stringField(tokens, "account_id") ? { accountId: stringField(tokens, "account_id") } : {}),
-  };
-}
-
-async function readClaudeLogin(account: BorrowableAccount): Promise<CliLogin | null> {
-  const credentials = await readClaudeCredentials({
-    // Claude Code writes its Keychain item through `security` itself, so this
-    // read raises no macOS prompt. The base account reads the bare item.
-    allowKeychain: true,
-    skipMissCache: true,
-    ...(isBaseLogin(account) ? {} : { configHome: account.configHome }),
-  });
-  if (!credentials?.accessToken) return null;
-  return {
-    accessToken: credentials.accessToken,
-    expiresAtMs: credentials.expiresAt ?? null,
-    email: null,
   };
 }
 
@@ -342,7 +290,6 @@ function readLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv, fresh = f
     case "kimi": return Promise.resolve(readKimiLogin(env));
     case "devin": return Promise.resolve(readDevinLogin(env));
     case "muse": return Promise.resolve(readMuseLogin(env));
-    case "claude": return readClaudeLogin(account);
   }
 }
 
@@ -420,24 +367,6 @@ function renewCodexLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Pr
   });
 }
 
-function renewClaudeLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise<boolean> {
-  const executable = resolveClaudeCodeExecutable({ env });
-  if (!executable.path) return Promise.resolve(false);
-  const childEnv: NodeJS.ProcessEnv = { ...env, ...providerSelfUpdateEnv("claude") };
-  // The base login is the unscoped one; a scoped account names its folder.
-  if (isBaseLogin(account)) delete childEnv.CLAUDE_CONFIG_DIR;
-  else childEnv.CLAUDE_CONFIG_DIR = account.configHome;
-  return exchange({
-    command: executable.path,
-    // No MCP servers, hooks or settings: the handshake only has to load the
-    // login (which is when Claude Code renews it), not start the user's setup.
-    argv: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", ""],
-    env: childEnv,
-    writes: [JSON.stringify({ type: "control_request", request_id: "ade-renew", request: { subtype: "initialize" } })],
-    done: (stdout) => stdout.includes("\"ade-renew\""),
-  });
-}
-
 function renewGrokLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise<boolean> {
   const executable = resolveGrokExecutable({ env });
   if (!executable.path) return Promise.resolve(false);
@@ -465,7 +394,6 @@ function renewLogin(account: BorrowableAccount, env: NodeJS.ProcessEnv): Promise
   switch (account.provider) {
     case "codex": return renewCodexLogin(account, env);
     case "grok": return renewGrokLogin(account, env);
-    case "claude": return renewClaudeLogin(account, env);
     // No headless renew (Kimi), or nothing that expires (Devin, Muse).
     default: return Promise.resolve(false);
   }
@@ -580,7 +508,7 @@ export async function withMachineRenewLock<T>(authDir: string, run: () => Promis
 }
 
 /**
- * Lend every Claude and Codex account's current login to the proxy, renewing
+ * Lend each supported account's current login to the proxy, renewing
  * through the account's own CLI when `renew` is set and a token is near expiry.
  * Removes the lent file of an account that is gone or signed out.
  */
@@ -602,6 +530,7 @@ export async function syncBorrowedLogins(args: {
   const kept = new Set<string>();
 
   for (const account of args.accounts) {
+    if (!BORROWABLE_PROVIDERS.includes(account.provider)) continue;
     const fileName = borrowedLoginFileName(account.provider, account.id);
     const filePath = path.join(args.authDir, fileName);
     kept.add(fileName);
@@ -613,7 +542,6 @@ export async function syncBorrowedLogins(args: {
     if (login && args.renew && nearExpiry(login)) {
       const ok = await withRenewLock(args.authDir, () => renew(account, env));
       if (ok) {
-        if (account.provider === "claude") invalidateCachedClaudeCredentials(isBaseLogin(account) ? undefined : account.configHome);
         const after = await readLogin(account, env, true);
         renewed = Boolean(after && after.accessToken !== login.accessToken);
         login = after ?? login;
@@ -645,10 +573,7 @@ export async function syncBorrowedLogins(args: {
     outcomes.push({ provider: account.provider, instanceId: account.id, status: renewed ? "renewed" : "lent" });
   }
 
-  // Sweep the CLI logins always (a file probe, so a provider missing from the
-  // list is signed out), and Claude and Codex only when the registry listed
-  // them: a registry that could not be read keeps what it has lent, and every
-  // machine has a base Claude and Codex account, so a listed one is never empty.
+  // Preserve Codex files if the registry could not be read.
   const listed = new Set<string>([...CLI_LOGIN_PROVIDERS, ...args.accounts.map((account) => account.provider)]);
   let entries: string[] = [];
   try {
@@ -657,6 +582,11 @@ export async function syncBorrowedLogins(args: {
     entries = [];
   }
   for (const name of entries) {
+    // Remove only DAEX's obsolete copies, even on a failed registry read.
+    if (isBorrowedLoginFileName(name) && name.startsWith("ade-borrow-claude-")) {
+      removeQuietly(path.join(args.authDir, name));
+      continue;
+    }
     const provider = borrowedLoginFileProvider(name);
     if (provider && listed.has(provider) && !kept.has(name)) removeQuietly(path.join(args.authDir, name));
   }
@@ -675,7 +605,7 @@ export type BorrowedModel = { id: string; label: string };
  * under its upstream owner, belongs to that provider.
  */
 export function writeBorrowedModelCache(proxyDir: string, listed: ReadonlyArray<{ id?: unknown; owned_by?: unknown }>): void {
-  const ownerProvider: Record<string, BorrowableProvider> = { anthropic: "claude", openai: "codex", xai: "grok", moonshot: "kimi", meta: "muse" };
+  const ownerProvider: Record<string, BorrowableProvider> = { openai: "codex", xai: "grok", moonshot: "kimi", meta: "muse" };
   const byProvider: Partial<Record<BorrowableProvider, BorrowedModel[]>> = {};
   for (const entry of listed) {
     const rawId = typeof entry.id === "string" ? entry.id.trim() : "";

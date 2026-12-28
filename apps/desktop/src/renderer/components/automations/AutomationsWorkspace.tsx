@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor } from "../../../shared/modelRegistry";
+import { defaultUnattendedModelId as defaultModelId } from "../../../shared/unattendedModel";
 import type {
   AiSettingsStatus,
   AutomationDraftConfirmationRequirement,
@@ -104,12 +104,6 @@ function writeAutomationsWarmCache(copyKey: string, snapshot: AutomationsWarmSna
 const CHOOSE_MACHINE_HINT = "Choose the machine this automation runs on.";
 /** Zero machines: no computer with this project is online, so nothing is read or sent. */
 const NO_COMPUTER_ONLINE = "No computer with this project is online.";
-
-/** Read on use: the app-wide default can move with model-manifest.json. */
-const defaultModelId = (): string =>
-  getAppDefaultModelDescriptor()?.id
-  ?? getDefaultModelDescriptor("opencode")?.id
-  ?? "anthropic/claude-sonnet-5";
 
 function createBlankDraft(): AutomationRuleDraft {
   return {

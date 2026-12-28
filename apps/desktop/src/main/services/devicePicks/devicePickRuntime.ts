@@ -5,6 +5,7 @@
  */
 import os from "node:os";
 import type { AdeCardPayload } from "../../../shared/adeCard";
+import { isTrackedAgentCliToolType, type TerminalToolType } from "../../../shared/types/sessions";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devicePicks";
@@ -29,7 +30,7 @@ type DevicePickRuntimeHost = {
   projectId: string;
   db: ApplePlanPrefsDb | null;
   chats: ChatService | null;
-  session: (sessionId: string) => { laneId?: string | null; toolType?: string | null; orchestrationParentSessionId?: string | null } | null;
+  session: (sessionId: string) => { tracked?: boolean; laneId?: string | null; toolType?: string | null; orchestrationParentSessionId?: string | null } | null;
   requestChatInput: CardRequestChatInput | null;
   accountSettings: { get(scope: string, key: string): unknown; set(scope: string, key: string, value: unknown): boolean; remove(scope: string, key: string): boolean } | null;
   /** This computer's account key. */
@@ -61,6 +62,11 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
   const { chats } = host;
   /** A chat with a transcript here: a tracked CLI has none, and another computer's chat isn't ours to write to. */
   const isChatHere = (sessionId: string): boolean => Boolean(chats && isChatToolType(host.session(sessionId)?.toolType));
+  const hasDeviceState = (sessionId: string): boolean => {
+    const row = host.session(sessionId);
+    return Boolean(chats && row && (isChatToolType(row.toolType)
+      || (row.tracked && isTrackedAgentCliToolType(row.toolType as TerminalToolType))));
+  };
   const settings = host.accountSettings;
 
   const prefs = createApplePlanPrefsStore({ db: host.db });
@@ -88,10 +94,10 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
         return parent && host.session(parent) ? parent : null;
       },
       laneOf: (sessionId) => host.session(sessionId)?.laneId?.trim() || null,
-      pickOf: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getChatDevicePick(sessionId, kind) : null),
-      canSavePick: isChatHere,
+      pickOf: (sessionId, kind) => (hasDeviceState(sessionId) ? chats!.getChatDevicePick(sessionId, kind) : null),
+      canSavePick: hasDeviceState,
       savePick: (sessionId, kind, pick) => {
-        if (!isChatHere(sessionId)) throw new Error("This chat isn't on this computer.");
+        if (!hasDeviceState(sessionId)) throw new Error("This chat isn't on this computer.");
         chats!.setChatDevicePick(sessionId, kind, pick);
       },
     },
@@ -172,7 +178,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       answerCard: async (sessionId, itemId, answers) => {
         await chats!.respondToDaexCard({ sessionId, itemId, decision: answers ? "accept" : "decline", ...(answers ? { answers } : {}) });
       },
-      canTell: isChatHere,
+      canTell: hasDeviceState,
       tell: (sessionId, note) => chats!.tellAgentAnswer({ sessionId, note }),
       note: (sessionId, note) => chats!.queueAgentNote({ sessionId, note }),
       turnOf: (sessionId) => chats?.getActiveTurnId(sessionId) ?? null,
@@ -192,9 +198,9 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
         if (isChatHere(sessionId)) await chats!.emitAdeCard({ sessionId, card });
       },
       lastLine: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getDevicePickLine(sessionId, kind) : null),
-      holdOf: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getChatDevicePickHold(sessionId, kind) : null),
+      holdOf: (sessionId, kind) => (hasDeviceState(sessionId) ? chats!.getChatDevicePickHold(sessionId, kind) : null),
       saveHold: (sessionId, kind, hold) => {
-        if (isChatHere(sessionId)) chats!.setChatDevicePickHold(sessionId, kind, hold);
+        if (hasDeviceState(sessionId)) chats!.setChatDevicePickHold(sessionId, kind, hold);
       },
     },
     saveSimulatorModel: (line, modelId) => saveSimulatorModelPick({ prefs, projectId: host.projectId, line, modelId }),

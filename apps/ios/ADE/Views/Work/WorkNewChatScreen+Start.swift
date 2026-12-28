@@ -83,6 +83,7 @@ extension WorkNewChatScreen {
       prompt: opener,
       provider: entry.provider,
       modelId: modelId,
+      cli: sessionMode == .cli,
       effort: reasoningEffort,
       // Only a model ADE Cloud runs fast; the saved preference stays.
       fast: codexFastMode && cloudModelRunsFast,
@@ -293,7 +294,7 @@ extension WorkNewChatScreen {
     // The account's start sends the issues with the message, in the
     // desktop's shape; one that can't be built stays in the text.
     let issues = launchIssues.compactMap(\.contextAttachment)
-    let cloudOpener = workLaunchChatOpener(opener, issues: launchIssues.filter { $0.contextAttachment == nil })
+    let cloudOpener = workLaunchChatOpener(opener, issues: sessionMode == .cli ? launchIssues : launchIssues.filter { $0.contextAttachment == nil })
     guard !isAutoCreateLane, let lane = visibleLanes.first(where: { $0.id == selectedLaneId }) else {
       return .done(await submitOnCloud(submission: submission, opener: cloudOpener, displayText: opener, rawText: rawText, attachments: files, issues: issues))
     }

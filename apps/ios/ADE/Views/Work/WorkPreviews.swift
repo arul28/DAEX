@@ -6681,6 +6681,8 @@ private func seedDaexFreeModelsPreviewAccount(leftPercent: Int = 78) -> CloudFre
 /// 4 metered Free, 3 Included with Plus) and the daily allowance bar.
 private struct WorkDaexFreeModelsPickerPreviewHost: View {
   @StateObject private var machine = WorkFreeModelsPreviewMachine(opencode: .ready)
+  // The same seeded daily usage is visible before and after switching to Chat.
+  @State private var cli = ProcessInfo.processInfo.arguments.contains("-adePreviewFreeCLI")
 
   init() {
     let zero = ProcessInfo.processInfo.arguments.contains("-adePreviewFreeBarZero")
@@ -6693,8 +6695,10 @@ private struct WorkDaexFreeModelsPickerPreviewHost: View {
   var body: some View {
     NavigationStack {
       WorkModelPickerSheet(
-        currentModelId: "opencode/ade-free/deepseek-v4.1-flash-1214",
+        currentModelId: cli ? WorkFreeModelsPreviewData.defaultFreeModelId : "opencode/ade-free/deepseek-v4.1-flash-1214",
         currentProvider: "opencode",
+        cursorAvailabilityMode: cli ? .cli : .chat,
+        onSwitchToChat: { cli = false },
         isBusy: false,
         freeModelsMachine: .host(machine),
         onSelect: { _, _, _, _ in }

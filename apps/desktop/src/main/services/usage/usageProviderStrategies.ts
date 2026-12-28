@@ -14,6 +14,8 @@ export type UsageProviderPollContext = {
   reason: UsageRefreshReason;
   /** Last published snapshot, used to retain facts for a preserved account. */
   previousSnapshot?: UsageSnapshot;
+  /** Current active, normal or idle cadence for reusing live turn readings. */
+  pollIntervalMs?: number;
   /**
    * A usage surface is on screen (a demand lease from `noteQuotaDemand`
    * holds). A reader that costs a process start per read (Antigravity) reads
@@ -94,10 +96,14 @@ type AbsentUsageProviderPollResult = {
   accountPlan?: never;
 };
 
-export type UsageProviderPollResult =
+export type UsageProviderPollResult = (
   | FreshUsageProviderPollResult
   | PreserveUsageProviderPollResult
-  | AbsentUsageProviderPollResult;
+  | AbsentUsageProviderPollResult
+) & {
+  /** A sibling may still need its last reading. Exclude only these accounts from carry-forward. */
+  absentAccounts?: ReadonlyArray<{ accountId: string; isDefault: boolean }>;
+};
 
 /**
  * Boundary between the quota scheduler and provider-specific auth/fallback

@@ -3899,7 +3899,15 @@ struct WorkRootListScreen: View, Equatable {
         )
       }
       .sheet(item: $cloudSessionCopyRow) { row in
-        CloudSessionCopyScreen(row: row, fleetKey: syncService.cloudFleetKey(accountMachineKey: row.machineKey))
+        let key = syncService.cloudFleetKey(accountMachineKey: row.machineKey)
+        CloudSessionCopyScreen(row: row, fleetKey: key, resolveLiveSession: {
+          liveTerminalForCloudCopy(row, fleetKey: key)
+        }, onOpenLiveSession: { session in
+          guard cloudSessionCopyRow?.id == row.id else { return }
+          cloudSessionCopyRow = nil
+          // openSession also routes wide layouts through duoSelectSession.
+          openSession(session)
+        })
       }
       .sheet(item: $pendingSyncPromptTarget) { session in
         let commandId = workPendingChatCreationCommandId(session)

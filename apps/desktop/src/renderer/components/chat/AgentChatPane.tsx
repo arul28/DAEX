@@ -7,7 +7,7 @@ import { clearActiveSponsoredChatContext, setActiveSponsoredChatContext } from "
 import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
-import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, adeFreeUsageNow, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
+import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, assertCliModelAllowed, ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, adeFreeUsageNow, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
@@ -3076,8 +3076,7 @@ function cloudAttachmentLimitMessage(files: readonly AgentChatFileRef[]): string
  * the prompt box clears: a tab has no disk, so it sends only what this window
  * kept, and images a machine can read back.
  */
-function webCloudDraftRefusal(kind: DraftLaunchKind, files: readonly AgentChatFileRef[]): string | null {
-  if (kind !== "chat") return `Start a CLI session on ${BRAND.CLOUD_NAME} from the ${BRAND.NAME} desktop app.`;
+function webCloudDraftRefusal(files: readonly AgentChatFileRef[]): string | null {
   const tooBig = cloudAttachmentLimitMessage(files);
   if (tooBig) return tooBig;
   const gone = files.find((file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path));
@@ -10836,6 +10835,7 @@ function AgentChatPaneContent({
   const draftCursorModelSelectionError = useMemo(() => {
     if (!forceDraft || selectedSessionId || lockSessionId || initialSessionId || !modelId) return null;
     const descriptor = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
+    if (workDraftKind === "cli" && isAdeFreeModelId(modelId)) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
     if (descriptor?.family !== "cursor" || cursorModelAllowedForDraftKind(descriptor, workDraftKind)) return null;
     return workDraftKind === "cli"
       ? "This Cursor model is available for chat only. Choose a Cursor CLI model."
@@ -13520,6 +13520,10 @@ function AgentChatPaneContent({
 
   useEffect(() => {
     const isFreshDraft = !selectedSessionId && selectedEvents.length === 0;
+    if (isWorkCliLaunchDraft && isAdeFreeModelId(modelId)) {
+      setModelId("");
+      return;
+    }
     const selectableModelIds = modelSelectionConstrained || isFreshDraft
       ? effectiveAvailableModelIds
       : availableModelIds;
@@ -13572,7 +13576,7 @@ function AgentChatPaneContent({
       return;
     }
     setModelId(pickFallbackChatModelId(selectableModelIds));
-  }, [loading, availableModelIds, effectiveAvailableModelIds, launchAwaitingSession, launchProvidesComposerFallback, modelId, modelSelectionConstrained, modelCatalogScopeKey, selectedEvents.length, selectedSessionId, selectedSessionModelId]);
+  }, [isWorkCliLaunchDraft, loading, availableModelIds, effectiveAvailableModelIds, launchAwaitingSession, launchProvidesComposerFallback, modelId, modelSelectionConstrained, modelCatalogScopeKey, selectedEvents.length, selectedSessionId, selectedSessionModelId]);
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
@@ -18977,6 +18981,7 @@ function AgentChatPaneContent({
     if (!prepared.modelId) throw new Error("Select a model before launching a CLI session.");
     const brain = draftLaunchBrainRef.current;
     const launchTarget = resolveHarnessLaunchTarget(brain.presetId, harnessPresets, modelCatalogScopeKey);
+    assertCliModelAllowed(prepared.modelId, launchTarget?.launchModelId);
     if (launchTarget) {
       // A Custom pick (saved or Run-in) launches its own harness's CLI on the
       // source's model, with the preset id so the runtime that owns the lane
@@ -19223,6 +19228,8 @@ function AgentChatPaneContent({
       prepared: ready,
       provider: built.provider,
       cliTitle: built.cli?.title ?? null,
+      cli: built.cli?.runtimeCliLaunch,
+      cliContext: built.cli ? buildChatContextAttachmentPrompt(ready.selectedContextAttachments) : null,
       chat: built.chat,
       ...(laneConfig ? { laneConfig } : {}),
       originClientId: getChatLaunchOriginClientId(),
@@ -19730,7 +19737,7 @@ function AgentChatPaneContent({
           return;
         }
         if (isWebClientMode()) {
-          const refusal = webCloudDraftRefusal(kind, prepareDraftLaunch(snapshot).selectedAttachments);
+          const refusal = webCloudDraftRefusal(prepareDraftLaunch(snapshot).selectedAttachments);
           if (refusal) {
             draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
             setError({ message: refusal, kind: "status" });
@@ -25133,7 +25140,6 @@ function AgentChatPaneContent({
     enabled: showDraftLaunchControls,
     originUrl: originUrlForBinding(projectBinding),
     // A CLI session pays the full price whatever the ads; a chat gets the price with ads.
-    fullPrice: isWorkCliLaunchDraft,
   });
   // A saved draft's size comes back without writing the saved size.
   const restoreAdeCloudTier = adeCloud.restoreTier;
@@ -26393,7 +26399,6 @@ function AgentChatPaneContent({
   const signInMachineName = selectedSessionId ? chatMachineName : draftMachineDisplayName;
   const signInRunsHere = !isWebClientMode()
     && machineIdForBinding(activeComposerRuntimeBinding ?? projectBinding ?? null) === THIS_MACHINE_ID;
-  const composerCloudInstanceId = useAdeCloudInstanceIdForBinding(activeComposerRuntimeBinding);
   const handleProviderSignedIn = useCallback(() => {
     const need = providerSignInShown;
     if (!need) return;
@@ -26720,7 +26725,6 @@ function AgentChatPaneContent({
               provider={scopeSignInProvider}
               machineName={chatScope?.machineName ?? THIS_MACHINE_NAME}
               runsHere={false}
-              adeCloudPass={scopeSignInProvider === "claude" && !isWebClientMode() && scopedCloudInstanceId != null}
               onSignIn={() => openScopeSignIn?.(scopeSignInProvider)}
             />
           ) : null}
@@ -26730,7 +26734,6 @@ function AgentChatPaneContent({
               provider={adeCloudSignInNeed.provider}
               machineName={BRAND.CLOUD_NAME}
               runsHere={false}
-              adeCloudPass={adeCloudSignInNeed.kind === "claude-pass"}
               onSignIn={openAdeCloudSignIn}
             />
           ) : null}
@@ -26749,7 +26752,6 @@ function AgentChatPaneContent({
             provider={providerSignInShown.provider}
             machineName={signInMachineName}
             runsHere={signInRunsHere}
-            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
             onSignIn={() => setSignInCardKey(providerSignInShown.key)}
             {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
           />
@@ -26788,7 +26790,6 @@ function AgentChatPaneContent({
     chatComputerConnected,
     chatScope,
     cloudTurnCutShort,
-    composerCloudInstanceId,
     composerRuntimePin,
     continueSwitchInNewThread,
     handleProviderSignedIn,
@@ -26801,7 +26802,6 @@ function AgentChatPaneContent({
     returnFocusToComposer,
     openScopeSignIn,
     scopeSignInProvider,
-    scopedCloudInstanceId,
     selectedSession?.instanceId,
     shownComputerChange,
     signInAccountEmail,
@@ -26942,7 +26942,7 @@ function AgentChatPaneContent({
       ? <CloudTierRequestsAboveComposer cards={cloudTierRequestCards} sessionId={selectedSessionId} />
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
-    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId)
+    const freeModelsNote = workDraftKind !== "cli" && (freeModelChat || isAdeFreeModelId(modelId))
       ? <AdeFreeModelsComposerNote active={isTileVisible} hasSession={Boolean(selectedSessionId)} />
       : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
@@ -29179,12 +29179,12 @@ function AgentChatPaneContent({
   // subagent's composer, a parallel set, Cursor Cloud or the CTO (which runs
   // unattended, and these models answer only while someone has the chat open),
   // nor in an Upstream chat, as its launch never does.
-  const offersAdeFreeModels = workDraftKind !== "cli"
-    && !subagentView
+  const canOfferAdeFreeModelsInChat = !subagentView
     && !parallelChatMode
     && !cursorCloudSessionActive
     && !isPersistentIdentitySurface
     && !isUpstreamChat;
+  const offersAdeFreeModels = workDraftKind !== "cli" && canOfferAdeFreeModelsInChat;
 
   const compactionIdleMode = selectedSession?.compactionIdleMode;
   const selectedProvider = selectedSession?.provider ?? "";
@@ -29239,6 +29239,7 @@ function AgentChatPaneContent({
   const handleComposerModelChange = (nextModelId: string, options?: ModelPickerSelection): boolean => {
     // A chat that reports to its parent never runs an ADE Free Model; the
     // brain refuses the switch too. Say why instead of making a dead chat.
+    if (isWorkCliLaunchDraft && isAdeFreeModelId(nextModelId)) return false;
     if (reportsToParent && !options?.presetId && isAdeFreeModelId(nextModelId)) {
       showToast({
         id: "composer-model-refused",
@@ -29560,6 +29561,9 @@ function AgentChatPaneContent({
               })}
             allowCliOnlyModels={workDraftKind === "cli" && !cursorCloudSessionActive}
             offersAdeFreeModels={offersAdeFreeModels}
+            {...(isWorkCliLaunchDraft && canOfferAdeFreeModelsInChat && onShowChatDraft
+              ? { onSwitchToChat: onShowChatDraft }
+              : {})}
             adeFreeModelsBlockedInChat={reportsToParent}
             modelsFromAccount={composerModelsFromAccount}
             accountModels={restingModelsSource}

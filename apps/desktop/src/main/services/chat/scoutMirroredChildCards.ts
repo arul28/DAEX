@@ -2,6 +2,17 @@ import { APPLE_PLAN_CARD_METADATA_KEY, readApplePlanCard } from "../../../shared
 import { readRecord } from "../../../shared/guards";
 import type { PendingInputRequest } from "../../../shared/types";
 
+// These waits can only be resolved on the child's own surface. A mirror
+// navigates there, never synthesizes an approval or forwards a login code.
+export function cliChildWaitRequest(childId: string, itemId: string, title: string): PendingInputRequest {
+  return {
+    requestId: itemId, itemId, title, description: title, source: "ade", kind: "structured_question",
+    questions: [{ id: "open", header: "Needs you", question: title, allowsFreeform: false }],
+    allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+    providerMetadata: { cliWaitSessionId: childId },
+  };
+}
+
 const MIRRORED_CHILD_CARD_PREFIX = "child_card:";
 
 /**

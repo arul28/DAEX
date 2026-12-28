@@ -178,8 +178,19 @@ struct CloudLaneHeaderStateButton: View {
       if inToolbar {
         // The side rail's toolbar draws its own item.
         Button { ADEHaptics.light(); open = true } label: {
-          Label("\(Brand.cloudName): \(shown.word)", systemImage: shown.symbol)
-            .foregroundStyle(shown.trouble || due ? ADEColor.warning : (shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary))
+          Group {
+            if inTerminal {
+              HStack(spacing: 5) {
+                Image(systemName: shown.symbol)
+                Text(shown.waking ? shown.word + "…" : shown.word)
+                  .font(.caption.weight(.semibold))
+                  .lineLimit(1)
+              }
+            } else {
+              Label("\(Brand.cloudName): \(shown.word)", systemImage: shown.symbol)
+            }
+          }
+          .foregroundStyle(shown.trouble || due ? ADEColor.warning : (shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary))
         }
         .accessibilityLabel(accessibilityStateLabel)
         .accessibilityHint("Shows this computer's state and actions.")
@@ -196,6 +207,13 @@ struct CloudLaneHeaderStateButton: View {
         .accessibilityLabel(accessibilityStateLabel)
         .accessibilityHint("Shows this computer's state and actions.")
         .accessibilityIdentifier("Work.Chat.Header.CloudState")
+      }
+    }
+    .background {
+      if inTerminal && shown.waking {
+        TerminalWakePulse()
+          .padding(inToolbar ? -6 : -2)
+          .allowsHitTesting(false)
       }
     }
     .sheet(isPresented: $open) {
@@ -332,5 +350,20 @@ struct CloudLaneHeaderStateButton: View {
         Circle().fill(ADEColor.warning).frame(width: 8, height: 8).offset(x: -6, y: 6).accessibilityHidden(true)
       }
     }
+  }
+}
+
+private struct TerminalWakePulse: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var bright = false
+
+  var body: some View {
+    Capsule()
+      .fill(ADEColor.accent.opacity(bright ? 0.32 : 0.12))
+      .overlay(Capsule().stroke(ADEColor.accent.opacity(bright ? 1 : 0.55), lineWidth: 1.5))
+      .shadow(color: ADEColor.accent.opacity(bright ? 0.85 : 0.25), radius: bright ? 7 : 2)
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: bright)
+      .onChange(of: reduceMotion, initial: true) { bright = !reduceMotion }
+      .accessibilityHidden(true)
   }
 }

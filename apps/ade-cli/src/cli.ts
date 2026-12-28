@@ -1207,6 +1207,7 @@ export type ParsedCli = {
 
 /** `ade chat create`'s choices, as `--machine cloud` turns them into a lane launch. */
 export type CloudLaneLaunchDraft = {
+  cli?: boolean;
   /** The `chat.createSession` args the command built. */
   create: JsonObject;
   /** The first message (`--prompt`), or null. */
@@ -5961,7 +5962,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   proxy: `${ADE_BANNER}
   ${BRAND.NAME} subscription proxy
 
-  The local proxy runs your Claude, Codex, Grok, Kimi, Devin and Muse sign-ins
+  The local proxy runs your Codex, Grok, Kimi, Devin and Muse sign-ins
   in other harnesses. It needs no sign-in of its own: ${BRAND.NAME} lends it each login
   you already have (access token only) and renews it through that provider's
   own CLI. The status view never prints proxy credentials.
@@ -5969,7 +5970,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex proxy status --text                   Show installation, runtime, and the logins it holds
     $ daex proxy start --text                    Install and start the proxy
     $ daex proxy stop --text                     Stop it
-    $ daex proxy login --provider claude --text  Optional: a separate Claude login only the proxy holds
+    $ daex proxy login --provider codex --text   Optional: a separate Codex login only the proxy holds
     $ daex proxy logout <login-id> --text        Remove a separate proxy login (not a lent one)
 `,
   secrets: `${ADE_BANNER}
@@ -7966,7 +7967,7 @@ const REQUIRED_VALUE_HINTS: Readonly<Record<string, string>> = {
   workSessionId: "a chat, CLI or shell session id (`daex chat list --text` lists chats and CLI sessions; `daex terminal list --text` lists shells)",
   launchProvider: `a provider (--provider ${CHAT_PROVIDER_IDS.join(" | ")}), or shell for a plain terminal`,
   signInProvider: "the provider to sign in, as the first word (daex providers sign-in claude --remote)",
-  proxyProvider: "--provider claude or --provider codex",
+  proxyProvider: "--provider codex",
   chatSessionId: "a chat id (`daex chat list --text` lists them)",
   prId: "a PR number or id (`daex prs list --text` lists them)",
   prUrlOrNumber: "a PR URL or number (`daex prs list --text` lists them)",
@@ -11044,9 +11045,7 @@ function resolveNewChatLaneArgs(args: string[], prompt: string | null): {
  * mean its new lane, and a flag that launch can't take is refused, not dropped.
  */
 function buildNewCloudChatPlan(args: string[], defaultMode: "chat" | "cli", options: CliPlanOptions): CliPlan {
-  if (readNewChatMode(args, defaultMode) === "cli") {
-    throw new CliUsageError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex new chat --machine cloud) or the lane alone (daex lanes create --machine cloud).`);
-  }
+  const mode = readNewChatMode(args, defaultMode);
   const prompt = readNewChatPrompt(args);
   const lane = readLaneId(args);
   if (lane && !isAutoLaneSelector(lane)) throw new CliUsageError("--machine cloud makes a new lane for the chat: leave out --lane.");
@@ -11055,6 +11054,10 @@ function buildNewCloudChatPlan(args: string[], defaultMode: "chat" | "cli", opti
   const laneFlag = findFlagName(args, ["--from", "--on", "--existing-branch", "--branch-name", "--description", "--desc", "--parent-lane", "--parent-lane-id", "--base", "--base-branch"]);
   if (laneFlag) {
     throw new CliUsageError(`${laneFlag} doesn't work with daex new chat --machine cloud yet. To choose the branch, make the lane first: daex lanes create --machine cloud.`);
+  }
+  if (mode === "cli") {
+    const provider = readValue(args, ["--provider"]) ?? "codex";
+    return buildCliSessionStartPlan([...args, ...(prompt ? ["--prompt", prompt] : [])], provider, { laneName });
   }
   return buildChatPlan([
     "create",
@@ -13984,13 +13987,18 @@ function defaultShellLaneId(value: unknown): string {
 function buildCliSessionStartPlan(
   args: string[],
   providerArg?: string,
+  cloud?: { laneName?: string | null },
 ): CliPlan {
   const promptArgs = takeArgsAfterTerminator(args);
-  const laneId = requireValue(readLaneId(args), "laneId");
+  const lane = readLaneId(args);
+  if (cloud && lane && !isAutoLaneSelector(lane)) throw new CliUsageError("--machine cloud makes a new lane. Leave out --lane.");
+  const laneId = cloud ? undefined : requireValue(lane, "laneId");
+  const launchId = cloud ? readValue(args, ["--launch-id"]) : null;
+  const laneName = cloud ? cloud.laneName ?? readValue(args, ["--lane-name"]) : null;
   const rawProvider = requireValue(
     providerArg ??
       readValue(args, ["--provider", "--profile"]) ??
-      firstStandalonePositional(args),
+      firstStandalonePositional(args) ?? (cloud ? "codex" : null),
     "launchProvider",
   );
   const launchOpts = { allowShell: true };
@@ -14000,6 +14008,7 @@ function buildCliSessionStartPlan(
     ? promptArgs.join(" ").trim()
     : readValue(args, ["--message", "--prompt", "--initial-input"]);
   const { instanceId, presetId, credentialId } = readLaunchIdentitySelectors(args, { provider: rawProvider });
+  const noParent = cloud && findFlagName(args, ["--no-parent"]) !== null;
   const lineage = readAgentSpawnLineage(args, { allowSpawnType: provider !== "shell" });
   const requestedPermissionMode = readValue(args, ["--permission-mode", "--permissions"]);
   // Keep an omitted subagent permission unset so the runtime can inherit the
@@ -14045,6 +14054,12 @@ function buildCliSessionStartPlan(
   return {
     kind: "execute",
     label: "shell start cli",
+    ...(cloud ? {
+      cloudLaunch: {
+        cli: true, create: noParent ? { ...input, noParent: true } : input, prompt: asString(input.initialInput), laneName: laneName ?? null,
+        launchId: launchId ? requireCliUuid(launchId, "--launch-id") : null, linearIssue: null, notify: false,
+      },
+    } : {}),
     steps: [actionCallStep("result", "start_cli_session", input)],
   };
 }
@@ -27597,8 +27612,8 @@ function buildProxyPlan(args: string[]): CliPlan {
   }
   if (sub === "login" || sub === "sign-in") {
     const provider = requireValue(readValue(args, ["--provider"]), "proxyProvider").trim().toLowerCase();
-    if (provider !== "claude" && provider !== "codex") {
-      throw new CliUsageError("proxy login --provider must be claude or codex.");
+    if (provider !== "codex") {
+      throw new CliUsageError("proxy login --provider must be codex.");
     }
     return {
       ...base,
@@ -30594,6 +30609,10 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
         : null,
     }
     : null;
+  if ((primary === "shell" || primary === "pty") && isCloudLaneMachineSelector(options.machine)
+    && ["start-cli", "cli", "agent-cli"].includes(args[0] ?? "")) {
+    return buildCliSessionStartPlan(args.slice(1), undefined, {});
+  }
   if (primary === "shell" || primary === "pty") return buildShellPlan(args, options.machineWorkCopy != null, shellRemote);
   if (primary === "terminal" || primary === "term") return buildTerminalPlan(args, shellRemote);
   if (primary === "history") return buildHistoryPlan(args);
@@ -37108,7 +37127,7 @@ async function runServe(
   // The install runs off the boot path, so on a cloud computer a turn that
   // comes first waits for its gate instead of starting with no sign-in written.
   if (!providerLoginStaticOff && isAdeCloudComputer()) holdProviderLoginGate();
-  // Claude passes register their gate hook before the sign-in sync releases the boot hold.
+  // Remove obsolete Claude pass accounts before releasing the boot hold.
   const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
@@ -40615,7 +40634,7 @@ async function runServe(
       text: message.text,
       holdUntilFree: true,
       clientMessageId: message.clientMessageId.slice(0, 128),
-    });
+    }, { resumeIfEnded: true });
     return typed.outcome;
   };
   const waitCloudChatIdle = async (projectId: string, sessionId: string) => {
@@ -41033,8 +41052,7 @@ async function runServe(
         const runtime = await cloudChatRuntime(projectId);
         const row = runtime.sessionService.get(sessionId);
         const { isTrackedAgentCliToolType } = await import("../../desktop/src/shared/types/sessions");
-        if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType)) return "chat";
-        return runtime.ptyService.hasLivePty(sessionId) ? "cli" : "cli_ended";
+        return row?.tracked && isTrackedAgentCliToolType(row.toolType) ? "cli" : "chat";
       },
       typeIntoCli: typeIntoCloudCli,
       // A scout's queued ask goes to the scouts host as an ask (`origin: "bot"`).
@@ -53960,7 +53978,8 @@ async function runParsedCli(
     }
     let executionOptions = parsed.options;
     if (
-      isCloudRunnerSelector(parsed.options.machine)
+      !plan.cloudLaunch
+      && isCloudRunnerSelector(parsed.options.machine)
       && isCloudRunnerRemoteWorkPrimary(parsed.command[0] ?? "")
     ) {
       const mayStart = !parsed.options.machineNoWake && await commandStartsComputer(plan.steps);

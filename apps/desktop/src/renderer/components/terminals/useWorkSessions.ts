@@ -121,6 +121,7 @@ import { PENDING_VOICE_CALL_TTL_MS, requestPendingVoiceCall } from "../chat/pend
 import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
+  accountMachineKeyForTargetId,
   loadMoreForeignSettledSessions,
   machineEntryForBinding,
   patchCrossMachineSessionsPinned,
@@ -4364,6 +4365,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     wakeCarryPendingRef.current = false;
     const wakeProtectedIds = new Set<string>();
     const wakeSwaps = new Map<string, string>();
+    // Send and the header wake both refresh the roster. A live row can
+    // arrive before its copy drops, including in another machine's slice.
+    const view = appStore.getState().workViewByProject[projectStateKey];
+    const candidates = new Set([...(view?.openItemIds ?? []), view?.activeItemId, view?.selectedItemId,
+      ...(view?.gridSets ?? []).flatMap((grid) => grid.sessionIds)]);
+    for (const id of candidates) {
+      if (!id) continue;
+      const saved = savedTerminalAddress(id);
+      if (!saved) continue;
+      const live = sessionsById.get(saved.sessionId);
+      if (!live || live.archivedAt || live.cloudSavedCopy) continue;
+      const source = retainedCrossMachineSlices.find((slice) => slice.online && slice.sessions.includes(live));
+      const target = source?.machineId ?? boundRemoteTargetId;
+      if (!target || (!source && !machineOnline(target))) continue;
+      const key = source?.accountMachineKey ?? accountMachineKeyForTargetId(target) ?? savedChatsMachineKey(target);
+      if (key?.toLowerCase() === saved.machineKey.toLowerCase()) wakeSwaps.set(id, live.id);
+    }
     const boundRestingSlice = boundRemoteTargetId
       ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
       : null;
@@ -4437,9 +4455,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
       || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
       || !isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
-      || !boundRestingSlice
     ) {
       boundRestingRowsRef.current = null;
+    } else if (!boundRestingSlice) {
+      // The connection snapshot can lag removal of the resting slice.
+      for (const id of candidates) {
+        if (id && boundRestingRowsRef.current.rows.has(id)) wakeProtectedIds.add(id);
+      }
     }
     // Record every session already observed for this project before gating on
     // the local authoritative fetch, so a foreign session that arrived first

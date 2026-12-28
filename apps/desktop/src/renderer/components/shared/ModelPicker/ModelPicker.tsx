@@ -230,6 +230,8 @@ export type ModelPickerProps = {
    * after a yes.
    */
   offersAdeFreeModels?: boolean;
+  /** Switches a new CLI draft in place so the Free page can show the account’s chat models. */
+  onSwitchToChat?: () => void;
   /**
    * The chat reports to its parent (`chatReportsToParent`), so it never runs
    * an ADE Free Model: their rows stay listed but look unavailable with the
@@ -316,6 +318,7 @@ export const ModelPicker = memo(function ModelPicker({
   hidePermissionRail = false,
   onOpenHarnessSettings,
   offersAdeFreeModels = false,
+  onSwitchToChat,
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
@@ -353,7 +356,9 @@ export const ModelPicker = memo(function ModelPicker({
   // ADE Free Models come from the account (account level, no pin), read only
   // while the list is open: the ids it lists as available here, chat only.
   const adeFreeOffered = offersAdeFreeModels && harnessLaunchMode === "chat" && !allowCliOnlyModels;
-  const adeFreeState = useCloudAccount(adeFreeOffered && open)?.freeModels ?? null;
+  // A CLI draft can show the allowance without admitting chat models to its catalog.
+  const switchToChat = harnessLaunchMode === "cli" ? onSwitchToChat : undefined;
+  const adeFreeState = useCloudAccount(open && (adeFreeOffered || !!switchToChat))?.freeModels ?? null;
   // The computer the pick runs on, when it is another one (a cloud catalog's isn't `runtimePin`'s):
   // on an older DAEX it lacks the newest free model.
   const windowBinding = useAppStore((state) => state.projectBinding);
@@ -369,7 +374,7 @@ export const ModelPicker = memo(function ModelPicker({
     ? listedAdeFreeModelIds(adeFreeState.modelIds, pickComputerVersion, value).join("\n")
     : "";
   const adeFreeModelIds = useMemo(() => (adeFreeIdsKey ? adeFreeIdsKey.split("\n") : []), [adeFreeIdsKey]);
-  const adeFreeNoBarIdsKey = adeFreeIdsKey && adeFreeState?.noBarModelIds?.length
+  const adeFreeNoBarIdsKey = (adeFreeIdsKey || switchToChat) && adeFreeState?.noBarModelIds?.length
     ? adeFreeState.noBarModelIds.filter((id) => computerRunsAdeFreeModel(id, pickComputerVersion)).join("\n")
     : "";
   const adeFreeNoBarModelIds = useMemo(() => (adeFreeNoBarIdsKey ? adeFreeNoBarIdsKey.split("\n") : []), [adeFreeNoBarIdsKey]);
@@ -867,6 +872,7 @@ export const ModelPicker = memo(function ModelPicker({
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
                 harnessLaunchMode={harnessLaunchMode}
+                {...(switchToChat ? { onSwitchToChat: switchToChat } : {})}
                 activePresetId={activePresetId}
                 cursorAvailabilityMode={cursorAvailabilityMode}
                 allowRegistryExpansion={!constrainToAvailableModelIds}
@@ -903,7 +909,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeNoBarModelIds.length > 0 ? { adeFreeNoBarModelIds } : {})}
                 {...(adeFreeUpgradeModelIds.length > 0 ? { adeFreeUpgradeModelIds } : {})}
                 {...(adeFreeLock ? { adeFreeLock } : {})}
-                {...(adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked && adeFreeState?.usage ? { adeFreeUsage: adeFreeState.usage } : {})}
+                {...(adeFreeState?.usage && (switchToChat || (adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked)) ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
               />
             ) : null}

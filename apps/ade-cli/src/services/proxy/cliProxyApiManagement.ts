@@ -57,7 +57,7 @@ export type CliProxyApiManagementClientOptions = {
   timeoutMs?: number;
 };
 
-export type CliProxyApiProvider = "claude" | "codex";
+export type CliProxyApiProvider = "codex";
 
 export type CliProxyApiCallInput = {
   authIndex?: string;
@@ -147,7 +147,8 @@ export class CliProxyApiManagementClient {
   }
 
   async getAuthUrl(provider: CliProxyApiProvider): Promise<CliProxyApiAuthUrlResponse> {
-    const endpoint = provider === "claude" ? "/anthropic-auth-url" : "/codex-auth-url";
+    if (provider !== "codex") throw new Error("Only Codex supports direct proxy sign-in.");
+    const endpoint = "/codex-auth-url";
     // Only with this does the proxy listen on the localhost port the link comes back to.
     return this.request<CliProxyApiAuthUrlResponse>(`${endpoint}?is_webui=true`);
   }

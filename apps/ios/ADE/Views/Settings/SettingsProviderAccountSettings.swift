@@ -26,10 +26,9 @@ enum ProviderAccountRoutingCopy {
   static let autoStartShort = "One tiny request starts the next window when one ends."
 }
 
-/// The provider has a 5-hour window on this machine, so auto-start means
-/// something (desktop `providerOffersAutoStart`).
+/// Only Codex offers Auto-start, and only when it reports a five-hour window.
 func providerAccountOffersAutoStart(_ provider: ProviderAccountProvider, snapshot: MobileUsageQuotaSnapshot?) -> Bool {
-  (snapshot?.windows ?? []).contains { $0.provider == provider.rawValue && $0.windowType == "five_hour" }
+  provider == .codex && (snapshot?.windows ?? []).contains { $0.provider == provider.rawValue && $0.windowType == "five_hour" }
 }
 
 // MARK: - Account settings

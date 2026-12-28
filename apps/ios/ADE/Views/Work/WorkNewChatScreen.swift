@@ -1533,6 +1533,19 @@ struct WorkNewChatScreen: View {
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
+      if workIsAdeFreeModel(modelId) {
+        selectedPreset = nil
+        selectedModelOption = nil
+        reasoningEffort = ""
+        codexFastMode = false
+        modelId = ""
+        if isCloudSelected {
+          pickCloudModelIfNeeded()
+        } else if let pick = workDefaultModelIdForAvailabilityMode(preferredProvider: provider, mode: .cli) {
+          provider = pick.provider
+          modelId = pick.modelId
+        }
+      }
       // The CLI start records Linear links only. A GitHub choice made in chat
       // mode must not ride the prompt with no session link behind it.
       launchIssues.removeAll { issue in
@@ -1574,6 +1587,7 @@ struct WorkNewChatScreen: View {
         // On ADE Cloud the catalog's flag decides at the start, not this computer's setting.
         fastModeAllowed: isCloudSelected ? true : fastModeAllowed,
         cursorAvailabilityMode: sessionMode == .cli ? .cli : .chat,
+        onSwitchToChat: { pickStart(.chat) },
         lanes: visibleLanes,
         // Custom harnesses are the connected host's own; another machine's list
         // (or ADE Cloud) would offer a preset this launch cannot resolve.
@@ -1750,11 +1764,6 @@ struct WorkNewChatScreen: View {
     selectedMachineKey ?? syncService.focusedMachineKey ?? "primary"
   }
 
-  /// ADE Cloud starts chats only in Chat mode: no suggestion for a CLI start there.
-  private var modelUpgradeSupported: Bool {
-    !(isCloudSelected && sessionMode == .cli)
-  }
-
   /// The machine (the primary one, another, ADE Cloud) and mode the
   /// composer launches on now.
   private var modelUpgradeScope: String {
@@ -1764,7 +1773,7 @@ struct WorkNewChatScreen: View {
   /// The suggestion while the composer is still on the older version, read
   /// from the list of the machine and mode it launches on now.
   private var shownModelUpgrade: WorkModelUpgrade? {
-    guard modelUpgradeSupported, let modelUpgrade, modelUpgrade.fromModelId == modelId, selectedPreset == nil,
+    guard let modelUpgrade, modelUpgrade.fromModelId == modelId, selectedPreset == nil,
           modelUpgradeReadScope == modelUpgradeScope else { return nil }
     return modelUpgrade
   }
@@ -1776,7 +1785,7 @@ struct WorkNewChatScreen: View {
   private func refreshModelUpgrade() async {
     let from = modelId
     let scope = modelUpgradeScope
-    guard modelUpgradeSupported, selectedPreset == nil, workModelNewerVersionName(from) != nil else {
+    guard selectedPreset == nil, workModelNewerVersionName(from) != nil else {
       modelUpgrade = nil
       return
     }
@@ -2193,7 +2202,7 @@ struct WorkNewChatScreen: View {
   /// catalog's default.
   private func pickCloudModelIfNeeded() {
     guard isCloudSelected, cloudProviderEntry?.models.contains(where: { $0.id == modelId }) != true,
-          let pick = cloudLaunches.defaultModel() else { return }
+          let pick = cloudLaunches.defaultModel(cli: sessionMode == .cli) else { return }
     provider = pick.provider
     modelId = pick.modelId
     reasoningEffort = ""

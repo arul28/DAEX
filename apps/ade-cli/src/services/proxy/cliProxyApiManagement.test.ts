@@ -65,10 +65,6 @@ beforeEach(async () => {
       sendJson(response, 200, { files: [file] });
       return;
     }
-    if (route === "GET /v0/management/anthropic-auth-url") {
-      sendJson(response, 200, { status: "ok", url: "https://login.example.test/claude", state: "claude-state" });
-      return;
-    }
     if (route === "GET /v0/management/codex-auth-url") {
       sendJson(response, 200, { status: "ok", url: "https://login.example.test/codex", state: "codex-state" });
       return;
@@ -133,7 +129,6 @@ describe("CLIProxyAPI management client", () => {
     expect(files[0]?.quota?.signals?.remaining).toBe("0.75");
     expect(files[0]?.id_token?.chatgpt_plan_type).toBe("plus");
     expect((files[0]?.cooldowns as { sonnet: null }).sonnet).toBeNull();
-    expect(await client.getAuthUrl("claude")).toMatchObject({ state: "claude-state" });
     expect(await client.getAuthUrl("codex")).toMatchObject({ state: "codex-state" });
     expect(await client.getAuthStatus("pending state")).toEqual({ status: "wait" });
     expect(await client.deleteAuthFile("account one.json")).toEqual({ status: "ok" });
@@ -152,7 +147,7 @@ describe("CLIProxyAPI management client", () => {
     expect(requests.every((request) => request.authorization === "Bearer management-test-key")).toBe(true);
     // Without the flag no listener takes the browser's way back.
     expect(requests.filter(({ path }) => path.includes("-auth-url")).map(({ path }) => path.split("?")[1]))
-      .toEqual(["is_webui=true", "is_webui=true"]);
+      .toEqual(["is_webui=true"]);
     expect(requests.find((request) => request.method === "DELETE")?.path)
       .toBe("/v0/management/auth-files?name=account%20one.json");
     expect(requests.find((request) => request.path === "/v0/management/auth-files/fields")?.body)
