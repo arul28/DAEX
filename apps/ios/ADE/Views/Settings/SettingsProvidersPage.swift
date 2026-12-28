@@ -42,10 +42,6 @@ struct SettingsProvidersPage: View {
   var body: some View {
     let computers = self.computers
     ADESettingsPage(route: .providers) {
-      if let userId = account.identity?.userId {
-        SettingsApiConnectionsCard(syncService: syncService, context: .providers, onToast: { toast = $0 })
-          .id(userId)
-      }
       if connected && !syncService.supportsRemoteAction("ai.getStatus") {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine), tone: .neutral)
       } else if !connected && account.identity == nil {
@@ -721,7 +717,8 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 
 // MARK: - The unified list
 
-/// One list of every provider, then the cloud, then the Agent presets.
+/// One list of every provider and the account's API keys, then the cloud,
+/// then the Agent presets.
 ///
 /// A narrow screen shows the grouped rows. A wide one (the open Duo, an iPad)
 /// shows the desktop's `EverywhereGrid`: one card per provider, two across.
@@ -741,6 +738,27 @@ struct SettingsEverywhereProvidersList: View {
   /// The width the list has, measured, so the grid shows only where two
   /// cards fit side by side.
   @State private var listWidth: CGFloat = 0
+
+  /// A place in the list: a provider, or the account's own API keys.
+  private enum Item: Identifiable {
+    case provider(SettingsEverywhereProvider)
+    case apiKeys
+
+    var id: String {
+      switch self {
+      case .provider(let provider): return provider.id
+      case .apiKeys: return workApiKeysGroupKey
+      }
+    }
+  }
+
+  /// API keys always stands right after GitHub Copilot, as in the model picker.
+  private static func items(_ providers: [SettingsEverywhereProvider]) -> [Item] {
+    var items = providers.map { Item.provider($0) }
+    let copilot = providers.firstIndex { $0.id == "copilot" }
+    items.insert(.apiKeys, at: copilot.map { $0 + 1 } ?? items.endIndex)
+    return items
+  }
 
   /// Two cards across from this width of the column. Below it a card's
   /// computer tags wrap to more lines than a row's do.
@@ -769,24 +787,32 @@ struct SettingsEverywhereProvidersList: View {
     // Keep the same rows in catalogue order while computers and the account
     // answer. A provider can always be opened, including before first use.
     let unchecked = settingsProviderUncheckedNames(providers)
+    let items = Self.items(providers)
 
     if let computer = projectLink, let error = model.read(for: computer.id)?.error {
       SettingsReadErrorCard(title: "Couldn't read the providers on \(computer.name).", message: error, retry: reload)
     }
     ADESettingsSection {
       if showsGrid {
-        grid(providers)
+        grid(items)
       } else {
         VStack(spacing: 9) {
-          ForEach(providers) { provider in
-            row(provider).adeKitCard(padding: nil, radius: 16)
+          ForEach(items) { item in
+            switch item {
+            case .provider(let provider): row(provider).adeKitCard(padding: nil, radius: 16)
+            case .apiKeys: apiKeysRow
+            }
           }
         }
       }
     }
     .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
+    // The tile's count. The store keeps a recent answer and reads nothing while signed out.
+    .task { await connections.load(using: syncService) }
     .navigationDestination(item: $destinationId) { id in
-      if let provider = providers.first(where: { $0.id == id }) {
+      if id == workApiKeysGroupKey {
+        SettingsApiKeysPage(syncService: syncService)
+      } else if let provider = providers.first(where: { $0.id == id }) {
         detail(provider)
       }
     }
@@ -826,20 +852,47 @@ struct SettingsEverywhereProvidersList: View {
   }
 
   /// Two cards across, each row as tall as its taller card.
-  private func grid(_ providers: [SettingsEverywhereProvider]) -> some View {
-    let rows: [(id: String, items: [SettingsEverywhereProvider])] = stride(from: 0, to: providers.count, by: 2).compactMap { start in
-      let slice = Array(providers[start..<min(start + 2, providers.count)])
+  private func grid(_ items: [Item]) -> some View {
+    let rows: [(id: String, items: [Item])] = stride(from: 0, to: items.count, by: 2).compactMap { start in
+      let slice = Array(items[start..<min(start + 2, items.count)])
       guard let first = slice.first else { return nil }
       return (id: first.id, items: slice)
     }
     return Grid(horizontalSpacing: 12, verticalSpacing: 12) {
       ForEach(rows, id: \.id) { row in
         GridRow {
-          ForEach(row.items) { provider in card(provider) }
+          ForEach(row.items) { item in
+            switch item {
+            case .provider(let provider): card(provider)
+            case .apiKeys: apiKeysCard
+            }
+          }
           if row.items.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
         }
       }
     }
+  }
+
+  private var apiKeysRow: some View {
+    Button { destinationId = workApiKeysGroupKey } label: {
+      SettingsApiKeysTile(connectionCount: connections.connections.count)
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+    .adeKitCard(padding: nil, radius: 16)
+    .modifier(SettingsLinkTarget(title: SettingsApiKeysTile.title))
+  }
+
+  private var apiKeysCard: some View {
+    VStack(spacing: 0) {
+      Button { destinationId = workApiKeysGroupKey } label: {
+        SettingsApiKeysTile(connectionCount: connections.connections.count, isCard: true)
+      }
+      .buttonStyle(ADEPressableCardStyle())
+      Spacer(minLength: 0)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    .adeKitCard(padding: nil, radius: 16)
+    .modifier(SettingsLinkTarget(title: SettingsApiKeysTile.title))
   }
 
   /// One provider as a card: the link to its page, and its one-tap Sign in
@@ -1119,6 +1172,48 @@ struct SettingsProviderEverywhereCard: View {
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
     .accessibilityLabel(settingsProviderAccessibilityText(provider))
+  }
+}
+
+/// The account's API keys among the providers, drawn as their row
+/// (`SettingsProviderEverywhereRow`) or their card (`SettingsProviderEverywhereCard`).
+struct SettingsApiKeysTile: View {
+  static let title = "API keys"
+
+  let connectionCount: Int
+  var isCard = false
+
+  private var subtitle: String {
+    switch connectionCount {
+    case 0: return "OpenAI-compatible and more"
+    case 1: return "1 connection"
+    default: return "\(connectionCount) connections"
+    }
+  }
+
+  var body: some View {
+    HStack(alignment: isCard ? .top : .center, spacing: 12) {
+      ADESettingsIconTile(symbol: "key.fill", tint: .violet, size: 36, solid: true)
+        .padding(.top, isCard ? 1 : 0)
+      VStack(alignment: .leading, spacing: isCard ? 3 : 5) {
+        Text(Self.title)
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+        Text(subtitle)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if !isCard { ADESettingsChevron() }
+    }
+    .padding(.horizontal, isCard ? 14 : ADEKit.inset)
+    .padding(.vertical, isCard ? 14 : 12)
+    .frame(maxWidth: .infinity, minHeight: isCard ? nil : 58, alignment: .leading)
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(Self.title), \(subtitle)")
   }
 }
 

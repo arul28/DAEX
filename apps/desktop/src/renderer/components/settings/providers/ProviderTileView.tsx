@@ -6,6 +6,9 @@
  * both places look the same.
  */
 import React from "react";
+import { Key } from "@phosphor-icons/react";
+import { useNavigate } from "react-router-dom";
+import { settingsRouteFor } from "../settingsManifest";
 import { ToolLogo } from "../../terminals/ToolLogos";
 import { DevinMark } from "../../shared/ProviderLogos";
 import { PreviewChip } from "./providerUi";
@@ -26,7 +29,9 @@ const BARE_MARK_TOOLS: ReadonlySet<string> = new Set([
   "claude", "codex", "cursor", "droid", "copilot", "opencode", "qwen", "kimi", "grok",
 ]);
 
-export function providerListMark(descriptor: ProviderDescriptor, size: number): React.ReactNode {
+type TileIdentity = Pick<ProviderDescriptor, "label" | "logo" | "preview"> & { id: string };
+
+export function providerListMark(descriptor: TileIdentity, size: number): React.ReactNode {
   if (descriptor.id === "devin") return <DevinMark size={size} />;
   if (BARE_MARK_TOOLS.has(descriptor.id)) {
     return <ToolLogo toolType={descriptor.id as TerminalToolType} size={size} appearance="provider-mark" />;
@@ -41,6 +46,28 @@ export type ProviderTileFact = {
   /** A line that says why or what to do and must never be cut: it wraps as far as it needs. */
   whole?: boolean;
 };
+
+function ApiKeysTile() {
+  const navigate = useNavigate();
+  return (
+    <ProviderTileView
+      descriptor={{ id: "api-keys", label: "API keys", logo: size => <Key weight="duotone" size={size} className="text-amber-400" /> }}
+      state="unknown"
+      chipLabel={null}
+      chipTone={undefined}
+      accent="var(--color-amber-400)"
+      facts={[{ text: "OpenAI-compatible and more" }]}
+      onOpen={() => navigate(settingsRouteFor("agents.api-connections"))}
+    />
+  );
+}
+
+/** A normal tile that stays visible even if Copilot is folded under Not set up. */
+export function withApiKeysTile(tiles: (React.ReactElement | null)[]) {
+  const index = tiles.findIndex(tile => tile?.key === "copilot");
+  const position = index === -1 ? tiles.length : index + 1;
+  return [...tiles.slice(0, position), <ApiKeysTile key="api-keys" />, ...tiles.slice(position)];
+}
 
 export type ProviderTileAction =
   | {
@@ -71,7 +98,7 @@ export function ProviderTileView({
   row,
   wrapFacts = false,
 }: {
-  descriptor: ProviderDescriptor;
+  descriptor: TileIdentity;
   /** Drives the tile's dim and fact colour (`data-state`). */
   state: string;
   /** Null: no chip. */

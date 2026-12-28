@@ -19,7 +19,7 @@ import { Dialog, confirmDialog } from "../../../ui/dialog";
 import { availableProviderDescriptors } from "../descriptors";
 import { providerBrand } from "../providerBrand";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
-import { ProviderTileView, type ProviderTileAction } from "../ProviderTileView";
+import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
 import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
 import { useHomeComposerDraftStore } from "../../../home/homeLayout";
 import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
@@ -223,7 +223,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
             {openCodeOnly
-              ? "OpenCode runs the models you choose in API connections. You can also use an OpenRouter key."
+              ? "OpenCode can use your API keys or an OpenRouter key."
               : onOpenAccounts
               ? `Claude Code and Codex use the accounts on your computers. API keys saved here are for ${BRAND.CLOUD_NAME} chats.`
               : sharingOff
@@ -269,7 +269,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
           />
         ) : null}
         <div className="ade-pvl-grid">
-          {tiles.map(({ descriptor, signIn: saved, tile }) => {
+          {withApiKeysTile(tiles.map(({ descriptor, signIn: saved, tile }) => {
             const openCode = descriptor.id === "opencode";
             if (openCodeOnly && !openCode) return null;
             const brand = providerBrand(descriptor.id);
@@ -299,7 +299,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
                 wrapFacts
               />
             );
-          })}
+          }))}
         </div>
       </section>
       {active && signingIn?.machine ? (

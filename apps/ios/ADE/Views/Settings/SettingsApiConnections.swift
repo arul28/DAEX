@@ -1,6 +1,22 @@
 import SwiftUI
 
-/// Shared by the Providers overview and OpenCode. All edits go through
+/// The page behind Providers' "API keys" tile: every saved connection, with
+/// add and edit. It needs no connected computer.
+struct SettingsApiKeysPage: View {
+  let syncService: SyncService
+  @ObservedObject private var account = AccountService.shared
+  @State private var toast: ADEToastMessage?
+
+  var body: some View {
+    ADESettingsPage(title: SettingsApiKeysTile.title) {
+      SettingsApiConnectionsCard(syncService: syncService, context: .providers, onToast: { toast = $0 })
+        .id(account.identity?.userId)
+    }
+    .adeToast($toast)
+  }
+}
+
+/// Shared by the API keys page and OpenCode. All edits go through
 /// the account service, including when no computer is connected.
 struct SettingsApiConnectionsCard: View {
   enum Context {
@@ -343,6 +359,7 @@ struct SettingsApiConnectionEditorSheet: View {
   @State private var whereTouchedByUser: Bool
 
   @State private var models: [String]
+  @State private var nicknames: SettingsApiModelNicknames
   @State private var discoveredModels: [String] = []
   @State private var manualModelInput = ""
   @State private var modelSearchQuery = ""
@@ -379,6 +396,7 @@ struct SettingsApiConnectionEditorSheet: View {
       ?? IntegrationWhereScope(whereMode: .only, machines: [IntegrationWhereScope.cloudKey]))
     _whereTouchedByUser = State(initialValue: existing != nil)
     _models = State(initialValue: existing?.models ?? [])
+    _nicknames = State(initialValue: SettingsApiModelNicknames(existing?.modelNicknames ?? [:]))
     _selectedTestModel = State(initialValue: existing?.testedModel ?? existing?.models.first ?? "")
     _testedModel = State(initialValue: existing?.testedModel)
   }
@@ -987,6 +1005,10 @@ struct SettingsApiConnectionEditorSheet: View {
       }
     }
 
+    if !models.isEmpty {
+      SettingsApiModelNicknamesSection(models: models, nicknames: nicknames, disabled: isWaiting)
+    }
+
     // Test model (public HTTPS when at least one model is selected)
     if canCheck && !models.isEmpty {
       ADESettingsSection(
@@ -1111,6 +1133,7 @@ struct SettingsApiConnectionEditorSheet: View {
     key = ""
     for index in headers.indices { headers[index].value = "" }
     models = []
+    nicknames.values = [:]
     selectedTestModel = ""
     manualModelInput = ""
     extraChipsLimit = 16
@@ -1301,6 +1324,7 @@ struct SettingsApiConnectionEditorSheet: View {
     }
     let draft = currentWireDraft(creatingWith: createId)
     let selectedModels = ApiConnectionValidation.normalizeModelIds(models)
+    let modelNicknames = nicknames.values
     let verifiedModel = testedModel.flatMap { selectedModels.contains($0) ? $0 : nil }
     let revision = existing == nil ? "absent" : existing?.revision
     let isNew = existing == nil
@@ -1316,6 +1340,7 @@ struct SettingsApiConnectionEditorSheet: View {
         let saved = try await store.save(
           draft: draft,
           models: selectedModels,
+          modelNicknames: modelNicknames,
           testedModel: verifiedModel,
           revision: revision,
           using: syncService
@@ -1354,6 +1379,101 @@ struct SettingsApiConnectionEditorSheet: View {
         )
         ADEHaptics.error()
       }
+    }
+  }
+}
+
+/// The nicknames being edited. A plain reference, so typing one redraws only
+/// its own row and never the sheet with its model lists.
+private final class SettingsApiModelNicknames {
+  var values: [String: String]
+
+  init(_ values: [String: String]) {
+    self.values = values
+  }
+}
+
+/// One optional nickname per selected model.
+private struct SettingsApiModelNicknamesSection: View {
+  private static let visibleLimit = 20
+
+  let models: [String]
+  let nicknames: SettingsApiModelNicknames
+  let disabled: Bool
+
+  @State private var search = ""
+
+  var body: some View {
+    let searchable = models.count > Self.visibleLimit
+    let needle = searchable ? search.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    let matches = needle.isEmpty ? models : models.filter { $0.localizedCaseInsensitiveContains(needle) }
+    ADESettingsSection(
+      "Model nicknames",
+      hint: "Optional. A nickname replaces the connection name and model ID in the model picker."
+    ) {
+      VStack(alignment: .leading, spacing: 10) {
+        if searchable {
+          SettingsConnectionSearchField(
+            placeholder: "Search \(models.count) selected models",
+            text: $search,
+            clearLabel: "Clear nickname search"
+          )
+        }
+        ADESettingsRows {
+          if matches.isEmpty {
+            ADESettingsRow("No matches for “\(needle)”", hint: "Search by model ID.")
+          } else {
+            ForEach(Array(matches.prefix(Self.visibleLimit)), id: \.self) { id in
+              SettingsApiModelNicknameRow(modelId: id, nicknames: nicknames, disabled: disabled)
+            }
+          }
+        }
+        if matches.count > Self.visibleLimit {
+          Text("Showing \(Self.visibleLimit) of \(matches.count) models. Search to narrow the list.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+    }
+  }
+}
+
+private struct SettingsApiModelNicknameRow: View {
+  let modelId: String
+  let nicknames: SettingsApiModelNicknames
+  let disabled: Bool
+
+  @State private var text: String
+
+  init(modelId: String, nicknames: SettingsApiModelNicknames, disabled: Bool) {
+    self.modelId = modelId
+    self.nicknames = nicknames
+    self.disabled = disabled
+    _text = State(initialValue: nicknames.values[modelId] ?? "")
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(modelId)
+        .font(.adeMono(12))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .accessibilityHidden(true)
+      TextField("", text: $text, prompt: Text("Add a nickname").foregroundStyle(ADEColor.textMuted))
+        .font(.system(size: 15))
+        .foregroundStyle(ADEColor.textPrimary)
+        .autocorrectionDisabled(true)
+        .submitLabel(.done)
+        .disabled(disabled)
+        .accessibilityLabel("Nickname for \(modelId)")
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+    .onChange(of: text) { _, next in
+      let capped = ApiConnectionValidation.cappedNickname(next)
+      nicknames.values[modelId] = capped
+      if capped != next { text = capped }
     }
   }
 }

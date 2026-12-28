@@ -5,7 +5,7 @@ import { DAEX_CLOUD_WHERE_KEY, formatWhereLabel, whereAllowsMachine } from "../.
 import { useStreamerMode } from "../../../../lib/streamerMode";
 import { ProviderLogo } from "../../../shared/ProviderLogos";
 import { ApiConnectionDialog } from "./ApiConnectionDialog";
-import type { ApiConnection, ConnectionActions, ConnectionComputer } from "./apiConnection";
+import { formatModelWithNickname, getModelNickname, type ApiConnection, type ConnectionActions, type ConnectionComputer } from "./apiConnection";
 import "./apiConnections.css";
 
 type Props = {
@@ -63,14 +63,17 @@ const ConnectionRows = memo(function ConnectionRows({ connections, machines, sta
           ? machines.find(m => m.key !== DAEX_CLOUD_WHERE_KEY && connection.where.machines.includes(m.key))
           : undefined;
         const access = pair ? pair.name + " + Cloud" : formatWhereLabel(connection.where, machines);
+        const testedLabel = connection.testedModel
+          ? formatModelWithNickname(connection.testedModel, getModelNickname(connection.modelNicknames, connection.testedModel))
+          : undefined;
         return <div className="apc-row" key={connection.id}>
           <span className="apc-mark" data-format={connection.format} data-ph-mask="">
             {mark ? <ProviderLogo family={mark} size={23} /> : Array.from(connection.name)[0]?.toUpperCase()}
           </span>
           <div className="apc-identity" data-ph-mask="">
             <div><strong>{connection.name}</strong>
-              {connection.testedModel
-                ? <span className="apc-ok" title={connection.testedModel + " replied during setup"}><CheckCircle weight="fill" /> Tested</span>
+              {testedLabel
+                ? <span className="apc-ok" title={testedLabel + " replied during setup"}><CheckCircle weight="fill" /> Tested</span>
                 : <span>Untested</span>}
             </div>
             <div>

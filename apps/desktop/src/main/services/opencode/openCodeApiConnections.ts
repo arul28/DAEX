@@ -3,6 +3,8 @@ import {
   apiConnectionId,
   apiConnectionPrefix,
   connectionBasePath,
+  connectionModelName,
+  hasTestedApiKey,
   isLoopback,
   isOpenCodeApiConnectionProviderId,
   OPENCODE_API_CONNECTION_PROVIDER_PREFIX,
@@ -10,7 +12,7 @@ import {
   type ApiFormat,
   type StoredApiConnection,
 } from "../../../shared/apiConnections";
-import { decodeOpenCodeRegistryId } from "../../../shared/modelRegistry";
+import { decodeOpenCodeRegistryId, type ModelDescriptor } from "../../../shared/modelRegistry";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
 import {
   DEFAULT_WHERE_SCOPE,
@@ -254,6 +256,8 @@ function computeFingerprints(connections: ReadonlyMap<string, StoredApiConnectio
     format: conn.format,
     baseUrl: conn.baseUrl,
     models: conn.models,
+    modelNicknames: conn.modelNicknames,
+    apiKeyTested: hasTestedApiKey(conn),
   }))));
   return { fullFingerprint, catalogFingerprint };
 }
@@ -650,7 +654,7 @@ async function runSync(options: SyncOpenCodeApiConnectionsOptions): Promise<Sync
   };
 
   if (changed) notifyServers(log);
-  if (changed || firstRead) {
+  if (changed || catalogChanged || firstRead) {
     notifyInventory({ modelsMayHaveChanged: catalogChanged, outdated: changed && !firstRead }, log);
   }
   if (changed) {
@@ -807,6 +811,24 @@ export function openCodeInventoryRowAllowed(providerId: string | null | undefine
   enforceAccountOwnershipSync();
   const connection = state.connections.get(providerId!.slice(OPENCODE_API_CONNECTION_PROVIDER_PREFIX.length));
   return connection !== undefined && (modelId === undefined || connection.models.includes(modelId));
+}
+
+// Picker metadata belongs to the current vault snapshot. A nickname edit or
+// retest doesn't require restarting a server or re-probing a sleeping machine.
+const modelSets = new WeakMap<StoredApiConnection, Set<string>>();
+export function scopedInventoryModel(model: ModelDescriptor): ModelDescriptor | null {
+  if (!isOpenCodeApiConnectionProviderId(model.openCodeProviderId)) return model;
+  enforceAccountOwnershipSync();
+  const row = state.connections.get(model.openCodeProviderId!.slice(OPENCODE_API_CONNECTION_PROVIDER_PREFIX.length));
+  const id = model.openCodeModelId;
+  if (!row || !id) return null;
+  let selected = modelSets.get(row);
+  if (!selected) modelSets.set(row, selected = new Set(row.models));
+  if (!selected.has(id)) return null;
+  const displayName = connectionModelName(row, id);
+  const apiKeyTested = hasTestedApiKey(row);
+  if (model.displayName === displayName && model.apiKeyTested === apiKeyTested && model.apiConnectionName === row.name) return model;
+  return { ...model, displayName, apiKeyTested, apiConnectionName: row.name };
 }
 
 /** Test hook: clear configuration and in-memory state. */

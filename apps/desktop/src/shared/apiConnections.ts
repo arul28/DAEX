@@ -26,13 +26,18 @@ export type ConnectionDetails = {
 };
 
 // No secrets in the list, even when the viewer can edit this connection.
-export type ApiConnection = ConnectionDetails & {
-  id: string;
+type ConnectionModels = {
   models: string[];
+  /** Display only. Model IDs stay unchanged for tests, launches, recents and saved chats. */
+  modelNicknames?: Record<string, string>;
+  testedModel?: string;
+};
+
+export type ApiConnection = ConnectionDetails & ConnectionModels & {
+  id: string;
   revision?: string;
   keyTail?: string;
   headerNames: string[];
-  testedModel?: string;
 };
 
 export type ConnectionDraft = ConnectionDetails & {
@@ -42,16 +47,12 @@ export type ConnectionDraft = ConnectionDetails & {
 };
 
 
-export type StoredApiConnection = ConnectionDraft & {
-  id: string;
-  models: string[];
-  testedModel?: string;
-};
+export type StoredApiConnection = ConnectionDraft & ConnectionModels & { id: string };
 export type ApiConnectionOperation =
   | { action: "list" }
   | { action: "models"; draft: ConnectionDraft }
   | { action: "test"; draft: ConnectionDraft; model: string }
-  | { action: "save"; draft: ConnectionDraft; models: string[]; testedModel?: string; revision?: string }
+  | ({ action: "save"; draft: ConnectionDraft; revision?: string } & ConnectionModels)
   | { action: "remove"; id: string; revision: string };
 
 export type ApiConnectionResult = {
@@ -66,6 +67,23 @@ export const apiConnectionPath = "/cloud/api-connections";
 export const apiConnectionId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 export const OPENCODE_API_CONNECTION_PROVIDER_PREFIX = "daex-";
+
+/** Metadata for the picker only. It never grants access to a model or a computer. */
+export type ApiModelMetadata = { apiConnectionName?: string; apiKeyTested?: boolean };
+
+export function apiModelMetadata(model: ApiModelMetadata): ApiModelMetadata {
+  return model.apiConnectionName ? { apiConnectionName: model.apiConnectionName, apiKeyTested: model.apiKeyTested === true } : {};
+}
+
+export function connectionModelName(row: Pick<ApiConnection, "name" | "modelNicknames">, model: string): string {
+  return row.modelNicknames && Object.hasOwn(row.modelNicknames, model)
+    ? row.modelNicknames[model]!
+    : row.name + " · " + model;
+}
+
+export function hasTestedApiKey(row: ApiConnection | StoredApiConnection): boolean {
+  return !!row.testedModel && !!("key" in row ? row.key : row.keyTail);
+}
 
 export function isOpenCodeApiConnectionProviderId(providerId: string | null | undefined): boolean {
   if (!providerId?.startsWith(OPENCODE_API_CONNECTION_PROVIDER_PREFIX)) return false;
@@ -162,9 +180,9 @@ export function validConnectionModel(id: unknown): id is string {
 
 /** The only projection exposed by the account service. Never spread a stored record into a reply. */
 export function apiConnectionSummary(row: StoredApiConnection, revision: string): ApiConnection {
-  const { id, name, baseUrl, format, where, models, testedModel, key, headers } = row;
+  const { id, name, baseUrl, format, where, models, testedModel, key, headers, modelNicknames } = row;
   return {
-    id, name, baseUrl, format, where, models, testedModel, revision,
+    id, name, baseUrl, format, where, models, testedModel, revision, modelNicknames,
     keyTail: key ? (key.length > 8 ? key.slice(-4) : "••••") : undefined,
     headerNames: headers.map(h => h.name),
   };
@@ -179,8 +197,18 @@ export function parseStoredApiConnection(value: string): StoredApiConnection | n
     if (!raw.models.every(validConnectionModel) || draft.headers.some(h => !h.value.trim())) return null;
     if (!draft.key && draft.format === "responses") return null;
     if (!draft.key && !draft.headers.length && !isLoopback(new URL(draft.baseUrl))) return null;
-    const models = [...new Set<string>(raw.models)];
+    const selected = new Set<string>(raw.models);
+    const models = [...selected];
+    const names: [string, string][] = [];
+    if (raw.modelNicknames !== undefined) {
+      if (!object(raw.modelNicknames)) return null;
+      for (const [model, nickname] of Object.entries(raw.modelNicknames)) {
+        if (!selected.has(model)) continue;
+        if (!textField(nickname, 80)) return null;
+        if (nickname.trim()) names.push([model, nickname.trim()]);
+      }
+    }
     const testedModel = typeof raw.testedModel === "string" && models.includes(raw.testedModel) ? raw.testedModel : undefined;
-    return { ...draft, id: draft.id, models, testedModel };
+    return { ...draft, id: draft.id, models, testedModel, ...(names.length ? { modelNicknames: Object.fromEntries(names) } : {}) };
   } catch { return null; }
 }

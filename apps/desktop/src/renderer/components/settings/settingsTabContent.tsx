@@ -195,10 +195,6 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     );
   }, [location.pathname, navigate, place, searchParams]);
 
-  // Each connection shows its own computer access. Keep the editor outside
-  // the machine-specific section so a disconnect cannot close it.
-  const connections = <AccountApiConnections />;
-
   const hasActiveSignIn = useHasActiveSignIn();
   const machineId = machine?.machineId ?? null;
   const machineOnline = Boolean(machine?.online);
@@ -224,6 +220,12 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     );
   };
 
+  // The account editor stays mounted across reconnects and opens directly
+  // from both the provider tile and the model picker's Settings shortcut.
+  if (decodeSettingsHash(location.hash) === "api-connections") {
+    return <ModernPage><AccountApiConnections /></ModernPage>;
+  }
+
   if (providerId === "claude") {
     return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
@@ -234,7 +236,6 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     const codexOpen = providerId === "codex";
     return (
       <ModernPage>
-        {codexOpen ? null : connections}
         {codexOpen ? (
           <WebCodexAccounts connected={!accountProviders} onBack={() => handleProviderChange(null)} />
         ) : (
@@ -253,7 +254,7 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
   if (providerId) {
     return (
       <>
-        {providerId === "opencode" && <div className="mb-6">{connections}</div>}
+        {providerId === "opencode" && <button className="kit-btn mb-4" type="button" onClick={() => navigate(settingsRouteFor("agents.api-connections"))}>Manage API keys</button>}
         {onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />)}
       </>
     );
@@ -261,7 +262,6 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
 
   return (
     <ModernPage>
-      {connections}
       {onMachine(
         <ProvidersSection
           providerParam={null}

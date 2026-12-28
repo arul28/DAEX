@@ -17,6 +17,7 @@ import {
   __resetOpenCodeApiConnectionsForTests,
   configureOpenCodeApiConnections,
   ensureOpenCodeApiConnectionsLoaded,
+  syncOpenCodeApiConnections,
   purgeOpenCodeApiConnections,
 } from "./openCodeApiConnections";
 import {
@@ -106,6 +107,21 @@ afterEach(() => {
 });
 
 describe("saved OpenCode inventory and account API connections", () => {
+  it("updates a verified key's nickname on the same route and drops verification on a rotation", async () => {
+    await probe();
+    connections[0] = { ...connections[0]!, testedModel: "m1", modelNicknames: { m1: "Daily model" } };
+    await syncOpenCodeApiConnections({ pullVault: true });
+    expect(peek()?.descriptors.find(m => m.id === ACCOUNT_MODEL)).toMatchObject({
+      displayName: "Daily model", apiConnectionName: NAME, apiKeyTested: true, openCodeModelId: "m1",
+    });
+    expect(server.acquire).toHaveBeenCalledTimes(1);
+    connections[0] = { ...connections[0]!, key: "rotated-fixture", testedModel: undefined };
+    await syncOpenCodeApiConnections({ pullVault: true });
+    // A different key invalidates the entire cached runtime configuration.
+    expect(peek()).toBeNull();
+    expect((await probe()).descriptors.find(m => m.id === ACCOUNT_MODEL)?.apiKeyTested).toBe(false);
+  });
+
   it("draws the saved list at a cold start, adds account models once read, and starts no server for it", async () => {
     expect((await probe()).modelIds.sort()).toEqual([OWN_MODEL, ACCOUNT_MODEL].sort());
     restart();

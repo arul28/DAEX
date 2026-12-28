@@ -108397,6 +108397,9 @@ export function createAgentChatService(args: {
                     ? { cursorCliVariants: descriptor.cursorCliVariants }
                     : {}),
                 ...(entry?.info.cursorMaxModeOnly ?? descriptor.cursorMaxModeOnly ? { cursorMaxModeOnly: true } : {}),
+                ...(descriptor.apiConnectionName ? {
+                  apiConnectionName: descriptor.apiConnectionName, apiKeyTested: descriptor.apiKeyTested,
+                } : {}),
                 ...(descriptor.openCodeFast ? { openCodeFast: descriptor.openCodeFast } : {}),
                 ...(runtimeProvider === "copilot" ? {
                   supportedContextTiers: descriptor.supportedContextTiers ?? entry?.info.supportedContextTiers ?? [],

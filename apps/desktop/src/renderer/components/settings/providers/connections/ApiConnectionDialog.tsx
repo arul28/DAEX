@@ -1,12 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle, Key, MagnifyingGlass, Plus, X } from "@phosphor-icons/react";
+import { CheckCircle, Key, MagnifyingGlass, PencilSimple, Plus, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../../../shared/whereScope";
 import { useStreamerMode } from "../../../../lib/streamerMode";
 import { Dialog } from "../../../ui/dialog";
 import { WhereScopePicker } from "../../integrations/WhereScopePicker";
 import { apiBase, isLoopback, responsesKeyRequired, validApiHeader, validConnectionModel } from "../../../../../shared/apiConnections";
-import { API_FORMATS, ConnectionError, type ApiConnection, type ApiFormat, type ConnectionActions, type ConnectionComputer, type ConnectionDraft } from "./apiConnection";
+import {
+  API_FORMATS,
+  ConnectionError,
+  MODEL_NICKNAME_MAX,
+  buildModelNicknames,
+  formatModelWithNickname,
+  getModelNickname,
+  sanitizeModelNickname,
+  type ApiConnection,
+  type ApiFormat,
+  type ConnectionActions,
+  type ConnectionComputer,
+  type ConnectionDraft,
+} from "./apiConnection";
 import "./apiConnections.css";
 
 type Props = {
@@ -33,18 +46,40 @@ function startingDraft(existing: ApiConnection | undefined, machines: readonly C
   };
 }
 
+function startingModelNicknames(existing: ApiConnection | undefined): Record<string, string> {
+  const map = Object.create(null) as Record<string, string>;
+  if (!existing?.modelNicknames) return map;
+  return Object.assign(map, buildModelNicknames(existing.models, existing.modelNicknames));
+}
+
+function withNicknameEntry(
+  prev: Readonly<Record<string, string>>,
+  modelId: string,
+  rawValue: string,
+): Record<string, string> {
+  const next = Object.assign(Object.create(null) as Record<string, string>, prev);
+  const cleaned = sanitizeModelNickname(rawValue);
+  if (cleaned) next[modelId] = cleaned;
+  else delete next[modelId];
+  return next;
+}
+
 export function ApiConnectionDialog({ existing, machines, actions, onClose }: Props) {
   const privateMode = useStreamerMode();
   const [draft, setDraft] = useState(() => startingDraft(existing, machines));
   const [createId] = useState(() => crypto.randomUUID());
   const [models, setModels] = useState(existing?.models ?? []);
+  const [modelNicknames, setModelNicknames] = useState<Record<string, string>>(() => startingModelNicknames(existing));
+  const [editingModel, setEditingModel] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState("");
   const [choosing, setChoosing] = useState(false);
   const [listed, setListed] = useState<string[]>([]);
   const [manual, setManual] = useState("");
   const [query, setQuery] = useState("");
+  const [selectedQuery, setSelectedQuery] = useState("");
   const [removing, setRemoving] = useState(false);
   const [testChoice, setTestChoice] = useState(existing?.testedModel ?? "");
-  const [extraLimit, setExtraLimit] = useState(12);
+  const [selectedLimit, setSelectedLimit] = useState(12);
   const [tested, setTested] = useState(existing?.testedModel);
   const nextHeader = useRef(draft.headers.length);
   const [busy, setBusy] = useState<"list" | "test" | "save" | null>(null);
@@ -52,7 +87,16 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
   const request = useRef<AbortController | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const manualRef = useRef<HTMLInputElement>(null);
+  const nicknameInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    if (!editingModel) return;
+    const input = nicknameInputRef.current;
+    if (!input) return;
+    input.scrollIntoView({ block: "nearest" });
+    input.focus();
+    input.select();
+  }, [editingModel]);
 
   const format = API_FORMATS[draft.format];
   const address = apiBase(draft.baseUrl.trim());
@@ -71,16 +115,21 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
     ((keepKey && !draft.key.trim()) || draft.headers.some(h => !h.value.trim()));
   const patch = (next: Partial<EditorDraft>) => {
     const switching = next.format !== undefined || next.baseUrl !== undefined;
+    const credentialsChanged = switching || next.key !== undefined || next.headers !== undefined;
     setDraft(prev => switching ? {
       ...prev, ...next, key: "", headers: prev.headers.map(h => ({ ...h, value: "" })),
     } : { ...prev, ...next });
     if (switching) {
       setModels([]);
+      setModelNicknames(Object.create(null) as Record<string, string>);
+      setEditingModel(null);
+      setEditingDraft("");
+      setSelectedQuery("");
       setManual("");
       setTestChoice("");
-      setExtraLimit(12);
+      setSelectedLimit(12);
     }
-    if (next.name === undefined && next.where === undefined) {
+    if (credentialsChanged) {
       setListed([]);
       setTested(undefined);
       setQuery("");
@@ -136,7 +185,17 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
         await actions.test(details, computer!.key, testModel, signal);
         if (!signal.aborted) setTested(testModel);
       } else {
-        await actions.save(existing ? details : { ...details, id: createId }, models, tested, existing ? existing.revision : "absent");
+        const effectiveNicknames = editingModel
+          ? withNicknameEntry(modelNicknames, editingModel, editingDraft)
+          : modelNicknames;
+        const savedNicknames = buildModelNicknames(models, effectiveNicknames);
+        await actions.save(
+          existing ? details : { ...details, id: createId },
+          models,
+          savedNicknames,
+          tested,
+          existing ? existing.revision : "absent",
+        );
         if (!signal.aborted) onClose();
       }
     } catch (err) {
@@ -150,26 +209,83 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
       if (!signal.aborted) setBusy(null);
     }
   };
+  const commitEditingNickname = () => {
+    if (!editingModel) return;
+    const targetId = editingModel;
+    const draftValue = editingDraft;
+    setModelNicknames(prev => withNicknameEntry(prev, targetId, draftValue));
+    setEditingModel(null);
+    setEditingDraft("");
+  };
+  const startEditingNickname = (id: string) => {
+    if (editingModel === id) return;
+    if (editingModel) {
+      const prevId = editingModel;
+      const prevDraft = editingDraft;
+      setModelNicknames(prev => withNicknameEntry(prev, prevId, prevDraft));
+    }
+    setEditingModel(id);
+    setEditingDraft(getModelNickname(modelNicknames, id) ?? "");
+  };
+  const cancelEditingNickname = () => {
+    setEditingModel(null);
+    setEditingDraft("");
+  };
+  const clearEditingNickname = (id: string) => {
+    setModelNicknames(prev => withNicknameEntry(prev, id, ""));
+    setEditingModel(null);
+    setEditingDraft("");
+  };
   const changeModels = (next: string[]) => {
     setModels(next);
     if (tested && !next.includes(tested)) setTested(undefined);
+    if (editingModel && !next.includes(editingModel)) {
+      setEditingModel(null);
+      setEditingDraft("");
+    }
     setError(undefined);
   };
   const addManual = () => {
     const ids = manual.split(",").map(id => id.trim()).filter(Boolean);
     if (!ids.length || !ids.every(validConnectionModel)) return setError("Enter a valid model ID or deployment name.");
-    changeModels([...new Set([...models, ...ids])]);
+    const next = [...new Set([...models, ...ids])];
+    changeModels(next);
+    if (next.length > selectedLimit && next.length <= 24) setSelectedLimit(next.length);
     setManual("");
   };
   const catalog = useMemo(() => listed.map(id => ({ id, lookup: id.toLowerCase() })), [listed]);
   const needle = query.trim().toLowerCase();
-  const filtered = useMemo(() => needle ? catalog.filter(item => item.lookup.includes(needle)) : catalog, [catalog, needle]);
+  const filtered = useMemo(() => {
+    if (!needle) return catalog;
+    return catalog.filter(item => {
+      if (item.lookup.includes(needle)) return true;
+      const nickname = getModelNickname(modelNicknames, item.id);
+      return nickname ? nickname.toLowerCase().includes(needle) : false;
+    });
+  }, [catalog, needle, modelNicknames]);
   const visible = useMemo(() => filtered.slice(0, 100), [filtered]);
-  const extras = useMemo(() => {
-    const inView = new Set(visible.map(item => item.id));
-    return models.filter(id => !inView.has(id));
-  }, [models, visible]);
-  const testOptions = useMemo(() => models.map(id => <option key={id} value={id}>{id}</option>), [models]);
+  const selectedNeedle = selectedQuery.trim().toLowerCase();
+  const selectedFiltered = useMemo(() => {
+    if (!selectedNeedle) return models;
+    return models.filter(id => {
+      if (id === editingModel) return true;
+      if (id.toLowerCase().includes(selectedNeedle)) return true;
+      const nickname = getModelNickname(modelNicknames, id);
+      return nickname ? nickname.toLowerCase().includes(selectedNeedle) : false;
+    });
+  }, [models, selectedNeedle, modelNicknames, editingModel]);
+  const selectedVisible = useMemo(() => {
+    const slice = selectedFiltered.slice(0, selectedLimit);
+    if (editingModel && selected.has(editingModel) && !slice.includes(editingModel)) {
+      return [editingModel, ...slice];
+    }
+    return slice;
+  }, [selectedFiltered, selectedLimit, editingModel, selected]);
+  const hiddenSelectedCount = Math.max(0, selectedFiltered.length - selectedVisible.length);
+  const testOptions = useMemo(() => models.map(id => (
+    <option key={id} value={id}>{formatModelWithNickname(id, getModelNickname(modelNicknames, id))}</option>
+  )), [models, modelNicknames]);
+  const testedLabel = tested ? formatModelWithNickname(tested, getModelNickname(modelNicknames, tested)) : undefined;
   const manualLabel = azure ? "Deployment name" : "Model ID";
   const waiting = Boolean(busy);
   if (removing && existing && actions.remove) {
@@ -196,11 +312,15 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
       description={choosing ? draft.name + "  ·  " + address?.host : "Use your own endpoint and key with OpenCode."}
       initialFocusRef={choosing ? manualRef : nameRef} focusKey={choosing ? "models" : "connection"}
       dismissible={busy !== "save"} closeOnScrimClick={false}
+      onEscapeKeyDown={editingModel ? event => {
+        event.preventDefault();
+        cancelEditingNickname();
+      } : undefined}
       footerStart={!choosing && existing && actions.remove
         ? <button type="button" className="kit-btn kit-btn-ghost" data-tone="crit" onClick={() => { setError(undefined); setRemoving(true); }}>Remove</button>
         : <span className="apc-step">Step {choosing ? 2 : 1} of 2</span>}
       actions={choosing ? [
-        { label: "Back", variant: "secondary", disabled: waiting, onClick: () => { setChoosing(false); setError(undefined); } },
+        { label: "Back", variant: "secondary", disabled: waiting, onClick: () => { commitEditingNickname(); setChoosing(false); setError(undefined); } },
         { label: busy === "save" ? "Saving…" : "Save connection", variant: "solid", disabled: waiting || !models.length || !!manual.trim(), onClick: () => void ask("save") },
       ] : [
         { label: "Cancel", variant: "secondary", onClick: onClose },
@@ -257,11 +377,31 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
             <div className="apc-line"><strong>Available models</strong><span>{models.length} selected</span></div>
             {listed.length > 6 && <label className="apc-search"><MagnifyingGlass /><input className="kit-input" placeholder="Search models" aria-label="Search models" value={query} onChange={e => setQuery(e.target.value)} /></label>}
             <div className="apc-options">
-              {visible.map(({ id }) => <label key={id}>
-                <input type="checkbox" disabled={waiting} checked={selected.has(id)}
-                  onChange={e => changeModels(e.target.checked ? [...models, id] : models.filter(m => m !== id))} />
-                {id}
-              </label>)}
+              {visible.map(({ id }) => {
+                const isSelected = selected.has(id);
+                const nickname = isSelected ? getModelNickname(modelNicknames, id) : undefined;
+                const displayNickname = nickname && nickname !== id ? nickname : undefined;
+                return <div key={id} className="apc-option">
+                  <label>
+                    <input type="checkbox" disabled={waiting} checked={isSelected}
+                      onChange={e => changeModels(e.target.checked ? [...models, id] : models.filter(m => m !== id))} />
+                    <span className="apc-code">{id}</span>
+                  </label>
+                  {isSelected && (
+                    <button
+                      type="button"
+                      className="apc-option-nick"
+                      data-named={displayNickname ? "" : undefined}
+                      disabled={waiting}
+                      aria-label={(displayNickname ? "Edit nickname for " : "Add nickname for ") + id}
+                      onClick={() => startEditingNickname(id)}
+                    >
+                      <PencilSimple size={13} />
+                      <span>{displayNickname ?? "Nickname"}</span>
+                    </button>
+                  )}
+                </div>;
+              })}
               {filtered.length > 100 && <small>Search to narrow the list of {filtered.length} models.</small>}
               {!filtered.length && <small>No matches. You can add a model below.</small>}
             </div>
@@ -274,15 +414,104 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
             </label>
             <button type="button" className="kit-btn" disabled={waiting || !manual.trim()} onClick={addManual}><Plus /> Add</button>
           </div>
-          {extras.length > 0 && <div className="apc-chips" aria-label="Other selected models">
-            {extras.slice(0, extraLimit).map(id => (
-              <button key={id} type="button" disabled={waiting} aria-label={"Remove " + id} onClick={() => changeModels(models.filter(m => m !== id))}>
-                {id}<X />
-              </button>
-            ))}
-            {extras.length > extraLimit && (
-              <button type="button" disabled={waiting} onClick={() => setExtraLimit(limit => limit + 50)}>
-                Show more ({extras.length - extraLimit} remaining)
+          {models.length > 0 && <div className="apc-selected" aria-label="Selected models">
+            <div className="apc-selected-head">
+              <strong>Selected models ({models.length})</strong>
+              <small>Optional nicknames appear in the model picker.</small>
+            </div>
+            {models.length > 10 && <label className="apc-search">
+              <MagnifyingGlass />
+              <input
+                className="kit-input"
+                placeholder="Filter selected models"
+                aria-label="Filter selected models"
+                value={selectedQuery}
+                onChange={e => setSelectedQuery(e.target.value)}
+              />
+            </label>}
+            <div className="apc-selected-list">
+              {selectedVisible.map(id => {
+                const isEditing = editingModel === id;
+                const savedNickname = getModelNickname(modelNicknames, id);
+                const displayNickname = savedNickname && savedNickname !== id ? savedNickname : undefined;
+                if (isEditing) {
+                  return <div key={id} className="apc-selected-row apc-selected-editor">
+                    <div className="apc-selected-editor-top">
+                      <span className="apc-model-id apc-code">{id}</span>
+                      {editingDraft.length >= 60 && (
+                        <small className="apc-nick-count">{editingDraft.length}/{MODEL_NICKNAME_MAX}</small>
+                      )}
+                    </div>
+                    <div className="apc-nick-controls">
+                      <input
+                        ref={nicknameInputRef}
+                        type="text"
+                        className="kit-input"
+                        maxLength={MODEL_NICKNAME_MAX}
+                        disabled={waiting}
+                        placeholder="Nickname (optional)"
+                        aria-label={"Nickname for " + id}
+                        value={editingDraft}
+                        onChange={e => setEditingDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            commitEditingNickname();
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            cancelEditingNickname();
+                          }
+                        }}
+                      />
+                      {(editingDraft.length > 0 || Boolean(savedNickname)) && (
+                        <button type="button" className="kit-btn kit-btn-ghost" disabled={waiting} onClick={() => clearEditingNickname(id)}>
+                          Clear
+                        </button>
+                      )}
+                      <button type="button" className="kit-btn" disabled={waiting} onClick={commitEditingNickname}>
+                        Done
+                      </button>
+                    </div>
+                  </div>;
+                }
+                return <div key={id} className="apc-selected-row">
+                  <div className="apc-selected-meta">
+                    {displayNickname ? <>
+                      <span className="apc-selected-name">{displayNickname}</span>
+                      <span className="apc-model-id apc-code">{id}</span>
+                    </> : (
+                      <span className="apc-selected-id apc-code">{id}</span>
+                    )}
+                  </div>
+                  <div className="apc-selected-actions">
+                    <button
+                      type="button"
+                      className="kit-btn kit-btn-ghost apc-nick-btn"
+                      disabled={waiting}
+                      aria-label={(displayNickname ? "Edit nickname for " : "Add nickname for ") + id}
+                      onClick={() => startEditingNickname(id)}
+                    >
+                      <PencilSimple size={14} />
+                      <span>{displayNickname ? "Edit" : "Nickname"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kit-btn kit-btn-ghost apc-remove-btn"
+                      disabled={waiting}
+                      aria-label={"Remove " + id}
+                      onClick={() => changeModels(models.filter(m => m !== id))}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>;
+              })}
+              {!selectedVisible.length && <small className="apc-selected-empty">No selected models match your filter.</small>}
+            </div>
+            {hiddenSelectedCount > 0 && (
+              <button type="button" className="kit-btn kit-btn-ghost apc-selected-more" disabled={waiting} onClick={() => setSelectedLimit(limit => limit + 50)}>
+                Show more ({hiddenSelectedCount} remaining)
               </button>
             )}
           </div>}
@@ -296,7 +525,7 @@ export function ApiConnectionDialog({ existing, machines, actions, onClose }: Pr
               <button type="button" className="kit-btn" disabled={waiting} onClick={() => void ask("test")}>{busy === "test" ? "Testing…" : tested === testModel ? "Test again" : "Test model"}</button>
             </div>
             <small>Sends a short prompt. Your provider may charge for it.</small>
-            {tested === testModel && <strong role="status" className="apc-ok"><CheckCircle weight="fill" /> {tested} replied</strong>}
+            {tested === testModel && testedLabel && <strong role="status" className="apc-ok"><CheckCircle weight="fill" /> {testedLabel} replied</strong>}
           </div>}
         </>}
         {error && <div role="alert" className="apc-error">{error}</div>}

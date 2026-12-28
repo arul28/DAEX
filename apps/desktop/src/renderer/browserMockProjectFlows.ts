@@ -317,7 +317,7 @@ export function applyBrowserMockProjectFlows(
       if (op.action === "models") return { ok: true, result: { models: ["example-chat", "example-reasoning"] } };
       if (op.action === "save") {
         const { id = crypto.randomUUID(), name, baseUrl, format, where, headers } = op.draft;
-        const connection = { id, name, baseUrl, format, where, models: op.models, testedModel: op.testedModel,
+        const connection = { id, name, baseUrl, format, where, models: op.models, modelNicknames: op.modelNicknames, testedModel: op.testedModel,
           headerNames: headers.map(h => h.name), revision: new Date().toISOString() };
         connections = [connection, ...connections.filter(item => item.id !== id)];
         return { ok: true, result: { connection } };

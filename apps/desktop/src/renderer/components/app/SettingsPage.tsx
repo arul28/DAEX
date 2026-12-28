@@ -533,7 +533,8 @@ export function SettingsPage({
   const machineDetailOpen = section === "machines" && machineNamed;
   const openProjectDetail = section === "projects" && Boolean(searchParams.get(SETTINGS_PROJECT_PARAM));
   const openIntegration = section === "integrations" ? openIntegrationFromUrl(searchParams, location.hash) : null;
-  const subViewOpen = Boolean(openProvider)
+  const apiKeysOpen = section === "agents" && decodedHash === "api-connections";
+  const subViewOpen = Boolean(openProvider) || apiKeysOpen
     || activeTab.parent != null
     || searchParams.get("harnesses") === "1"
     || machineDetailOpen
@@ -620,7 +621,7 @@ export function SettingsPage({
       onOpen={navigateToTab}
     />
   );
-  const pageTitle = activeTab.label;
+  const pageTitle = apiKeysOpen ? "API keys" : activeTab.label;
   const dynamicSubtitle = headerOverride?.subtitle || null;
   const dynamicSubtitleNode = headerOverride?.subtitleNode ?? null;
   const pageSubtitle = dynamicSubtitle

@@ -29,7 +29,7 @@ import { availableProviderDescriptors, providerStatusFor } from "./descriptors";
 import { providerSignedIn } from "./providerConnected";
 import { providerBrand } from "./providerBrand";
 import { providerSignIn } from "./providerSignInCommands";
-import { ProviderTileView, providerListMark, type ProviderTileFact } from "./ProviderTileView";
+import { ProviderTileView, providerListMark, withApiKeysTile, type ProviderTileFact } from "./ProviderTileView";
 import { normalizeProviderVersion } from "./providerUi";
 import { signInMachineWords } from "./signInSheetParts";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
@@ -287,7 +287,7 @@ export function ProviderGrid({
   // Until the first status lands every tile says Checking, and the list stays
   // in its given order rather than shuffling as answers arrive.
   if (ctx.status == null) {
-    return <div className="ade-pvl-grid">{descriptors.map((descriptor) => card(descriptor))}</div>;
+    return <div className="ade-pvl-grid">{withApiKeysTile(descriptors.map((descriptor) => card(descriptor)))}</div>;
   }
   // One flat, keyed list in one parent — the divider included — so a tile
   // whose status lands is moved, not remounted, and keeps keyboard focus.
@@ -300,7 +300,7 @@ export function ProviderGrid({
   const foldable = set.length > 0 && unset.length > 0;
   const open = !foldable || unsetOpen;
   // One array, so every tile stays the same element when the divider appears.
-  const children: React.ReactNode[] = set.map((row) => card(row.descriptor, row.view));
+  const children: React.ReactNode[] = withApiKeysTile((foldable ? set : ordered).map((row) => card(row.descriptor, row.view)));
   if (foldable) {
     children.push(
       <button
@@ -323,7 +323,7 @@ export function ProviderGrid({
       </button>,
     );
   }
-  for (const row of unset) children.push(card(row.descriptor, row.view, !open));
+  if (foldable) for (const row of unset) children.push(card(row.descriptor, row.view, !open));
   return <div className="ade-pvl-grid">{children}</div>;
 }
 
@@ -332,7 +332,7 @@ export function UnreachableProviderGrid({ offline, onOpen }: { offline: boolean;
   return (
     <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers">
       <div className="ade-pvl-grid">
-        {availableProviderDescriptors().map((descriptor) => {
+        {withApiKeysTile(availableProviderDescriptors().map((descriptor) => {
           const brand = providerBrand(descriptor.id);
           return (
             <ProviderTileView
@@ -346,7 +346,7 @@ export function UnreachableProviderGrid({ offline, onOpen }: { offline: boolean;
               onOpen={() => onOpen(descriptor.id)}
             />
           );
-        })}
+        }))}
       </div>
     </section>
   );

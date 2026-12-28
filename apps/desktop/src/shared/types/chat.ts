@@ -5024,7 +5024,7 @@ export type AgentChatMainTranscriptArgs = {
  */
 export type AgentChatSubagentTranscriptMessage = AgentChatClaudeSessionMessage;
 
-export type AgentChatModelInfo = {
+export type AgentChatModelInfo = import("../apiConnections").ApiModelMetadata & {
   id: string;
   displayName: string;
   description?: string | null;

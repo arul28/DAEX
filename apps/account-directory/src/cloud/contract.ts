@@ -6,6 +6,7 @@ import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../des
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
+import type { ApiModelMetadata } from "../../../desktop/src/shared/apiConnections";
 import type { CloudPlanId } from "./billingPaths";
 
 /**
@@ -5265,7 +5266,7 @@ export type CloudAccountSignInSave = { key: string };
 
 /* ---- Models per provider, for a client with no computer (`/cloud/models`) ---- */
 
-export type CloudCatalogModel = {
+export type CloudCatalogModel = ApiModelMetadata & {
   /** The ADE model id a launch's `chat.modelId` names. */
   id: string;
   displayName: string;

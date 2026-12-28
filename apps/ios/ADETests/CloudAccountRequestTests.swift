@@ -15,15 +15,18 @@ final class CloudAccountRequestTests: XCTestCase {
     CloudAccountStubProtocol.answer = Data("""
       {"connection":{"id":"e1dd4b91-8008-4c13-8da6-e26d290bb427","name":"Test","format":"chat",
        "baseUrl":"https://gateway.example.com/v1","where":{"mode":"only","machines":["mac"]},
-       "models":["org/example"],"keyTail":"cret","headerNames":[],"revision":"2026-12-28T08:00:00.000Z"}}
+       "models":["org/example"],"modelNicknames":{"org/example":"Fast one"},"keyTail":"cret","headerNames":[],"revision":"2026-12-28T08:00:00.000Z"}}
       """.utf8)
-    let saved = try await client.saveApiConnection(draft: draft, models: ["org/example"], testedModel: nil, revision: "absent")
+    let saved = try await client.saveApiConnection(draft: draft, models: ["org/example", "org/blank"],
+      modelNicknames: ["org/example": "  Fast one ", "org/blank": " ", "org/removed": "Old"], testedModel: nil, revision: "absent")
     XCTAssertEqual(CloudAccountStubProtocol.request?.url?.absoluteString, "https://account.test/cloud/api-connections")
     XCTAssertEqual(CloudAccountStubProtocol.bearers, ["Bearer account"])
     let body = try JSONSerialization.jsonObject(with: XCTUnwrap(CloudAccountStubProtocol.body)) as? [String: Any]
     let sent = try XCTUnwrap(body?["draft"] as? [String: Any])
     XCTAssertEqual(sent["id"] as? String, saved.id)
     XCTAssertEqual(body?["revision"] as? String, "absent")
+    XCTAssertEqual(body?["modelNicknames"] as? [String: String], ["org/example": "Fast one"])
+    XCTAssertEqual(saved.modelNicknames, ["org/example": "Fast one"])
     XCTAssertEqual(sent["where"] as? NSDictionary, ["mode": "only", "machines": ["mac"]] as NSDictionary)
     XCTAssertEqual(sent["key"] as? String, draft.key)
     XCTAssertFalse(saved.whereScope.allowsCloud)

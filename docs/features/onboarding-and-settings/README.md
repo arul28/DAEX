@@ -1038,7 +1038,7 @@ the global chord (both Cmd on macOS, both Ctrl on Windows); see
 
 ## Providers
 
-**Settings → Providers → Connect API provider** opens the account editor.
+**Settings → Providers → API keys → Connect API provider** opens the account editor.
 The model picker and the OpenCode page lead to the same connections.
 Desktop, Web and iPhone keep the provider logos and setup action visible
 without a project or a connected computer. The Cloud dashboard links here.
@@ -1055,7 +1055,10 @@ The second step lists models or accepts manual IDs. Azure uses deployment
 names. **Test model** sends a short prompt that the provider may bill. For
 public HTTPS endpoints, the account directory makes the request without
 starting a computer. A localhost check runs on the desktop hosting the
-server. Exclude DAEX Cloud for localhost.
+server. Exclude DAEX Cloud for localhost. Nicknames are optional for each
+model and keep the original model ID for requests. After a key passes a model
+test, save the connection to show **API keys** below GitHub Copilot on
+computers with access. All saved connections remain under **OpenCode**.
 
 Each connection has one encrypted account vault entry containing the URL,
 format, models, key and custom headers. Changing the destination or format

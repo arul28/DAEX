@@ -258,16 +258,22 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// another computer should reach the picker as soon as Settings sees it.
   func reconcileApiConnections(_ items: [ApiConnectionItem], using sync: SyncService) {
     guard let catalog else { return }
-    var expected: [String: String] = [:]
+    var expected: [String: (item: ApiConnectionItem, displayName: String)] = [:]
     for item in items where item.whereScope.allowsCloud {
       for model in item.models {
         let id = openCodeRegistryId(source: "daex-\(item.id)", modelId: model)
-        expected[id] = "\(item.name) · \(model)"
+        expected[id] = (item, item.displayName(forModel: model))
       }
     }
     let models = catalog.providers.first { $0.provider == "opencode" }?.models ?? []
     let saved = models.filter { $0.id.hasPrefix("opencode/daex-") }
-    guard saved.count != expected.count || saved.contains(where: { expected[$0.id] != $0.displayName }) else { return }
+    func isStale(_ model: CloudCatalogModel) -> Bool {
+      guard let known = expected[model.id], known.displayName == model.displayName else { return true }
+      // An older server names no connection, so there is nothing more to compare.
+      guard let connectionName = model.apiConnectionName else { return false }
+      return connectionName != known.item.name || model.apiKeyTested != known.item.keyTested
+    }
+    guard saved.count != expected.count || saved.contains(where: { isStale($0) }) else { return }
     apiConnectionsChanged(using: sync, keepingModelIds: Set(expected.keys))
   }
 

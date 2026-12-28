@@ -104,6 +104,8 @@ struct ApiConnectionItem: Codable, Equatable, Identifiable, Hashable {
   let baseUrl: String
   let whereScope: IntegrationWhereScope
   let models: [String]
+  /// The names a person gave some of `models`, by model ID.
+  let modelNicknames: [String: String]
   let keyTail: String?
   let headerNames: [String]
   let testedModel: String?
@@ -121,6 +123,14 @@ struct ApiConnectionItem: Codable, Equatable, Identifiable, Hashable {
     knownFormat?.label ?? format
   }
 
+  /// The saved key passed its test (`hasTestedApiKey` on the server).
+  var keyTested: Bool { testedModel != nil && keyTail != nil }
+
+  /// A model's name in the picker: its nickname, else the connection and its ID.
+  func displayName(forModel model: String) -> String {
+    nonEmptyTrimmed(modelNicknames[model]) ?? "\(name) · \(model)"
+  }
+
   var displayHost: String? {
     URLComponents(string: baseUrl)?.host.flatMap { nonEmptyTrimmed($0) }
   }
@@ -128,7 +138,7 @@ struct ApiConnectionItem: Codable, Equatable, Identifiable, Hashable {
   private enum CodingKeys: String, CodingKey {
     case id, name, format, baseUrl
     case whereScope = "where"
-    case models, keyTail, headerNames, testedModel, revision
+    case models, modelNicknames, keyTail, headerNames, testedModel, revision
   }
 
   init(
@@ -138,6 +148,7 @@ struct ApiConnectionItem: Codable, Equatable, Identifiable, Hashable {
     baseUrl: String,
     whereScope: IntegrationWhereScope,
     models: [String],
+    modelNicknames: [String: String] = [:],
     keyTail: String? = nil,
     headerNames: [String] = [],
     testedModel: String? = nil,
@@ -149,6 +160,7 @@ struct ApiConnectionItem: Codable, Equatable, Identifiable, Hashable {
     self.baseUrl = baseUrl
     self.whereScope = whereScope
     self.models = models
+    self.modelNicknames = modelNicknames
     self.keyTail = keyTail
     self.headerNames = headerNames
     self.testedModel = testedModel
@@ -163,6 +175,7 @@ struct ApiConnectionItem: Codable, Equatable, Identifiable, Hashable {
     baseUrl = try c.decode(String.self, forKey: .baseUrl)
     whereScope = try c.decode(IntegrationWhereScope.self, forKey: .whereScope)
     models = (try? c.decodeIfPresent([String].self, forKey: .models)) ?? []
+    modelNicknames = (try? c.decodeIfPresent([String: String].self, forKey: .modelNicknames)) ?? [:]
     keyTail = ((try? c.decodeIfPresent(String.self, forKey: .keyTail)) ?? nil).flatMap(nonEmptyTrimmed)
     headerNames = (try? c.decodeIfPresent([String].self, forKey: .headerNames)) ?? []
     testedModel = ((try? c.decodeIfPresent(String.self, forKey: .testedModel)) ?? nil).flatMap(nonEmptyTrimmed)
@@ -242,6 +255,8 @@ enum ApiConnectionValidation {
   static let maxHeaderNameLength = 100
   static let maxHeaderValueLength = 4096
   static let maxModelIdLength = 200
+  /// UTF-16 units, as the server counts them.
+  static let maxNicknameLength = 80
   // Matches encodeURIComponent and Cloud's 300-character registry ID ceiling.
   private static let unescapedModelCharacters = CharacterSet(charactersIn:
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
@@ -487,6 +502,36 @@ enum ApiConnectionValidation {
     return out
   }
 
+  /// Cuts to the server's length without splitting a character.
+  static func cappedNickname(_ raw: String) -> String {
+    guard raw.utf16.count > maxNicknameLength else { return raw }
+    var out = ""
+    var length = 0
+    for character in raw {
+      length += character.utf16.count
+      guard length <= maxNicknameLength else { break }
+      out.append(character)
+    }
+    return out
+  }
+
+  /// The nicknames to save: one line each, trimmed and capped. A blank one,
+  /// or one for a model that is no longer selected, is left out.
+  static func normalizeNicknames(_ raw: [String: String], for models: [String]) -> [String: String] {
+    guard !raw.isEmpty else { return [:] }
+    var out: [String: String] = [:]
+    for model in models {
+      guard let value = raw[model] else { continue }
+      let line = value.unicodeScalars
+        .split { $0.properties.generalCategory == .control }
+        .map { String($0) }
+        .joined(separator: " ")
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let nickname = nonEmptyTrimmed(cappedNickname(trimmed)) { out[model] = nickname }
+    }
+    return out
+  }
+
   static func parseManualModelInput(_ raw: String) -> (valid: [String], invalid: [String]) {
     let parts = raw
       .replacingOccurrences(of: "\n", with: ",")
@@ -535,17 +580,20 @@ extension CloudServerClient {
   private struct ApiConnectionSaveRequest: Encodable {
     let draft: ApiConnectionDraft
     let models: [String]
+    let modelNicknames: [String: String]
     let testedModel: String?
     let revision: String?
 
     private enum CodingKeys: String, CodingKey {
-      case draft, models, testedModel, revision
+      case draft, models, modelNicknames, testedModel, revision
     }
 
     func encode(to encoder: Encoder) throws {
       var c = encoder.container(keyedBy: CodingKeys.self)
       try c.encode(draft, forKey: .draft)
       try c.encode(models, forKey: .models)
+      // Sent even when empty: that is how the last nickname is removed.
+      try c.encode(modelNicknames, forKey: .modelNicknames)
       if let testedModel = nonEmptyTrimmed(testedModel) {
         try c.encode(testedModel, forKey: .testedModel)
       }
@@ -590,12 +638,15 @@ extension CloudServerClient {
   func saveApiConnection(
     draft: ApiConnectionDraft,
     models: [String],
+    modelNicknames: [String: String],
     testedModel: String?,
     revision: String?
   ) async throws -> ApiConnectionItem {
+    let modelIds = ApiConnectionValidation.normalizeModelIds(models)
     let payload = ApiConnectionSaveRequest(
       draft: draft,
-      models: ApiConnectionValidation.normalizeModelIds(models),
+      models: modelIds,
+      modelNicknames: ApiConnectionValidation.normalizeNicknames(modelNicknames, for: modelIds),
       testedModel: testedModel,
       revision: revision
     )
@@ -815,6 +866,7 @@ final class ApiConnectionsStore: ObservableObject {
   func save(
     draft: ApiConnectionDraft,
     models: [String],
+    modelNicknames: [String: String],
     testedModel: String?,
     revision: String?,
     using syncService: SyncService
@@ -823,6 +875,7 @@ final class ApiConnectionsStore: ObservableObject {
     if previewing {
       let item = ApiConnectionItem(id: draft.id ?? UUID().uuidString, name: draft.name, format: draft.format,
         baseUrl: draft.baseUrl, whereScope: draft.whereScope, models: models,
+        modelNicknames: ApiConnectionValidation.normalizeNicknames(modelNicknames, for: models),
         keyTail: draft.key.isEmpty ? connections.first(where: { $0.id == draft.id })?.keyTail : "••••",
         testedModel: testedModel)
       if let index = connections.firstIndex(where: { $0.id == item.id }) {
@@ -843,6 +896,7 @@ final class ApiConnectionsStore: ObservableObject {
       saved = try await client.saveApiConnection(
         draft: draft,
         models: models,
+        modelNicknames: modelNicknames,
         testedModel: testedModel,
         revision: revision
       )
@@ -936,7 +990,8 @@ enum ApiConnectionPreview {
   static let models = ["openai/gpt-oss-120b", "deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-32B", "meta-llama/Llama-3.3-70B-Instruct"]
   static let connections = [
     ApiConnectionItem(id: "local", name: "Local Ollama", format: "ollama", baseUrl: "http://localhost:11434/v1",
-      whereScope: .init(whereMode: .only, machines: ["mac"]), models: ["qwen3:8b"]),
+      whereScope: .init(whereMode: .only, machines: ["mac"]), models: ["qwen3:8b"],
+      modelNicknames: ["qwen3:8b": "Local Qwen"]),
   ]
 }
 #endif

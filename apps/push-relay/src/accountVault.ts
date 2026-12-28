@@ -61,7 +61,8 @@ import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../
 import { CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, isRetiredClaudeSignIn, isRetiredCodexSignIn } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
 import {
-  apiConnectionId, apiConnectionPrefix, apiConnectionSummary, isLoopback, parseStoredApiConnection,
+  apiConnectionId, apiConnectionPrefix, apiConnectionSummary, hasTestedApiKey, isLoopback, parseStoredApiConnection,
+  type ApiConnection,
 } from "../../desktop/src/shared/apiConnections";
 
 /**
@@ -1033,7 +1034,7 @@ export async function handleAccountVaultRoute(
 
 // Reuse only catalog fields. Always re-read scope, deletion and revision before
 // including a model, even on a warm worker. Never cache a key or header here.
-type ConnectionListing = { id: string; name: string; models: string[] };
+type ConnectionListing = Pick<ApiConnection, "id" | "name" | "models" | "modelNicknames"> & { apiKeyTested: boolean };
 const cloudListings = new Map<string, ConnectionListing>();
 
 async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKey): Promise<Response> {
@@ -1069,8 +1070,8 @@ async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKe
           const plain = await openValue(key, sealed, vaultItemAadV2(userId, "all", "integration", itemKey));
           const stored = plain && parseStoredApiConnection(plain);
           if (!stored || apiConnectionPrefix + stored.id !== itemKey || isLoopback(new URL(stored.baseUrl))) return;
-          const { id, name, models } = stored;
-          entry.listing = { id, name, models };
+          const { id, name, models, modelNicknames } = stored;
+          entry.listing = { id, name, models, modelNicknames, apiKeyTested: hasTestedApiKey(stored) };
           if (cloudListings.size >= 64) cloudListings.delete(cloudListings.keys().next().value!);
           cloudListings.set(entry.cacheId, entry.listing);
         }));
@@ -1079,7 +1080,7 @@ async function readCloudConnections(env: VaultEnv, userId: string, key: CryptoKe
     for (const { listing, where } of page) {
       if (!listing) continue;
       const models = listing.models.slice(0, remaining);
-      connections.push({ id: listing.id, name: listing.name, models, where });
+      connections.push({ ...listing, models, where });
       remaining -= models.length;
       if (!remaining) break;
     }

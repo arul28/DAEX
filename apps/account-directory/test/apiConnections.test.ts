@@ -622,6 +622,23 @@ describe("account API connections", () => {
   };
   const models = ["example/model"];
 
+  it("keeps nicknames separate from launch IDs across vault sync, older edits and clearing", async () => {
+    const { call, catalog, sync } = accountFixture();
+    const shared = { ...draft, where: { mode: "everywhere", machines: [] } };
+    const modelNicknames = { "example/model": " Daily ", removed: "Unused" };
+    const save = async (body: unknown) => (await (await call("PUT", body)).json() as { connection: ApiConnection }).connection;
+    const row = await save({ draft: shared, models, modelNicknames, testedModel: models[0] });
+    expect(row.modelNicknames).toEqual({ "example/model": "Daily" });
+    expect(JSON.parse((await sync("mac")).items[0]!.value!).modelNicknames).toEqual(row.modelNicknames);
+    const id = "opencode/daex-" + row.id + "/example%2Fmodel";
+    expect((await catalog())[0]).toMatchObject({ id, displayName: "Daily", apiConnectionName: shared.name, apiKeyTested: true });
+    const edit = { draft: { ...shared, id: row.id, key: "" }, models };
+    const older = await save({ ...edit, revision: row.revision });
+    expect(older.modelNicknames).toEqual(row.modelNicknames);
+    await save({ ...edit, revision: older.revision, modelNicknames: {} });
+    expect((await catalog())[0]).toMatchObject({ id, displayName: "Gateway · example/model", apiKeyTested: false });
+  });
+
   it("replays a lost create response without duplicating, overwriting or reviving a connection", async () => {
     const { call } = accountFixture();
     const create = { draft: { ...draft, id: crypto.randomUUID() }, models, revision: "absent" };

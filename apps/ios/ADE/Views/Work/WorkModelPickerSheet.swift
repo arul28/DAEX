@@ -352,7 +352,8 @@ struct WorkModelPickerSheet: View {
   /// The main machine wins exact-ID duplicates from a separate Free machine.
   private struct PickerCatalog {
     let groups: [WorkModelCatalogGroup]
-    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`).
+    /// `groups` as the rail and its provider pages show them (`withoutAdeFreeModels`),
+    /// with the "API keys" page.
     let railGroups: [WorkModelCatalogGroup]
     let freeGroups: [WorkFreeModelGroup]
     private(set) var models: [WorkModelOption] = []
@@ -360,7 +361,7 @@ struct WorkModelPickerSheet: View {
 
     init(groups: [WorkModelCatalogGroup], freeGroups: [WorkFreeModelGroup]) {
       self.groups = groups
-      railGroups = groups.compactMap(\.withoutAdeFreeModels)
+      railGroups = workModelCatalogGroupsWithApiKeys(groups.compactMap(\.withoutAdeFreeModels))
       self.freeGroups = freeGroups
       for group in groups {
         for provider in group.providers { append(provider.models) }
@@ -1041,6 +1042,7 @@ struct WorkModelPickerSheet: View {
       model.displayName.lowercased().contains(needle) ||
         model.id.lowercased().contains(needle) ||
         model.tagline.lowercased().contains(needle) ||
+        (model.apiConnectionCaption ?? "").lowercased().contains(needle) ||
         workFreeModelMatchesSearch(model.id, needle: needle)
     }
   }
@@ -1069,6 +1071,10 @@ struct WorkModelPickerSheet: View {
   }
 
   private func catalogGroupContaining(modelId: String) -> String? {
+    // An API connection's model is on two pages; its own one opens.
+    if scoped[modelId]?.apiKeyTested == true, railGroups.contains(where: { $0.key == workApiKeysGroupKey }) {
+      return workApiKeysGroupKey
+    }
     for group in railGroups {
       for provider in group.providers {
         if provider.models.contains(where: { workModelIdsEquivalent($0.id, modelId) }) {
@@ -1589,7 +1595,8 @@ struct WorkModelPickerSheet: View {
 
   @MainActor
   @discardableResult
-  private func refreshCatalog(for groupKey: String) async -> Bool {
+  private func refreshCatalog(for railKey: String) async -> Bool {
+    let groupKey = railKey == workApiKeysGroupKey ? "opencode" : railKey
     guard cloudCatalog == nil, groupKey == "claude" || Self.refreshableGroupKeys.contains(groupKey) else { return true }
     // Claude has no provider-scoped refresh. Read the full host list after login.
     let refreshProvider = groupKey == "claude" ? nil : groupKey
@@ -2652,9 +2659,9 @@ struct ModelPickerListRow: View {
   private var adeFree: WorkAdeFreeModel? { workAdeFreeModel(modelId: model.id) }
 
   /// The caption under the name: a DAEX Free Model's maker and cost, a Pi
-  /// model's context, or Copilot's facts.
+  /// model's context, Copilot's facts, or what an API model's nickname stands for.
   private var modelCaption: String? {
-    adeFree?.maker.label ?? workPiModelContextLabel(for: model) ?? model.copilotFacts
+    adeFree?.maker.label ?? workPiModelContextLabel(for: model) ?? model.copilotFacts ?? model.apiConnectionCaption
   }
 
   var body: some View {
@@ -3111,7 +3118,7 @@ struct ModelPickerCurrentModelBar: View {
 
   private var info: some View {
     let badge = model.flatMap { workFreeModelEntry(modelId: $0.id)?.badge }
-    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts }
+    let caption = model.flatMap { workPiModelContextLabel(for: $0) ?? $0.copilotFacts ?? $0.apiConnectionCaption }
     let name = VStack(alignment: .leading, spacing: 3) {
       ADEEyebrow("Current model")
       modelPickerName(badge: badge) {

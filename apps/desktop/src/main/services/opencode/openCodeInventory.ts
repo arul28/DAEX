@@ -37,6 +37,7 @@ import {
   openCodeApiConnectionsLoaded,
   openCodeInventoryRowAllowed,
   registerApiConnectionInventorySync,
+  scopedInventoryModel,
   syncOpenCodeApiConnections,
 } from "./openCodeApiConnections";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
@@ -118,18 +119,26 @@ function selectableDescriptors(
  * has none, so a caller can tell whether rows were dropped.
  */
 function allowedRows<T extends Pick<CacheEntry, "modelIds" | "providers" | "registryDescriptors" | "authMethods">>(entry: T): T {
-  const hidden = new Set(entry.registryDescriptors
-    .filter((descriptor) => !openCodeInventoryRowAllowed(descriptor.openCodeProviderId, descriptor.openCodeModelId))
-    .map((descriptor) => descriptor.id));
+  const hidden = new Set<string>();
+  let renamed = false;
+  const registryDescriptors: ModelDescriptor[] = [];
+  for (const descriptor of entry.registryDescriptors) {
+    const current = scopedInventoryModel(descriptor);
+    if (!current) hidden.add(descriptor.id);
+    else {
+      if (current !== descriptor) renamed = true;
+      registryDescriptors.push(current);
+    }
+  }
   const providers = entry.providers.filter((provider) => openCodeInventoryRowAllowed(provider.id));
   const authIds = Object.keys(entry.authMethods);
   const allowedAuthIds = authIds.filter((id) => openCodeInventoryRowAllowed(id));
-  if (!hidden.size && providers.length === entry.providers.length && allowedAuthIds.length === authIds.length) return entry;
+  if (!renamed && !hidden.size && providers.length === entry.providers.length && allowedAuthIds.length === authIds.length) return entry;
   return {
     ...entry,
     providers,
     modelIds: entry.modelIds.filter((id) => !hidden.has(id)),
-    registryDescriptors: entry.registryDescriptors.filter((descriptor) => !hidden.has(descriptor.id)),
+    registryDescriptors,
     authMethods: Object.fromEntries(allowedAuthIds.map((id) => [id, entry.authMethods[id]!])),
   };
 }
@@ -151,8 +160,7 @@ let inventoryCache: CacheEntry | null = null;
  */
 let registryBorrowed = false;
 function loadRegistry(descriptors: ModelDescriptor[], borrowed = false): void {
-  replaceDynamicOpenCodeModelDescriptors(descriptors.filter((descriptor) =>
-    openCodeInventoryRowAllowed(descriptor.openCodeProviderId, descriptor.openCodeModelId)));
+  replaceDynamicOpenCodeModelDescriptors(descriptors.map(scopedInventoryModel).filter((model) => model !== null));
   registryBorrowed = borrowed;
 }
 /** `inventoryCache` answers a read: its models must be the ones the registry knows. */

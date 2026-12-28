@@ -14,7 +14,7 @@ import { useHomeComposerDraftStore } from "../../../home/homeLayout";
 import { Dialog } from "../../../ui/dialog";
 import { useIntegrationScopes } from "../../integrations/useIntegrationScopes";
 import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
-import { ConnectionError, type ApiConnection, type ConnectionActions } from "./apiConnection";
+import { ConnectionError, getModelNickname, type ApiConnection, type ConnectionActions } from "./apiConnection";
 import { ApiConnections } from "./ApiConnections";
 
 async function request(operation: ApiConnectionOperation): Promise<ApiConnectionResult> {
@@ -77,8 +77,14 @@ function ConnectionPanel() {
     ...m, isThisMachine: !!m.isThisMachine && !isWebClientMode(), canCheck: !!m.isThisMachine && !isWebClientMode(),
   })), [machines]);
   const launchChoices = useMemo(() => {
+    if (!launch) return [];
     const term = search.trim().toLowerCase();
-    return launch?.models.filter(id => id.toLowerCase().includes(term)) ?? [];
+    if (!term) return launch.models;
+    return launch.models.filter(id => {
+      if (id.toLowerCase().includes(term)) return true;
+      const nickname = getModelNickname(launch.modelNicknames, id);
+      return nickname ? nickname.toLowerCase().includes(term) : false;
+    });
   }, [launch, search]);
   const leave = useLeaveSettingsForHome();
   const start = useCallback((row: ApiConnection) => { setSearch(""); setRunOn(""); setLaunch(row); }, []);
@@ -119,8 +125,8 @@ function ConnectionPanel() {
       signal.throwIfAborted();
       await request({ action: "test", draft, model });
     },
-    async save(draft, models, testedModel, revision) {
-      const { connection } = await request({ action: "save", draft, models, testedModel, revision });
+    async save(draft, models, modelNicknames, testedModel, revision) {
+      const { connection } = await request({ action: "save", draft, models, modelNicknames, testedModel, revision });
       if (!connection) throw new ConnectionError("Refresh Providers to check whether this connection was saved.");
       const next = [connection, ...(snapshot?.rows ?? []).filter(r => r.id !== connection.id)];
       updateCatalogs(next);
@@ -157,10 +163,18 @@ function ConnectionPanel() {
           {launch.models.length > 8 && <input type="search" className="kit-input" value={search} placeholder="Search models" aria-label="Search models" onChange={e => setSearch(e.target.value)} />}
           {launchChoices.length === 0 && <small>No matching models.</small>}
           {launchChoices.length > 100 && <small>Showing up to 100 matches. Search for a specific model.</small>}
-          <div className="apc-launch-options">{launchChoices.slice(0, 100).map(id => <button key={id} type="button" className="kit-btn" disabled={!target} onClick={() => open(launch, id)}>
-            <ModelRowLogo modelFamily="opencode" openCodeProviderId={"daex-" + launch.id} providerModelId={id} size={16} />
-            <span className="min-w-0 flex-1 text-left">{id}</span><ArrowUpRight />
-          </button>)}</div>
+          <div className="apc-launch-options">{launchChoices.slice(0, 100).map(id => {
+            const nickname = getModelNickname(launch.modelNicknames, id);
+            const showNickname = Boolean(nickname && nickname !== id);
+            return <button key={id} type="button" className="kit-btn" disabled={!target} onClick={() => open(launch, id)}>
+              <ModelRowLogo modelFamily="opencode" openCodeProviderId={"daex-" + launch.id} providerModelId={id} size={16} />
+              <span className="apc-launch-label">
+                <span className={showNickname ? "apc-launch-name" : "apc-code"}>{showNickname ? nickname : id}</span>
+                {showNickname && <span className="apc-model-id apc-code">{id}</span>}
+              </span>
+              <ArrowUpRight />
+            </button>;
+          })}</div>
         </div>
       </Dialog>}
     </div>

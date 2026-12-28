@@ -1,5 +1,5 @@
 import {
-  apiBase, apiConnectionId, apiConnectionPath, apiConnectionPrefix, apiConnectionSummary, isLoopback,
+  apiBase, apiConnectionId, apiConnectionPath, apiConnectionPrefix, apiConnectionSummary, connectionModelName, isLoopback,
   parseConnectionDraft, parseStoredApiConnection, responsesKeyRequired, validConnectionModel, type ConnectionDraft, type StoredApiConnection,
 } from "../../../desktop/src/shared/apiConnections";
 import { probeApiConnection } from "../../../desktop/src/shared/apiConnectionProbe";
@@ -73,13 +73,15 @@ export async function cloudConnectionModels(request: Request, env: RelayEnv): Pr
   try {
     const response = await relay(admin + "?cloud=1");
     if (!response.ok) return [];
-    const { connections } = await response.json() as { connections: Pick<ApiConnection, "id" | "name" | "models" | "where">[] };
+    type Listing = Pick<ApiConnection, "id" | "name" | "models" | "where" | "modelNicknames"> & { apiKeyTested?: boolean };
+    const { connections } = await response.json() as { connections: Listing[] };
     const models: CloudCatalogModel[] = [];
     for (const row of connections) {
       if (!whereAllowsMachine(row.where, null, true)) continue;
       for (const model of row.models) {
         models.push({
-          id: encodeOpenCodeRegistryId("daex-" + row.id, model), displayName: row.name + " · " + model,
+          id: encodeOpenCodeRegistryId("daex-" + row.id, model), displayName: connectionModelName(row, model),
+          apiConnectionName: row.name, apiKeyTested: row.apiKeyTested === true,
           reasoningTiers: [], defaultReasoningEffort: null, fast: false,
         });
         if (models.length === 5000) return models;
@@ -133,7 +135,10 @@ export async function routeApiConnections(request: Request, url: URL, path: stri
       return validConnectionModel(body.model) ? check(draft, body.model) : badRequest("Select a model to test.");
     }
     const id = draft.id ?? crypto.randomUUID();
-    const stored = parseStoredApiConnection(JSON.stringify({ ...draft, id, models: body.models, testedModel: body.testedModel }));
+    // An older editor omits nicknames. An explicit empty map clears them.
+    const modelNicknames = body.modelNicknames === undefined && existing?.stored.baseUrl === draft.baseUrl
+      && existing.stored.format === draft.format ? existing.stored.modelNicknames : body.modelNicknames;
+    const stored = parseStoredApiConnection(JSON.stringify({ ...draft, id, models: body.models, testedModel: body.testedModel, modelNicknames }));
     if (!stored) return badRequest("Select valid model IDs. For a long list, choose fewer models.");
     const at = new Date().toISOString();
     const item = {

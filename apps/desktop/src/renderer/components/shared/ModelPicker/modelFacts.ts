@@ -70,6 +70,7 @@ export function runsOnLabel(model: ModelDescriptor): string {
 export function subProviderLabel(model: ModelDescriptor): string | null {
   const sub = (model as ModelDescriptor & { subProvider?: string }).subProvider;
   if (isOpenCodeApiConnectionProviderId(model.openCodeProviderId)) {
+    if (model.apiConnectionName) return model.apiConnectionName;
     // Account catalog rows are named "<connection> · <model>". Live rows
     // carry the provider name directly. Neither should expose a routing UUID.
     const suffix = " · " + model.openCodeModelId;

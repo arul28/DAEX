@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
-import type { ApiConnection } from "../../shared/apiConnections";
+import { connectionModelName, hasTestedApiKey, type ApiConnection } from "../../shared/apiConnections";
 import { encodeOpenCodeRegistryId, listModelDescriptorsForProvider } from "../../shared/modelRegistry";
 import { whereAllowsMachine } from "../../shared/whereScope";
 import { rememberAccountModels } from "../components/shared/ModelPicker/modelCatalog";
@@ -47,12 +47,14 @@ function catalogReader(): (() => Promise<CloudModelCatalog | null>) | null {
 // which can predate even the first visit to Providers in this window.
 function matchesConnections(catalog: CloudModelCatalog, rows: readonly ApiConnection[]): boolean {
   const models = catalog.providers.find(p => p.provider === "opencode")?.models ?? [];
-  const cached = new Map(models.filter(m => m.id.startsWith("opencode/daex-")).map(m => [m.id, m.displayName]));
+  const cached = new Map(models.filter(m => m.id.startsWith("opencode/daex-")).map(m => [m.id, m]));
   for (const row of rows) {
     if (!whereAllowsMachine(row.where, null, true)) continue;
     for (const model of row.models) {
       const id = encodeOpenCodeRegistryId("daex-" + row.id, model);
-      if (cached.get(id) !== row.name + " · " + model) return false;
+      const item = cached.get(id);
+      if (!item || item.displayName !== connectionModelName(row, model) || item.apiConnectionName !== row.name
+        || !!item.apiKeyTested !== hasTestedApiKey(row)) return false;
       cached.delete(id);
     }
   }

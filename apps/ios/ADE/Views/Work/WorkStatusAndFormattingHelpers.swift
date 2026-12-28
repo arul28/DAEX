@@ -580,6 +580,8 @@ func providerIcon(_ provider: String) -> String {
     return "bolt.fill"
   case "copilot":
     return "chevron.left.forwardslash.chevron.right"
+  case workApiKeysGroupKey:
+    return "key.fill"
   default:
     return "brain.head.profile"
   }
