@@ -110,8 +110,8 @@ final class LeadThreadTests: XCTestCase {
       #"{"sessionId":"lead","timestamp":"2026-12-24T10:00:0\#(i).000Z","sequence":\#(i + 1),"event":\#(event)}"#
     }
     let live = try wire.map { try JSONDecoder().decode(AgentChatEventEnvelope.self, from: Data($0.utf8)) }
-    for transcript in [makeWorkChatTranscript(from: live), parseWorkChatTranscript(wire.joined(separator: "
-"))] {
+    let replay = parseWorkChatTranscript(wire.joined(separator: "\n"))
+    for transcript in [makeWorkChatTranscript(from: live), replay] {
       func rows(_ count: Int) -> [String] {
         let snapshot = buildWorkChatTimelineSnapshot(
           transcript: Array(transcript.prefix(count)), fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
