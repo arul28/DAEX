@@ -75,7 +75,7 @@ export type SyncTerminalBackend = {
     | "restoreDesktopSizeBySessionId"
     | "writeBySessionId"
     | "readScreenSnapshot"
-  > & Partial<Pick<ReturnType<typeof createPtyService>, "onCliTurnActivity" | "getCliAdTurnSnapshot">>;
+  > & Partial<Pick<ReturnType<typeof createPtyService>, "onCliTurnActivity" | "getCliAdTurnSnapshot" | "getLivePtyId">>;
   sessionService: Pick<ReturnType<typeof createSessionService>, "get">;
 };
 

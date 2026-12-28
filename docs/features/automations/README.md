@@ -200,6 +200,11 @@ new turn in an existing chat (default: the chat the rule came from). Runs queue
 per chat; a busy chat retries every 5 s for up to 30 minutes. A deleted chat
 fails the run.
 
+A webhook bound to a tracked CLI needs a free prompt. If the CLI is busy,
+the delivery fails before typing so it cannot count a previous turn as
+its own. A sign-in hold ends the wait with instructions to sign in on the
+machine running the CLI.
+
 ### built-in
 
 Steps (`AutomationActionType`): `create-lane`, `delete-lane`, `run-command`,

@@ -229,6 +229,7 @@ function makeReturnBriefCapsule(args: {
 function handoffDb() {
   const values = new Map<string, unknown>();
   const db = {
+    all: vi.fn(() => []),
     getJson: vi.fn((key: string) => values.get(key) ?? null),
     setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
   };
@@ -3586,7 +3587,7 @@ describe("createAgentChatService", () => {
         installCleanCrossMachineGitFixture();
         installRealTranscriptParser();
         process.env.CODEX_HOME = path.join(tmpHomeRoot, "codex-return-suffix");
-        const { service } = createService({ getLocalMachineKey: () => "machine-b" });
+        const { service, laneService } = createService({ getLocalMachineKey: () => "machine-b" });
         const source = await service.createSession({
           laneId: "lane-1",
           provider: "codex",
@@ -3602,10 +3603,12 @@ describe("createAgentChatService", () => {
           laneId: "lane-1",
         };
         source.crossMachineArrival = {
-          handoffId: "first-arrival",
-          originSessionId: "original-chat",
-          localSequenceAtArrival: 2,
+          handoffId: "first-arrival", originSessionId: "original-chat", localSequenceAtArrival: 2,
+          importedIssueKeys: [`linear:worked:${makeLaneLinearIssue().id}`],
         };
+        laneService.attachLinearIssueToSession({
+          chatSessionId: source.id, issues: [makeLaneLinearIssue(), makeLaneLinearIssue({ id: "new" })],
+        });
         const rolloutDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "07", "12");
         fs.mkdirSync(rolloutDir, { recursive: true });
         const rolloutName = `rollout-2026-07-12T00-00-00-${threadId}.jsonl`;
@@ -3675,6 +3678,7 @@ describe("createAgentChatService", () => {
           mode: "fork",
         });
 
+        expect(prepared.capsule.issueLinks?.linear.map((link) => link.issue.id)).toEqual(["new"]);
         expect(prepared.capsule.returnTo).toEqual({
           sessionId: "original-chat",
           laneId: "lane-1",
@@ -3920,9 +3924,8 @@ describe("createAgentChatService", () => {
         },
         continuationPrompt: "Continue with the destination integration test. token=[REDACTED]",
       });
-      expect(prepared.capsule.linearIssues).toEqual([
-        expect.objectContaining({ identifier: "ADE-123" }),
-      ]);
+      expect(prepared.capsule.linearIssues).toEqual([expect.objectContaining({ identifier: "ADE-123" })]);
+      expect(prepared.capsule.issueLinks?.linear).toMatchObject([{ issue: makeLaneLinearIssue(), role: "worked" }]);
       expect(prepared.capsule.brief.length).toBeLessThanOrEqual(16_000);
       expect(prepared.capsuleFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(prepared.sanitizedSensitiveContext).toBe(true);
@@ -4182,7 +4185,18 @@ describe("createAgentChatService", () => {
           moved: (from: string, to: string) => borrowedComputersMoved.push([from, to]),
         },
       });
+      const link = { id: "link", role: "worked", source: "chat_attach", includeInPr: true, closeOnMerge: false,
+        sessionId: "source-session", laneId: "source-lane", createdAt: "", updatedAt: "" } as const;
+      const timestamps = { createdAt: "2026-07-10T12:00:00.000Z", updatedAt: "2026-07-10T12:00:00.000Z" };
       const capsule: AgentChatCrossMachineHandoffCapsule = {
+        issueLinks: {
+          linear: [{ ...link, issue: makeLaneLinearIssue() }],
+          jira: [{ ...link, issue: { ...timestamps, id: "J1", title: "Issue", key: "DEV-1", projectKey: "DEV",
+            siteUrl: "https://example.atlassian.net", url: "https://example.atlassian.net/browse/DEV-1", labels: [],
+            statusName: "Open", statusCategory: "new", issueTypeName: "Task", priorityName: null, assigneeName: null } }],
+          github: [{ ...link, issue: { ...timestamps, id: "G1", title: "Task", number: 123, owner: "example", repo: "ade",
+            url: "https://github.com/example/ade/issues/123", state: "open", labels: [], assignees: [] } }],
+        },
         version: 1,
         handoffId: "handoff-replay-1",
         createdAt: "2026-07-10T12:00:00.000Z",
@@ -4214,6 +4228,9 @@ describe("createAgentChatService", () => {
       expect(second.reusedSession).toBe(true);
       expect(laneService.importBranch).toHaveBeenCalledTimes(1);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
+      expect(laneService.listLinearIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ issue: makeLaneLinearIssue() }]);
+      expect(laneService.listGitHubIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ role: "worked", includeInPr: true, closeOnMerge: false, issue: capsule.issueLinks!.github[0].issue }]);
+      expect(laneService.listJiraIssuesForSession({ chatSessionId: first.session.id })).toMatchObject([{ role: "worked", includeInPr: true, closeOnMerge: false, issue: capsule.issueLinks!.jira[0].issue }]);
       // The cloud computers it borrowed are this copy's, also when the machine it left never says so.
       expect(borrowedComputersMoved).toEqual([["source-session", first.session.id]]);
       const expectedAuthorization = `AUTHORIZATION: basic ${Buffer.from(
@@ -4342,7 +4359,7 @@ describe("createAgentChatService", () => {
         recordTurnFinished: vi.fn(async () => {}),
       };
       const events: AgentChatEventEnvelope[] = [];
-      const { service, sessionService } = createService({
+      const { service, sessionService, laneService } = createService({
         db,
         getLocalMachineKey: () => "machine-a",
         createScheduledWorkScheduler: (() => scheduler as any) as any,
@@ -4360,6 +4377,8 @@ describe("createAgentChatService", () => {
         originalSessionId: original.id,
         arrivalHandoffId: "original-handoff",
       });
+      const linear = laneService.attachLinearIssueToSession({ chatSessionId: original.id, issues: [makeLaneLinearIssue()] });
+      capsule.issueLinks = { linear, jira: [], github: [] };
       capsule.scheduledWork = [{
         id: "schedule-original",
         kind: "wakeup",
@@ -4371,6 +4390,7 @@ describe("createAgentChatService", () => {
       const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
       const second = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
 
+      expect(laneService.attachLinearIssueToSession).toHaveBeenCalledTimes(1);
       expect(first.session.id).toBe(original.id);
       expect(second.session.id).toBe(original.id);
       expect(sessionService.create).toHaveBeenCalledTimes(1);
@@ -4459,12 +4479,7 @@ describe("createAgentChatService", () => {
         recordTurnFinished: vi.fn(async () => {}),
       };
       const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db, values } = handoffDb();
       const machine = { machineKey: "machine-b", name: "Mac mini" };
       const transport = {
         listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
@@ -4561,12 +4576,7 @@ describe("createAgentChatService", () => {
         stopMovedChatWatches: vi.fn((_sessionId: string, _watchIds: readonly string[]) => ({ keptPrNumbers: [9] })),
       };
       const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db, values } = handoffDb();
       const machine = { machineKey: "machine-b", name: "Mac mini" };
       const transport = {
         listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
@@ -4807,12 +4817,7 @@ describe("createAgentChatService", () => {
 
     it("runs lane setup only for lanes this import created and reclaims it after a crash", async () => {
       installCleanCrossMachineGitFixture("feature/imported");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db, values } = handoffDb();
       let announceFirstSetup!: () => void;
       const firstSetupStarted = new Promise<void>((resolve) => { announceFirstSetup = resolve; });
       const firstSetup = vi.fn(async () => {
@@ -4889,12 +4894,7 @@ describe("createAgentChatService", () => {
 
     it("coalesces a duplicate lane import before validating its contents", async () => {
       installCleanCrossMachineGitFixture("feature/single-flight");
-      const values = new Map<string, unknown>();
-      const db = {
-        getJson: vi.fn((key: string) => values.get(key) ?? null),
-        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
-        all: vi.fn(() => []),
-      };
+      const { db } = handoffDb();
       const { service, laneService } = createService({ db });
       const originalList = laneService.list.bind(laneService);
       let announceList!: () => void;

@@ -442,11 +442,11 @@ describe("createCtoOperatorTools", () => {
     });
 
     it("lets a projectless scout start and manage local read-only background helpers without a project while isolating other scouts", async () => {
-      // Native session rows do NOT carry orchestrationParentSessionId — lineage
-      // lives in the chat summary returned by getChatStatus / listChats.
+      // Chats carry lineage in their summary, tracked CLIs in their row.
       const nativeRows = new Map<string, any>([
         ["other-scout-chat", { id: "other-scout-chat" }],
         ["helper-1", { id: "helper-1" }],
+        ["helper-cli", { id: "helper-cli", tracked: true, toolType: "codex", orchestrationParentSessionId: "cto-current" }],
       ]);
       const summaries = new Map<string, any>([
         ["other-scout-chat", { sessionId: "other-scout-chat", orchestrationParentSessionId: "scout-b", status: "idle" }],
@@ -473,6 +473,7 @@ describe("createCtoOperatorTools", () => {
           spawnKind: "subagent",
         }),
         getChatStatus: vi.fn(async (id: string) => summaries.get(id) ?? null),
+        getTurnStatus: vi.fn(async (sessionId: string) => ({ sessionId, phase: "running" as const, queuedMessageCount: 0, subagents: [] })),
         getChatTranscript: vi.fn().mockResolvedValue({ entries: [{ role: "assistant", text: "All clear." }] }),
       });
       const tools = createCtoOperatorTools(deps);
@@ -510,6 +511,12 @@ describe("createCtoOperatorTools", () => {
       expect(sent.success).toBe(true);
       const interrupted = await (tools.interruptChat as any).execute({ sessionId: "helper-1" });
       expect(interrupted.success).toBe(true);
+
+      const cli = { sessionId: "helper-cli" };
+      expect(await tools.getChatStatus!.execute(cli as never)).toMatchObject({ success: true, session: { phase: "running" } });
+      expect(await tools.sendChatMessage!.execute({ ...cli, text: "Check" } as never)).toMatchObject({ success: true });
+      expect(await tools.steerChat!.execute({ ...cli, instruction: "Check" } as never)).toMatchObject({ success: true });
+      expect(await tools.interruptChat!.execute(cli as never)).toMatchObject({ success: true });
 
       // Another scout's chat in the same bots scope is NOT reachable locally.
       const otherStatus = await (tools.getChatStatus as any).execute({ sessionId: "other-scout-chat" });
@@ -767,6 +774,7 @@ describe("createCtoOperatorTools", () => {
       "other-child": { orchestrationParentSessionId: "someone-else" },
     };
     const runAction = vi.fn(async (_target: unknown, call: { action: string; args?: { sessionId?: string } }) =>
+      call.args?.sessionId === "remote-cli" ? (call.action === "getTurnStatus" ? { sessionId: "remote-cli", phase: "blocked" } : null) :
       call.action === "getSessionSummary" ? { sessionId: call.args?.sessionId, ...parents[call.args?.sessionId ?? ""] } : { ok: true });
     const requestApproval = vi.fn(async () => ({ approved: false, reason: "No" }));
     const tools = createCtoOperatorTools(buildDeps({
@@ -780,6 +788,8 @@ describe("createCtoOperatorTools", () => {
       } as any,
       requestApproval,
     }));
+    expect(await tools.getChatStatus!.execute({ sessionId: "remote-cli", machine: "Studio" } as never))
+      .toMatchObject({ success: true, session: { phase: "blocked" } });
     const setSpawnKind = (sessionId: string, spawnKind: string, purpose?: string) => tools.runMachineAction!.execute({
       machine: "Studio",
       domain: "chat",

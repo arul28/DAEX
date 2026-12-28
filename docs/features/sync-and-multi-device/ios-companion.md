@@ -1457,6 +1457,8 @@ dropped in `WorkTimelineHelpers.swift`).
   `apps/desktop/src/shared/cliLaunch.ts`). `workResolveCliProvider` mirrors
   `resolveCliProviderForModel`; a new provider needs both.
 - An ended agent CLI continues through `work.sendToSession`.
+- A live snapshot or ordered output from a replacement terminal restores the
+  composer. `TerminalStreamClient` ignores late exits from retired processes.
 
 ### Activity and DAEX Cloud
 
