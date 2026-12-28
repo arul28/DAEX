@@ -114,7 +114,7 @@ func lastMeaningfulCliErrorLine(in output: String) -> String? {
     .replacingOccurrences(of: #"\x1b\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
     .replacingOccurrences(of: "\r\n", with: "\n")
     .replacingOccurrences(of: "\r", with: "\n")
-  let noisePattern = #"^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?://\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|waiting for.*|press enter.*)$"#
+  let noisePattern = #"^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?://\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|continue only if.*|welcome to codex.*|openai.s command-line coding agent|successfully logged in.*|waiting for.*|press enter.*)$"#
   for rawLine in clean.components(separatedBy: "\n").reversed() {
     let line = rawLine
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -126,16 +126,16 @@ func lastMeaningfulCliErrorLine(in output: String) -> String? {
   return nil
 }
 
+/// Only when the Codex CLI itself says that device-code sign-in was refused:
+/// never on a host error (sleep, connection, older app), a network error or a
+/// plain exit. Mirrors `signInTransport.ts`.
 func isCodexDeviceSettingsHintRelevant(failureKind: String, message: String) -> Bool {
-  if message.range(
-    of: #"asleep|offline|reconnect|couldn['’]t connect|older (?:DAEX|ADE)|no longer available|close another sign-in window|update (?:DAEX|ADE)"#,
+  guard failureKind == "cli-exit", message.range(
+    of: #"error sending request|connection|network|dns|certificate|timed? ?out|status:? (?:429|5\d\d)"#,
     options: [.regularExpression, .caseInsensitive]
-  ) != nil {
-    return false
-  }
-  if failureKind == "cli-exit" { return true }
+  ) == nil else { return false }
   return message.range(
-    of: #"device.?code|device.?auth|403|forbidden|disabled|security settings|not enabled|not allowed|refused|didn['’]t finish signing in|sign-in ended"#,
+    of: #"device.?code|device.?auth|\b403\b|forbidden|disabled|security settings|not enabled|not allowed"#,
     options: [.regularExpression, .caseInsensitive]
   ) != nil
 }
@@ -254,7 +254,8 @@ private final class ClaudeLoginTerminal: ObservableObject {
             ready = false
             failed = true
             failureKind = "cli-exit"
-            status = lastMeaningfulCliErrorLine(in: output) ?? "\(label) didn’t finish signing in. Tap Restart for a new link."
+            // -1 is a terminal that is gone and 0 a login that ended well: neither printed an error.
+            status = (code > 0 ? lastMeaningfulCliErrorLine(in: output) : nil) ?? "\(label) didn’t finish signing in. Tap Restart for a new link."
             return
           }
         }

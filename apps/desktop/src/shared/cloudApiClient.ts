@@ -518,6 +518,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
    * names the DAEX Free Models this client runs: a computer is handed only those.
    */
   const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, `${CLOUD_LAUNCH_CODEX_TERMINAL_QUERY}=1`, knownFreeModels].join("&")}`;
+  /** A queued message can wait on a launch's sign-in step, so its calls name the same skill. */
+  const chatMessagesUrl = (machineKey: string, chatId: string) => `${cloudChatMessagesPath(machineKey, chatId)}?${CLOUD_LAUNCH_CODEX_TERMINAL_QUERY}=1`;
   const instancePath = (instanceId: string) => `${CLOUD_PATHS.instances}/${encodeURIComponent(instanceId)}`;
   const automationPath = (ruleId: string) => `${CLOUD_PATHS.automations}/${encodeURIComponent(ruleId)}`;
 
@@ -968,7 +970,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * wake-then-send.
      */
     sendChatMessage: (machineKey: string, chatId: string, message: CloudChatMessageRequest) =>
-      request<CloudChatMessageAddResult>("POST", cloudChatMessagesPath(machineKey, chatId), { body: message, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
+      request<CloudChatMessageAddResult>("POST", chatMessagesUrl(machineKey, chatId), { body: message, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
     /**
      * Hands an undelivered remote child/scout completion wake to the target
      * cloud chat's message queue before the sender rests. Returns 404 when the
@@ -986,7 +988,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       }),
     /** Open and recent messages of one chat; null from an older server. */
     chatMessages: (machineKey: string, chatId: string) =>
-      orNullOn404(async () => (await request<{ messages: CloudChatQueuedMessage[] }>("GET", cloudChatMessagesPath(machineKey, chatId))).messages),
+      orNullOn404(async () => (await request<{ messages: CloudChatQueuedMessage[] }>("GET", chatMessagesUrl(machineKey, chatId))).messages),
     /** Takes a queued message back; 409 `message_taken` once the computer has it. */
     cancelChatMessage: (machineKey: string, chatId: string, messageId: string) =>
       request<CloudChatQueuedMessage>("DELETE", cloudChatMessagesPath(machineKey, chatId, messageId)),

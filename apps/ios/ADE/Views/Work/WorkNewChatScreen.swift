@@ -1123,7 +1123,9 @@ struct WorkNewChatScreen: View {
   }
 
   private var cloudCliProvider: String? {
-    cloudClaude ? (provider == "codex" ? "codex" : "claude") : nil
+    // Codex keeps Chat with a saved key: do not switch to CLI before the account answers.
+    guard cloudClaude, provider != "codex" || cloudLaunches.accountSignIns != nil else { return nil }
+    return provider == "codex" ? "codex" : "claude"
   }
 
   private var cloudClaudeControls: some View {
@@ -1475,7 +1477,10 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
-          if cloudClaude { cloudClaudeControls }
+          if cloudClaude {
+            // An existing Cloud computer too: a saved key turns Chat on.
+            cloudClaudeControls.task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+          }
           composerBar
         }
       }

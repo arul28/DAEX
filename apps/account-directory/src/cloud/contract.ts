@@ -5120,7 +5120,7 @@ export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
  */
 export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
 /**
- * The query field a client sends on `/cloud/launches` calls when it can render
+ * The query field a client sends on `/cloud/launches` and chat message calls when it can render
  * the private terminal sign-in sheet for Codex (`?codexTerminal=1`). Without
  * it, older clients receive `kind: "desktop"` instead of `kind: "terminal"`
  * for Codex so they never show a hardcoded Claude sign-in sheet.

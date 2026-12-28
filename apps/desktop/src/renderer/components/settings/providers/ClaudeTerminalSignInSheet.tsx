@@ -132,7 +132,8 @@ export function ProviderTerminalSignInSheet({
           setSuccess({ email: result.email ?? null });
           void window.ade.providerInstances.refresh({ provider, instanceId: activeInstanceId ?? undefined }, activePin).catch(() => {});
         } else if (result.exitCode != null && (result.exitCode !== 0 || ++failedChecks >= 3)) {
-          const cliLine = lastMeaningfulCliErrorLine(raw.current);
+          // -1 is a terminal that is gone and 0 a login that ended well: neither printed an error.
+          const cliLine = result.exitCode > 0 ? lastMeaningfulCliErrorLine(raw.current) : null;
           fail(cliLine ?? `${providerLabel} didn’t finish signing in. Restart to get a new link.`, "cli-exit");
         }
       } catch {

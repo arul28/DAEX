@@ -801,7 +801,8 @@ function canSwitchToFreeModel(row: LaunchRow, request: CloudServerLaunchRequest 
 
 const CODEX_TERMINAL_UPGRADE_REASON = "Update DAEX to sign in to Codex on DAEX Cloud, or add an OpenAI API key in Settings.";
 
-function adaptSignInForClient(signIn: CloudLaunchSignIn, codexTerminal: boolean): CloudLaunchSignIn {
+/** A Codex terminal step an older client would draw as Claude's becomes a plain "Update DAEX" step. */
+export function adaptSignInForClient(signIn: CloudLaunchSignIn, codexTerminal: boolean): CloudLaunchSignIn {
   if (codexTerminal || signIn.provider !== "codex" || signIn.kind !== "terminal") return signIn;
   return {
     ...signIn,

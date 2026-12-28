@@ -164,6 +164,7 @@ final class TerminalStreamRecoveryTests: XCTestCase {
       "Error: Device code auth is disabled for your workspace"
     )
     XCTAssertTrue(isCodexDeviceSettingsHintRelevant(failureKind: "cli-exit", message: "Error: 403 Forbidden"))
+    XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "cli-exit", message: "Error logging in: error sending request for url (https://auth.openai.com/api/accounts/deviceauth/usercode)"))
     XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "The computer is asleep."))
     XCTAssertFalse(isCodexDeviceSettingsHintRelevant(failureKind: "host-error", message: "That computer runs an older DAEX"))
     XCTAssertTrue(workCloudClaudeRequiresCli(onCloud: true, provider: "codex", credentialId: nil, hasSavedCloudCodexKey: false))

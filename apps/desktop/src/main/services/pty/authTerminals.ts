@@ -6,12 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { codedError } from "../../../shared/codedError";
+import { BRAND } from "../../../shared/brand";
 import type { AuthTerminalFrame, AuthTerminalProvider, AuthTerminalRequest, PtyCreateArgs, PtyCreateResult } from "../../../shared/types";
 import { spawnLoginPty, stopLoginPty, type LoginPty } from "../shared/cliLoginPty";
 import { codexTerminalConfigHome, refreshClaudeTerminalLogin, refreshCodexTerminalLogin } from "../providerAccounts/machineProviderLoginRunner";
 import { codexLoginInKeyring } from "../ai/codexKeyringAuth";
 import { probeSavedCodexLogin } from "../ai/providerConnectionStatus";
 import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
+import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
 import { requirePinnedProviderCli } from "./pinnedProviderCli";
 
 const prefix = "auth-pty-";
@@ -20,27 +22,45 @@ const maxTerminals = 6;
 const bufferLimit = 128 * 1024;
 const CODEX_STRIPPED_ENV_KEY = /^(?:OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL|OPENAI_ORG_ID|OPENAI_PROJECT_ID|CODEX_HOME)$/i;
 
+/** The only user settings that decide how a ChatGPT login works. */
+const CODEX_LOGIN_CONFIG_KEYS = ["forced_login_method", "forced_chatgpt_workspace_id", "chatgpt_base_url"] as const;
+
+/**
+ * The staged config holds the login settings only. A copy of the whole file
+ * breaks relative paths (`model_instructions_file` stops the login), and a
+ * custom `model_provider` hides the ChatGPT account from `account/read`.
+ */
+function codexStagingConfig(realHome: string): string {
+  const lines = ['cli_auth_credentials_store = "file"'];
+  try {
+    const config = parseProviderConfigToml(fs.readFileSync(path.join(realHome, "config.toml"), "utf8"));
+    for (const key of CODEX_LOGIN_CONFIG_KEYS) {
+      const value = config[key];
+      // A JSON string (or a list of them) is also valid TOML.
+      if (typeof value === "string" || (Array.isArray(value) && value.every((item) => typeof item === "string"))) {
+        lines.push(`${key} = ${JSON.stringify(value)}`);
+      }
+    }
+  } catch {
+    // A missing config.toml is normal on a fresh home. Codex itself reports an unreadable one.
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 /**
  * Stage `codex login --device-auth` in a private temporary CODEX_HOME so
  * starting or abandoning the sign-in flow cannot delete or revoke an existing
  * working `auth.json` on the real home before the user approves the login.
  */
 function prepareCodexStagingHome(realHome: string): string {
+  // mkdtemp makes the folder with mode 0700.
   const stagingHome = fs.mkdtempSync(path.join(os.tmpdir(), "daex-codex-login-"));
   try {
-    fs.chmodSync(stagingHome, 0o700);
-  } catch {
-    // Best-effort on platforms without POSIX mode bits.
+    fs.writeFileSync(path.join(stagingHome, "config.toml"), codexStagingConfig(realHome), { encoding: "utf8", mode: 0o600 });
+  } catch (error) {
+    fs.rmSync(stagingHome, { recursive: true, force: true });
+    throw error;
   }
-  let rawConfig = "";
-  try {
-    rawConfig = fs.readFileSync(path.join(realHome, "config.toml"), "utf8");
-  } catch {
-    // Missing config.toml is normal on a fresh home.
-  }
-  const stripped = rawConfig.replace(/^[ \t]*cli_auth_credentials_store[ \t]*=[^\r\n]*(\r?\n|$)/gm, "");
-  const nextConfig = `cli_auth_credentials_store = "file"\n${stripped}`;
-  fs.writeFileSync(path.join(stagingHome, "config.toml"), nextConfig, { encoding: "utf8", mode: 0o600 });
   return stagingHome;
 }
 
@@ -111,21 +131,28 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
   async function create(args: PtyCreateArgs): Promise<PtyCreateResult> {
     const provider: AuthTerminalProvider = args.authProvider === "codex" ? "codex" : "claude";
     const cli = await requirePinnedProviderCli(provider);
+    const codexHome = provider === "codex" ? args.env?.CODEX_HOME?.trim() || codexTerminalConfigHome() : null;
+    const codexKeyring = codexHome !== null && codexLoginInKeyring(codexHome);
+    // DAEX cannot move a staged login into the OS keyring, and `codex login` removes and
+    // revokes the saved one before the person approves. So it runs there only with nothing to lose.
+    if (codexKeyring && await probeSavedCodexLogin({ CODEX_HOME: codexHome }, { fresh: true }).catch(() => "unreadable" as const) !== "absent") {
+      throw codedError(
+        `Codex keeps its login in the system keychain on this computer, and ${BRAND.NAME} can’t replace it safely. Run “codex login” in a terminal there.`,
+        "codex_keyring_login",
+      );
+    }
     // Check after resolving the binary, with no await before the map insertion.
     if (terminals.size >= maxTerminals) {
       throw codedError("Close another sign-in window before starting a new one.", "auth_terminal_limit");
     }
     const env: NodeJS.ProcessEnv = { ...process.env, ...cli.env };
-    let codexHome: string | undefined;
-    let stagingHome: string | null = null;
+    let stagingDir: string | null = null;
     const cleanupStaging = () => {
-      if (!stagingHome) return;
-      const dir = stagingHome;
-      stagingHome = null;
+      if (!stagingDir) return;
       try {
-        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(stagingDir, { recursive: true, force: true });
       } catch {
-        // Best-effort cleanup of the temporary staging directory.
+        // Windows can refuse while the CLI still runs. Its exit runs this again.
       }
     };
     if (provider === "codex") {
@@ -133,13 +160,8 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
       for (const key of Object.keys(env)) {
         if (CODEX_STRIPPED_ENV_KEY.test(key)) delete env[key];
       }
-      codexHome = args.env?.CODEX_HOME?.trim() || codexTerminalConfigHome();
-      if (!codexLoginInKeyring(codexHome)) {
-        stagingHome = prepareCodexStagingHome(codexHome);
-        env.CODEX_HOME = stagingHome;
-      } else {
-        env.CODEX_HOME = codexHome;
-      }
+      if (!codexKeyring) stagingDir = prepareCodexStagingHome(codexHome!);
+      env.CODEX_HOME = stagingDir ?? codexHome!;
       env.TERM = "xterm-256color";
       env.BROWSER = "true";
     } else {
@@ -163,7 +185,6 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
       throw error;
     }
     let observedSignedOut = false;
-    let probedInitialKeyring = false;
     let committed = false;
     let committedEmail: string | null = null;
     let verifying: ReturnType<PrivateTerminal["verify"]> | undefined;
@@ -180,38 +201,23 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
         if (committed) {
           return { verified: terminals.has(ptyId), email: terminals.has(ptyId) ? committedEmail : null };
         }
-        if (stagingHome) {
-          const stagedAuth = path.join(stagingHome, "auth.json");
-          if (!(await fileNonEmpty(stagedAuth))) {
-            return { verified: false, email: null };
-          }
-          const account = await readNativeCodexAccount(stagingHome).catch(() => undefined);
-          const verified = account?.type === "chatgpt" && terminals.has(ptyId)
-            && (entry.exitCode === 0 || entry.exitCode === null);
-          if (!verified) return { verified: false, email: null };
-          await commitStagedCodexAuth(stagingHome, codexHome!);
-          committed = true;
-          committedEmail = typeof account.email === "string" ? account.email : null;
-          cleanupStaging();
-          await refreshCodexTerminalLogin(codexHome).catch(() => {});
-          return { verified: true, email: committedEmail };
-        }
-        const probe = await probeSavedCodexLogin({ CODEX_HOME: codexHome! }, { fresh: true }).catch(() => "unreadable" as const);
-        if (probe === "absent") {
-          observedSignedOut = true;
+        // Do not start an app-server on every poll: wait until the login saved something.
+        const saved = stagingDir
+          ? await fileNonEmpty(path.join(stagingDir, "auth.json"))
+          : await probeSavedCodexLogin({ CODEX_HOME: codexHome! }, { fresh: true }).then((probe) => probe !== "absent", () => true);
+        if (!saved) return { verified: false, email: null };
+        const account = await readNativeCodexAccount(stagingDir ?? codexHome!).catch(() => undefined);
+        // That read starts Codex in the folder, so a window closed meanwhile leaves files behind.
+        if (!terminals.has(ptyId)) cleanupStaging();
+        if (account?.type !== "chatgpt" || !terminals.has(ptyId) || (entry.exitCode !== 0 && entry.exitCode !== null)) {
           return { verified: false, email: null };
         }
-        if (entry.exitCode !== 0 && !observedSignedOut && probedInitialKeyring) {
-          return { verified: false, email: null };
-        }
-        probedInitialKeyring = true;
-        const account = await readNativeCodexAccount(codexHome!).catch(() => undefined);
-        if (account === null || (account !== undefined && account.type !== "chatgpt")) observedSignedOut = true;
-        const verified = account?.type === "chatgpt" && terminals.has(ptyId)
-          && (entry.exitCode === 0 || (entry.exitCode === null && observedSignedOut));
-        if (verified) await refreshCodexTerminalLogin(codexHome).catch(() => {});
-        const email = account?.email;
-        return { verified, email: verified && typeof email === "string" ? email : null };
+        if (stagingDir) await commitStagedCodexAuth(stagingDir, codexHome!);
+        committed = true;
+        committedEmail = typeof account.email === "string" ? account.email : null;
+        cleanupStaging();
+        await refreshCodexTerminalLogin(codexHome!).catch(() => {});
+        return { verified: true, email: committedEmail };
       }
       const { stdout } = await promisify(execFile)(cli.command, ["auth", "status", "--json"], {
         cwd: os.homedir(), env, timeout: 8_000, windowsHide: true,
@@ -231,7 +237,13 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
       entry.output = (entry.output + data).slice(-bufferLimit);
       entry.offset += data.length;
     });
-    pty.onExit(({ exitCode }) => { entry.exitCode = exitCode; });
+    pty.onExit(({ exitCode }) => {
+      entry.exitCode = exitCode;
+      // The CLI can write to its folder until it ends, after a cancel or a verified login too.
+      if (committed || !terminals.has(ptyId)) cleanupStaging();
+      // Save an approved login now: a suspended phone or a closed tab does not ask for it.
+      else if (stagingDir && exitCode === 0) void entry.verify().catch(() => {});
+    });
     try {
       await pty.started;
       return { ptyId, sessionId: ptyId, pid: null };

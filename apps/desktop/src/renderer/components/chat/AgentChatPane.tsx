@@ -26418,7 +26418,8 @@ function AgentChatPaneContent({
   const cloudCliProviderLabel = effectiveCloudSubscriptionProvider === "codex" ? "Codex" : "Claude";
   const cloudClaudeBlock = cloudClaudePaused
     ? `${cloudCliProviderLabel} can only run as CLI on ${BRAND.CLOUD_NAME}. Switch to CLI or pick another model to use Chat.`
-    : null;
+    // The send guard holds this draft until the answer is here, so Send says why.
+    : cloudClaudeCli && workDraftKind !== "cli" ? "Checking your saved OpenAI key…" : null;
   useEffect(() => {
     if (!isTileVisible) return;
     if (effectiveCloudSubscriptionProvider === "codex" && cloudCodexKeyStatus === "loading") return;
@@ -26957,6 +26958,8 @@ function AgentChatPaneContent({
     const directTerminalSignIn = !signInRunsHere
       && (providerSignInShown.provider === "claude" || providerSignInShown.provider === "codex");
     const directTerminalProvider = providerSignInShown.provider === "codex" ? "codex" : "claude";
+    // The tab's own computer can be a sleeping Cloud one: name it, so the sign-in can wake it.
+    const signInPin = composerRuntimePin ?? (projectBinding?.kind === "remote" ? projectBinding : null);
     const openedFromStrip = providerSignInShown.key === signInCardKey;
     if (providerSignInShown.reason === "no-login" && !openedFromStrip) {
       // The sign-in first (it blocks the send), then a newer version / cut-short notice, as one tab.
@@ -26980,13 +26983,14 @@ function AgentChatPaneContent({
           {directTerminalSignIn && stripTerminalSignInKey === providerSignInShown.key && (
             <ProviderTerminalSignInSheet
               provider={directTerminalProvider}
-              pin={composerRuntimePin}
+              pin={signInPin}
               machineName={signInMachineName}
               instanceId={signInInstanceId}
               expectedEmail={signInAccountEmail}
               fallbackToDefaultAccount
-              onClose={(ok) => {
+              onClose={(ok, savedKey) => {
                 setStripTerminalSignInKey(null);
+                if (savedKey) showToast({ tone: "success", title: "API key saved", message: "Select it in the model picker to use it." });
                 if (ok) handleProviderSignedIn();
               }}
             />
@@ -27003,7 +27007,7 @@ function AgentChatPaneContent({
         >
           <ChatSignInCard
             need={providerSignInShown}
-            pin={composerRuntimePin}
+            pin={signInPin}
             runsHere={signInRunsHere}
             machineName={signInMachineName}
             instanceId={signInInstanceId}
@@ -27034,6 +27038,7 @@ function AgentChatPaneContent({
     chatScope,
     cloudTurnCutShort,
     composerRuntimePin,
+    projectBinding,
     continueSwitchInNewThread,
     handleProviderSignedIn,
     handleUseFreeModel,

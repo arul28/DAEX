@@ -389,16 +389,16 @@ func settingsMachineCanManageAccounts(
   return fleet.connection(for: key)?.supportsProviderAccounts == true
 }
 
-/// The unified per-computer page body: compact flat inline status header on top,
-/// then flat sections with hairlines (Screen, Updates, Projects, System, Memory,
-/// AI accounts, Details). Disconnect and destructive actions live in the toolbar
-/// management menu. Shared by live pages and DEBUG previews.
 private struct MachineTerminalSignInItem: Identifiable {
   let id = UUID()
   let provider: String
   let host: ProviderAccountsHost
 }
 
+/// The unified per-computer page body: compact flat inline status header on top,
+/// then flat sections with hairlines (Screen, Updates, Projects, System, Memory,
+/// AI accounts, Details). Disconnect and destructive actions live in the toolbar
+/// management menu. Shared by live pages and DEBUG previews.
 struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var isCloud = false

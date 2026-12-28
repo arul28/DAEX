@@ -226,6 +226,7 @@ function CloudSignInStepBody({
         provider={terminalProvider}
         instanceId={instanceId}
         accountId={signIn.providerInstanceId}
+        allowApiKey={Boolean(launchId)}
         onKeySaved={onChanged}
         machineKey={machineKey}
         testId={testId}
@@ -446,7 +447,7 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
+export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
   provider?: AuthTerminalProvider;
   testId?: string;
   className?: string;
@@ -458,6 +459,8 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
   accountId?: string;
   expectedEmail?: string;
   launchId?: string;
+  /** Offers "Use API key instead": a launch's step, not a computer's Settings page. */
+  allowApiKey?: boolean;
   onSignedIn: () => void;
   onKeySaved?: () => void;
 }) {
@@ -527,7 +530,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
           instanceId={accountId}
           expectedEmail={expectedEmail}
           machineName={open.displayName}
-          allowApiKey={Boolean(launchId)}
+          allowApiKey={allowApiKey}
           fallbackToDefaultAccount
           onClose={(ok, savedKey) => {
             setOpen(null);

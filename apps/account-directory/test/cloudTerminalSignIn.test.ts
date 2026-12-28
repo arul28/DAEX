@@ -101,12 +101,25 @@ describe("Claude CLI launch sign-in", () => {
     });
     // Updated client sending ?codexTerminal=1 receives kind: "terminal".
     const modernRead = await harness.send(OWNER, "GET", path + "?codexTerminal=1");
-    expect(await modernRead.json()).toMatchObject({
+    expect(await modernRead.clone().json()).toMatchObject({
       signIn: {
         provider: "codex", kind: "terminal", providerInstanceId: "codex", signInId: "codex",
         url: null, jobId: null, userCode: null, reason: null, needsPastedCode: false,
       },
     });
+    // A chat message that waits on this launch carries the same step, adapted the same way.
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
+    const { instanceId } = await modernRead.clone().json() as { instanceId: string };
+    harness.exec("update cloud_computers set machine_key = 'mk-1' where instance_id = ?", instanceId);
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk-1", chat_id: "chat-1", instance_id: instanceId, r2_key: "chats/x", updated_at: clock });
+    const messages = "/cloud/chats/mk-1/chat-1/messages";
+    expect((await harness.send(OWNER, "POST", messages, { messageId: "msg_codex_00000001", text: "Hi" })).status).toBe(201);
+    harness.exec("update cloud_chat_messages set via_launch = 1, launch_id = ?, state = 'queued'", id);
+    const kindOf = async (query: string) => ((await (await harness.send(OWNER, "GET", messages + query)).json()) as {
+      messages: Array<{ signIn: { kind: string } | null }>;
+    }).messages.map((message) => message.signIn?.kind);
+    expect(await kindOf("")).toEqual(["desktop"]);
+    expect(await kindOf("?codexTerminal=1")).toEqual(["terminal"]);
     clock += CLOUD_SIGN_IN_WAIT_MS;
     const ended = await harness.send(OWNER, "PUT", path + "/stages", { state: "failed", error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT });
     expect(ended.status).toBe(200);

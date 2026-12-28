@@ -5003,8 +5003,8 @@ struct WorkSessionDestinationContent: View {
       providerSignInHost: providerSignInHost,
       providerSignInMachineName: providerSignInMachineName,
       providerSignInInstanceId: {
-        guard let summary = composerChatSummary,
-              summary.provider == session.provider,
+        // A held model pick can show another provider: this account is not one of its accounts.
+        guard let summary = composerChatSummary, summary.provider == summaryContext.provider,
               let id = summary.instanceId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !id.isEmpty,
               !id.hasPrefix("claude-pass-") else { return nil }

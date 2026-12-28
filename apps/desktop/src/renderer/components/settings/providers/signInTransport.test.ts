@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { codedError, ACTION_NOT_CALLABLE_CODE, MACHINE_NEEDS_UPDATE_CODE } from "../../../../shared/codedError";
 import { REMOTE_CONNECT_STOPPED_NOTICE } from "../../../../shared/runtimeErrors";
-import { claudeLoginUrl, codexDeviceAuthPrompt, isPreDispatchSignInError, isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
+import { claudeLoginUrl, codexDeviceAuthPrompt, isCodexDeviceSettingsHintRelevant, isPreDispatchSignInError, isTransientSignInError, lastMeaningfulCliErrorLine, retryTransientSignInCall } from "./signInTransport";
 
 describe("signInTransport", () => {
   it("waits for the end of a wrapped OAuth parameter before offering the link", () => {
@@ -30,6 +30,18 @@ describe("signInTransport", () => {
       url: null,
       code: "WXYZ-9876",
     });
+  });
+
+  it("offers the ChatGPT device-code setting only when the Codex CLI reports a refusal", () => {
+    const prompt = "Enter this one-time code\r\nABCD-12345\r\n\u001b[90mContinue only if you started this login in Codex.\u001b[0m\r\n";
+    expect(lastMeaningfulCliErrorLine(prompt)).toBeNull();
+    const line = lastMeaningfulCliErrorLine(`${prompt}Error logging in with device code: device code login is not enabled for this Codex server.\r\n`);
+    expect(line).toContain("device code login is not enabled");
+    expect(isCodexDeviceSettingsHintRelevant("cli-exit", line!)).toBe(true);
+    // The endpoint's own name is in the CLI's network error.
+    expect(isCodexDeviceSettingsHintRelevant("cli-exit", "Error logging in: error sending request for url (https://auth.openai.com/api/accounts/deviceauth/usercode)")).toBe(false);
+    expect(isCodexDeviceSettingsHintRelevant("cli-exit", "Codex didn’t finish signing in. Restart to get a new link.")).toBe(false);
+    expect(isCodexDeviceSettingsHintRelevant("host-error", "connect ECONNREFUSED: connection refused (403)")).toBe(false);
   });
 
   it("classifies transport/reconnect errors as transient and host refusals as permanent", () => {

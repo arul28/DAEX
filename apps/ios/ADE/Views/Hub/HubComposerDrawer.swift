@@ -550,6 +550,8 @@ struct HubInlineComposer: View {
           onSwitchModel: { modelPickerPresented = true }
         )
         .padding(.horizontal, 6)
+        // An existing Cloud computer too: a saved key turns Chat on.
+        .task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
       }
       composerCard
     }
@@ -1903,7 +1905,9 @@ struct HubInlineComposer: View {
   }
 
   private var cloudCliProvider: String? {
-    cloudClaude ? (provider == "codex" ? "codex" : "claude") : nil
+    // Codex keeps Chat with a saved key: do not switch to CLI before the account answers.
+    guard cloudClaude, provider != "codex" || cloudLaunches.accountSignIns != nil else { return nil }
+    return provider == "codex" ? "codex" : "claude"
   }
 
   private var pickedMachineIsCloud: Bool {

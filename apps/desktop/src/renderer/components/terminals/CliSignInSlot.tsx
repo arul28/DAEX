@@ -28,6 +28,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { ProviderSignInCardHolder, ProviderSignInStrip } from "../chat/ProviderSignInSlot";
 import { ChatSignInCard } from "../chat/ProviderLoginRecoveryCards";
 import { providerSettingsEntryId } from "../chat/ProviderSignInCard";
+import { showToast } from "../app/toast/toastStore";
 import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { Banner } from "../ui/notice/Banner";
 import { BRAND } from "../../../shared/brand";
@@ -148,8 +149,9 @@ export function CliSignInSlot({
             machineName={machineName}
             instanceId={instanceId}
             fallbackToDefaultAccount
-            onClose={(ok) => {
+            onClose={(ok, savedKey) => {
               setTerminalSheetKey(null);
+              if (savedKey) showToast({ tone: "success", title: "API key saved", message: "Select it in the model picker of a new chat." });
               if (ok) void release(key, "signed-in");
             }}
           />

@@ -1325,7 +1325,7 @@ struct CloudServerClient {
     let body = try JSONSerialization.data(withJSONObject: payload)
     return try decode(
       CloudChatQueueResult.self,
-      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", body: body, timeout: 30)
+      from: try await send("POST", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.codexTerminalQuery, body: body, timeout: 30)
     )
   }
 
@@ -1333,7 +1333,7 @@ struct CloudServerClient {
   func queuedMessages(machineKey: String, chatId: String) async throws -> [CloudChatQueuedMessage] {
     try decode(
       QueuedMessageList.self,
-      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages")
+      from: try await send("GET", "cloud/chats/\(segment(machineKey))/\(segment(chatId))/messages", query: Self.codexTerminalQuery)
     ).messages
   }
 

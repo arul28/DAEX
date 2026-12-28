@@ -558,6 +558,8 @@ extension CloudServerClient {
   static let cloudLaunchZenQuery = "zenFreeModel"
   /// The query field `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY` in the server's contract.
   static let cloudLaunchCodexTerminalQuery = "codexTerminal"
+  /// Chat message calls send it too: a queued message can wait on a launch's sign-in step.
+  static let codexTerminalQuery = [URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1")]
 
   /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
   /// the DAEX Free Models this app knows. The server leaves any other out.
@@ -572,9 +574,8 @@ extension CloudServerClient {
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
     extra + [
       URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
-      URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1"),
       knownFreeModels,
-    ]
+    ] + codexTerminalQuery
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {

@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { createAuthTerminal } from "../ipc/ptyIpc";
 import * as loginRunner from "../providerAccounts/machineProviderLoginRunner";
 import * as loginPty from "../shared/cliLoginPty";
+import * as connectionStatus from "../ai/providerConnectionStatus";
 import * as nativeAccounts from "../usage/providerAccountIdentity";
 import { createPtyService } from "./ptyService";
 
@@ -145,10 +146,14 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
   const realHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-real-"));
   const originalAuth = JSON.stringify({ tokens: { refresh_token: "live-existing-token" } });
   fs.writeFileSync(path.join(realHome, "auth.json"), originalAuth, "utf8");
-  fs.writeFileSync(path.join(realHome, "config.toml"), 'model = "gpt-5.4"\ncli_auth_credentials_store = "file"\n', "utf8");
+  fs.writeFileSync(path.join(realHome, "config.toml"), [
+    'model_instructions_file = "./mine.md"', 'model_provider = "azure"', 'forced_chatgpt_workspace_id = "ws-1"',
+    "[model_providers.azure]", 'http_headers = { "api-key" = "secret" }', "",
+  ].join("\n"), "utf8");
   const resolveHome = vi.spyOn(loginRunner, "codexTerminalConfigHome").mockReturnValue(realHome);
   const readAccount = vi.spyOn(nativeAccounts, "readNativeCodexAccount")
     .mockResolvedValue({ type: "chatgpt", email: "codex@example.com" });
+  const savedLogin = vi.spyOn(connectionStatus, "probeSavedCodexLogin");
   const refresh = vi.spyOn(loginRunner, "refreshCodexTerminalLogin").mockResolvedValue(undefined);
   vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
   vi.stubEnv("openai_base_url", "https://proxy.example");
@@ -165,14 +170,20 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
     expect(firstStaging).not.toBe("/untrusted/override");
     expect(firstStaging).not.toBe(realHome);
     expect(fs.existsSync(path.join(firstStaging, "auth.json"))).toBe(false);
-    expect(fs.readFileSync(path.join(firstStaging, "config.toml"), "utf8")).toContain('cli_auth_credentials_store = "file"');
+    // Only the login settings: a relative path or a custom provider from the real config breaks the staged login.
+    expect(fs.readFileSync(path.join(firstStaging, "config.toml"), "utf8"))
+      .toBe('cli_auth_credentials_store = "file"\nforced_chatgpt_workspace_id = "ws-1"\n');
     for (const key of ["OPENAI_API_KEY", "openai_base_url", "CODEX_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]) {
       expect(firstEnv[key]).toBeUndefined();
     }
     // Before staged auth.json exists, verify skips readNativeCodexAccount completely.
     expect(await service.authTerminal({ ptyId: cancelled.ptyId, offset: 0, verify: true })).toMatchObject({ verified: false, email: null });
     expect(readAccount).not.toHaveBeenCalled();
+    // Windows refuses the delete while the stopped CLI still runs. The CLI's exit deletes the folder.
+    const busy = vi.spyOn(fs, "rmSync").mockImplementationOnce(() => { throw new Error("EBUSY"); });
     await service.authTerminal({ ptyId: cancelled.ptyId, dispose: true });
+    busy.mockRestore();
+    events.emit("exit", { exitCode: 1 });
     expect(fs.existsSync(firstStaging)).toBe(false);
     expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(originalAuth);
 
@@ -197,7 +208,24 @@ it("stages Codex device-auth in a private temp CODEX_HOME, preserves existing au
     expect(fs.existsSync(secondStaging)).toBe(false);
     await expect(service.readTerminal({ ptyId })).rejects.toMatchObject({ code: "auth_terminal_forbidden" });
     await service.authTerminal({ ptyId, dispose: true });
+
+    // 3. An approved login is saved when the CLI ends, with no window asking (a suspended phone).
+    const unattended = await createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 });
+    const thirdStaging = (spawn.mock.calls[2]![2] as Record<string, string>).CODEX_HOME!;
+    const laterAuth = JSON.stringify({ tokens: { refresh_token: "approved-while-away" } });
+    fs.writeFileSync(path.join(thirdStaging, "auth.json"), laterAuth, "utf8");
+    events.emit("exit", { exitCode: 0 });
+    await vi.waitFor(() => expect(fs.existsSync(thirdStaging)).toBe(false));
+    expect(fs.readFileSync(path.join(realHome, "auth.json"), "utf8")).toBe(laterAuth);
+    await service.authTerminal({ ptyId: unattended.ptyId, dispose: true });
+
+    // 4. A login saved in the OS keyring cannot be staged, so the CLI that would revoke it never starts.
+    fs.writeFileSync(path.join(realHome, "config.toml"), 'cli_auth_credentials_store = "keyring"\n', "utf8");
+    savedLogin.mockResolvedValue("present");
+    await expect(createAuthTerminal(service, { provider: "codex", cols: 80, rows: 24 })).rejects.toMatchObject({ code: "codex_keyring_login" });
+    expect(spawn).toHaveBeenCalledTimes(3);
   } finally {
+    savedLogin.mockRestore();
     vi.unstubAllEnvs();
     resolveHome.mockRestore();
     readAccount.mockRestore();

@@ -487,9 +487,10 @@ export function codexDeviceAuthPrompt(output: string): { url: string | null; cod
 const CLOUD_ASLEEP_OR_BACKOFF_PATTERN = /REMOTE_CONNECT_BACKOFF|the computer is asleep|service connection failed recently/i;
 const STALE_PROVIDER_ACCOUNT_PATTERN = /This (?:Claude|Codex) account is no longer available\./i;
 const LEGACY_CLAUDE_ACCOUNT_ERROR_PATTERN = /Choose a Claude account on this computer\./i;
-const CODEX_SETTINGS_HINT_EXCLUSION_PATTERN = /asleep|offline|reconnect|couldn['’]t connect|older DAEX|no longer available|close another sign-in window|update DAEX/i;
-const CODEX_SETTINGS_HINT_SIGNAL_PATTERN = /device.?code|device.?auth|403|forbidden|disabled|security settings|not enabled|not allowed|refused|didn['’]t finish signing in/i;
-const CLI_NOISE_LINE_PATTERN = /^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?:\/\/\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|waiting for.*|press enter.*)$/i;
+/** Codex names its device-code endpoint in network and server errors too; those are not a refusal. */
+const CODEX_SETTINGS_HINT_EXCLUSION_PATTERN = /error sending request|connection|network|dns|certificate|timed? ?out|status:? (?:429|5\d\d)/i;
+const CODEX_SETTINGS_HINT_SIGNAL_PATTERN = /device.?code|device.?auth|\b403\b|forbidden|disabled|security settings|not enabled|not allowed/i;
+const CLI_NOISE_LINE_PATTERN = /^(?:[─━═│┃┌┐└┘├┤┬┴┼╭╮╰╯•·▪▫▸▹▻►⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+|https?:\/\/\S+|[A-Z0-9]{4}-[A-Z0-9]{4,6}|follow these steps.*|1\.\s*open.*|2\.\s*enter.*|enter this one-time code.*|device codes are a common phishing target.*|never share this code.*|continue only if.*|welcome to codex.*|openai.s command-line coding agent|successfully logged in.*|waiting for.*|press enter.*)$/i;
 
 export function isCloudComputerAsleepOrBackoffError(error: unknown): boolean {
   if (!error) return false;
@@ -561,15 +562,15 @@ export function lastMeaningfulCliErrorLine(output: string): string | null {
 }
 
 /**
- * Show the ChatGPT security settings link on Codex failures ONLY when the
- * failure came from the Codex CLI / device-code refusal — never on unrelated
- * sleep, connection, older-DAEX, or stale-account errors.
+ * Show the ChatGPT security settings link ONLY when the Codex CLI itself
+ * says that device-code sign-in was refused — never on a host error (sleep,
+ * connection, older DAEX, stale account), a network error or a plain exit.
  */
 export function isCodexDeviceSettingsHintRelevant(
   failureKind: "cli-exit" | "host-error",
   message: string,
 ): boolean {
-  if (CODEX_SETTINGS_HINT_EXCLUSION_PATTERN.test(message)) return false;
-  if (failureKind === "cli-exit") return true;
-  return CODEX_SETTINGS_HINT_SIGNAL_PATTERN.test(message);
+  return failureKind === "cli-exit"
+    && !CODEX_SETTINGS_HINT_EXCLUSION_PATTERN.test(message)
+    && CODEX_SETTINGS_HINT_SIGNAL_PATTERN.test(message);
 }
