@@ -1,9 +1,10 @@
-import { createRequire } from "node:module";
-import type * as KoffiModule from "koffi";
 import type * as Mp4MuxerModule from "mp4-muxer";
 import type * as NodeCronModule from "node-cron";
 import type * as NodePtyModule from "node-pty";
 import type * as YamlModule from "yaml";
+import { loadPackage } from "./loadPackage";
+
+export { loadKoffi } from "./loadPackage";
 
 /*
  * Packages the main process loads on first use, not at launch.
@@ -15,28 +16,7 @@ import type * as YamlModule from "yaml";
  * nothing on the way to the first window uses them. Each loader below loads
  * its package the first time it is called; Node's module cache makes every
  * later call free.
- *
- * Two runtimes reach this module: the CommonJS bundles (the desktop main
- * process and the brain, where `require` is there) and TypeScript run
- * directly as ES modules (the CLI's `tsx` dev script, and tests). An ES module
- * has no `require` binding, so the loaders go through a `require` anchored to
- * this file in that case — the same package the bundle would resolve.
  */
-const loadPackage: NodeRequire = (() => {
-  if (typeof require === "function") return require;
-  try {
-    return createRequire(import.meta.url);
-  } catch {
-    // No module URL to anchor to: the caller's own resolution is the last word.
-    return createRequire(`${process.cwd()}/`);
-  }
-})();
-
-/** The file service needs the OS exchange API only on a disconnected save. */
-export function loadKoffi(): typeof KoffiModule {
-  return loadPackage("koffi");
-}
-
 let yamlModule: typeof YamlModule | null = null;
 let nodeCronModule: typeof NodeCronModule | null = null;
 let mp4MuxerModule: typeof Mp4MuxerModule | null = null;
