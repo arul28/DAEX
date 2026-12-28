@@ -46,7 +46,7 @@ const SIGN_IN_POLL_MS = 5_000;
 const SIGN_IN_REFRESH_MS = 30_000;
 /**
  * Maximum time `waitForSignIn` waits for the account's synced provider logins
- * and Claude passes to finish applying on boot/wake before showing a sign-in card.
+ * to finish applying on boot/wake before showing a sign-in card.
  */
 export const INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS = 35_000;
 /** A sign-in that failed (a code that expired) is started again this many times. */
@@ -411,7 +411,10 @@ export async function waitForSignIn(
     await remoteSignIn.cancel(signIn.jobId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
   let restarts = 0;
-  let nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
+  // Claude checks its local login every two seconds. Only the slower
+  // refresh reads cancellation and model changes from the account server.
+  const refreshMs = provider === "claude" ? 12_000 : SIGN_IN_REFRESH_MS;
+  let nextRefresh = Date.now() + refreshMs;
   while (Date.now() < deadline) {
     await sleep(provider === "claude" ? 2_000 : SIGN_IN_POLL_MS);
     if (hooks.signal?.aborted) {
@@ -436,8 +439,8 @@ export async function waitForSignIn(
       }
       await show();
     }
-    if (provider === "claude" || Date.now() >= nextRefresh) {
-      nextRefresh = Date.now() + SIGN_IN_REFRESH_MS;
+    if (Date.now() >= nextRefresh) {
+      nextRefresh = Date.now() + refreshMs;
       if (startFailed && startRetries < SIGN_IN_RESTARTS) {
         startRetries += 1;
         signIn = await start();

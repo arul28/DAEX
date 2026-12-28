@@ -25781,7 +25781,7 @@ function AgentChatPaneContent({
       chooseThisComputerForDraft();
       onShowChatDraft?.();
     }
-    updateComposerMentionLabel(token, token.startsWith("@cloud:") ? BRAND.CLOUD_NAME : name);
+    updateComposerMentionLabel(token, name);
     const line = "Offload relevant work to " + token + ".\n";
     updateComposerDraft(draft.trim() ? line + "\n" + draft : line);
     setComposerCaretToEndRequest(current => current + 1);
@@ -29815,7 +29815,11 @@ function AgentChatPaneContent({
                 <ClaudeCloudCliNote
                   paused={cloudClaudePaused}
                   onCli={() => onShowCliDraft?.()}
-                  onOffload={() => offloadDraft(adeCloud.os === "mac" ? "@cloud:mac" : "@cloud:linux", BRAND.CLOUD_NAME, cloudClaudePaused)}
+                  onOffload={() => offloadDraft(
+                    adeCloud.os === "mac" ? "@cloud:mac" : "@cloud:linux",
+                    BRAND.CLOUD_NAME + (adeCloud.os === "mac" ? " · Mac" : " · Linux"),
+                    true,
+                  )}
                   onSwitchModel={handleListChooseProviderFailureModel}
                 />
               </>

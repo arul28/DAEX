@@ -421,24 +421,37 @@
 .ade-sis-claude-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: clamp(11px, 2.9vw, 13px);
 }
 .ade-sis-claude-actions button {
   white-space: nowrap;
-  padding: 7px clamp(5px, 1.5vw, 11px);
-  border-radius: 7px;
+  padding: 7px 11px;
+  border: 1px solid var(--sis-rule);
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  border-radius: 8px;
   font-weight: 550;
 }
 .ade-sis-claude-actions button:first-child {
   background: #d97757;
+  border-color: #c96748;
   color: #19110e;
+  box-shadow: inset 0 1px 0 #ffffff30, 0 1px 2px #0001;
 }
-.ade-sis-claude-actions button:last-child { margin-left: auto; border: 1px solid var(--sis-rule); }
-.ade-sis-claude-actions button:disabled { opacity: .48; }
-.ade-sis-claude-actions button:enabled:hover { box-shadow: inset 0 0 0 1px #d97757; }
-.ade-sis-claude-actions button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.ade-sis-claude-actions button:last-child { margin-left: auto; }
+.ade-sis-claude-actions button:disabled { opacity: .55; }
+.ade-sis-claude-actions button:enabled:hover { border-color: #d97757; }
+.ade-sis-claude-actions button:first-child:enabled:hover { background: #e78b6b; }
+.ade-sis-claude-actions button:focus-visible { outline: 2px solid #d97757; outline-offset: 2px; }
+@media (max-width: 440px) {
+  .ade-sis-banner[data-provider="claude"] .ade-sis-banner-art {
+    right: 36px;
+    mask-image: linear-gradient(90deg, transparent 30%, black 80%);
+  }
+  .ade-sis-claude-actions button { flex: 1 0 auto; min-height: 36px; padding-inline: 8px; }
+  .ade-sis-claude-actions button:last-child { flex-basis: 100%; }
+}
 .ade-sis-claude-terminal {
   height: clamp(280px, 46vh, 420px);
   flex: none;

@@ -146,6 +146,10 @@ export function ClaudeTerminalSignInSheet({ pin, machineName, instanceId, expect
         void read();
       }).catch(() => { if (!cancelled) setNotice("Couldn’t send to Claude. Try again."); });
     };
+    if (typeof window.ade?.pty?.createAuthTerminal !== "function" || typeof window.ade?.pty?.authTerminal !== "function") {
+      fail("Update DAEX on this computer to open the Claude sign-in terminal.");
+      return;
+    }
     void window.ade.pty.createAuthTerminal({ provider: "claude", instanceId, cols: 92, rows: 24 }, at)
       .then(created => {
         id = created.ptyId;

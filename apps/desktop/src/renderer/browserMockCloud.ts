@@ -48,6 +48,7 @@
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
+import { mockClaudePreview } from "./browserMockClaudeAuth";
 import { mockUpstreamChats, mockUpstreamCredits } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
 import { CLOUD_MAC_NAME } from "../shared/cloudMac";
@@ -940,7 +941,7 @@ export function applyBrowserMockCloud(ade: any, workRows: ReturnType<typeof save
       // Storage off: the preview keeps its theme.
     }
   }
-  const requested = param("mockCloud") as Scenario | null;
+  const requested = (param("mockCloud") ?? (mockClaudePreview ? "plus" : null)) as Scenario | null;
   if (!requested) return;
   const phoneParam = param("mockPhone") === "on";
   const providerParam = param("mockPhoneProvider");

@@ -376,7 +376,9 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
   /// A free model's Free page group and tag (`CloudCatalogModel.free`); nil when the model is not free.
   let free: CloudCatalogFree?
 
-  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free }
+  var credentialId: String? = nil
+
+  private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free, credentialId }
 
   init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
     self.id = id
@@ -395,6 +397,7 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
     defaultReasoningEffort = c.lenient(String.self, forKey: .defaultReasoningEffort)
     fast = c.lenient(Bool.self, forKey: .fast) ?? false
     free = c.lenient(CloudCatalogFree.self, forKey: .free)
+    credentialId = nonEmptyTrimmed(c.lenient(String.self, forKey: .credentialId))
   }
 }
 

@@ -48,6 +48,22 @@ describe("Claude CLI launch sign-in", () => {
     });
   });
 
+  it("refuses a switch to a Claude SDK chat and keeps the terminal wait open", async () => {
+    const reply = await harness.send(OWNER, "POST", path + "/model", { provider: "claude", modelId: "claude-opus-5" });
+    expect(reply.status).toBe(400);
+    const read = await harness.send(OWNER, "GET", path);
+    expect(await read.json()).toMatchObject({ state: "waiting_for_sign_in", signIn: { kind: "terminal" } });
+  });
+
+  it("omits a sign-in billing receipt when the parallel clone fails", async () => {
+    const failed = await harness.send(OWNER, "PUT", path + "/stages", {
+      state: "failed", error: "Clone failed", stages: [{ id: "clone", status: "failed", error: "Clone failed" }],
+    });
+    expect(failed.status).toBe(200);
+    const read = await harness.send(OWNER, "GET", path);
+    expect(await read.json()).toMatchObject({ state: "failed", signIn: null, endNote: null });
+  });
+
   it("switches the original prompt to a chat on the same computer", async () => {
     const switched = await harness.send(OWNER, "POST", path + "/model", { provider: "codex", modelId: "gpt-5" });
     expect(switched.status).toBe(200);

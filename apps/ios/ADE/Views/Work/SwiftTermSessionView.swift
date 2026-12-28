@@ -834,7 +834,7 @@ final class TerminalSessionController: NSObject, ObservableObject {
   }
 
   func pasteFromClipboard() {
-    guard canSendInput else {
+    guard authInput != nil || canSendInput else {
       blockedInputPulse += 1
       return
     }

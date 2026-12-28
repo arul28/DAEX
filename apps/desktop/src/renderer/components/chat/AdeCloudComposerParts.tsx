@@ -563,24 +563,31 @@ export function ClaudeCloudCliNote({ paused, onCli, onOffload, onSwitchModel }: 
   onSwitchModel: () => void;
 }) {
   const details = "Anthropic requires Claude subscriptions on cloud computers to run in the official Claude Code CLI.";
-  const action = "rounded px-1.5 py-1 font-medium text-fg/85 hover:bg-fg/[0.07] focus-visible:outline";
+  const [explaining, setExplaining] = useState(false);
+  const pill = "shrink-0 rounded-full border py-1 font-medium leading-tight transition-colors focus-visible:outline "
+    + (paused ? "px-1.5 text-[10.5px]" : "px-2");
+  const action = pill + " border-fg/[0.08] bg-fg/[0.04] text-fg/85 hover:bg-fg/[0.09]";
   return (
-    <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap px-2 py-0.5 text-[11px] text-muted-fg">
+    <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap rounded-xl border border-fg/[0.09] bg-bg/80 px-2.5 py-1.5 text-[11px] text-fg/75 shadow-sm backdrop-blur-md">
       <span>Claude runs as CLI on Cloud</span>
-      <Popover.Root>
-        <Popover.Trigger asChild>
-          <button type="button" title={details} aria-label="Why does Claude run as CLI on Cloud?"
-            className="mr-1 size-4 shrink-0 rounded-full border border-current text-[10px] leading-none">?</button>
-        </Popover.Trigger>
+      <Popover.Root open={explaining} onOpenChange={setExplaining}>
+        <SmartTooltip forceEnabled={!explaining} content={{ label: "Claude on Cloud", description: details }} wrapperClassName="shrink-0">
+          <Popover.Trigger asChild>
+            <button type="button" aria-label="Why does Claude run as CLI on Cloud?"
+              className="size-4 rounded-full border border-current text-[10px] leading-none hover:text-fg focus-visible:outline">?</button>
+          </Popover.Trigger>
+        </SmartTooltip>
         <Popover.Portal>
           <Popover.Content side="top" sideOffset={6} style={{ zIndex: Z_LAYERS.dialogPopover }} className="max-w-64 rounded-lg border border-fg/10 bg-bg p-3 text-xs text-fg shadow-lg">
             {details}
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>
-      {paused && <button type="button" className={action} onClick={onCli}>Switch to CLI</button>}
-      <button type="button" className={action} onClick={onOffload}>{paused ? "Run locally + offload" : "Offload from here"}</button>
-      <button type="button" className={action} onClick={onSwitchModel}>{paused ? "Pick another model" : "Switch model"}</button>
+      <div className="ml-auto flex items-center gap-1">
+        {paused && <button type="button" className={pill + " border-fg/[0.16] bg-fg/[0.12] text-fg hover:bg-fg/[0.18]"} onClick={onCli}>Switch to CLI</button>}
+        <button type="button" className={action} onClick={onOffload}>{paused ? "Run locally + offload" : "Offload from here"}</button>
+        <button type="button" className={action} onClick={onSwitchModel}>{paused ? "Pick another model" : "Switch model"}</button>
+      </div>
     </div>
   );
 }

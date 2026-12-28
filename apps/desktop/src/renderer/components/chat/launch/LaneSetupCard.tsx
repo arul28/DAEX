@@ -89,7 +89,7 @@ import {
 } from "./stepCardParts";
 import { CLOUD_COMPUTER_LIMIT_CODE } from "../../../../shared/adeCloud";
 import { openCloudComputerLimitCard } from "../../cloudLane/CloudComputerLimitCard";
-import { CloudSignInStep } from "./CloudSignInStep";
+import { ClaudeSignInReceipt, CloudSignInStep } from "./CloudSignInStep";
 import { BRAND } from "../../../../shared/brand";
 
 /** A launch's own error text without Electron's wrapper; the raw text when the wrapper was all there was. */
@@ -650,7 +650,7 @@ export function LaneSetupCard({
       ) : null}
 
       {snapshot.phase === "running" && snapshot.cloud?.claudeSignedIn && !signIn && (
-        <p className="text-xs text-success-fg" role="status">Signed in to Claude · Waiting for setup to finish…</p>
+        <ClaudeSignInReceipt />
       )}
       {signIn ? (
         <CloudSignInStep

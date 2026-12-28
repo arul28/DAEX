@@ -2184,7 +2184,7 @@ struct ModelPickerContentPane: View {
           skipsBar: workDaexFreeModelSkipsBar(model.id, free: freeModels),
           barEmpty: freeModels?.usage?.at(Date()).leftPercent == 0,
           suppressAdSupportedBadge: cheapestFirst,
-          cloudCliOnly: cloudChat && providerFamilyKey(model.provider) == "claude"
+          cloudCliOnly: cloudChat && model.credentialId == nil && providerFamilyKey(model.provider) == "claude"
         )
       }
       .adeKitCard(padding: nil)

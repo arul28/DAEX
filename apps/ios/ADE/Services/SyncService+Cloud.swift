@@ -2372,11 +2372,34 @@ extension SyncService {
   /// Pin the login to the launch computer even if the phone is driving another machine.
   func claudeAuthHost(instanceId: String, origin: String? = nil) async -> ProviderAccountsHost? {
     _ = await connectLaunchedCloudComputer(instanceId: instanceId, chatId: nil, origin: origin)
+    return connectedClaudeHost(instanceId: instanceId)
+  }
+
+  private func connectedClaudeHost(instanceId: String) -> ProviderAccountsHost? {
     guard let key = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else { return nil }
     let fleetKey = cloudFleetKey(accountMachineKey: key)
     if focusedMachineKey == fleetKey, routeReaches(currentAddress, accountMachineKey: key) { return self }
     guard let link = machineFleet?.connection(for: fleetKey), routeReaches(link.liveAddress, accountMachineKey: key) else { return nil }
     return link
+  }
+
+  func isClaudeAuthHost(_ host: ProviderAccountsHost, instanceId: String) -> Bool {
+    host.providerAccountsConnected && connectedClaudeHost(instanceId: instanceId) === host
+  }
+
+  func cloudLaunchProject(on host: ProviderAccountsHost, origin: String) -> RemoteRosterProject? {
+    let projects: [RemoteRosterProject]
+    if let link = host as? MachineConnection { projects = link.rosterProjects }
+    else if host === self { projects = rosterProjects }
+    else { return nil }
+    let accountId = accountProject(forLaunchOrigin: origin)?.id
+    let matches = projects.filter { project in
+      guard nonEmptyTrimmed(project.projectId) != nil else { return false }
+      if let accountId, let id = project.accountProjectId { return id == accountId }
+      guard let name = workRepoIdentity(originUrl: origin), let server = workRepoHost(originUrl: origin) else { return false }
+      return workRepoIdentity(originUrl: project.repoOriginUrl) == name && workRepoHost(originUrl: project.repoOriginUrl) == server
+    }
+    return matches.count == 1 ? matches.first : nil
   }
 
   /// Whether a link's route `address` is the computer `accountMachineKey`:

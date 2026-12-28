@@ -28,8 +28,8 @@ private final class ClaudeLoginTerminal: ObservableObject {
       .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     let lines = clean.components(separatedBy: "\n")
     for i in lines.indices.reversed() {
-      guard let start = lines[i].range(of: "https://") else { continue }
-      var raw = String(lines[i][start.lowerBound...]).trimmingCharacters(in: .whitespaces)
+      guard let match = lines[i].range(of: #"https://[^\s<>"']*"#, options: [.regularExpression, .caseInsensitive]) else { continue }
+      var raw = String(lines[i][match])
       var j = i + 1
       while j < lines.count {
         let part = lines[j].trimmingCharacters(in: .whitespaces)
@@ -38,6 +38,7 @@ private final class ClaudeLoginTerminal: ObservableObject {
         j += 1
       }
       guard j < lines.count - 1 || (j < lines.count && !lines[j].isEmpty),
+            raw.range(of: #"%[\da-f]?$"#, options: [.regularExpression, .caseInsensitive]) == nil,
             let url = URL(string: raw), let host = url.host?.lowercased(), url.query != nil,
             url.user == nil, url.password == nil, url.port == nil,
             ["claude.ai", "anthropic.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }),
@@ -140,10 +141,6 @@ struct ClaudeTerminalSignInSheet: View {
           Text(machineName).font(.caption).foregroundStyle(.secondary)
         }
         Spacer()
-        if !login.signedIn {
-          Button("Use API key instead") { addingKey = true }
-            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
-        }
         Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("Close")
       }
       if login.signedIn {
@@ -175,7 +172,14 @@ struct ClaudeTerminalSignInSheet: View {
           .adeReplayMasked()
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .clipShape(RoundedRectangle(cornerRadius: 10))
-        Text(login.status).font(.caption).foregroundStyle(.secondary)
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+          Text(login.status)
+          Spacer(minLength: 0)
+          Button("Use API key instead") { addingKey = true }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
       }
     }
     .padding(.horizontal, 14)
@@ -211,10 +215,8 @@ struct ClaudeTerminalSignInSheet: View {
     HStack(spacing: 5) {
       Group {
         Button("Paste into terminal") {
-          if let text = UIPasteboard.general.string {
-            login.terminal.enqueueInput("\u{1b}[200~" + text + "\u{1b}[201~")
-            login.focus()
-          }
+          login.terminal.pasteFromClipboard()
+          login.focus()
         }
         .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
         .tint(hasStrings ? accent : Color.secondary)

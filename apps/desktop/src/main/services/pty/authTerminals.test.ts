@@ -9,7 +9,17 @@ vi.mock("./pinnedProviderCli", async (original) => ({
   requirePinnedProviderCli: async () => ({ command: "/ade-test/tools/claude/claude", env: {} }),
 }));
 
-it("keeps native Claude login outside Work and refuses both kinds of terminal RPC target", async () => {
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execFile: Object.assign(vi.fn(), {
+      [Symbol.for("nodejs.util.promisify.custom")]: async () => ({ stdout: '{"loggedIn":tru' }),
+    }),
+  };
+});
+
+function setup() {
   const broadcastData = vi.fn();
   const sessionService = { agentShells: { start: vi.fn() }, create: vi.fn(), list: vi.fn(() => []) };
   const service = createPtyService({
@@ -27,6 +37,51 @@ it("keeps native Claude login outside Work and refuses both kinds of terminal RP
   };
   const spawn = vi.spyOn(loginPty, "spawnLoginPty").mockReturnValue(mockPty);
   const stop = vi.spyOn(loginPty, "stopLoginPty").mockImplementation(() => {});
+  return { service, events, mockPty, spawn, stop, broadcastData, sessionService };
+}
+
+it("keeps the output frame when Claude returns truncated status JSON", async () => {
+  const { service, events, spawn, stop } = setup();
+  try {
+    const { ptyId } = await createAuthTerminal(service, { provider: "claude", cols: 80, rows: 24 });
+    events.emit("data", "Waiting for sign-in");
+    expect(await service.authTerminal({ ptyId, offset: 0, verify: true })).toMatchObject({
+      output: "Waiting for sign-in", verified: false, email: null, exitCode: null,
+    });
+    await service.authTerminal({ ptyId, dispose: true });
+  } finally {
+    spawn.mockRestore();
+    stop.mockRestore();
+  }
+});
+
+it("limits concurrent private logins and frees a slot on disposal", async () => {
+  const { service, spawn, stop } = setup();
+  const open = () => createAuthTerminal(service, { provider: "claude", cols: 80, rows: 24 });
+  const ids = new Set<string>();
+  try {
+    await expect(service.authTerminal(null as never)).rejects.toMatchObject({ code: "invalid_argument" });
+    const attempts = await Promise.allSettled(Array.from({ length: 7 }, open));
+    for (const result of attempts) {
+      if (result.status === "fulfilled") ids.add(result.value.ptyId);
+      else expect(result.reason).toMatchObject({ code: "auth_terminal_limit" });
+    }
+    expect(ids.size).toBe(6);
+    expect(spawn).toHaveBeenCalledTimes(6);
+    const first = [...ids][0]!;
+    await service.authTerminal({ ptyId: first, dispose: true });
+    ids.delete(first);
+    ids.add((await open()).ptyId);
+    expect(spawn).toHaveBeenCalledTimes(7);
+  } finally {
+    for (const ptyId of ids) await service.authTerminal({ ptyId, dispose: true });
+    spawn.mockRestore();
+    stop.mockRestore();
+  }
+});
+
+it("keeps native Claude login outside Work and refuses both kinds of terminal RPC target", async () => {
+  const { service, events, mockPty, spawn, stop, broadcastData, sessionService } = setup();
   try {
     const { ptyId } = await createAuthTerminal(service, {
       provider: "claude", cols: 80, rows: 24, command: "sh", args: ["-i"], env: { CLAUDE_CONFIG_DIR: "untrusted" },

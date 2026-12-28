@@ -9,6 +9,7 @@ import { refreshClaudeTerminalLogin } from "../providerAccounts/machineProviderL
 import { requirePinnedProviderCli } from "./pinnedProviderCli";
 
 const prefix = "auth-pty-";
+const maxTerminals = 6;
 const bufferLimit = 128 * 1024;
 
 export function denyAuthTerminal(target: unknown): void {
@@ -44,6 +45,10 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
 
   async function create(args: PtyCreateArgs): Promise<PtyCreateResult> {
     const cli = await requirePinnedProviderCli("claude");
+    // Check after resolving the binary, with no await before the map insertion.
+    if (terminals.size >= maxTerminals) {
+      throw codedError("Close another sign-in window before starting a new one.", "auth_terminal_limit");
+    }
     const env: NodeJS.ProcessEnv = { ...process.env, ...cli.env };
     if (args.env?.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = args.env.CLAUDE_CONFIG_DIR;
     // Do not let an inherited key or an old subscription satisfy a new login.
@@ -60,13 +65,19 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
         const { stdout } = await promisify(execFile)(cli.command, ["auth", "status", "--json"], {
           cwd: os.homedir(), env, timeout: 8_000, windowsHide: true,
         }).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? "" }));
-        const status = stdout ? JSON.parse(stdout) : null;
+        let status: { loggedIn?: unknown; email?: unknown } | null;
+        try {
+          status = JSON.parse(stdout);
+        } catch {
+          // A partial status write must not drop the terminal frame or end the login.
+          return { verified: false, email: null };
+        }
         if (status?.loggedIn === false) observedSignedOut = true;
         const verified = status?.loggedIn === true && (entry.exitCode === 0 || (entry.exitCode === null && observedSignedOut));
         if (verified && terminals.has(ptyId)) {
           await refreshClaudeTerminalLogin(args.env?.CLAUDE_CONFIG_DIR).catch(() => {});
         }
-        return { verified, email: verified && typeof status.email === "string" ? status.email : null };
+        return { verified, email: verified && typeof status?.email === "string" ? status.email : null };
       },
     };
     entry.expiry.unref();
@@ -86,6 +97,9 @@ export function createAuthTerminals(clamp: (cols: number, rows: number) => { col
   }
 
   async function exchange(request: AuthTerminalRequest): Promise<AuthTerminalFrame> {
+    if (!request || typeof request !== "object" || typeof request.ptyId !== "string") {
+      throw codedError("A sign-in terminal id is required.", "invalid_argument");
+    }
     const entry = terminals.get(request.ptyId);
     if (request.dispose === true) dispose(request.ptyId);
     if (!entry || request.dispose === true) return { output: "", offset: 0, exitCode: -1 };

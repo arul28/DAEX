@@ -1105,7 +1105,11 @@ struct WorkNewChatScreen: View {
 
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
-  var cloudClaude: Bool { isCloudSelected && provider == "claude" && selectedPreset == nil }
+  var cloudClaude: Bool {
+    isCloudSelected && provider == "claude" && selectedPreset == nil
+      && (selectedModelOption?.id != modelId || selectedModelOption?.credentialId == nil)
+      && cloudProviderEntry?.models.first(where: { $0.id == modelId })?.credentialId == nil
+  }
 
   private var cloudClaudeControls: some View {
     ScrollView(.horizontal, showsIndicators: false) {
@@ -1124,7 +1128,7 @@ struct WorkNewChatScreen: View {
           Button("Switch to CLI") { sessionMode = .cli }
         }
         Button(sessionMode == .cli ? "Offload from here" : "Run locally + offload") {
-          offload(WorkOffloadTarget(name: Brand.cloudName, token: cloudMac ? "@cloud:mac" : "@cloud:linux"), runLocally: sessionMode != .cli)
+          offload(WorkOffloadTarget(name: Brand.cloudName, token: cloudMac ? "@cloud:mac" : "@cloud:linux"), runLocally: true)
         }
         Button(sessionMode == .cli ? "Switch model" : "Pick another model") { modelPickerPresented = true }
       }

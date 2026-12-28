@@ -17386,7 +17386,7 @@ export function createAgentChatService(args: {
       : ADE_FREE_MODELS_PARENT_MESSAGE_REFUSED;
   };
 
-  const cloudClaudeRefusal = (provider: string, presetId: string, credentialId: string): string | null => {
+  const cloudClaudeRefusal = (provider: string, presetId: string, credentialId: string, instanceId?: string | null): string | null => {
     if (provider !== "claude" || !isAdeCloudComputer()) return null;
     // Resolve on this host. An account preset still uses a subscription, and a
     // credential id alone is not evidence that an API key will be used.
@@ -17396,7 +17396,7 @@ export function createAgentChatService(args: {
         const plan = resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false });
         if (plan?.status === "ready" && plan.provider === provider && !plan.instanceId) return null;
       }
-    } else if (process.env.ANTHROPIC_API_KEY?.trim()) {
+    } else if (!instanceId?.trim() && (process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim())) {
       return null;
     }
     return `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
@@ -17418,7 +17418,7 @@ export function createAgentChatService(args: {
     if (freeModelBlock) return freeModelBlock;
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
-    const refusal = cloudClaudeRefusal(managed.session.provider, presetId, credentialId);
+    const refusal = cloudClaudeRefusal(managed.session.provider, presetId, credentialId, managed.session.instanceId);
     if (refusal) return refusal;
     if (!presetId && !credentialId) return null;
     if (resolveSessionLaunchPlan(managed)) return null;
@@ -72837,7 +72837,7 @@ export function createAgentChatService(args: {
       );
     }
 
-    const cloudRefusal = cloudClaudeRefusal(effectiveProvider, trimmedPresetId, requestedCredentialId?.trim() ?? "");
+    const cloudRefusal = cloudClaudeRefusal(effectiveProvider, trimmedPresetId, requestedCredentialId?.trim() ?? "", requestedInstanceId);
     if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
 
     // Enforce the same live-redirect eligibility rule as `ensureIdentitySession`

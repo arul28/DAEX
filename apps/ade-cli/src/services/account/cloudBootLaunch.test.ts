@@ -1381,13 +1381,16 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
   it("Claude waits for a native terminal login without starting a code job or syncing another machine’s login", async () => {
     const shown: unknown[] = [];
     let checks = 0;
+    const isCancelled = vi.fn(async () => false);
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    let elapsed = 0;
 
     const outcome = await waitForSignIn(
       {
         logger,
         providerReady: async () => {
           checks += 1;
-          return checks >= 3 ? "ready" : "missing";
+          return checks >= 8 ? "ready" : "missing";
         },
         waitForProviderLoginSync: async () => { throw new Error("Unexpected login sync"); },
       },
@@ -1397,11 +1400,17 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
           shown.push(signIn);
           return true;
         },
-        initialSyncWaitMs: 0,
+        isCancelled,
         logMeta: { chatId: "chat-2" },
       },
-      async () => {},
-    );
+      async (ms) => {
+        elapsed += ms;
+        now.mockReturnValue(elapsed);
+      },
+    ).finally(() => now.mockRestore());
+
+    expect(elapsed).toBe(14_000);
+    expect(isCancelled).toHaveBeenCalledTimes(1);
 
     expect(outcome).toEqual({ kind: "ready", waited: true });
     expect(shown).toEqual([expect.objectContaining({ kind: "terminal", provider: "claude", jobId: null, url: null, needsPastedCode: false })]);

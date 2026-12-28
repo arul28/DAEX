@@ -1478,6 +1478,7 @@ struct WorkStructuredQuestionCard: View {
   @State private var signInHost: ProviderAccountsHost?
   @State private var showClaudeLogin = false
   @State private var connectingClaude = false
+  @State private var verifiedClaudeLaunch: String?
   @State private var showingAlwaysAllowed = false
 
   /// In a scout's chat the card is the scout's: its face and its name.
@@ -1586,24 +1587,31 @@ struct WorkStructuredQuestionCard: View {
   var body: some View {
     Group {
       if let metadata = question.claudeCloudSignIn, let instanceId = metadata["instanceId"] {
-        VStack(alignment: .leading, spacing: 8) {
-          Text(question.body ?? "Claude needs a sign-in on the cloud computer.").font(.footnote)
-          Button(connectingClaude ? "Connecting…" : "Sign in to Claude") {
-            connectingClaude = true
-            Task {
-              signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId)
-              connectingClaude = false
-              showClaudeLogin = signInHost != nil
+        if let launchId = metadata["launchId"], launchId == verifiedClaudeLaunch {
+          Label("Signed in to Claude · Waiting for setup to finish…", systemImage: "checkmark.circle.fill")
+            .font(.footnote).foregroundStyle(.green)
+        } else {
+          VStack(alignment: .leading, spacing: 8) {
+            Text(question.body ?? "Claude needs a sign-in on the cloud computer.").font(.footnote)
+            Button(connectingClaude ? "Connecting…" : "Sign in to Claude") {
+              connectingClaude = true
+              Task {
+                signInHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: instanceId)
+                connectingClaude = false
+                showClaudeLogin = signInHost != nil
+              }
             }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .disabled(connectingClaude)
           }
-          .buttonStyle(ADEKitButtonStyle(prominent: true))
-          .disabled(connectingClaude)
-        }
-        .sheet(isPresented: $showClaudeLogin) {
-          if let signInHost {
-            ClaudeTerminalSignInSheet(host: signInHost, machineName: Brand.cloudName, instanceId: metadata["accountId"]) { _ in
-              if metadata["launchId"] == nil, let option = activeQuestion.options.first {
-                Task { _ = await onSelectOption(option, nil) }
+          .sheet(isPresented: $showClaudeLogin) {
+            if let signInHost {
+              ClaudeTerminalSignInSheet(host: signInHost, machineName: Brand.cloudName, instanceId: metadata["accountId"], expectedEmail: metadata["expectedEmail"]) { _ in
+                if let launchId = metadata["launchId"] {
+                  verifiedClaudeLaunch = launchId
+                } else if let option = activeQuestion.options.first {
+                  Task { _ = await onSelectOption(option, nil) }
+                }
               }
             }
           }

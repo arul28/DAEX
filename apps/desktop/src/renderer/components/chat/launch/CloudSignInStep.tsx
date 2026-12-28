@@ -3,7 +3,7 @@ import { ClaudeTerminalSignInSheet } from "../../settings/providers/ClaudeTermin
 import { machineScopePin } from "../../../../shared/machineScope";
 import { useProjectMachines } from "../../../state/projectMachines";
 import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
-import { Clock } from "@phosphor-icons/react";
+import { CheckCircle, Clock } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
 import { useStreamerMode } from "../../../lib/streamerMode";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
@@ -210,7 +210,7 @@ function CloudSignInStepBody({
   const elapsedMs = Math.max(0, now - waitStartedAt);
   const showWaitNudge = !terminal && Boolean(launchId) && !codeActive && !nudgeDismissed && elapsedMs >= thresholdMs;
 
-  if (signedIn) return <p className="text-xs text-success-fg" role="status">Signed in to Claude · Waiting for setup to finish…</p>;
+  if (signedIn) return <ClaudeSignInReceipt />;
   return (
     <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
       {terminal ? <CloudClaudeSignIn instanceId={instanceId} onSignedIn={() => { setSignedIn(true); onChanged?.(); }} /> : <Banner
@@ -394,7 +394,24 @@ function FreeModelWayOut({
   );
 }
 
-export function CloudClaudeSignIn({ instanceId, accountId, onSignedIn }: { instanceId: string | null; accountId?: string; onSignedIn: () => void }) {
+export function ClaudeSignInReceipt() {
+  return (
+    <p className="flex items-center gap-1.5 text-xs text-success" role="status">
+      <CheckCircle size={14} weight="fill" aria-hidden />
+      Signed in to Claude · Waiting for setup to finish…
+    </p>
+  );
+}
+
+export function CloudClaudeSignIn({ instanceId, accountId, launchId, expectedEmail, description, onSignedIn }: {
+  description?: string;
+  instanceId: string | null;
+  accountId?: string;
+  expectedEmail?: string;
+  launchId?: string;
+  onSignedIn: () => void;
+}) {
+  const [verifiedLaunch, setVerifiedLaunch] = useState<string | null>(null);
   const { machines } = useProjectMachines(true);
   const index = useAdeCloudLaneComputers();
   const machineKey = index.cloudComputers.find(c => c.instanceId === instanceId)?.machineKey;
@@ -420,17 +437,24 @@ export function CloudClaudeSignIn({ instanceId, accountId, onSignedIn }: { insta
       finally { setConnecting(false); }
     }
   };
+  if (launchId && launchId === verifiedLaunch) {
+    return <ClaudeSignInReceipt />;
+  }
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2 [--ig-accent:#D97757]">
+      {description && <span className="w-full text-xs text-muted-fg">{description}</span>}
       <button className="ade-icc-primary" type="button" disabled={connecting || (!target?.online && !machineKey)}
         onClick={() => void connect()}>
         Sign in to Claude
       </button>
       {error ? <span role="alert">Couldn’t connect. Try again.</span>
         : !target?.online && !machineKey || connecting ? <span className="text-xs text-muted-fg">Connecting to the cloud computer…</span> : null}
-      {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} machineName={open.displayName} onClose={ok => {
+      {open && <ClaudeTerminalSignInSheet pin={open} instanceId={accountId} expectedEmail={expectedEmail} machineName={open.displayName} onClose={ok => {
         setOpen(null);
-        if (ok) onSignedIn();
+        if (ok) {
+          if (launchId) setVerifiedLaunch(launchId);
+          onSignedIn();
+        }
       }} />}
     </div>
   );

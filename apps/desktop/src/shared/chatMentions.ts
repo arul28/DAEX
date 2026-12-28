@@ -100,7 +100,7 @@ export function formatChatMentionToken(kind: ChatMentionKind, id: string): strin
 }
 
 const MENTION_TOKEN_BODY_RE = new RegExp(
-  `^(?:${TOKEN_PREFIX_ALTERNATION}):[A-Za-z0-9._-]+$`,
+  `^(?:${TOKEN_PREFIX_ALTERNATION}):[A-Za-z0-9._-]*[A-Za-z0-9_-]$`,
 );
 
 /**

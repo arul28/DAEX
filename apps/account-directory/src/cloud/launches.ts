@@ -647,7 +647,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
       : ended && computerInUse ? keptComputerError(error, row.kind) : error,
     ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
-    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
+    endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }, isSignInNeverFinished(error)),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
     ...(row.kind === "bot" ? { bot: botLaunchFactsOf(row) } : {}),
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
@@ -3247,6 +3247,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
   const nextProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
   const nextModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
+  if (nextProvider === "claude") {
+    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
+  }
   const validProvider = nextProvider === "opencode" || cloudRemoteSignInOf(nextProvider) != null;
   if (!validProvider || !MODEL_ID.test(nextModelId)) {
     return fail("invalid_model", "Choose a valid provider and model.", 400);

@@ -1,4 +1,4 @@
-import { CaretDown, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretDown, Check, CircleNotch, CloudArrowUp, DesktopTower, Scales } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
@@ -517,7 +517,9 @@ export function DraftMachinePicker({
           </DropdownMenu.RadioGroup>
           {onOffload && offloadTargets.length > 0 && (
             <DropdownMenu.Sub>
+              <DropdownMenu.Separator className="my-1 h-px bg-fg/[0.06]" />
               <DropdownMenu.SubTrigger className={cn(MENU_ITEM_CLASS, ROW_CLASS, "py-1.5")}>
+                <ArrowSquareOut size={12} className="shrink-0 text-muted-fg" aria-hidden />
                 <span className="flex flex-1 flex-col">
                   Offload work to…
                   <span className="text-[10px] text-muted-fg">Keep chat here, run tasks elsewhere</span>
@@ -525,7 +527,12 @@ export function DraftMachinePicker({
                 <span aria-hidden="true">›</span>
               </DropdownMenu.SubTrigger>
               <DropdownMenu.Portal container={portalContainer ?? undefined}>
-                <DropdownMenu.SubContent className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "min-w-48 p-1 font-sans")}>
+                <DropdownMenu.SubContent
+                  sideOffset={6}
+                  collisionPadding={8}
+                  style={{ zIndex: portalContainer ? Z_LAYERS.dialogPopover : Z_LAYERS.popover }}
+                  className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "min-w-48 p-1 font-sans text-[11px] text-fg/82")}
+                >
                   {offloadTargets.map(target => (
                     <DropdownMenu.Item key={target.token} className={cn(MENU_ITEM_CLASS, ROW_CLASS)}
                       onSelect={() => onOffload(target.token, target.name)}>

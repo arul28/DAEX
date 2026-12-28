@@ -396,6 +396,8 @@ export const ModelListRow = memo(function ModelListRow({
             // Fixed height: the picker's virtual list sizes rows from
             // MODEL_ROW_HEIGHT instead of measuring each one as it opens.
             "group flex h-12 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150",
+            // Leave room for the subscription badge alongside the full model name.
+            cloudCliOnly && "gap-1 px-2",
             // Fixed columns after the name: Sign in (56), capabilities (50),
             // speed (58, or 78 for the service tier), star. Every row has the
             // same width, so a size query drops a column on every row at once
@@ -464,7 +466,7 @@ export const ModelListRow = memo(function ModelListRow({
                 </span>
               ) : null}
               {adeFreeNoBar ? <NoBarFreeModelBadge /> : null}
-              {cloudCliOnly && <span className="shrink-0 rounded bg-fg/[0.06] px-1.5 py-0.5 text-[10px] text-muted-fg">CLI only on Cloud</span>}
+              {cloudCliOnly && <span className="inline-flex shrink-0 items-center rounded-full border border-fg/[0.10] bg-fg/[0.04] px-1.5 py-[2px] text-[9px] font-medium leading-none text-muted-fg/80">CLI only on Cloud</span>}
               {freeBadge && !(adeFreeNoBar && freeBadge === "ad-supported") ? <FreeModelBadge badge={freeBadge} /> : null}
               {lockedLine ? (
                 <LockSimple size={11} weight="bold" className="shrink-0 text-muted-fg/70" aria-hidden data-model-picker-locked="true" />

@@ -92,9 +92,11 @@ export function signInChargeOf(launch: SignInWaitLaunch, computer: Pick<Computer
  * (`signInChargedEndNoteOf`). A sign-in that finished charged its wait and
  * says nothing here.
  */
-export function signInEndNoteOf(launch: SignInWaitLaunch & { state: string }): string | null {
+export function signInEndNoteOf(launch: SignInWaitLaunch & { state: string }, timedOut: boolean): string | null {
   if (launch.state !== "failed" && launch.state !== "cancelled") return null;
-  if (stillFree(launch)) return SIGN_IN_ENDED_FREE_NOTE;
+  // A clone can fail while the sign-in step is open. Only promise a free
+  // wait when cancellation or a sign-in timeout ended it.
+  if (stillFree(launch)) return launch.state === "cancelled" || timedOut ? SIGN_IN_ENDED_FREE_NOTE : null;
   if (launch.sign_in_free_at != null && launch.sign_in_used_at != null && launch.sign_in_charged_at == null) return SIGN_IN_ENDED_CUT_NOTE;
   return null;
 }

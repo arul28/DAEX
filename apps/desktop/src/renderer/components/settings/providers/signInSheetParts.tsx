@@ -120,7 +120,7 @@ function SignInSheetHeader({
   closeLabel: string;
 }) {
   return (
-    <div className="ade-sis-banner" data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
+    <div className="ade-sis-banner" data-provider={providerId} data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
       {brand.bannerArt ? (
         <img
           className="ade-sis-banner-art"
