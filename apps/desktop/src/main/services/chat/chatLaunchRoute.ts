@@ -5,7 +5,7 @@
 // ---------------------------------------------------------------------------
 
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { normalizeHarnessPreset, presetLabel, presetSourceLabel, type HarnessPresetSource } from "../../../shared/harnessPresets";
+import { matchesPresetAccount, normalizeHarnessPreset, presetLabel, presetSourceLabel, type HarnessPresetSource } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, harnessRouteSourceKey, isRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
 import type { AgentChatCrossMachineRoute, AgentChatProvider } from "../../../shared/types";
 import { listHarnessRouteCatalog } from "./harnessRouteCatalog";
@@ -138,12 +138,12 @@ export function crossMachineRouteFor(args: {
   const credentialId = source.credentialId?.trim();
   const instanceId = source.instanceId?.trim();
   const sameProvider = args.targetProvider === source.provider;
-  const nativeAccount = (id: string, fromPreset = false): AgentChatCrossMachineRoute => {
+  const nativeAccount = (id: string, fromPreset?: Extract<HarnessPresetSource, { kind: "account" }>): AgentChatCrossMachineRoute => {
     const { email, accountId } = args.accountIdentity(source.provider, id);
     const label = `${source.provider === "claude" ? "Claude" : "Codex"} account · ${email ?? id}`.slice(0, 200);
     if (!sameProvider) return { label, dropped: true };
-    if (fromPreset && !email && !accountId) {
-      throw new AdeExpectedError("Sign in to the preset’s Codex workspace before moving this chat.", "user");
+    if (fromPreset && ((!email && !accountId) || !matchesPresetAccount(fromPreset, { email, id: accountId }))) {
+      throw new AdeExpectedError("Sign in to the preset’s original account before moving this chat.", "user");
     }
     return { label, account: { email, ...(accountId ? { accountId } : {}) } };
   };
@@ -153,8 +153,8 @@ export function crossMachineRouteFor(args: {
     // Native account presets also contain machine-local ids. Resolve the
     // account they actually launch, which can differ from the chat default.
     const via = route?.source ?? saved?.source;
-    if (source.provider === "codex" && via?.kind === "account" && via.provider === "codex") {
-      return nativeAccount(via.instanceId, true);
+    if (via?.kind === "account" && via.provider === source.provider) {
+      return nativeAccount(via.instanceId, via);
     }
     const label = route
       ? presetSourceLabel(route.source)

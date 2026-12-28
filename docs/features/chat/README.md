@@ -1340,7 +1340,7 @@ it moved on.
 | Provider | Can fall from | Can fall to | Account rule |
 |---|---|---|---|
 | Claude | yes (`rate_limit_event`, result errors) | yes | account or most room |
-| Codex | yes (usage-limit error, `account/rateLimits`) | yes | account or most room |
+| Codex | yes (usage-limit error, `account/rateLimits`) | yes | same workspace, no automatic account switching |
 | Cursor | yes (SDK rate-limit / out-of-usage) | yes | no |
 | OpenCode | yes (`openCodeUsageLimit`, 429) | yes | no |
 | Copilot | yes (SDK `rate_limit`) | yes | no |

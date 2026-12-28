@@ -819,7 +819,7 @@ struct ProviderAccountDetailPage: View {
         if let owner = account.sameLoginAs, account.loginBroken != true {
           let ownerName = store.account(id: owner)?.displayName(masked: streamerMode) ?? "another account"
           ADESettingsNotice(
-            message: "Same login as \(ownerName), so this adds no quota. Smart balance skips it.",
+            message: "Same login as \(ownerName), so this adds no quota." + (account.provider == "claude" ? " Smart balance skips it." : ""),
             tone: .neutral,
             actionTitle: canChange ? "Sign in to another account" : nil,
             action: canChange ? { onSignIn(account) } : nil

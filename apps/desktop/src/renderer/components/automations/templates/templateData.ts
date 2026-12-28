@@ -259,14 +259,14 @@ export const TEMPLATES: AutomationTemplate[] = [
       execution: {
         kind: "built-in",
         builtIn: {
-          actions: [{ type: "handoff", handoffMode: "brief", targetModelId: "openai/gpt-5.5", targetLaneMode: "same" }],
+          actions: [{ type: "handoff", handoffMode: "brief", targetModelId: DEFAULT_MODEL.modelId, targetLaneMode: "same" }],
         },
       },
       prompt: "",
       toolPalette: ["repo"],
       guardrails: {},
       billingCode: "auto:handoff-on-usage-limit",
-      actions: [{ type: "handoff", handoffMode: "brief", targetModelId: "openai/gpt-5.5", targetLaneMode: "same" }],
+      actions: [{ type: "handoff", handoffMode: "brief", targetModelId: DEFAULT_MODEL.modelId, targetLaneMode: "same" }],
     },
   },
   {

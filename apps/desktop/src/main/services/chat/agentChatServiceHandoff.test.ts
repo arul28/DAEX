@@ -3124,13 +3124,15 @@ describe("createAgentChatService", () => {
 
     // Only an explicit switch may move this thread, even if the default holds a stale copy.
     it.each([
-      { name: "recorded at its removal", keepRecord: true },
-      { name: "removed before removals were recorded", keepRecord: false },
-    ])("copies the newest copy from a removed account's home ($name), never the default's stale one", async ({ keepRecord }) => {
+      { name: "recorded at its removal", keepRecord: true, toDefault: false },
+      { name: "removed before removals were recorded", keepRecord: false, toDefault: false },
+      { name: "switching back to the default account", keepRecord: true, toDefault: true },
+    ])("copies the newest copy from a removed account's home ($name), never the default's stale one", async ({ keepRecord, toDefault }) => {
       process.env.CODEX_HOME = path.join(tmpHomeRoot, "codex-default-home");
       const { service, chat, work, personal, rollout } = await codexChatOnWorkAccount();
-      await signIn("codex", personal.configHome, "personal@example.com");
       const store = getMachineProviderInstanceStore();
+      const target = toDefault ? store.getDefault("codex") : personal;
+      await signIn("codex", target.configHome, toDefault ? "default@example.com" : "personal@example.com");
       fs.writeFileSync(path.join(work.configHome, rollout), "the real conversation\n", "utf8");
       const staleCopy = path.join(store.getDefault("codex").configHome, rollout);
       fs.mkdirSync(path.dirname(staleCopy), { recursive: true });
@@ -3145,10 +3147,11 @@ describe("createAgentChatService", () => {
       }
 
       await expect(service.sendMessage({ sessionId: chat.id, text: "Continue" })).rejects.toThrow(/Choose an account/);
-      const result = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
+      const result = await service.switchAccount({ sessionId: chat.id, instanceId: target.id });
 
-      expect(result).toEqual({ ok: true, instanceId: personal.id });
-      expect(fs.readFileSync(path.join(personal.configHome, rollout), "utf8")).toBe("the real conversation\n");
+      expect(result).toEqual({ ok: true, instanceId: target.id });
+      expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(target.id);
+      expect(fs.readFileSync(path.join(target.configHome, rollout), "utf8")).toBe("the real conversation\n");
       // The switch keeps the thread pointer, so the next turn resumes that copy.
       expect(readPersistedChatState(chat.id).threadId).toBe("thread-to-switch");
     });

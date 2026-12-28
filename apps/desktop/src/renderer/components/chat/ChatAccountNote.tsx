@@ -138,6 +138,9 @@ function resolveChatAccountNote(input: ChatAccountNoteInput): ChatAccountNoteMod
   const instance = multi && boundInstanceId
     ? findInstance(input.instances, multi, (turn ? turnInstanceId : null) ?? boundInstanceId)
     : null;
+  if (multi === "codex" && !input.preset && clean(input.sessionInstanceId) && input.instances && (!instance || instance.id !== boundInstanceId || instance.ownLoginRemoved)) {
+    return { family: provider, primary: "Choose an account", detail: "This Codex account was removed." };
+  }
   const email = clean(turn?.email) ?? clean(instance?.account?.email);
   const plan = clean(turn?.plan) ?? clean(instance?.account?.plan);
   const primary = email ?? (instance ? accountName(instance) : null);
@@ -330,10 +333,10 @@ export function ChatAccountNote({
     ? { family: saved.provider, primary: saved.primary, detail: saved.detail }
     : null;
   const model = liveModel ?? savedModel;
-  const current = multi && boundInstanceId ? findInstance(instances, multi, boundInstanceId) : null;
+  const current = instances?.find((item) => item.provider === multi && item.id === boundInstanceId && !item.ownLoginRemoved);
   const targets = useMemo(
-    () => switchTargets(instances, multi, current?.id ?? null),
-    [instances, multi, current?.id],
+    () => switchTargets(instances, multi, boundInstanceId),
+    [instances, multi, boundInstanceId],
   );
   const [open, setOpen] = useState(false);
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -373,7 +376,7 @@ export function ChatAccountNote({
     && !availability.blockedReason;
   const cannotSwitch = !canSwitchApi
     || Boolean(availability.blockedReason)
-    || (!canWakeToLoadAccounts && (!current || targets.length === 0));
+    || (!canWakeToLoadAccounts && targets.length === 0);
   if (cannotSwitch) {
     return (
       <div data-testid="chat-account-note" className={rowClass} title={model.detail}>
@@ -396,8 +399,7 @@ export function ChatAccountNote({
               if (list && isCurrent() && isAccountReadCurrent(stamp)) {
                 readCache.set(`accounts|${pinScopeKey(targetPin)}|${multi}`, list);
                 setWokenRegistry({ epoch: accountEpoch, sessionId, pin: targetPin, instances: list });
-                const nextCurrent = boundInstanceId ? findInstance(list, multi, boundInstanceId) : null;
-                if (nextCurrent && switchTargets(list, multi, nextCurrent.id).length > 0) {
+                if (switchTargets(list, multi, boundInstanceId).length > 0) {
                   setOpen(true);
                 }
               }
@@ -421,7 +423,6 @@ export function ChatAccountNote({
       </button>
     );
   }
-  if (!current) return null;
 
   const onOpenChange = (next: boolean) => {
     if (pendingId || wakingAccount) return;
@@ -496,9 +497,11 @@ export function ChatAccountNote({
       <DropdownMenu.Portal>
         <DropdownMenu.Content side="top" align="start" sideOffset={4} className={MENU_CONTENT_CLASS}>
           <div className={MENU_LABEL_CLASS}>Run this {subject} on</div>
-          <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={(event) => event.preventDefault()}>
-            {accountRow(current, true)}
-          </DropdownMenu.Item>
+          {current && (
+            <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={(event) => event.preventDefault()}>
+              {accountRow(current, true)}
+            </DropdownMenu.Item>
+          )}
           {targets.map((target) => (
             <DropdownMenu.Item
               key={target.id}
