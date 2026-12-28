@@ -1,16 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentChatSpawnCompletion } from "../../../shared/types";
+import {
+  carryMissedLeadReports,
+  parseMissedLeadReports,
+  withMissedLeadReports,
+  withoutLeadReports,
+  type MissedLeadReport,
+} from "./missedLeadReports";
 import { createParentWakeBatcher, PARENT_BUSY_RECHECK_MS } from "./parentWakeBatcher";
 
-const completion = (childSessionId: string) => ({ childSessionId } as unknown as AgentChatSpawnCompletion);
+const completion = (childSessionId: string, childTurnId?: string) =>
+  ({ childSessionId, ...(childTurnId ? { childTurnId } : {}) } as unknown as AgentChatSpawnCompletion);
 
-function setup(state: { busy?: boolean; runningSiblings?: Set<string>; failWake?: boolean; holdsWhileBusy?: boolean; urgent?: Set<string> } = {}) {
+function setup(state: {
+  busy?: boolean;
+  runningSiblings?: Set<string>;
+  failWake?: boolean;
+  holdsWhileBusy?: boolean;
+  urgent?: Set<string>;
+  isParentBusy?: () => boolean;
+} = {}) {
   const running = state.runningSiblings ?? new Set<string>();
   const wakes: Array<{ text: string; lead: AgentChatSpawnCompletion }> = [];
   const recorded: AgentChatSpawnCompletion[] = [];
   const delivered: Array<{ completions: number; heldMs: number; joinedLiveTurn: boolean }> = [];
   const batcher = createParentWakeBatcher({
-    isParentBusy: () => state.busy === true,
+    isParentBusy: () => (state.isParentBusy ? state.isParentBusy() : state.busy === true),
     holdsWhileBusy: () => state.holdsWhileBusy === true,
     holdMsForParent: (_parent, entry) => (state.urgent?.has(entry.childSessionId) ? 0 : 1_000),
     hasRunningSibling: (_parent, except) => [...running].some((id) => id !== except),
@@ -158,5 +173,134 @@ describe("createParentWakeBatcher", () => {
     await expect(held).rejects.toThrow("Parent session was deleted.");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(wakes).toEqual([]);
+  });
+
+  it("dedupes a queued child turn in a held batch instead of repeating its wake text", async () => {
+    const { batcher, wakes, recorded, state } = setup({ busy: true, holdsWhileBusy: true });
+    const first = batcher.wake("lead", "a", "A done", completion("a", "turn-1"));
+    const duplicate = batcher.wake("lead", "a", "A reformatted", completion("a", "turn-1"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toHaveLength(0);
+    state.busy = false;
+    batcher.parentTurnEnded("lead");
+    expect(await Promise.all([first, duplicate])).toEqual([true, true]);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toBe("A done");
+    expect(recorded).toEqual([]);
+  });
+
+  it("keeps a stopped Lead stopped on a pre-Stop child turn retry, without duplicating wake text once resumed", async () => {
+    const { batcher, wakes, recorded, state } = setup({ busy: true, holdsWhileBusy: true });
+    const first = batcher.wake("lead", "a", "A done", completion("a", "turn-a"));
+    const second = batcher.wake("lead", "b", "B done", completion("b", "turn-b"));
+    state.busy = false;
+    batcher.parentTurnEnded("lead", { stopped: true });
+    // Same child turn, reformatted text: duplicate by (childSessionId, childTurnId) stays held.
+    const retryText = batcher.wake("lead", "a", "A reformatted retry", completion("a", "turn-a"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toHaveLength(0);
+
+    // A human turn starts; reports stay held while its Lead turn runs, then go once it ends.
+    state.busy = true;
+    batcher.parentHumanTurnStarted("lead");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toHaveLength(0);
+    state.busy = false;
+    batcher.parentTurnEnded("lead");
+    expect(await Promise.all([first, second, retryText])).toEqual([true, true, true]);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain("2 of your subagents finished");
+    expect(wakes[0].text).not.toContain("reformatted");
+    expect(wakes[0].text.match(/A done/g)).toHaveLength(1);
+    expect(wakes[0].text.match(/B done/g)).toHaveLength(1);
+    expect(recorded).toHaveLength(1);
+  });
+
+  it("keeps a stopped Lead stopped when a pre-Stop failed child wake retries with no open batch", async () => {
+    const { batcher, wakes, state } = setup({ holdsWhileBusy: true, failWake: true });
+    const failed = batcher.wake("lead", "a", "A done", completion("a", "turn-a"));
+    await expect(failed).rejects.toThrow("wake failed");
+    state.failWake = false;
+    batcher.parentTurnEnded("lead", { stopped: true });
+    const retry = batcher.wake("lead", "a", "A done retry", completion("a", "turn-a"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toHaveLength(0);
+    const fresh = batcher.wake("lead", "a", "A new turn", completion("a", "turn-a-2"));
+    expect(await Promise.all([retry, fresh])).toEqual([true, true]);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain("A done retry");
+    expect(wakes[0].text).toContain("A new turn");
+  });
+
+  it("treats empty-string childTurnId as absent so distinct completions do not collide", async () => {
+    const { batcher, wakes, state } = setup({ busy: true, holdsWhileBusy: true });
+    const first = batcher.wake("lead", "a", "Done.", completion("a", ""));
+    state.busy = false;
+    batcher.parentTurnEnded("lead", { stopped: true });
+    const second = batcher.wake("lead", "a", "Done.", completion("a", "  "));
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain("2 of your subagents finished");
+  });
+});
+
+describe("missedLeadReports", () => {
+  it("keeps a burst larger than twenty reports, caps at 200, and leaves overflow past MAX_CARRIED_SIZE staged", () => {
+    const burst: MissedLeadReport[] = Array.from({ length: 25 }, (_, index) => ({
+      childSessionId: `child-${index}`,
+      childTurnId: `turn-${index}`,
+      text: `REPORT ${index}`,
+    }));
+    const kept = withMissedLeadReports([], burst);
+    expect(kept).toHaveLength(25);
+    const carried = carryMissedLeadReports(kept, "Continue.");
+    expect(carried.carried).toHaveLength(25);
+    for (let index = 0; index < 25; index += 1) expect(carried.promptText).toContain(`REPORT ${index}`);
+
+    const huge: MissedLeadReport[] = Array.from({ length: 205 }, (_, index) => ({
+      childSessionId: `child-${index}`,
+      childTurnId: `turn-${index}`,
+      text: `REPORT ${index}`,
+    }));
+    const capped = withMissedLeadReports([], huge);
+    expect(capped).toHaveLength(200);
+    expect(capped[0]!.childSessionId).toBe("child-5");
+    expect(capped.at(-1)!.childSessionId).toBe("child-204");
+
+    // Overflow past MAX_CARRIED_SIZE (100,000) stays staged for the next turn without losing reports.
+    const bigReports: MissedLeadReport[] = Array.from({ length: 4 }, (_, index) => ({
+      childSessionId: `big-${index}`,
+      childTurnId: `turn-${index}`,
+      text: `BIG-${index}-` + "x".repeat(35_000),
+    }));
+    const firstPass = carryMissedLeadReports(bigReports, "Go.");
+    expect(firstPass.carried).toHaveLength(2);
+    const remaining = withoutLeadReports(bigReports, firstPass.carried);
+    expect(remaining).toHaveLength(2);
+    const secondPass = carryMissedLeadReports(remaining, "Next.");
+    expect(secondPass.carried).toHaveLength(2);
+    expect(withoutLeadReports(remaining, secondPass.carried)).toEqual([]);
+  });
+
+  it("deduplicates by (childSessionId, childTurnId) even when retry text changed, and normalizes empty turn ids", () => {
+    const first: MissedLeadReport = { childSessionId: "child-1", childTurnId: "turn-1", text: "First text" };
+    const reformatted: MissedLeadReport = { childSessionId: "child-1", childTurnId: "turn-1", text: "Reformatted text" };
+    expect(withMissedLeadReports([first], [reformatted])).toEqual([reformatted]);
+    expect(withMissedLeadReports([], [first, reformatted])).toEqual([reformatted]);
+    expect(withoutLeadReports([first], [reformatted])).toEqual([]);
+
+    const noTurnA: MissedLeadReport = { childSessionId: "child-2", childTurnId: null, text: "Same" };
+    const noTurnEmpty: MissedLeadReport = { childSessionId: "child-2", childTurnId: "   ", text: "Different" };
+    expect(withMissedLeadReports([noTurnA], [noTurnA])).toHaveLength(1);
+    expect(withMissedLeadReports([noTurnA], [noTurnEmpty])).toHaveLength(2);
+
+    const parsed = parseMissedLeadReports([
+      { childSessionId: "old", childTurnId: "  ", text: "Old row" },
+      { childSessionId: "kept", childTurnId: " turn-k ", text: "Kept row" },
+    ]);
+    expect(parsed).toEqual([
+      { childSessionId: "old", childTurnId: null, text: "Old row" },
+      { childSessionId: "kept", childTurnId: "turn-k", text: "Kept row" },
+    ]);
   });
 });

@@ -9,6 +9,8 @@ import {
 import { createDefaultLeadConfig } from "../../../shared/lead";
 import { ACTIVE_PR_WATCHES_READ_FAILED } from "../prs/prChatWatchStore";
 import { externalChatContext, readExternalParentWake, rememberExternalChat, setExternalParentRouter } from "./externalChats";
+import { CHILD_REPORT_MAX_CHARS, boundChildReport, childReportCutNote } from "./childReportText";
+import { leadWakeEndsQuiet, newLeadWakeTurn, stepLeadWakeTurn } from "./leadQuietTurn";
 import { describe, expect, it, vi } from "vitest";
 
 function eventsOf(events: AgentChatEventEnvelope[], sessionId: string, type: string): Array<any> {
@@ -981,5 +983,142 @@ describe("DAEX Lead milestone reporting provenance", () => {
     await longSend;
     await vi.waitFor(() => expect(wakesAt(leadA.id, leadB.id)).toHaveLength(1), { timeout: 5_000 });
     expect(wakesAt(leadA.id, leadB.id)[0].metadata.spawnCompletion.summary).toContain("All nested workers verified.");
+  });
+});
+
+describe("bounded child reports and self-declared quiet Lead turns", () => {
+  it("keeps short child reports verbatim and preserves key facts from the omitted start of long reports", () => {
+    expect(boundChildReport("Short report.\n- item", { childSessionId: "child-short" })).toBe("Short report.\n- item");
+    const cutNote = childReportCutNote("child-1", "turn-7");
+    expect(cutNote).toContain("--limit 20 --max-chars 24000");
+    expect(cutNote).toContain("turn-7");
+    expect(cutNote).not.toContain("120000");
+    expect(childReportCutNote("child-1")).not.toContain("turn");
+
+    const prefix = [
+      "Opened PR https://github.com/acme/widgets/pull/4170 and mentioned #4171.",
+      "commit: 28d4e003",
+      "head: abc1234",
+      "Holding for user approval on deploy.",
+      "FAIL src/widget.test.ts > renders widget",
+      "Also mentioned #9999 in the omitted start.",
+      ...Array.from({ length: 120 }, (_, i) => `Filler line ${i}: ${"detail ".repeat(12)}`),
+    ];
+    const tail = [
+      "Final summary mentions #9999 again and commit abc1234.",
+      "All checks pass.",
+    ];
+    const report = boundChildReport([...prefix, ...tail].join("\n"), { childSessionId: "child-long" });
+    const factsIndex = report.indexOf("[Key facts from omitted start]");
+    expect(factsIndex).toBeGreaterThan(report.indexOf("[The start of this reply was cut"));
+    expect(factsIndex).toBeLessThan(report.indexOf("Final summary mentions #9999"));
+    expect(report).toContain("https://github.com/acme/widgets/pull/4170");
+    expect(report).toContain("#4171");
+    expect(report).toContain("28d4e003");
+    expect(report).toContain("Holding for user approval on deploy.");
+    expect(report).toContain("FAIL src/widget.test.ts > renders widget");
+    // Facts already in the kept tail are not repeated in the facts block.
+    expect(report.split("#9999")).toHaveLength(2);
+    expect(report.split("abc1234")).toHaveLength(2);
+    expect(report.length).toBeLessThan(6_000);
+    expect(report.length).toBeLessThanOrEqual(CHILD_REPORT_MAX_CHARS + cutNote.length + 2);
+
+    const singleLine = `Opened https://github.com/acme/widgets/pull/5555. ${"filler ".repeat(45)}Holding for approval on release. ${"word ".repeat(900)}Closing line.`;
+    const singleReport = boundChildReport(singleLine, { childSessionId: "child-single" });
+    expect(singleReport).toContain("[Key facts from omitted start]");
+    expect(singleReport).toContain("https://github.com/acme/widgets/pull/5555");
+    expect(singleReport).toContain("Holding for approval on release.");
+    expect(singleReport.length).toBeLessThanOrEqual(CHILD_REPORT_MAX_CHARS + childReportCutNote("child-single").length + 2);
+
+    // SHA-256 digests, mixed error lines ("3 failed, 0 errors"), TypeError, and UUID turn-id budget stay lossless.
+    const sha256 = "a".repeat(64);
+    const edgeReport = boundChildReport([
+      `sha256: ${sha256}`,
+      "Vitest passed: 541 passed, 0 failed, no errors.",
+      "Tests: 3 failed, 0 errors (TypeError: x is undefined)",
+      "Waiting on you: pick A or B",
+      ...Array.from({ length: 120 }, (_, i) => `Noise ${i}: ${"x".repeat(40)}`),
+      "Tail done.",
+    ].join("\n"), { childSessionId: "child-edge", childTurnId: "12345678-1234-1234-1234-1234567890ab" });
+    expect(edgeReport).toContain(sha256);
+    expect(edgeReport).toContain("Tests: 3 failed, 0 errors");
+    expect(edgeReport).toContain("Waiting on you: pick A or B");
+    expect(edgeReport).not.toContain("541 passed, 0 failed");
+    expect(edgeReport.length).toBeLessThan(3_850);
+    const tiny = boundChildReport("PR #1234\n" + "z".repeat(400), { childSessionId: "child-tiny", maxChars: 120 });
+    expect(tiny.length).toBeLessThanOrEqual(120 + childReportCutNote("child-tiny").length + 2);
+  });
+
+  it("keeps code fences reopened after the key facts block", () => {
+    const report = boundChildReport([
+      "```ts",
+      "// commit: deadbeef",
+      "Holding for review of #4321.",
+      ...Array.from({ length: 100 }, (_, i) => `const filler${i} = "${"x".repeat(40)}";`),
+      "const kept = true;",
+      "```",
+    ].join("\n"), { childSessionId: "child-fence" });
+    const factsIndex = report.indexOf("[Key facts from omitted start]");
+    expect(factsIndex).toBeGreaterThan(-1);
+    expect(report.indexOf("\n```ts\n")).toBeGreaterThan(factsIndex);
+    expect(report).toContain("deadbeef");
+    expect(report).toContain("#4321");
+  });
+
+  it("suppresses short self-declared no-reply prose only when fail-closed conditions hold", () => {
+    const step = (wake: ReturnType<typeof newLeadWakeTurn>, event: Record<string, unknown>) => stepLeadWakeTurn(wake, event as any, "claude") as any;
+    const quietFor = (text: string, hides = true, mutate?: (wake: ReturnType<typeof newLeadWakeTurn>) => void) => {
+      const wake = newLeadWakeTurn();
+      step(wake, { type: "text", text });
+      mutate?.(wake);
+      return leadWakeEndsQuiet(wake, () => hides);
+    };
+
+    expect(quietFor("No reply needed — delivered all 541/541 Vitest results to 28d4e003.")).toBe(true);
+    expect(quietFor("No update due — PR #4171 is running CI under 28d4e003's watch.", true)).toBe(true);
+    expect(quietFor("(no-reply)", true)).toBe(true);
+    expect(quietFor("No reply needed — all green.", false)).toBe(false);
+    // Fail closed on milestones, failures, blockers, asks, length, paragraphs, or explicit updates.
+    for (const visible of [
+      "No reply needed — PR #4170 merged.",
+      "No reply needed — PR #4183 opened and is ready for review.",
+      "No reply needed — build failed on Windows CI.",
+      "No reply needed — CI is red on main.",
+      "No reply needed — cannot push, permission denied.",
+      "No reply needed — waiting for your approval to merge.",
+      "No reply needed — should I merge PR #4170?",
+      `No reply needed — ${"status ".repeat(50)}`,
+      "No reply needed — first paragraph.\n\nSecond paragraph.",
+    ]) {
+      expect(quietFor(visible, true), visible).toBe(false);
+    }
+    expect(quietFor("No reply needed — all green.", true, (wake) => { wake.updated = true; })).toBe(false);
+    expect(quietFor("No reply needed — all green.", true, (wake) => { wake.surfaced = true; })).toBe(false);
+
+    // Whole-turn guard: a real report earlier in the turn is NEVER hidden by a trailing "No reply needed" / "(no-reply)".
+    const realReportThenQuiet = newLeadWakeTurn();
+    step(realReportThenQuiet, { type: "text", messageId: "m1", text: "Mission done. " + "Summary details. ".repeat(35) });
+    step(realReportThenQuiet, { type: "text", messageId: "m2", text: "No reply needed — helpers are idle." });
+    expect(leadWakeEndsQuiet(realReportThenQuiet, () => true)).toBe(false);
+
+    const narratedQuiet = newLeadWakeTurn();
+    step(narratedQuiet, { type: "text", messageId: "m1", text: "Checking child results." });
+    step(narratedQuiet, { type: "text", messageId: "m2", text: "No reply needed — delivered results to worker." });
+    expect(leadWakeEndsQuiet(narratedQuiet, () => true)).toBe(true);
+
+    const lateRealReply = newLeadWakeTurn();
+    step(lateRealReply, { type: "text", messageId: "m1", text: "No reply needed — checking." });
+    step(lateRealReply, { type: "text", messageId: "m2", text: "PR #4171 merged into main." });
+    expect(leadWakeEndsQuiet(lateRealReply, () => true)).toBe(false);
+
+    // A question mark before a no-reply/reopen still blocks hiding short prose afterward.
+    const reopened = newLeadWakeTurn();
+    step(reopened, { type: "command", itemId: "npm test", command: "npm test", status: "running", output: "", cwd: "/" });
+    step(reopened, { type: "text", text: "Which branch should I use?" });
+    reopened.silent = true;
+    step(reopened, { type: "command", itemId: "npm test", command: "npm test", status: "completed", output: "", cwd: "/" });
+    expect(reopened.reopened).toBe(true);
+    step(reopened, { type: "text", text: "No reply needed — all green." });
+    expect(leadWakeEndsQuiet(reopened, () => true)).toBe(false);
   });
 });
