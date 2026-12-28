@@ -279,6 +279,7 @@ import {
   assertFileRequestWorkspaceVisibleToPeer,
   createSyncArtifactReads,
   fileContentToBlob,
+  isSyncArtifactReadRequest,
   isSyncFileWriteRequest,
   runSyncFileServiceRequest,
   syncFileRequestWorkspaceId,
@@ -664,6 +665,12 @@ const MOBILE_REPLICA_RESEED_EXCLUDED_TABLES = [
   ...MOBILE_CHANGESET_EXCLUDED_TABLES,
   ...SYNC_HOST_AUTHORITATIVE_TABLES,
 ];
+
+// Connection bookkeeping is unrelated to a phone's cached project views.
+// Keep legacy replica filters unchanged. In particular, peer upserts during
+// same-database handoff must not immediately wake every connected phone.
+const MOBILE_CACHE_EXCLUDED_TABLES = [...MOBILE_REPLICA_RESEED_EXCLUDED_TABLES, "devices", "sync_devices"];
+const MOBILE_CACHE_EXCLUDED_SET = new Set(MOBILE_CACHE_EXCLUDED_TABLES);
 
 // Inbound peer changeset_batch ceilings. The 25MB envelope is the only other
 // bound, so a single huge batch would block the DB inside one BEGIN IMMEDIATE
@@ -1836,7 +1843,7 @@ function isCompactInvalidationBrowserPeer(
     && peer?.capabilities?.includes(SYNC_COMPACT_INVALIDATION_V1_CAPABILITY) === true;
 }
 
-function isMobileCachePeer(
+export function isMobileCachePeer(
   peer: (Pick<SyncPeerMetadata, "deviceType" | "capabilities"> & { syncRole?: SyncPeerMetadata["syncRole"] }) | null | undefined,
 ): boolean {
   // `mobileCacheV1` wins over legacy `changesetAck` / `changesetAckWindowV1`
@@ -7500,7 +7507,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       .then(() => exportFn(fromDbVersion, {
         maxRows,
         throughDbVersion,
-        ...(excludeMobileTables ? { excludeTables: MOBILE_REPLICA_RESEED_EXCLUDED_TABLES } : {}),
+        ...(excludeMobileTables ? { excludeTables: MOBILE_CACHE_EXCLUDED_TABLES } : {}),
         rejectOversizedVersionGroup,
       }))
       .finally(() => {
@@ -7515,10 +7522,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   /** What of an export goes to this peer. */
   function changesForPeer(peer: PeerState, exported: CrsqlChangeRow[]): CrsqlChangeRow[] {
     const mobilePeer = isMobileChangesetPeer(peer);
+    const excluded = isMobileCachePeer(peer.metadata) ? MOBILE_CACHE_EXCLUDED_SET : MOBILE_CHANGESET_EXCLUDED_TABLES;
     return exported
       .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
       .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
-      .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+      .filter((change: CrsqlChangeRow) => !mobilePeer || !excluded.has(change.table));
   }
 
   /** Whether a peer's pump must stop after an awaited read: the peer moved on, or is gone. */
@@ -7861,7 +7869,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       // Read off the event loop: a recovery batch is up to 4x maxRows rows, and
       // reading one on this thread held it for 75-150 ms on a real project.
       // Deduplicate identical windows across peers in the same poll generation.
-      // Compact invalidation peers also reject oversized version groups so a
+      // Cache phones also reject oversized version groups so a
       // single huge commit degrades to one tiny `fullRefresh: true` hint rather
       // than materializing tens of megabytes of row values across the worker.
       const exportFromDbVersion = peer.lastKnownServerDbVersion;
@@ -7870,7 +7878,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         exportFromDbVersion,
         scanThroughDbVersion,
         batchLimits.maxRows * 4,
-        true,
+        peerReceivesChangesetRows(peer) || isMobileCachePeer(peer.metadata),
         isMobileCachePeer(peer.metadata),
       ).catch((error: unknown) => {
         if (isCodedError(error, CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE)) return null;
@@ -8290,9 +8298,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     return peer.metadata?.platform === "iOS" || peer.metadata?.deviceType === "phone";
   }
 
-  async function handleFileRequest(peer: PeerState, requestId: string | null, payload: SyncFileRequest): Promise<void> {
+  async function handleFileRequest(peer: PeerState, requestId: string | null, payload: SyncFileRequest, signal: AbortSignal): Promise<void> {
     const respond = (response: SyncFileResponsePayload) => {
-      sendRequired(peer, "file_response", response, requestId, { action: `files.${payload.action}` });
+      if (!signal.aborted) sendRequired(peer, "file_response", response, requestId, { action: `files.${payload.action}` });
     };
 
     try {
@@ -8341,9 +8349,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   }
 
   /**
-   * A `file_request` for another open project on this machine. The project's
-   * own runner answers it; it rejects the artifact and watch actions, which
-   * belong to this host's project.
+   * A `file_request` for another project on this machine. Booted projects can
+   * serve ordinary lane file reads; jailed proof reads (`readArtifact` /
+   * `readArtifactRange`) can also read an unopened registered project.
    */
   async function handleRoutedFileRequest(
     peer: PeerState,
@@ -8351,10 +8359,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     projectId: string,
     payload: SyncFileRequest,
     executeFileRequest: NonNullable<SyncHostRemoteCommandExecutor["executeFileRequest"]>,
+    signal: AbortSignal,
   ): Promise<void> {
     const action = toOptionalString(payload?.action) ?? "unknown";
     const respond = (response: SyncFileResponsePayload) => {
-      sendRequired(peer, "file_response", response, requestId, { action: `files.${action}` });
+      if (!signal.aborted) sendRequired(peer, "file_response", response, requestId, { action: `files.${action}` });
     };
     try {
       const result = await executeFileRequest(projectId, payload, { isMobile: isMobilePeer(peer) });
@@ -8362,11 +8371,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       respond({ ok: true, action: payload.action, result: result as SyncFileResponsePayload["result"] });
     } catch (error) {
       reportBrainFailure("file_request", error);
+      const rawCode = error instanceof Error ? (error as { code?: unknown }).code : null;
+      const code = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : "file_request_failed";
       respond({
         ok: false,
         action: payload.action,
         error: {
-          code: "file_request_failed",
+          code,
           message: error instanceof Error ? error.message : String(error),
         },
       });
@@ -9121,12 +9132,23 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const operationController = new AbortController();
     peer.inFlightOperationControllers.add(operationController);
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const timeout = new Promise<never>((_resolve, reject) => {
+    const timeout = new Promise<void>((resolve, reject) => {
       timer = setTimeout(() => {
         operationController.abort(
           new Error(`Timed out handling sync message ${envelope.type} after ${messageTimeoutMs}ms.`),
         );
         if (peer.lifecycleGeneration === operationGeneration) {
+          // A slow preview is safe to retry. Expire only this read and suppress
+          // its late reply, keeping live chat and terminal streams intact.
+          const file = envelope.type === "file_request" ? envelope.payload as SyncFileRequest : null;
+          if (peer.authenticated && !peer.laneShareGuest && isSyncArtifactReadRequest(file)) {
+            sendRequired(peer, "file_response", {
+              ok: false, action: file.action,
+              error: { code: "file_request_timeout", message: "Proof preview timed out. Try again." },
+            }, envelope.requestId, { action: `files.${file.action}` });
+            resolve();
+            return;
+          }
           // Invalidate the operation generation and close the peer. Known-slow
           // handlers observe operationController.signal and stop waiting;
           // handlers that cannot safely cancel keep the existing exactly-once
@@ -10111,16 +10133,22 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       && envelope.type === "file_request"
       && projectScope.receivedProjectId
       && executeFileRequest
+      && !peer.laneShareGuest
     ) {
-      // A phone reading a lane of this machine's other open project.
-      const routedScope = await args.projectScopes?.getIfBooted(projectScope.receivedProjectId);
+      const filePayload = envelope.payload as SyncFileRequest;
+      // The registry can serve jailed proof reads from an unopened project;
+      // arbitrary cross-project file requests stay limited to booted scopes.
+      const routedScope = isSyncArtifactReadRequest(filePayload)
+        ? true
+        : await args.projectScopes?.getIfBooted(projectScope.receivedProjectId);
       if (routedScope) {
         await handleRoutedFileRequest(
           peer,
           envelope.requestId,
           projectScope.receivedProjectId,
-          envelope.payload as SyncFileRequest,
+          filePayload,
           executeFileRequest,
+          signal,
         );
       } else {
         rejectProjectScopedEnvelope(peer, envelope.type, envelope.requestId, envelope.payload, projectScope);
@@ -10326,7 +10354,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         break;
       }
       case "file_request":
-        await handleFileRequest(peer, envelope.requestId, envelope.payload as SyncFileRequest);
+        await handleFileRequest(peer, envelope.requestId, envelope.payload as SyncFileRequest, signal);
         break;
       case "terminal_subscribe":
       case "terminal_unsubscribe":

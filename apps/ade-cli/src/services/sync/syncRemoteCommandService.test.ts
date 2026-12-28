@@ -663,6 +663,95 @@ describe("createSyncRemoteCommandService", () => {
     }
   });
 
+  it("refuses lane-share guests and enforces pairing-derived isMobile on brain routed artifact file requests", async () => {
+    const resolveProjectId = vi.fn(({ projectId }: { projectId?: string | null }) =>
+      projectId === "project-1" ? "project-1" : null);
+    const executeArtifactFileRequest = vi.fn(async () => ({
+      path: ".daex/artifacts/shot.png",
+      size: 4,
+      mimeType: "image/png",
+      encoding: "base64",
+      isBinary: true,
+      content: "iVBORw==",
+      languageId: null,
+      previewKind: "binary",
+    }));
+    const sent: Array<{ type: string; payload: unknown }> = [];
+    const ingress = createBrainRoutedCommandHandler({
+      router: {
+        resolveProjectId,
+        listDescriptors: async () => [],
+        getDescriptor: async () => null,
+        execute: vi.fn(),
+        executeArtifactFileRequest,
+      },
+      send: (_ws, type, payload) => {
+        sent.push({ type, payload });
+        return true;
+      },
+      onRosterDirty: () => {},
+    });
+
+    // Lane-share guest is refused before resolveProjectId runs (no escalation or project probing).
+    await ingress.handleFileRequest(
+      {
+        ws: {} as never,
+        authKind: "paired",
+        metadata: { deviceId: "guest-1", platform: "iOS", deviceType: "phone" } as never,
+        pairingRecord: { peerPlatform: "iOS", peerDeviceType: "phone" } as never,
+        laneShareGuest: { userId: "guest-user" },
+      },
+      "req-guest",
+      { action: "readArtifact", args: { artifactId: "proof-1" } },
+      "project-1",
+      () => true,
+    );
+    expect(sent.at(-1)).toMatchObject({
+      type: "file_response",
+      payload: { ok: false, action: "readArtifact", error: { code: "forbidden_command" } },
+    });
+    expect(resolveProjectId).not.toHaveBeenCalled();
+    expect(executeArtifactFileRequest).not.toHaveBeenCalled();
+
+    // Paired phone claiming desktop wire metadata still gets isMobile: true from its pairing record.
+    await ingress.handleFileRequest(
+      {
+        ws: {} as never,
+        authKind: "paired",
+        metadata: { deviceId: "phone-1", platform: "macOS", deviceType: "desktop" } as never,
+        pairingRecord: { peerPlatform: "iOS", peerDeviceType: "phone" } as never,
+      },
+      "req-phone",
+      { action: "readArtifact", args: { artifactId: "proof-1" } },
+      "project-1",
+      () => true,
+    );
+    expect(executeArtifactFileRequest).toHaveBeenLastCalledWith(
+      "project-1",
+      { action: "readArtifact", args: { artifactId: "proof-1" } },
+      { isMobile: true },
+    );
+
+    // Paired desktop claiming iOS wire metadata gets isMobile: false from its pairing record.
+    await ingress.handleFileRequest(
+      {
+        ws: {} as never,
+        authKind: "paired",
+        metadata: { deviceId: "mac-1", platform: "iOS", deviceType: "phone" } as never,
+        pairingRecord: { peerPlatform: "macOS", peerDeviceType: "desktop" } as never,
+      },
+      "req-mac",
+      { action: "readArtifactRange", args: { artifactId: "proof-1", offset: 0, length: 4 } },
+      "project-1",
+      () => true,
+    );
+    expect(executeArtifactFileRequest).toHaveBeenLastCalledWith(
+      "project-1",
+      { action: "readArtifactRange", args: { artifactId: "proof-1", offset: 0, length: 4 } },
+      { isMobile: false },
+    );
+  });
+
   it("keeps the existing Linear connection when a mobile OAuth reconnect fails", async () => {
     // Regression for the /quality F4 finding: an already-connected user taps
     // Reconnect and the fresh exchange fails (state mismatch / transient). The

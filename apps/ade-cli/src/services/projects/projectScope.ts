@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { CrossMachineHandoffTransport } from "../../../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import type { ChatLaunchServiceDeps } from "../../../../desktop/src/main/services/chat/chatLaunchService";
@@ -5,6 +6,7 @@ import type { AdeRuntime, AdeRuntimeSyncOptions } from "../../bootstrap";
 import type { SyncCommandPayload, SyncFileRequest } from "../../../../desktop/src/shared/types";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../../../desktop/src/shared/chatRemoteWork";
 import type { SyncRemoteCommandExecutionContext } from "../sync/syncRemoteCommandService";
+import { createSyncArtifactReads, isSyncArtifactReadRequest } from "../sync/syncFileRequests";
 import type { TerminalInputDedupeLedger } from "../sync/syncHostService";
 import type { SyncHostBlocker } from "../sync/syncService";
 import type { BrainKeepAwakeService } from "../power/brainKeepAwakeService";
@@ -15,7 +17,9 @@ import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { DIAGNOSTIC_ATTACH_TAG } from "../../../../desktop/src/shared/sentry/diagnostics";
 import { createReportOnce, PROJECT_REGISTRY_ATTACH, wasRemovedFromRegistry } from "./projectRegistryJournal";
 import { createPhaseClock, type PhaseClock } from "../../../../desktop/src/shared/phaseClock";
-import { unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
+import { assertStorageAnswering, unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
+import { hasTable, openReadOnlyDatabase } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { resolveBrainLoopWatchdogThresholdMs, trackBrainLoopWatchdogProjectOpen } from "../runtime/brainLoopWatchdog";
 import { followRenamedProject } from "./renamedFolder";
 import { logSlowProjectOpen } from "./projectFilesystemKind";
@@ -265,12 +269,7 @@ export class ProjectScopeRegistry {
       payload: SyncFileRequest,
       context: { isMobile: boolean },
     ): Promise<unknown> => {
-      const scope = await this.get(this.resolvePeerProjectId({ projectId }, `files.${payload?.action ?? "unknown"}`));
-      const syncService = scope.runtime.syncService;
-      if (!syncService) {
-        throw new Error(`Phone sync is not available for project ${projectId}.`);
-      }
-      return await syncService.executeRemoteFileRequest(payload, context);
+      return await this.executeFileRequest(projectId, payload, context);
     },
   };
 
@@ -1466,6 +1465,91 @@ export class ProjectScopeRegistry {
       new Error(`This project is not on this ${BRAND.NAME} machine (Unknown projectId: ${projectId}). Select the project again and retry.`),
       { code: "project_not_open" },
     );
+  }
+
+  /**
+   * Executes a routed `file_request` against a registered project.
+   *
+   * Already-booted targets run through their live sync service as before.
+   * Unbooted registered projects never boot a runtime here: arbitrary file
+   * requests fail with `project_not_open`, and jailed proof reads
+   * (`readArtifact` / `readArtifactRange`) read directly from disk and the
+   * project's read-only SQLite artifact table via `createSyncArtifactReads`.
+   */
+  async executeFileRequest(
+    projectId: string,
+    payload: SyncFileRequest,
+    context: { isMobile: boolean },
+  ): Promise<unknown> {
+    const action = typeof payload?.action === "string" && payload.action ? payload.action : "unknown";
+    const trimmedProjectId = typeof projectId === "string" && projectId.trim() ? projectId.trim() : null;
+    if (!trimmedProjectId) {
+      throw Object.assign(
+        new Error(`Remote file request ${action} requires projectId.`),
+        { code: "missing_project" },
+      );
+    }
+    const resolvedProjectId = this.resolvePeerProjectId({ projectId: trimmedProjectId }, `files.${action}`);
+    const booted = this.getIfBooted(resolvedProjectId);
+    if (booted) {
+      const scope = await booted;
+      const syncService = scope.runtime.syncService;
+      if (!syncService) {
+        throw new Error(`Phone sync is not available for project ${trimmedProjectId}.`);
+      }
+      return await syncService.executeRemoteFileRequest(payload, context);
+    }
+    if (!isSyncArtifactReadRequest(payload)) {
+      throw Object.assign(
+        new Error(`This ${BRAND.NAME} machine does not have project ${trimmedProjectId} open for file requests.`),
+        { code: "project_not_open" },
+      );
+    }
+    return await this.readColdProjectArtifact(resolvedProjectId, payload);
+  }
+
+  private async readColdProjectArtifact(
+    projectId: ProjectId,
+    payload: Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }>,
+  ): Promise<unknown> {
+    const refusal = this.openRefusal(projectId);
+    if (refusal) throw refusal;
+    const record = this.projectRegistry.get(projectId);
+    if (!record) {
+      throw Object.assign(
+        new Error(`This project is not on this ${BRAND.NAME} machine (Unknown projectId: ${projectId}). Select the project again and retry.`),
+        { code: "project_not_open" },
+      );
+    }
+    assertStorageAnswering(record.rootPath);
+    this.projectRegistry.assertProjectDataAvailable(record);
+    const layout = resolveAdeLayout(record.rootPath);
+    const artifactReads = createSyncArtifactReads({
+      projectRoot: record.rootPath,
+      artifactsDir: layout.artifactsDir,
+      findArtifactUri: (artifactId) => {
+        if (!fs.existsSync(layout.dbPath)) return null;
+        let db: ReturnType<typeof openReadOnlyDatabase> | null = null;
+        try {
+          db = openReadOnlyDatabase(layout.dbPath, { leaveNoFiles: true });
+          db.exec("PRAGMA busy_timeout = 250");
+          if (!hasTable(db, "computer_use_artifacts")) return null;
+          const row = db
+            .prepare("select uri from computer_use_artifacts where id = ? limit 1")
+            .get<{ uri?: string | null }>(artifactId);
+          return typeof row?.uri === "string" && row.uri.trim().length > 0 ? row.uri : null;
+        } finally {
+          try {
+            db?.close();
+          } catch {
+            // ignore close failures
+          }
+        }
+      },
+    });
+    return payload.action === "readArtifactRange"
+      ? await artifactReads.readArtifactRange(payload.args)
+      : await artifactReads.readArtifact(payload.args);
   }
 
   private async executeRemoteCommand(

@@ -31,6 +31,7 @@ import type {
   SyncApplicationCompressionCodec,
   SyncRemoteCommandDescriptor,
   SyncEnvelope,
+  SyncFileRequest,
   SyncHelloErrorPayload,
   SyncMobileProjectSummary,
   SyncPairingRequestPayload,
@@ -100,6 +101,9 @@ import {
   parseSyncEnvelopeFrame,
   PEER_BACKPRESSURE_BYTES,
   mobileAppTooOldHelloError,
+  buildSyncOversizedReplyPayload,
+  buildSyncResultTooLargeError,
+  syncFrameByteLength,
   sendSyncProtocolVersionMismatchAndClose,
   shouldSkipApplicationCompression,
   SYNC_BINARY_ENVELOPES_CAPABILITY,
@@ -117,6 +121,7 @@ import {
   namesProject,
   type BrainProjectCommandRouter,
 } from "./brainRoutedCommands";
+import { isSyncArtifactReadRequest } from "./syncFileRequests";
 import {
   createSyncRosterFanout,
   rosterResumeIdentity,
@@ -194,6 +199,7 @@ import {
   isLiveVoiceCallEnvelope,
   canManageSyncHost,
   copyCommandDescriptors,
+  isMobileCachePeer,
   MAX_CONCURRENT_PEER_READS,
   REQUIRED_SEND_MAX_BUFFERED_BYTES,
   type SyncForeignChatTranscriptResolver,
@@ -523,25 +529,51 @@ function send(
   type: SyncEnvelope["type"],
   payload: unknown,
   requestId?: string | null,
+  requiredLogger?: Logger,
 ): boolean {
   if (ws.readyState !== WS_OPEN) return false;
   try {
     const wire = brainPeerWireOptionsBySocket.get(ws);
     const transportCompresses = shouldSkipApplicationCompression(ws.extensions);
     const compressionCodec = transportCompresses ? "none" : (wire?.compression ?? null);
-    for (const frame of encodeSyncEnvelopeFrames({
+    if (requiredLogger && ws.bufferedAmount >= REQUIRED_SEND_MAX_BUFFERED_BYTES) {
+      requiredLogger.warn("sync_brain.required_send_backpressured", { type, requestId, bufferedAmount: ws.bufferedAmount });
+      closeSocketQuietly(ws, 1013, "Required sync response backpressured");
+      return false;
+    }
+    const encode = (body: unknown) => encodeSyncEnvelopeFrames({
       type,
       requestId,
-      payload,
+      payload: body,
       compressionThresholdBytes: compressionCodec && compressionCodec !== "none"
         ? SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES
         : DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
       compressionCodec: compressionCodec ?? "gzip",
       maxFrameBytes: wire?.chunked ? DEFAULT_SYNC_MAX_FRAME_BYTES : null,
       binaryFrames: wire?.binary === true,
-    })) {
-      ws.send(frame);
+    });
+    const frames = encode(payload);
+    if (!requiredLogger) {
+      for (const frame of frames) ws.send(frame);
+      return true;
     }
+    const bytes = frames.reduce((sum, frame) => sum + syncFrameByteLength(frame), 0);
+    const limitBytes = REQUIRED_SEND_MAX_BUFFERED_BYTES - ws.bufferedAmount;
+    if (bytes > limitBytes) {
+      requiredLogger.warn("sync_brain.required_send_oversized", { type, requestId, bytes, limitBytes });
+      if (requestId) {
+        const error = buildSyncResultTooLargeError({ label: type, bytes, limitBytes });
+        for (const frame of encode(buildSyncOversizedReplyPayload(payload, error))) ws.send(frame);
+      }
+      return false;
+    }
+    let reported = false;
+    const onSent = (error?: Error) => {
+      if (!error || reported) return;
+      reported = true;
+      requiredLogger.warn("sync_brain.required_send_failed", { type, requestId, error: error.message });
+    };
+    for (const frame of frames) ws.send(frame, onSent);
     return true;
   } catch {
     return false;
@@ -1123,7 +1155,7 @@ export function createBrainProjectActionsSyncHandler(
   };
   const routedCommands = createBrainRoutedCommandHandler<BrainPeerState>({
     router: args.projectCommandRouter,
-    send,
+    send: (ws, type, payload, requestId) => send(ws, type, payload, requestId, args.logger),
     onRosterDirty: () => rosterFanout.markDirty(),
     onRemoteFileWrite: args.onRemoteFileWrite,
     // Beside the brain's other sync stores (pairings, pin).
@@ -1934,6 +1966,39 @@ export function createBrainProjectActionsSyncHandler(
         }, envelope.requestId);
         break;
       }
+      case "file_request": {
+        const filePayload = envelope.payload as Partial<SyncFileRequest> | null;
+        const envelopeProjectId = optionalString(envelope.projectId);
+        const requestId = envelope.requestId;
+        const runFileRequest = async (): Promise<void> => {
+          if (!isCurrent()) return;
+          await routedCommands.handleFileRequest(peer, requestId, filePayload, envelopeProjectId, isCurrent);
+        };
+        const logFileFailure = (error: unknown): void => {
+          args.logger.warn("sync_brain.routed_file_request_failed", {
+            action: optionalString(filePayload?.action),
+            peerDeviceId: peer.metadata?.deviceId ?? null,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        };
+        if (isSyncArtifactReadRequest(filePayload)) {
+          const read = peer.commandWriteBarrier
+            .catch(() => {})
+            .then(async () => {
+              await acquireRoutedReadSlot(peer);
+              try {
+                await runFileRequest();
+              } finally {
+                releaseRoutedReadSlot(peer);
+              }
+            })
+            .catch(logFileFailure);
+          peer.commandChain = Promise.all([peer.commandChain, read]).then(() => {});
+        } else {
+          await runFileRequest();
+        }
+        break;
+      }
       case "terminal_subscribe":
       case "terminal_unsubscribe":
       case "terminal_history":
@@ -2731,7 +2796,9 @@ export function createBrainProjectActionsSyncHandler(
           // Routed project actions are advertised only to roster sockets: the
           // phone's roster connection to a machine with no project host. A
           // replica socket parked here keeps today's limited hello.
-          const routedDescriptors = isRosterSyncPeer(hello.peer) ? await routedCommands.advertisedDescriptors() : [];
+          const routedDescriptors = isRosterSyncPeer(hello.peer) || isMobileCachePeer(hello.peer)
+            ? await routedCommands.advertisedDescriptors()
+            : [];
           if (!isPeerCurrent(lifecycleGeneration)) return;
           const syncHostRecoveryAuthorized = canManageSyncHost(peer);
           // Offered only to a peer the policy would let run it (a paired

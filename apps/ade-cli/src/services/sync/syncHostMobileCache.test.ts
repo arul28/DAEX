@@ -1,11 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
+import type { AddressInfo } from "node:net";
+import { once } from "node:events";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type {
   CrsqlChangeRow,
   SyncChangesetBatchPayload,
+  SyncFileRequest,
+  SyncFileResponsePayload,
   SyncHelloOkPayload,
   SyncInvalidationBatchPayload,
   SyncPeerMetadata,
@@ -21,6 +25,10 @@ import {
   SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY,
 } from "../../../../desktop/src/shared/types";
 import { codedError } from "../../../../desktop/src/shared/codedError";
+import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
+import { createBrainProjectActionsSyncHandler } from "./brainProjectActionsSyncHandler";
+import { resetBrainMachineSyncStoresForTests, resolveBrainMachineSyncStores } from "./brainMachineSyncStores";
+import { createSyncArtifactReads, runSyncFileServiceRequest } from "./syncFileRequests";
 import {
   adoptedSyncHostCursorForPeer,
   buildSyncHostHelloOkPayload,
@@ -544,15 +552,8 @@ describe("sync host mobileCacheV1 protocol", () => {
       expect(watermarkRuns.some((entry) => entry.params.includes("iphone-cache-1"))).toBe(false);
       expect(watermarkRuns.some((entry) => entry.params.includes("iphone-legacy-1"))).toBe(true);
 
-      // Wait for cachePhone to absorb `devices` writes from legacyPhone and browser connecting.
-      const versionAfterConnects = dbState.dbVersion;
-      await cachePhone.waitForEnvelope(
-        (e) => e.type === "invalidation_batch"
-          && (e.payload as SyncInvalidationBatchPayload).toDbVersion >= versionAfterConnects,
-        "cachePhone caught up past peer connects",
-      );
-      const countBeforeLiveWrites = cachePhone.envelopes.length;
-
+      // Later peers' presence writes must not wake this phone. Its next
+      // visible hint still starts at the last cursor it actually received.
       // Mobile-excluded table (`operations`) must not wake mobileCacheV1 phone,
       // while browser (non-mobile) receives it.
       dbState.dbVersion += 1;
@@ -563,7 +564,7 @@ describe("sync host mobileCacheV1 protocol", () => {
           && (e.payload as SyncInvalidationBatchPayload).toDbVersion >= opsVersion,
         "browser invalidation for operations",
       );
-      expect(cachePhone.envelopes.slice(countBeforeLiveWrites).filter((e) =>
+      expect(cachePhone.envelopes.filter((e) =>
         e.type === "invalidation_batch" || e.type === "changeset_batch"
       )).toEqual([]);
 
@@ -578,10 +579,9 @@ describe("sync host mobileCacheV1 protocol", () => {
         (e) => e.type === "invalidation_batch"
           && (e.payload as SyncInvalidationBatchPayload).toDbVersion === liveVersion,
         "mobileCacheV1 live invalidation",
-        countBeforeLiveWrites,
       );
       expect(liveInvalidation.payload as SyncInvalidationBatchPayload).toEqual({
-        fromDbVersion: versionAfterConnects,
+        fromDbVersion: cacheHelloOk.serverDbVersion,
         toDbVersion: liveVersion,
         tables: ["lanes", "pull_requests"],
         fullRefresh: false,
@@ -832,6 +832,451 @@ describe("sync host mobileCacheV1 protocol", () => {
       await hostB2?.dispose();
       await listener.close();
       rootA.cleanup();
+      rootB.cleanup();
+    }
+  });
+
+  it("routes readArtifact and readArtifactRange for an unbooted registered project across mobileCacheV1 and roster links without booting for ordinary connections or arbitrary files", async () => {
+    const rootA = createTempProjectRoot();
+    const rootB = createTempProjectRoot();
+    const tokenPath = path.join(rootA.projectRoot, "sync-bootstrap-token");
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const loggerA = createLogger();
+    const dbA: MockDbState = { siteId: "site-a", dbVersion: 3, changes: [] };
+
+    const artifactsDirB = path.join(rootB.projectRoot, ".daex", "artifacts");
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    fs.mkdirSync(path.join(artifactsDirB, "computer-use"), { recursive: true });
+    fs.writeFileSync(path.join(artifactsDirB, "computer-use", "shot.png"), pngBytes);
+    fs.writeFileSync(path.join(rootB.projectRoot, "secret.txt"), "top-secret");
+
+    const artifactsB = createSyncArtifactReads({
+      projectRoot: rootB.projectRoot,
+      artifactsDir: artifactsDirB,
+      findArtifactUri: (artifactId) =>
+        artifactId === "proof-b-1" ? "ade-artifact://project/.daex/artifacts/computer-use/shot.png" : null,
+    });
+    let finishSlowRead!: () => void;
+    const stalled = new Promise<void>((resolve) => { finishSlowRead = resolve; });
+    const executeFileRequest = vi.fn(async (projectId: string, payload: SyncFileRequest, context: { isMobile: boolean }) => {
+      if (projectId !== "project-b") {
+        throw Object.assign(new Error(`Unknown projectId: ${projectId}`), { code: "project_not_open" });
+      }
+      if (payload.action === "readArtifact" && payload.args?.artifactId === "slow") await stalled;
+      return await runSyncFileServiceRequest(
+        { listWorkspaces: () => [] } as never,
+        payload,
+        { ...context, artifacts: artifactsB },
+      );
+    });
+
+    let hostA: ReturnType<typeof createSyncHostService> | null = null;
+    let mobileCachePhone: TrackedPeer | null = null;
+    let rosterPhone: TrackedPeer | null = null;
+
+    const sendFileRequest = async (
+      peer: TrackedPeer,
+      requestId: string,
+      projectId: string,
+      payload: SyncFileRequest,
+    ): Promise<SyncFileResponsePayload> => {
+      const startIndex = peer.envelopes.length;
+      peer.ws.send(encodeSyncEnvelope({
+        type: "file_request",
+        requestId,
+        projectId,
+        payload,
+      }));
+      const reply = await peer.waitForEnvelope(
+        (e) => e.type === "file_response" && e.requestId === requestId,
+        `file_response ${requestId}`,
+        startIndex,
+      );
+      return reply.payload as SyncFileResponsePayload;
+    };
+
+    try {
+      const port = await listener.ensureListening([0]);
+      hostA = createSyncHostService({
+        ...createHostArgs({
+          projectRoot: rootA.projectRoot,
+          projectId: "project-a",
+          bootstrapTokenPath: tokenPath,
+          sharedListener: listener,
+          dbState: dbA,
+          logger: loggerA,
+          applyChanges: vi.fn(),
+          watermarkRuns: [],
+          watermarkGets: [],
+        }),
+        messageTimeoutMs: 500,
+        projectScopes: { getIfBooted: () => null },
+        remoteCommandExecutor: {
+          execute: vi.fn(),
+          executeFileRequest,
+        },
+      } as unknown as Parameters<typeof createSyncHostService>[0]);
+      await hostA.waitUntilListening();
+      const token = hostA.getBootstrapToken();
+
+      mobileCachePhone = await connectPeer(port, token, "iphone-proof-cache", {
+        capabilities: [SYNC_MOBILE_CACHE_V1_CAPABILITY, SYNC_CHUNKED_ENVELOPES_CAPABILITY],
+      });
+      rosterPhone = await connectPeer(port, token, "iphone-proof-roster", {
+        syncRole: "roster",
+        capabilities: [SYNC_CHUNKED_ENVELOPES_CAPABILITY],
+      });
+
+      // Ordinary connection never boots unbooted registered projects.
+      expect(executeFileRequest).not.toHaveBeenCalled();
+
+      // Arbitrary file requests to an unbooted project are rejected without booting.
+      const readFileDenied = await sendFileRequest(mobileCachePhone, "req-readfile-unbooted", "project-b", {
+        action: "readFile",
+        args: { workspaceId: "lane-1", path: "secret.txt" },
+      });
+      expect(readFileDenied).toMatchObject({
+        ok: false,
+        action: "readFile",
+        error: { code: "project_mismatch" },
+      });
+      expect(executeFileRequest).not.toHaveBeenCalled();
+
+      // Unregistered project artifact reads fail with project_not_open and never fall back to project-a.
+      const unknownReply = await sendFileRequest(mobileCachePhone, "req-unknown-artifact", "project-unknown", {
+        action: "readArtifact",
+        args: { artifactId: "proof-b-1" },
+      });
+      expect(unknownReply).toMatchObject({
+        ok: false,
+        action: "readArtifact",
+        error: { code: "project_not_open" },
+      });
+
+      // Expire the preview without losing the connection or delivering a late second reply.
+      const expired = await sendFileRequest(mobileCachePhone, "req-slow", "project-b", {
+        action: "readArtifact",
+        args: { artifactId: "slow" },
+      });
+      expect(expired).toMatchObject({ ok: false, error: { code: "file_request_timeout" } });
+      finishSlowRead();
+
+      const wholeReply = await sendFileRequest(mobileCachePhone, "req-artifact-whole", "project-b", {
+        action: "readArtifact",
+        args: { artifactId: "proof-b-1" },
+      });
+      expect(mobileCachePhone.envelopes.filter((e) => e.requestId === "req-slow")).toHaveLength(1);
+      expect(wholeReply).toMatchObject({
+        ok: true,
+        action: "readArtifact",
+        result: {
+          mimeType: "image/png",
+          isBinary: true,
+          content: pngBytes.toString("base64"),
+        },
+      });
+      expect(executeFileRequest).toHaveBeenLastCalledWith(
+        "project-b",
+        { action: "readArtifact", args: { artifactId: "proof-b-1" } },
+        { isMobile: true },
+      );
+
+      const rangeReply = await sendFileRequest(rosterPhone, "req-artifact-range", "project-b", {
+        action: "readArtifactRange",
+        args: { artifactId: "proof-b-1", offset: 2, length: 4 },
+      });
+      expect(rangeReply).toMatchObject({
+        ok: true,
+        action: "readArtifactRange",
+        result: {
+          totalSize: pngBytes.length,
+          rangeStart: 2,
+          rangeEnd: 6,
+          content: pngBytes.subarray(2, 6).toString("base64"),
+          eof: false,
+        },
+      });
+
+      // Artifact jail remains enforced on routed reads.
+      const escapeReply = await sendFileRequest(rosterPhone, "req-artifact-escape", "project-b", {
+        action: "readArtifact",
+        args: { uri: ".daex/artifacts/../secret.txt" },
+      });
+      expect(escapeReply).toMatchObject({
+        ok: false,
+        action: "readArtifact",
+        error: { code: "file_request_failed", message: expect.stringMatching(/must resolve within \.daex\/artifacts/) },
+      });
+    } finally {
+      mobileCachePhone?.ws.close();
+      rosterPhone?.ws.close();
+      await hostA?.dispose();
+      await listener.close();
+      rootA.cleanup();
+      rootB.cleanup();
+    }
+  });
+
+  it("serves readArtifact and readArtifactRange via projectless brainProjectActionsSyncHandler with exact project scoping and no arbitrary file routing", async () => {
+    const tempHome = createTempProjectRoot();
+    const rootB = createTempProjectRoot();
+    const secretsDir = path.join(tempHome.projectRoot, "secrets");
+    fs.mkdirSync(secretsDir, { recursive: true });
+    resetBrainMachineSyncStoresForTests();
+    const { pinStore, pairingStore } = resolveBrainMachineSyncStores(secretsDir);
+    pinStore.setPin("428193");
+
+    const artifactsDirB = path.join(rootB.projectRoot, ".daex", "artifacts");
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xde, 0xad, 0xbe, 0xef]);
+    fs.mkdirSync(path.join(artifactsDirB, "computer-use"), { recursive: true });
+    fs.writeFileSync(path.join(artifactsDirB, "computer-use", "shot.png"), pngBytes);
+    fs.writeFileSync(path.join(rootB.projectRoot, "secret.txt"), "top-secret");
+
+    const artifactsB = createSyncArtifactReads({
+      projectRoot: rootB.projectRoot,
+      artifactsDir: artifactsDirB,
+      findArtifactUri: (artifactId) =>
+        artifactId === "proof-b-2" ? "ade-artifact://project/.daex/artifacts/computer-use/shot.png" : null,
+    });
+    const requestedProjects: string[] = [];
+    const executeArtifactFileRequest = vi.fn(async (
+      projectId: string,
+      payload: Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }>,
+      context: { isMobile: boolean },
+    ) => {
+      requestedProjects.push(projectId);
+      return await runSyncFileServiceRequest(
+        { listWorkspaces: () => [] } as never,
+        payload,
+        { ...context, artifacts: artifactsB },
+      );
+    });
+
+    const handler = createBrainProjectActionsSyncHandler({
+      logger: createLogger() as never,
+      projectCatalogProvider: {
+        listProjects: vi.fn(async () => ({ projects: [] })),
+        prepareProjectConnection: vi.fn(),
+      },
+      bootstrapCredentialStore: new EncryptedFileCredentialStore({
+        secretsDir,
+        keyMaterial: { read: () => null },
+      }),
+      secretsDir,
+      localDeviceIdPath: path.join(secretsDir, "sync-device-id"),
+      localSiteIdPath: path.join(secretsDir, "sync-site-id"),
+      projectCommandRouter: {
+        resolveProjectId: ({ projectId }) => (projectId === "project-b" ? "project-b" : null),
+        listDescriptors: async () => [{
+          action: "computerUse.listArtifacts",
+          scope: "project",
+          policy: { viewerAllowed: true, readOnly: true },
+        }],
+        getDescriptor: async () => null,
+        execute: vi.fn(),
+        executeArtifactFileRequest,
+      },
+    });
+
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    server.on("connection", (ws, request) => handler({
+      ws,
+      remoteAddress: request.socket.remoteAddress ?? null,
+      remotePort: request.socket.remotePort ?? null,
+      transportOrigin: "direct",
+    }));
+
+    const clients: TrackedPeer[] = [];
+    const connectPairedPhone = async (port: number, peer: SyncPeerMetadata): Promise<TrackedPeer> => {
+      const secret = pairingStore.pairPeer(peer, "428193").secret;
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      const envelopes: ParsedSyncEnvelope[] = [];
+      const closeEvents: Array<{ code: number; reason: string }> = [];
+      const waiters = new Set<() => void>();
+      ws.on("message", (data) => {
+        envelopes.push(parseSyncEnvelope(wsDataToText(data)));
+        for (const notify of waiters) notify();
+      });
+      ws.on("close", (code, reason) => {
+        closeEvents.push({ code, reason: reason.toString("utf8") });
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      const waitForEnvelope: TrackedPeer["waitForEnvelope"] = (predicate, label, startIndex = 0, timeoutMs = 4_000) => {
+        const find = () => {
+          for (let i = startIndex; i < envelopes.length; i += 1) {
+            if (predicate(envelopes[i], i)) return envelopes[i];
+          }
+          return undefined;
+        };
+        const found = find();
+        if (found) return Promise.resolve(found);
+        return new Promise((resolve, reject) => {
+          const check = () => {
+            const match = find();
+            if (!match) return;
+            clearTimeout(timer);
+            waiters.delete(check);
+            resolve(match);
+          };
+          const timer = setTimeout(() => {
+            waiters.delete(check);
+            reject(new Error(`Timed out waiting for ${label}`));
+          }, timeoutMs);
+          waiters.add(check);
+        });
+      };
+      const tracked: TrackedPeer = { ws, envelopes, closeEvents, waitForEnvelope, waitForClose: async () => {} };
+      clients.push(tracked);
+      ws.send(encodeSyncEnvelope({
+        type: "hello",
+        requestId: `hello-${peer.deviceId}`,
+        payload: { peer, auth: { kind: "paired", deviceId: peer.deviceId, secret } },
+      }));
+      await waitForEnvelope((e) => e.type === "hello_ok", `hello_ok ${peer.deviceId}`);
+      return tracked;
+    };
+
+    const sendFileRequest = async (
+      peer: TrackedPeer,
+      requestId: string,
+      projectId: string | undefined,
+      payload: SyncFileRequest,
+    ): Promise<SyncFileResponsePayload> => {
+      const startIndex = peer.envelopes.length;
+      peer.ws.send(encodeSyncEnvelope({
+        type: "file_request",
+        requestId,
+        ...(projectId !== undefined ? { projectId } : {}),
+        payload,
+      }));
+      const reply = await peer.waitForEnvelope(
+        (e) => e.type === "file_response" && e.requestId === requestId,
+        `file_response ${requestId}`,
+        startIndex,
+      );
+      return reply.payload as SyncFileResponsePayload;
+    };
+
+    try {
+      await once(server, "listening");
+      const port = (server.address() as AddressInfo).port;
+
+      const mobileCachePhone = await connectPairedPhone(port, {
+        deviceId: "iphone-projectless-cache",
+        deviceName: "iPhone Cache",
+        platform: "iOS",
+        deviceType: "phone",
+        siteId: "iphone-projectless-cache-site",
+        dbVersion: 0,
+        capabilities: [SYNC_MOBILE_CACHE_V1_CAPABILITY, SYNC_CHUNKED_ENVELOPES_CAPABILITY],
+      });
+      const rosterPhone = await connectPairedPhone(port, {
+        deviceId: "iphone-projectless-roster",
+        deviceName: "iPhone Roster",
+        platform: "iOS",
+        deviceType: "phone",
+        siteId: "iphone-projectless-roster-site",
+        dbVersion: 0,
+        syncRole: "roster",
+        capabilities: [SYNC_CHUNKED_ENVELOPES_CAPABILITY],
+      });
+
+      // Both clients check the advertised list action before requesting preview bytes.
+      for (const client of [mobileCachePhone, rosterPhone]) {
+        const hello = client.envelopes.find((entry) => entry.type === "hello_ok")?.payload as SyncHelloOkPayload;
+        expect(hello.features.commandRouting.supportedActions).toContain("computerUse.listArtifacts");
+      }
+      expect(requestedProjects).toEqual([]);
+
+      // No silent default host when projectId is omitted.
+      const missingProject = await sendFileRequest(mobileCachePhone, "req-missing-project", undefined, {
+        action: "readArtifact",
+        args: { artifactId: "proof-b-2" },
+      });
+      expect(missingProject).toMatchObject({
+        ok: false,
+        action: "readArtifact",
+        error: { code: "missing_project" },
+      });
+
+      // Unknown projectId is rejected without booting.
+      const unknownProject = await sendFileRequest(rosterPhone, "req-unknown-project", "project-nope", {
+        action: "readArtifact",
+        args: { artifactId: "proof-b-2" },
+      });
+      expect(unknownProject).toMatchObject({
+        ok: false,
+        action: "readArtifact",
+        error: { code: "project_not_open" },
+      });
+
+      // Arbitrary file requests are never routed even with a valid registered projectId.
+      const arbitraryRead = await sendFileRequest(mobileCachePhone, "req-arbitrary-read", "project-b", {
+        action: "readFile",
+        args: { workspaceId: "lane-1", path: "secret.txt" },
+      });
+      expect(arbitraryRead).toMatchObject({
+        ok: false,
+        action: "readFile",
+        error: { code: "project_not_open" },
+      });
+      expect(requestedProjects).toEqual([]);
+      expect(executeArtifactFileRequest).not.toHaveBeenCalled();
+
+      // Legitimate proof reads succeed on both mobileCacheV1 and roster links.
+      const whole = await sendFileRequest(mobileCachePhone, "req-projectless-whole", "project-b", {
+        action: "readArtifact",
+        args: { artifactId: "proof-b-2" },
+      });
+      expect(whole).toMatchObject({
+        ok: true,
+        action: "readArtifact",
+        result: {
+          mimeType: "image/png",
+          isBinary: true,
+          content: pngBytes.toString("base64"),
+        },
+      });
+      expect(executeArtifactFileRequest).toHaveBeenLastCalledWith(
+        "project-b",
+        { action: "readArtifact", args: { artifactId: "proof-b-2" } },
+        { isMobile: true },
+      );
+
+      const slice = await sendFileRequest(rosterPhone, "req-projectless-range", "project-b", {
+        action: "readArtifactRange",
+        args: { artifactId: "proof-b-2", offset: 4, length: 4 },
+      });
+      expect(slice).toMatchObject({
+        ok: true,
+        action: "readArtifactRange",
+        result: {
+          totalSize: pngBytes.length,
+          rangeStart: 4,
+          rangeEnd: 8,
+          content: pngBytes.subarray(4, 8).toString("base64"),
+          eof: true,
+        },
+      });
+      expect(requestedProjects).toEqual(["project-b", "project-b"]);
+
+      // Artifact jail blocks path traversal.
+      const escape = await sendFileRequest(rosterPhone, "req-projectless-escape", "project-b", {
+        action: "readArtifact",
+        args: { uri: ".daex/artifacts/../secret.txt" },
+      });
+      expect(escape).toMatchObject({
+        ok: false,
+        action: "readArtifact",
+        error: { code: "file_request_failed", message: expect.stringMatching(/must resolve within \.daex\/artifacts/) },
+      });
+    } finally {
+      for (const client of clients) client.ws.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      tempHome.cleanup();
       rootB.cleanup();
     }
   });
