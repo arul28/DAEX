@@ -1459,7 +1459,7 @@ function SessionContextMenuPanel({
       {openParentItem}
       {/* A chat started by another chat either reports back to it or not.
           The stored kinds stay `subagent` / `peer`; the menu says what they do. */}
-      {isChat && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
+      {(isChat || isAgentCli) && session.orchestrationParentSessionId && session.spawnKind === "subagent" ? (
         <button
           role="menuitem"
           type="button"
@@ -1474,7 +1474,7 @@ function SessionContextMenuPanel({
       ) : null}
       {/* A free model runs only in a chat of its own, so that chat cannot
           report back: the item stays, dimmed, with the reason. */}
-      {isChat && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
+      {(isChat || isAgentCli) && session.orchestrationParentSessionId && session.spawnKind === "peer" ? (
         <button
           role="menuitem"
           type="button"

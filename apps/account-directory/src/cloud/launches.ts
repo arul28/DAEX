@@ -530,10 +530,10 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     const raw = body.cli == null ? launch ?? body : typeof body.cli === "object" ? body.cli as Record<string, unknown> : null;
     const provider = shortString(raw?.provider, 40);
     const controls = launch?.cli as { model?: unknown } | undefined;
-    const modelId = raw?.modelId ?? controls?.model ?? "";
+    const modelId = raw?.modelId ?? controls?.model;
     const prompt = raw?.prompt ?? "";
     const messageId = raw?.messageId ?? launchId;
-    if (!provider || provider === "shell" || !/^[a-z][a-z0-9_-]{0,39}$/.test(provider) || typeof modelId !== "string" || (modelId && !MODEL_ID.test(modelId))) return "Choose a valid CLI provider and model.";
+    if (!provider || provider === "shell" || !/^[a-z][a-z0-9_-]{0,39}$/.test(provider) || typeof modelId !== "string" || !MODEL_ID.test(modelId)) return "Choose a valid CLI provider and model.";
     if (isAdeFreeModelId(modelId) || (typeof controls?.model === "string" && isAdeFreeModelId(controls.model))
       || (typeof launch?.modelId === "string" && isAdeFreeModelId(launch.modelId))) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
     if (typeof prompt !== "string" || prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS) return "The first message is invalid or too long.";

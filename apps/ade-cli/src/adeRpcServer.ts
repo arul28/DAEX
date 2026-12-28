@@ -1,6 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { assertCliModelAllowed } from "../../desktop/src/shared/adeFreeModels";
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import { resolveCodeHostKindForCwd } from "../../desktop/src/main/services/ai/tools/systemPrompt";
 import {
   attachVerifiedRemoteTerminalWatcher,
   readVerifiedRemoteTerminalWatcher,
@@ -10088,6 +10089,7 @@ async function runTool(args: {
             }
             : {}),
           machineGuidance: cloudMacCliGuidance(),
+          codeHostKind: resolveCodeHostKindForCwd(laneWorktreePath),
         });
       })();
       const toolType = LAUNCH_PROFILE_TOOL_TYPE[provider];
@@ -10110,6 +10112,10 @@ async function runTool(args: {
             ...(spawnKind ? { spawnKind } : {}),
           }
         : null;
+      const groupParent = orchestrationParentSessionId || launchedBySessionId;
+      const plan = groupParent && isCliProvider(provider) && toolArgs.tracked !== false
+        ? runtime.agentChatService?.planAutoWorkGroupForParent?.(groupParent, { allowCreateForCrossLane: true, childLaneId: laneId })
+        : null;
       created = await ptyService.create({
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
@@ -10124,11 +10130,17 @@ async function runTool(args: {
         ...(asOptionalTrimmedString(toolArgs.cwd) ? { cwd: asOptionalTrimmedString(toolArgs.cwd)! } : {}),
         ...(requestedChatSessionId ? { chatSessionId: requestedChatSessionId } : {}),
         ...launchFields,
+        ...(plan ? { env: { ...launchFields.env, ADE_WORK_GROUP_ID: plan.group.id, ADE_WORK_GROUP_NAME: plan.group.name } } : {}),
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
       accountCommitted = true;
       cliSpawnReservation?.commit();
+      if (plan && groupParent) {
+        const group = runtime.sessionService.get(groupParent)?.workGroup ?? plan.group;
+        if (plan.createdForParent && group === plan.group) runtime.sessionService.setWorkGroup(groupParent, group);
+        runtime.sessionService.setWorkGroup(created.sessionId, group);
+      }
     } finally {
       if (!accountCommitted) accountReservation?.release();
       cliSpawnReservation?.release();
@@ -10164,7 +10176,7 @@ async function runTool(args: {
 
     // A parented agent CLI is a PTY session, not a chat, so the chat create
     // path never tells the parent. Land the same spawn chip + subagent card a
-    // chat child gets; the child's PTY exit closes that card later. After the
+    // chat child gets; the child's turn or exit closes that card. After the
     // title/goal patch above, so the card is named like the sidebar row.
     if (isCliProvider(provider) && orchestrationParentSessionId) {
       try {
@@ -10188,7 +10200,7 @@ async function runTool(args: {
       droidPermissionMode: droidPermissionMode ?? null,
       musePermissionMode: musePermissionMode ?? null,
       ...(provider === "devin" ? { devinPermissionMode: devinPermissionMode ?? null } : {}),
-      model: provider === "claude" ? model ?? null : null,
+      model: enrichedSession?.resumeMetadata?.launch?.model ?? model ?? null,
       ptyId: created.ptyId,
       sessionId: created.sessionId,
       startupCommand: launchFields.startupCommand ?? null,

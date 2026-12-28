@@ -4,9 +4,11 @@
  * child's chat id is the launch id, so its report is accepted from the first
  * one; the computer's key is filled in once the launch has one.
  */
+import { buildMirroredChildPendingRequest, cliChildWaitRequest } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
 import { randomBytes } from "node:crypto";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { CLOUD_LAUNCH_UNKNOWN_SENTENCE } from "../../../../desktop/src/shared/cloudLaunchCard";
+import { readRecord } from "../../../../desktop/src/shared/guards";
 import { isPermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import { foreignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type {
@@ -41,7 +43,7 @@ const LOST_COMPUTER_CHECK_MS = 5 * 60_000;
 
 export function createCloudLaunchParents(deps: {
   chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild" | "parentReboundSince">
-    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound" | "workingCloudChildren" | "closeCardsOfLostChild">>;
+    & Partial<Pick<CrossScopeChats, "router" | "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound" | "workingCloudChildren" | "closeCardsOfLostChild">>;
   /** This machine on the account; null before it has an identity. */
   thisMachine(): Promise<{ deviceId: string; machineKey: string; name: string } | null>;
   /** Optional synchronous check for parents deleted mid-preflight. */
@@ -55,6 +57,7 @@ export function createCloudLaunchParents(deps: {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
+  const waitingForLogin = new Map<string, string>();
   /** Ends whose report could not be saved, by child: told again with the next check, unless the launch changes first. */
   const unsavedEnds = new Map<string, { launch: ChatLaunchSnapshot; stoppedByParent: boolean }>();
   /**
@@ -217,8 +220,10 @@ export function createCloudLaunchParents(deps: {
       const create = args.chat?.create;
       const key = normalizeLaunchKey(launchId);
       const trimmedParentId = parentChatSessionId.trim();
-      const spawnKind = create?.spawnKind === "peer" ? "peer" : "subagent";
-      if (!create || !key || !trimmedParentId) return null;
+      if ((!create && args.kind !== "cli") || !key || !trimmedParentId) return null;
+      // A CLI launch can arrive from a host newer than this brain's launch schema.
+      const cli = !create && "cli" in args ? readRecord(args.cli) : null;
+      const spawnKind = (create?.spawnKind ?? cli?.spawnKind) === "peer" ? "peer" : "subagent";
       const markOrphaned = (): CloudLaunchParentOrphaned => {
         const now = Date.now();
         orphanedPendingLaunches.delete(key);
@@ -314,9 +319,11 @@ export function createCloudLaunchParents(deps: {
               laneId: launch.laneId,
               label: launch.title || launch.laneName,
               spawnKind,
-              provider: create.provider,
-              model: create.modelId ?? create.model ?? null,
-              reasoningEffort: create.reasoningEffort ?? null,
+              provider: create?.provider ?? args.provider ?? "codex",
+              model: create ? create.modelId ?? create.model ?? null
+                : typeof cli?.model === "string" ? cli.model : args.modelId ?? null,
+              reasoningEffort: create ? create.reasoningEffort ?? null
+                : typeof cli?.reasoningEffort === "string" ? cli.reasoningEffort : null,
               machineName: BRAND.CLOUD_NAME,
             });
           };
@@ -380,6 +387,26 @@ export function createCloudLaunchParents(deps: {
       const child = chats.remoteChild(key) ?? chats.remoteChild(launch.launchId);
       if (!child?.cloud) return;
       const childId = child.childSessionId;
+      // A Cloud child can need a login before its PTY or even its project
+      // exists. The parent machine already has the launch and the link.
+      const parentSessionId = child.parentChatSessionId;
+      const childItemId = "cli-cloud-sign-in";
+      const waiting = launch.kind === "cli" && launch.phase === "running" && !launch.agentStarted && launch.cloud?.signIn;
+      const previous = waitingForLogin.get(childId);
+      if (previous && (!waiting || previous !== parentSessionId)) {
+        waitingForLogin.delete(childId);
+        chats.router?.mirrorChildPendingInput?.({ kind: "resolved", parentSessionId: previous, childSessionId: childId, childItemId, resolution: "cancelled" });
+      }
+      if (waiting && previous !== parentSessionId) {
+        waitingForLogin.set(childId, parentSessionId);
+        const title = "Sign in needed on DAEX Cloud";
+        chats.router?.mirrorChildPendingInput?.({
+          kind: "open", parentSessionId, childSessionId: childId, childItemId, childProjectRoot: "",
+          ...(child.peer ? { fromPeer: true } : {}),
+          eventKind: "tool_call", requestKind: "structured_question", description: title,
+          request: buildMirroredChildPendingRequest(childId, launch.title || launch.laneName, cliChildWaitRequest(childId, childItemId, title)),
+        });
+      }
       // Only the launch as it is now is told.
       unsavedEnds.delete(childId);
       const machineKey = launch.cloud?.machineKey;

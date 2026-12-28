@@ -86,21 +86,24 @@ async function setup(mac = false) {
 }
 
 it.each(["cli", "lane"])("keeps a %s CLI's messages and session across a sign-in model switch", async (kind) => {
-  const { send, project } = await setup();
+  const { send, project, starts } = await setup();
   const chat = { provider: "codex", modelId: "gpt-5", prompt: "Fix the login page." };
   const launchId = crypto.randomUUID();
   const base = { launchId, project: { origin: project.origin }, lane: { name: "Work" } };
   const path = `/cloud/launches/${launchId}`;
   const stages = (update: object) => send("PUT", path + "/stages", update);
   const signIn = { provider: "codex", label: "Codex", kind: "device", expiresAt: Date.now() + 30 * 60_000 };
-  const start = (modelId: string) => {
+  const start = (modelId?: string) => {
     const cli = { ...chat, modelId, messageId: "opening" };
     return send("POST", "/cloud/launches", {
       ...base, kind, ...(kind === "cli" ? { cli } : { launch: { kind: "cli", ...cli } }),
     });
   };
   const free = "opencode/ade-free/deepseek-v4.1-flash";
-  expect((await start(free)).status).toBe(400);
+  for (const invalid of [undefined, "", " ", free]) {
+    expect((await start(invalid)).status).toBe(400);
+  }
+  expect(starts).toHaveLength(0);
   expect((await start(chat.modelId)).status).toBe(201);
   expect((await stages({ state: "waiting_for_sign_in", signIn })).status).toBe(200);
   expect((await send("POST", path + "/messages", { messageId: "second", text: "Also test." })).status).toBe(201);
