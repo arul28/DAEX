@@ -3276,7 +3276,7 @@ function renderEvent(
     onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
     onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
     isScoutContinuity?: boolean;
-    onRetryProviderFailure?: (turnId: string | null, scheduleId?: string) => Promise<string | null>;
+    onRetryProviderFailure?: (turnId: string | null, scheduleId?: string, reviewConsent?: boolean) => Promise<string | null>;
     /** Re-runs compaction through the pane's guarded compact action. */
     onRetryCompaction?: () => void;
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
@@ -5215,6 +5215,7 @@ function renderEvent(
       ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
       : [];
     const failureActions = ((): TurnFailureAction[] => {
+      if (freeModelsRefusal === "consent" || freeModelsRefusal === "tracking") return switchModel;
       if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
       if (freeModelsRefusal === "connect_github") {
         return [
@@ -5237,8 +5238,9 @@ function renderEvent(
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}
+          retryLabel={freeModelsRefusal === "consent" ? "Review and retry" : "Retry"}
           onRetry={options?.onRetryProviderFailure
-            ? () => options.onRetryProviderFailure!(event.turnId ?? null)
+            ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, freeModelsRefusal === "consent")
             : undefined}
         />
         {renderAgentCliAuthCard()}
@@ -6136,7 +6138,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
   isScoutContinuity?: boolean;
-  onRetryProviderFailure?: (turnId: string | null, scheduleId?: string) => Promise<string | null>;
+  onRetryProviderFailure?: (turnId: string | null, scheduleId?: string, reviewConsent?: boolean) => Promise<string | null>;
   /** Re-runs compaction through the pane's guarded compact action. */
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
@@ -7256,7 +7258,7 @@ function AgentChatMessageListMain({
   onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
   isScoutContinuity?: boolean;
-  onRetryProviderFailure?: (turnId: string | null, scheduleId?: string) => Promise<string | null>;
+  onRetryProviderFailure?: (turnId: string | null, scheduleId?: string, reviewConsent?: boolean) => Promise<string | null>;
   /** Re-runs compaction through the pane's guarded compact action. */
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
