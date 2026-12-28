@@ -1973,6 +1973,14 @@ function createMockSessionService() {
         row.lastActivityAt = new Date().toISOString();
       }
     }),
+    requestAttention: vi.fn((sessionId: string, message: string, source: string) => {
+      const row = sessions.get(sessionId);
+      if (!row) return false;
+      row.attentionRequestedAt = new Date().toISOString();
+      row.attentionMessage = message;
+      row.attentionSource = source;
+      return true;
+    }),
     clearAttentionRequest: vi.fn((sessionId: string, expectedSource?: string, notAfter?: string) => {
       const row = sessions.get(sessionId);
       if (!row) return false;

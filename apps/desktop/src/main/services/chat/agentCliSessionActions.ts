@@ -202,11 +202,13 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
 
   /** Waiting on its own prompt (a permission question): ADE saw the prompt, or the CLI said so. */
   const awaitingPrompt = (row: TerminalSessionSummary): boolean => {
-    if (!isLive(row)) return false;
-    const runtimeState = deps.ptyService?.getRuntimeState?.(row.id, row.status) ?? row.runtimeState;
-    if (waitingForSignIn(row) || row.attentionSource === "provider_structured") return false;
-    return row.attentionSource === "cli_prompt" ? Boolean(row.attentionRequestedAt)
-      : !row.attentionSource && runtimeState === "waiting-input";
+    if (!isLive(row) || waitingForSignIn(row)) return false;
+    if (row.attentionSource === "cli_prompt" && row.attentionRequestedAt) return true;
+    // A DAEX card marks the session row only. The live PTY can independently
+    // report a prompt alongside the card. An enriched row alone cannot prove it.
+    const liveState = deps.ptyService?.getRuntimeState?.(row.id, row.status);
+    if (row.attentionSource === "provider_structured") return liveState === "waiting-input";
+    return !row.attentionSource && (liveState ?? row.runtimeState) === "waiting-input";
   };
 
   // Files are staged on this machine by the chat upload API. Resolve project
@@ -265,8 +267,12 @@ export function createAgentCliSessionActions(deps: AgentCliSessionActionDeps) {
     assertRunsHere(sessionId, "message");
     const kind: AgentChatMessageSessionKind = args.kind ?? "auto";
     const statusBefore = statusOf(row);
-    const awaitingInputBefore = awaitingPrompt(row);
-    if (awaitingInputBefore && kind !== "queue" && kind !== "wake") throw pendingPromptError(sessionId);
+    const terminalPrompt = awaitingPrompt(row);
+    const awaitingInputBefore = terminalPrompt || deps.hasBlockingCliCard(sessionId);
+    if (awaitingInputBefore && kind !== "queue" && kind !== "wake") {
+      if (terminalPrompt) throw pendingPromptError(sessionId);
+      throw new AdeExpectedError("Respond to the pending card or use --queue to send after it closes.", "user");
+    }
     const text = await promptText(row, args);
     const base = { sessionId, kind, statusBefore, awaitingInputBefore };
     const queue = async (): Promise<AgentChatMessageSessionResult> => {

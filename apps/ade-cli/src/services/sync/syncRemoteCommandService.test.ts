@@ -1294,6 +1294,45 @@ describe("lanes.getDetail", () => {
   });
 });
 
+describe("remote CLI moves", () => {
+  const cli = { id: "agent", laneId: "lane-1", toolType: "codex", status: "running", tracked: true };
+  const shell = { ...cli, id: "shell", toolType: "shell" };
+  const untracked = { ...cli, id: "untracked", tracked: false };
+
+  it("projects move state on tracked CLI rows in Work lists and detail", async () => {
+    const moves = new Map([[cli.id, { state: "sending" }]]);
+    const { service } = createService({
+      sessionService: { list: () => [cli, shell, untracked], get: () => cli },
+      agentChatService: { getCliCrossMachineMoves: (ids: string[]) => {
+        expect(ids).toEqual([cli.id]);
+        return moves;
+      } },
+    });
+    for (const openOnly of [false, true]) {
+      const list = await service.execute(makePayload("work.listSessions", { laneId: cli.laneId, openOnly }));
+      expect(list).toMatchObject([{ id: cli.id, crossMachineHandoff: { state: "sending" } }, shell, untracked]);
+    }
+    moves.set(cli.id, { state: "failed" });
+    expect(await service.execute(makePayload("work.getSession", { sessionId: cli.id })))
+      .toMatchObject({ id: cli.id, crossMachineHandoff: { state: "failed" } });
+  });
+
+  it.each(["start", "prepare", "preview"])("allows only a tracked CLI to %s a move without a target model", async (verb) => {
+    const method = `${verb}CrossMachineHandoff`;
+    const rows = [cli, shell, untracked, { ...cli, id: "chat", toolType: "codex-chat" }];
+    const { service } = createService({
+      sessionService: { get: (id: string) => rows.find((row) => row.id === id) },
+      agentChatService: { [method]: async () => ({ ok: true }) },
+    });
+    const move = (sourceSessionId: string, targetModelId?: string) => service.execute(makePayload(`chat.${method}`, {
+      sourceSessionId, targetModelId, machine: "Laptop", handoffId: "move-1",
+    }));
+    await expect(move(cli.id)).resolves.toEqual({ ok: true });
+    for (const id of ["chat", shell.id, untracked.id, "missing"]) await expect(move(id)).rejects.toThrow(/targetModelId/);
+    await expect(move("chat", "openai/gpt-5.4")).resolves.toEqual({ ok: true });
+  });
+});
+
 describe("work.getSession", () => {
   it.each(["running", "detached", "completed"])("keeps Work list and detail aligned on a %s PR watch", async (status) => {
     const row = { id: "watch", laneId: "lane-1", toolType: "codex-chat", status };

@@ -1508,7 +1508,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     if (!sourceSessionId) throw new Error("A source chat is required.");
     const source = deps.getSource(sourceSessionId);
     if (!source) throw new Error("The source chat could not be loaded.");
-    const targetModelId = args.targetModelId?.trim();
+    const targetModelId = args.targetModelId?.trim() || (source.cliToolType ? source.modelId?.trim() : undefined);
     if (!targetModelId) throw new Error("Pick the model the other machine should continue with.");
     const transport = requireTransport();
     const machine = await resolveMachine(args.machine ?? "", { includeProjects: true });

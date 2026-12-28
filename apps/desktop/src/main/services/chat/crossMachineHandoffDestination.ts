@@ -806,10 +806,11 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
         prompt: item.prompt,
         ...(item.reason ? { reason: item.reason } : {}),
         ...(item.cron ? { cron: item.cron } : {}),
+        ...(item.timeZone ? { timeZone: item.timeZone } : {}),
         ...(item.runAt ? { fireAt: Date.parse(item.runAt) } : {}),
         ...(item.expiresAt ? { expiresAt: Date.parse(item.expiresAt) } : {}),
         ...(item.paused ? { status: "paused", pausedFlag: true } : {}),
-      });
+      }, capsule.cli ? { fromCliMove: true } : undefined);
     }
   };
 

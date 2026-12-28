@@ -6028,6 +6028,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
     reason?: string;
     runAt?: string;
     cron?: string;
+    /** Explicit IANA zone for a cron. Without one the destination uses its local clock. */
+    timeZone?: string;
     expiresAt?: string;
     paused?: boolean;
   }>;
