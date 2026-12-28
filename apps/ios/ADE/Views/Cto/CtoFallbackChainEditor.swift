@@ -597,7 +597,9 @@ struct CtoFallbackChainEditor: View {
           if !defaultIsOwn {
             accountButton(row: row, rule: nil, title: "Default account", checked: step.account == nil, takenBy: takenBy(nil))
           }
-          accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
+          if providerFamilyKey(step.provider) != "codex" {
+            accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
+          }
           ForEach(pickable) { account in
             let rule = AgentChatFallbackAccountRule.account(instanceId: account.id)
             accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule,

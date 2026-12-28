@@ -24,11 +24,10 @@ import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
 import { CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
 import { carryRow } from "./providerLoginCarry";
-import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
 import { readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
 import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged } from "./providerLoginHooks";
-import { PROVIDER_LOGIN_VAULT_KIND, carriedFileBytes, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
+import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
 import { OFF_MESSAGES, PROVIDER_NAMES, STABLE_AGE_MS, clearLocalSlotsForPlace, delay, type ProviderLoginVault, type SyncShared } from "./providerLoginSyncShared";
 import { STUCK_MESSAGES, loginRows, type TurnedOn, type WhereParts } from "./providerLoginWhere";
@@ -92,11 +91,8 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
   /** The chats and terminals that use one of these copies here now, as the question to ask; null when none do. */
   function askInUse(provider: ProviderLoginProvider, keys: readonly string[], state: ProviderLoginStateFile): ProviderLoginChange | null {
-    const account = jobs.codexAccounts?.instanceOf(state, new Set(keys)) ?? null;
     const present = presentKeys(state);
-    const chats = account
-      ? countProviderLoginInUse(provider, [account])
-      : keys.some((key) => present.has(key)) ? countProviderLoginInUse(provider) : 0;
+    const chats = keys.some((key) => present.has(key)) ? countProviderLoginInUse(provider) : 0;
     return chats ? inUse(provider, chats) : null;
   }
   const inUse = (provider: ProviderLoginProvider, chats: number): ProviderLoginChange => ({
@@ -213,7 +209,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
   async function armTurnOnHere(accountUserId: string, selectedKey: string, state: ProviderLoginStateFile) {
     await s.drainInFlight();
     const applied = await jobs.loadApplied(accountUserId);
-    turnOnHere(selectedKey, state, applied);
+    turnOnHere(selectedKey, applied);
     saveState(state);
     return applied;
   }
@@ -237,7 +233,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     }
     if (place && applied.chosen?.[place]) delete applied.chosen[place];
     saveApplied(applied);
-    state.codexWanted = state.codexWanted?.filter((entry) => entry !== selectedKey);
     saveState(state);
     await revertWhere();
     const restored = !restoreLocal || await restoreLocal();
@@ -312,7 +307,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const wasOff = keys.filter((entry) => rows.get(entry)?.withheld);
     const parsed = parseProviderLoginKey(key);
     const place = parsed ? cloudChoiceKey(parsed.provider, parsed.slot) : null;
-    // Codex holds several accounts, so a second one never replaces the first.
     // Only live (non-deleted) vault entries count as a tracked current account;
     // a copy removed from the account whose file stayed locally is handled by
     // the untracked-local replacement path below (never infinite recursion via
@@ -321,7 +315,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       const row = rows.get(entry);
       return row != null && !row.deleted;
     };
-    const current = !place || provider === "codex" || here() ? undefined : [...presentKeys(state)].find((entry) => {
+    const current = !place || here() ? undefined : [...presentKeys(state)].find((entry) => {
       if (!isLiveRow(entry)) return false;
       const other = parseProviderLoginKey(entry);
       return other && !keys.includes(entry) && cloudChoiceKey(other.provider, other.slot) === place;
@@ -329,7 +323,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     if (current && place) return await replaceTrackedAccount(at, provider, place, current, key, keys, wasOff, args, here);
 
     const localSlot = provider === "pi" ? parsed?.slot ?? null : null;
-    const hasUntrackedLocal = !here() && provider !== "codex" && Boolean(place) && (
+    const hasUntrackedLocal = !here() && Boolean(place) && (
       Boolean(carryRow(provider).osStore?.(s.ctx))
       || [...(s.localStates.get(provider)?.entries() ?? [])].some(([slotId, local]) => {
         if (localSlot && slotId.includes(":") && !slotId.endsWith(`:${localSlot}`)) return false;
@@ -425,7 +419,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
   /** Another computer, or DAEX Cloud: the account knows now, and that computer does it at its next pass. */
   async function changeElsewhere(vault: ProviderLoginVault, provider: ProviderLoginProvider, key: string, keys: string[], machineKey: string, on: boolean): Promise<ProviderLoginChange> {
     const cloud = machineKey === DAEX_CLOUD_WHERE_KEY;
-    if (cloud && keys.every(isCodexAccountKey)) return failed(`${BRAND.CLOUD_NAME} uses the main Codex login of your computers, not an extra account. Nothing changed.`);
     const told = await setWhere(vault, keys, { machine: machineKey, on });
     if (told !== "ok") return failed(WHERE_FAILED[told]);
     if (cloud) {
@@ -460,11 +453,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
   /** How to end one copy's login at its provider; null when DAEX can't (another provider, an unreadable copy). */
   function loginToEnd(provider: ProviderLoginProvider, copy: ReturnType<typeof readProviderLoginPayload>): { id: string; end: () => Promise<boolean> } | null {
-    if (provider === "codex") {
-      const file = copy?.files.find((entry) => entry.rel === "auth.json");
-      const bytes = file ? carriedFileBytes(file) : null;
-      return bytes && deps.endCodexLogin ? { id: shortHash(bytes), end: () => deps.endCodexLogin!(bytes) } : null;
-    }
     if (provider === "opencode") {
       const row = copy?.parts?.openCodeCredential;
       const value = isRecord(row) && isRecord(row.value) ? row.value : null;
@@ -586,7 +574,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
         }
         const slot = args.slot ?? null;
         /** A key from an older list can name an account that left: what is here now is another one. */
-        const isHere = (entry: string): boolean => !isCodexAccountKey(entry) && [...(s.localStates.get(provider)?.values() ?? [])].some((local) => local.key === entry);
+        const isHere = (entry: string): boolean => [...(s.localStates.get(provider)?.values() ?? [])].some((local) => local.key === entry);
         const onlyHere = !on && !elsewhere ? () => signOutOnlyHere(provider, slot, args.evenIfInUse === true) : null;
         if (onlyHere && carryRow(provider).carry === "fallback") return await onlyHere();
         if (carryRow(provider).carry !== "carried") {
@@ -599,7 +587,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
           return onlyHere && !args.key && off && off !== "ade_cloud_unknown" && off !== "vault_unavailable" ? await onlyHere() : at;
         }
         const key = args.key ?? [...presentKeys(at.state)].find((entry) =>
-          entry.startsWith(`${provider}/`) && !jobs.codexAccounts?.instanceOf(at.state, new Set([entry])) && (!slot || parseProviderLoginKey(entry)?.slot === slot)) ?? null;
+          entry.startsWith(`${provider}/`) && (!slot || parseProviderLoginKey(entry)?.slot === slot)) ?? null;
         const keys = key ? keysOfAccount(at.vault, at.state, provider, key) : [];
         if (onlyHere && !keys.length && (!args.key || isHere(args.key))) return await onlyHere();
         if (!key || !keys.length) {
@@ -616,24 +604,9 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       return await answer(change);
     },
 
-    /** "Sign out" of one Codex account here (`signOutOfSharedLogin`). */
-    async signOutHere(instanceId: string): Promise<boolean> {
-      if (deps.cloudComputer || deps.staticOff) return false;
-      const at = await ready("codex");
-      if ("result" in at) {
-        // Not known now whether others have a copy: a logout could end theirs.
-        const off = await captureOffReason();
-        if (off === "ade_cloud_unknown" || off === "vault_unavailable" || !off) throw new Error(at.message);
-        return false;
-      }
-      const { vault, state } = at;
-      const key = [...presentKeys(state)].find((entry) => entry.startsWith("codex/")
-        && (jobs.codexAccounts?.instanceOf(state, new Set([entry])) ?? "codex") === instanceId);
-      const keys = key ? keysOfAccount(vault, state, "codex", key) : [];
-      if (!keys.length) return false;
-      const change = await turnOff(at, "codex", keys, true);
-      if (change.result === "failed") throw new Error(change.message);
-      return true;
+    /** Codex logins are never shared across computers, so local logout owns sign-out. */
+    async signOutHere(_instanceId: string): Promise<boolean> {
+      return false;
     },
 
     /** "Use it on", before a sign-in here. */
@@ -650,8 +623,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
     /**
      * End one account: every computer and DAEX Cloud removes its copy, the ones
-     * that are off when they return. For Codex and OpenCode, DAEX also ends the
-     * login itself, at OpenAI or opencode.ai.
+     * that are off when they return. DAEX also ends an OpenCode login at opencode.ai.
      */
     async signOutEverywhere(args: { provider: ProviderLoginProvider; key: string; evenIfInUse?: boolean }): Promise<ProviderLoginStatus> {
       const { provider } = args;

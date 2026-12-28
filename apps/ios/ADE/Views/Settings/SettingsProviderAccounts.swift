@@ -460,7 +460,7 @@ struct ProviderAccountsScreen: View {
   /// Smart balance means something with two logins to spread chats over. It
   /// stays while on, so it can be turned off (desktop `showSmartBalance`).
   private var showsSmartBalance: Bool {
-    providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true
+    provider != .codex && (providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true)
   }
 
   /// One machine-wide switch for this provider's accounts: what it does, then
@@ -553,7 +553,7 @@ struct ProviderAccountsScreen: View {
 
   /// The account can become where new chats go, and is not already.
   private func canUse(_ account: ProviderAccount) -> Bool {
-    account.canTakeChats && (store.settings?.smartBalance == true || !account.isDefault)
+    account.canTakeChats && ((provider != .codex && store.settings?.smartBalance == true) || !account.isDefault)
   }
 
   private func useForNewChats(_ account: ProviderAccount) {
@@ -566,7 +566,7 @@ struct ProviderAccountsScreen: View {
   }
 
   private func routingBadge(_ account: ProviderAccount) -> String? {
-    providerAccountRoutingBadge(account, smartBalance: store.settings?.smartBalance == true, isNext: isBalanceNext(account))
+    providerAccountRoutingBadge(account, smartBalance: provider != .codex && store.settings?.smartBalance == true, isNext: isBalanceNext(account))
   }
 
   /// Brings a replaced login back (desktop `restoreReplaced`). A copy of this
@@ -581,7 +581,7 @@ struct ProviderAccountsScreen: View {
   }
 
   private func isBalanceNext(_ account: ProviderAccount) -> Bool {
-    guard store.settings?.smartBalance == true else { return false }
+    guard provider != .codex, store.settings?.smartBalance == true else { return false }
     return machine.quota?.balanceNext?.contains { $0.provider == account.provider && $0.instanceId == account.id } == true
   }
 
@@ -880,7 +880,7 @@ struct ProviderAccountDetailPage: View {
     if canChange {
       HStack(spacing: 8) {
         // Already where new chats go: the default with smart balance off.
-        if account.canTakeChats, store.settings?.smartBalance == true || !account.isDefault {
+        if account.canTakeChats, (account.provider != "codex" && store.settings?.smartBalance == true) || !account.isDefault {
           Button("Use for new chats") {
             Task {
               if await store.useForNewChats(id: account.id) { ADEHaptics.success() }

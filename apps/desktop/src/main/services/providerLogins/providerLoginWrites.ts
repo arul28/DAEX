@@ -8,7 +8,7 @@
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
-import { CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
+import { CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, isRetiredCodexSignIn } from "../../../shared/cloudSignIns";
 import { isClaudePassKey, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
@@ -118,6 +118,7 @@ export function createWrites(s: SyncShared) {
   /** On for DAEX Cloud with this switch (the phone's too) means also by the computers the sign-in is for. */
   async function allowCloud(vault: ProviderLoginVault, key: string): Promise<void> {
     if (isClaudePassKey(key)) throw new Error(CLAUDE_PASS_RETIRED);
+    if (isRetiredCodexSignIn(PROVIDER_LOGIN_VAULT_KIND, key)) throw new Error(CODEX_LOGIN_CARRY_RETIRED);
     const row = vault.list(ACCOUNT_SCOPE_ALL).find((entry) => entry.kind === PROVIDER_LOGIN_VAULT_KIND && entry.key === key);
     if (!row?.where || whereAllowsMachine(row.where, null, true)) return;
     const told = await vault.setWhere?.([{ scope: ACCOUNT_SCOPE_ALL, kind: PROVIDER_LOGIN_VAULT_KIND, key }], { machine: DAEX_CLOUD_WHERE_KEY, on: true });

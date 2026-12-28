@@ -170,7 +170,7 @@ export function computerWords(computer: SignInComputer): string {
 
 /** These sign in once on each computer: their login can't be copied. */
 export function signsInOnEach(provider: ProviderLoginProvider): boolean {
-  return provider === "claude" || provider === "copilot" || provider === "muse";
+  return provider === "claude" || provider === "codex" || provider === "copilot" || provider === "muse";
 }
 
 /** More names than this read as a count. */
@@ -207,18 +207,9 @@ function signInId(signIn: ProviderLoginSignIn): string {
   return accountIdIn(signIn.provider, signIn.slot, signIn.account);
 }
 
-/** A computer's Codex accounts besides its main one, as the sign-ins they are. DAEX Cloud never uses them. */
-function extraCodexSignIns(status: ProviderLoginStatus): ProviderLoginSignIn[] {
-  return (status.codexAccounts ?? []).map(({ key, account, origin, where }) => ({
-    key, account, where, provider: "codex", slot: "extra", class: "renewing",
-    origin: { platform: "", thisComputer: false, ...origin },
-    capturedAt: null, renewedAt: null, renewedBy: null, expiresAt: null, onForCloud: false, inUseOnCloud: false,
-  }));
-}
-
 export function signInsOf(status: ProviderLoginStatus | null, provider: ProviderLoginProvider): ProviderLoginSignIn[] {
-  if (!status) return [];
-  return [...status.signIns, ...(provider === "codex" ? extraCodexSignIns(status) : [])].filter((signIn) =>
+  if (!status || provider === "codex") return [];
+  return status.signIns.filter((signIn) =>
     signIn.provider === provider
     && !isClaudePassKey(signIn.key)
     && !(provider === "pi" && signIn.slot === "anthropic"));
@@ -328,6 +319,11 @@ function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, acc
   const row = (held: HeldAccount[], why: ComputerGap | null): ComputerRow => ({ computer, held, gap: why, lastKnown: false });
   if (!account) return row([], gap("checking", "Checking"));
   if (provider === "claude") return row([], gap("none", "Sign in on each Cloud computer"));
+  if (provider === "codex") {
+    const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
+      key === "key" && (place === provider || place.startsWith(`${provider}:`)));
+    return savedKey ? row([SAVED_KEY], null) : row([], gap("none", "Sign in on each Cloud computer"));
+  }
   if (!account.cloud.enabled) return row([], gap("none", "Sign-ins turned off"));
   const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
     key === "key" && (place === provider || place.startsWith(`${provider}:`)));
@@ -342,14 +338,12 @@ function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, acc
   return row([], provider === "muse" ? gap("unsure", "Signs in separately") : gap("none", "Not signed in"));
 }
 
-/** Claude and Codex: that computer's working accounts, and how its own login got there. */
+/** Claude and Codex: that computer's working accounts (each computer signs in locally). */
 function instanceRow(
   provider: ProviderLoginProvider,
   computer: SignInComputer,
   instances: ProviderInstance[],
   base: HeldAccount | null,
-  status: ProviderLoginStatus,
-  names: Names,
 ): ComputerRow {
   const held = new Map<string, HeldAccount>();
   let anyBroken = false;
@@ -370,17 +364,13 @@ function instanceRow(
     // Two logins with no email are two accounts.
     for (let count = 2; !email && held.has(id); count += 1) id = `${read}:${count}`;
     if (held.has(id)) continue;
-    const extra = provider === "codex" ? status.codexAccounts?.find((entry) => entry.instanceId === instance.id) : undefined;
-    const copied = extra?.origin.machineKey && computer.machineKey && extra.origin.machineKey !== computer.machineKey
-      ? `Copied from ${inSentence(names({ origin: { platform: "", thisComputer: false, ...extra.origin } }))}`
-      : null;
     held.set(id, {
       id,
       kind: email ? "account" : "login",
       name: email ?? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL,
       group: null,
-      keys: own?.keys ?? (extra ? [extra.key] : []),
-      ...(own ? { how: own.how, own: own.own } : cameBy(copied)),
+      keys: own?.keys ?? [],
+      ...(own ? { how: own.how, own: own.own } : cameBy(null)),
       note: own?.note ?? null,
     });
   }
@@ -524,9 +514,8 @@ function readRow(
   if (computer.kind === "cloud") return cloudRow(provider, computer, account, names);
   if (read.state !== "ok") return unaskedRow(provider, computer, read, account, now);
   if (!isProviderInstanceProvider(provider)) return askedRow(provider, computer, read.status, account, names);
-  const own = provider === "codex" ? askedRow(provider, computer, read.status, account, names) : null;
-  if (read.instances) return instanceRow(provider, computer, read.instances, own?.held[0] ?? null, read.status, names);
-  return own ?? { computer, held: [], gap: gap("unsure", "Not checked"), lastKnown: false };
+  if (read.instances) return instanceRow(provider, computer, read.instances, null);
+  return { computer, held: [], gap: gap("unsure", "Not checked"), lastKnown: false };
 }
 
 // ── Every computer, by account ───────────────────────────────────────────

@@ -5671,14 +5671,14 @@ describe("ADE Cloud account data and event wakes", () => {
   // Which carried sign-ins DAEX Cloud may use: the vault's key names and the account's `providerLogins.cloud`
   // setting; a setting that can't be read names none (never "all on").
   it.each<[string, Response | Row | null, Row | undefined]>([
-    ["never set: every carried sign-in on", null, { enabled: true, providers: { codex: true, antigravity: true } }],
-    ["one provider's key switched off", { off: ["codex/0123456789ab.default"] }, { enabled: true, providers: { antigravity: true } }],
-    ["all switched off", { enabled: false }, { enabled: false, providers: { codex: true, antigravity: true } }],
+    ["never set: every carried sign-in on", null, { enabled: true, providers: { grok: true, antigravity: true } }],
+    ["one provider's key switched off", { off: ["grok/0123456789ab.default"] }, { enabled: true, providers: { antigravity: true } }],
+    ["all switched off", { enabled: false }, { enabled: false, providers: { grok: true, antigravity: true } }],
     ["unreadable", new Response("{}", { status: 500 }), undefined],
     ["on a later page", new Response(JSON.stringify({ settings: [], truncated: true }), { status: 200 }), undefined],
   ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn) => {
     seedAccount(harness, OWNER);
-    const keys = ["codex/0123456789ab.default", "antigravity/0123456789ab.default", "claude/0123456789ab.default", "claude-pass/0123456789ab"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
+    const keys = ["grok/0123456789ab.default", "antigravity/0123456789ab.default", "codex/0123456789ab.default", "claude/0123456789ab.default", "claude-pass/0123456789ab"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
     Object.assign(harness.env, {
       PUSH_RELAY_URL: RELAY,
       ACTIVITY_RELAY: {
@@ -5694,8 +5694,8 @@ describe("ADE Cloud account data and event wakes", () => {
     const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
     expect(response.status).toBe(200);
     const body = (await response.json()) as { carried?: Row; carriedOn?: Row };
-    // The setting never makes a stale Claude login or pass a carried sign-in.
-    expect(body.carried).toEqual({ codex: true, antigravity: true });
+    // The setting never makes a stale Claude or Codex login a carried sign-in.
+    expect(body.carried).toEqual({ grok: true, antigravity: true });
     expect(body.carriedOn).toEqual(carriedOn);
   });
 

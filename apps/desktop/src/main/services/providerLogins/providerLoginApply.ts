@@ -61,6 +61,7 @@ import {
   type CarryContext,
   type ParsedLogin,
 } from "./providerLoginCarry";
+import { isRetiredProxyAuth } from "../../../shared/types/subscriptionProxy";
 import { carriedFileBytes, loginContentHash, shortHash } from "./providerLoginPayload";
 
 export type AppliedFile = { abs: string; hash: string };
@@ -648,6 +649,7 @@ export type ApplyResult =
  * that this one does not write is removed when it is still ADE's.
  */
 export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | null, ctx: CarryContext, now: number): Promise<ApplyResult> {
+  if (carryRow(want.provider).carry !== "carried") return { ok: false, reason: "refused_path" };
   const accessOnly = want.class === "renewing" && !want.full;
   let renewalSafe = true;
   let openCodeSentHashes: string[] | null = null;
@@ -671,6 +673,11 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
       if (!dir) return { ok: false, reason: "refused_path" };
       const abs = path.join(dir, ...file.rel.split("/"));
       let bytes = carriedFileBytes(file);
+      if (want.provider === "proxy") {
+        // Legacy proxy bundles can predate the per-computer login rule.
+        const auth = JSON.parse(bytes.toString("utf8")) as unknown;
+        if (!isRecord(auth) || isRetiredProxyAuth(auth)) continue;
+      }
       if (want.provider === "qwen" && file.rel === "settings.json") {
         // Only the auth part goes in; the rest of the person's settings here stay.
         const source = readJsonObject(abs);
@@ -777,7 +784,6 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
 
 /** The providers whose sign-in a cloud computer can take over and so may come back renewed. */
 const WRITE_BACK_FILES: Partial<Record<ProviderLoginProvider, RegExp>> = {
-  codex: /^auth\.json$/,
   grok: /^auth\.json$/,
   // Only the token file: the person's `device_id` and config here stay as they are.
   kimi: /^credentials\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/,
@@ -867,6 +873,13 @@ function codexKeyFileBytes(token: string): Buffer {
 
 export function applyCodexKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
   const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
+  // Codex no longer has a capture probe. A native sign-in or a file changed
+  // since the last key write belongs to the user and must survive key sync.
+  const current = readBytesChecked(abs);
+  if (current === "unreadable" || (current !== "missing"
+    && !previous?.files.some((file) => file.abs === abs && file.hash === shortHash(current)))) {
+    return { ok: false, reason: "unreadable_target" };
+  }
   const bytes = codexKeyFileBytes(token);
   try {
     writePrivateFileAtomic(abs, bytes);

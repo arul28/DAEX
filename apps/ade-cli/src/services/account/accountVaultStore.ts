@@ -31,7 +31,7 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
-import { isRetiredClaudeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
+import { isRetiredClaudeSignIn, isRetiredCodexSignIn } from "../../../../desktop/src/shared/cloudSignIns";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
 /**
@@ -386,7 +386,7 @@ export function createAccountVaultStore(args: {
       if (isRecord(loaded) && Array.isArray(loaded.pending)) {
         loaded.pending = loaded.pending.filter((entry) => !isRecord(entry) || entry.deleted === true
           || typeof entry.kind !== "string" || typeof entry.key !== "string"
-          || !isRetiredClaudeSignIn(entry.kind, entry.key));
+          || (!isRetiredClaudeSignIn(entry.kind, entry.key) && !isRetiredCodexSignIn(entry.kind, entry.key)));
       }
       return loaded;
     },
@@ -746,7 +746,7 @@ export function createAccountVaultStore(args: {
     value: string | null,
     options: AccountVaultStoreWriteOptions | undefined,
   ): AccountVaultWriteAnswer => {
-    if (value !== null && isRetiredClaudeSignIn(kind, key)) return "refused";
+    if (value !== null && (isRetiredClaudeSignIn(kind, key) || isRetiredCodexSignIn(kind, key))) return "refused";
     const expectedRevision = options?.expectedRevision;
     let stale = false;
     const queued = cache.mutate((current, queue) => {

@@ -3122,8 +3122,7 @@ describe("createAgentChatService", () => {
       expect(onAccountSwitched).toHaveBeenCalledTimes(1);
     });
 
-    // 2026-12-01: a chat on a removed account resolved to the default, whose
-    // home held a days-old copy of its thread, and the switch copied that one.
+    // Only an explicit switch may move this thread, even if the default holds a stale copy.
     it.each([
       { name: "recorded at its removal", keepRecord: true },
       { name: "removed before removals were recorded", keepRecord: false },
@@ -3145,6 +3144,7 @@ describe("createAgentChatService", () => {
         fs.writeFileSync(store.registryPath, JSON.stringify(registry), "utf8");
       }
 
+      await expect(service.sendMessage({ sessionId: chat.id, text: "Continue" })).rejects.toThrow(/Choose an account/);
       const result = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
 
       expect(result).toEqual({ ok: true, instanceId: personal.id });
@@ -4285,17 +4285,11 @@ describe("createAgentChatService", () => {
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
         handoffId: "handoff-chain-1",
+        route: { label: "Codex", account: { email: "same@example.com", accountId: "acct-work" } },
         createdAt: "2026-07-10T12:00:00.000Z",
         source: {
-          machineName: "MacBook",
-          sessionId: "source-session-chain",
-          provider: "codex",
-          model: "openai/gpt-5.5",
-          title: "Chain move",
-          laneName: "Chain lane",
-          branchRef,
-          headSha: HANDOFF_TEST_SHA,
-          originUrl: "https://github.com/example/ade.git",
+          machineName: "MacBook", sessionId: "source-session-chain", provider: "codex", model: "openai/gpt-5.5",
+          title: "Chain move", laneName: "Chain lane", branchRef, headSha: HANDOFF_TEST_SHA, originUrl: "https://github.com/example/ade.git",
         },
         target: { targetModelId: "openai/gpt-5.5" },
         brief: "## Current goal\n- Keep going.",
@@ -4307,26 +4301,34 @@ describe("createAgentChatService", () => {
             { modelId: "anthropic/claude-sonnet-5-5", provider: "claude", account: { kind: "account", instanceId: "claude-2" }, accountLabel: "nobody@example.com" },
             { modelId: "openai/gpt-5.4", provider: "codex", account: { kind: "most_room" } },
           ],
-          end: "stop",
-          returnWhenReset: true,
-          updatedAt: "2026-07-10T11:00:00.000Z",
+          end: "stop", returnWhenReset: true, updatedAt: "2026-07-10T11:00:00.000Z",
         },
       };
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
-      const accepted = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
-
-      const summary = await service.getSessionSummary(accepted.session.id);
+      const store = getMachineProviderInstanceStore();
+      const addWorkspace = async (label: string, account_id?: string, email: string | null = "same@example.com") => {
+        const instance = store.create({ provider: "codex", label }).instance;
+        fs.mkdirSync(instance.configHome, { recursive: true });
+        const claims = email ? Buffer.from(JSON.stringify({ email })).toString("base64url") : null;
+        fs.writeFileSync(path.join(instance.configHome, "auth.json"), JSON.stringify({ tokens: { account_id, ...(claims ? { id_token: `h.${claims}.s` } : {}) } }));
+        await store.refreshAccounts("codex");
+        return instance.id;
+      };
+      store.setDefault(await addWorkspace("Personal", "acct-personal"));
+      const accept = () => service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+      await expect(accept()).rejects.toThrow(/workspace/);
+      await addWorkspace("Legacy");
+      await expect(accept()).rejects.toThrow(/workspace/);
+      // Destination workspace matched by accountId even before email is known.
+      const work = await addWorkspace("Work", "acct-work", null);
+      const summary = await service.getSessionSummary((await accept()).session.id);
+      expect(summary?.instanceId).toBe(work);
       expect(summary?.fallbackChain).toMatchObject({ end: "stop", returnWhenReset: true });
-      // No account with that email here: the step stays named (and skips at a
-      // limit) instead of pointing at whichever login is "claude-2" here.
+      // No account with that email here: the step stays named instead of pointing at whichever login is "claude-2" here.
       expect(summary?.fallbackChain?.steps).toEqual([
-        expect.objectContaining({
-          modelId: "anthropic/claude-sonnet-5-5",
-          account: { kind: "account", instanceId: "missing:nobody@example.com" },
-          accountLabel: "nobody@example.com",
-        }),
-        expect.objectContaining({ modelId: "openai/gpt-5.4", account: { kind: "most_room" } }),
+        expect.objectContaining({ modelId: "anthropic/claude-sonnet-5-5", account: { kind: "account", instanceId: "missing:nobody@example.com" }, accountLabel: "nobody@example.com" }),
+        { modelId: "openai/gpt-5.4", provider: "codex" },
       ]);
       expect(summary?.fallbackChainState).toBeUndefined();
     });

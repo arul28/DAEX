@@ -342,28 +342,47 @@ describe("account vault store", () => {
     expect(fs.statSync(store.cachePathForTests()).mode & 0o777).toBe(0o600);
   });
 
-  it("discards offline and parked Claude uploads on restart but sends their deletes", async () => {
-    const key = "claude-pass/0123456789ab";
+  it("discards offline and parked Claude and Codex login uploads on restart but sends their deletes", async () => {
+    const claudeKey = "claude-pass/0123456789ab";
+    const codexKey = "codex/0123456789ab.base";
+    const codexExtraKey = "codex/0123456789ab/x.work";
     const kind = "provider_login";
     const at = "2026-09-16T00:00:00.000Z";
     const row = { value: "retired", updatedAt: at, writerDeviceId: null, refreshOwner: null };
     fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({
-      version: 1, seqCounter: 2, accountUserId: USER, cursor: null,
-      items: { ["all\u0000provider_login\u0000" + key]: row, "all\u0000integration\u0000cloud-claude-token": row },
+      version: 1, seqCounter: 4, accountUserId: USER, cursor: null,
+      items: {
+        ["all\u0000provider_login\u0000" + claudeKey]: row,
+        "all\u0000integration\u0000cloud-claude-token": row,
+        ["all\u0000provider_login\u0000" + codexKey]: row,
+        ["all\u0000provider_login\u0000" + codexExtraKey]: row,
+      },
       pending: [
-        { scope: "all", kind, key, value: row.value, deleted: false, refreshOwner: null, seq: 1, parked: { reason: "refused", at } },
+        { scope: "all", kind, key: claudeKey, value: row.value, deleted: false, refreshOwner: null, seq: 1, parked: { reason: "refused", at } },
         { scope: "all", kind: "integration", key: "cloud-claude-token", value: row.value, deleted: false, refreshOwner: null, seq: 2 },
+        { scope: "all", kind, key: codexKey, value: row.value, deleted: false, refreshOwner: null, seq: 3, parked: { reason: "refused", at } },
+        { scope: "all", kind, key: codexExtraKey, value: row.value, deleted: false, refreshOwner: null, seq: 4 },
       ],
     }));
     const store = makeStore();
-    expect(store.get("all", kind, key)).toBe(row.value);
+    expect(store.get("all", kind, claudeKey)).toBe(row.value);
+    expect(store.get("all", kind, codexKey)).toBe(row.value);
     expect(store.parkedKeys("all", kind)).toEqual([]);
     expect(store.pendingKeys("all", "integration")).toEqual([]);
-    expect(store.set("all", kind, key, "new")).toBe(false);
-    expect(store.remove("all", kind, key)).toBe(true);
+    expect(store.set("all", kind, claudeKey, "new")).toBe(false);
+    expect(store.set("all", kind, codexKey, "new")).toBe(false);
+    expect(store.set("all", kind, codexExtraKey, "new")).toBe(false);
+    expect(store.remove("all", kind, claudeKey)).toBe(true);
+    expect(store.remove("all", kind, codexKey)).toBe(true);
+    // Saved OpenAI API key for Codex still writes cleanly.
+    expect(store.set("all", "integration", "cloud-key-codex", JSON.stringify({ v: 1, token: "sk-live-abc", savedAt: 1 }))).toBe(true);
     await store.sync();
-    expect(relay.putAccountVault).not.toHaveBeenCalled();
-    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(1);
+    expect(relay.putAccountVault).toHaveBeenCalledTimes(1);
+    expect(relay.putAccountVault).toHaveBeenCalledWith(
+      [expect.objectContaining({ scope: "all", kind: "integration", key: "cloud-key-codex" })],
+      expect.anything(),
+    );
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(2);
   });
 
   it("ignores corrupt persisted rows and pending entries with one warning", () => {

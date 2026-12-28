@@ -657,7 +657,7 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                           data-testid="fallback-chain-step-account"
                         >
                           {accountOption(DEFAULT_ACCOUNT_VALUE, "Default account")}
-                          {providerAccounts.length >= 2 || step.account?.kind === "most_room" ? accountOption(MOST_ROOM_VALUE, "Most room left") : null}
+                          {provider !== "codex" && (providerAccounts.length >= 2 || step.account?.kind === "most_room") ? accountOption(MOST_ROOM_VALUE, "Most room left") : null}
                           {providerAccounts.map((instance) => accountOption(instance.id, providerAccountDisplayName(instance)))}
                           {namedAccount && !providerAccounts.some((instance) => instance.id === namedAccount) ? (
                             <option value={namedAccount}>
