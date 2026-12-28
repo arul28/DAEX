@@ -450,8 +450,9 @@ import { runCliTurnHook } from "./cliTurnHook";
 import { CLI_TURN_HOOK_COMMAND } from "../../desktop/src/main/services/pty/cliTurnSignals";
 import {
   describePendingInputForAgent,
+  effectivePendingInputDecision,
+  pendingInputItemId,
   resolvePendingInputResponse,
-  type PendingInputResponse,
 } from "../../desktop/src/shared/pendingInputCommand";
 import { adeActionAccess, isBackgroundAdeWrite } from "../../desktop/src/shared/adeActionAccess";
 import {
@@ -15266,7 +15267,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
   }
   // Pure: params and shapeResult both derive from the listed inputs, so the
   // printed result never depends on which of them ran first.
-  const resolve = (values: JsonObject): PendingInputResponse => {
+  const resolve = (values: JsonObject) => {
     const pendingValue = values.pending;
     const listed = !(isRecord(pendingValue) && pendingValue.ok === false);
     const requests = firstArray(unwrapActionEnvelope(pendingValue), ["requests"]) as unknown as PendingInputRequest[];
@@ -15277,7 +15278,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
       }
     }
     try {
-      return resolvePendingInputResponse(requests, listed, {
+      const response = resolvePendingInputResponse(requests, listed, {
         sessionId,
         itemId: requestedItemId,
         options: optionArgs,
@@ -15286,6 +15287,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         text,
         decision: explicitDecision,
       });
+      return { response, requests };
     } catch (error) {
       throw new CliUsageError(error instanceof Error ? error.message : String(error));
     }
@@ -15294,7 +15296,10 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
     kind: "execute",
     label: "chat respond",
     shapeResult: (values) => {
-      const { itemId, decision, kind, title } = resolve(values);
+      const { response, requests } = resolve(values);
+      const { itemId, kind, title } = response;
+      const request = requests.find((entry) => pendingInputItemId(entry) === itemId);
+      const decision = effectivePendingInputDecision(request, response);
       // The step's value is the action envelope (`{ domain, action, result }`);
       // the handoff's id lives one level in, beside `ok`.
       const actionResult = unwrapActionEnvelope(values.result);
@@ -15312,7 +15317,7 @@ function buildChatRespondPlan(args: string[], sessionId: string): CliPlan {
         unwrapToolResult: true,
         calls: { name: "run_ade_action", domain: "chat", action: "respondToInput" },
         params: (values) => {
-          const { itemId, decision, answers, responseText } = resolve(values);
+          const { itemId, decision, answers, responseText } = resolve(values).response;
           return {
             name: "run_ade_action",
             arguments: {

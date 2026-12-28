@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizePermissionOption } from "../main/services/chat/acpHost/acpPermissionBridge";
-import { describePendingInputForAgent, resolvePendingInputResponse } from "./pendingInputCommand";
+import { describePendingInputForAgent, effectivePendingInputDecision, resolvePendingInputResponse } from "./pendingInputCommand";
 import {
   chooseProviderOption,
   claudeProviderOptions,
@@ -185,10 +185,12 @@ describe("chat respond --option on provider approvals", () => {
           const reply = respond(request, option);
           expect(reply).toMatchObject({ itemId: "call", decision: "accept", answers: { [nested ? "decision" : "selection"]: value } });
           expect(pick(provider, reply.decision, pickedOptionCandidates(reply, provider))).toBe(value);
+          expect(effectivePendingInputDecision(request, reply)).toBe(value === refuse ? "decline" : "accept_for_session");
         }
       }
       const both = respond(request, refuse, remember);
       expect(pick(provider, both.decision, pickedOptionCandidates(both, provider))).toBe(refuse);
+      expect(effectivePendingInputDecision(request, both)).toBe("decline");
       expect(() => resolvePendingInputResponse([request], true, {
         sessionId, options: [refuse], answersJson: { [nested ? "decision" : "selection"]: remember },
       })).toThrow();
@@ -201,6 +203,21 @@ describe("chat respond --option on provider approvals", () => {
     },
   );
 
+  it("distinguishes an ACP session grant from picking the same tool once or refusing it", () => {
+    const request: PendingInputRequest = {
+      source: "acp", kind: "permissions", requestId: "call", questions: [],
+      allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
+      options: ["run", "stop"].map((value) => ({ value, label: value })),
+      providerMetadata: { sessionGrant: { kind: "command" }, optionKinds: [
+        { optionId: "run", kind: "allow_once" }, { optionId: "stop", kind: "reject_once" },
+      ] },
+    };
+    const decision = "accept_for_session";
+    expect(effectivePendingInputDecision(request, { decision })).toBe("accept_for_session");
+    expect(effectivePendingInputDecision(request, { decision, answers: { selection: "run" } })).toBe("accept");
+    expect(effectivePendingInputDecision(request, { decision, responseText: "stop" })).toBe("decline");
+  });
+
   it("keeps a one-use Cursor pick narrow beside a note and preserves explicit decisions", () => {
     const request: PendingInputRequest = {
       source: "cursor", kind: "permissions", requestId: "call", questions: [],
@@ -211,6 +228,8 @@ describe("chat respond --option on provider approvals", () => {
     const provider = requestProviderOptions(request).options;
     const once = resolvePendingInputResponse([request], true, { sessionId, options: ["1"], text: "allow_always" });
     expect(pick(provider, once.decision, pickedOptionCandidates(once, provider))).toBe("allow_once");
+    expect(effectivePendingInputDecision(request, once)).toBe("accept");
+    expect(effectivePendingInputDecision(request, { decision: "cancel" })).toBe("cancel");
     for (const decision of ["accept", "accept_for_session", "decline", "cancel"] as const) {
       expect(resolvePendingInputResponse([request], true, { sessionId, decision })).toEqual({
         itemId: "call", kind: "permissions", decision,

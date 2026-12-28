@@ -74,6 +74,39 @@ describe("daex update", () => {
   });
 });
 
+describe("chat respond approval receipts", () => {
+  function respond(pending: unknown, flags: string[], result: unknown = { ok: true }) {
+    const built = plan("chat", "respond", "chat-1", ...flags);
+    if (built.kind !== "execute") throw new Error("expected chat respond");
+    const values = { pending, result: { domain: "chat", action: "respondToInput", result } };
+    const params = built.steps[1]!.params;
+    return { call: typeof params === "function" ? params(values) : params, receipt: built.shapeResult?.(values) };
+  }
+
+  it.each<[string, string[], string]>([
+    ["droid", ["--option", "cancel"], "decline"],
+    ["droid", ["--option", "proceed_always"], "accept_for_session"],
+    ["droid", ["--approve", "--text", "cancel"], "decline"],
+    ["opencode", ["--approve", "--text", "reject"], "decline"],
+    ["opencode", ["--approve", "--text", "always"], "accept"],
+  ])("reports the effective %s decision for %j while preserving the wire decision", (source, flags, decision) => {
+    const options = source === "droid" ? ["proceed_once", "proceed_always", "cancel"].map((value) => ({ value, label: value })) : [];
+    const kind = source === "droid" ? "permissions" : "approval";
+    const { call, receipt } = respond({ requests: [{ requestId: "ask", kind, source, questions: [], options }] }, flags);
+    expect(call).toMatchObject({ arguments: { args: { itemId: "ask", decision: "accept" } } });
+    expect(receipt).toMatchObject({ answered: true, itemId: "ask", decision });
+  });
+
+  it("preserves plan handoffs, question answers and explicit decisions without a listed card", () => {
+    const card = { requestId: "ask", source: "codex", kind: "plan_approval", providerMetadata: { planHandoffSupported: true } };
+    expect(respond({ requests: [card] }, ["--new-chat"], { implementationSessionId: "next" }).receipt)
+      .toMatchObject({ decision: "accept", implementationSessionId: "next" });
+    const question = { requestId: "q", source: "opencode", kind: "question", questions: [] };
+    expect(respond({ requests: [question] }, ["--text", "reject"]).receipt).toMatchObject({ decision: "accept" });
+    expect(respond({ ok: false }, ["--item", "old", "--deny"]).receipt).toMatchObject({ itemId: "old", decision: "decline" });
+  });
+});
+
 describe("chat text from a file", () => {
   const verbs = [["send"], ["message"], ["steer"], ["side"], ["send", "--personal"], ["steer", "--personal"]];
   it.each(verbs.flatMap((verb) => ["--prompt-file", "--text-file"].map((flag) => [verb.join(" "), flag] as const)))(

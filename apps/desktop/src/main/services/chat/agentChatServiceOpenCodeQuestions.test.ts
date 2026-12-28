@@ -4,7 +4,7 @@ import { buildAnswers, loneTypedReplyAnswers } from "../../../shared/pendingInpu
 import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../shared/pendingInputCommand";
 import type { OpenCodeFormField } from "../opencode/openCodeForms";
 
-async function ask(fields: OpenCodeFormField[]) {
+async function startOpenCode() {
   const events: AgentChatEventEnvelope[] = [];
   const { service, logger } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
   const { id: sessionId } = await service.createSession({
@@ -14,6 +14,34 @@ async function ask(fields: OpenCodeFormField[]) {
   await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
   const { client, publish } = mockState.openCodeServer!;
   const sessionID = (await client.session.create.mock.results[0]!.value).id;
+  return { events, service, logger, sessionId, client, publish, sessionID };
+}
+
+it("honors typed OpenCode refusals without turning notes into lasting permission", async () => {
+  const { events, service, sessionId, client, publish, sessionID } = await startOpenCode();
+  for (const [itemId, responseText, expected] of [
+    ["refuse", "reject", "reject"],
+    ["override-pick", "reject", "reject"],
+    ["typed-allow", "always", "once"],
+    ["note", "looks good", "once"],
+  ] as const) {
+    // The same command must still prompt after every reply.
+    publish({ type: "permission.asked", data: {
+      id: itemId, sessionID, action: "shell", resources: ["npm run build"], save: ["npm run build"],
+    } });
+    await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((r) => r.itemId)).toEqual([itemId]));
+    await service.respondToInput({
+      sessionId, itemId, decision: "accept", responseText,
+      ...(itemId === "override-pick" ? { answers: { decision: "always" } } : {}),
+    });
+    expect(client.permission.reply).toHaveBeenLastCalledWith(expect.objectContaining({ requestID: itemId, decision: expected }));
+    expect(events.flatMap(({ event }) => event.type === "pending_input_resolved" && event.itemId === itemId ? [event.resolution] : []))
+      .toEqual([expected === "reject" ? "declined" : "accepted"]);
+  }
+});
+
+async function ask(fields: OpenCodeFormField[]) {
+  const { events, service, logger, sessionId, client, publish, sessionID } = await startOpenCode();
   publish({ type: "form.created", data: { form: { id: "private-form", sessionID, fields } } });
   const pending = () => service.listPendingInputs({ sessionId }).requests;
   await vi.waitFor(() => expect(pending()).toHaveLength(1));

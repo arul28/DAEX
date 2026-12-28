@@ -5,7 +5,11 @@ import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "./types/macDesktop";
 import { commandFlag, isCommandId } from "./shell";
 import { buildAnswers, isQuestionKind, optionsForQuestion } from "./pendingInputAnswers";
-import { chooseProviderOption, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
+import {
+  chooseProviderOption, chosenDecision, isModeSwitchOption, OPENCODE_APPROVAL_OPTIONS,
+  pickedOptionCandidates, PI_APPROVAL_OPTIONS, requestProviderOptions,
+} from "./providerOptionChooser";
+import { readAcpSessionGrantScope } from "./sessionAllowLabel";
 import { redactCommandLine } from "./secretRedaction";
 
 /**
@@ -185,6 +189,28 @@ export type PendingInputResponse = {
   kind?: string;
   title?: string;
 };
+
+/** Report the provider choice without changing the decision sent alongside the pick. */
+export function effectivePendingInputDecision(
+  request: PendingInputRequest | null | undefined,
+  response: Pick<PendingInputResponse, "decision" | "answers" | "responseText">,
+): AgentChatApprovalDecision {
+  const { decision } = response;
+  if (!request || (request.kind !== "approval" && request.kind !== "permissions") || decision === "cancel") return decision;
+  const options = request.source === "opencode" ? OPENCODE_APPROVAL_OPTIONS
+    : request.source === "pi" ? PI_APPROVAL_OPTIONS
+    : requestProviderOptions(request).options;
+  if (!options.length) return decision;
+  const picks = pickedOptionCandidates(response, options);
+  const effective = chosenDecision(options, decision, picks);
+  // ACP can offer only a one-use option while DAEX remembers the session
+  // grant. Choosing that option explicitly still means once.
+  if (request.source === "acp" && decision === "accept_for_session" && effective === "accept"
+    && readAcpSessionGrantScope(request.providerMetadata) && !options.some((option) => picks.includes(option.id))) {
+    return decision;
+  }
+  return effective;
+}
 
 /** `2`, `manual`, `Manual`: the option's value, or null. */
 function matchPendingInputOption(raw: string, options: readonly PendingInputOption[]): string | null {

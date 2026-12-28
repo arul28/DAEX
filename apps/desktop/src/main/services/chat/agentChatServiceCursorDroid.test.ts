@@ -900,9 +900,10 @@ describe("createAgentChatService", () => {
     }
   });
 
-  // A decline with an allow option beside it (`--deny --answers-json`) still cancels.
   it.each([
     ["an accept", { decision: "accept" }, "proceed_once"],
+    ["an accept with a typed refusal", { decision: "accept", responseText: "cancel" }, "cancel"],
+    ["an allow pick with a typed refusal", { decision: "accept", answers: { decision: "proceed_once" }, responseText: "cancel" }, "cancel"],
     ["a retry with an explicit remembered pick", { decision: "accept", answers: { decision: "proceed_always" } }, "proceed_always"],
     ["a decline with an allow pick", { decision: "decline", answers: { decision: ["proceed_once"] } }, "cancel"],
   ] as const)("lists and resolves a live Droid SDK permission card on %s", async (_label, reply, selectedOption) => {
@@ -942,6 +943,8 @@ describe("createAgentChatService", () => {
         event.type === "pending_input_resolved" && event.itemId === itemId ? [event.resolution] : []);
       if (remembered) {
         await expect(service.respondToInput({ sessionId: session.id, itemId, decision: "accept" }))
+          .rejects.toMatchObject({ adeExpected: "user" });
+        await expect(service.respondToInput({ sessionId: session.id, itemId, decision: "accept", responseText: "proceed_always" }))
           .rejects.toMatchObject({ adeExpected: "user" });
         expect(receipts()).toEqual([]);
       }

@@ -82368,13 +82368,13 @@ export function createAgentChatService(args: {
   const mapChatDecisionToDroidPermission = (
     decision: AgentChatApprovalDecision | undefined,
     request: DroidSdkPermissionRequest,
-    answers?: Record<string, string | string[]>,
+    answer: { answers?: Record<string, string | string[]>; responseText?: string | null },
   ): DroidSdkPermissionDecision => {
     // The shared chooser: a decline is a cancel whatever option was sent
     // beside it, and an allow Droid did not offer is never sent (that answer
     // cancels instead).
     const options = droidProviderOptions(request.options.map((option) => option.value));
-    const chosen = chooseProviderOption(options, decision, checkedApprovalPicks(options, decision, { answers }));
+    const chosen = chooseProviderOption(options, decision, checkedApprovalPicks(options, decision, answer));
     return { selectedOption: chosen?.id ?? "cancel" };
   };
 
@@ -105586,7 +105586,8 @@ export function createAgentChatService(args: {
         return;
       }
       if (pending.replying) throw new Error("This answer is already being sent.");
-      const reply = chooseProviderOption(OPENCODE_APPROVAL_OPTIONS, resolvedDecision, pickedOptionCandidates({ answers }))?.id ?? "reject";
+      const picks = pickedOptionCandidates({ answers, responseText }, OPENCODE_APPROVAL_OPTIONS);
+      const reply = chooseProviderOption(OPENCODE_APPROVAL_OPTIONS, resolvedDecision, picks)?.id ?? "reject";
       if (!byPerson && reply !== "reject" && asRecord(pending.request.providerMetadata?.metadata)?.required === true) {
         throw new AdeExpectedError("OpenCode requires a person to approve this request.", "user");
       }
@@ -105680,7 +105681,7 @@ export function createAgentChatService(args: {
         await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
         return;
       }
-      const droidAnswer = mapChatDecisionToDroidPermission(resolvedDecision, pending.request, answers);
+      const droidAnswer = mapChatDecisionToDroidPermission(resolvedDecision, pending.request, { answers, responseText });
       managed.runtime.permissionWaiters.delete(itemId);
       pending.resolve(droidAnswer);
       // The receipt says what Droid was sent: an Allow that fit no offered
