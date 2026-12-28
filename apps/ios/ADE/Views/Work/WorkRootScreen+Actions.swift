@@ -1774,41 +1774,29 @@ extension WorkRootListScreen {
     wakeCloudLaneComputer(fleetKey: fleetKey, sync: syncService)
   }
 
-  /// Deletes a lane on its own DAEX Cloud computer, awake or asleep; its sheet asks first.
-  func deleteCloudLane(_ lane: LaneSummary) {
-    guard let target = cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService, onDeleted: {
-      await reload(refreshRemote: true)
-    }) else { return }
-    CloudLaneActions.shared.delete(target, fromMenu: true)
-  }
-
-  /// Presents the Lanes tab's own manage sheet rather than a Work-local copy, so
-  /// rename / archive / delete cannot drift between the two surfaces. The
-  /// snapshot it needs carries runtime state the Work projection does not hold,
-  /// so it is fetched on demand; the sheet only appears once it resolves.
+  /// Opens the one Manage lane sheet. A lane that nothing runs for now opens
+  /// from the account, with no wake. Any other lane's facts are read first from
+  /// its own computer: the Work list doesn't hold them.
   func manageLane(_ lane: LaneSummary) {
-    // A lane whose ADE Cloud computer is asleep: its computer's page, from
-    // the account, with no wake.
-    if laneRestsOnCloud(lane.id, sync: syncService) {
-      if let instanceId = cloudLaneComputer(lane.id, sync: syncService)?.id {
-        CloudLaneActions.shared.manageComputer(instanceId: instanceId, fromMenu: true)
-      } else {
-        actionErrorMessage = "\(Brand.name) can't find this lane's computer on your account right now. Try again in a moment."
-      }
+    if syncService.accountArchives(lane.id) {
+      var request = LaneManageRequest(savedLane: lane, sync: syncService, onDeleted: { await reload(refreshRemote: true) })
+      request.onComplete = { await reload(refreshRemote: true) }
+      CloudLaneActions.shared.manageLane(request, fromMenu: true)
       return
     }
     Task { @MainActor in
-      // Context-menu actions fire before iOS finishes dismissing the menu.
-      // Presenting a sheet into that dismissal drops it silently.
-      try? await Task.sleep(for: .milliseconds(450))
       do {
-        let resolved = try await syncService.manageLaneSnapshots(of: lane.id)
-        guard let resolved else {
+        guard let resolved = try await syncService.manageLaneSnapshots(of: lane.id) else {
           actionErrorMessage = "That lane is no longer on this machine."
           return
         }
-        manageLaneSnapshots = resolved.snapshots
-        manageLaneTarget = resolved.target
+        CloudLaneActions.shared.manageLane(LaneManageRequest(
+          snapshot: resolved.target,
+          siblings: resolved.snapshots,
+          onDeleted: { await reload(refreshRemote: true) },
+          onRenamed: { await reload(refreshRemote: true) },
+          onComplete: { await reload(refreshRemote: true) }
+        ), fromMenu: true)
       } catch {
         ADEHaptics.error()
         actionErrorMessage = error.localizedDescription
@@ -2394,6 +2382,13 @@ func workPrepareAndBuildRootSessionPresentation(
       } else if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary?.nextWakeAt) {
         session.nextWakeAt = value
       }
+      if let value = nonEmptyTrimmed(rosterChat.nextWakePurpose) {
+        session.nextWakePurpose = value
+      } else if rosterChat.status == .ended || session.nextWakeAt == nil {
+        session.nextWakePurpose = nil
+      } else if session.nextWakePurpose == nil, let value = nonEmptyTrimmed(liveSummary?.nextWakePurpose) {
+        session.nextWakePurpose = value
+      }
       if let value = nonEmptyTrimmed(rosterChat.awaitingOwnWorkAt) {
         session.awaitingOwnWorkAt = value
       } else if rosterChat.status != .idle {
@@ -2436,6 +2431,7 @@ func workPrepareAndBuildRootSessionPresentation(
           reconciledSummary.launchedBySessionId = launchedBy
         }
         reconciledSummary.nextWakeAt = session.nextWakeAt
+        reconciledSummary.nextWakePurpose = session.nextWakePurpose
         reconciledSummary.awaitingOwnWorkAt = session.awaitingOwnWorkAt
         reconciledSummary.currentTurnStartedAt = session.currentTurnStartedAt
         reconciledSummary.turnOpenWorkCount = session.turnOpenWorkCount
@@ -2452,6 +2448,9 @@ func workPrepareAndBuildRootSessionPresentation(
     } else if let liveSummary {
       if session.nextWakeAt == nil, let value = nonEmptyTrimmed(liveSummary.nextWakeAt) {
         session.nextWakeAt = value
+      }
+      if session.nextWakePurpose == nil, let value = nonEmptyTrimmed(liveSummary.nextWakePurpose) {
+        session.nextWakePurpose = value
       }
       if session.awaitingOwnWorkAt == nil, let value = nonEmptyTrimmed(liveSummary.awaitingOwnWorkAt) {
         session.awaitingOwnWorkAt = value

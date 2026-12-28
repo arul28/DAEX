@@ -6565,6 +6565,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// delete leaves that lane out, and one that started after it decides.
   var cloudDeletedLaneTicks: [String: UInt64] = [:]
   var cloudLaneDeleteTick: UInt64 = 0
+  /// Cloud lanes this phone archived or restored on the account, by lane id,
+  /// each on that same clock, until a read that started after it answers.
+  var cloudLaneArchiveEdits: [String: CloudLaneArchiveEdit] = [:]
   /// Names, pins, snoozes and settles this phone put on saved chats, each with
   /// its tick on that same clock: a read that started before one keeps it.
   var cloudSavedChatChanges: [(tick: UInt64, change: CloudSavedChatChange)] = []
@@ -16825,11 +16828,25 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   func fetchLanes(includeArchived: Bool = false) async throws -> [LaneSummary] {
-    await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
+    guard accountDecidesFocusedArchive else {
+      return await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
+    }
+    return await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }
+      .map(withAccountArchive)
+      .filter { includeArchived || $0.archivedAt == nil }
   }
 
   func fetchLaneListSnapshots(includeArchived: Bool = true) async throws -> [LaneListSnapshot] {
-    await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
+    guard accountDecidesFocusedArchive else {
+      return await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
+    }
+    return await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: true) }
+      .map { snapshot in
+        var next = snapshot
+        next.lane = withAccountArchive(snapshot.lane)
+        return next
+      }
+      .filter { includeArchived || $0.lane.archivedAt == nil }
   }
 
   func refreshLaneDetail(laneId rawLaneId: String) async throws -> LaneDetailPayload {
@@ -17065,6 +17082,39 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// All lane ids in the focused computer's open project (archived included).
   func localLaneIds() -> [String] {
     database.fetchLaneIds()
+  }
+
+  /// Visible live chats in a lane (mirrors desktop `laneVisibleChats`), reading the focused
+  /// machine's local DB or remote fleet roster for the lane's computer.
+  func laneDeleteVisibleChats(for laneId: String, at place: SyncPlace?) -> [TerminalSessionSummary] {
+    let rawLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    let isOpen = place.map { $0.isSame(as: openProjectPlace) } ?? (workParseRemoteLaneId(laneId) == nil)
+    let source: [TerminalSessionSummary]
+    if isOpen {
+      source = localSessions().filter { $0.laneId == rawLaneId }
+    } else if let machineKey = place?.machineKey ?? workParseRemoteLaneId(laneId)?.machineKey {
+      let projects = machineKey == focusedMachineKey
+        ? rosterProjectsIncludingOlderChats
+        : ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
+          .first { $0.machineKey == machineKey }?.projects ?? []
+      let targetProjectId = place?.projectId ?? workParseRemoteLaneId(laneId)?.checkoutProjectId
+      source = projects
+        .filter { targetProjectId == nil || $0.projectId == targetProjectId }
+        .flatMap(\.chats)
+        .filter { $0.laneId == rawLaneId }
+        .map { $0.asTerminalSessionSummary(laneName: rawLaneId) }
+    } else {
+      source = []
+    }
+    let sideChats = Set(source.compactMap { nonEmptyTrimmed($0.sideChatSessionId) })
+    var seen = Set<String>()
+    return source.filter { session in
+      guard session.archivedAt == nil else { return false }
+      let owner = nonEmptyTrimmed(session.chatSessionId)
+      return (owner == nil || owner == session.id)
+        && !sideChats.contains(session.id)
+        && seen.insert(session.id).inserted
+    }
   }
 
   /// The open project's lanes on this phone, archived ones included.
@@ -22022,6 +22072,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
     force: Bool = false,
+    /// When true, allow deleting even when a different branch is currently checked out.
+    allowBranchMismatch: Bool = false,
+    /// Additional local branches touched by this lane to delete alongside its primary branch.
+    extraLocalBranches: [String] = [],
+    /// Additional remote branches on `remoteName` to delete alongside its primary branch.
+    extraRemoteBranches: [String] = [],
     /// The branch and the remote commit that the person saw. An older computer ignores them.
     expectedBranch: String? = nil,
     expectedRemoteCommit: String? = nil,
@@ -22051,7 +22107,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       "remoteName": remoteName,
       "force": force,
     ]
-    if let expectedBranch { args["expectedBranch"] = expectedBranch }
+    if allowBranchMismatch { args["allowBranchMismatch"] = true }
+    if !extraLocalBranches.isEmpty { args["extraLocalBranches"] = extraLocalBranches }
+    if !extraRemoteBranches.isEmpty { args["extraRemoteBranches"] = extraRemoteBranches }
+    if let expectedBranch {
+      args["expectedBranch"] = expectedBranch
+      args["expectedBranchRef"] = expectedBranch
+    }
     if let expectedRemoteCommit { args["expectedRemoteCommit"] = expectedRemoteCommit }
     let response = try await sendCommand(
       action: "lanes.delete",
@@ -22262,7 +22324,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     deleteBranch: Bool = true,
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
-    force: Bool = false
+    force: Bool = false,
+    allowBranchMismatch: Bool = false,
+    extraLocalBranches: [String] = [],
+    extraRemoteBranches: [String] = [],
+    expectedBranch: String? = nil,
+    expectedRemoteCommit: String? = nil
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
     // A namespaced lane names its own machine and copy, and needs no open project.
@@ -22286,7 +22353,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           deleteBranch: deleteBranch,
           deleteRemoteBranch: deleteRemoteBranch,
           remoteName: remoteName,
-          force: force
+          force: force,
+          allowBranchMismatch: allowBranchMismatch,
+          extraLocalBranches: extraLocalBranches,
+          extraRemoteBranches: extraRemoteBranches,
+          expectedBranch: expectedBranch,
+          expectedRemoteCommit: expectedRemoteCommit
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
@@ -38196,6 +38268,7 @@ extension SyncService {
         wokeAt: session.wokeAt,
         wokeReason: session.wokeReason,
         nextWakeAt: session.nextWakeAt ?? (status == .ended ? nil : summary?.nextWakeAt),
+        nextWakePurpose: session.nextWakePurpose ?? (status == .ended ? nil : summary?.nextWakePurpose),
         currentTurnStartedAt: session.currentTurnStartedAt ?? (liveTurn ? summary?.currentTurnStartedAt : nil),
         startedAt: session.startedAt.isEmpty ? summary?.startedAt : session.startedAt,
         launchedBySessionId: session.launchedBySessionId ?? summary?.launchedBySessionId,

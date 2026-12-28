@@ -632,6 +632,23 @@ describe("createSyncRemoteCommandService", () => {
         { teardownEnv: expect.any(Function) },
       );
       expect(laneService.delete.mock.calls[2]![0]).not.toHaveProperty("checkedLeadLaneId");
+
+      // Multi-branch & branch-mismatch delete args forward cleanly across mobile/web sync RPC.
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        laneId: "lane-1",
+        allowBranchMismatch: true,
+        extraLocalBranches: ["feat/hotfix", "  ", 42],
+        extraRemoteBranches: ["feat/hotfix"],
+      }));
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          laneId: "lane-1",
+          allowBranchMismatch: true,
+          extraLocalBranches: ["feat/hotfix"],
+          extraRemoteBranches: ["feat/hotfix"],
+        }),
+        { teardownEnv: expect.any(Function) },
+      );
     });
   });
 

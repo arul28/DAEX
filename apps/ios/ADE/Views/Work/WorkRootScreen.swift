@@ -1198,11 +1198,6 @@ struct WorkRootListScreen: View, Equatable {
   /// resets for grouping or collapsed sections.
   @WorkBoxedState var workViewStateBeforeDeeplink: WorkProjectViewState?
   @State var filterPanelOpen = false
-  /// Lane the row menu's "Manage lane" is opening, plus the sibling snapshots
-  /// the Lanes tab's manage sheet needs to resolve parents and colour reuse.
-  /// Both are transient: fetched when the item is tapped, cleared on dismiss.
-  @WorkBoxedState var manageLaneTarget: LaneListSnapshot?
-  @State var manageLaneSnapshots: [LaneListSnapshot] = []
   /// The Workstream Group editor sheet (create from a row, or edit a group).
   @WorkBoxedState var workGroupEditorTarget: WorkStreamGroupEditorTarget?
   /// A group waiting on the dissolve confirmation, with its chats.
@@ -3723,23 +3718,6 @@ struct WorkRootListScreen: View, Equatable {
       .sheet(item: $bulkExportShare, onDismiss: { SyncService.removeSessionExports() }) { share in
         WorkActivityViewController(items: share.items)
       }
-      .sheet(item: $manageLaneTarget) { snapshot in
-        LaneManageSheet(
-          snapshot: snapshot,
-          allLaneSnapshots: manageLaneSnapshots,
-          onDeleted: {
-            manageLaneTarget = nil
-            await reload(refreshRemote: true)
-          },
-          onRenamed: {
-            await reload(refreshRemote: true)
-          },
-          onComplete: {
-            manageLaneTarget = nil
-            await reload(refreshRemote: true)
-          }
-        )
-      }
       .alert("Delete \(bulkDeleteTargets.count) chat\(bulkDeleteTargets.count == 1 ? "" : "s")?",
              isPresented: $bulkDeleteConfirmPresented) {
         Button("Cancel", role: .cancel) {}
@@ -4162,7 +4140,6 @@ struct WorkRootListScreen: View, Equatable {
       },
       restsOnCloud: { [syncService] lane in laneRestsOnCloud(lane.id, sync: syncService) },
       hasCloudComputer: { [syncService] lane in cloudLaneComputer(lane.id, sync: syncService) != nil },
-      canDelete: { [syncService] lane in cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService) != nil },
       canRenameBranch: { [syncService] lane in syncService.canRenameBranch(of: lane) },
       shareTarget: { [syncService] lane in syncService.laneShareMenuTarget(for: lane) },
       onOpenInLanes: { openInLanes($0.id) },
@@ -4175,8 +4152,7 @@ struct WorkRootListScreen: View, Equatable {
       onAskEmoji: { menuQuestion = .emoji($0) },
       onRenameBranch: { lane in Task { menuQuestion = await LaneBranchRenaming.ask(lane, sync: syncService) } },
       onManage: manageLane,
-      onWakeComputer: wakeLaneComputer,
-      onDelete: deleteCloudLane
+      onWakeComputer: wakeLaneComputer
     )
   }
 
