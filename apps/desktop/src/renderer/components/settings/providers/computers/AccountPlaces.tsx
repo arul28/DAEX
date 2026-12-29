@@ -2,7 +2,7 @@
  * The computers an account is on, as small chips. A chip shows the provider on
  * that computer (the page's picker); the caret says how the account got to
  * each one. A provider's accounts list draws it inside a usage card (no title)
- * and as a slim row (a title, and the actions its caller gives it).
+ * and as a slim row with a title and optional controls.
  */
 import { useId, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -99,7 +99,7 @@ export function AccountPlaces({
   places,
   note = null,
   badge = null,
-  actions = null,
+  children,
   lines = null,
   choose = null,
 }: {
@@ -118,7 +118,7 @@ export function AccountPlaces({
   note?: string | null;
   badge?: ReactNode;
   /** Beside the row: its menu or button. */
-  actions?: ReactNode;
+  children?: ReactNode;
   /** More about the account, shown when it is open. */
   lines?: ReactNode;
 }) {
@@ -164,7 +164,7 @@ export function AccountPlaces({
             <CaretDown size={11} weight="bold" className="ade-onpc-caret" aria-hidden />
           </button>
         ) : null}
-        {actions}
+        {children}
       </div>
       {open && hasDetails ? (
         <div id={detailsId} className="ade-onpc-details">
@@ -264,17 +264,13 @@ function ComputerGaps({ provider, gaps }: { provider: ProviderLoginProvider; gap
   );
 }
 
-/** What a caller adds to one account's row: a button beside it, and the words that explain it. */
-export type AccountRowExtra = { actions: ReactNode; subtitle: string };
-
 /** The rows of a provider's accounts list: the caller's own (`children`), accounts with no card, and the computers with none. */
-export function AccountRows({ provider, accounts, where, choose = null, extra = null, children = null }: {
+export function AccountRows({ provider, accounts, where, choose = null, children = null }: {
   provider: ProviderLoginProvider;
   /** Set when an account's computers can be picked here. */
   choose?: Omit<ChooseComputers, "account"> | ((account: ProviderAccount) => ChooseComputers | null) | null;
   accounts: readonly ProviderAccount[];
   where: ProviderAccounts | null;
-  extra?: ((account: ProviderAccount) => AccountRowExtra | null) | null;
   children?: ReactNode;
 }) {
   if (!children && !accounts.length && !where?.gaps.length) return null;
@@ -288,9 +284,7 @@ export function AccountRows({ provider, accounts, where, choose = null, extra = 
       {children}
       {accounts.map((account) => {
         const only = account.places[0]?.computer;
-        const added = extra?.(account) ?? null;
-        const subtitle = added?.subtitle
-          ?? (isLocalOnlyAccount(account) ? (account.places[0]?.note ?? `Only ${only ? computerWords(only) : "that computer"} can use it, and ${BRAND.NAME} can't see which account it is.`) : null);
+        const subtitle = isLocalOnlyAccount(account) ? (account.places[0]?.note ?? `Only ${only ? computerWords(only) : "that computer"} can use it, and ${BRAND.NAME} can't see which account it is.`) : null;
         return (
           <AccountPlaces
             key={account.id}
@@ -298,7 +292,6 @@ export function AccountRows({ provider, accounts, where, choose = null, extra = 
             account={account.title}
             title={account.group ? (account.named ? `${account.title} · ${account.group}` : account.group) : account.title}
             subtitle={subtitle}
-            actions={added?.actions ?? null}
             places={account.places}
             note={account.places.length ? null : SAVED_ONLY}
             choose={chooseAccount(account)}

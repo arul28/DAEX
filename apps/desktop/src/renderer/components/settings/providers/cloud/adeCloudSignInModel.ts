@@ -20,7 +20,6 @@ import {
   accountIdentityOf,
   isClaudePassKey,
   type ProviderLoginApplied,
-  type ProviderLoginKeyringStore,
   type ProviderLoginProvider,
   type ProviderLoginProviderStatus,
   type ProviderLoginSignIn,
@@ -36,38 +35,6 @@ import { loginUsability } from "../../../../../shared/savedLoginUsability";
 export const ADE_CLOUD_REACH_LINE = "Sign-ins from your computers reach each cloud computer in about a minute.";
 export const ADE_CLOUD_OFF_BANNER = `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
 export const COPILOT_REPO_LINE = "This login also gives access to your GitHub repos.";
-
-type KeyringStore = ProviderLoginKeyringStore | null | undefined;
-
-/**
- * Everything said about one OS password store, in one place. `unknown`: an
- * older DAEX that does not send the store.
- *  - `name`: the store's own name ("Keychain").
- *  - `where`: on the computer that owns it ("this Mac's Keychain").
- *  - `label`, `waiting`: the copy button, and the button while the read waits.
- *  - `asks`: what the OS may ask before the read; "" when it never asks.
- *  - `askLine`: that warning as one sentence for a confirm that asks something else.
- *  - `confirm`: the "Are you at this Mac?" confirm (`confirmKeyringPrompt`).
- */
-const KEYRING_WORDS: Record<ProviderLoginKeyringStore | "unknown", {
-  name: string; where: string; label: string; waiting: string; asks: string; askLine: string;
-  /** The "Are you at this Mac?" confirm before a read; null where reading never asks. */
-  confirm: { title: string; line: string; label: string } | null;
-}> = {
-  keychain: { name: "Keychain", where: "this Mac's Keychain", label: "Copy from Keychain", waiting: "Waiting for macOS…", asks: "macOS asks you to allow it first.", askLine: "On this Mac, macOS may ask you to allow it first: only continue if you're at this Mac.",
-    confirm: { title: "Are you at this Mac?", line: "macOS may show a window on this Mac asking you to allow it.", label: "I'm at this Mac" } },
-  credential_manager: { name: "Credential Manager", where: "this computer's Credential Manager", label: "Copy from Credential Manager", waiting: "Reading Credential Manager…", asks: "", askLine: "", confirm: null },
-  keyring: { name: "keyring", where: "this computer's keyring", label: "Copy from keyring", waiting: "Waiting for the keyring…", asks: "Your keyring may ask you to unlock it.", askLine: "Your keyring may ask you to unlock it first: only continue if you're at this computer.",
-    confirm: { title: "Are you at this computer?", line: "Your keyring may ask you to unlock it on this computer.", label: "I'm at this computer" } },
-  unknown: { name: "password store", where: "this computer's OS keyring", label: "Copy sign-in", waiting: "Reading…", asks: "", askLine: "", confirm: null },
-};
-
-/** The words for one store (`KEYRING_WORDS`), and the copy button's accessible name. */
-export function keyringWords(store: KeyringStore) {
-  // A remote computer's status can name a store this DAEX doesn't know (or "constructor"): own keys only.
-  const words = store && Object.hasOwn(KEYRING_WORDS, store) ? KEYRING_WORDS[store] : KEYRING_WORDS.unknown;
-  return { ...words, aria: `${words.label}: ${BRAND.NAME} copies the Antigravity sign-in from ${words.where} into your ${BRAND.NAME} account` };
-}
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
@@ -175,8 +142,6 @@ export type AdeCloudTileInput = {
   cloud: AdeCloudCloudPart;
   /** The saved ADE Cloud keys (`cloud.cloudSignInStatus`); null before the read. */
   saved: CloudSignInStatus["saved"] | null;
-  /** The account read reached the computer in front of the person, so its OS keyring state is this computer's. */
-  keyringIsThisComputer: boolean;
   now: number;
 };
 

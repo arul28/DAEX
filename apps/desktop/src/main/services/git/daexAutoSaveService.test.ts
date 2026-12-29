@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
 import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
@@ -9,7 +10,7 @@ import { createSentryEventHooks } from "../../../shared/sentry/eventFilter";
 import { createDaexAutoSaveService, reportTerminalAutoSave } from "./daexAutoSaveService";
 import * as transport from "./gitTransportAuth";
 import { runGit } from "./git";
-import { containsSecretContent, forEachGitObject } from "./gitHistorySafety";
+import { containsSecretContent, containsSecretContentAsync, forEachGitObject } from "./gitHistorySafety";
 
 let root: string;
 let cwd: string;
@@ -155,6 +156,37 @@ it("lets other work run between full Git objects without skipping the next safet
     if (content !== "too_large" && containsSecretContent(content.toString("utf8"))) throw refused;
   })).rejects.toBe(refused);
   expect(order).toEqual([first, "other work", second]);
+});
+
+it("scans large blobs off the main loop and keeps secrets with NUL bytes", async () => {
+  const large = "a".repeat(1024 * 1024 + 17);
+  const clean = writeBlob("large-clean.txt", large);
+  const secret = writeBlob("large-secret.txt", `${large}\n${token}`);
+  const utf16 = writeBlob("large-utf16.txt", Buffer.from(`${large}\n${token}`, "utf16le"));
+  const workerPosts = vi.spyOn(Worker.prototype, "postMessage");
+  const workerTerminations = vi.spyOn(Worker.prototype, "terminate");
+  const found: Array<[string, boolean]> = [];
+  await forEachGitObject(cwd, [clean, secret, utf16], async (oid, content) => {
+    expect(content).not.toBe("too_large");
+    if (content !== "too_large") found.push([oid, await containsSecretContentAsync(content)]);
+  });
+  expect(found).toEqual([[clean, false], [secret, true], [utf16, true]]);
+  const npmrc = Buffer.from(`${"a".repeat(1024 * 1024 + 17)}\n_auth=secret`);
+  await expect(containsSecretContentAsync(npmrc, true)).resolves.toBe(true);
+  await expect(containsSecretContentAsync(npmrc)).resolves.toBe(false);
+  const blobPosts = workerPosts.mock.calls.filter(([message]) => typeof message === "object" && message !== null && "bytes" in message);
+  expect(blobPosts).toHaveLength(5);
+  expect(workerTerminations).not.toHaveBeenCalled();
+});
+
+it("falls back to the sync scan when the worker cannot take a large blob", async () => {
+  const large = Buffer.from(`${"a".repeat(1024 * 1024 + 17)}\n${token}`);
+  const clean = Buffer.from("a".repeat(1024 * 1024 + 17));
+  vi.spyOn(Worker.prototype, "postMessage").mockImplementation(() => {
+    throw new Error("worker unavailable");
+  });
+  await expect(containsSecretContentAsync(large)).resolves.toBe(true);
+  await expect(containsSecretContentAsync(clean)).resolves.toBe(false);
 });
 
 it("preserves skipped content secrets and the saved tree when an autosave scan yields", async () => {

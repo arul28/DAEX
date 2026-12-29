@@ -29,7 +29,6 @@ vi.mock("../chat/acpHost/acpConnection", () => ({
   initializeAcpConnection: async () => ({ agentCapabilities: {} }),
 }));
 vi.mock("../chat/acpHost/acpProbeSession", () => ({ openAcpProbeSession: fake.probe }));
-vi.mock("../providerLogins/providerLoginSync", () => ({ providerLoginSync: () => ({ onLocalSignIn: vi.fn() }) }));
 vi.mock("./providerLoginChanged", () => ({ noteProviderLoginChanged: fake.changed }));
 
 const link = "https://accounts.google.com/o/oauth2/v2/auth?state=test&response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback";

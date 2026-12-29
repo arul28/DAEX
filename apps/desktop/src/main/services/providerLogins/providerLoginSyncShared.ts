@@ -1,9 +1,8 @@
 /**
  * The sign-in sync's shared parts: its limits, words and types, and the one
  * state object every job of the sync reads (`createSyncShared`). Each job
- * (capture, apply, the gate, the takeover, the person's writes, the
- * OS keyring and GitHub CLI reads, the ticks) is its own file and takes this
- * object; `providerLoginSync.ts` builds them and returns the service.
+ * (capture, apply, the gate, the takeover, the person's writes, status
+ * and the ticks) takes this object. `providerLoginSync.ts` builds the service.
  *
  * Never logs a value, a hash or a file's content: events carry the provider,
  * the slot, sizes and reason codes.
@@ -17,7 +16,6 @@ import {
   accountIdentityOf,
   type ProviderLoginApplyState,
   type ProviderLoginCaptureOffReason,
-  type ProviderLoginGhCliStatus,
   type ProviderLoginLocalState,
   type ProviderLoginOffHere,
   type ProviderLoginProvider,
@@ -641,7 +639,6 @@ export type SyncJobs = {
   armTakeover(provider: ProviderLoginProvider, place: string, key: string): void;
   claimAt(key: string): number | null;
   ownerLabelOf(key: string): string;
-  ghCliStatus(): Promise<ProviderLoginGhCliStatus | null>;
   // which computers have an account (providerLoginWhere.ts)
   matchCloudSwitch(key: string, where: WhereScope): void;
   whereForPush(provider: ProviderLoginProvider, memo: LoginMemo, vault: ProviderLoginVault, rows: Map<string, VaultRow>, state: ProviderLoginStateFile, machine: ProviderLoginMachine): WhereScope | null | undefined;

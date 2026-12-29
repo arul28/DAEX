@@ -1,6 +1,6 @@
 /**
  * The `provider_logins` actions: `status` (a read for anyone), `captureNow`
- * (the person's "look now"), the retired `allowKeychain` action, and the person's writes `use`, `setCloud`,
+ * (the person's "look now"), and the person's writes `use`, `setCloud`,
  * `setCloudAll`, `setOnComputer`, `chooseComputers`, `signOutEverywhere` and `remove` (user-only: the desktop app, never the CLI, an
  * agent or an outside app; `actionPolicy.ts`). Each one runs on the brain the
  * call reaches; the writes are account-wide, so any brain of the person's
@@ -77,16 +77,6 @@ export function buildProviderLoginsDomainService(): Record<ProviderLoginAction, 
       const provider = readProvider(args);
       const sync = providerLoginSync();
       return sync ? await sync.captureNow(provider) : notThisRuntime(provider);
-    },
-    /** Kept so older clients receive the retirement message. */
-    async allowKeychain(args?: unknown): Promise<ProviderLoginStatus> {
-      const provider = readProvider(args);
-      if (provider !== "antigravity") throw new Error("provider_logins.allowKeychain needs provider \"antigravity\".");
-      const raw = isRecord(args) ? args.slot : undefined;
-      if (raw !== undefined && raw !== null && raw !== "personal" && raw !== "business") {
-        throw new Error("provider_logins.allowKeychain takes slot \"personal\" or \"business\".");
-      }
-      return await requireSync().allowKeychain({ provider, slot: raw ?? null });
     },
     /** `{provider, key}`: a vault key, "key" for the saved key, or null for the newest. Pi takes `slot` with null. */
     async use(args?: unknown): Promise<ProviderLoginStatus> {

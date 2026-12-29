@@ -1092,31 +1092,10 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
 2. **The Accounts box**, the one place logins are managed. Each account once,
    with the computers it is on; its dropdown checklist puts it on a computer (for a
    one-login provider, that switches the computer to it) or signs it out there
-   ("Signs in when it's back online" for an offline one). Antigravity's login
-   kept in the OS Keychain, Credential Manager or keyring (which DAEX never
-   reads on its own) is named by agy itself: the status read runs DAEX's pinned
-   `agy login --status` ("Signed in as person@gmail.com (Google OAuth).", about
-   0.2 s, cached per keyring item and sign-in, at most 10 min; no prompt; a
-   Linux keyring's lock is checked again just before agy starts), so
-   the row is the account. A status read waits for agy at most 3 s, and not at
-   all after agy gave no answer for that login; a later answer makes this
-   computer's open pages read again, and an answer about a login a sign-in or
-   sign-out here replaced is dropped (`antigravityStatusEmail.ts`). Such a
-   computer shares the account's row, so unchecking it, or "Sign out
-   everywhere", also signs out its own login there; only that computer does it,
-   never relayed through another. A computer that is off can't be read, so
-   one there stays: the dialog and the result name the computers that are off. On This computer, with no copy in the DAEX account,
-   the row has **Use on other computers**: the one click that reads the item
-   (the row says "macOS asks you to allow it first") and saves it to the
-   account. When agy can't name it (no pinned agy yet, an older DAEX there) the
-   row reads "Signed in, account unknown" and the button is **Show account**.
-   The button is only ever on This computer's row, so a prompt is on the screen
-   in front of the person, and every read that can prompt (this button, "Copy
-   again", DAEX Cloud's Copy, unchecking This computer on a Keychain copy)
-   first asks **Are you at this Mac?** (`keychainPrompt.ts`; a Linux keyring:
-   "this computer"; Credential Manager never prompts, so no dialog). Seeing the
-   account never needs it. "Sign out everywhere", the "last computer with this
-   account" confirm and the browser login import say it in their own dialog.
+   ("Signs in when it's back online" for an offline one).
+   Claude Code, Codex and Antigravity sign in separately on each computer.
+   Choose the target above Accounts. Antigravity's Google login stays there,
+   including on DAEX Cloud. Sign out on that computer to remove it.
    Under the rows, a shaded group lists the computers with no account, one row
    per reason ("Not signed in", "Offline") with the computers as chips.
    **Add account** asks which computer the sign-in
@@ -1128,10 +1107,11 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
      (`switchAccount` when it is signed in with another account).
    - OpenCode and Pi (one sign-in per model provider): that computer's Details,
      where their list is.
-   - The rest (Antigravity, Cursor, Qwen): a drawer under the box's header runs
-     the provider's own sign-in on that computer (`part="signin"`), at its form
-     even when signed in (`FreshSignInContext`). Gemini Enterprise is disabled
-     on another computer: Antigravity opens its browser there.
+   - Antigravity uses `agy login` with a local browser callback on Desktop.
+     Another computer, hosted Web, iOS and DAEX Cloud use a Google link and a
+     code pasted into the sign-in sheet. Gemini Enterprise needs a local browser.
+   - Cursor and Qwen open the provider's form under the box's header
+     (`part="signin"`), even when signed in (`FreshSignInContext`).
    With one computer, the button signs in here, and the header has **Sign out**.
 3. **Details on [computer]**: version, models, troubleshooting, the
    provider's settings, compaction, API keys and the starting context, about
@@ -1174,13 +1154,16 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   account sheet (on remote computers, DAEX Cloud, and hosted web, through the
   private sign-in terminal running `claude auth login` or
   `codex login --device-auth`; on DAEX Cloud, subscription SDK chats are refused
-  for both while Codex can also use a saved `OPENAI_API_KEY`), Cursor and
-  Antigravity through their browser sign-ins, Grok,
+  for both while Codex can also use a saved `OPENAI_API_KEY`), Cursor through its
+  browser sign-in, [Antigravity](../chat/antigravity-provider.md#sign-in)
+  through a local browser callback or a pasted code as above, Grok,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
   `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt), OpenCode
   subscriptions in `OAuthConnectModal.tsx` (settles on
   `onOpencodeOAuthStatus`, no polling; for another machine this computer
   [takes the browser's way back](../remote-runtime/README.md#provider-sign-ins-on-another-machine)).
+  For Antigravity on DAEX Cloud, you can also save a Gemini API key
+  (`GEMINI_API_KEY`) under API keys. A Google login on the target takes priority.
   On DAEX Cloud, Qwen Code signs in with
   a DashScope key (`shared/cloudSignIns.ts`). A Qwen subscription (Qwen
   Account with Subscription, Plus or Pro) signs in only in Qwen's own `/auth`

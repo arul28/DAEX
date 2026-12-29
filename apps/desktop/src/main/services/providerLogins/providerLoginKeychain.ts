@@ -1,6 +1,3 @@
-/** Retained for the allowKeychain action until older clients stop calling it. */
-export type AntigravityKeychainSlot = "personal" | "business";
-
 /**
  * What the agent stored, as the login file holds it. `-w` prints the secret
  * as text, or as hex when it has bytes that are not printable. A Go keyring

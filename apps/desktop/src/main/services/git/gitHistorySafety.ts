@@ -1,4 +1,5 @@
-import { containsSecretToken } from "../../../shared/secretTokenShapes";
+import { Worker } from "node:worker_threads";
+import { SECRET_TOKEN_PATTERNS, containsSecretToken } from "../../../shared/secretTokenShapes";
 import { codedError } from "../../../shared/codedError";
 import { runGit } from "./git";
 
@@ -31,6 +32,8 @@ export function isSecretFileName(relPath: string): boolean {
 
 /** A private key's header with key data after it, for a file with no footer. The header alone is common in source code. */
 const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----\s+[A-Za-z0-9+/=:,\s-]{40}/;
+/** An npm password or token in the file itself, not a reference to a variable. */
+const NPMRC_CREDENTIAL_PATTERN = /(?:_authToken|_auth|_password)\s*=\s*(?!\$\{|\s)\S/;
 
 /**
  * Whether a file's text holds a secret. PowerShell writes UTF-16, where a NUL
@@ -43,6 +46,150 @@ export function containsSecretContent(text: string): boolean {
   return matches(text) || (text.includes("\0") && matches(text.replaceAll("\0", "")));
 }
 
+/** Large blobs are decoded and matched on a worker so one file cannot freeze the main loop. */
+const SECRET_SCAN_OFF_THREAD_BYTES = 1024 * 1024;
+const SECRET_SCAN_IDLE_MS = 30_000;
+
+const SECRET_SCAN_WORKER_SOURCE = String.raw`
+  const { parentPort, workerData } = require("node:worker_threads");
+  const patterns = workerData.patterns.map(({ source, flags }) => new RegExp(source, flags));
+  const privateKey = new RegExp(workerData.privateKey.source, workerData.privateKey.flags);
+  const npmrcCredential = new RegExp(workerData.npmrcCredential.source, workerData.npmrcCredential.flags);
+  const matches = (text) => patterns.some((pattern) => {
+    pattern.lastIndex = 0;
+    return pattern.test(text);
+  }) || privateKey.test(text);
+  const contains = (text, npmrc) => {
+    if (matches(text)) return true;
+    const hasNul = text.includes("\0");
+    const stripped = hasNul ? text.replaceAll("\0", "") : text;
+    if (hasNul && matches(stripped)) return true;
+    return Boolean(npmrc) && npmrcCredential.test(stripped);
+  };
+  parentPort.on("message", ({ id, bytes, npmrc }) => {
+    const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+    parentPort.postMessage({ id, found: contains(text, npmrc) });
+  });
+`;
+
+/**
+ * One worker for large-blob secret scans, started on demand and retired when
+ * idle. A worker failure falls back to the sync scan in containsSecretContentAsync.
+ */
+class SecretContentScanner {
+  private worker: Worker | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (found: boolean) => void; reject: (error: Error) => void }>();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  scan(bytes: Buffer, npmrc = false): Promise<boolean> {
+    const worker = this.ensureWorker();
+    if (!worker) return Promise.reject(new Error("Secret scan worker unavailable."));
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const id = this.nextId++;
+    return new Promise<boolean>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      try {
+        worker.ref();
+        worker.postMessage({ id, bytes: copy, npmrc }, [copy.buffer]);
+      } catch (cause) {
+        const error = cause instanceof Error ? cause : new Error(String(cause));
+        this.pending.delete(id);
+        reject(error);
+        this.failWorker(worker, error);
+      }
+    });
+  }
+
+  private ensureWorker(): Worker | null {
+    if (this.worker) return this.worker;
+    let worker: Worker;
+    try {
+      worker = new Worker(SECRET_SCAN_WORKER_SOURCE, {
+        eval: true,
+        workerData: {
+          patterns: SECRET_TOKEN_PATTERNS.map(({ source, flags }) => ({ source, flags })),
+          privateKey: { source: PRIVATE_KEY_BLOCK_PATTERN.source, flags: PRIVATE_KEY_BLOCK_PATTERN.flags },
+          npmrcCredential: { source: NPMRC_CREDENTIAL_PATTERN.source, flags: NPMRC_CREDENTIAL_PATTERN.flags },
+        },
+      });
+    } catch {
+      return null;
+    }
+    worker.unref();
+    worker.on("message", (message: { id?: unknown; found?: unknown }) => {
+      if (typeof message?.id !== "number") return;
+      const request = this.pending.get(message.id);
+      if (!request) return;
+      this.pending.delete(message.id);
+      request.resolve(message.found === true);
+      if (this.pending.size === 0) {
+        worker.unref();
+        this.scheduleIdle(worker);
+      }
+    });
+    worker.on("error", (error) => this.failWorker(worker, error instanceof Error ? error : new Error(String(error))));
+    worker.on("messageerror", (error) => this.failWorker(
+      worker,
+      error instanceof Error ? error : new Error("Secret scan worker message failed."),
+    ));
+    worker.on("exit", (code) => {
+      if (this.worker !== worker) return;
+      this.failWorker(worker, new Error(`Secret scan worker exited (${code}).`));
+    });
+    this.worker = worker;
+    return worker;
+  }
+
+  private failWorker(worker: Worker, error: Error): void {
+    if (this.worker !== worker) return;
+    this.worker = null;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const pending = [...this.pending.values()];
+    this.pending.clear();
+    for (const request of pending) request.reject(error);
+    void worker.terminate().catch(() => undefined);
+  }
+
+  private scheduleIdle(worker: Worker): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.worker !== worker || this.pending.size > 0) return;
+      this.worker = null;
+      void worker.terminate().catch(() => undefined);
+    }, SECRET_SCAN_IDLE_MS);
+    this.idleTimer.unref?.();
+  }
+}
+
+const secretContentScanner = new SecretContentScanner();
+
+function containsSecretContentWithNpmrc(text: string, npmrc: boolean): boolean {
+  if (containsSecretContent(text)) return true;
+  return npmrc && NPMRC_CREDENTIAL_PATTERN.test(text.includes("\0") ? text.replaceAll("\0", "") : text);
+}
+
+/** {@link containsSecretContent} (and optional npmrc credentials) over a blob, off the main loop when large. */
+export async function containsSecretContentAsync(content: Buffer, npmrc = false): Promise<boolean> {
+  if (content.byteLength < SECRET_SCAN_OFF_THREAD_BYTES) {
+    return containsSecretContentWithNpmrc(content.toString("utf8"), npmrc);
+  }
+  try {
+    return await secretContentScanner.scan(content, npmrc);
+  } catch {
+    return containsSecretContentWithNpmrc(content.toString("utf8"), npmrc);
+  }
+}
+
 /**
  * The content of each Git object in `oids`, read with one `git cat-file --batch`
  * for each `maxBatchBytes`. Each object is visited alone, so two files that
@@ -51,7 +198,7 @@ export function containsSecretContent(text: string): boolean {
 export async function forEachGitObject(
   cwd: string,
   oids: readonly string[],
-  visit: (oid: string, content: Buffer | "too_large") => void,
+  visit: (oid: string, content: Buffer | "too_large") => void | Promise<void>,
   { maxObjectBytes = MAX_ARTIFACT_FILE_BYTES, maxBatchBytes = MAX_BATCH_CONTENT_BYTES } = {},
 ): Promise<void> {
   if (!oids.length) return;
@@ -67,7 +214,7 @@ export async function forEachGitObject(
     const size = Number(sizeText);
     if (!oid || !Number.isFinite(size)) throw failed();
     if (size >= maxObjectBytes) {
-      visit(oid, "too_large");
+      await visit(oid, "too_large");
       continue;
     }
     // The header line and the newline after each blob count too.
@@ -96,7 +243,7 @@ export async function forEachGitObject(
       const lineEnd = output.indexOf(10, at);
       const size = Number(output.toString("latin1", at, lineEnd).split(" ")[2]);
       if (lineEnd < 0 || !Number.isFinite(size) || lineEnd + 1 + size > output.length) throw failed();
-      visit(oid, output.subarray(lineEnd + 1, lineEnd + 1 + size));
+      await visit(oid, output.subarray(lineEnd + 1, lineEnd + 1 + size));
       at = lineEnd + size + 2;
     }
   }
@@ -108,9 +255,6 @@ export async function forEachGitObject(
  */
 const CONTENT_DECIDES_NAME_PATTERN =
   /(?:^|\/)(?:\.env\.(?:development|dev|test|testing|ci|example|sample|template|dist|defaults?)|\.npmrc|debug\.keystore|[^/]*\.(?:key|pem|p8))$/i;
-/** An npm password or token in the file itself, not a reference to a variable. */
-const NPMRC_CREDENTIAL_PATTERN = /(?:_authToken|_auth|_password)\s*=\s*(?!\$\{|\s)\S/;
-
 // Only inspect objects reachable from branches and tags. In particular a private
 // save must never enter either the publish payload or the public preflight.
 export async function checkGitHistory(cwd: string, mode: "private" | "public" | "autosave", tips?: string[]) {
@@ -211,11 +355,10 @@ export async function checkGitHistory(cwd: string, mode: "private" | "public" | 
     }
   }
   let found: string | null = null;
-  await forEachGitObject(cwd, [...typeById.keys()], (id, content) => {
+  await forEachGitObject(cwd, [...typeById.keys()], async (id, content) => {
     if (content === "too_large") throw new Error("Cannot inspect this Git object.");
     if (found) return;
-    const text = content.toString("utf8");
-    if (containsSecretContent(text) || (npmrc.has(id) && NPMRC_CREDENTIAL_PATTERN.test(text.replaceAll("\0", "")))) found = id;
+    if (await containsSecretContentAsync(content, npmrc.has(id))) found = id;
   }, { maxObjectBytes: 100 * 1024 * 1024 + 1, maxBatchBytes: 8 * 1024 * 1024 });
   if (found) {
     const type = typeById.get(found);

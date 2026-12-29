@@ -70,7 +70,7 @@ export function AdeCloudProvidersView({
   // Remove waits on its toast; the page and the list share one set, so leaving either runs it.
   const heldWrites = useHeldWrites();
   const signIns = useMemo(() => withoutHeld(readSignIns, heldWrites.held), [heldWrites.held, readSignIns]);
-  const { account, cloud, saved, candidates, reporting, accountPin, keyringIsThisComputer } = signIns;
+  const { account, cloud, saved, candidates, reporting, accountPin } = signIns;
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -99,13 +99,12 @@ export function AdeCloudProvidersView({
         account,
         cloud,
         saved,
-        keyringIsThisComputer,
         now,
       }),
     })),
     // `now` changes every render; the tiles only need it when a read lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [account, cloud, descriptors, keyringIsThisComputer, saved],
+    [account, cloud, descriptors, saved],
   );
 
   // ── The order: set while the place opens and on Re-check, never by a switch or a change event ──

@@ -192,8 +192,9 @@ export const AGENT_CLI_REGISTRY: AgentCliDescriptor[] = [
     displayName: "Antigravity",
     // `agy` only: `antigravity` is also the Antigravity editor's launcher.
     binaryNames: ["agy"],
-    // Sign-in is Settings > Providers > Antigravity on the machine that runs
-    // the chat (`agy acp --login`, a code pasted back), not a command to run.
+    // Settings > Providers > Antigravity runs `agy login` with a browser
+    // loopback on local Desktop. Remote, Web and Cloud use `agy acp --login`
+    // with a pasted code on the machine that runs the chat.
     authCommand: "",
     notAuthErrorPatterns: [
       // agy 1.5: "You are not logged into Antigravity." 1.4: "No authentication method selected. …".
