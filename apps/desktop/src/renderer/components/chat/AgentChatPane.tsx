@@ -580,7 +580,7 @@ import {
   registerAccountOwnedCache,
   useOnAccountOwnedDrop,
 } from "../../state/accountOwnedCaches";
-import { accountReadStamp, isAccountReadCurrent, sameReadStamp, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
 import { ModelPicker, type ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPicker";
 import { useFreeModelsDraft } from "./useFreeModelsDraft";
 import { useModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
@@ -6583,7 +6583,7 @@ function AgentChatPaneContent({
     const ids = attachmentDraftIdsRef.current;
     const send = personalFirstSends.get(composerDraftStorageKeyRef.current);
     const target = chatScopeRef.current?.attachmentBinding;
-    if (send && target && sameReadStamp(send.account, accountReadStamp())
+    if (send && target && isAccountReadCurrent(send.account)
       && send.files.has(personalDraftFiles(current, ids, draftAttachmentOwnerBindingRef.current))) {
       send.files.add(personalDraftFiles(next, ids, target));
     }
@@ -7349,7 +7349,10 @@ function AgentChatPaneContent({
   const draftLaunchInFlightKeysRef = useRef<Set<string>>(new Set());
   /** The Enter time of the submit that is starting a draft launch now (send timing). */
   const draftLaunchSubmittedAtRef = useRef<number | null>(null);
-  const createSessionPromiseRef = useRef<Promise<string | null> | null>(null);
+  const createSessionPromiseRef = useRef<{
+    promise: Promise<string | null>;
+    personalAccount?: AccountReadStamp;
+  } | null>(null);
   const pendingNativeControlUpdateRef = useRef<{
     sessionId: string;
     updateId: number;
@@ -18149,7 +18152,7 @@ function AgentChatPaneContent({
     if (!keepsOwnLaunchMemory || selectedSessionId) return;
     const onSent = (send: PersonalFirstSend) => {
       const latest = latestComposerDraftSnapshotRef.current;
-      if (latest?.storageKey !== send.storageKey || !sameReadStamp(send.account, accountReadStamp())) return;
+      if (latest?.storageKey !== send.storageKey || !isAccountReadCurrent(send.account)) return;
       const live = {
         ...latest.snapshot,
         attachments: attachmentsRef.current,
@@ -18476,6 +18479,7 @@ function AgentChatPaneContent({
       select?: boolean;
       notify?: boolean;
       notifyOptions?: AgentChatSessionCreatedOptions;
+      personalAccount?: AccountReadStamp;
       launchState?: DraftLaunchSnapshot;
       /** Makes the chat a Lead, for a create with no `launchState` to carry it. */
       lead?: SessionLeadConfig | null;
@@ -18502,14 +18506,15 @@ function AgentChatPaneContent({
       const { desc, launchModelId } = built;
       // No pin given: the pane's own lane, on the chat's machine.
       options.onCreateCalled?.();
-      const created = adoptCreatedLaneSession(
-        await agentChatApiRef.current.create(
-          createArgs,
-          requireChatPin(chatApiPin(options.pin ?? chatRuntimePinRef.current, isBoundScopePaneRef.current)),
-        ),
-        built,
-        targetLaneId,
+      const response = await agentChatApiRef.current.create(
+        createArgs,
+        requireChatPin(chatApiPin(options.pin ?? chatRuntimePinRef.current, isBoundScopePaneRef.current)),
       );
+      // Adoption writes launch settings, updates the list and can select a chat.
+      // The first send's later dispatch check would be too late for those.
+      const account = options.personalAccount;
+      if (account && !isAccountReadCurrent(account)) throw new Error("The account changed while creating the chat.");
+      const created = adoptCreatedLaneSession(response, built, targetLaneId);
       if (options.select) {
         pendingSelectedSessionIdRef.current = created.id;
         draftSelectionLockedRef.current = false;
@@ -18520,7 +18525,9 @@ function AgentChatPaneContent({
           sessionId: created.id,
           modelId: launchModelId,
         }, chatPin)).then(() => {
-          if (targetLaneId === laneId && canRefreshPinnedProject(options.pin)) void refreshSessions({ force: true });
+          if ((!account || isAccountReadCurrent(account)) && targetLaneId === laneId && canRefreshPinnedProject(options.pin)) {
+            void refreshSessions({ force: true });
+          }
         }).catch(() => { /* warmup is best-effort */ });
       }
       if (options.notify) {
@@ -18537,9 +18544,12 @@ function AgentChatPaneContent({
   }, [adoptCreatedLaneSession, canRefreshPinnedProject, handoffLaneLabel, laneId, notifySessionCreated, refreshSessions, setSelectedSessionId, takeLaneCreateRequest]);
 
   /** `machine`: the draft's computer at Enter; the pane may show another computer's chat by now. */
-  const createSession = useCallback(async (machine?: OpenProjectBinding | null): Promise<string | null> => {
-    if (createSessionPromiseRef.current) {
-      return createSessionPromiseRef.current;
+  const createSession = useCallback(async (machine?: OpenProjectBinding | null, personalAccount?: AccountReadStamp): Promise<string | null> => {
+    const pending = createSessionPromiseRef.current;
+    if (pending && (pending.personalAccount
+      ? personalAccount && isAccountReadCurrent(pending.personalAccount)
+      : !personalAccount)) {
+      return pending.promise;
     }
     // A personal chat has no lane: the adapter's `create` drops the lane and
     // the machine scope places the chat on its own.
@@ -18552,6 +18562,7 @@ function AgentChatPaneContent({
     const createPromise = createSessionForLane(laneId ?? "", {
       select: true,
       notify: true,
+      personalAccount,
       lead,
       ...(machine && machine.key !== chatRuntimePinRef.current?.key ? { pin: machine } : {}),
     })
@@ -18559,11 +18570,11 @@ function AgentChatPaneContent({
         if (lead) endLeadDraft(workDraftProjectStateKey, lead);
         return created.id;
       });
-    createSessionPromiseRef.current = createPromise;
+    createSessionPromiseRef.current = { promise: createPromise, personalAccount };
     try {
       return await createPromise;
     } finally {
-      if (createSessionPromiseRef.current === createPromise) {
+      if (createSessionPromiseRef.current?.promise === createPromise) {
         createSessionPromiseRef.current = null;
       }
     }
@@ -24009,6 +24020,9 @@ function AgentChatPaneContent({
     } : null;
     // A disconnect can recover in the same account. An account switch must
     // stop a first send even if the new account has the same machine id.
+    // The first account status at startup is still this send's account.
+    // Use the same rule for dispatch and cleanup so hydration cannot leave
+    // an already accepted prompt sitting in the new chat box.
     const accountChanged = () => firstSend != null && !isAccountReadCurrent(firstSend.account);
     try {
       if (accountChanged()) return null;
@@ -24155,7 +24169,7 @@ function AgentChatPaneContent({
         );
         // Not known yet at Enter: the machine the create call reads now.
         chatApiPinAtSend ??= chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
-        sessionId = await createSession(chatPinAtSend);
+        sessionId = await createSession(chatPinAtSend, firstSend?.account);
         if (accountChanged()) return null;
         if (!sessionId) {
           throw new Error("Unable to create chat session.");
@@ -24204,7 +24218,7 @@ function AgentChatPaneContent({
 
       if (deferComposerClear) {
         composerReleased = true;
-        if (!firstSend || (paneMountedRef.current && sameReadStamp(firstSend.account, accountReadStamp()))) {
+        if (!firstSend || (paneMountedRef.current && !accountChanged())) {
           lastUserDraftTextRef.current = "";
           setDraft("");
           draftsPerSessionRef.current.delete(sessionId);
@@ -24556,7 +24570,7 @@ function AgentChatPaneContent({
       // retire the shared draft that B may already have loaded and moved.
       if (firstSend && !takenBack && !backInDraft && steerResult?.recorded !== false
         && personalFirstSends.get(firstSend.storageKey) === firstSend
-        && sameReadStamp(firstSend.account, accountReadStamp())) {
+        && !accountChanged()) {
         for (const key of composerDraftStorageKeyValues) {
           if (!storedDraftIsSent(readComposerDraftSnapshot(key, initialNativeControls), firstSend.sent, firstSend.files)) continue;
           try { window.localStorage.removeItem(key); } catch { /* storage unavailable */ }
@@ -24572,7 +24586,7 @@ function AgentChatPaneContent({
       }
       commitSendingComments();
       sentPromptHistory.record(text);
-      if (!firstSend || (paneMountedRef.current && sameReadStamp(firstSend.account, accountReadStamp()))) {
+      if (!firstSend || (paneMountedRef.current && !accountChanged())) {
         clearSentAttachmentOriginals(attachmentDraftIdsAtSend, attachmentDraftIdsRef.current);
       }
       // Skip refresh when we just created the session — createSession already triggered one.
@@ -24588,7 +24602,7 @@ function AgentChatPaneContent({
       // A call that gave up after the message left keeps the mark: the wake usually still delivers it.
       cloudWake?.settle(submitError, handedOff != null);
       // A late failure has no draft to restore in a different account.
-      if (firstSend && !sameReadStamp(firstSend.account, accountReadStamp())) return null;
+      if (accountChanged()) return null;
       // One plain sentence: a pinned call's failure arrives inside Electron's
       // "Error invoking remote method '…': <Class>Error:" wrapper.
       const message = stripElectronErrorWrapper(submitError instanceof Error ? submitError.message : String(submitError));
