@@ -132,6 +132,11 @@ enum LiveStageDeviceOrbBuilder {
     return parts.joined(separator: " · ")
   }
 
+  /// "Take over" only from someone: with no agent on the device, the person just controls it.
+  static func controlTitle(deviceNoun: String, agentDriving: Bool) -> String {
+    agentDriving ? "Take over" : "Control \(deviceNoun)"
+  }
+
   static func hero(
     deviceNoun: String,
     idPrefix: String,
@@ -144,6 +149,7 @@ enum LiveStageDeviceOrbBuilder {
     controlling: Bool,
     heldByAgent: Bool,
     agentWaiting: Bool,
+    agentDriving: Bool,
     holdReason: String?,
     controlBlocker: String?,
     onStart: @escaping () -> Void,
@@ -188,7 +194,7 @@ enum LiveStageDeviceOrbBuilder {
       return .notice(controlBlocker)
     }
     return .primary(
-      title: agentWaiting ? "Take over · Agent waiting" : "Take over",
+      title: agentWaiting ? "Take over · Agent waiting" : controlTitle(deviceNoun: deviceNoun, agentDriving: agentDriving),
       symbol: agentWaiting ? "hand.wave.fill" : "hand.point.up.left.fill",
       tint: agentWaiting ? ADEColor.warning : ADEColor.accentBright,
       identifier: "\(idPrefix).TakeControl",

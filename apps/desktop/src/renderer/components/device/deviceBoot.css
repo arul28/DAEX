@@ -1,0 +1,146 @@
+/*
+ * The wait for a device (`DeviceLoadingCard`): the device's outline waking up,
+ * and one `.kit-card` with the steps. It sits on the same page as the live
+ * picture (`.ade-tool-picker-static`), so the device arrives with no jump.
+ */
+.device-boot {
+  container: device-boot / size;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.device-boot-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  width: min(100%, 344px);
+  min-width: 0;
+  margin: auto;
+  padding: 24px 16px;
+}
+
+/* The outline: a hairline body and the glass inside it. Inner radius = outer - padding. */
+.device-boot-device {
+  --body: 126px;
+  --ratio: 402 / 874;
+  --radius: 26px;
+  --bezel: 5px;
+  box-sizing: border-box;
+  flex: none;
+  width: var(--body);
+  aspect-ratio: var(--ratio);
+  padding: var(--bezel);
+  border: 1px solid color-mix(in srgb, var(--color-fg) 20%, transparent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--color-fg) 6%, var(--color-bg));
+}
+.device-boot-device[data-shape="tablet"] { --body: 188px; --ratio: 834 / 1210; --radius: 18px; --bezel: 8px; }
+.device-boot-device[data-shape="watch"] { --body: 128px; --ratio: 416 / 496; --radius: 38px; --bezel: 8px; }
+.device-boot-device[data-shape="tv"] { --body: 260px; --ratio: 16 / 9; --radius: 10px; --bezel: 4px; }
+.device-boot-device[data-shape="headset"] { --body: 240px; --ratio: 16 / 9; --radius: 48px; --bezel: 6px; }
+
+.device-boot-screen {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: calc(var(--radius) - var(--bezel) - 1px);
+  background: color-mix(in srgb, var(--color-fg) 3%, var(--color-bg));
+  color: color-mix(in srgb, var(--color-fg) 82%, transparent);
+}
+.device-boot-screen > * { position: relative; }
+
+/* The one ambient sign of life: light from the bottom of the glass. Opacity only, so the compositor runs it. */
+.device-boot-screen::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(110% 62% at 50% 108%, color-mix(in srgb, var(--color-accent) 46%, transparent), transparent 78%);
+  animation: device-boot-glow 2.6s ease-in-out infinite alternate;
+}
+.device-boot-device[data-idle] .device-boot-screen { color: var(--color-muted-fg); }
+.device-boot-device[data-idle] .device-boot-screen::before { display: none; }
+
+.device-boot-bar {
+  width: 52px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--kit-track);
+}
+.device-boot-bar > span {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--kit-fill);
+  animation: device-boot-bar 1.5s ease-in-out infinite;
+}
+
+@keyframes device-boot-glow { from { opacity: 0.45; } to { opacity: 1; } }
+@keyframes device-boot-bar { from { transform: translateX(-105%); } to { transform: translateX(255%); } }
+
+.device-boot-steps { display: flex; flex-direction: column; margin: 0; padding: 6px 14px; list-style: none; }
+.device-boot-step {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 10px;
+  padding: 7px 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--kit-text-3);
+}
+.device-boot-step + .device-boot-step { border-top: 1px solid var(--kit-rule); }
+.device-boot-step[data-step="active"] { color: var(--color-fg); }
+.device-boot-step-icon { display: inline-flex; align-items: center; justify-content: center; }
+.device-boot-step[data-step="done"] .device-boot-step-icon { color: var(--kit-ok); }
+.device-boot-step-detail {
+  grid-column: 2 / -1;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin: 1px 0 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--kit-text-3);
+}
+.device-boot-clock { grid-column: 4; font-size: 11.5px; color: var(--kit-text-3); }
+.device-boot-slow {
+  margin: 0;
+  padding: 9px 14px 10px;
+  border-top: 1px solid var(--kit-rule);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--kit-text-2);
+}
+
+/* A short pane keeps the words: the outline shrinks, then goes. */
+@container device-boot (max-height: 520px) {
+  .device-boot-body { gap: 14px; padding-block: 16px; }
+  .device-boot-device { --body: 84px; --radius: 18px; --bezel: 4px; }
+  .device-boot-device[data-shape="tablet"] { --body: 126px; --radius: 13px; --bezel: 6px; }
+  .device-boot-device[data-shape="watch"] { --body: 96px; --radius: 28px; --bezel: 6px; }
+  .device-boot-device[data-shape="tv"] { --body: 200px; }
+  .device-boot-device[data-shape="headset"] { --body: 190px; --radius: 38px; }
+}
+@container device-boot (max-height: 400px) {
+  .device-boot-device { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .device-boot-screen::before { animation: none; }
+  .device-boot-bar { display: none; }
+}

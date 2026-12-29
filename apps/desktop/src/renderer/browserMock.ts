@@ -13273,6 +13273,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           capturedAt: now,
         },
       }),
+      // `?mockIosBooting`: a start never finishes, so the boot screen stays up.
+      ...(browserMockFlag("mockIosBooting") ? { deviceStart: () => new Promise<never>(() => {}) } : {}),
       runtimeList: resolved({
         runtimes: [
           {
@@ -13335,9 +13337,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       }),
       derivedDataList: async (args?: { measure?: boolean | null }) => browserMockDerivedDataList(args),
       derivedDataDelete: async (args: { paths: string[]; confirmedByUser: true }) => browserMockDerivedDataDelete(args),
-      // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview.
+      // A running Expo preview, so the Apple pane's "Send to my iPhone" shows in the preview (`?mockNoExpo`: none).
       expoPreviewStatus: resolvedArg({
-        servers: [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
+        servers: browserMockFlag("mockNoExpo") ? [] : [{ laneId: "lane-1", projectDir: "/Users/demo/projects/daily-planner", port: 8081, pid: 4242, url: "http://127.0.0.1:8081", startedAt: new Date().toISOString() }],
       }),
       expoSendToPhone: async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));

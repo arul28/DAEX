@@ -2163,6 +2163,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case androidViewer = "android-viewer"
   case appleViewer = "apple-viewer"
   case appleViewerControl = "apple-viewer-control"
+  /// The boot screen (`DeviceBootView`): a simulator, and a cloud iPhone an app builds for.
+  case appleViewerBooting = "apple-viewer-booting"
+  case cloudIphoneBooting = "cloud-iphone-booting"
   /// The simulator drawer's phone row: a running preview with no link yet,
   /// one opening, and one whose Expo SDK App Store Expo Go can't run.
   case expoPhone = "expo-phone"
@@ -2713,12 +2716,15 @@ struct ADEPreviewScreenHost: View {
         }
     case .androidViewer:
       AndroidDeviceViewer(laneId: WorkProofPreviewData.laneId, preview: .running)
-    case .appleViewer, .appleViewerControl:
+    case .cloudIphoneBooting:
+      CloudIphoneBootPreviewHost()
+    case .appleViewer, .appleViewerControl, .appleViewerBooting:
       AppleDeviceViewer(
         laneId: WorkProofPreviewData.laneId,
         preview: AppleDeviceViewerPreview(
           status: WorkProofPreviewData.toolChipsAppleStatus,
-          mode: screen == .appleViewerControl ? .controlling : .watching
+          mode: screen == .appleViewerControl ? .controlling : .watching,
+          starting: screen == .appleViewerBooting
         )
       )
     case .linuxDesktopCard:
@@ -6832,6 +6838,24 @@ private struct CloudLaneStatesPreviewHost: View {
             .accessibilityLabel("Close")
         }
       }
+    }
+  }
+}
+
+/// `cloud-iphone-booting`: the real live viewer over a decoded `cloudPhone.status`
+/// of a phone that starts while an app builds for it.
+private struct CloudIphoneBootPreviewHost: View {
+  private static let answer = #"{"access":"on","supported":true,"phone":{"id":"preview-boot","state":"starting","device":"iphone"},"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":true}],"build":{"tool":"app_run","seconds":42,"line":"Compiling Swift source files (18/24): ContentView.swift","logLink":null}}"#
+
+  var body: some View {
+    if let status = try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(Self.answer.utf8)) {
+      CloudIphoneLiveViewer(
+        laneId: WorkProofPreviewData.laneId,
+        sessionId: "preview-cloud-iphone",
+        initialStatus: status,
+        syncService: WorkPreviewData.syncService,
+        previewStatus: status
+      )
     }
   }
 }

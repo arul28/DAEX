@@ -139,6 +139,12 @@ export function useCloudPhoneLive(): CloudPhoneLive {
   return useSyncExternalStore(subscribe, read, read);
 }
 
+/** Whether the account's phone is up, as last read. A boolean: the reader re-renders only when the answer changes. */
+export function useCloudPhoneReady(): boolean {
+  const ready = () => live.status?.phone?.state === "ready";
+  return useSyncExternalStore(subscribe, ready, ready);
+}
+
 /** Whether a phone runs or starts now, as last read. */
 export function cloudPhoneIsUp(value: CloudPhoneLive): boolean {
   const state = value.status?.phone?.state;
