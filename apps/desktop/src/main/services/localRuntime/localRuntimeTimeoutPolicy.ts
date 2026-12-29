@@ -397,9 +397,6 @@ export const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, num
   // batch can take as long as `lane.unarchive` / `lane.delete` on its own.
   ["archive.restore", ARCHIVE_RESTORE_TIMEOUT_MS],
   ["archive.delete", ARCHIVE_DELETE_TIMEOUT_MS],
-  // The Keychain read waits for the person to answer a prompt on that computer
-  // (its own limit is 2 min).
-  ["provider_logins.allowKeychain", 150_000],
   // A login leaves only after the account has its newest copy: several passes, each with a sync.
   ["provider_logins.setOnComputer", 120_000],
   ["provider_logins.signOutEverywhere", 120_000],

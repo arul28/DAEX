@@ -97,13 +97,13 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 
 Go to **Settings → AI Providers**.
 
-- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Claude Code and Codex sign in separately on each computer. On DAEX Cloud, use a CLI session for a Claude or ChatGPT/Codex subscription, add a saved OpenAI API key for Codex SDK chats, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
+- **Use a subscription you already have.** Sign in to Claude, ChatGPT, Cursor, or Factory. If you're already signed in to that tool's own CLI, DAEX uses it. Claude Code, Codex and Antigravity sign in separately on each computer. On DAEX Cloud, use a CLI session for a Claude or ChatGPT/Codex subscription, save an OpenAI API key for Codex SDK chats or a Gemini API key for Antigravity, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
 - **Or start free.** Pick a [DAEX Free Model](https://daex.dev/free) or an OpenCode Zen free model with no AI account or API key.
 - **Or paste an API key.** Anthropic, OpenAI, Google, DeepSeek, xAI, Mistral, Groq, OpenRouter, and others. OpenCode reaches 160+ more.
 - **Click Verify, then pick a default model.** You can switch models in any chat.
 - **Mix them.** Under **Advanced**, add any OpenAI- or Anthropic-compatible provider, so you can run, say, DeepSeek inside Claude Code.
 
-You don't need to install the agents. DAEX downloads them the first time a machine needs one. With your own plans and API keys, model calls go straight from the machine running the agent to the provider, not through DAEX (DAEX Free Models route through DAEX's server to Gravity or OpenRouter; see the [Privacy Policy](https://daex.dev/privacy#sponsored)). Your API keys, Passwords, and supported provider sign-ins follow your account to every machine, DAEX Cloud too (Claude Code and Codex sign in separately per computer).
+You don't need to install the agents. DAEX downloads them the first time a machine needs one. With your own plans and API keys, model calls go straight from the machine running the agent to the provider, not through DAEX (DAEX Free Models route through DAEX's server to Gravity or OpenRouter; see the [Privacy Policy](https://daex.dev/privacy#sponsored)). Your API keys, Passwords, and supported provider sign-ins follow your account to every machine, DAEX Cloud too (Claude Code, Codex and Antigravity sign in separately per computer).
 
 More: [AI providers](https://daex.dev/docs/configuration/ai-providers).
 

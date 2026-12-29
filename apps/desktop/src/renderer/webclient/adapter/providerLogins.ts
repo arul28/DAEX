@@ -10,8 +10,6 @@ type ProviderLoginsBridge = NonNullable<Window["ade"]["providerLogins"]>;
 
 const NO_COMPUTER = `${BRAND.NAME} Web reads your sign-ins through one of your computers, and none is connected here.`;
 
-const DESKTOP_ONLY = `Do this in the ${BRAND.NAME} desktop app on that computer: only that computer's own ${BRAND.NAME} can read its OS keyring or its GitHub CLI login.`;
-
 /**
  * `window.ade.providerLogins` for the web app: the account's sign-ins for
  * Settings › Providers (the account cards, ADE Cloud as a place) and the
@@ -25,8 +23,7 @@ const DESKTOP_ONLY = `Do this in the ${BRAND.NAME} desktop app on that computer:
  * reads "no answer" instead of being served by the wrong machine.
  *
  * The writes are the person's own, so they ask the host every time and never
- * resolve a fallback. The one that only that computer's own desktop may run
- * (`allowKeychain`) refuses with a plain sentence.
+ * resolve a fallback.
  * `onChanged` listens to its pin's machine: the federated proxy hands a pinned
  * call to that machine's adapter, and a pin this adapter cannot serve is
  * refused like every pinned member. It fires on the host's
@@ -59,14 +56,9 @@ export function createWebProviderLoginsNamespace(infra: Pick<AdapterInfra, "clie
     return await commands.call<ProviderLoginStatus>(`providerLogins.${method}`, (args ?? {}) as Record<string, unknown>, { idempotent: false });
   };
 
-  const refused = async (): Promise<ProviderLoginStatus> => {
-    throw new Error(DESKTOP_ONLY);
-  };
-
   return {
     status: (args, pin) => read("status", args, pin),
     captureNow: (args, pin) => write("captureNow", args, pin),
-    allowKeychain: refused,
     use: (args, pin) => write("use", args, pin),
     setCloud: (args, pin) => write("setCloud", args, pin),
     setCloudAll: (args, pin) => write("setCloudAll", args, pin),

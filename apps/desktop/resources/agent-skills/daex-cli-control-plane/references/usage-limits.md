@@ -76,7 +76,11 @@ between steps rather than in a loop. Common requests:
 The same login on two machines is one quota; `--all-machines` says so under the
 table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
 are not listed. Antigravity is listed once the machine has a reading: its quota
-is read only while a usage surface is on screen or during its turns.
+is read only while a usage surface is on screen or during its turns. DAEX
+uses the email from the local Google login file or `agy login --status`
+for a keyring login. Only Google or Gemini Enterprise logins with no known
+email fall back to `antigravity:local`. Gemini API key and Agent Platform
+sign-ins return no quota reading.
 
 ## Continuing on another account
 

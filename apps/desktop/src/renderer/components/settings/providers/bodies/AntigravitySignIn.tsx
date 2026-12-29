@@ -5,9 +5,9 @@
  * (`ai.antigravitySignIn*`, routed by `useSettingsMachineScope().pin`; start,
  * status reads, the pasted code and cancel all go to that one machine).
  *
- * - Google account: the CLI's `agy acp --login`. Google's page shows a code
- *   once the person approves, in a browser on any computer; it is pasted
- *   here and ADE hands it to the CLI there.
+ * - Local Desktop uses `agy login` with a browser loopback for Google.
+ *   Remote computers, Web, Cloud and local retries with a pasted code use
+ *   `agy acp --login` on the selected computer.
  * - Gemini Enterprise: the agent's ACP `authenticate`, which opens a browser
  *   on that machine and waits for Google to come back to it there.
  *

@@ -499,8 +499,8 @@ struct CloudAccountSignIns: Decodable, Equatable {
   let signIns: [CloudAccountSignIn]
   /// The vault didn't answer: `saved` may be wrong.
   let unknown: Bool
-  /// Provider sign-ins carried from ADE desktop to ADE Cloud, by provider
-  /// (`carried.antigravity`). Empty when the server left it out.
+  /// Eligible sign-ins shared with DAEX Cloud, by provider. Antigravity stays
+  /// false for older clients. Empty when the server left the field out.
   let carried: [String: Bool]
   /// Of `carried`, what reaches DAEX Cloud (`CloudCarriedSignInsOn`): nil from
   /// a server that leaves it out, which reads every carried sign-in as on.

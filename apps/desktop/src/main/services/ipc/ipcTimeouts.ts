@@ -685,7 +685,7 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       const action = isRecord(args[0]) && typeof args[0].action === "string" ? args[0].action : "";
       return action === "reset" || action === "exportSecrets" ? 10 * 60_000 : localRuntimeActionIpcTimeoutMs("passwords", action);
     }
-    // Keychain and account-wide login actions wait for the person or a sync:
+    // Account-wide login actions wait for a sync:
     // use the brain action's own budget instead of the 30s default.
     case IPC.providerLoginsCall: {
       const action = isRecord(args[0]) && typeof args[0].action === "string" ? args[0].action : "";

@@ -157,7 +157,6 @@ describe("Antigravity local sign-out", () => {
         get: () => null, set, remove, health: () => ({ state: "ok" }), startPeriodicSync: () => () => {},
       }),
     });
-    await expect(sync.allowKeychain({ provider: "antigravity" })).rejects.toThrow(ANTIGRAVITY_LOGIN_CARRY_RETIRED);
     await expect(sync.setCloud({ key, on: true })).rejects.toThrow(ANTIGRAVITY_LOGIN_CARRY_RETIRED);
     await sync.pass(["antigravity"]);
     const status = await sync.setOnComputer({ provider: "antigravity", key, on: false });

@@ -17,7 +17,7 @@ import {
  * a dated entry to `changelog` below. A second change on the same date keeps
  * this date and adds `.2`, `.3` to those two versions.
  */
-const LAST_UPDATED = "December 28, 2026";
+const LAST_UPDATED = "December 29, 2026";
 /** Also the security contact on `/security`. */
 export const CONTACT_EMAIL = "arulsharma1028@gmail.com";
 
@@ -72,7 +72,7 @@ const sections: Section[] = [
         list: [
           "Product analytics, session replay, error reports and automatic diagnostic reports. The apps have no switch for these. On the desktop app, the main way to stop them is the DO_NOT_TRACK=1 setting, described under Your choices. The iPhone app has no way to stop them.",
           "When you are signed in, DAEX copies your GitHub CLI (gh) login to your DAEX account, so that your other computers and DAEX Cloud can use it. It does not ask first.",
-          "When you are signed in, DAEX copies the logins of eligible AI coding tools on your computer (for example Cursor) to your DAEX account, so that DAEX Cloud computers can use them. It never copies Claude Code's or Codex's login.",
+          "When you are signed in, DAEX copies the logins of eligible AI coding tools on your computer (for example Cursor) to your DAEX account, so that DAEX Cloud computers can use them. Claude Code, Codex and Antigravity sign-ins stay on the computer where you sign in.",
           "Smart decisions sends parts of your chats, the prompt you are typing, and the last lines of idle DAEX terminals to a small AI model run by OpenCode or TypeSafe.",
           "Error reports can include the last lines of DAEX's logs, which can hold file paths and parts of chat text.",
           "Your account server keeps the names of your computers, projects, lanes and branches, and the folder paths of your projects, so that every device you sign in on can show them.",
@@ -135,8 +135,8 @@ const sections: Section[] = [
       {
         list: [
           "GitHub CLI login. When you are signed in to DAEX and to the gh tool on a computer, DAEX reads gh's login token and saves it to your DAEX account automatically, with no question. Your other computers then use it for git and GitHub. A GitHub token you paste into DAEX is saved to your account too. You can take the gh login off your account in Settings \u203a GitHub.",
-          "AI tool logins. On each signed-in computer, DAEX checks the login files of these tools about every 30 seconds and saves a changed login to your account. For most tools the saved copy is the whole login file, which can include the refresh token and the email of that tool's account. The tools are: Cursor (the key that its sign-in made), Grok, Droid, Kimi, Qwen (its key settings, not a Qwen OAuth sign-in), Devin, OpenCode (only its opencode.ai sign-in, without the refresh token), and Pi (only its xAI sign-in and its saved keys, never its Anthropic login). For GitHub Copilot, DAEX saves the GitHub CLI login only when you turn that on for Copilot. Antigravity's login is saved only after you press Allow. DAEX does not copy Muse sign-ins. A login that a tool keeps in the system keychain or keyring stays on the computer, except Antigravity's after Allow. DAEX Cloud computers use these logins to run your agents. DAEX never copies Claude Code's or Codex's login to your account or to DAEX Cloud; it reads those logins only on your computer, to ask their providers for your usage limits. Claude Code and Codex sign in separately on each computer (or use an API key). You can stop sharing eligible logins with \u201cShare my sign-ins with DAEX Cloud\u201d in Settings \u203a DAEX Cloud, and remove saved logins there.",
-          "Passwords & Secrets, API keys for AI providers, and your Linear sign-in. When you sign in, DAEX moves these into your account's vault. Secrets you saved before this vault existed were moved in without a question.",
+          "AI tool logins. On each signed-in computer, DAEX checks the login files of these tools about every 30 seconds and saves a changed login to your account. For most tools the saved copy is the whole login file, which can include the refresh token and the email of that tool's account. The tools are: Cursor (the key that its sign-in made), Grok, Droid, Kimi, Qwen (its key settings, not a Qwen OAuth sign-in), Devin, OpenCode (only its opencode.ai sign-in, without the refresh token), and Pi (only its xAI sign-in and its saved keys, never its Anthropic login). For GitHub Copilot, DAEX saves the GitHub CLI login only when you turn that on for Copilot. DAEX Cloud computers use these saved logins to run your agents. DAEX does not copy Muse sign-ins. A login that a tool keeps in the system keychain or keyring stays on that computer. You sign in to Claude Code, Codex and Antigravity separately on each computer, including each DAEX Cloud computer. DAEX never copies those logins to your account or another computer. It can use them on the computer where you signed in to check your usage limits. You can stop sharing eligible logins with \u201cShare my sign-ins with DAEX Cloud\u201d in Settings \u203a DAEX Cloud, and remove saved logins there.",
+          "Passwords & Secrets, API keys for AI providers, and your Linear sign-in. When you sign in, DAEX moves these into your account's vault. If you save a Gemini API key for Antigravity on DAEX Cloud, DAEX stores it under API keys in that vault. Secrets you saved before this vault existed were moved in without a question.",
         ],
       },
       "How they are protected: the GitHub and AI tool logins are encrypted on DAEX's server with a key that DAEX's server holds. Passwords & Secrets are encrypted on your computer, and DAEX's key service holds the key that opens them. In both cases a copy of the database alone opens nothing. This is not end-to-end encryption: a person at DAEX with access to the server keys could read them. DAEX does not do this, but it is technically possible.",
@@ -324,7 +324,7 @@ const sections: Section[] = [
       {
         list: [
           "Product analytics never includes prompts, model replies, code, diffs, file contents or terminal output, and no email addresses, names or IP addresses.",
-          "DAEX never copies Claude Code's or Codex's own login to your account or to DAEX Cloud. It reads those logins only on your computer, to ask their providers for your usage limits.",
+          "DAEX never copies your Claude Code, Codex or Antigravity login to your account or another computer. Usage checks run on the computer where you signed in.",
           "Raw hardware IDs never leave your computer; only hashes do.",
           "Session replay never records terminals, code editors, images, embedded pages, console output or network traffic, and masks your content.",
           "Dictation, camera pairing and Face ID on the iPhone stay on the device.",
@@ -386,6 +386,7 @@ const sections: Section[] = [
       "When DAEX makes a material change, it updates this page and the date at the top, adds an entry below, and shows a one-time notice in the desktop app, DAEX on the web and the iPhone app. If you keep using DAEX after a change, you accept the changed policy.",
       {
         list: [
+          `December 29, 2026 \u2014 Your Antigravity sign-in now stays on each computer. Older versions of DAEX could automatically copy a login stored in a file to your account. Copying a login from the system keyring required you to press Allow. Update DAEX to stop sharing these logins. You can save a separate Gemini API key in your account for DAEX Cloud.`,
           `December 28, 2026 \u2014 DAEX Cloud iPhones on Free: explained that a Free account's Cloud iPhone and its app builds now also run on Revyl's service when they need something NoMac does not offer, as on paid plans.`,
           `December 28, 2026 \u2014 DAEX Free Models now start on in the United States outside California, without asking first: the first time you send a message on one, DAEX starts sending that chat to Gravity or the model's provider, and ads show in it. You can turn them off at any time in Settings \u203a DAEX Cloud. In California, Canada, the United Kingdom and Australia, or with a browser that sends Global Privacy Control, DAEX asks you first. An answer you already gave stays as it is.`,
           `December 28, 2026 \u2014 Updated AI tool logins to reflect that DAEX never copies Codex logins (alongside Claude Code) or retired provider proxy logins to your account or DAEX Cloud, and updated remaining "hours" wording to "credits".`,

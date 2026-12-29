@@ -3806,7 +3806,8 @@ describe("registerIpc sync bridge", () => {
     expect(ipcInvokeTimeoutMs(IPC.remoteRuntimeGetLocalPairingInfo)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserSavedLogins)).toBeGreaterThan(30_000);
     expect(ipcInvokeTimeoutMs(IPC.builtInBrowserFillSavedLogin)).toBeGreaterThan(30_000);
-    expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000); for (const action of ["allowKeychain", "setOnComputer", "signOutEverywhere"]) expect(ipcInvokeTimeoutMs(IPC.providerLoginsCall, [{ action, args: {} }])).toBe(localRuntimeActionIpcTimeoutMs("provider_logins", action));
+    expect(ipcInvokeTimeoutMs(IPC.botsAdoptChat)).toBeGreaterThan(30_000); for (const action of ["setOnComputer", "signOutEverywhere"]) { const timeout = ipcInvokeTimeoutMs(IPC.providerLoginsCall, [{ action, args: {} }]); expect(timeout).toBe(localRuntimeActionIpcTimeoutMs("provider_logins", action)); expect(timeout).toBeGreaterThan(30_000); }
+
     const life = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLifeCall, [{ method }]);
     const launch = (method: string) => ipcInvokeTimeoutMs(IPC.cloudLaneLaunchCall, [{ method }]);
     expect([life("listJobs"), launch("list"), launch("unknown")]).toEqual([30_000, 30_000, 30_000]);

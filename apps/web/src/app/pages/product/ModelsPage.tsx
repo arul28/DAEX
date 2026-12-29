@@ -260,7 +260,7 @@ export function ModelsPage() {
 
       <section id="accounts" className="dx-sheet dx-dark dxp-tint-blue relative scroll-mt-24 overflow-hidden text-white">
         <Container className="py-[clamp(44px,5.5vw,76px)]">
-          <Title lines={["Your accounts,", "on every computer."]} line={<span>API keys and supported logins follow you to every computer and DAEX Cloud. Claude Code and Codex sign in per computer.</span>} dark center />
+          <Title lines={["Your accounts,", "on every computer."]} line={<span>API keys and supported logins follow you to every computer and DAEX Cloud. Claude Code, Codex and Antigravity sign in per computer.</span>} dark center />
           <ScrollTilt className="mx-auto mt-[clamp(24px,3vw,36px)] w-full max-w-[min(980px,calc((100svh-var(--dx-nav-h)-220px)*1.6))]">
             <div className="overflow-hidden rounded-[16px] bg-[#111015] shadow-[0_0_0_1px_rgba(255,255,255,0.1),0_50px_100px_-40px_rgba(4,2,14,0.9)]">
               <Shot

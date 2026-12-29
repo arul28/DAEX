@@ -1,5 +1,5 @@
 /**
- * What ADE knows about an Antigravity sign-in without starting the agent.
+ * What DAEX knows about an Antigravity sign-in without starting the agent.
  *
  * The agy CLI (`agy acp` for chats, the TUI for terminals) keeps its state in
  * `<home>/.gemini/antigravity-cli/` whatever GEMINI_HOME says. The CLI writes
@@ -85,11 +85,6 @@ export { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDE
  */
 export const ANTIGRAVITY_KEYCHAIN_SERVICE = "gemini";
 export const ANTIGRAVITY_KEYRING_USER = "antigravity";
-/** Kept for the sign-in sync's slot API: both Google methods share the one item. */
-export const ANTIGRAVITY_KEYCHAIN_ACCOUNT: Readonly<Partial<Record<AntigravityAuthMethod, string>>> = {
-  "oauth-personal": ANTIGRAVITY_KEYRING_USER,
-  "oauth-business": ANTIGRAVITY_KEYRING_USER,
-};
 
 export function isAntigravityAuthMethod(value: unknown): value is AntigravityAuthMethod {
   return typeof value === "string" && (ANTIGRAVITY_AUTH_METHODS as readonly string[]).includes(value);

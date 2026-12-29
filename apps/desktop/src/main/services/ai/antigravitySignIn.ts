@@ -481,7 +481,7 @@ async function runFlow(flow: Flow): Promise<void> {
     await verifySession(flow, executable);
     if (flow.done) return;
     finish(flow, "succeeded", browserMethod(flow.method) ? "Signed in to Antigravity." : "Antigravity is connected.");
-    void refreshAfterSignIn(flow.method);
+    void refreshAfterSignIn();
   } catch (error) {
     if (flow.done) return;
     logger?.warn("antigravity.sign_in_failed", {
@@ -493,35 +493,8 @@ async function runFlow(flow: Flow): Promise<void> {
   }
 }
 
-/** A new login may be a different account: drop cached verdicts, clear shadowed sync state, and restart idle chats. */
-async function refreshAfterSignIn(method: AntigravityAuthMethod): Promise<void> {
-  if (browserMethod(method)) {
-    try {
-      const { providerLoginSync } = await import("../providerLogins/providerLoginSync");
-      const sync = providerLoginSync();
-      if (sync) {
-        await sync.onLocalSignIn("antigravity");
-      } else {
-        // Unpinned Electron-main onboarding path (no brain sync instance here):
-        // remove DAEX's unchanged applied token file if the OS keyring now holds
-        // the fresh sign-in, without touching applied.json (owned by the brain).
-        const { antigravityKeyringItemExists, invalidateAntigravityAuthCache } = await import("./antigravityAuth");
-        invalidateAntigravityAuthCache();
-        if (await antigravityKeyringItemExists()) {
-          const { resolveDefaultAdeHome } = await import("../../../shared/adeDirNames");
-          const { appliedEntryState, hasAppliedTargets, readAppliedState, removeApplied } = await import("../providerLogins/providerLoginApply");
-          const applied = readAppliedState(resolveDefaultAdeHome())?.applied.antigravity;
-          if (applied && hasAppliedTargets(applied) && appliedEntryState(applied) === "present") {
-            await removeApplied(applied);
-          }
-        }
-      }
-    } catch (error) {
-      logger?.warn("antigravity.sign_in_sync_cleanup_failed", {
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
+// finish() already invalidated the local auth cache. Refresh status and restart idle chats.
+async function refreshAfterSignIn(): Promise<void> {
   try {
     const { noteProviderLoginChanged } = await import("./providerLoginChanged");
     noteProviderLoginChanged("antigravity");
