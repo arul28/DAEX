@@ -18,7 +18,7 @@ import type { ToolMachine } from "./useToolMachines";
  * nothing and says "unknown"), keyed by the chat's code there. iPhone and
  * Android re-read on their device-state events, as their panels do; the
  * screen and App Control re-read when the agent's last call to that tool
- * answers (`rereadKey`). No timer.
+ * answers (`rereadKey`), and every kind when a tool opens (`openTool`). No timer.
  */
 
 export type RemoteDeviceProbe = "running" | "starting" | "off" | "unknown";
@@ -70,8 +70,10 @@ export function useRemoteDeviceProbes(args: {
   chosenRemote: Partial<Record<DeviceKind, ToolMachine>>;
   /** Per kind, changes when the agent's last call to that tool answered. */
   rereadKeys: Partial<Record<DeviceKind, string | number | null>>;
+  /** The tool on screen, null for the picker: opening one reads again. */
+  openTool: string | null;
 }): Partial<Record<DeviceKind, RemoteDeviceProbe>> {
-  const { active, remoteWork, chosenRemote, rereadKeys } = args;
+  const { active, remoteWork, chosenRemote, rereadKeys, openTool } = args;
   const resolvePin = useRemoteWorkPinResolver(active && Object.keys(chosenRemote).length > 0);
   const targets = useMemo(() => {
     const out: Target[] = [];
@@ -125,9 +127,9 @@ export function useRemoteDeviceProbes(args: {
       cancelled = true;
       for (const dispose of disposers) dispose?.();
     };
-    // Keyed on what the targets are (kind, copy, pin key) and the reread keys, not the objects.
+    // Keyed on what the targets are (kind, copy, pin key) the reread keys and the open tool, not the objects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, signature, rereadSignature]);
+  }, [active, signature, rereadSignature, openTool]);
 
   return probes;
 }

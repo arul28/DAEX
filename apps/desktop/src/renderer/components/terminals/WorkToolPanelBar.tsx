@@ -86,13 +86,15 @@ export function WorkToolPanelBar({
   const noun = toolNoun(tile);
   const kind = tile.kind;
   const holdable = holdKindForWorkTool(tile.tool) != null;
+  // No machine can run it: no menu, so no row for one.
+  const hasMenu = kind != null && machinesForKind(kind, machines, tile.machine).length > 0;
   return (
     <ToolHoldBar
       noun={noun}
       color={tile.color}
       hold={hold}
       agentActivity={deviceLive && mode === "agent" ? tile.activity?.text ?? `using the ${noun}` : null}
-      leading={kind ? (
+      leading={kind && hasMenu ? (
         <MachineMenu
           tile={tile}
           kind={kind}

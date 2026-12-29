@@ -148,7 +148,8 @@ struct WorkDeviceSourceBar: View {
     if let selected = selectedOption, selected.isCloudIphone {
       return selected.name
     }
-    if let deviceLabel = nonEmptyTrimmed(deviceLabel) {
+    // Beside the agent's status the row has room for one name: whose device it is.
+    if !showsAgentStatus, let deviceLabel = nonEmptyTrimmed(deviceLabel) {
       return "\(deviceLabel) · \(machineName)"
     }
     return machineName

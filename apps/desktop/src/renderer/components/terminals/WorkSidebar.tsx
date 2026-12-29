@@ -493,7 +493,7 @@ export function WorkSidebar({
     const remote = chosenRemote[kind];
     return remote != null && !remote.isCloudIphone && deviceKindTool(kind, remote) === effectiveTool;
   });
-  const remoteProbes = useRemoteDeviceProbes({ active: active && (!effectiveTool || openDeviceElsewhere), remoteWork, chosenRemote, rereadKeys });
+  const remoteProbes = useRemoteDeviceProbes({ active: active && (!effectiveTool || openDeviceElsewhere), remoteWork, chosenRemote, rereadKeys, openTool: effectiveTool ?? null });
   // A turn of the chat the pane serves runs now: the row says so, or one of
   // its tool calls is still out.
   const turnRunning = Boolean(
