@@ -221,6 +221,8 @@ class ScopePlanner {
   /** XcodeGen specs another one includes, and that one's folder: the project is made there. */
   private readonly specs = new Map<string, string>();
   private readonly ruby = new Set<string>();
+  /** The files a Gemfile loads (fastlane's Pluginfile). */
+  private readonly gemfiles = new Set<string>();
   private readonly strictScripts = new Set<string>();
   private readonly tsconfigs = new Set<string>();
   private readonly packages = new Set<string>();
@@ -479,6 +481,7 @@ class ScopePlanner {
       if (name !== "Podfile") this.selectFolder(dir);
       return this.rubyFile(file);
     }
+    if (name === "Gemfile" || this.gemfiles.has(file)) return this.gemfile(file, dir);
     if (name === "project.yml" || this.specs.has(file)) return this.xcodeGen(file, dir);
     if (name === "package.json") return this.packageJson(file, dir);
     if (name === "pnpm-workspace.yaml" && this.expo) return this.pnpmWorkspace(file, dir);
@@ -1365,6 +1368,43 @@ class ScopePlanner {
       if (!loaded.has(String(index)) && !/^\.{1,2}\//.test(value)) continue;
       for (const one of [...files, ...this.include(`${place}.rb`)]) if (/\.rb$|(?:^|\/)Podfile[^/]*$/.test(one)) await this.rubyFile(one, loader);
     }
+  }
+
+  /** A Gemfile's local gems. The rest of it (versions, groups, sources) names no file. */
+  private async gemfile(file: string, dir: string): Promise<void> {
+    const unclear = (): never => { throw new ScopeUnclear("dynamic_ruby", `${file} uses a gem from a path it works out`); };
+    const load = (place: string): void => {
+      for (const one of this.include(place)) {
+        if (this.gemfiles.has(one)) continue;
+        this.gemfiles.add(one);
+        this.queue.push(one);
+      }
+    };
+    const { code: parsed, strings } = rubyCode(await this.text(file));
+    // What fastlane writes: `plugins_path = File.join(File.dirname(__FILE__), 'fastlane', 'Pluginfile')`.
+    const joined = new RegExp(`(\\w+)\\s*=\\s*File\\.join\\(\\s*(?:File\\.dirname\\(\\s*__FILE__\\s*\\)|__dir__)((?:\\s*,\\s*${RUBY_STRING})+)\\s*\\)`, "g");
+    const code = parsed.replace(joined, (whole, name: string, list: string) => {
+      const steps = [...list.matchAll(new RegExp(RUBY_STRING, "g"))].map((match) => strings[Number(match[1])]!);
+      if (steps.some((step) => step.interpolated) || !new RegExp(`\\beval_gemfile\\s*\\(?\\s*${name}\\b`).test(parsed)) return whole;
+      load(join(dir, steps.map((step) => step.value).join("/")));
+      return `${name} = nil`;
+    });
+    const known = new Set([...parsed.matchAll(joined)].map((match) => match[1]!));
+    // `path: "../x"`, `:path => "../x"`, `path "../x" do`, `eval_gemfile "../x"`.
+    for (const [, word, index, other = ""] of code.matchAll(new RegExp(`(?<![\\w.])(path|glob|eval_gemfile|instance_eval|eval)\\b(?!\\s*=[^>])\\s*(?::|=>)?\\s*\\(?\\s*(?:${RUBY_STRING}|(\\w*))`, "g"))) {
+      if (index === undefined) {
+        if (word !== "eval_gemfile" || !known.has(other)) unclear();
+        continue;
+      }
+      const { value, interpolated } = strings[Number(index)]!;
+      const rest = code.slice(code.indexOf(rubyString(Number(index))) + rubyString(Number(index)).length);
+      if (interpolated || /^\s*[+%.]/.test(rest)) unclear();
+      if (word === "eval_gemfile") load(join(dir, value));
+      else if (word === "path" && !/^[/~]/.test(value)) this.include(join(dir, value));
+      else if (word !== "path" && word !== "glob") unclear();
+    }
+    // `gemspec`: the one beside it, which lists files of its own.
+    if (/(?<![\w.])gemspec\b/.test(code) && !this.isWhole(dir)) this.selectFolder(dir);
   }
 
   // --- XcodeGen, tools ---------------------------------------------------------
