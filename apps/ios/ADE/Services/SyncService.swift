@@ -4950,6 +4950,19 @@ func performIdempotentChatDelete(
       }
       firstError = firstError ?? error
       if attempt == retryWaitsMs.count {
+        // If the final replay's reply was also lost, run one last preflight check
+        // so a chat that reached Recently Deleted still resolves as success.
+        if let beforeRetry, !retryWaitsMs.isEmpty {
+          try? await sleep(retryWaitsMs[0])
+          try Task.checkCancellation()
+          do {
+            if try await beforeRetry() == .alreadyDeleted {
+              return
+            }
+          } catch {
+            // Re-throw the original transport error below.
+          }
+        }
         throw firstError ?? error
       }
     }

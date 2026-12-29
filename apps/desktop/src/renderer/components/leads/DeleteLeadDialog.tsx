@@ -35,7 +35,7 @@ type DeleteLeadDialogProps = {
   onDeleteLeadChat: (
     session: TerminalSessionSummary,
     binding: OpenProjectBinding | null,
-    options: { keepSubagents: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void> },
+    options: { keepSubagents: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void | "proceed" | "already_deleted"> },
   ) => Promise<void>;
   /** Finalizes local UI state when a Lead delete with a lost reply is confirmed in Recently Deleted. */
   onLeadReconciledDeleted?: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => Promise<void> | void;

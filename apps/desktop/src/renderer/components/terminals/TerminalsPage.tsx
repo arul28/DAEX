@@ -1014,7 +1014,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     async (
       session: TerminalSessionSummary,
       runtimePin?: OpenProjectBinding | null,
-      options: { keepSubagents?: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void> } = {},
+      options: { keepSubagents?: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void | "proceed" | "already_deleted"> } = {},
     ) => {
       const label = (session.goal ?? session.title).trim() || "this chat";
       // A caller supplies a binding only when the row was rendered under a

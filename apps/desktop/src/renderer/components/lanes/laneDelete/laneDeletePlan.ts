@@ -794,7 +794,7 @@ export function effectiveRelatedBranches(target: LaneDeleteTarget, work: LaneDel
         isLaneBranch: false,
         isCheckedOut: true,
         existsLocal: true,
-        existsRemote: false,
+        existsRemote: null,
         otherLaneNames: [],
         otherLanesUnchecked: true,
       }];

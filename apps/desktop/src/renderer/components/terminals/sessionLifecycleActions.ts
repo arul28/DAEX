@@ -244,19 +244,21 @@ function waitForReconnectOrDelay(targetId: string | null, delayMs: number): Prom
   });
 }
 
+export type ChatDeleteRetryPreflight = "proceed" | "already_deleted";
+
 async function reconcileOrRetryChatDelete(
   args: { sessionId: string; keepSubagents?: boolean },
   livePin: OpenProjectBinding,
   originalError: unknown,
-  options?: { retryWaitsMs?: readonly number[]; beforeRetry?: () => Promise<void> },
+  options?: { retryWaitsMs?: readonly number[]; beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight> },
 ): Promise<{ recoverable?: boolean } | null> {
   const retryWaitsMs = options?.retryWaitsMs ?? CHAT_DELETE_RETRY_WAITS_MS;
   const targetId = livePin.kind === "remote" ? livePin.targetId : null;
+  const listDeleted = window.ade.agentChat?.listDeleted;
   for (const waitMs of retryWaitsMs) {
     await waitForReconnectOrDelay(targetId, waitMs);
     // Check Recently Deleted first so a chat already deleted before the socket
     // dropped succeeds immediately and preserves Undo (`recoverable: true`).
-    const listDeleted = window.ade.agentChat?.listDeleted;
     if (typeof listDeleted === "function") {
       try {
         const listed = await listDeleted({}, livePin);
@@ -276,7 +278,10 @@ async function reconcileOrRetryChatDelete(
       // Re-verify caller ownership/membership before replaying a delete whose
       // initial send may never have reached the host (e.g. helper reparented during reconnect).
       if (options?.beforeRetry) {
-        await options.beforeRetry();
+        const preflight = await options.beforeRetry();
+        if (preflight === "already_deleted") {
+          return { recoverable: true };
+        }
       }
       // Host `deleteSession` is idempotent: a repeat after a dropped reply either
       // completes the delete or sees it is already gone.
@@ -302,6 +307,24 @@ async function reconcileOrRetryChatDelete(
       if (!isTransientChatDeleteRetryError(retryError)) throw retryError;
     }
   }
+  // If the final replay's reply was also lost, check Recently Deleted one last
+  // time so a completed delete still succeeds and preserves Undo.
+  if (retryWaitsMs.length > 0 && typeof listDeleted === "function") {
+    await waitForReconnectOrDelay(targetId, retryWaitsMs[0] ?? 800);
+    try {
+      const listed = await listDeleted({}, livePin);
+      if (Array.isArray(listed?.chats) && listed.chats.some((chat) => chat.id === args.sessionId)) {
+        return { recoverable: true };
+      }
+    } catch (listError) {
+      if (!isTransientChatDeleteRetryError(listError)) {
+        console.warn("[sessionLifecycle] final Recently Deleted check after lost delete reply failed", {
+          sessionId: args.sessionId,
+          error: listError,
+        });
+      }
+    }
+  }
   throw originalError;
 }
 
@@ -320,7 +343,7 @@ export async function deleteChatOrThrow(
     keepSubagents?: boolean;
     allowAtRest?: boolean;
     retryWaitsMs?: readonly number[];
-    beforeRetry?: () => Promise<void>;
+    beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight>;
   },
 ): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> {
   return await withChatPin(pin, async (target): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> => {

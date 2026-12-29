@@ -1598,7 +1598,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     );
     laneDeleteWarningMessagesRef.current.clear();
     moveAwayFromDeletingLanes(laneIds);
-    void runLaneDelete(picks);
+    void runLaneDelete(picks, undefined, { preflight: true });
   };
 
   // Why a bulk action leaves a lane out, or null when it acts on it: lanes must

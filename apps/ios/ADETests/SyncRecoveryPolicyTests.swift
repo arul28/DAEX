@@ -2962,5 +2962,22 @@ extension SyncRecoveryPolicyTests {
     }
     XCTAssertEqual(sendAttempts, 1)
     XCTAssertEqual(preflightCalls, 1)
+
+    // 4. Final replay whose reply is also lost reconciles via one last preflight check.
+    sendAttempts = 0
+    preflightCalls = 0
+    try await performIdempotentChatDelete(
+      retryWaitsMs: [10], sleep: { _ in },
+      beforeRetry: {
+        preflightCalls += 1
+        return preflightCalls == 1 ? .proceed : .alreadyDeleted
+      },
+      send: {
+        sendAttempts += 1
+        throw lostReply
+      }
+    )
+    XCTAssertEqual(sendAttempts, 2)
+    XCTAssertEqual(preflightCalls, 2)
   }
 }

@@ -90,7 +90,7 @@ export function openLaneDelete(request: LaneDeleteRequest): Promise<LaneDeleteOu
         onConfirm={(picks) => {
           answered = true;
           close();
-          void runLaneDeletes(laneDeleteStoreInFront(), picks).then(({ outcomes }) => resolve(outcomes));
+          void runLaneDeletes(laneDeleteStoreInFront(), picks, undefined, { preflight: true }).then(({ outcomes }) => resolve(outcomes));
         }}
       />
     ));

@@ -86,7 +86,7 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
   const runDelete = useLaneDeleteRun();
   const handleDelete = useCallback((picks: LaneDeletePick[]) => {
     onOpenChange(false);
-    void runDelete(picks);
+    void runDelete(picks, undefined, { preflight: true });
   }, [onOpenChange, runDelete]);
 
   const cloudLaneIds = useMemo(

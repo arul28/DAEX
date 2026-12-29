@@ -113,7 +113,7 @@ export function comparePreflightWork(pick: LaneDeletePick, fresh: LaneDeleteWork
   if (
     (fresh.unchecked && (!work.unchecked || !work.asleep || !fresh.asleep))
     || restedChanged
-    || fresh.asleep !== work.asleep
+    || (work.asleep != null && fresh.asleep !== work.asleep)
     || (work.copyKept && !fresh.copyKept)
     || fresh.running > work.running
     || lossFingerprint(pick, fresh) !== lossFingerprint(pick, work)
@@ -468,9 +468,7 @@ function laneDeleteToastId(picks: readonly LaneDeletePick[]): string {
   const place = picks[0]?.target.place;
   // A move's own notices about the computer use this id too.
   if (picks.length === 1 && place?.kind === "cloud") return `cloud-lane-delete:${place.instanceId}`;
-  if (picks.length <= 1) return `lane-delete:${picks[0]?.target.key ?? "lead"}`;
-  const batchKey = picks.map((pick) => pick.target.key).sort().join("|");
-  return `lane-delete-batch:${batchKey}`;
+  return `lane-delete:${picks[0]?.target.key ?? "lead"}`;
 }
 
 /** The page of the project in front, for a delete that no page of its own started. */
@@ -480,7 +478,7 @@ export function laneDeleteStoreInFront(): AppStoreApi {
 }
 
 export type RunLaneDeletesOptions = {
-  /** Run a preflight check across all selected picks before deleting anything. On by default; pass `false` when the caller already preflighted. */
+  /** Preflight before deleting: omitted preflights local lanes only; `true` preflights both local and cloud lanes; `false` skips preflight when the caller already ran it. */
   preflight?: boolean;
   /** Suppress failure toast when a caller renders inline failures instead of a toast. */
   inlineFailures?: boolean;
@@ -521,14 +519,21 @@ export async function runLaneDeletes(
     dismissible: false,
     replayMask: { title: true },
   });
-  // Run preflight by default even for background deletes (after the dialog has
-  // already closed) so newly switched checkouts or new dirty work abort before
-  // deleting anything and surface via the toast. Callers that already ran their
-  // own preflight (e.g. Delete Lead) pass `preflight: false`.
-  const shouldPreflight = options?.preflight !== false && picks.length > 0;
-  if (shouldPreflight) {
+  // Run preflight by default for local lanes even in background deletes (after
+  // the dialog has closed) so newly switched checkouts, nested repos, or new
+  // dirty work abort before deleting anything. Cloud lanes already run their
+  // own freshness check and confirmation inside `removeCloudLane` unless the
+  // caller explicitly requests full preflight (`preflight: true`). Callers that
+  // already ran their own preflight (e.g. Delete Lead) pass `preflight: false`.
+  const preflightPicks = options?.preflight === false
+    ? []
+    : options?.preflight === true
+      ? picks
+      : picks.filter((pick) => pick.target.place.kind === "local");
+  let effectivePicks: readonly LaneDeletePick[] = picks;
+  if (preflightPicks.length > 0) {
     follow();
-    const check = await preflightLaneDeletePicks(picks);
+    const check = await preflightLaneDeletePicks(preflightPicks);
     if (!check.ok) {
       const blockedOutcomes: LaneDeleteOutcome[] = picks.map((pick) => ({
         pick,
@@ -544,6 +549,10 @@ export async function runLaneDeletes(
       }
       return { outcomes: blockedOutcomes, done: false, preflightFailed: true, freshWork: check.freshWork };
     }
+    effectivePicks = picks.map((pick) => {
+      const fresh = check.freshWork[pick.target.key];
+      return fresh ? { ...pick, work: fresh } : pick;
+    });
   }
 
   const settle = (outcome: LaneDeleteOutcome) => {
@@ -551,8 +560,8 @@ export async function runLaneDeletes(
     follow();
   };
   follow();
-  const here = picks.filter((pick) => pick.target.place.kind === "local");
-  const elsewhere = picks.filter((pick) => pick.target.place.kind !== "local");
+  const here = effectivePicks.filter((pick) => pick.target.place.kind === "local");
+  const elsewhere = effectivePicks.filter((pick) => pick.target.place.kind !== "local");
   await Promise.all([
     runLaneDeleteBatchWithConcurrency(here, async (pick) => {
       settle(await deleteLocalLane(store, pick, pick.target.place.kind === "local" ? pick.target.place.pin : null));
@@ -562,7 +571,7 @@ export async function runLaneDeletes(
       for (const pick of elsewhere) settle(await deleteElsewhere(store, pick, follow));
     })(),
   ]);
-  const all = picks.map((pick) => outcomes.get(pick) ?? { pick, deleted: false, stays: [`${BRAND.NAME} didn't get to it.`] });
+  const all = effectivePicks.map((pick) => outcomes.get(pick) ?? { pick, deleted: false, stays: [`${BRAND.NAME} didn't get to it.`] });
   const rowsDone = all.every((outcome) => outcome.deleted);
   let subjectError: string | null = null;
   if (subject && rowsDone) {

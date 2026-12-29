@@ -3,7 +3,7 @@ import { isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { PartialSavedChatsSettleError } from "../../state/cloudSavedSessionEdits";
 import { readLaneDeleteWork, type LaneDeletePick, type LaneDeleteWork } from "../lanes/laneDelete/laneDeletePlan";
 import { comparePreflightWork } from "../lanes/laneDelete/laneDeleteRun";
-import { deleteChatOrThrow, deleteManyAtRest, releaseChatFromParentOrThrow } from "../terminals/sessionLifecycleActions";
+import { deleteChatOrThrow, deleteManyAtRest, releaseChatFromParentOrThrow, type ChatDeleteRetryPreflight } from "../terminals/sessionLifecycleActions";
 import {
   buildLeadLaneRows, parentOf, readConfirmedDeletedChatIds, readLeadSource, requireSource, withinCheck,
   type LeadLaneRow, type LeadRowChat, type LeadSource,
@@ -63,7 +63,7 @@ export function leadAttempt(input: {
   protectedComputers: ReadonlySet<LeadSource>;
   /** True when deleting the Lead itself can go through saved-chats at rest without waking a sleeping cloud computer. */
   leadDeletesAtRest?: boolean;
-  deleteLead: (beforeRetry?: () => Promise<void>) => Promise<void>;
+  deleteLead: (beforeRetry?: () => Promise<void | ChatDeleteRetryPreflight>) => Promise<void>;
   /** Runs post-delete UI cleanup when `removeLead` reconciles an outcome-unknown Lead delete as already completed. */
   onLeadReconciledDeleted?: () => Promise<void> | void;
   /** Deletes the Lead's own worktree lane as the final step when the user selected it. */
@@ -104,7 +104,7 @@ export function leadAttempt(input: {
     expected: TerminalSessionSummary,
     fresh: ReadonlyMap<string, TerminalSessionSummary>,
     getDeletedIds: () => Promise<ReadonlySet<string> | null>,
-    options?: { reconcileOnly?: boolean },
+    options?: { reconcileOnly?: boolean; allowAlreadyDeletedLead?: boolean },
   ): Promise<"live" | "already_deleted"> {
     const actual = fresh.get(expected.id);
     if (actual) {
@@ -120,7 +120,7 @@ export function leadAttempt(input: {
     const deletedIds = await getDeletedIds();
     if (deletedIds?.has(expected.id)) {
       if (expected.id === lead.id) {
-        if (options?.reconcileOnly || progress.leadDeleted) {
+        if (options?.reconcileOnly || options?.allowAlreadyDeletedLead || progress.leadDeleted) {
           progress.leadDeleted = true;
           return "already_deleted";
         }
@@ -143,6 +143,7 @@ export function leadAttempt(input: {
     row?: LeadLaneRow,
     chat?: TerminalSessionSummary,
     chats?: readonly TerminalSessionSummary[],
+    options?: { allowAlreadyDeletedLead?: boolean },
   ) {
     const { source, answer } = await readLeadSource(original, current);
     const merged = new Map(original.sessions.map((item) => [item.id, item]));
@@ -179,7 +180,7 @@ export function leadAttempt(input: {
     const explicitChats = chats ?? (chat ? [chat] : null);
     if (explicitChats) {
       for (const item of explicitChats) {
-        await verifyExpectedChat(original, row ?? own, item, fresh, getDeletedIds);
+        await verifyExpectedChat(original, row ?? own, item, fresh, getDeletedIds, options);
       }
     }
     // Check all relevant chats on this source.
@@ -230,7 +231,12 @@ export function leadAttempt(input: {
 
   // A saved delete cascades across lanes. A deleted computer's copies can
   // include descendants on another deleted computer (sessionEdits.withSubagents).
-  async function verifyChatsForDelete(row: LeadLaneRow, targetChats: readonly TerminalSessionSummary[], savedDelete: boolean) {
+  async function verifyChatsForDelete(
+    row: LeadLaneRow,
+    targetChats: readonly TerminalSessionSummary[],
+    savedDelete: boolean,
+    options?: { allowAlreadyDeletedLead?: boolean },
+  ) {
     if (savedDelete) {
       if (!row.source.savedKey) throw new Error("The saved computer changed. Reopen Delete Lead.");
       // Only require other `gone` sources that still have remaining work; deleting
@@ -241,7 +247,7 @@ export function leadAttempt(input: {
           .map((source) => verify(source)),
       );
     }
-    await verify(row.source, row, undefined, targetChats);
+    await verify(row.source, row, undefined, targetChats, options);
     if (savedDelete) {
       const now = current();
       for (const source of input.protectedComputers) requireSource(source, now);
@@ -251,10 +257,14 @@ export function leadAttempt(input: {
     }
   }
 
-  async function verifyChat(row: LeadLaneRow, session: TerminalSessionSummary) {
+  async function verifyChat(
+    row: LeadLaneRow,
+    session: TerminalSessionSummary,
+    options?: { allowAlreadyDeletedLead?: boolean },
+  ) {
     const savedDelete = row.source.state === "gone"
       || (row.source.state === "asleep" && (session.id !== lead.id || input.leadDeletesAtRest === true));
-    await verifyChatsForDelete(row, [session], savedDelete);
+    await verifyChatsForDelete(row, [session], savedDelete, options);
   }
 
   function markChatDeletedWithLocked(row: LeadLaneRow, sessionId: string) {
@@ -287,7 +297,10 @@ export function leadAttempt(input: {
         await deleteChatOrThrow(chat.session.id, row.source.pin, {
           permanent: false,
           keepSubagents: true,
-          beforeRetry: async () => { await verifyChat(row, chat.session); },
+          beforeRetry: async () => {
+            await verifyChat(row, chat.session);
+            return finished(row, chat) ? "already_deleted" : "proceed";
+          },
         });
         markChatDeletedWithLocked(row, chat.session.id);
       }
@@ -527,7 +540,10 @@ export function leadAttempt(input: {
     await verifyChat(own, lead);
     if (progress.leadDeleted) return;
     try {
-      await input.deleteLead(async () => { await verifyChat(own, lead); });
+      await input.deleteLead(async () => {
+        await verifyChat(own, lead, { allowAlreadyDeletedLead: true });
+        return progress.leadDeleted ? "already_deleted" : "proceed";
+      });
       progress.leadDeleted = true;
     } catch (error) {
       // The reply was lost, not necessarily the delete: confirm whether the Lead
