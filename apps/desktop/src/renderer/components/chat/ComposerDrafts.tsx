@@ -33,7 +33,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
 import { DraftDetailPanel } from "./DraftDetailPanel";
-import { draftVersionGuard } from "./draftUpdateGuard";
+import { draftVersionGuard, sendDraftNowWithGuards } from "./draftUpdateGuard";
 import {
   attachmentName,
   base64FromDataUrl,
@@ -1376,19 +1376,24 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const sendNow = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
-    await runDraftOperation("Could not send this draft.", async ({ opOwner }) => {
-      if (
-        operationBindingKey !== opOwner.bindingKey
-        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
-      ) {
+    await runDraftOperation("Could not send this draft.", async ({ opOwner, opSeq }) => {
+      const isAuthorized = () => (
+        operationSeqRef.current === opSeq
+        && operationBindingKey === opOwner.bindingKey
+        && isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
+      );
+      if (!isAuthorized()) return;
+      const outcome = await sendDraftNowWithGuards({
+        entryId: entry.id,
+        expected: draftVersionGuard(entry),
+        listDrafts: typeof window.ade?.agentChat?.drafts?.list === "function"
+          ? () => withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin))
+          : null,
+        sendNow: (payload) => withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow(payload, chatPin)),
+        isStillAuthorized: isAuthorized,
+      });
+      if (outcome.status === "superseded" || !isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
         return;
-      }
-      const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id }, chatPin));
-      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
-        return;
-      }
-      if (!result.ok) {
-        throw new Error(result.error?.trim() || "Could not send this draft.");
       }
       if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         await refresh(operationBinding);

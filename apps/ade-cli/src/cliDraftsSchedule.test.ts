@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { AdeDb } from "../../desktop/src/main/services/state/kvDb";
 import { openFreshKvDb } from "../../desktop/src/test/freshKvDb";
 import {
+  claimDraftForManualSend,
   claimScheduledDraft,
   createDraft,
   getDraft,
@@ -21,7 +22,8 @@ function executePlan(
   argv: string[],
   handlers: {
     listDrafts: () => unknown;
-    updateDraft: (args: Record<string, unknown>) => unknown;
+    updateDraft?: (args: Record<string, unknown>) => unknown;
+    sendDraftNow?: (args: Record<string, unknown>) => unknown;
   },
   betweenSteps?: () => void,
 ) {
@@ -37,8 +39,10 @@ function executePlan(
     const action = argsRecord?.action;
     if (action === "listDrafts") {
       values[step.key] = { domain: "chat", action, result: handlers.listDrafts() };
-    } else if (action === "updateDraft") {
+    } else if (action === "updateDraft" && handlers.updateDraft) {
       values[step.key] = { domain: "chat", action, result: handlers.updateDraft(argsRecord?.args ?? {}) };
+    } else if (action === "sendDraftNow" && handlers.sendDraftNow) {
+      values[step.key] = { domain: "chat", action, result: handlers.sendDraftNow(argsRecord?.args ?? {}) };
     } else {
       throw new Error(`Unexpected action ${String(action)}`);
     }
@@ -214,5 +218,52 @@ describe("CLI drafts schedule two-step guarded plan", () => {
       expectedUpdatedAt: createdAt,
       expectedStatus: "draft",
     });
+  });
+
+  it("guards CLI drafts now <id> with observed version, preserves intentional sent resend, and rejects mid-flight races", async () => {
+    const plan = buildCliPlan(["drafts", "now", "draft-1"], parseCliArgs(["drafts", "now", "draft-1"]).options);
+    expect(plan.kind).toBe("execute");
+    expect(await commandStartsComputer(plan.kind === "execute" ? plan.steps : [])).toBe(true);
+
+    const draft = createDraft(db, {
+      text: "Send now via CLI",
+      schedule: {
+        scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+        targetKind: "existing",
+        targetSessionId: "chat-1",
+      },
+    });
+    const fakeSendNow = (args: Record<string, unknown>) => {
+      const claimed = claimDraftForManualSend(db, args);
+      if (!claimed.ok) return { ok: false, error: claimed.error };
+      setDraftStatusIfSending(db, claimed.entry.id, { status: "sent", firedAt: new Date().toISOString() }, claimed.claimToken);
+      return { ok: true };
+    };
+
+    // Scheduler delivers between step 1 (listDrafts) and step 2 (sendDraftNow) -> rejected!
+    const raced = executePlan(
+      ["drafts", "now", draft.id],
+      { listDrafts: () => listDrafts(db), sendDraftNow: fakeSendNow },
+      () => {
+        const claim = claimScheduledDraft(db, draft.id)!;
+        setDraftStatusIfSending(db, draft.id, { status: "sent", firedAt: new Date().toISOString() }, claim);
+      },
+    ) as { ok: boolean; error?: string };
+    expect(raced).toMatchObject({ ok: false, error: expect.stringMatching(/already sent/i) });
+
+    // Explicit intentional CLI `drafts now <sent-id>` observes current `sent` state and succeeds.
+    const seenArgs: Record<string, unknown>[] = [];
+    const resent = executePlan(
+      ["drafts", "now", draft.id],
+      {
+        listDrafts: () => listDrafts(db),
+        sendDraftNow: (args) => {
+          seenArgs.push(args);
+          return fakeSendNow(args);
+        },
+      },
+    ) as { ok: boolean };
+    expect(seenArgs[0]).toMatchObject({ id: draft.id, expectedStatus: "sent" });
+    expect(resent.ok).toBe(true);
   });
 });

@@ -52,6 +52,13 @@ export function draftAttachmentsReady(
  */
 export class DraftDeliveryUnsupportedError extends Error {}
 
+/**
+ * Raised when delivery was definitively deferred *before* sending anything
+ * (e.g. a tracked CLI session is mid-turn and nothing was typed). Distinguishes
+ * safe pre-delivery holds from ambiguous post-dispatch throws in manual sends.
+ */
+export class DraftDeliveryDeferredError extends Error {}
+
 export type DraftDeliveryDeps = {
   now: () => number;
   /** Whether the chat a schedule points at still exists and can receive a turn. */

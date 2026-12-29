@@ -161,6 +161,7 @@ import {
   type AgentChatMoveSteerArgs,
   MAX_DRAFTS,
   type DraftCreateArgs,
+  type DraftSendNowArgs,
   type DraftUpdateArgs,
   type DraftEntry,
   type RemoteRuntimeActionRequest,
@@ -12589,9 +12590,41 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           browserMockDrafts[index] = next;
           return next;
         },
-        sendNow: async ({ id }: { id: string }, _pin?: OpenProjectBinding | null) => {
-          const index = browserMockDrafts.findIndex((entry) => entry.id === id);
+        sendNow: async (args: DraftSendNowArgs, _pin?: OpenProjectBinding | null) => {
+          const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return { ok: false, error: "That draft is gone." };
+          const current = browserMockDrafts[index]!;
+          const currentStatus = current.status ?? (current.kind === "scheduled" ? "scheduled" : "draft");
+          const currentUpdatedAt = current.updatedAt ?? current.createdAt;
+          if (currentStatus === "sending") {
+            return { ok: false, error: "This send is already going out." };
+          }
+          if (currentStatus === "sent" && args.expectedStatus !== "sent") {
+            return { ok: false, error: "This draft was already sent." };
+          }
+          if (args.expectedStatus && currentStatus !== args.expectedStatus) {
+            return {
+              ok: false,
+              error: `This draft changed while you were viewing it (status is now ${currentStatus}). Refresh drafts and try again.`,
+            };
+          }
+          if (args.expectedUpdatedAt && currentUpdatedAt !== args.expectedUpdatedAt) {
+            return {
+              ok: false,
+              error: currentStatus === "sent"
+                ? "This draft was already sent."
+                : "This draft was updated elsewhere while you were viewing it. Refresh drafts and try again.",
+            };
+          }
+          const prevMs = Date.parse(currentUpdatedAt);
+          const nowIso = new Date(Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : 0)).toISOString();
+          browserMockDrafts[index] = {
+            ...current,
+            status: "sent",
+            firedAt: nowIso,
+            lastError: null,
+            updatedAt: nowIso,
+          };
           return { ok: true };
         },
         // Claim-first: the row is consumed and handed back, and a second claim

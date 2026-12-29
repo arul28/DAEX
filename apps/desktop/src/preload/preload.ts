@@ -1067,6 +1067,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
   AgentChatGetTurnFileDiffArgs,
   AgentChatSession,
@@ -11415,7 +11416,7 @@ const adeBridge = {
       delete: bindScopedInvoke<DraftDeleteArgs, boolean>("chat", "deleteDraft", IPC.agentChatDraftsDelete),
       update: bindScopedInvoke<DraftUpdateArgs, DraftEntry | null>("chat", "updateDraft", IPC.agentChatDraftsUpdate),
       claim: bindScopedInvoke<DraftClaimArgs, DraftEntry | null>("chat", "claimDraft", IPC.agentChatDraftsClaim),
-      sendNow: bindScopedInvoke<DraftDeleteArgs, { ok: boolean; error?: string }>("chat", "sendDraftNow", IPC.agentChatDraftsSendNow),
+      sendNow: bindScopedInvoke<DraftSendNowArgs, { ok: boolean; error?: string }>("chat", "sendDraftNow", IPC.agentChatDraftsSendNow),
     },
     claudePluginUi: {
       get: bindScopedInvoke<ClaudePluginUiGetArgs, ClaudePluginUiSnapshot>("chat", "getClaudePluginUi", IPC.agentChatClaudePluginUiGet),

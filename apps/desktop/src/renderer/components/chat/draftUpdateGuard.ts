@@ -1,6 +1,7 @@
 import type {
   DraftEntry,
   DraftScheduleInput,
+  DraftSendNowArgs,
   DraftStatus,
   DraftUpdateArgs,
 } from "../../../shared/types";
@@ -118,4 +119,85 @@ export async function rescheduleDraftWithGuards(args: {
   });
   if (!updated) throw new Error("That draft was taken on another machine.");
   return { status: "updated", entry: updated };
+}
+
+/**
+ * Compare a freshly-read row against the version captured when the draft panel
+ * was opened before issuing "Send now". Protects legacy hosts that do not yet
+ * enforce `expectedUpdatedAt` / `expectedStatus` on `chat.sendDraftNow`.
+ */
+export function draftSendNowConflictMessage(
+  latest: Pick<DraftEntry, "createdAt" | "updatedAt" | "kind" | "status">,
+  expected: DraftVersionGuard,
+): string | null {
+  const latestGuard = draftVersionGuard(latest);
+  if (latestGuard.expectedStatus === "sending") {
+    return "This send is already going out.";
+  }
+  if (latestGuard.expectedStatus === "sent" && expected.expectedStatus !== "sent") {
+    return "This draft was already sent.";
+  }
+  if (latestGuard.expectedStatus !== expected.expectedStatus) {
+    return `This draft changed while you were viewing it (status is now ${latestGuard.expectedStatus}). Refresh drafts and try again.`;
+  }
+  if (
+    expected.expectedUpdatedAt
+    && latestGuard.expectedUpdatedAt
+    && latestGuard.expectedUpdatedAt !== expected.expectedUpdatedAt
+  ) {
+    return latestGuard.expectedStatus === "sent"
+      ? "This draft was already sent."
+      : "This draft was updated elsewhere while you were viewing it. Refresh drafts and try again.";
+  }
+  return null;
+}
+
+export type SendDraftNowResult =
+  | { status: "sent" }
+  | { status: "superseded" };
+
+/**
+ * Send a draft immediately with optimistic version guards plus a targeted
+ * preflight check so stale panels cannot trigger duplicate sends on older hosts.
+ */
+export async function sendDraftNowWithGuards(args: {
+  entryId: string;
+  expected: DraftVersionGuard;
+  listDrafts?: (() => Promise<DraftEntry[]>) | null;
+  sendNow: (payload: DraftSendNowArgs) => Promise<{ ok: boolean; error?: string }>;
+  isStillAuthorized?: () => boolean;
+}): Promise<SendDraftNowResult> {
+  const authorized = () => args.isStillAuthorized?.() ?? true;
+  if (!authorized()) return { status: "superseded" };
+
+  if (args.listDrafts) {
+    let listed: DraftEntry[] | null = null;
+    try {
+      const result = await args.listDrafts();
+      if (Array.isArray(result)) listed = result;
+    } catch (listError) {
+      if (!authorized()) return { status: "superseded" };
+      if (!isUnsupportedRemoteCommandError(listError)) {
+        throw listError;
+      }
+    }
+    if (!authorized()) return { status: "superseded" };
+    if (listed) {
+      const latest = listed.find((candidate) => candidate.id === args.entryId);
+      if (latest) {
+        const conflict = draftSendNowConflictMessage(latest, args.expected);
+        if (conflict) throw new Error(conflict);
+      }
+    }
+  }
+
+  if (!authorized()) return { status: "superseded" };
+  const result = await args.sendNow({
+    id: args.entryId,
+    ...args.expected,
+  });
+  if (!result.ok) {
+    throw new Error(result.error?.trim() || "Could not send this draft.");
+  }
+  return { status: "sent" };
 }

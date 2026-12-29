@@ -972,6 +972,129 @@ export function claimScheduledDraft(db: DraftDb, id: string): string | null {
   return claimedAt;
 }
 
+export type ManualDraftClaimResult =
+  | {
+    ok: true;
+    entry: DraftEntry;
+    claimToken: string;
+    previousStatus: DraftStatus;
+  }
+  | {
+    ok: false;
+    error: string;
+  };
+
+function draftSendNowConflictError(
+  row: DraftRow,
+  guards: { expectedUpdatedAt: string | null; expectedStatus: DraftStatus | null },
+): string | null {
+  const currentStatus = asEnum(row.status, DRAFT_STATUSES) ?? "draft";
+  const currentUpdatedAt = row.updated_at ?? row.created_at;
+
+  if (currentStatus === "sending") {
+    return "This send is already going out.";
+  }
+  // Prevent stale panels or unversioned calls from re-sending an already-sent
+  // draft. Explicit intentional resend (e.g. CLI `daex drafts now <sent-id>`)
+  // must observe and pass `expectedStatus: "sent"` plus current `updatedAt`.
+  if (currentStatus === "sent" && guards.expectedStatus !== "sent") {
+    return "This draft was already sent.";
+  }
+  if (guards.expectedStatus !== null && currentStatus !== guards.expectedStatus) {
+    return `This draft changed while you were viewing it (status is now ${currentStatus}). Refresh drafts and try again.`;
+  }
+  if (guards.expectedUpdatedAt !== null && currentUpdatedAt !== guards.expectedUpdatedAt) {
+    return currentStatus === "sent"
+      ? "This draft was already sent."
+      : "This draft was updated elsewhere while you were viewing it. Refresh drafts and try again.";
+  }
+  return null;
+}
+
+/**
+ * Atomically claim any eligible draft for immediate manual delivery ("Send now").
+ *
+ * Every manual send takes a `sending` claim token in `updated_at` so concurrent
+ * manual sends, stale panels after scheduler delivery or text edits, and
+ * lost-reply retries cannot deliver the same draft twice.
+ */
+export function claimDraftForManualSend(db: DraftDb, value: unknown): ManualDraftClaimResult {
+  const args = typeof value === "string" ? { id: value } : objectRecord(value);
+  const id = optionalString(args.id);
+  if (!id) return { ok: false, error: "A draft id is required." };
+
+  let expectedUpdatedAt: string | null = null;
+  if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null) {
+    const parsed = optionalString(args.expectedUpdatedAt);
+    if (!parsed) return { ok: false, error: "Expected draft version is invalid." };
+    expectedUpdatedAt = parsed;
+  }
+  let expectedStatus: DraftStatus | null = null;
+  if (args.expectedStatus !== undefined && args.expectedStatus !== null) {
+    const parsed = asEnum(args.expectedStatus, DRAFT_STATUSES);
+    if (!parsed) return { ok: false, error: "Expected draft status is invalid." };
+    expectedStatus = parsed;
+  }
+
+  const existing = db.get<DraftRow>(
+    `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
+    [id],
+  );
+  if (!existing) return { ok: false, error: "That draft is gone." };
+
+  const preCheckError = draftSendNowConflictError(existing, { expectedUpdatedAt, expectedStatus });
+  if (preCheckError) return { ok: false, error: preCheckError };
+
+  const previousStatus = asEnum(existing.status, DRAFT_STATUSES) ?? "draft";
+  const claimedAt = nextUpdatedAt(existing.updated_at, existing.created_at);
+  const whereClauses = [
+    "id = ?",
+    "coalesce(status, 'draft') != 'sending'",
+  ];
+  const whereValues: SqlValue[] = [id];
+  if (expectedStatus !== "sent") {
+    whereClauses.push("coalesce(status, 'draft') != 'sent'");
+  }
+  if (expectedUpdatedAt !== null) {
+    whereClauses.push("coalesce(updated_at, created_at) = ?");
+    whereValues.push(expectedUpdatedAt);
+  }
+  if (expectedStatus !== null) {
+    whereClauses.push("coalesce(status, 'draft') = ?");
+    whereValues.push(expectedStatus);
+  }
+  const sql = `update prompt_stashes set status = 'sending', updated_at = ? where ${whereClauses.join(" and ")}`;
+  const sqlValues: SqlValue[] = [claimedAt, ...whereValues];
+  const changed = db.runChanged
+    ? db.runChanged(sql, sqlValues)
+    : (() => {
+        db.run(sql, sqlValues);
+        const post = db.get<{ status: string | null; updated_at: string | null }>(
+          "select status, updated_at from prompt_stashes where id = ? limit 1",
+          [id],
+        );
+        return post?.status === "sending" && post?.updated_at === claimedAt ? 1 : 0;
+      })();
+  if (changed !== 1) {
+    const latest = db.get<DraftRow>(
+      `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
+      [id],
+    );
+    if (!latest) return { ok: false, error: "That draft is gone." };
+    return {
+      ok: false,
+      error: draftSendNowConflictError(latest, { expectedUpdatedAt, expectedStatus })
+        ?? "This draft changed while you were viewing it. Refresh drafts and try again.",
+    };
+  }
+  return {
+    ok: true,
+    entry: fromRow(existing, currentSiteId(db)),
+    claimToken: claimedAt,
+    previousStatus,
+  };
+}
+
 /**
  * Record an outcome only while THIS claim still owns the row.
  *

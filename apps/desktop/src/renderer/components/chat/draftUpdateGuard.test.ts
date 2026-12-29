@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DraftEntry, DraftScheduleInput, DraftUpdateArgs } from "../../../shared/types";
+import type { DraftEntry, DraftScheduleInput, DraftSendNowArgs, DraftUpdateArgs } from "../../../shared/types";
 import type { SyncRemoteCommandDescriptor } from "../../../shared/types/sync";
 import type { AdeSyncClient } from "../../webclient/sync";
 import { createAgentChatNamespace } from "../../webclient/adapter/agentChat";
@@ -11,6 +11,7 @@ import type { AdapterEvents, AdapterInfra } from "../../webclient/adapter/types"
 import {
   draftVersionGuard,
   rescheduleDraftWithGuards,
+  sendDraftNowWithGuards,
 } from "./draftUpdateGuard";
 
 const PIN = {
@@ -51,6 +52,7 @@ function webAgentChatFixture(sendCommand: AdeSyncClient["sendCommand"]) {
   const descriptors: SyncRemoteCommandDescriptor[] = [
     { action: "chat.listDrafts", scope: "project", policy: { viewerAllowed: true } },
     { action: "chat.updateDraft", scope: "project", policy: { viewerAllowed: true } },
+    { action: "chat.sendDraftNow", scope: "project", policy: { viewerAllowed: true } },
   ];
   const client = {
     getStatus: () => ({ selectedEnvId: "env-1", activeProjectId: "project-1", state: "connected" }),
@@ -195,5 +197,44 @@ describe("draftUpdateGuard and webclient drafts.update seam", () => {
       expectedUpdatedAt: "2026-12-29T08:58:00.000Z",
       expectedStatus: "scheduled",
     }, PIN)).rejects.toThrow(/already sent/i);
+  });
+
+  it("guards legacy-host Send now with preflight and forwards version guards over webclient drafts.sendNow", async () => {
+    const opened = makeDraft();
+    const expected = draftVersionGuard(opened);
+
+    for (const [label, latestRow, pattern] of [
+      ["sent", makeDraft({ status: "sent", firedAt: "2026-12-29T09:00:00.000Z", updatedAt: "2026-12-29T09:00:01.000Z" }), /already sent/i],
+      ["sending", makeDraft({ status: "sending", updatedAt: "2026-12-29T09:00:00.000Z" }), /already going out/i],
+      ["edited elsewhere", makeDraft({ text: "Changed text", updatedAt: "2026-12-29T08:59:00.000Z" }), /updated elsewhere/i],
+    ] as const) {
+      const sendNow = vi.fn(async (_payload: DraftSendNowArgs) => ({ ok: true }));
+      await expect(sendDraftNowWithGuards({
+        entryId: opened.id,
+        expected,
+        listDrafts: async () => [latestRow],
+        sendNow,
+      }), label).rejects.toThrow(pattern);
+      expect(sendNow).not.toHaveBeenCalled();
+    }
+
+    // When unchanged, sends through webclient drafts.sendNow with version guards intact.
+    const sendCommand = vi.fn(async (action: string, args: Record<string, unknown>) => {
+      if (action === "chat.listDrafts") return [opened];
+      expect(action).toBe("chat.sendDraftNow");
+      expect(args).toMatchObject({
+        id: opened.id,
+        expectedUpdatedAt: opened.updatedAt,
+        expectedStatus: "scheduled",
+      });
+      return { ok: true };
+    }) as unknown as AdeSyncClient["sendCommand"];
+    const agentChat = webAgentChatFixture(sendCommand);
+    await expect(sendDraftNowWithGuards({
+      entryId: opened.id,
+      expected,
+      listDrafts: () => agentChat.drafts!.list(PIN),
+      sendNow: (payload) => agentChat.drafts!.sendNow(payload, PIN),
+    })).resolves.toEqual({ status: "sent" });
   });
 });

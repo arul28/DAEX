@@ -573,6 +573,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
   AgentChatGetTurnFileDiffArgs,
   AgentChatSession,
@@ -3670,7 +3671,7 @@ declare global {
           ) => Promise<boolean>;
           /** Deliver now, whatever the fire time; keeps the schedule armed. */
           sendNow: (
-            args: DraftDeleteArgs,
+            args: DraftSendNowArgs,
             pin: OpenProjectBinding,
           ) => Promise<{ ok: boolean; error?: string }>;
         };

@@ -617,6 +617,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
   AgentCliTypeArgs,
   AgentCliTypeResult,
@@ -10168,9 +10169,13 @@ export function registerIpc({
 
   handle(IPC.agentChatDraftsSendNow, async (
     _event,
-    arg: DraftDeleteArgs,
+    arg: DraftSendNowArgs,
   ): Promise<{ ok: boolean; error?: string }> => {
-    return await ensureAgentChatContext().agentChatService.sendDraftNow(arg?.id ?? "");
+    return await ensureAgentChatContext().agentChatService.sendDraftNow({
+      id: arg?.id ?? "",
+      ...(arg?.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: arg.expectedUpdatedAt } : {}),
+      ...(arg?.expectedStatus !== undefined ? { expectedStatus: arg.expectedStatus } : {}),
+    });
   });
 
   handle(IPC.agentChatTypeIntoCli, async (

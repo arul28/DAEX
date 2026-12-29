@@ -17925,7 +17925,32 @@ function buildDraftsNowPlan(args: string[]): CliPlan {
   return {
     kind: "execute",
     label: "drafts now",
-    steps: [draftsActionStep("sendDraftNow", { id })],
+    steps: [
+      actionStep("existing", "chat", "listDrafts", {}),
+      {
+        key: "result",
+        method: "ade/actions/call",
+        calls: { name: "run_ade_action", domain: "chat", action: "sendDraftNow" },
+        params: (values) => {
+          const existing = findDraftById(draftEntriesFromResult(values.existing), id);
+          if (!existing) {
+            throw new CliUsageError(`No draft ${id} on this machine; it may have been sent or taken.`);
+          }
+          return {
+            name: "run_ade_action",
+            arguments: {
+              domain: "chat",
+              action: "sendDraftNow",
+              args: {
+                id,
+                ...draftUpdateVersionGuards(existing),
+              },
+            },
+          };
+        },
+        unwrapToolResult: true,
+      },
+    ],
     shapeResult: (values) => {
       const raw = unwrapActionEnvelope(values.result);
       const record: JsonObject = isRecord(raw) ? raw : {};

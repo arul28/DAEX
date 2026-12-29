@@ -9034,6 +9034,12 @@ export type DraftDeleteArgs = DraftIdArgs;
  */
 export type DraftClaimArgs = DraftIdArgs;
 
+/** Deliver a draft immediately, optionally guarded on the version the caller saw. */
+export type DraftSendNowArgs = DraftIdArgs & {
+  expectedUpdatedAt?: string;
+  expectedStatus?: DraftStatus;
+};
+
 /** Update a draft in place: edit its text, or retime/reconfigure a schedule. */
 export type DraftUpdateArgs = {
   id: string;
