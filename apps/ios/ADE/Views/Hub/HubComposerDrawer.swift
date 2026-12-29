@@ -666,10 +666,8 @@ struct HubInlineComposer: View {
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: adsOffModelId) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
-    .onChange(of: cloudKeyScope) { _, _ in
-      confirmedCloudKey = nil
-      confirmedGoogleSignIn = nil
-    }
+    .onChange(of: cloudKeyScope) { _, _ in confirmedCloudKey = nil }
+    .onChange(of: cloudSignInScope) { _, _ in confirmedGoogleSignIn = nil }
     .task(id: cloudKeyScope) {
       if pickedMachineIsCloud, ["claude", "codex", "antigravity"].contains(provider) {
         await cloudLaunches.loadCatalogIfNeeded(using: syncService)
@@ -1945,15 +1943,21 @@ struct HubInlineComposer: View {
     let credential = workLaunchCredential(modelId, option: selectedModelOption, catalog: entry)
     return WorkCloudChatRoute.credential(
       onCloud: pickedMachineIsCloud, provider: provider, cli: sessionMode == .cli, modelCredential: credential,
-      choseKey: confirmedCloudKey == cloudKeyScope, choseGoogle: confirmedGoogleSignIn == cloudKeyScope
+      choseKey: confirmedCloudKey == cloudKeyScope, choseGoogle: confirmedGoogleSignIn == cloudSignInScope
     )
   }
 
   private var cloudKeyScope: [String] {
     let version = cloudLaunches.accountSignIns?.launchKeyVersion(provider)?.value ?? ""
-    return [version, AccountService.shared.identity?.userId ?? "", pickedProjectId,
-            pickedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
-            provider, modelId, String(describing: sessionMode)]
+    return cloudSignInScope + [version]
+  }
+
+  // Replacing a Gemini key revokes a one-time key choice. It must never
+  // change a draft the person explicitly chose to send with Google.
+  private var cloudSignInScope: [String] {
+    [AccountService.shared.identity?.userId ?? "", pickedProjectId,
+     pickedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
+     provider, modelId, String(describing: sessionMode)]
   }
 
   var cloudRoute: WorkCloudChatRoute {
@@ -1980,7 +1984,7 @@ struct HubInlineComposer: View {
   // account default must never bill a draft shown as using Google.
   var googleSignInForCloudChat: Bool {
     pickedMachineIsCloud && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
-      && (confirmedGoogleSignIn == cloudKeyScope || cloudKeyState != .automatic)
+      && (confirmedGoogleSignIn == cloudSignInScope || cloudKeyState != .automatic)
   }
 
   private var cloudBillingNote: WorkCloudChatBillingNote? {
@@ -1998,7 +2002,7 @@ struct HubInlineComposer: View {
       },
       onUsePlan: {
         confirmedCloudKey = nil
-        if google { confirmedGoogleSignIn = cloudKeyScope }
+        if google { confirmedGoogleSignIn = cloudSignInScope }
         else { sessionMode = .cli }
       }
     )

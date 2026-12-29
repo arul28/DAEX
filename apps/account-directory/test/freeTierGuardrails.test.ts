@@ -187,7 +187,7 @@ describe("the Free plan's 60 GB of disk", () => {
     create: () => post("/cloud/instances", { type: "default", resources: { cpu: 2, memory: 4 } }),
     launch: () => post("/cloud/launches", {
       launchId: "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a11", kind: "chat", sizeId: "small", project: { origin: "https://github.com/acme/widgets" },
-      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Go on." },
+      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Go on." },
     }),
     copy: () => post(`/cloud/instances/${INSTANCE}/fork`, {}),
     grow: () => resize({ disk: Number(computer(harness).disk_gb) + 4 }),

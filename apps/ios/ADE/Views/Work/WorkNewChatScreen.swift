@@ -1116,7 +1116,7 @@ struct WorkNewChatScreen: View {
     return WorkCloudChatRoute.credential(
       onCloud: isCloudTargetForSignIn, provider: provider, cli: sessionMode == .cli, modelCredential: credential,
       accountId: selectedLaunchAccountId, choseKey: confirmedCloudKey == cloudKeyScope,
-      choseGoogle: confirmedGoogleSignIn == cloudKeyScope
+      choseGoogle: confirmedGoogleSignIn == cloudSignInScope
     )
   }
 
@@ -1126,9 +1126,15 @@ struct WorkNewChatScreen: View {
 
   private var cloudKeyScope: [String] {
     let version = cloudLaunches.accountSignIns?.launchKeyVersion(provider)?.value ?? ""
-    return [version, AccountService.shared.identity?.userId ?? "", activeProjectId ?? "",
-            selectedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
-            provider, modelId, String(describing: sessionMode), selectedPreset?.id ?? ""]
+    return cloudSignInScope + [version]
+  }
+
+  // Replacing a Gemini key revokes a one-time key choice. It must never
+  // change a draft the person explicitly chose to send with Google.
+  private var cloudSignInScope: [String] {
+    [AccountService.shared.identity?.userId ?? "", activeProjectId ?? "",
+     selectedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
+     provider, modelId, String(describing: sessionMode), selectedPreset?.id ?? ""]
   }
 
   private func useCloudKeyOnce() {
@@ -1180,7 +1186,7 @@ struct WorkNewChatScreen: View {
   // account default must never bill a draft shown as using Google.
   var googleSignInForCloudChat: Bool {
     isCloudTargetForSignIn && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
-      && (confirmedGoogleSignIn == cloudKeyScope || cloudKeyState != .automatic)
+      && (confirmedGoogleSignIn == cloudSignInScope || cloudKeyState != .automatic)
   }
 
   private var cloudBillingNote: WorkCloudChatBillingNote? {
@@ -1196,7 +1202,7 @@ struct WorkNewChatScreen: View {
       onUseKey: useCloudKeyOnce,
       onUsePlan: {
         confirmedCloudKey = nil
-        if google { confirmedGoogleSignIn = cloudKeyScope }
+        if google { confirmedGoogleSignIn = cloudSignInScope }
         else { sessionMode = .cli }
       }
     )
@@ -1670,10 +1676,8 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
-    .onChange(of: cloudKeyScope) { _, _ in
-      confirmedCloudKey = nil
-      confirmedGoogleSignIn = nil
-    }
+    .onChange(of: cloudKeyScope) { _, _ in confirmedCloudKey = nil }
+    .onChange(of: cloudSignInScope) { _, _ in confirmedGoogleSignIn = nil }
     .onChange(of: selectedLaunchAccountId) { _, account in
       if account != nil { confirmedCloudKey = nil }
     }

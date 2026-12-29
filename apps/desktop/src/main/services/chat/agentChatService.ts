@@ -78112,12 +78112,10 @@ export function createAgentChatService(args: {
       if (!codexRolloutStartsWithThread(mainContent.toString("utf8", 0, 512 * 1024), transport.nativeSessionId)) {
         throw new Error("The imported Codex history does not match the original conversation.");
       }
-      // Keep the snapshot out of sessions/. A prior import or a local chat
-      // with this id must neither supply nor lose its own history.
+      // Stage outside the configured home. A linked project folder must
+      // never become the parent of our recursive cleanup.
       const runtime = await ensureCodexSessionRuntime(args.managed);
-      const codexHome = codexHomeDir(codexLaunchByRuntime.get(runtime)?.env ?? buildAgentRuntimeEnv(args.managed));
-      await fs.promises.mkdir(codexHome, { recursive: true });
-      const stagingDir = await fs.promises.mkdtemp(path.join(codexHome, ".daex-fork-"));
+      const stagingDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-codex-fork-"));
       let forkResponse: CodexThreadLifecycleResponse;
       try {
         const snapshot = path.join(stagingDir, "rollout.jsonl");
