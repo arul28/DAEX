@@ -858,11 +858,15 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       frames={null}
       onThreeUnavailable={setBodyFailure}
       railInset={DEVICE_RAIL_WIDTH}
-      // A page's view lies over the pane: the recording pill needs a place beside it.
-      // In 3D its top edge is under the card, so a phone zoomed past it goes
-      // behind the card and is not cut in the open. Flat starts below the card:
-      // a page's view lies over everything the pane draws.
-      className={cn("bg-transparent", effectiveMode === "3d" ? "-mt-6" : "mb-2.5", frames.source.kind === "native" && recordingSince != null && "pb-12")}
+      className={cn(
+        "bg-transparent",
+        // A zoomed 3D phone can tuck behind the raised card. The failure
+        // strip has no such stacking layer, so leave its controls clear.
+        effectiveMode === "3d" && !failure && "-mt-6",
+        effectiveMode === "flat" && "mb-2.5",
+        // A native page lies over the pane: leave room for the recording pill.
+        frames.source.kind === "native" && recordingSince != null && "pb-12",
+      )}
     />
   );
 
