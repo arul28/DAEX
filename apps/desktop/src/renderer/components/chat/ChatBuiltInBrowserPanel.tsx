@@ -482,6 +482,8 @@ export function ChatBuiltInBrowserPanel({
   const [attachmentAck, setAttachmentAck] = useState<string | null>(null);
   const [, setLastScreenshot] = useState<BuiltInBrowserScreenshot | null>(null);
   const [captureBase, setCaptureBase] = useState<BuiltInBrowserScreenshot | null>(null);
+  // The capture on screen now, so a slow older one cannot close a newer one.
+  const activeCaptureBase = useRef<BuiltInBrowserScreenshot | null>(null);
   const [captureSelection, setCaptureSelection] = useState<BrowserCaptureSelection | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
@@ -1354,6 +1356,7 @@ export function ChatBuiltInBrowserPanel({
 
   const restoreLiveBrowserView = useCallback(() => {
     captureModeRef.current = false;
+    activeCaptureBase.current = null;
     setCaptureBase(null);
     setCaptureSelection(null);
     window.requestAnimationFrame(() => reportBounds());
@@ -1759,6 +1762,7 @@ export function ChatBuiltInBrowserPanel({
       }
       setLastScreenshot(screenshot);
       captureModeRef.current = true;
+      activeCaptureBase.current = screenshot;
       setCaptureBase(screenshot);
       setCaptureSelection(null);
       await hideNativeBrowserView();
@@ -1802,6 +1806,7 @@ export function ChatBuiltInBrowserPanel({
         const pointResult = await api.selectPoint(withBrowserScope({ x: domPoint.x, y: domPoint.y, includeScreenshot: false }), runtimePinRef.current);
         domItem = normalizeSelectionResult(pointResult, statusRef.current);
       } catch (error) {
+        if (!current()) return;
         setMessage({ tone: "error", text: `Captured region, but DOM point context failed: ${errorMessage(error)}` });
       }
     }
@@ -1875,8 +1880,7 @@ export function ChatBuiltInBrowserPanel({
       force: true,
       label: domItem ? "Browser capture + DOM attached." : "Browser capture attached.",
     });
-    restoreLiveBrowserView();
-  }, [agentChatApi, attachBrowserContextItem, chatPaneScope, captureBase, captureScope, onAddAttachment, onAddContext, restoreLiveBrowserView, runtimePin, sessionId, withBrowserScope]);
+  }, [agentChatApi, attachBrowserContextItem, chatPaneScope, captureBase, captureScope, onAddAttachment, onAddContext, runtimePin, sessionId, withBrowserScope]);
 
   const handleBrowserCapturePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
     if (!captureImageDataUrl || !captureBase?.width || !captureBase.height) return;
@@ -1918,9 +1922,18 @@ export function ChatBuiltInBrowserPanel({
       return;
     }
     void runBusy("screenshot", async () => {
-      await addBrowserCaptureContext(activeCaptureFrame);
+      const account = accountReadStamp();
+      try {
+        await addBrowserCaptureContext(activeCaptureFrame);
+      } catch (error) {
+        // After a switch, this error belongs to the previous chat.
+        if (activeCaptureScope.current === captureScope && isAccountReadCurrent(account)) throw error;
+      } finally {
+        // A refused or failed attach must bring the page back too.
+        if (activeCaptureBase.current === captureBase) restoreLiveBrowserView();
+      }
     });
-  }, [activeCaptureFrame, addBrowserCaptureContext, captureSelection, runBusy]);
+  }, [activeCaptureFrame, addBrowserCaptureContext, captureBase, captureScope, captureSelection, restoreLiveBrowserView, runBusy]);
 
   const cancelBrowserCapture = useCallback((event?: PointerEvent<HTMLDivElement>) => {
     if (event?.currentTarget.hasPointerCapture(event.pointerId)) {

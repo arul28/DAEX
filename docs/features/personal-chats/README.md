@@ -205,8 +205,9 @@ files. Use this binding only for files. `useDraftAttachmentTransfer` copies
 them to the new machine and blocks Send until they arrive. Pending uploads
 can finish on the original machine and transfer from there. If the new
 destination already owns other files in the draft, retry the late upload
-on that destination. Capture a new screenshot if the machine changes during
-a capture or crop.
+on that destination. Finish moving all files before saving or reverting an
+image edit. Capture a new screenshot if the machine changes during a capture
+or crop.
 
 Once a first message is sending, its destination stays fixed. Switching
 computers opens a separate pane. The first chat joins the list when ready
@@ -214,7 +215,10 @@ without taking focus. Once the computer accepts the message, the new pane
 clears the original prompt only if it is still unchanged. A transfer can
 change a file's path without changing the draft. Editing a file or typing
 a new prompt keeps the draft. Switching accounts cancels pending delivery
-before dispatch. A request already sent can still finish.
+before dispatch, including messages waiting behind a send in an existing
+chat. A request already sent can still finish. If a first message is accepted
+after an account change, only the unchanged draft record saved at dispatch
+can be removed. The reply leaves the current account's composer alone.
 
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per
