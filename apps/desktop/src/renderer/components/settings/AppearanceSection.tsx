@@ -484,8 +484,9 @@ function BackgroundPicker() {
   const hiDpi = useSyncExternalStore(subscribeHiDpi, readHiDpi);
   const screen = useScreenPixels();
   const pickedId = scenePrefs.mode === "image" ? scenePrefs.imageId : null;
-  // The veil on screen: the web client's default has a stronger one in a light theme.
-  const dim = active.kind === "image" ? active.dim : scenePrefs.dim;
+  // The web client's default has a stronger veil in a light theme, also while its picture is not on show.
+  const theme = useAppStore((s) => s.theme);
+  const dim = isWebDefaultScene(scenePrefs) ? webDefaultDim(theme) : scenePrefs.dim;
   const usingPicture = scenePrefs.mode === "image" || scenePrefs.mode === "shuffle";
   const hasMatchedScene =
     scenePrefs.mode === "plain"

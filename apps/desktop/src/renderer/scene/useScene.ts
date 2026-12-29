@@ -14,7 +14,7 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 import { getAppearanceState, useAppearanceStore } from "../state/appearanceStore";
 import { isWebClientMode } from "../lib/webClientMode";
-import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene, type ScenePreferences, type SceneTexture } from "./scenePreferences";
+import { DEFAULT_SCENE_IMAGE_ID, DEFAULT_SCENE_PREFERENCES, isWebDefaultScene, type ScenePreferences, type SceneTexture } from "./scenePreferences";
 import { BUNDLED_SCENES, findBundledScene, isUserSceneId, readScreenPixels, sceneFitsScreen, sceneSrcForScreen, type BundledScene, type ScreenPixels } from "./sceneLibrary";
 import { extractScenePalette, type ScenePalette } from "./scenePalette";
 import { listUserScenes, subscribeUserScenes, userSceneUrl, type UserSceneSummary } from "./userScenes";
@@ -423,7 +423,10 @@ export function useActiveScene(options: { untouched?: ScenePreferences; observeO
     url: bundled
       ? untouchedDefault && bundled.signIn ? bundled.signIn.src : sceneSrcForScreen(bundled, screen)
       : entry?.url ?? lastUrlById.get(id) ?? null,
-    position: bundled?.position ?? "50% 50%",
+    // A click on the picture already shown by default must not move it.
+    position: isWebClientMode() && id === DEFAULT_SCENE_IMAGE_ID && !untouchedDefault
+      ? WEB_DEFAULT_PICTURE_POSITION
+      : bundled?.position ?? "50% 50%",
     showImage: prefs.showImage,
     texture: prefs.texture,
     dim: prefs.dim,
