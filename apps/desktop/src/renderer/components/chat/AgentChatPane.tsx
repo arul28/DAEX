@@ -18308,7 +18308,26 @@ function AgentChatPaneContent({
         mergedFirstIdentityDraft = unknownPersonalDraft;
       }
     }
-    const remembered = draftsPerSessionRef.current.get(companionStateKey);
+    const rawRemembered = draftsPerSessionRef.current.get(companionStateKey);
+    const rememberedIsInFlightFirstSend = isUnsentPersonalDraft
+      && accountScopeValue !== undefined
+      && inFlightUnknownFirstSend != null
+      && isAccountReadCurrent(inFlightUnknownFirstSend.account)
+      && rawRemembered != null
+      && (storedDraftIsSent(
+        normalizeStoredComposerDraft(rawRemembered, initialNativeControls),
+        inFlightUnknownFirstSend.sent,
+        inFlightUnknownFirstSend.files,
+      ) || (rawRemembered.attachments === undefined
+        && !rawRemembered.contextAttachments?.length
+        && !rawRemembered.iosContextItems?.length
+        && !rawRemembered.appControlContextItems?.length
+        && !rawRemembered.builtInBrowserContextItems?.length
+        && rawRemembered.text === inFlightUnknownFirstSend.sent.text));
+    if (rememberedIsInFlightFirstSend) {
+      draftsPerSessionRef.current.delete(companionStateKey);
+    }
+    const remembered = rememberedIsInFlightFirstSend ? undefined : rawRemembered;
     // A save the full storage refused leaves the saved copy older than what
     // this pane last held: the newer draft in memory wins over it.
     const own = mergedFirstIdentityDraft
@@ -25153,12 +25172,16 @@ function AgentChatPaneContent({
         // and tracked it at dispatch. Keyless sends started while identity was
         // unknown never read or retire a resolved owner's `localStorage` key on
         // ACK (avoiding deletion of preexisting or other-window identical text).
-        const { retiredPrimaryAt: retiredAt } = send.storageKey
+        let storage: Storage | null = null;
+        if (send.storageKey) {
+          try { storage = window.localStorage; } catch { storage = null; }
+        }
+        const { retiredPrimaryAt: retiredAt } = send.storageKey && storage
           ? retirePersonalFirstSendStorage({
             storageKey: send.storageKey,
             saved: send.saved,
             accountChanged: accountChanged(),
-            storage: window.localStorage,
+            storage,
             inspect: (raw) => {
               const saved = normalizeStoredComposerDraft(JSON.parse(raw), initialNativeControls);
               return saved

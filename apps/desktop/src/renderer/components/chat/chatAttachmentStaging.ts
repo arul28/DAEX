@@ -11,7 +11,7 @@ import {
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { withAttachmentRetry } from "../../lib/attachmentRetry";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { rememberDraftAttachmentSource } from "./draftAttachmentSources";
+import { rememberAttachmentMachine, rememberDraftAttachmentSource } from "./draftAttachmentSources";
 import { holdAttachmentBytes } from "./heldChatAttachments";
 import { withChatPin } from "./chatMachinePin";
 
@@ -209,7 +209,12 @@ export async function stageAttachmentBytesFromFile(args: {
   const { path } = await uploadChatAttachment(args.pin, (chatPin) =>
     (args.api ?? window.ade.agentChat).saveTempAttachment({ data, filename }, chatPin), args.canRetry);
   // Kept so a draft that moves to another machine can save it there again.
-  if (!args.cancelled?.()) rememberDraftAttachmentSource(path, { kind: "bytes", data, filename });
+  // Establish the target machine binding before recording the fresh source so
+  // rebinding a reused path never drops these newly staged bytes.
+  if (!args.cancelled?.()) {
+    rememberAttachmentMachine(path, args.pin);
+    rememberDraftAttachmentSource(path, { kind: "bytes", data, filename });
+  }
   return { path, mimeType, previewDataUrl };
 }
 
@@ -231,12 +236,15 @@ export async function stageComposerFile({
   if (plan.transport === "path") {
     const { path } = await uploadChatAttachment(pin, (chatPin) =>
       api.stageFileAttachment({ sourcePath: plan.sourcePath, filename }, chatPin), canRetry);
-    if (!cancelled()) rememberDraftAttachmentSource(path, {
-      kind: "local",
-      // On this machine the staged copy survives edits to the original.
-      sourcePath: pin?.kind === "local" ? path : plan.sourcePath,
-      filename,
-    });
+    if (!cancelled()) {
+      rememberAttachmentMachine(path, pin);
+      rememberDraftAttachmentSource(path, {
+        kind: "local",
+        // On this machine the staged copy survives edits to the original.
+        sourcePath: pin?.kind === "local" ? path : plan.sourcePath,
+        filename,
+      });
+    }
     return { path, mimeType: file.type || null, previewDataUrl: null };
   }
   if (plan.transport === "chunked") {
@@ -245,7 +253,10 @@ export async function stageComposerFile({
     const result = await withChatPin(pin, (chatPin) => upload({
       file, filename, canRetry: pin ? canRetry : undefined, cancelled,
     }, chatPin));
-    if (!cancelled()) rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
+    if (!cancelled()) {
+      rememberAttachmentMachine(result.path, pin);
+      rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
+    }
     return { ...result, previewDataUrl: null };
   }
   return stageAttachmentBytesFromFile({ api, file, filename: sourceName, requiresHeicConversion, pin, canRetry, cancelled, holdOnDevice });

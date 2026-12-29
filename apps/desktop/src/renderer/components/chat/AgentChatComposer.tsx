@@ -5483,8 +5483,8 @@ function AgentChatComposerImpl({
       }
       rememberPreviewUrl(tempPath, localPreview);
       if (!heldPath) {
-        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
         rememberAttachmentMachine(tempPath, attachmentApiPin);
+        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
       }
       if (onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) }) === false) {
         notAttached();

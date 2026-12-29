@@ -194,8 +194,8 @@ export async function copyDraftAttachmentsToMachine(args: {
     const source = draftAttachmentSource(attachment.path);
     const { path } = await onTarget((pin) => copyOn(attachment, source, pin));
     checkCurrent();
-    if (source) rememberDraftAttachmentSource(path, source);
     rememberAttachmentMachine(path, args.targetBinding);
+    if (source) rememberDraftAttachmentSource(path, source);
     return { ...attachment, path };
   }));
 }

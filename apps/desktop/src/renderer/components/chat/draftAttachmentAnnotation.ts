@@ -212,8 +212,8 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
       });
       if (!staged || !stillOnOrigin(origin, staged.path)) return null;
       // The bytes go with the draft on a machine switch, and draw its preview.
-      rememberDraftAttachmentSource(staged.path, { kind: "bytes", data: bytesToStage.data, filename: bytesToStage.filename });
       rememberAttachmentMachine(staged.path, binding);
+      rememberDraftAttachmentSource(staged.path, { kind: "bytes", data: bytesToStage.data, filename: bytesToStage.filename });
       return staged.path;
     };
 
