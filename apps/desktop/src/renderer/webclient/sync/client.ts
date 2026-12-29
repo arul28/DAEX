@@ -1912,15 +1912,17 @@ export class AdeSyncClient {
       // do not let it hold an otherwise healthy live connection in restoring.
       // Read the values now: the save can wait behind another client's save,
       // and this client can be on another computer by then.
-      const { envId: restoredEnvId, endpoint: lastGoodEndpoint } = this.connection.getStatus();
-      const activeProjectId = this.activeProjectId;
-      const lastConnectedAt = nowIso();
-      void this.persistCurrentEnvironment((environment) => ({
-        ...environment,
-        activeProjectId,
-        lastConnectedAt,
-        lastGoodEndpoint,
-      }), restoredEnvId).catch(() => undefined);
+      if (this.connectedToSelectedEnvironment()) {
+        const { envId: restoredEnvId, endpoint: lastGoodEndpoint } = this.connection.getStatus();
+        const activeProjectId = this.activeProjectId;
+        const lastConnectedAt = nowIso();
+        void this.persistCurrentEnvironment((environment) => ({
+          ...environment,
+          activeProjectId,
+          lastConnectedAt,
+          lastGoodEndpoint,
+        }), restoredEnvId).catch(() => undefined);
+      }
 
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
         throw connectionLost("Connection changed while restoring.", "disconnected");
@@ -2689,6 +2691,7 @@ export class AdeSyncClient {
       catalog,
     });
     this.emitStatus();
+    if (!this.connectedToSelectedEnvironment()) return;
     this.noteUnsavedProject(project.id);
     void this.persistCurrentEnvironment((environment) => ({
       ...environment,
@@ -2783,6 +2786,15 @@ export class AdeSyncClient {
           "not_connected",
           error,
         ));
+  }
+
+  /**
+   * False while a pairing connects: the socket is on the new computer, and the
+   * selected one and its project are still the previous. The pairing saves its
+   * own environment, so nothing else may write one until then.
+   */
+  private connectedToSelectedEnvironment(): boolean {
+    return this.connection.getStatus().envId === this.selectedEnvId;
   }
 
   private noteUnsavedProject(projectId: string): void {
