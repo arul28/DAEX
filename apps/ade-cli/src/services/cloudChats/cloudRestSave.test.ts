@@ -48,7 +48,7 @@ describe("splitCapsule", () => {
 
 describe("createCloudRestSave capsules", () => {
   /** One Claude chat or CLI on an open project; the account server keeps what it is sent. */
-  const setup = (forkTransport: Record<string, unknown> = { provider: "claude", kind: "claude-jsonl", nativeSessionId: "native-1", mainFile: { name: "native-1.jsonl", contentBase64Gzip: gzipSync("hi").toString("base64"), uncompressedBytes: 2 } }, cli?: { endOffset: number; available: boolean }) => {
+  const setup = (forkTransport: Record<string, unknown> = { provider: "claude", kind: "claude-jsonl", nativeSessionId: "native-1", mainFile: { name: "native-1.jsonl", contentBase64Gzip: gzipSync("hi").toString("base64"), uncompressedBytes: 2 } }, cli?: { endOffset: number; available: boolean; blank?: boolean }) => {
     const chat = { lastActivityAt: "2026-11-20T10:00:00.000Z" };
     let idle = true;
     let onPrepare = () => {};
@@ -85,7 +85,7 @@ describe("createCloudRestSave capsules", () => {
       projectId: "project-1",
       projectRoot: "/nowhere",
       sessionService: { list: () => [session()], get: session },
-      ptyService: { getTranscriptWindow: () => cli, readCloudTerminalSnapshot: async () => cli?.endOffset === 0 ? "" : "screen" },
+      ptyService: { getTranscriptWindow: () => cli, readCloudTerminalSnapshot: async () => cli?.endOffset === 0 || cli?.blank ? "" : "screen" },
       laneService: { list: async () => [] },
       agentChatService: {
         getSessionSummary: async () => ({ provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5", surface: "work", lastActivityAt: chat.lastActivityAt }),
@@ -150,7 +150,7 @@ describe("createCloudRestSave capsules", () => {
   };
 
   it("pairs CLI screen and history after the terminal advances and only the screen upload succeeds", async () => {
-    const cli = { endOffset: 0, available: false };
+    const cli = { endOffset: 0, available: false, blank: false };
     const rest = setup(undefined, cli);
     const screen = () => vi.mocked(rest.api.putSessionCopy).mock.calls.at(-1)?.[2].row.cliHistoryRevision;
     const history = () => JSON.parse(gunzipSync(rest.uploaded.at(-1)!.bytes).toString("utf8")).cliHistoryRevision;
@@ -176,8 +176,23 @@ describe("createCloudRestSave capsules", () => {
     expect(rest.saved.splice(0)).toEqual([false]);
     cli.available = true;
     expect((await rest.idleSave()).capsules).toBe(1);
-    expect(rest.saved).toEqual([false, true]);
+    expect(rest.saved.splice(0)).toEqual([false, true]);
     expect(history()).toBe(screen());
+
+    // A cleared display after a turn keeps the previous screen. Neither
+    // this save nor its unchanged retry may authorize deletion.
+    const prior = screen();
+    cli.endOffset++;
+    cli.blank = true;
+    expect((await rest.idleSave()).capsules).toBe(1);
+    await rest.idleSave();
+    expect(screen()).toBe(prior);
+    expect(history()).not.toBe(prior);
+    expect(rest.saved.splice(0)).toEqual([false, false]);
+    cli.blank = false;
+    await rest.idleSave();
+    expect(history()).toBe(screen());
+    expect(rest.saved).toEqual([false, true]);
   });
 
   it("retries a refused pre-rest capsule and reports only a malformed request", async () => {

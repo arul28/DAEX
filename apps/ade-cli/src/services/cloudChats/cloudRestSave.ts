@@ -1168,7 +1168,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   // Live and rest saves use the same redaction, size limits, lineage, deletion
   // checks and upload marks. A live save only reads the requested session.
   const sessionWriter = (api: CloudApiClient, machineKey: string, state: RestSaveState) => {
-    const result = { complete: true, uploads: 0, cliRevisions: new Map<string, string>() };
+    // A null revision means an apparently untouched CLI with no screen.
+    const result = { complete: true, uploads: 0, cliRevisions: new Map<string, string | null>() };
     const projectKeyOf = new Map<AdeRuntime, string | null>();
     const projectKey = (runtime: AdeRuntime): string | null => {
       if (!projectKeyOf.has(runtime)) {
@@ -1314,10 +1315,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           ({ text, lineCount } = lastLines(redactSecrets(tail), CLOUD_SESSION_MAX_LINES, CLOUD_SESSION_MAX_BYTES));
         }
         if (!text.trim()) {
-          // A newly opened, untouched CLI publishes no screen to restore.
-          // Leave it unmarked so the next save checks for its first output.
-          if (revision && !previousMark && window?.endOffset === 0 && !row.resumeMetadata?.targetId) {
-            result.cliRevisions.delete(row.id);
+          if (revision) {
+            // Keep the last useful screen. A blank one cannot acknowledge
+            // the new history, even if the capsule upload succeeded.
+            if (previousMark === undefined && window?.endOffset === 0 && !row.resumeMetadata?.targetId) {
+              result.cliRevisions.set(row.id, null);
+            } else {
+              result.complete = false;
+            }
             return;
           }
           state.sessions[row.id] = storedMark;
@@ -1846,7 +1851,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     // uploads, or when the first screen has no usable history yet. A CLI
     // can discover its native id during preparation, after we listed it.
     for (const [id, revision] of result.cliRevisions) {
-      if (state.capsules[id] !== cliCapsuleMark(revision)) copiesSaved = false;
+      const expected = revision === null ? undefined : cliCapsuleMark(revision);
+      if (state.capsules[id] !== expected) copiesSaved = false;
     }
     // A terminal gone from the list no longer needs its mark.
     const kept = new Set(terminals.map(({ row }) => row.id));

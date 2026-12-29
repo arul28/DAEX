@@ -2161,7 +2161,11 @@ struct WorkSessionDestinationContent: View {
                                   reason: .subscription, onKey: false)
     }
     guard let hold = failure else { return nil }
-    if let repair = cloudKeyRepair, repair.hold == hold, repair.user == AccountService.shared.identity?.userId,
+    // The same failed turn can read as "missing" while the rejected key
+    // is being replaced. Match its identity, not the changing explanation.
+    if let repair = cloudKeyRepair, hold.onKey, repair.hold.onKey,
+       repair.hold.sessionId == hold.sessionId, repair.hold.provider == hold.provider,
+       repair.hold.failureId == hold.failureId, repair.user == AccountService.shared.identity?.userId,
        repair.version == store.launchKeyVersion(hold.provider) {
       return nil
     }

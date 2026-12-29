@@ -4963,18 +4963,43 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   @ViewBuilder
+  private func billingActions(_ reason: WorkBillingFailure) -> some View {
+    if reason != .subscription, let review = actions.onReviewCloudKey {
+      Button(action: review) {
+        Text("Provider settings").frame(minHeight: 44).contentShape(Rectangle())
+      }
+    }
+    if let openModelPicker {
+      Button(action: openModelPicker) {
+        Text("Switch model").frame(minHeight: 44).contentShape(Rectangle())
+      }
+    }
+  }
+
+  @ViewBuilder
   private func blockedNotice(_ text: String, maxHeight: CGFloat?) -> some View {
-    let notice = VStack(alignment: .leading, spacing: 4) {
-      composerFeedbackNotice(text)
+    let notice = Group {
       if inputLockMessage == nil, let cloudBillingFailure {
-        HStack(spacing: 14) {
-          if cloudBillingFailure != .subscription, let review = actions.onReviewCloudKey {
-            Button("Provider settings", action: review)
+        VStack(alignment: .leading, spacing: 0) {
+          Text(text)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("Work.Chat.Composer.Notice")
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) { billingActions(cloudBillingFailure) }
+              .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 0) { billingActions(cloudBillingFailure) }
           }
-          if let openModelPicker { Button("Switch model", action: openModelPicker) }
+          .font(.footnote.weight(.semibold))
         }
-        .font(.subheadline.weight(.medium))
         .buttonStyle(.borderless)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .workChatGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .leading)
+      } else {
+        composerFeedbackNotice(text)
       }
     }
       .fixedSize(horizontal: false, vertical: true)
