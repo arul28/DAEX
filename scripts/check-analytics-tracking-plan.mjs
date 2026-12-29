@@ -46,7 +46,8 @@ const SOURCES = {
 
 const EVENT_LITERAL_NEEDLE = Buffer.from("event:");
 
-const EVENT_NAME = /^(?:(?:ade|cua|copilot)_[a-z0-9_]+|\$[a-z_]+|survey (?:shown|dismissed|sent))$/;
+// `cloud_build_allowance_hit` has the same name in Sentry, so one search finds both.
+const EVENT_NAME = /^(?:(?:ade|cua|copilot)_[a-z0-9_]+|cloud_build_allowance_hit|\$[a-z_]+|survey (?:shown|dismissed|sent))$/;
 
 function quoted(text) {
   return [...text.matchAll(/"([^"\n]+)"/g)].map((match) => match[1]);
