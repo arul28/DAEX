@@ -1035,31 +1035,70 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
  * and it is what keeps a second brain from re-sending a row whose turn is
  * already in flight.
  */
-export function claimScheduledDraft(db: DraftDb, id: string): string | null {
+export type ClaimScheduledDraftOptions = {
+  /** Listed `updatedAt` (or `createdAt` fallback); rejects if the row was edited or retimed since listing. */
+  expectedUpdatedAt?: string | null;
+  /** Current wall-clock ms; rejects if the row was moved into the future since listing. */
+  dueAtMs?: number;
+};
+
+export function claimScheduledDraft(
+  db: DraftDb,
+  id: string,
+  options: ClaimScheduledDraftOptions = {},
+): string | null {
   if (isDraftManualSendInFlight(db, id)) return null;
   // Strictly increasing, the way `nextCreatedAt` stamps a new row: the token
   // identifies THIS claim, and two claims inside one millisecond would
   // otherwise be indistinguishable, letting a superseded delivery write its
   // outcome over the claim that replaced it. It stays a plain ISO instant so
   // the stale sweep's `updated_at < cutoff` comparison keeps working.
-  const previous = db.get<{ updated_at: string | null; created_at: string | null }>(
-    "select updated_at, created_at from prompt_stashes where id = ? limit 1",
+  const previous = db.get<{
+    kind: string | null;
+    status: string | null;
+    updated_at: string | null;
+    created_at: string | null;
+    scheduled_at: string | null;
+  }>(
+    "select kind, status, updated_at, created_at, scheduled_at from prompt_stashes where id = ? limit 1",
     [id],
   );
-  const claimedAt = nextUpdatedAt(previous?.updated_at, previous?.created_at);
+  if (!previous) return null;
+
+  const expectedUpdatedAt = optionalString(options.expectedUpdatedAt);
+  const dueAtIso = options.dueAtMs !== undefined && Number.isFinite(options.dueAtMs)
+    ? new Date(options.dueAtMs).toISOString()
+    : null;
+
+  const claimedAt = nextUpdatedAt(previous.updated_at, previous.created_at);
+  const whereClauses = [
+    "id = ?",
+    "kind = 'scheduled'",
+    "status = 'scheduled'",
+  ];
+  const whereValues: SqlValue[] = [id];
+  if (expectedUpdatedAt !== null) {
+    whereClauses.push("coalesce(updated_at, created_at) = ?");
+    whereValues.push(expectedUpdatedAt);
+  }
+  if (dueAtIso !== null) {
+    whereClauses.push("scheduled_at is not null");
+    whereClauses.push("scheduled_at <= ?");
+    whereValues.push(dueAtIso);
+  }
   const claimSql =
-    "update prompt_stashes set status = 'sending', updated_at = ? where id = ? and status = 'scheduled'";
+    `update prompt_stashes set status = 'sending', updated_at = ? where ${whereClauses.join(" and ")}`;
+  const claimValues: SqlValue[] = [claimedAt, ...whereValues];
   if (db.runChanged) {
-    return db.runChanged(claimSql, [claimedAt, id]) === 1 ? claimedAt : null;
+    return db.runChanged(claimSql, claimValues) === 1 ? claimedAt : null;
   }
   // Adapters without `runChanged` (narrow test doubles) fall back to a read
   // then write, which is still atomic inside one synchronous connection.
-  const row = db.get<{ status: string | null }>(
-    "select status from prompt_stashes where id = ? limit 1",
-    [id],
-  );
-  if (!row || row.status !== "scheduled") return null;
-  db.run(claimSql, [claimedAt, id]);
+  if (previous.kind !== "scheduled" || previous.status !== "scheduled") return null;
+  const currentUpdatedAt = previous.updated_at ?? previous.created_at;
+  if (expectedUpdatedAt !== null && currentUpdatedAt !== expectedUpdatedAt) return null;
+  if (dueAtIso !== null && (!previous.scheduled_at || previous.scheduled_at > dueAtIso)) return null;
+  db.run(claimSql, claimValues);
   return claimedAt;
 }
 

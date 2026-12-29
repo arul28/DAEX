@@ -590,13 +590,19 @@ describe("draftService", () => {
       const runScheduledCycle = async (
         targetDb: DraftDb,
         nowMs: () => number,
-        sendToChat: () => Promise<void>,
+        sendToChat: (args: { sessionId: string; text: string }) => Promise<void>,
+        options: { useVersionedClaim?: boolean } = {},
       ) => {
         const scheduler = createDraftScheduler({
           dueNow: (ms) => listDueScheduledDrafts(targetDb, null, ms),
           nextFireAt: () => nextScheduledDraftFireAt(targetDb, null),
           deliver: async (entry) => {
-            const claimToken = claimScheduledDraft(targetDb, entry.id);
+            const claimToken = options.useVersionedClaim
+              ? claimScheduledDraft(targetDb, entry.id, {
+                  expectedUpdatedAt: entry.updatedAt ?? entry.createdAt,
+                  dueAtMs: nowMs(),
+                })
+              : claimScheduledDraft(targetDb, entry.id);
             if (!claimToken) {
               return { status: "skipped", error: "Already sending." };
             }
@@ -940,6 +946,108 @@ describe("draftService", () => {
           expectedUpdatedAt: createdAt,
           expectedStatus: "draft",
         })).toThrow(/updated elsewhere/i);
+      });
+
+      it("skips a second due draft edited or moved into the future while the first dispatch awaits", async () => {
+        const t858 = Date.parse("2026-12-29T08:58:00.000Z");
+        const t900 = Date.parse("2026-12-29T09:00:00.000Z");
+        const t1000 = Date.parse("2026-12-29T10:00:00.000Z");
+        vi.useFakeTimers();
+        vi.setSystemTime(t858);
+
+        // Case A: Second due draft is rescheduled into the future (+1h) while first awaits.
+        const firstA = createDraft(db, {
+          text: "first A",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+        const secondA = createDraft(db, {
+          text: "second A",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+
+        vi.setSystemTime(t900);
+        const deliveredA: string[] = [];
+        let releaseFirstA!: () => void;
+        const cycleA = runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredA.push(text);
+          if (text === "first A") {
+            await new Promise<void>((resolve) => {
+              releaseFirstA = resolve;
+            });
+          }
+        }, { useVersionedClaim: true });
+        await vi.waitFor(() => { expect(deliveredA).toEqual(["first A"]); });
+
+        // Move secondA to 10:00 while firstA is in flight.
+        updateDraft(db, {
+          id: secondA.id,
+          schedule: schedule({ scheduledAt: new Date(t1000).toISOString() }),
+          expectedUpdatedAt: secondA.updatedAt,
+          expectedStatus: "scheduled",
+        });
+        releaseFirstA();
+        await cycleA;
+
+        // secondA must NOT have been delivered at 9:00; it stays armed for 10:00.
+        expect(deliveredA).toEqual(["first A"]);
+        expect(getDraft(db, firstA.id)?.status).toBe("sent");
+        expect(getDraft(db, secondA.id)).toMatchObject({
+          status: "scheduled",
+          scheduledAt: new Date(t1000).toISOString(),
+        });
+
+        // At 10:00, secondA fires cleanly.
+        vi.setSystemTime(t1000);
+        await runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredA.push(text);
+        }, { useVersionedClaim: true });
+        expect(deliveredA).toEqual(["first A", "second A"]);
+        expect(getDraft(db, secondA.id)?.status).toBe("sent");
+
+        // Case B: Second due draft's text is edited while first awaits; stale v1 must NOT be delivered.
+        db.run("delete from prompt_stashes");
+        vi.setSystemTime(t858);
+        const firstB = createDraft(db, {
+          text: "first B",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+        const secondB = createDraft(db, {
+          text: "second B v1",
+          schedule: schedule({ scheduledAt: new Date(t900).toISOString() }),
+        });
+
+        vi.setSystemTime(t900);
+        const deliveredB: string[] = [];
+        let releaseFirstB!: () => void;
+        const cycleB = runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredB.push(text);
+          if (text === "first B") {
+            await new Promise<void>((resolve) => {
+              releaseFirstB = resolve;
+            });
+          }
+        }, { useVersionedClaim: true });
+        await vi.waitFor(() => { expect(deliveredB).toEqual(["first B"]); });
+
+        updateDraft(db, {
+          id: secondB.id,
+          text: "second B v2",
+          expectedUpdatedAt: secondB.updatedAt,
+          expectedStatus: "scheduled",
+        });
+        releaseFirstB();
+        await cycleB;
+
+        // Stale v1 was skipped; next tick delivers fresh v2.
+        expect(deliveredB).toEqual(["first B"]);
+        expect(getDraft(db, firstB.id)?.status).toBe("sent");
+        expect(getDraft(db, secondB.id)).toMatchObject({ text: "second B v2", status: "scheduled" });
+
+        await runScheduledCycle(db, () => Date.now(), async ({ text }) => {
+          deliveredB.push(text);
+        }, { useVersionedClaim: true });
+        expect(deliveredB).toEqual(["first B", "second B v2"]);
+        expect(getDraft(db, secondB.id)?.status).toBe("sent");
       });
     });
   });

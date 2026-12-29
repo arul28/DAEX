@@ -118324,7 +118324,15 @@ ${schedule.prompt}`
       const store = draftDb();
       // Claim before sending: only the runtime whose flip matched a row
       // delivers it, so an overlapping sweep or a restart cannot send twice.
-      const claimToken = store ? claimScheduledDraft(store, entry.id) : null;
+      // Conditioning on the listed version and current due time also stops a
+      // draft edited or rescheduled into the future while an earlier due row
+      // was dispatching from firing stale or early.
+      const claimToken = store
+        ? claimScheduledDraft(store, entry.id, {
+            expectedUpdatedAt: entry.updatedAt ?? entry.createdAt,
+            dueAtMs: draftDeliveryDeps.now(),
+          })
+        : null;
       if (store && !claimToken) {
         return { status: "skipped", error: "Another pass is already sending this draft." };
       }
