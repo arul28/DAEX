@@ -1430,6 +1430,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // The list is on screen: on Work, or held in the sidebar. It follows the
   // tab's changes in both, or a chat the CTO starts stays out of it.
   const listShown = isWorkRoute || (sidebarHeld && isVisibleProject);
+  const listShownRef = useRef(listShown);
+  listShownRef.current = listShown;
+  const mountedRef = useRef(true);
+  // Set whenever `listShown` detaches after a load (e.g. History -> Scouts, or
+  // parking a project while on History) so returning to a held sidebar catches
+  // up idle sessions once without duplicating ordinary Work activation reads.
+  const detachedSinceLoadRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     projectRootRef.current = projectRoot;
@@ -2741,7 +2754,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         if (readTimer) clearTimeout(readTimer);
       });
       if (
-        projectRootRef.current !== requestedProjectRoot
+        !mountedRef.current
+        || projectRootRef.current !== requestedProjectRoot
         || projectStateKeyRef.current !== requestedStateKey
         || (tabCopyPinRef.current?.key ?? null) !== requestedPinKey
       ) {
@@ -2749,9 +2763,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       // Read through another machine's copy before an account change: that
       // account's rows are not shown. This is no answer, so the list is read
-      // again (queued behind this read) and the caller awaits that read: a
-      // first load never takes the dropped read for an empty list.
+      // again (queued behind this read) when the list is still shown; a parked
+      // surface leaves the reload for when it is shown again.
       if (!isReadStillOwned(requestedPinKey, requestedAccount)) {
+        if (!listShownRef.current) return;
         return refresh(options);
       }
       // If a single-row patch or delete landed while this full list read was
@@ -2941,7 +2956,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           void getSessionAuthoritativeCoalesced(verifyId, verifyPin)
             .then((fresh) => {
               if (
-                projectStateKeyRef.current !== requestedStateKey
+                !mountedRef.current
+                || projectStateKeyRef.current !== requestedStateKey
                 || (tabCopyPinRef.current?.key ?? null) !== requestedPinKey
                 || !isReadStillOwned(requestedPinKey, requestedAccount)
                 || (sessionHydrationGenRef.current.get(verifyId) ?? 0) !== verifyGen
@@ -3031,6 +3047,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       setHostSessions((prev) => reconcileRowsById(prev, rows));
       hasLoadedOnceRef.current = true;
       hasAuthoritativeSessionsRef.current = true;
+      if (listShownRef.current) {
+        detachedSinceLoadRef.current = false;
+      } else {
+        // Listeners already detached while this read was in flight, so events
+        // emitted concurrently may have been missed.
+        detachedSinceLoadRef.current = true;
+      }
       setFirstLoadFailure(null);
       setFirstLoadRetrying(false);
       // The guard holds a state key, not a root: on a tab on another machine
@@ -3040,11 +3063,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         pendingProjectSwitchRef.current = null;
       }
     } finally {
-      if (showLoading) setLoading(false);
+      if (showLoading && mountedRef.current) setLoading(false);
       refreshInFlightRef.current = false;
       const queued = refreshQueuedRef.current;
       refreshQueuedRef.current = null;
-      if (queued) {
+      if (!mountedRef.current) {
+        if (queued) queued.deferred.resolve();
+      } else if (!listShownRef.current) {
+        if (hasLoadedOnceRef.current) detachedSinceLoadRef.current = true;
+        if (queued) queued.deferred.resolve();
+      } else if (queued) {
         void refresh({ showLoading: queued.showLoading, force: queued.force || supersededBySingleRowMutation })
           .then(queued.deferred.resolve, queued.deferred.reject);
       } else if (supersededBySingleRowMutation) {
@@ -3429,19 +3457,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, [hiddenChatRedirect, machineRouter]);
 
   const scheduleBackgroundRefresh = useCallback((delayMs = 450) => {
-    if (!listShown) return;
+    if (!mountedRef.current || !listShownRef.current) return;
     if (backgroundRefreshTimerRef.current != null) return;
     backgroundRefreshTimerRef.current = window.setTimeout(() => {
       backgroundRefreshTimerRef.current = null;
+      if (!mountedRef.current || !listShownRef.current) return;
       if (document.visibilityState !== "visible") {
         pendingHiddenSessionRefreshRef.current = true;
         return;
       }
       void refresh({ showLoading: false }).catch(() => {});
     }, delayMs);
-  }, [listShown, refresh]);
+  }, [refresh]);
 
   const markSessionListDirtyOrRefresh = useCallback((delayMs: number) => {
+    if (!mountedRef.current || !listShownRef.current) return;
     invalidateSessionListCache();
     if (document.visibilityState !== "visible") {
       pendingHiddenSessionRefreshRef.current = true;
@@ -3493,6 +3523,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // If we already have cached sessions, treat this as a "loaded" state so the
     // upcoming refresh runs silently in the background (no spinner).
     hasLoadedOnceRef.current = cachedSessions != null;
+    detachedSinceLoadRef.current = false;
     hasRunningSessionsRef.current = (cachedSessions ?? []).some(sessionKeepsBackstopRefresh);
     laneRecoveryRefreshKeyRef.current = null;
     appliedQuerySessionIdRef.current = null;
@@ -3582,6 +3613,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useOnAccountOwnedDrop(projectStateKey, () => {
     hasLoadedOnceRef.current = false;
     hasAuthoritativeSessionsRef.current = false;
+    detachedSinceLoadRef.current = false;
     pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
@@ -3605,6 +3637,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
   useEffect(() => {
     if (!projectRoot || !projectStateKey || !isWorkRoute) return;
+    detachedSinceLoadRef.current = false;
     const isInitialLoad = !hasLoadedOnceRef.current;
     if (hasAuthoritativeSessionsRef.current) {
       refresh({ showLoading: isInitialLoad, force: isInitialLoad }).catch(() => {});
@@ -3620,23 +3653,39 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     });
   }, [accountDropEpoch, isWorkRoute, projectRoot, projectStateKey, refresh, remoteTargetId, tabCopyPinKey, tabMachineReconnecting]);
 
-  // Held in the sidebar: load it once, or it reads "No sessions" when the app
-  // opens straight onto CTO.
+  // Held in the sidebar: load it once (or when seeded only from cache without
+  // an authoritative read yet), and catch up idle sessions once after
+  // returning from a detached view such as Work -> History -> Scouts -> History.
   useEffect(() => {
     if (!projectRoot || !projectStateKey || isWorkRoute || !sidebarHeld || !isVisibleProject) return;
-    if (hasLoadedOnceRef.current) return;
-    return runFirstLoadWithRetry({
-      surface: "sessions",
-      targetId: remoteTargetId,
-      load: (attempt) => refresh({ showLoading: attempt === 1, force: true }),
-      onRetryingChange: setFirstLoadRetrying,
-      onStatusChange: setFirstLoadFailure,
-      onRetryReady: (retry) => { retryFirstLoadRef.current = retry; },
+    const needsCatchUp = detachedSinceLoadRef.current;
+    detachedSinceLoadRef.current = false;
+    if (!hasLoadedOnceRef.current || !hasAuthoritativeSessionsRef.current) {
+      const isInitialLoad = !hasLoadedOnceRef.current;
+      return runFirstLoadWithRetry({
+        surface: "sessions",
+        targetId: remoteTargetId,
+        load: (attempt) => refresh({ showLoading: attempt === 1 && isInitialLoad, force: true }),
+        onRetryingChange: setFirstLoadRetrying,
+        onStatusChange: setFirstLoadFailure,
+        onRetryReady: (retry) => { retryFirstLoadRef.current = retry; },
+      });
+    }
+    if (!needsCatchUp) return;
+    const catchUpStateKey = projectStateKey;
+    invalidateSessionListCache();
+    void refresh({ showLoading: false, force: true }).catch(() => {
+      if (mountedRef.current && projectStateKeyRef.current === catchUpStateKey) {
+        detachedSinceLoadRef.current = true;
+      }
     });
-  }, [isVisibleProject, isWorkRoute, projectRoot, projectStateKey, refresh, remoteTargetId, sidebarHeld]);
+  }, [accountDropEpoch, isVisibleProject, isWorkRoute, projectRoot, projectStateKey, refresh, remoteTargetId, sidebarHeld, tabCopyPinKey, tabMachineReconnecting]);
 
   useEffect(() => {
     if (listShown) return;
+    if (hasLoadedOnceRef.current) {
+      detachedSinceLoadRef.current = true;
+    }
     if (backgroundRefreshTimerRef.current != null) {
       window.clearTimeout(backgroundRefreshTimerRef.current);
       backgroundRefreshTimerRef.current = null;
@@ -3849,7 +3898,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
+    let disposed = false;
     const unsubExit = window.ade.pty.onExit((event) => {
+      if (disposed || !mountedRef.current || !listShownRef.current) return;
       const currentProjectRoot = projectRootRef.current;
       if (event.projectRoot && event.projectRoot !== currentProjectRoot) return;
       markSessionListDirtyOrRefresh(120);
@@ -3858,6 +3909,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ? REMOTE_RUNNING_SESSION_REFRESH_INTERVAL_MS
       : LOCAL_RUNNING_SESSION_REFRESH_INTERVAL_MS;
     const t = setInterval(() => {
+      if (disposed || !mountedRef.current || !listShownRef.current) return;
       // On macOS, `document.visibilityState` stays "visible" when the window is
       // covered by another app. Pause the fallback poll while blurred; push
       // listeners remain active and focus triggers an immediate catch-up.
@@ -3866,6 +3918,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       scheduleBackgroundRefresh(180);
     }, intervalMs);
     return () => {
+      disposed = true;
       try {
         unsubExit();
       } catch {
@@ -3878,16 +3931,22 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
+    let disposed = false;
     const unsubscribe = window.ade.agentChat.onEvent((payload) => {
+      if (disposed || !mountedRef.current || !listShownRef.current) return;
       if (!shouldRefreshSessionListForChatEvent(payload)) return;
       markSessionListDirtyOrRefresh(220);
     }, hostPin, { mode: "lifecycle" });
-    return unsubscribe;
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
   }, [bumpSessionHydrationGen, listShown, markSessionListDirtyOrRefresh, tabCopyPinKey]);
 
   useEffect(() => {
     const hostPin = tabCopyPinRef.current;
     if (!listShown || !hostPin) return;
+    let disposed = false;
     const MAX_SINGLE_ROW_PATCH_BURST = 6;
     const SINGLE_ROW_BURST_WINDOW_MS = 120;
     const burstIds = new Set<string>();
@@ -3934,6 +3993,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     );
 
     const unsubscribe = window.ade.sessions.onChanged((event) => {
+      if (disposed || !mountedRef.current || !listShownRef.current) return;
       const changedId = event?.sessionId?.trim();
       const previousKnown = changedId ? findKnownRow(changedId) : undefined;
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
@@ -3978,7 +4038,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         void getSessionAuthoritativeCoalesced(changedId, hostPin)
           .then((fresh) => {
             if (
-              projectStateKeyRef.current !== requestedStateKey
+              disposed
+              || !mountedRef.current
+              || !listShownRef.current
+              || projectStateKeyRef.current !== requestedStateKey
               || !isReadStillOwned(hostPin.key, requestedAccount)
               || (sessionHydrationGenRef.current.get(changedId) ?? 0) !== requestedGen
             ) {
@@ -4012,6 +4075,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             }
           })
           .catch((error) => {
+            if (
+              disposed
+              || !mountedRef.current
+              || !listShownRef.current
+              || projectStateKeyRef.current !== requestedStateKey
+              || !isReadStillOwned(hostPin.key, requestedAccount)
+            ) {
+              return;
+            }
             if (!isUnsupportedGetSessionError(error)) {
               captureError(error, {
                 level: "warning",
@@ -4036,7 +4108,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           void getSessionAuthoritativeCoalesced(changedId, hostPin)
             .then((fresh) => {
               if (
-                projectStateKeyRef.current !== requestedStateKey
+                disposed
+                || !mountedRef.current
+                || !listShownRef.current
+                || projectStateKeyRef.current !== requestedStateKey
                 || !isReadStillOwned(hostPin.key, requestedAccount)
                 || (sessionHydrationGenRef.current.get(changedId) ?? 0) !== requestedGen
               ) {
@@ -4057,6 +4132,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
             })
             .catch((error) => {
+              if (
+                disposed
+                || !mountedRef.current
+                || !listShownRef.current
+                || projectStateKeyRef.current !== requestedStateKey
+                || !isReadStillOwned(hostPin.key, requestedAccount)
+              ) {
+                return;
+              }
               if (!isUnsupportedGetSessionError(error)) {
                 captureError(error, {
                   level: "warning",
@@ -4071,6 +4155,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       markSessionListDirtyOrRefresh(80);
     }, hostPin);
     return () => {
+      disposed = true;
       if (burstResetTimer != null) window.clearTimeout(burstResetTimer);
       unsubscribe();
     };
@@ -4086,7 +4171,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
   useEffect(() => {
     if (!listShown) return;
+    let disposed = false;
     const refreshVisibleWork = () => {
+      if (disposed || !mountedRef.current || !listShownRef.current) return;
       if (document.visibilityState !== "visible") return;
       const hadHiddenChanges = pendingHiddenSessionRefreshRef.current;
       pendingHiddenSessionRefreshRef.current = false;
@@ -4098,6 +4185,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (isWindowActive()) refreshVisibleWork();
     });
     return () => {
+      disposed = true;
       unsubscribeActive();
     };
   }, [isRemoteProject, listShown, scheduleBackgroundRefresh]);

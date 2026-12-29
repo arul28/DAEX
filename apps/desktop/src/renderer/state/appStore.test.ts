@@ -710,18 +710,44 @@ describe("appStore", () => {
         await vi.advanceTimersByTimeAsync(1_500);
         expect(statusCalls).toBe(3);
 
-        // 5. Late status-less response lands AFTER releaseProjectAppStore: must schedule NOTHING.
+        // 5. Status read queued behind a slow status-less read (1.2 s timer
+        //    fired before park), then parked BEFORE the slow read settles:
+        //    queued status read must NOT run while parked, and must resume once
+        //    shown again.
+        phase = "late-suspended";
+        const queuedParkRefresh = store.getState().refreshLanes({ includeStatus: false, fresh: true });
+        await Promise.resolve();
+        expect(pendingStatuslessResolve).not.toBeNull();
+        store.getState().requestLaneStatusRead({ maxAgeMs: 0 });
+        await vi.advanceTimersByTimeAsync(1_500);
+        // Timer fired while status-less read was in flight -> queued behind it.
+        expect(statusCalls).toBe(3);
+        expect(store.getState().cancelPendingLaneStatusRead({ suspend: true })).toBe(true);
+        const resolveQueuedPark = pendingStatuslessResolve!;
+        pendingStatuslessResolve = null;
+        resolveQueuedPark([makeSnap("lane-1").lane, makeSnap("lane-2").lane, makeSnap("lane-3").lane]);
+        await queuedParkRefresh;
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(statusCalls).toBe(3);
+        store.getState().resumeLaneStatusReads();
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(statusCalls).toBe(4);
+
+        // 6. Status read queued behind a slow status-less read, then surface is
+        //    released BEFORE the slow read settles: must run NOTHING.
         phase = "late-released";
         const releasedRefresh = store.getState().refreshLanes({ includeStatus: false, fresh: true });
         await Promise.resolve();
         expect(pendingStatuslessResolve).not.toBeNull();
+        store.getState().requestLaneStatusRead({ maxAgeMs: 0 });
+        await vi.advanceTimersByTimeAsync(1_500);
         releaseProjectAppStore(store, binding);
         const resolveReleased = pendingStatuslessResolve!;
         pendingStatuslessResolve = null;
         resolveReleased([makeSnap("lane-1").lane, makeSnap("lane-2").lane, makeSnap("lane-3").lane, makeSnap("lane-4").lane]);
         await releasedRefresh;
         await vi.advanceTimersByTimeAsync(5_000);
-        expect(statusCalls).toBe(3);
+        expect(statusCalls).toBe(4);
       } finally {
         window.ade.lanes.listSnapshots = origSnapshots;
         window.ade.lanes.list = origList;

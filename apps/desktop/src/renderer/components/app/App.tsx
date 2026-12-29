@@ -1551,11 +1551,31 @@ function ProjectTabHost() {
     }
   }, [accountOpensInSettings, location.state, navigate]);
 
+  // A project open/switch that failed with a typed code takes over the whole
+  // surface with the recovery flow. Un-coded string errors still fall through
+  // to the dismissible banner in AppShell. Unmounts once the error is cleared
+  // or a new transition begins.
+  const hasProjectRecoveryError = Boolean(
+    !projectTransition && projectTransitionError?.code && projectTransitionError.rootPath,
+  );
+  const visibleActiveSurfaceKey = (
+    Boolean(activeProject)
+    && !showWelcome
+    && !isMachineRoute
+    && !isAccountRoute
+    && !hasProjectRecoveryError
+  ) ? activeSurfaceKey : null;
+  const visibleActiveSurfaceKeyRef = React.useRef<string | null>(visibleActiveSurfaceKey);
+  visibleActiveSurfaceKeyRef.current = visibleActiveSurfaceKey;
+
   for (const entry of mountedProjects) {
     if (!storesRef.current.has(entry.surfaceKey)) {
+      // Register only in the committed layout effect below so a discarded React
+      // Strict Mode double-render can never leave an orphan in `_coveredSurfaceStores`.
       storesRef.current.set(entry.surfaceKey, createProjectAppStore(
         entry.project,
         entry.binding,
+        { register: false },
       ));
     }
     bindingsRef.current.set(entry.surfaceKey, entry.binding);
@@ -1565,9 +1585,18 @@ function ProjectTabHost() {
     );
   }
 
-  React.useEffect(() => {
+  const registeredStoresRef = React.useRef<Map<string, AppStoreApi>>(new Map());
+  React.useLayoutEffect(() => {
     const mountedKeys = new Set(mountedProjects.map((entry) => entry.surfaceKey));
     const openKeys = new Set(projectEntries.map((entry) => entry.surfaceKey));
+    for (const entry of mountedProjects) {
+      const store = storesRef.current.get(entry.surfaceKey);
+      if (!store) continue;
+      if (registeredStoresRef.current.get(entry.surfaceKey) !== store) {
+        registerProjectSurfaceStore(projectStateKeyForBinding(entry.binding), store);
+        registeredStoresRef.current.set(entry.surfaceKey, store);
+      }
+    }
     for (const key of storesRef.current.keys()) {
       if (!mountedKeys.has(key)) {
         const store = storesRef.current.get(key);
@@ -1580,6 +1609,7 @@ function ProjectTabHost() {
         if (store && binding) releaseProjectAppStore(store, binding);
         storesRef.current.delete(key);
         bindingsRef.current.delete(key);
+        registeredStoresRef.current.delete(key);
         // Release the evicted surface's Files roster/tree caches with it —
         // module-level caches must not outlive the warm project surface.
         const filesCacheKey = filesCacheKeysRef.current.get(key);
@@ -1589,22 +1619,25 @@ function ProjectTabHost() {
     }
   }, [mountedProjects, projectEntries]);
 
-  const activeSurfaceKeyRef = React.useRef<string | null>(activeSurfaceKey);
-  activeSurfaceKeyRef.current = activeSurfaceKey;
   const releasedHostStoresRef = React.useRef(false);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const stores = storesRef.current;
     const bindings = bindingsRef.current;
+    const registered = registeredStoresRef.current;
     const filesCacheKeys = filesCacheKeysRef.current;
     if (releasedHostStoresRef.current) {
       // React Strict Mode remount: re-register the still-mounted surface stores
-      // that our simulated unmount cleanup released, and resume the front one.
+      // that our simulated unmount cleanup released, and resume reads ONLY for
+      // a surface that is actually visible (never when hidden by Scouts/Account).
       releasedHostStoresRef.current = false;
       for (const [key, store] of stores.entries()) {
         const binding = bindings.get(key);
         if (!binding) continue;
-        registerProjectSurfaceStore(projectStateKeyForBinding(binding), store);
-        if (key === activeSurfaceKeyRef.current) {
+        if (registered.get(key) !== store) {
+          registerProjectSurfaceStore(projectStateKeyForBinding(binding), store);
+          registered.set(key, store);
+        }
+        if (key === visibleActiveSurfaceKeyRef.current) {
           store.getState().resumeLaneStatusReads();
           store.getState().requestLaneStatusRead();
         }
@@ -1619,6 +1652,7 @@ function ProjectTabHost() {
         const binding = bindings.get(key);
         if (binding) releaseProjectAppStore(store, binding);
       }
+      registered.clear();
       for (const cacheKey of filesCacheKeys.values()) {
         releaseFilesProjectCaches(cacheKey);
       }
@@ -1628,9 +1662,6 @@ function ProjectTabHost() {
   // Work / Welcome surfaces signal ready as soon as their interactive prompt or
   // welcome page mounts; recovery and non-Work initial routes reveal immediately
   // once hydrated.
-  const hasProjectRecoveryError = Boolean(
-    !projectTransition && projectTransitionError?.code && projectTransitionError.rootPath,
-  );
   const waitingForInitialProjectHydration = (!projectHydrated && !activeProject) || bootSplashHeld;
   React.useEffect(() => {
     if (webMode) return;

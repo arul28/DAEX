@@ -3938,6 +3938,7 @@ const createAppState: StateCreator<AppState> = (set, get, api) => {
   },
 
   refreshLanes: async (options) => {
+    if (laneStatusReadsReleased) return;
     const request = normalizeLaneRefreshRequest(options);
     const runRefresh = async (currentRequest: LaneRefreshRequest) => {
       const requestedProjectKey = normalizeProjectKey(selectActiveProjectStateKey(get()));
@@ -4168,11 +4169,26 @@ const createAppState: StateCreator<AppState> = (set, get, api) => {
 
     laneRefreshInFlight = (async () => {
       let nextRequest: LaneRefreshRequest | null = request;
+      let firstIteration = true;
       let retriedAfterLocalSwitch = false;
       // A failed read whose status or snapshots no later read in this run
       // supplied: the run still fails for its callers.
       let unansweredFailure: { error: unknown; request: LaneRefreshRequest } | null = null;
       while (nextRequest) {
+        if (laneStatusReadsReleased) {
+          pendingLaneRefreshRequest = null;
+          break;
+        }
+        if (!firstIteration && laneStatusReadsSuspended && nextRequest.includeStatus) {
+          suspendedLaneStatusThresholdMs = 0;
+          if (!nextRequest.includeSnapshots && !nextRequest.includeConflictStatus) {
+            nextRequest = pendingLaneRefreshRequest;
+            pendingLaneRefreshRequest = null;
+            continue;
+          }
+          nextRequest = { ...nextRequest, includeStatus: false };
+        }
+        firstIteration = false;
         activeLaneRefreshRequest = nextRequest;
         pendingLaneRefreshRequest = null;
         const switchKeyBefore = normalizeProjectKey(selectActiveProjectStateKey(get()));
@@ -4226,7 +4242,7 @@ const createAppState: StateCreator<AppState> = (set, get, api) => {
                 activeLaneRefreshToken === laneRefreshVersion &&
                 normalizeProjectKey(selectActiveProjectStateKey(get())) === projectKey &&
                 get().lanes.length === 0;
-              if (outcome === "succeeded" && stillCurrentAfterWait) {
+              if (outcome === "succeeded" && stillCurrentAfterWait && !laneStatusReadsReleased) {
                 if (pendingLaneRefreshRequest) {
                   nextRequest = mergeLaneRefreshRequests(nextRequest, pendingLaneRefreshRequest);
                   pendingLaneRefreshRequest = null;
@@ -4248,14 +4264,14 @@ const createAppState: StateCreator<AppState> = (set, get, api) => {
           // A read queued behind this one (a lane lifecycle event's fresh
           // read) still runs: its lanes may be what this one could not see.
           // The run ends with the last read's outcome.
-          if (pendingLaneRefreshRequest) {
+          if (pendingLaneRefreshRequest && !laneStatusReadsReleased) {
             unansweredFailure = { error, request: nextRequest };
             nextRequest = pendingLaneRefreshRequest;
             continue;
           }
           throw error;
         }
-        nextRequest = pendingLaneRefreshRequest;
+        nextRequest = laneStatusReadsReleased ? null : pendingLaneRefreshRequest;
       }
       if (unansweredFailure) throw unansweredFailure.error;
     })().finally(() => {
@@ -4293,11 +4309,24 @@ const createAppState: StateCreator<AppState> = (set, get, api) => {
       cancelled = true;
     }
     if (options?.release) {
+      if (pendingLaneRefreshRequest != null) {
+        pendingLaneRefreshRequest = null;
+        cancelled = true;
+      }
       laneStatusReadsReleased = true;
       laneStatusReadsSuspended = true;
       suspendedLaneStatusThresholdMs = null;
     } else if (options?.suspend) {
       laneStatusReadsSuspended = true;
+      if (pendingLaneRefreshRequest?.includeStatus) {
+        cancelledThreshold = 0;
+        cancelled = true;
+        if (!pendingLaneRefreshRequest.includeSnapshots && !pendingLaneRefreshRequest.includeConflictStatus) {
+          pendingLaneRefreshRequest = null;
+        } else {
+          pendingLaneRefreshRequest = { ...pendingLaneRefreshRequest, includeStatus: false };
+        }
+      }
       if (cancelledThreshold != null) {
         suspendedLaneStatusThresholdMs = suspendedLaneStatusThresholdMs == null
           ? cancelledThreshold
