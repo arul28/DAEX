@@ -10,6 +10,8 @@ import type * as OnDemand from "../../../../../ade-cli/src/services/tools/onDema
 import type * as OffThreadSpawn from "../shared/offThreadSpawn";
 import type * as BinaryManager from "./openCodeBinaryManager";
 import { resolveAdeOpenCodeIsolationPaths } from "../../../shared/opencodeDataHome";
+import { connectSentry, wasReportedToSentry, type SentryApi } from "../../../shared/sentry/capture";
+import { windowsPowerShellCommand } from "../shared/processExecution";
 import {
   acquireOpenCodeServer,
   classifyOpenCodeLaunchFailure,
@@ -44,9 +46,10 @@ vi.mock("../shared/offThreadSpawn", async (importOriginal) => ({
   },
 }));
 
+const resolveOpenCodeBinaryPathMock = vi.hoisted(() => vi.fn<[], string | null>(() => "C:\\ADE\\opencode.exe"));
 vi.mock("./openCodeBinaryManager", async (importOriginal) => ({
   ...(await importOriginal<typeof BinaryManager>()),
-  resolveOpenCodeBinaryPath: () => "C:\\ADE\\opencode.exe",
+  resolveOpenCodeBinaryPath: () => resolveOpenCodeBinaryPathMock(),
 }));
 vi.mock("../../../../../ade-cli/src/services/tools/onDemand", async (importOriginal) => ({
   ...(await importOriginal<typeof OnDemand>()),
@@ -70,15 +73,20 @@ beforeEach(() => {
   fs.mkdirSync(process.env.HOME, { recursive: true });
   vi.spyOn(os, "homedir").mockReturnValue(process.env.HOME);
   liveServer = true;
+  resolveOpenCodeBinaryPathMock.mockReset();
+  resolveOpenCodeBinaryPathMock.mockReturnValue("C:\\ADE\\opencode.exe");
   spawnSyncMock.mockReset();
-  spawnSyncMock.mockImplementation((command: string, args: string[] = []) => {
-    if (command === "wmic") {
+  spawnSyncMock.mockImplementation((command: string) => {
+    if (String(command).toLowerCase().includes("powershell")) {
       return {
         error: null,
         status: 0,
         stdout: [
-          "Node,CommandLine,ParentProcessId,ProcessId",
-          'HOST,"C:\\ADE\\opencode.exe serve --port 43120",1,42424',
+          '"ProcessId","ParentProcessId","CommandLine"',
+          // Blank CommandLine on System (PID 4) matches every real Windows host.
+          '"4","0",""',
+          '"42424","1","C:\\ADE\\opencode.exe serve --port 43120"',
+          '"42426","1","C:\\ADE\\opencode.exe serve --port 49999"',
         ].join("\r\n"),
       };
     }
@@ -87,12 +95,12 @@ beforeEach(() => {
   });
   vi.spyOn(process, "platform", "get").mockReturnValue("win32");
   vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
-    if (pid !== 42424) {
+    if (pid !== 42424 && pid !== 42426) {
       const missing = new Error("missing test process") as NodeJS.ErrnoException;
       missing.code = "ESRCH";
       throw missing;
     }
-    if (signal === 0 && !liveServer) {
+    if (pid === 42424 && signal === 0 && !liveServer) {
       const exited = new Error("test server exited") as NodeJS.ErrnoException;
       exited.code = "ESRCH";
       throw exited;
@@ -130,11 +138,13 @@ describe("OpenCode server diagnostics", () => {
     expect(new OpenCodeLaunchError(notInstalled).message).toContain("not-installed");
   });
 
-  it("recovers a Windows .exe server from the on-disk registry", async () => {
+  it("recovers a Windows .exe server from the on-disk registry without killing a recycled PID on another port", async () => {
     const paths = resolveAdeOpenCodeIsolationPaths();
     const configFile = path.join(paths.root, "config-ade", "recovered-server.json");
+    const recycledConfig = path.join(paths.root, "config-ade", "recycled-server.json");
     fs.mkdirSync(path.dirname(configFile), { recursive: true });
     fs.writeFileSync(configFile, "{}", "utf8");
+    fs.writeFileSync(recycledConfig, "{}", "utf8");
     writeManagedServerRecord({
       pid: 42424,
       port: 43120,
@@ -142,18 +152,133 @@ describe("OpenCode server diagnostics", () => {
       startedAt: 1,
       configFile,
     });
+    // PID 42426 is now another opencode serve on port 49999, not 43121.
+    writeManagedServerRecord({
+      pid: 42426,
+      port: 43121,
+      ownerPid: 42425,
+      startedAt: 1,
+      configFile: recycledConfig,
+    });
 
     const result = await recoverManagedOpenCodeOrphans({ force: true, activePorts: () => new Set() });
 
     expect(result).toEqual({ recoveredPids: [42424], skippedPids: [] });
     expect(spawnSyncMock).toHaveBeenCalledWith(
-      "wmic",
-      ["process", "get", "ProcessId,ParentProcessId,CommandLine", "/FORMAT:CSV"],
+      windowsPowerShellCommand(),
+      expect.arrayContaining(["-NoProfile", "-NonInteractive", "-InputFormat", "None"]),
       expect.objectContaining({ windowsHide: true }),
     );
-    expect(spawnSyncMock.mock.calls.some(([command]) => String(command).toLowerCase().includes("taskkill"))).toBe(true);
+    expect(spawnSyncMock.mock.calls.some(([command]) => String(command).toLowerCase() === "wmic")).toBe(false);
+    expect(spawnSyncMock.mock.calls.some(([command, args]) =>
+      String(command).toLowerCase().includes("taskkill") && Array.isArray(args) && args.includes("42424"))).toBe(true);
+    expect(spawnSyncMock.mock.calls.some(([command, args]) =>
+      String(command).toLowerCase().includes("taskkill") && Array.isArray(args) && args.includes("42426"))).toBe(false);
     expect(fs.existsSync(configFile)).toBe(false);
+    expect(fs.existsSync(recycledConfig)).toBe(false);
     expect(fs.existsSync(path.join(paths.runtimeDir, "servers", "42424.json"))).toBe(false);
+    expect(fs.existsSync(path.join(paths.runtimeDir, "servers", "42426.json"))).toBe(false);
+  });
+
+  it("starts a direct Windows .exe without process listing, keeps its registry record until exit, and reports actionable launch errors once to Sentry", async () => {
+    const paths = resolveAdeOpenCodeIsolationPaths();
+    // Run one orphan pass up front so subsequent launch does not invoke PowerShell.
+    await recoverManagedOpenCodeOrphans({ force: true, activePorts: () => new Set() });
+    spawnSyncMock.mockClear();
+
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      pid: 51515,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: () => true,
+    });
+    vi.mocked(spawn).mockImplementationOnce(((_command: string, args: string[]) => {
+      const port = args.join(" ").match(/--port=(\d+)/)?.[1];
+      setImmediate(() => child.stdout.write(`server listening on http://127.0.0.1:${port}\n`));
+      return child as unknown as ReturnType<typeof spawn>;
+    }) as unknown as typeof spawn);
+
+    const lease = await acquireOpenCodeServer({
+      profile: { key: "direct-win-exe", isolated: false, shared: false },
+      ownerKind: "chat",
+    });
+    const recordPath = path.join(paths.runtimeDir, "servers", "51515.json");
+    expect(spawnSyncMock.mock.calls.some(([command]) => String(command).toLowerCase().includes("powershell"))).toBe(false);
+    expect(fs.existsSync(recordPath)).toBe(true);
+    lease.release({ stopIfUnused: true });
+    // Still kept while async taskkill runs; removed once the process exits.
+    expect(fs.existsSync(recordPath)).toBe(true);
+    child.exitCode = 0;
+    child.emit("exit", 0, null);
+    expect(fs.existsSync(recordPath)).toBe(false);
+
+    const captured: Array<{ error: unknown; tags: Record<string, string>; fingerprint: string[] }> = [];
+    let activeScope: { tags: Record<string, string>; fingerprint: string[] } | null = null;
+    connectSentry({
+      withScope(fn) {
+        activeScope = { tags: {}, fingerprint: [] };
+        try {
+          fn({
+            setTag: (key, value) => { activeScope!.tags[key] = value; },
+            setExtras: () => {},
+            setFingerprint: (fp) => { activeScope!.fingerprint = fp; },
+            setLevel: () => {},
+          });
+        } finally {
+          activeScope = null;
+        }
+      },
+      captureException(error) {
+        captured.push({ error, tags: { ...activeScope?.tags }, fingerprint: [...(activeScope?.fingerprint ?? [])] });
+        return "evt-1";
+      },
+      addBreadcrumb: () => {},
+      logger: { warn: () => {}, error: () => {} },
+    });
+    try {
+      vi.mocked(spawn).mockImplementationOnce((() => {
+        const broken = Object.assign(new EventEmitter(), {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          pid: 51516,
+          exitCode: null,
+          signalCode: null,
+          kill: () => true,
+        });
+        setImmediate(() => {
+          broken.stderr.write("fatal startup crash\n");
+          broken.emit("exit", 1, null);
+        });
+        return broken as unknown as ReturnType<typeof spawn>;
+      }) as unknown as typeof spawn);
+      let actionableErr: unknown;
+      try {
+        await acquireOpenCodeServer({ profile: { key: "launch-crash", isolated: false, shared: false }, ownerKind: "chat" });
+      } catch (error) {
+        actionableErr = error;
+      }
+      expect(actionableErr).toBeInstanceOf(OpenCodeLaunchError);
+      expect(wasReportedToSentry(actionableErr)).toBe(true);
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.fingerprint).toEqual(["opencode", "server_launch", "unknown", "win32"]);
+      expect(captured[0]!.tags["opencode.diagnostic"]).toBe("unknown");
+
+      // Expected missing binary must not create a Sentry issue.
+      resolveOpenCodeBinaryPathMock.mockReturnValue(null);
+      let missingErr: unknown;
+      try {
+        await acquireOpenCodeServer({ profile: { key: "missing-bin", isolated: false, shared: false }, ownerKind: "chat" });
+      } catch (error) {
+        missingErr = error;
+      }
+      expect(missingErr).toBeInstanceOf(OpenCodeLaunchError);
+      expect(wasReportedToSentry(missingErr)).toBe(false);
+      expect(captured).toHaveLength(1);
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+    }
   });
 
   it("does not kill an unidentified Windows registry PID", async () => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
-import { captureProblem, connectSentry, type SentryApi } from "./capture";
+import { captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
 import { ISOLATED_FAILURES } from "./isolatedFailures";
 import {
   enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment,
@@ -16,8 +16,9 @@ import {
 } from "./eventFilter";
 import { codedError } from "../codedError";
 import { AdeExpectedError } from "../expectedError";
+import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
-import { scrubFreeTextThenCut, scrubOutputTail, scrubRelayPath, scrubString } from "./scrub";
+import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
 
 type TestEvent = Record<string, any>;
 
@@ -281,6 +282,36 @@ describe("createSentryEventHooks", () => {
     // A short path grows into `[path]`; the newest line of a tail still comes whole.
     expect(scrubOutputTail("/a/b\nfatal: final error", { maxLines: 5, lineChars: 200 }))
       .toEqual(["[path]", "fatal: final error"]);
+  });
+
+  it("keeps scrubbed content placeholders and truncated strings idempotent across re-scrubs and preserves cross-process reported dedup", () => {
+    const hooks = createSentryEventHooks();
+    const listenLine = "server listening on http://127.0.0.1:49198";
+    const firstPass = scrubRecord({
+      output: listenLine,
+      prompts: ["a", "b", "c"],
+      payload: { a: 1, b: 2 },
+      detail: `${"x".repeat(5_000)}`,
+    });
+    expect(firstPass).toEqual({
+      output: `[content: ${listenLine.length} chars]`,
+      prompts: "[content: 3 items]",
+      payload: "[content: 2 keys]",
+      detail: `${"x".repeat(4_000)}… [truncated 1000 chars]`,
+    });
+
+    const sentLog = hooks.beforeSendLog({ message: "opencode.server_start_timeout", attributes: { ...firstPass } });
+    expect(sentLog?.attributes).toEqual(firstPass);
+    const sentEvent = hooks.beforeSend(errorEvent("boom", { extra: { ...firstPass } })) as TestEvent;
+    expect(sentEvent.extra).toEqual(firstPass);
+    // An adversarial overlong string ending with a truncation marker is still capped.
+    const adversarial = `${"a".repeat(5_000)}… [truncated 5 chars]`;
+    expect(scrubString(adversarial)).toBe(`${"a".repeat(4_000)}… [truncated ${adversarial.length - 4_000} chars]`);
+
+    const reported = runtimeActionReplyError({ message: "OpenCode: launch-timeout: timed out", reported: true }, "fallback");
+    const unreported = runtimeActionReplyError({ message: "plain error" }, "fallback");
+    expect(wasReportedToSentry(reported)).toBe(true);
+    expect(wasReportedToSentry(unreported)).toBe(false);
   });
 
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.

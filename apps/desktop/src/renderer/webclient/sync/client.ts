@@ -126,6 +126,13 @@ export type WebAccountSessionLease = Readonly<{
 export type SendCommandOptions = {
   projectId?: string | null;
   timeoutMs?: number;
+  /**
+   * Resends a command whose answer was lost, once the first send has settled:
+   * for the same id, action and args the machine joins the running command or
+   * replays its answer (kept 30 minutes), so it does not run twice. A new id
+   * when omitted; one that is still waiting is refused.
+   */
+  commandId?: string;
   /** Called once when the machine accepts the command (its `command_ack`). */
   onAccepted?: () => void;
 };
@@ -1124,6 +1131,20 @@ export class AdeSyncClient {
     return this.connection.getStatus().state === "error" && this.connection.willReconnect();
   }
 
+  /** Whether a dropped link comes back by itself. False after a refusal, a disconnect, or a cloud computer going to rest. */
+  willReconnect(): boolean {
+    return this.connection.willReconnect();
+  }
+
+  /**
+   * Changes when someone disconnects, replaces or moves this connection, and
+   * stays the same while a dropped link dials again on its own. Work that may
+   * outlive a drop, but not a disconnect, compares it.
+   */
+  getLinkEpoch(): number {
+    return this.connection.getOperationGeneration();
+  }
+
   subscribe(listener: (status: AdeSyncClientStatus) => void): () => void {
     return this.on("status", listener);
   }
@@ -1134,7 +1155,11 @@ export class AdeSyncClient {
     opts: SendCommandOptions = {},
   ): Promise<unknown> {
     const generation = this.requireReadyGeneration();
-    const commandId = uuid();
+    const commandId = opts.commandId ?? uuid();
+    // Taking over a waiting entry would leave its caller without an answer.
+    if (this.pendingCommands.has(commandId)) {
+      throw new AdeSyncError("This command is already waiting for its answer.", "duplicate_command_id");
+    }
     const projectId = opts.projectId ?? this.activeProjectId;
     const promise = new Promise<unknown>((resolve, reject) => {
       const pending: PendingCommand = {

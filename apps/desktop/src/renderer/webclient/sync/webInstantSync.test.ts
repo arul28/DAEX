@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding, ProjectInfo } from "../../../shared/types";
 import type {
   SyncEnvelope,
@@ -1110,5 +1110,154 @@ describe("Web instant sync architecture contracts", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("small image upload", () => {
+    const save = "chat.savePrivateTempAttachment";
+    const legacySave = "chat.saveTempAttachment";
+    const begin = "chat.beginTempFileAttachment";
+    const oldHost = [legacySave, begin, "chat.appendTempFileAttachmentChunk", "chat.finishTempFileAttachment", "chat.abortTempFileAttachment"];
+    const png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    type Command = { commandId: string; action: string; projectId: string };
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    const answered = { path: "/a.png", mimeType: "image/png", byteLength: 8 };
+
+    /** A host that lists `actions`; `answer` returns a save's result, null to lose the reply, or "drop" to lose the socket too. */
+    async function openHost(actions: string[], answer: (nth: number) => object | null | "drop") {
+      let reachable = true;
+      let sockets = 0;
+      const storage = new MemoryStorage();
+      const env = await seedEnvironment(storage, "project-1");
+      const commands: Command[] = [];
+      const client = new AdeSyncClient({
+        storage,
+        document: null,
+        socketFactory: (url) => (sockets += 1, new ScriptedSocket(url, (sock, envelope) => {
+          if (!reachable) return sock.close(1006);
+          if (envelope.type === "hello") {
+            const base = makeHelloOk();
+            const listed = actions.map((action) => ({ action, scope: "project", policy: { viewerAllowed: true } }));
+            sock.serverSend({ type: "hello_ok", requestId: envelope.requestId, payload: {
+              ...base, features: { ...base.features, commandRouting: { supportedActions: actions, actions: listed } },
+            } });
+          } else if (envelope.type === "heartbeat" && (envelope.payload as { kind?: string }).kind === "ping") {
+            sock.serverSend({ type: "heartbeat", payload: { kind: "pong", sentAt: "", dbVersion: 0 } });
+          } else if (envelope.type === "command" && [save, ...oldHost].includes((envelope.payload as Command).action)) {
+            const { commandId, action, projectId } = envelope.payload as Command;
+            commands.push({ commandId, action, projectId });
+            const result = action === save ? answer(commands.length) : undefined;
+            if (result === null) return;
+            if (result === "drop") return sock.close(1006);
+            sock.serverSend({ type: "command_result", requestId: envelope.requestId, payload: result
+              ? { commandId, ok: true, result }
+              : { commandId, ok: false, error: { code: "command_failed", message: "chunked route" } } });
+          }
+        })),
+      });
+      const connecting = client.connect(env.envId, SIGNED_IN_RELAY);
+      await vi.advanceTimersByTimeAsync(10);
+      await connecting;
+      const adapter = createAdeWebAdapter(client);
+      adapter.bindProject(TEST_PROJECT, "project-1");
+      const stage = (bytes: number[], canRetry?: () => boolean, cancelled?: () => boolean, filename = "a.png") => {
+        const result = adapter.ade.agentChat.stageBrowserAttachment!(
+          { file: new File([new Uint8Array(bytes)], filename), filename, canRetry, cancelled }, TEST_PIN,
+        );
+        void result.catch(() => undefined);
+        return result;
+      };
+      return {
+        client, commands, stage,
+        sockets: () => sockets,
+        goOffline: () => { reachable = false; },
+        reconnect: () => { client.disconnect(); return client.connect(env.envId, SIGNED_IN_RELAY); },
+        openAnotherProject: () => adapter.bindProject({ ...TEST_PROJECT, rootPath: "/repos/other" }, "project-2"),
+        close: () => { adapter.dispose(); client.disconnect(); },
+      };
+    }
+
+    it("takes one command, and repeats its id when the reply is lost", async () => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? null : answered));
+      const stored = host.stage(png, () => true);
+      await vi.advanceTimersByTimeAsync(67_000);
+      await expect(stored).resolves.toEqual(answered);
+      expect(host.commands).toHaveLength(2);
+      expect(host.commands[0]).toMatchObject({ action: save, projectId: "project-1" });
+      expect(host.commands[1]).toEqual(host.commands[0]);
+      host.close();
+    });
+
+    it("waits for a dropped link to come back, then repeats the same id once", async () => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? "drop" : answered));
+      // As the composer does: no while its computer reads offline.
+      const stored = host.stage(png, () => host.client.getStatus().readiness === "ready");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(stored).resolves.toEqual(answered);
+      expect(host.commands).toHaveLength(2);
+      expect(host.commands[1]).toEqual(host.commands[0]);
+      expect(host.sockets()).toBe(2);
+      host.close();
+    });
+
+    type Host = Awaited<ReturnType<typeof openHost>>;
+    it.each<[string, (host: Host, page: { cancelled: boolean; canRetry: boolean }) => unknown]>([
+      ["the upload is cancelled", (_host, page) => { page.cancelled = true; }],
+      ["the page no longer allows it", (_host, page) => { page.canRetry = false; }],
+      ["someone disconnects and connects again", (host) => host.reconnect()],
+      ["another project is opened", (host) => host.openAnotherProject()],
+      ["the computer stays away", (host) => host.goOffline()],
+    ])("sends nothing again when, during the wait, %s", async (_case, change) => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? "drop" : answered));
+      const page = { cancelled: false, canRetry: true };
+      let settled = false;
+      const lost = host.stage(png, () => page.canRetry, () => page.cancelled);
+      void lost.catch(() => undefined).then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(host.commands).toHaveLength(1);
+      void change(host, page);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(settled).toBe(true);
+      await expect(lost).rejects.toMatchObject({ code: "connection_lost_outcome_unknown" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(host.commands).toHaveLength(1);
+      host.close();
+    });
+
+    it.each([
+      ["the host lists only the older save action", oldHost, png, "a.png"],
+      ["the bytes are not what the name says", [save, ...oldHost], [1, 2, 3], "a.png"],
+      ["the name is only an extension", [save, ...oldHost], png, ".png"],
+    ])("goes in chunks when %s", async (_case, actions, bytes, filename) => {
+      const host = await openHost(actions, () => { throw new Error("The single save ran."); });
+      const chunked = host.stage(bytes, undefined, undefined, filename);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(chunked).rejects.toThrow("chunked route");
+      expect(host.commands.map(({ action }) => action)).toEqual([begin]);
+      host.close();
+    });
+
+    it.each([[undefined], [7]])("refuses an answer whose stored size is %s", async (byteLength) => {
+      const host = await openHost([save, ...oldHost], () => ({ path: "/a.png", mimeType: "image/png", byteLength }));
+      const short = host.stage(png);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(short).rejects.toThrow("Incomplete attachment upload.");
+      host.close();
+    });
+
+    it("refuses a command id that is still waiting, and still answers the first caller", async () => {
+      const host = await openHost([save, ...oldHost], (nth) => (nth === 1 ? null : { nth }));
+      const first = host.client.sendCommand(save, {}, { commandId: "same", timeoutMs: 1_000 });
+      const lost = expect(first).rejects.toMatchObject({ code: "timeout" });
+      await expect(host.client.sendCommand(save, {}, { commandId: "same" })).rejects.toMatchObject({ code: "duplicate_command_id" });
+      expect(host.commands).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await lost;
+      // Settled: the same id may go out again.
+      await expect(host.client.sendCommand(save, {}, { commandId: "same" })).resolves.toEqual({ nth: 2 });
+      host.close();
+    });
   });
 });

@@ -29,13 +29,11 @@ import { LinearMark } from "./linearBrand";
 import { showToast } from "../app/toast/toastStore";
 import {
   DeletedLanesLink,
-  jumpToLaneDeleteBlocker,
   LaneDeleteFooterStatus,
   LaneDeleteForm,
   laneDeleteLabel,
 } from "./laneDelete/LaneDeleteForm";
 import { branchName, useLaneDelete, type LaneDeletePick, type LaneDeleteTarget } from "./laneDelete/laneDeletePlan";
-import type { RunLaneDeletesResult } from "./laneDelete/laneDeleteRun";
 import { INPUT_CLASS_NAME } from "./laneDialogTokens";
 import { LaneColorPicker } from "./LaneColorPicker";
 import { colorsInUse, getLaneAccent, laneColorName } from "./laneColorPalette";
@@ -437,8 +435,8 @@ export function ManageLaneDialog({
   laneActionError: LaneActionError | null;
   /** Resolves true when every lane was archived. */
   onArchive: () => Promise<boolean>;
-  /** Deletes what the person confirmed (`useLaneDeleteRun`). Return the result so failures stay inline for retry. */
-  onDelete: (picks: LaneDeletePick[]) => Promise<RunLaneDeletesResult> | void;
+  /** Deletes what the person confirmed (`useLaneDeleteRun`), with this dialog closed. */
+  onDelete: (picks: LaneDeletePick[]) => void;
   onAppearanceChanged?: () => void | Promise<void>;
   /** The managed lanes' machine. Null: nothing is sent. */
   runtimePin: OpenProjectBinding | null | undefined;
@@ -475,20 +473,7 @@ export function ManageLaneDialog({
   const [reclaimBusy, setReclaimBusy] = useState(false);
   const [reclaimError, setReclaimError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ManageLaneTab>("delete");
-  const [deleteRunning, setDeleteRunning] = useState(false);
-  const [deleteRetry, setDeleteRetry] = useState(false);
-  const [completedDeleteKeys, setCompletedDeleteKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [deleteRowErrors, setDeleteRowErrors] = useState<Readonly<Record<string, string>>>({});
-  const effectiveDeleteTargets = React.useMemo<readonly LaneDeleteTarget[]>(() => deleteTargets.map((target) => (
-    completedDeleteKeys.has(target.key)
-      ? {
-        ...target,
-        place: { kind: "chats", remove: async () => undefined },
-        fixed: { ticked: false, why: "Deleted" },
-      }
-      : target
-  )), [deleteTargets, completedDeleteKeys]);
-  const deletePlan = useLaneDelete({ targets: effectiveDeleteTargets, active: open });
+  const deletePlan = useLaneDelete({ targets: deleteTargets, active: open });
   // Archiving a lane whose Linear issue is still open can also cancel the issue.
   const openLinearIssue = singleLane?.linearIssue
     && singleLane.linearIssue.stateType !== "completed"
@@ -545,10 +530,6 @@ export function ManageLaneDialog({
       setReclaimConfirm("");
       setDiscardDirtyConfirmed(false);
       setReclaimError(null);
-      setDeleteRunning(false);
-      setDeleteRetry(false);
-      setCompletedDeleteKeys(new Set());
-      setDeleteRowErrors({});
       return;
     }
     setActiveTab(defaultTab);
@@ -626,15 +607,13 @@ export function ManageLaneDialog({
       : undefined;
 
   const isDeleteTabActive = open && lanes.length > 0 && !allPrimary && activeTab === "delete";
-  const activeDeletePicked = deletePlan.picked.filter((row) => !completedDeleteKeys.has(row.target.key));
   const deleteSummaryText = (() => {
     if (!isDeleteTabActive) return null;
     if (isBatch) {
-      const stayed = Math.max(0, deleteTargets.length - completedDeleteKeys.size - activeDeletePicked.length);
+      const stayed = Math.max(0, deleteTargets.length - deletePlan.picked.length);
       const parts = [
-        activeDeletePicked.length > 0 ? `Deletes ${activeDeletePicked.length} ${activeDeletePicked.length === 1 ? "lane" : "lanes"}` : null,
+        deletePlan.picked.length > 0 ? `Deletes ${deletePlan.picked.length} ${deletePlan.picked.length === 1 ? "lane" : "lanes"}` : null,
         stayed > 0 ? `${stayed} ${stayed === 1 ? "stays" : "stay"}` : null,
-        completedDeleteKeys.size > 0 ? `${completedDeleteKeys.size} deleted` : null,
       ].filter(Boolean);
       return parts.join(" · ") || null;
     }
@@ -643,60 +622,6 @@ export function ManageLaneDialog({
       : null;
     return [singleMachineName, reclaimableText].filter(Boolean).join(" · ") || null;
   })();
-
-  const firstDeleteErrorKey = Object.keys(deleteRowErrors).find((key) => !completedDeleteKeys.has(key));
-  const deleteExtraBlocker = !deletePlan.blockers.length && firstDeleteErrorKey
-    ? { key: firstDeleteErrorKey, text: deleteRowErrors[firstDeleteErrorKey]!, tone: "blocker" as const }
-    : null;
-
-  const handleConfirmDelete = async () => {
-    if (laneActionBusy || deleteRunning || deletePlan.blocked != null) return;
-    const picks = deletePlan.picks().filter((pick) => !completedDeleteKeys.has(pick.target.key));
-    if (!picks.length) return;
-    setDeleteRunning(true);
-    setDeleteRowErrors({});
-    try {
-      const result = await onDelete(picks);
-      if (!result) return;
-      if (result.freshWork && Object.keys(result.freshWork).length) {
-        deletePlan.applyFreshWork(result.freshWork);
-      }
-      if (result.done) {
-        onOpenChange(false);
-        return;
-      }
-      const nextCompleted = new Set(completedDeleteKeys);
-      const nextErrors: Record<string, string> = {};
-      for (const outcome of result.outcomes) {
-        const key = outcome.pick.target.key;
-        if (outcome.deleted) {
-          nextCompleted.add(key);
-        } else if (!result.preflightFailed || outcome.stays.length > 0) {
-          nextErrors[key] = outcome.stays.join(" ") || "This lane couldn't be deleted.";
-          // Freeze confirmed choices on failed lanes so retry never silently changes scope.
-          deletePlan.setChoice("localBranch", outcome.pick.choices.localBranch, key);
-          deletePlan.setChoice("githubBranch", outcome.pick.choices.githubBranch, key);
-          deletePlan.setChoice("keepChats", outcome.pick.choices.keepChats, key);
-          if (!result.freshWork?.[key]) deletePlan.checkAgain(key);
-        }
-      }
-      setCompletedDeleteKeys(nextCompleted);
-      setDeleteRowErrors(nextErrors);
-      setDeleteRetry(true);
-      const jumpKey = Object.keys(nextErrors)[0];
-      if (jumpKey) window.requestAnimationFrame(() => jumpToLaneDeleteBlocker(jumpKey));
-    } finally {
-      setDeleteRunning(false);
-    }
-  };
-
-  const deleteProgressSummary = completedDeleteKeys.size > 0
-    ? {
-      deleted: completedDeleteKeys.size,
-      remaining: deleteTargets.filter((target) => !completedDeleteKeys.has(target.key)).length,
-      noun: completedDeleteKeys.size === 1 ? "lane" : "lanes",
-    }
-    : null;
 
   const laneAccent = singleLane
     ? getLaneAccent(singleLane, Math.max(0, allLanes.findIndex((candidate) => candidate.id === singleLane.id)))
@@ -731,27 +656,26 @@ export function ManageLaneDialog({
       headerExtra={headerExtra}
       tone={isDeleteTabActive ? "error" : "neutral"}
       width={isBatch ? "min(640px, calc(100vw - 1rem))" : "min(580px, calc(100vw - 1rem))"}
-      busy={laneActionBusy || deleteRunning}
+      busy={laneActionBusy}
       // The rename pencil is the first control; focusing it on open drew a ring.
       preventAutoFocus
       footerStart={isDeleteTabActive ? (
         <LaneDeleteFooterStatus
           plan={deletePlan}
           summaryText={deleteSummaryText}
-          extraBlocker={deleteExtraBlocker}
         />
       ) : undefined}
       actions={isDeleteTabActive ? [
         {
-          label: deleteRunning ? "Deleting…" : laneDeleteLabel(deletePlan, { retry: deleteRetry, completedKeys: completedDeleteKeys }),
+          label: laneDeleteLabel(deletePlan),
           variant: "solid",
-          disabled: laneActionBusy || deleteRunning || deletePlan.blocked != null,
-          onClick: () => { void handleConfirmDelete(); },
+          disabled: laneActionBusy || deletePlan.blocked != null,
+          onClick: () => onDelete(deletePlan.picks()),
         },
         {
-          label: completedDeleteKeys.size > 0 ? "Close" : "Cancel",
+          label: "Cancel",
           variant: "secondary",
-          disabled: laneActionBusy || deleteRunning,
+          disabled: laneActionBusy,
           onClick: () => onOpenChange(false),
         },
       ] : undefined}
@@ -948,11 +872,8 @@ export function ManageLaneDialog({
             <div data-tour="lanes.manageDialog.delete">
               <LaneDeleteForm
                 plan={deletePlan}
-                disabled={laneActionBusy || deleteRunning}
-                onLeave={() => { if (!deleteRunning) onOpenChange(false); }}
-                completedKeys={completedDeleteKeys}
-                rowErrors={deleteRowErrors}
-                progressSummary={deleteProgressSummary}
+                disabled={laneActionBusy}
+                onLeave={() => onOpenChange(false)}
                 reclaimableLabel={!isBatch && reclaimRisk && reclaimRisk.reclaimableBytes > 0 ? `Frees ~${formatBytes(reclaimRisk.reclaimableBytes)}` : null}
                 onSwitchToArchive={tabDefs.some((tab) => tab.id === "archive") ? () => setActiveTab("archive") : undefined}
               />

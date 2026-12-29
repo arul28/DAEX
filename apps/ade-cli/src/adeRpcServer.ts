@@ -274,7 +274,7 @@ import { JsonRpcError, JsonRpcErrorCode, type JsonRpcHandler, type JsonRpcReques
 import { readHarnessPresetsFromMachine } from "../../desktop/src/main/services/chat/harnessPresetSettings";
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 import { assertActionModelNames, assertCliLaunchModelNamed, assertFullModelName, assertLaunchModels, automationDraftMissingModels, savedRuleModelNames } from "./modelNameGuard";
-import { captureError, wasReportedToSentry } from "../../desktop/src/shared/sentry/capture";
+import { captureError, isSentryActive, markReportedToSentry, wasReportedToSentry } from "../../desktop/src/shared/sentry/capture";
 import { callerIdentityIsAgent, normalizeAdeRuntimeRole, resolveSessionBoundRole } from "./runtimeRoles";
 import { getSharedModelPickerStore } from "./services/modelPickerStore";
 import {
@@ -2780,6 +2780,7 @@ function reportFailedAction(
   captureError(error, {
     tags: { "runtime.action": actionName, ...(code ? { "error.code": code } : {}) },
   });
+  if (isSentryActive()) markReportedToSentry(error);
 }
 
 function assertNonEmptyString(value: unknown, field: string): string {
@@ -12986,6 +12987,7 @@ export function createAdeRpcRequestHandler(args: {
           ? `${domain}.${domainAction}`
           : actionName;
         reportFailedAction(reportedAction, error, session, params.callerReportsFailure === true);
+        const reported = wasReportedToSentry(error);
         // An ADE coded error (a definitive cross-machine return refusal, …)
         // keeps its code across the wire so the caller can tell it apart;
         // platform errno codes stay behind.
@@ -13010,7 +13012,7 @@ export function createAdeRpcRequestHandler(args: {
         // paths), so the desktop's report of it says where the brain failed:
         // the error it rebuilds has no stack of the brain's. Additive; older
         // callers ignore it.
-        const frames = !expected && !movedAway && !(error instanceof JsonRpcError) ? brainStackFrames(error) : [];
+        const frames = !expected && !reported && !movedAway && !(error instanceof JsonRpcError) ? brainStackFrames(error) : [];
         const isDuplicateProof = error instanceof ProofDuplicateError
           || (adeCode === PROOF_DUPLICATE_CODE && isRecord(error));
         const duplicateExistingId = isDuplicateProof
@@ -13034,6 +13036,7 @@ export function createAdeRpcRequestHandler(args: {
               : adeCode ?? (error instanceof JsonRpcError ? error.code : JsonRpcErrorCode.toolFailed),
             message,
             ...(expected ? { expected } : {}),
+            ...(reported ? { reported: true } : {}),
             ...(frames.length ? { frames } : {}),
             ...(movedAway ? {
               sessionId: error.sessionId,
