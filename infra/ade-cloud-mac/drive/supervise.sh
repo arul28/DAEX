@@ -35,16 +35,14 @@ mkdir -p "$ADE_HOME/sock" "$ADE_HOME/logs"
 # (serviceManager/entrypointSupervisor.ts).
 export ADE_BRAIN_SUPERVISOR=entrypoint
 
-# Update the drive's DAEX to its channel's newest release (bounded by
-# DAEX_UPDATE_SECONDS / DAEX_UPDATE_APPLY_SECONDS) before the brain starts. If
-# the start update fails or times out, the brain still starts on the drive's
-# existing build and retries once at its first idle moment (update.sh). The
-# brain gets its screen grants before each start (screen.sh).
+# A drive below the server's floor updates before its brain starts (bounded by
+# DAEX_UPDATE_SECONDS / DAEX_UPDATE_APPLY_SECONDS). Any other starts its brain
+# at once, and a newer release is noted beside it for the brain's first idle
+# moment (update.sh). The brain gets its screen grants before each start
+# (screen.sh).
 . "$HOME/drive/.daex/update.sh"
 rm -f "$ADE_HOME/runtime/mac-update-now" "$ADE_HOME/runtime/mac-update-tries" "$ADE_HOME/runtime/mac-update-due"
-if ! daex_update_at_start "$log"; then
-  ( daex_note_update_target "$log" ) >/dev/null 2>&1 &
-fi
+daex_prepare_start "$log"
 . "$HOME/drive/.daex/screen.sh"
 if [ -x "$daex_home_ade" ] && [ ! -e "$ADE_HOME/bin/daex" ] && [ ! -L "$ADE_HOME/bin/daex" ]; then
   ln -s ade "$ADE_HOME/bin/daex" 2>/dev/null || true
@@ -78,6 +76,7 @@ while true; do
   if [ $(( $(date +%s) - start )) -gt 60 ]; then
     delay=2
   else
+    daex_forget_versions
     delay=$(( delay < 60 ? delay * 2 : 60 ))
   fi
   say "brain exited; restarting in ${delay}s"

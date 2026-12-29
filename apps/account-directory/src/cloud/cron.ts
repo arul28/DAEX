@@ -7,7 +7,7 @@ import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessag
 import { runLinearRenewalCron } from "./linearRenewal";
 import { captureCloudDay, type CloudDayCost, type CloudWaitUntil } from "./analytics";
 import { captureAdoptedComputerAction } from "./adoptedActionAnalytics";
-import { reconcileDays } from "./cronReconcile";
+import { reconcileDays, unexplainedMacMinutes } from "./cronReconcile";
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
@@ -873,7 +873,11 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   await writeSetting(env, "daily_claim_at", String(now), now);
 
   await settleOpenStretches(env, computers, now);
-  const unexplained = await reconcileDays(env, provider, last, today, now);
+  const macUnexplained = unexplainedMacMinutes(env, last, today, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.mac_reconcile_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+    return [];
+  });
+  const unexplained = [...await reconcileDays(env, provider, last, today, now), ...await macUnexplained];
   if (unexplained.length) {
     const lines = unexplained.map((entry) => `${entry.instanceId} on ${entry.day}: ${entry.minutes} minutes`);
     // A billing mismatch: the provider counted awake time ADE didn't.

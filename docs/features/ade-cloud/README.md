@@ -278,14 +278,28 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   read, `?wait=20`, inside the request's `waitUntil`, `watchMacReady`, so a
   late or lost `mac.ready` doesn't wait for the tick; a client's read never
   long-polls); three failed boots stop the Mac and
-  fail its launch with what to do. A client's read answers with the Mac's last state
-  and writes none: only the tick and the webhook move a Mac to running and
-  start its charge. Whoever polls, one client read of a Mac in 10 s asks
-  NoMac (`mac_read_at`), for 1.5 s at most (NoMac takes seconds at the moment
+  fail its launch with what to do. A client's read writes one thing: a Mac
+  NoMac says is ready moves to running and starts its charge, by the same
+  guarded move as `mac.ready` (`moveMacToReady`), so a late webhook leaves
+  nobody on "Starting". The tick and the webhook write every other change.
+  Whoever polls, one client read of a Mac in 10 s asks NoMac (`mac_read_at`), for 1.5 s at most (NoMac takes seconds at the moment
   a Mac turns ready); it starts a boot that is due after its answer
   (`waitUntil`, 20 s), and the tick or the webhook finishes it. The tick also extends a session near
-  its time limit, and stops NoMac sessions no row holds. Webhooks (`mac.*`,
-  `drive.*`) re-read the Mac rather than trust the delivery. A channel with
+  its time limit, and stops NoMac sessions no row holds.
+- **Webhooks.** A signed delivery is trusted as sent, with no read before the
+  answer (NoMac waits 5 s; `handleMacWebhook`): `mac.ready` and `mac.ended`
+  apply the session they carry, for the row's own session only. NoMac says why
+  a session ended only in `mac.ended`'s `data.reason`, so a start that never
+  became ready is classified by it (`macStateOfSession`: `queue_expired`,
+  `no_capacity` and `drive_saving` can be started again, `drive_unavailable` is
+  a lost drive). `drive.saved` tries a held start at once instead of at the
+  next tick. `mac.ending_soon` extends the Mac for its time limit and alerts
+  the owner for the spend cap or the credit. Only `drive.deleted` is checked
+  with a short read. `credit.low` alerts the owner unless auto top-up is on;
+  `credit.auto_top_up` alerts when a charge failed, it paused, or it reached
+  its monthly limit (`alertNomacCredit`). The webhook must be subscribed to
+  these events at NoMac.
+- **Template drive.** A channel with
   no template drive uses stable's; with none at all, no Mac is made or
   started (NoMac copies a template only into a new drive).
 - **Test Worker.** A test Worker (`MAC_DIRECTORY_URL`, label prefix
@@ -303,9 +317,13 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   catalog's `mac.adCreditMilliPerMinute` is sent only under Pricing v3, and
   `/public/pricing` says `mac: true` only while `mac_computers` is `all` in
   force (`macMode`). The drive is the
-  Mac's (no plan disk). A kept drive unused for 25 days gets a short upkeep
-  session (DAEX pays). The owner report carries Mac minutes, drive saves and
-  upkeep.
+  Mac's (no plan disk). A kept drive, or a template drive, unused for 25 days
+  gets a short upkeep session (DAEX pays), stopped as soon as it is ready and
+  recorded at NoMac's own cost (0 when it never ran). The owner report carries
+  Mac minutes, drive saves and upkeep. The daily check
+  (`unexplainedMacMinutes`, `GET /api/v1/usage/labels`) emails the owner Mac
+  minutes NoMac billed that no session DAEX knows explains (over 15); it
+  changes no one's credits.
 - **Delete while the drive saves.** NoMac refuses a label's delete while a
   session of the label shuts down (`label_in_use`) or the drive saves
   (`label_busy`, `drive_saving`), and a 5xx, 429 or timeout is a wait too
@@ -329,17 +347,18 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   (`cloudRestingWorkState`), so the delete window asks for a tick. A session DAEX stopped itself (`mac_stopped_session_id`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
-- **Updates and the screen.** Before starting the brain on each session, the
-  drive's supervisor updates DAEX to the newer of the channel feed (selected by
-  `ADE_CLOUD_CHANNEL` from `bootMac` after `followAccountTrack`, falling back
-  to the running build's channel) and `ADE_MIN_VERSION` (`mac_min_version_<channel>`,
-  which `promote-template.mjs` advances alongside Linux promotions so older
-  drives update on their next wake too), bounded by `DAEX_UPDATE_SECONDS` /
-  `DAEX_UPDATE_APPLY_SECONDS`. If that startup update fails or times out, the
-  brain starts on the drive's existing build and retries once at an idle moment
-  (no chat turn, launch or terminal work, no chat waiting on the person): the
-  brain stops itself and the supervisor installs it before the next brain
-  starts (`updateIfBehind` in `cloudComputerReports.ts`). Each release also
+- **Updates and the screen.** Only a drive whose DAEX is below
+  `ADE_MIN_VERSION` (`mac_min_version_<channel>`, which `promote-template.mjs`
+  advances alongside Linux promotions) updates before its brain starts,
+  bounded by `DAEX_UPDATE_SECONDS` / `DAEX_UPDATE_APPLY_SECONDS`. Any other
+  drive starts its brain at once. Its supervisor looks up the channel feed's
+  newest build beside it (the channel is `ADE_CLOUD_CHANNEL` from `bootMac`
+  after `followAccountTrack`, else the running build's) and notes it for an idle
+  moment (no chat turn, launch or terminal work, no chat waiting on the
+  person): the brain stops itself and the supervisor installs it before the
+  next brain starts (`updateIfBehind` in `cloudComputerReports.ts`). A floor
+  update that fails starts the drive's own build and is noted the same way.
+  Each release also
   rebuilds its channel's template drive (`cloud-template.yml`), so a new Mac
   lane usually has nothing to update. The start grants the brain Screen Recording and
   Accessibility, so `daex screen` drives the Mac's own screen (including real
@@ -396,8 +415,8 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   drive still saves (`drive_saving`, `label_busy`) is queued with
   `MAC_DRIVE_SAVING_MARK`; the Mac's state says
   `CLOUD_MAC_DRIVE_SAVING_SENTENCE` ("Finishing saving your Mac's drive...",
-  with the minutes left when NoMac gave them) and carries `driveSaving:
-  { secondsLeft }`.
+  with the minutes left when NoMac gave them) in its `message`. The mark goes
+  when the Mac is ready, stops or ends.
 - **What each computer used.** `GET /cloud/instances` carries each
   computer's spend this period (`usedMilli` in the server's units, `usedCredits`
   as the reading app shows credits; `cloudMachineOfInstance` keeps both). The
@@ -3194,8 +3213,9 @@ and cloud automations send it with no computer. Routes:
   say later that nobody used it. No sweep and no Retry deletes it. One that
   nobody needs stops by itself (no credits) and goes with the idle cleanup. A
   Mac that never signed in is deleted, as before.
-- A Mac's brain also sends `/use` every few minutes while it is busy, so NoMac
-  does not stop it. A `busy` report alone keeps the sign-in wait free.
+- A Mac's brain also sends `/use` every few minutes while it is busy, and the
+  server runs an empty command on it at most every 25 minutes (`touchMac`), so
+  NoMac does not stop it. A `busy` report alone keeps the sign-in wait free.
   A chat, a regular terminal or a person using the live screen starts billing.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see

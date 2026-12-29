@@ -188,7 +188,9 @@ rm -rf "$HOME/drive/.daex/ade.previous"
 if [ -d "$HOME/drive/.daex/ade" ]; then mv "$HOME/drive/.daex/ade" "$HOME/drive/.daex/ade.previous"; fi
 mv "$ade_dir" "$HOME/drive/.daex/ade" || { [ -d "$HOME/drive/.daex/ade.previous" ] && mv "$HOME/drive/.daex/ade.previous" "$HOME/drive/.daex/ade"; exit 1; }
 rm -rf "$HOME/drive/.daex/ade.previous" "$stage"
+# Picking the DAEX also writes its bin/.version (env.sh), so no copy of this drive starts DAEX just to ask its version.
 . "$HOME/drive/.daex/env.sh"
+[ -s "$HOME/drive/.daex/ade/bin/.version" ] || { echo "FAIL: env.sh kept no version of the release on the drive." >&2; exit 1; }
 DO_NOT_TRACK=1 ADE_SENTRY_DISABLED=1 ADE_TEMPLATE_CHECK=1 "$daex_bin" --version
 `;
 // The branch's runtime in place of the release's, laid out as install.sh lays a release out.

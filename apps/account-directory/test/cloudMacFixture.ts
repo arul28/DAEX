@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { vi } from "vitest";
 import { handleNomacWebhook } from "../src/cloud/phones";
+import type { CloudWaitUntil } from "../src/cloud/analytics";
 import type { CloudEnv } from "../src/cloud/store";
 
 type Row = Record<string, unknown>;
@@ -21,14 +22,23 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     extensions: [] as unknown[],
     extendStatus: 200,
     loseExtendResponse: false,
+    /** What each start asked, and NoMac's answers to `GET /usage/labels`, a page each. */
+    starts: [] as Row[],
+    usagePages: [] as Row[][],
+    /** Unset: a delivery's work after its answer is dropped, as when its Worker is cut. */
+    waitUntil: undefined as CloudWaitUntil | undefined,
     deliver(type: string, data: Row = {}, delivered: Row = {}) {
+      return provider.deliverRaw(type, { ...data, session: { ...session, ...delivered } });
+    },
+    /** A delivery with exactly this `data`; `id` tells two of one type apart. */
+    deliverRaw(type: string, data: Row, id = `evt_${type}`) {
       env.NOMAC_WEBHOOK_SECRET = "whsec_test";
-      const raw = JSON.stringify({ id: `evt_${type}`, type, data: { ...data, session: { ...session, ...delivered } } });
+      const raw = JSON.stringify({ id, type, data });
       const t = Math.floor(now() / 1000);
       const v1 = createHmac("sha256", env.NOMAC_WEBHOOK_SECRET).update(`${t}.${raw}`).digest("hex");
       return handleNomacWebhook(new Request("https://directory.test/cloud/nomac/webhook", {
         method: "POST", headers: { "nomac-signature": `t=${t},v1=${v1}` }, body: raw,
-      }), env, now());
+      }), env, now(), provider.waitUntil);
     },
   };
   const network = globalThis.fetch;
@@ -58,6 +68,15 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     if (call.startsWith("POST /mac/sessions/ses_mac/jobs?") && key.startsWith("ade-mac-boot-")) {
       provider.bootKeys.push(key);
       return Response.json({ job: { id: "job_boot", state: "exited", exit_code: 0 } });
+    }
+    if (call === "POST /mac/sessions") {
+      provider.starts.push(JSON.parse(String(init?.body)));
+      Object.assign(session, { state: "starting", ready_at: null, shutdown_at: null });
+      return Response.json({ session }, { status: 201 });
+    }
+    if (call.startsWith("GET /usage/labels?")) {
+      const offset = Number(new URL(url).searchParams.get("offset"));
+      return Response.json({ labels: provider.usagePages[offset] ?? [], next_offset: offset + 1 < provider.usagePages.length ? offset + 1 : null });
     }
     if (call.startsWith("GET /mac/sessions?")) return Response.json({ sessions: [session] });
     if (call === "DELETE /mac/sessions/ses_mac?confirm=true") {

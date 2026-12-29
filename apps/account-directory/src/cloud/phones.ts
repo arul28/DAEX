@@ -2645,7 +2645,8 @@ export const isNomacWebhookRequest = (path: string, method: string): boolean => 
 /**
  * `POST /cloud/nomac/webhook`: NoMac's signed deliveries. A phone's ready and
  * end settle its row (an end with its billed minutes and cost), for phones
- * this Worker started only; low credit alerts the owner. A delivery id is
+ * this Worker started only; low credit, and an auto top-up that stopped, alert
+ * the owner (`alertNomacCredit`). A delivery id is
  * counted once its work is done, so a retry of one that failed or was cut
  * does the work, and one after a success does nothing. Answers within NoMac's
  * 5 s (no slow provider call first): NoMac retries anything else.
@@ -2724,15 +2725,8 @@ export async function handleNomacWebhook(request: Request, env: CloudEnv, now: n
       // The DAEX Cloud Mac (`macProvider.ts`): an unknown or stale session is nothing; the tick is the backstop.
       const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : null;
       await handleMacWebhook(env, type, data, now, waitUntil);
-    } else if (type === "credit.low") {
-      const day = new Date(now).toISOString().slice(0, 10);
-      await sendOwnerAlert(env, {
-        key: `nomac_credit_low:${day}`,
-        kind: "nomac_credit_low",
-        userId: null,
-        subject: "DAEX Cloud: NoMac credit is low",
-        reason: "NoMac's prepaid credit covers less than an hour of the phones running now. Add credit at nomac.app before every DAEX Cloud iPhone stops.",
-      }, now, waitUntil);
+    } else if (type === "credit.low" || type === "credit.auto_top_up") {
+      await alertNomacCredit(env, type, event.data ?? {}, now, waitUntil);
     }
   } catch (error) {
     // Not counted, so NoMac's retry of this delivery is done rather than taken as a repeat.
@@ -2741,6 +2735,48 @@ export async function handleNomacWebhook(request: Request, env: CloudEnv, now: n
   }
   await env.DB.prepare("insert or ignore into cloud_nomac_deliveries (id, received_at) values (?, ?)").bind(id, now).run();
   return json({ ok: true });
+}
+
+/**
+ * NoMac's prepaid credit, which Macs and iPhones share. `credit.low` alerts unless auto top-up is on (credit comes by
+ * itself; a charge that then fails has its own delivery). `credit.auto_top_up` alerts when no more credit comes: a
+ * charge failed, it paused, or it reached its monthly limit. A charge that added credit is only logged.
+ */
+async function alertNomacCredit(env: CloudEnv, type: "credit.low" | "credit.auto_top_up", data: Record<string, unknown>, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const word = (value: unknown): string | null => (typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : null);
+  const topUp = data.auto_top_up && typeof data.auto_top_up === "object" ? data.auto_top_up as Record<string, unknown> : null;
+  if (type === "credit.low") {
+    if (topUp?.state === "on") {
+      logCloud("cloud.nomac_credit_low_topping_up", {});
+      return;
+    }
+    await sendOwnerAlert(env, {
+      key: `nomac_credit_low:${day}`,
+      kind: "nomac_credit_low",
+      userId: null,
+      subject: "DAEX Cloud: NoMac credit is low",
+      reason: `NoMac's prepaid credit covers less than an hour of the Macs and iPhones running now${topUp?.state === "paused" ? ", and its auto top-up is paused" : ""}. Add credit at nomac.app before every DAEX Cloud Mac and iPhone stops.`,
+    }, now, waitUntil);
+    return;
+  }
+  const action = word(data.action);
+  const what = action === "failed" ? "couldn't charge the card and is paused"
+    : action === "paused" ? "is paused"
+    : action === "limit_reached" ? "reached its monthly limit"
+    : null;
+  if (!action || !what) {
+    logCloud("cloud.nomac_auto_top_up", { action });
+    return;
+  }
+  const why = word(data.reason);
+  await sendOwnerAlert(env, {
+    key: `nomac_auto_top_up:${action}:${day}`,
+    kind: "nomac_auto_top_up",
+    userId: null,
+    subject: "DAEX Cloud: NoMac auto top-up stopped",
+    reason: `NoMac's auto top-up ${what}${why ? ` (${why.replaceAll("_", " ")})` : ""}, so no more credit comes by itself. Fix it or add credit at nomac.app before every DAEX Cloud Mac and iPhone stops.`,
+  }, now, waitUntil);
 }
 
 /* ---- The ten-minute check (`cron.ts`) ---- */

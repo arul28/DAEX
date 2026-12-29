@@ -6,6 +6,7 @@
  * (`clearUpkeepFor`, `upkeepClaimOf` in `startMac`).
  */
 
+import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
 import { fail, json } from "./http";
 import { isLiveSession, isoMs, macCall, macLabelOf, macLabelPrefix, macSessionOf, readSession, type MacSession } from "./macNomac";
@@ -106,6 +107,12 @@ export async function templateDriveFor(env: CloudEnv, row: Pick<ComputerRow, "ch
 
 /* ---- Upkeep ---- */
 
+/** A number NoMac bills (a string of micros too), or null when it gave none. */
+function billedNumber(value: number | string | undefined): number | null {
+  const parsed = value == null || value === "" ? NaN : Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.round(parsed)) : null;
+}
+
 /** An upkeep start in flight: its row's `session_id` until NoMac answers it (`runMacDriveUpkeep`). */
 const UPKEEP_MARKER_PREFIX = "upkeep-pending:";
 const isUpkeepMarker = (sessionId: string): boolean => sessionId.startsWith(UPKEEP_MARKER_PREFIX);
@@ -119,7 +126,7 @@ async function openUpkeepOf(env: CloudEnv, instanceId: string, now: number): Pro
     .bind(instanceId, now - MAC_UPKEEP_HOLD_MS).all<OpenUpkeep>()).results ?? [];
 }
 
-/** Stops an upkeep session for a person's start; its row stays open, so its ready time still counts as use (`settleUpkeepSessions`). */
+/** Stops an upkeep session for a person's start; its row stays open, so its ready time still counts as use (`settleUpkeepEntry`). */
 export async function stopUpkeepSession(env: CloudEnv, sessionId: string): Promise<void> {
   await macCall(env, "DELETE", `/mac/sessions/${encodeURIComponent(sessionId)}?confirm=true`);
   await env.DB.prepare("update cloud_mac_sessions set end_reason = coalesce(end_reason, 'person_start') where session_id = ?").bind(sessionId).run();
@@ -148,6 +155,20 @@ export async function clearUpkeepFor(env: CloudEnv, instanceId: string, now: num
     }
   }
   return hold ? "hold" : "clear";
+}
+
+/**
+ * A `mac.ready` or `mac.ended` about an upkeep session DAEX still has open: settled now, and one that is ready is
+ * stopped after the answer (NoMac waits 5 s for it). False for any other session, which is a person's.
+ */
+export async function handleUpkeepWebhook(env: CloudEnv, session: MacSession, now: number, waitUntil?: CloudWaitUntil): Promise<boolean> {
+  const entry = await env.DB.prepare("select session_id, instance_id, ended_at from cloud_mac_sessions where session_id = ? and upkeep = 1")
+    .bind(session.id).first<Pick<OpenUpkeep, "session_id" | "instance_id"> & { ended_at: number | null }>();
+  if (!entry) return false;
+  if (entry.ended_at == null && await settleUpkeepEntry(env, entry, session, now) === "ready") {
+    waitUntil?.(stopReadyUpkeep(env, entry, now));
+  }
+  return true;
 }
 
 /** Whether `sessionId` (a start's `reuse` answer) is upkeep's: `session` known, `pending` while an upkeep start is in flight, else null. */
@@ -201,8 +222,8 @@ export async function runMacDriveUpkeep(env: CloudEnv, now: number): Promise<num
       if (!session) reportCloudFailure("cloud.mac_upkeep_failed", { instanceId: row.instance_id, status: answer.status, code: errorOf(answer).code }, "cloud-mac");
       continue;
     }
-    // Its cost is its two-minute ceiling, for the owner's report: NoMac never reports a session that isn't a row's own.
-    // The drive's clock moves only when this session is seen ready (`settleUpkeepSessions`).
+    // Its two-minute ceiling stands for its cost until it ends; then NoMac's own number does (`settleUpkeepEntry`).
+    // The drive's clock moves only when this session is seen ready.
     await env.DB.prepare("update cloud_mac_sessions set session_id = ?, cost_micros = ? where session_id = ?")
       .bind(session.id, 2 * MAC_COST_MICROS_PER_MINUTE, marker).run();
     started += 1;
@@ -217,7 +238,9 @@ export async function runMacDriveUpkeep(env: CloudEnv, now: number): Promise<num
  * count as their use): one unused for `MAC_DRIVE_UPKEEP_DAYS` gets a short
  * session of its own. Without it every first Mac start would fail with
  * `drive_not_found`. No label: it is the account's own Mac, which receives the
- * account's secrets and signing; the account keeps none.
+ * account's secrets and signing; the account keeps none. Its session is kept
+ * with the other upkeep (`cloud_mac_sessions`, under the drive's name and no
+ * account), so its cost is counted and it is stopped once ready.
  */
 async function keepTemplateDrives(env: CloudEnv, now: number): Promise<void> {
   const names = new Set<string>();
@@ -225,9 +248,19 @@ async function keepTemplateDrives(env: CloudEnv, now: number): Promise<void> {
     const name = (await readSetting(env, `mac_template_drive_${channel}`))?.trim();
     if (name) names.add(name);
   }
+  // The setting from before channels, while Macs still start from it (`templateDriveFor`): with a stable drive set, nothing reads it.
+  if (!(await readSetting(env, "mac_template_drive_stable"))?.trim()) {
+    const legacy = (await readSetting(env, "mac_template_drive"))?.trim();
+    if (legacy) names.add(legacy);
+  }
   if (names.size === 0) return;
   const drives = await macCall(env, "GET", "/mac/drives");
-  const list = Array.isArray(drives.body?.drives) ? drives.body.drives as Array<{ name?: unknown; last_used_at?: unknown; in_use?: unknown; saving?: unknown }> : [];
+  const list = Array.isArray(drives.body?.drives) ? drives.body.drives as Array<{ name?: unknown; last_used_at?: unknown; in_use?: unknown; saving?: unknown }> : null;
+  // An unread list says nothing about a template: never "missing". The next day's run reads it again.
+  if (!list) {
+    reportCloudFailure("cloud.mac_template_upkeep_failed", { status: drives.status, code: errorOf(drives).code }, "cloud-mac");
+    return;
+  }
   const day = new Date(now).toISOString().slice(0, 10);
   for (const name of names) {
     const drive = list.find((entry) => entry.name === name);
@@ -248,8 +281,15 @@ async function keepTemplateDrives(env: CloudEnv, now: number): Promise<void> {
       access: { drive: name }, queue_seconds: MAC_UPKEEP_QUEUE_SECONDS,
       limits: { max_duration_seconds: 120, idle_timeout_seconds: 60, spend_cap_microunits: String(3 * MAC_COST_MICROS_PER_MINUTE) },
     }, `ade-mac-template-upkeep-${name}-${day}`);
-    if (answer.status >= 300) reportCloudFailure("cloud.mac_template_upkeep_failed", { name, status: answer.status, code: errorOf(answer).code }, "cloud-mac");
-    else logCloud("cloud.mac_template_upkeep", { name });
+    const session = macSessionOf(answer.body?.session);
+    if (answer.status >= 300 || !session) {
+      reportCloudFailure("cloud.mac_template_upkeep_failed", { name, status: answer.status, code: errorOf(answer).code }, "cloud-mac");
+      continue;
+    }
+    await env.DB.prepare(`insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, cost_micros, upkeep)
+      values (?, ?, '', ?, ?, 1) on conflict (session_id) do nothing`)
+      .bind(session.id, name, now, 2 * MAC_COST_MICROS_PER_MINUTE).run();
+    logCloud("cloud.mac_template_upkeep", { name });
   }
 }
 
@@ -270,12 +310,30 @@ async function settleUpkeepSessions(env: CloudEnv, now: number): Promise<void> {
     }
     const session = await readSession(env, entry.session_id);
     if (session === "unreadable") continue;
-    await settleUpkeepEntry(env, entry, session, now);
+    if (await settleUpkeepEntry(env, entry, session, now) === "ready") await stopReadyUpkeep(env, entry, now);
   }
 }
 
-/** One upkeep session as NoMac reports it: ready moves its drive's clock, ended closes it. */
-async function settleUpkeepEntry(env: CloudEnv, entry: Pick<OpenUpkeep, "session_id" | "instance_id">, session: MacSession | null, now: number): Promise<void> {
+/**
+ * An upkeep session that is ready has done its work (NoMac counts the drive as used): stopped at once, it is billed
+ * NoMac's one-minute minimum rather than its idle minute on top. A stop that fails leaves NoMac's own limits to end it.
+ */
+async function stopReadyUpkeep(env: CloudEnv, entry: Pick<OpenUpkeep, "session_id" | "instance_id">, now: number): Promise<void> {
+  try {
+    const answer = await macCall(env, "DELETE", `/mac/sessions/${encodeURIComponent(entry.session_id)}?confirm=true`);
+    const session = macSessionOf(answer.body?.session);
+    if (session?.id === entry.session_id && !isLiveSession(session)) await settleUpkeepEntry(env, entry, session, now);
+  } catch (error) {
+    reportCloudFailure("cloud.mac_upkeep_stop_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+  }
+}
+
+/**
+ * One upkeep session as NoMac reports it: ready moves its drive's clock, ended closes it with what NoMac billed (nothing
+ * for one that never became ready; its estimate stays when NoMac gives no number). Says what the session is now: `ready`
+ * is for the caller to stop.
+ */
+async function settleUpkeepEntry(env: CloudEnv, entry: Pick<OpenUpkeep, "session_id" | "instance_id">, session: MacSession | null, now: number): Promise<"ready" | "ended" | "waiting"> {
   const readyAt = session ? isoMs(session.ready_at) : null;
   const ended = !session || !isLiveSession(session);
   const statements: D1PreparedStatement[] = [];
@@ -283,8 +341,18 @@ async function settleUpkeepEntry(env: CloudEnv, entry: Pick<OpenUpkeep, "session
     statements.push(env.DB.prepare("update cloud_computers set mac_last_session_at = max(coalesce(mac_last_session_at, 0), ?) where instance_id = ?").bind(readyAt, entry.instance_id));
   }
   if (ended) {
-    statements.push(env.DB.prepare("update cloud_mac_sessions set ended_at = ?, ready_at = coalesce(ready_at, ?), end_reason = coalesce(end_reason, ?) where session_id = ?")
-      .bind(session ? (isoMs(session.shutdown_at) ?? now) : now, readyAt, readyAt != null ? "upkeep" : "upkeep_never_ran", entry.session_id));
+    const billedSeconds = billedNumber(session?.cost?.billed_seconds);
+    const costMicros = billedNumber(session?.cost?.accrued_microunits);
+    statements.push(env.DB.prepare(`
+      update cloud_mac_sessions set ended_at = ?1, ready_at = coalesce(ready_at, ?2),
+        end_reason = coalesce(end_reason, case when coalesce(ready_at, ?2) is null then 'upkeep_never_ran' else 'upkeep' end),
+        billed_seconds = case when coalesce(ready_at, ?2) is null then 0 else coalesce(?3, billed_seconds) end,
+        cost_micros = case when coalesce(ready_at, ?2) is null then 0 else coalesce(?4, cost_micros) end
+      where session_id = ?5
+    `).bind(session ? (isoMs(session.shutdown_at) ?? now) : now, readyAt, billedSeconds, costMicros, entry.session_id));
+  } else if (readyAt != null) {
+    statements.push(env.DB.prepare("update cloud_mac_sessions set ready_at = coalesce(ready_at, ?) where session_id = ?").bind(readyAt, entry.session_id));
   }
   if (statements.length) await env.DB.batch(statements);
+  return ended ? "ended" : session.state === "ready" ? "ready" : "waiting";
 }

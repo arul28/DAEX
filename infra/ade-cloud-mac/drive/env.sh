@@ -28,8 +28,37 @@ daex_image_ade="$daex_root/ade/bin/ade"
 daex_image_runtime="$daex_root/ade/runtime/$daex_target"
 daex_home_ade="$ADE_HOME/bin/ade"
 daex_home_runtime="$ADE_HOME/runtime/$daex_target"
+# A binary's size and time: GNU stat's options first, because macOS's stat
+# refuses them quietly, while GNU's reads macOS's as something else.
+daex_stamp() {
+  stat -c '%s:%Y' "$1" 2>/dev/null || stat -f '%z:%m' "$1" 2>/dev/null
+}
+# The version of the binary $1 with the runtime $2. Starting DAEX to ask it
+# takes 0.1 to 0.5 s, on every boot and every command the server runs, so the
+# answer is kept beside the binary (bin/.version, "<version> <size>:<time>")
+# and read while that binary is the one it was asked of. Anything else (no
+# file, a binary replaced by any update) asks the binary and writes it again.
 daex_version() {
-  ADE_RUNTIME_ROOT="$2" "$1" --version 2>/dev/null | sed -n -E 's/^(ade|daex) //p' | head -n 1
+  local cache="${1%/*}/.version" stamp="" kept="" kept_stamp="" found=""
+  [ -x "$1" ] || return 0
+  stamp=$(daex_stamp "$1") || stamp=""
+  if [ -n "$stamp" ] && [ -f "$cache" ]; then
+    read -r kept kept_stamp < "$cache" 2>/dev/null || true
+    if [ -n "$kept" ] && [ "$kept_stamp" = "$stamp" ]; then
+      printf '%s\n' "$kept"
+      return 0
+    fi
+  fi
+  found=$(ADE_RUNTIME_ROOT="$2" "$1" --version 2>/dev/null | sed -n -E 's/^(ade|daex) //p' | head -n 1) || found=""
+  if [ -n "$found" ] && [ -n "$stamp" ]; then
+    { printf '%s %s\n' "$found" "$stamp" > "$cache.$$" && mv -f "$cache.$$" "$cache"; } 2>/dev/null || rm -f "$cache.$$" 2>/dev/null || true
+  fi
+  printf '%s\n' "$found"
+}
+# The next pick asks the binaries themselves: after an install, and after a
+# brain that ended at once (a build that no longer runs must lose its turn).
+daex_forget_versions() {
+  rm -f "${daex_image_ade%/*}/.version" "${daex_home_ade%/*}/.version"
 }
 daex_newest() {
   printf '%s\n%s\n' "$1" "$2" | sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/'

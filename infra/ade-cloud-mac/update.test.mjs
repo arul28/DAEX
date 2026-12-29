@@ -23,7 +23,7 @@ const target = ["arm64", "aarch64"].includes(execFileSync("uname", ["-m"], { enc
 const FAKE_ADE = `#!/bin/bash
 here=$(cd "$(dirname "$0")" && pwd)
 case "$1" in
-  --version) echo "ade $(cat "$here/version")" ;;
+  --version) echo asked >> "$HOME/version-asks"; echo "ade $(cat "$here/version")" ;;
   brain)
     echo "$4" >> "$FAKE_CALLS"
     mkdir -p "$ADE_HOME/runtime"
@@ -96,19 +96,17 @@ const cases = [
   { name: "an unreadable feed and a floor below the drive install nothing", template: "1.2.138-beta.21", env: { ADE_MIN_VERSION: "1.2.138-beta.7" }, want: { rc: 1, running: "1.2.138-beta.21", installs: [] } },
 ];
 
-// Supervisor startup sequence (`supervise.sh`): update to the channel's newest
-// build before starting the brain (`daex_update_at_start`), clearing any stale
-// `mac-update-due`; only when the start update fails does it note the target
-// (`daex_note_update_target`) so the brain can retry once at an idle moment
-// (`daex_update_when_asked`).
-async function runStart(root, { beta, stable, env = {}, asked = null, tried = 0, failStart = false }) {
+// Supervisor startup sequence (`supervise.sh`): `daex_prepare_start` updates a
+// drive below the server's floor before its first brain; any other drive starts
+// on its own build, with the newer one noted for an idle moment
+// (`mac-update-due`, installed by `daex_update_when_asked`).
+async function runStart(root, { beta, stable, env = {}, asked = null, tried = 0 }) {
   const calls = path.join(root, "calls");
   const due = path.join(root, ".ade", "runtime", "mac-update-due");
-  const startEnv = failStart ? 'FAKE_STEPS="staging:30" DAEX_UPDATE_SECONDS=3 DAEX_UPDATE_APPLY_SECONDS=1 ' : "";
   const script = [
     '. "$HOME/drive/.daex/env.sh"; . "$HOME/drive/.daex/update.sh"',
     'rm -f "$ADE_HOME/runtime/mac-update-now" "$ADE_HOME/runtime/mac-update-tries" "$ADE_HOME/runtime/mac-update-due"',
-    `if ! ${startEnv}daex_update_at_start "$HOME/update.log"; then daex_note_update_target "$HOME/update.log"; fi`,
+    'daex_prepare_start "$HOME/update.log"; wait',
     'daex_pick; started=$daex_running_version',
     tried ? `mkdir -p "$ADE_HOME/runtime"; echo ${tried} > "$ADE_HOME/runtime/mac-update-tries"` : "true",
     asked ? `mkdir -p "$ADE_HOME/runtime"; echo ${asked} > "$ADE_HOME/runtime/mac-update-now"; daex_update_when_asked "$HOME/update.log"` : "true",
@@ -127,15 +125,16 @@ async function runStart(root, { beta, stable, env = {}, asked = null, tried = 0,
   };
 }
 
+const stuckInstall = { FAKE_STEPS: "staging:30", DAEX_UPDATE_SECONDS: "3", DAEX_UPDATE_APPLY_SECONDS: "1" };
 const startCases = [
-  { name: "a drive at the floor still updates to the channel's newer release before its brain starts", template: "1.2.150", stable: "v1.2.152", env: { ADE_MIN_VERSION: "1.2.150" }, want: { started: "1.2.152", running: "1.2.152", due: null, installs: ["1.2.152"] } },
+  { name: "a drive at the floor starts its brain on its own build and notes the newer release", template: "1.2.150", stable: "v1.2.152", env: { ADE_MIN_VERSION: "1.2.150" }, want: { started: "1.2.150", running: "1.2.150", due: "1.2.152", installs: [] } },
   { name: "a current drive installs and notes nothing", template: "1.2.152", stable: "v1.2.152", want: { started: "1.2.152", running: "1.2.152", due: null, installs: [] } },
   { name: "a drive below the floor updates before its brain starts", template: "1.2.149", stable: "v1.2.152", env: { ADE_MIN_VERSION: "1.2.151" }, want: { started: "1.2.152", running: "1.2.152", due: null, installs: ["1.2.152"] } },
-  { name: "a failed start update keeps the drive's build and notes the target for idle retry", template: "1.2.150", stable: "v1.2.152", failStart: true, want: { started: "1.2.150", running: "1.2.150", due: "1.2.152", installs: ["1.2.152"] } },
-  { name: "the brain's idle ask installs the build noted after a failed start update", template: "1.2.150", stable: "v1.2.152", failStart: true, asked: "1.2.152", want: { started: "1.2.150", running: "1.2.152", due: null, installs: ["1.2.152", "1.2.152"] } },
+  { name: "a failed floor update keeps the drive's build and notes the target for idle retry", template: "1.2.150", stable: "v1.2.152", env: { ADE_MIN_VERSION: "1.2.151", ...stuckInstall }, want: { started: "1.2.150", running: "1.2.150", due: "1.2.152", installs: ["1.2.152", "1.2.151"] } },
+  { name: "the brain's idle ask installs the noted build", template: "1.2.150", stable: "v1.2.152", asked: "1.2.152", want: { started: "1.2.150", running: "1.2.152", due: null, installs: ["1.2.152"] } },
   { name: "an ask for an older build installs nothing", template: "1.2.152", stable: "v1.2.152", asked: "1.2.150", want: { started: "1.2.152", running: "1.2.152", due: null, installs: [] } },
-  { name: "a failed idle install keeps its target for one more try", template: "1.2.150", stable: "v1.2.152", failStart: true, asked: "1.2.152", env: { FAKE_STEPS: "staging:30", DAEX_UPDATE_SECONDS: "3", DAEX_UPDATE_APPLY_SECONDS: "1" }, want: { started: "1.2.150", running: "1.2.150", due: "1.2.152", installs: ["1.2.152", "1.2.152"] } },
-  { name: "a second failed idle install gives up until the next start", template: "1.2.150", stable: "v1.2.152", failStart: true, asked: "1.2.152", tried: 1, env: { FAKE_STEPS: "staging:30", DAEX_UPDATE_SECONDS: "3", DAEX_UPDATE_APPLY_SECONDS: "1" }, want: { started: "1.2.150", running: "1.2.150", due: null, installs: ["1.2.152", "1.2.152"] } },
+  { name: "a failed idle install keeps its target for one more try", template: "1.2.150", stable: "v1.2.152", asked: "1.2.152", env: stuckInstall, want: { started: "1.2.150", running: "1.2.150", due: "1.2.152", installs: ["1.2.152"] } },
+  { name: "a second failed idle install gives up until the next start", template: "1.2.150", stable: "v1.2.152", asked: "1.2.152", tried: 1, env: stuckInstall, want: { started: "1.2.150", running: "1.2.150", due: null, installs: ["1.2.152"] } },
 ];
 
 describe("ade-cloud-mac update", { concurrency: true }, () => {
@@ -162,11 +161,29 @@ describe("ade-cloud-mac update", { concurrency: true }, () => {
     }
   });
 
-  for (const { name, template, beta, stable, env, asked, tried, failStart, want } of startCases) {
+  test("a build is asked its version once, and again when its binary changes", async () => {
+    const root = setUp({ template: "1.2.150", home: "1.2.152" });
+    try {
+      const pick = async () => {
+        const { stdout } = await execFileAsync("/bin/bash", ["-c", 'set -euo pipefail; . "$HOME/drive/.daex/env.sh"; echo "$daex_running_version"'], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: root } });
+        return [stdout.trim(), readFileSync(path.join(root, "version-asks"), "utf8").trim().split("\n").length];
+      };
+      assert.deepEqual(await pick(), ["1.2.152", 2]);
+      assert.deepEqual(await pick(), ["1.2.152", 2]);
+      // An update from outside this script (an agent's `daex brain update`) replaces the binary alone.
+      writeFileSync(path.join(root, ".ade", "bin", "ade"), `${FAKE_ADE}# newer\n`);
+      writeFileSync(path.join(root, ".ade", "bin", "version"), "1.2.153\n");
+      assert.deepEqual(await pick(), ["1.2.153", 3]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  for (const { name, template, beta, stable, env, asked, tried, want } of startCases) {
     test(name, async () => {
       const root = setUp({ template });
       try {
-        assert.deepEqual(await runStart(root, { beta, stable, env, asked, tried, failStart }), want);
+        assert.deepEqual(await runStart(root, { beta, stable, env, asked, tried }), want);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
