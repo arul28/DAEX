@@ -30866,7 +30866,8 @@ function AgentChatPaneContent({
             modelRuntimePin={activeComposerRuntimeBinding}
             attachmentPersistenceUnavailableReason={draftAttachmentUnavailableReason}
             attachmentTransferPaths={draftAttachmentPendingPaths}
-            draftAttachmentOwner={personalDraft || (showDraftLaunchControls && !adeCloudMode) ? draftAttachmentOwnerBindingRef.current : undefined}
+            // Cloud pauses transfers, but Save Draft still uses the selected project machine.
+            draftAttachmentOwner={personalDraft || showDraftLaunchControls ? draftAttachmentOwnerBindingRef.current : undefined}
             onUseThisComputer={draftMachineRecoveryAvailable
               ? chooseThisComputerForDraft
               : undefined}
