@@ -4423,7 +4423,10 @@ struct WorkChatSessionView: View, Equatable {
   /// The chat's proof, for `ade-proof://` citations in its answers.
   private var proofCitationContext: WorkProofCitationContext {
     WorkProofCitationContext(
-      artifactsById: Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
+      // A record without its file is looked for on the other computers.
+      artifactsById: Dictionary(
+        artifacts.lazy.filter { $0.fileIsGone != true }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
+      ),
       lookup: { [syncServiceReference, citedProofArtifacts, sessionId = session.id] id in
         citedProofArtifacts[id]
           ?? syncServiceReference.service?.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id)

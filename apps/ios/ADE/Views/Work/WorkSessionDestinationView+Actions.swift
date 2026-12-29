@@ -1486,7 +1486,9 @@ extension WorkSessionDestinationContent {
     registerLookup: Bool = false
   ) -> Bool {
     if let owned = artifacts.first(where: { $0.id == artifact.id }) {
-      return owned.uri == artifact.uri && owned.createdAt == artifact.createdAt
+      let same = owned.uri == artifact.uri && owned.createdAt == artifact.createdAt
+      // Without its file here, another computer's copy can be the one on screen.
+      if same || owned.fileIsGone != true { return same }
     }
     if let cited = citedProofArtifacts[artifact.id] {
       return cited.uri == artifact.uri && cited.createdAt == artifact.createdAt

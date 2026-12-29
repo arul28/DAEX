@@ -243,7 +243,8 @@ final class WorkChatProofMetadataCache {
     }
     var updatedById: [String: ComputerUseArtifactSummary] = [:]
     for artifact in artifacts {
-      container[artifact.id] = artifact
+      // Without its file it is nothing to show in another chat.
+      container[artifact.id] = artifact.fileIsGone == true ? nil : artifact
       updatedById[artifact.id] = artifact
     }
     storeContainer(container, for: containerKey)
@@ -255,7 +256,7 @@ final class WorkChatProofMetadataCache {
         guard var otherEntry = entries[otherKey], !otherEntry.citedById.isEmpty else { continue }
         var changed = false
         for (id, prior) in otherEntry.citedById {
-          if removed.contains(id) {
+          if removed.contains(id) || updatedById[id]?.fileIsGone == true {
             otherEntry.citedById.removeValue(forKey: id)
             changed = true
           } else if let fresh = updatedById[id], fresh != prior {
@@ -774,12 +775,15 @@ extension SyncService {
 
   /// Owner-scoped lookup for a cited artifact within the same `(machineKey, ownerScope)`
   /// container (supporting cross-chat proof citations with zero network RTT when
-  /// already loaded by another chat of the same owner).
+  /// already loaded by another chat of the same owner). Nil for a record whose
+  /// file is gone there: another computer may have the file.
   func cachedOwnerProofArtifact(sessionId: String, artifactId: String) -> ComputerUseArtifactSummary? {
     let trimmedId = artifactId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty, let ownerKey = chatProofRoute(for: sessionId)?.ownerKey else { return nil }
     if let entry = WorkChatProofMetadataCache.shared.cachedEntry(for: ownerKey) {
-      if let owned = entry.artifacts.first(where: { $0.id == trimmedId }) { return owned }
+      if let owned = entry.artifacts.first(where: { $0.id == trimmedId }) {
+        return owned.fileIsGone == true ? nil : owned
+      }
       if let cited = entry.citedById[trimmedId] { return cited }
     }
     return WorkChatProofMetadataCache.shared.cachedArtifact(in: ownerKey.containerKey, artifactId: trimmedId)
@@ -856,10 +860,15 @@ extension SyncService {
         fallbackToActiveProjectScope: false,
         queueWhenOffline: false
       )
+      let gone = try self.artifactIdsWithoutFile(response)
       let parsed = try self.decodeArtifactSummaries(
         from: response,
         ownerId: route.ownerKey.sessionId
-      )
+      ).map { artifact in
+        var artifact = artifact
+        if gone.contains(artifact.id) { artifact.fileIsGone = true }
+        return artifact
+      }
       let artifacts = self.normalizedChatProofList(parsed)
       return (.loaded(artifacts), true)
     }
@@ -1113,10 +1122,7 @@ extension SyncService {
       queueWhenOffline: false
     )
     // A copy can hold the record of a file that is gone: another copy may still have the file.
-    let fileGone = try decodeArtifactRows(response).contains {
-      $0["id"] as? String == artifactId && ($0["availability"] as? String ?? "available") != "available"
-    }
-    guard !fileGone else { return nil }
+    guard try !artifactIdsWithoutFile(response).contains(artifactId) else { return nil }
     return try decodeArtifactSummaries(from: response, ownerId: sessionId, preserveSourceOwner: true)
       .first { $0.id == artifactId && !workProofIsExcludedFromLists($0) }
   }
@@ -1168,6 +1174,13 @@ extension SyncService {
       return decoded
     }
     throw Self.malformedProofListResponseError()
+  }
+
+  /// The rows whose file the answering computer does not have.
+  private func artifactIdsWithoutFile(_ response: Any) throws -> Set<String> {
+    Set(try decodeArtifactRows(response).compactMap { row in
+      (row["availability"] as? String ?? "available") == "available" ? nil : row["id"] as? String
+    })
   }
 
   private func decodeArtifactSummaries(

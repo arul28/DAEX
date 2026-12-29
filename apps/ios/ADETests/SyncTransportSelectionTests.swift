@@ -805,6 +805,23 @@ extension SyncTransportSelectionTests {
     // Another account never sees who had it.
     owners.removeAll()
     XCTAssertNil(owners.owner(of: id))
+
+    // A record that synced without its file stays in the chat's list, and is
+    // not the proof: a citation of it looks on the other computers.
+    WorkChatProofMetadataCache.shared.removeAll()
+    defer { WorkChatProofMetadataCache.shared.removeAll() }
+    let listsBefore = service.capturedOutboundRequestIdsForTesting(type: "command").count
+    let list = Task { @MainActor in try await service.fetchChatProofArtifacts(sessionId: "lead-chat") }
+    let listRequest = try await nextRequest("command", after: listsBefore)
+    service.completeCapturedRequestForTesting(requestId: listRequest, result: [
+      ["id": id, "uri": "proof/card.png", "kind": "screenshot", "availability": "missing_file"],
+      ["id": "here", "uri": "proof/here.png", "kind": "screenshot", "availability": "available"],
+    ])
+    guard case .loaded(let listed) = try await list.value else { return XCTFail("The list did not load") }
+    XCTAssertEqual(Set(listed.map(\.id)), [id, "here"])
+    XCTAssertNil(service.cachedOwnerProofArtifact(sessionId: "lead-chat", artifactId: id))
+    XCTAssertNil(service.cachedOwnerProofArtifact(sessionId: "other-chat", artifactId: id))
+    XCTAssertEqual(service.cachedOwnerProofArtifact(sessionId: "lead-chat", artifactId: "here")?.id, "here")
   }
 
   @MainActor

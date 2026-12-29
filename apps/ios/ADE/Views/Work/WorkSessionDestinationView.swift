@@ -5715,7 +5715,7 @@ struct WorkSessionDestinationContent: View {
   /// project on this one from that project.
   @MainActor
   func loadThisChatArtifact(_ artifact: ComputerUseArtifactSummary, _ intent: WorkArtifactLoadIntent) async {
-    let ownsIt = artifacts.contains { $0.id == artifact.id }
+    let ownsIt = ownsProofFile(artifact.id)
     if !ownsIt, let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id) {
       await SyncFleetTaskRoute.$chat.withValue(owner.place) {
         await loadArtifactContent(artifact, intent)
@@ -5746,6 +5746,11 @@ struct WorkSessionDestinationContent: View {
     } else {
       await loadArtifactContent(artifact, intent)
     }
+  }
+
+  /// The chat's own list has this proof, and its computer has the file.
+  private func ownsProofFile(_ artifactId: String) -> Bool {
+    artifacts.contains { $0.id == artifactId && $0.fileIsGone != true }
   }
 
   /// The computer that held a cited proof has it no more: its card starts over.
@@ -5852,7 +5857,7 @@ struct WorkSessionDestinationContent: View {
     guard !personalChat else { return }
     let trimmedId = artifactId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty else { return }
-    if artifacts.contains(where: { $0.id == trimmedId }) || citedProofArtifacts[trimmedId] != nil {
+    if ownsProofFile(trimmedId) || citedProofArtifacts[trimmedId] != nil {
       missingProofErrors.removeValue(forKey: trimmedId)
       return
     }
@@ -5869,7 +5874,7 @@ struct WorkSessionDestinationContent: View {
     if let cached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: trimmedId) {
       guard currentProofOwnerKey == requestOwnerKey else { return }
       missingProofErrors.removeValue(forKey: trimmedId)
-      if !artifacts.contains(where: { $0.id == trimmedId }) {
+      if !ownsProofFile(trimmedId) {
         WorkChatProofMetadataCache.shared.storeCitedArtifact(cached, for: requestOwnerKey)
         citedProofArtifacts[trimmedId] = cached
       }
@@ -5897,11 +5902,11 @@ struct WorkSessionDestinationContent: View {
       guard !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
       // A change can queue a trailing read after this card joined the first
       // one. Give that read a chance to satisfy every newly cited id.
-      if !artifacts.contains(where: { $0.id == trimmedId }), cache.hasInFlightList(for: requestOwnerKey) {
+      if !ownsProofFile(trimmedId), cache.hasInFlightList(for: requestOwnerKey) {
         await refreshArtifacts(force: false)
         guard !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
       }
-      if artifacts.contains(where: { $0.id == trimmedId }) {
+      if ownsProofFile(trimmedId) {
         missingProofErrors.removeValue(forKey: trimmedId)
         return
       }
@@ -5929,7 +5934,7 @@ struct WorkSessionDestinationContent: View {
       switch outcome {
       case .found(let found):
         missingProofErrors.removeValue(forKey: trimmedId)
-        if !artifacts.contains(where: { $0.id == trimmedId }) {
+        if !ownsProofFile(trimmedId) {
           citedProofArtifacts[trimmedId] = found
         }
       case .notFound:
@@ -5988,7 +5993,9 @@ struct WorkSessionDestinationContent: View {
     if let owner = answer.owner {
       missingProofErrors.removeValue(forKey: artifactId)
       refreshTimestamps.proofIdsNotFound.remove(artifactId)
-      if !artifacts.contains(where: { $0.id == artifactId }) {
+      if !ownsProofFile(artifactId) {
+        // The Proof sheet can have tried the record here, which has no file.
+        if case .error = artifactContent[artifactId] { removeArtifactContent(for: artifactId) }
         citedProofArtifacts[artifactId] = owner.artifact
       }
       return
@@ -6104,9 +6111,9 @@ struct WorkSessionDestinationContent: View {
       && syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id)?.artifact == artifact {
       mergedCited[id] = artifact
     }
-    for id in refreshedIds {
-      mergedCited.removeValue(forKey: id)
-      missingProofErrors.removeValue(forKey: id)
+    for artifact in refreshed where artifact.fileIsGone != true {
+      mergedCited.removeValue(forKey: artifact.id)
+      missingProofErrors.removeValue(forKey: artifact.id)
     }
     if citedProofArtifacts != mergedCited {
       citedProofArtifacts = mergedCited
