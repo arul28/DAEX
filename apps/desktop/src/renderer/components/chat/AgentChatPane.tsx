@@ -618,6 +618,7 @@ import {
 import { ChatActionsDrawerPanel, ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
 import { ChatAccountNote } from "./ChatAccountNote";
 import { AdeFreeModelsComposerNote } from "./AdeFreeModelsComposerNote";
+const ChatToCliDialog = lazy(() => import("./ChatToCliDialog").then(m => ({ default: m.ChatToCliDialog })));
 const ChatHandoffDialogs = lazy(() =>
   import("./ChatHandoffDialogs").then((m) => ({ default: m.ChatHandoffDialogs })),
 );
@@ -653,6 +654,10 @@ import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInS
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
 import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { BrowserHandBackBanner, browserHandBackPrompt, latestHandoffCards, useHandoffCardFeed } from "./ToolHandoffCard";
+import { useCloudChatRecovery } from "./useCloudChatRecovery";
+import { ChatAccountRecovery } from "./ChatAccountRecovery";
+import { CloudChatRecovery } from "./CloudChatRecovery";
+import { adeCloudSettingsSearch } from "../settings/SettingsMachineScope";
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
@@ -7324,7 +7329,7 @@ function AgentChatPaneContent({
   const [handoffNoteFocused, setHandoffNoteFocused] = useState(false);
   // A note the local handoff form takes when it next opens (the quota card's
   // fork button). The form's one-shot open effect consumes it.
-  const pendingHandoffPrefillRef = useRef<{ note: string; throughTurn?: HandoffForkPoint | null } | null>(null);
+  const pendingHandoffPrefillRef = useRef<{ note: string; throughTurn?: HandoffForkPoint | null; remoteModel?: string } | null>(null);
   // The model and settings the machine that will run a new chat used last
   // (`chat.getLaunchDefaults`). It outranks this window's own memory, so every
   // client opens a new chat on the same defaults.
@@ -7346,6 +7351,9 @@ function AgentChatPaneContent({
   const claudeUsageSheetMounted = useOpenedOnce(claudeUsageSheetOpen);
   const rewindConfirmDialogMounted = useOpenedOnce(rewindConfirmDialog != null);
   /** Machine the session menu's "Choose in full setup…" picked, if any. */
+  const [cliHandoff, setCliHandoff] = useState<{
+    sessionId: string; provider: "codex" | "claude"; modelId?: string;
+  } | null>(null);
   const [crossMachinePreselectedMachine, setCrossMachinePreselectedMachine] = useState<string | null>(null);
   const [localHandoffOpen, setLocalHandoffOpen] = useState(false);
   const closeLocalHandoff = useCallback(() => setLocalHandoffOpen(false), []);
@@ -9608,6 +9616,7 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (localHandoffSessionIdRef.current === selectedSessionId) return;
     localHandoffSessionIdRef.current = selectedSessionId;
+    setCliHandoff(null);
     setLocalHandoffOpen(false);
   }, [selectedSessionId]);
   // Each open starts clean: an error from an earlier attempt, or from one that
@@ -9636,6 +9645,11 @@ function AgentChatPaneContent({
   }, [localHandoffOpen]);
 
   const openHandoffDestination = useCallback((intent: ChatHandoffIntent, machine: string | null = null) => {
+    if (intent === "codex-cli" || intent === "claude-cli") {
+      const sessionId = selectedSessionIdRef.current;
+      if (sessionId) setCliHandoff({ sessionId, provider: intent === "codex-cli" ? "codex" : "claude" });
+      return;
+    }
     if (intent === "remote") {
       setCrossMachinePreselectedMachine(machine);
       setCrossMachineHandoffOpen(true);
@@ -14624,9 +14638,9 @@ function AgentChatPaneContent({
       // model.
       setHandoffLocalMode("fork");
       setHandoffTargetLaneId(selectedSession?.laneId ?? laneId ?? "");
-      remoteHandoffModelPickedRef.current = false;
+      remoteHandoffModelPickedRef.current = Boolean(prefill?.remoteModel);
       setRemoteHandoffModelId(
-        selectedSessionModelId
+        prefill?.remoteModel || selectedSessionModelId
           || handoffAvailableModelIds[0]
           || "",
       );
@@ -23025,6 +23039,23 @@ function AgentChatPaneContent({
     }
   }, [attachments.length, buildDeferredSessionUpdate, cameOffQueue, chatForeignPin, contextAttachments.length, countSentMessages, draftStore, flushPendingComposerDraftWrite, modelId, noteCloudQueuedSendBubble, noteForChat, putUnsentSendInSavedDraft, selectedSession?.provider, sendArrived, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
 
+  // A borrowed runner executes tools only. It cannot change how the chat signs in.
+  const cloudWorkChat = selectedSession && selectedSession.sessionId === renderedSessionId
+    && !chatScope && !subagentView && !isPersistentIdentitySurface
+    && (selectedSession.surface ?? "work") === "work"
+    && (ownCloudInstanceId || isCloudChatPin(chatEffectiveBinding)) ? selectedSession : null;
+  const recovery = useCloudChatRecovery({
+    session: cloudWorkChat,
+    visible: isTileVisible,
+    provider: sessionProvider,
+    nativePick: cloudSubscriptionProvider !== null,
+    active: turnActive,
+    events: selectedEventsForDisplay,
+    authFailure: chatSignInFailure?.eventKey,
+  });
+  const recoveryBlockRef = useRef(recovery.blocked);
+  recoveryBlockRef.current = recovery.blocked;
+
   // Apply the pick on a limited chat after its model and controls render.
   const latestComposerPick = useRef(0);
   const [usageLimitSwitch, setUsageLimitSwitch] = useState<{ sessionId: string; pick: number } | null>(null);
@@ -23035,7 +23066,7 @@ function AgentChatPaneContent({
   const usageLimitSwitchChainRef = useRef<Promise<void>>(Promise.resolve());
   const usageLimitSwitchNewestRef = useRef(new Map<string, number>());
   useEffect(() => {
-    if (!usageLimitSwitch) return;
+    if (!usageLimitSwitch || recovery.blocked) return;
     const { sessionId, pick } = usageLimitSwitch;
     setUsageLimitSwitch(null);
     if (sessionId !== selectedSessionId || turnActive || latestComposerPick.current !== pick) return;
@@ -23097,7 +23128,7 @@ function AgentChatPaneContent({
       });
     // The pick triggers one switch using the model and controls from its render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [usageLimitSwitch]);
+  }, [usageLimitSwitch, recovery.blocked]);
 
   // The X on a message that still goes out. One with no answer yet is taken
   // back by its own send, once the chat's computer has said where it is.
@@ -23127,6 +23158,7 @@ function AgentChatPaneContent({
     activeTurnDispatchMode?: AgentChatDispatchSteerMode,
     homeCloud: HomeCloudLaunchOptions | null = null,
   ) => {
+    if (recoveryBlockRef.current) return;
     homeHandoffSubmitSeqRef.current += 1;
     // An existing chat can wait behind an earlier send. It belongs to the
     // account at Enter just as much as a first message does.
@@ -28348,7 +28380,28 @@ function AgentChatPaneContent({
     ? chatComputerChange
     : null;
   // Sits above the prompt box, which stays mounted: typed text never hides.
-  const providerSignInSlot = useMemo(() => {
+  const primarySignInSlot = useMemo(() => {
+    const { provider, reason } = recovery;
+    if (cloudWorkChat && provider && reason) {
+      const ready = !chatComputerAway && chatEffectiveBinding && !selectedSessionAwaitingInput;
+      return (
+        <CloudChatRecovery
+          provider={provider}
+          reason={reason}
+          keyAction={reason === "rejected" ? "replace" : "add"}
+          onKey={() => navigate(`/settings${adeCloudSettingsSearch({ provider })}`)}
+          onCli={ready && !cloudWorkChat.orchestrationParentSessionId && !cloudWorkChat.launchedBySessionId && !cloudWorkChat.automationId ? () => {
+            setCliHandoff({ sessionId: cloudWorkChat.sessionId, provider, modelId });
+          } : undefined}
+          onLocal={ready ? () => {
+            pendingHandoffPrefillRef.current = { note: "", remoteModel: modelId };
+            openHandoffDestination("remote");
+          } : undefined}
+          onSwitchModel={handleListChooseProviderFailureModel}
+          onDismiss={recovery.dismiss}
+        />
+      );
+    }
     const cutShortStrip = shownComputerChange
       ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={chatComputerConnected} />
       : cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
@@ -28481,6 +28534,14 @@ function AgentChatPaneContent({
     );
   }, [
     accountSwitchShown,
+    cloudWorkChat,
+    recovery,
+    selectedSessionAwaitingInput,
+    chatComputerAway,
+    chatEffectiveBinding,
+    modelId,
+    navigate,
+    openHandoffDestination,
     cloudClaudeCli,
     cloudClaudePaused,
     cloudCodexKeyStatus,
@@ -28518,6 +28579,38 @@ function AgentChatPaneContent({
     signInRunsHere,
     stripTerminalSignInKey,
   ]);
+  const providerSignInSlot = useMemo(() => {
+    const session = selectedSession;
+    if (!session || session.sessionId !== renderedSessionId || !isTileVisible || !chatEffectiveBinding || chatComputerAway
+      || cloudWorkChat || chatScope || subagentView || isPersistentIdentitySurface || turnActive || selectedSessionAwaitingInput
+      || session.presetId || session.credentialId || session.provider !== sessionProvider || modelSelectionDiffersFromSession
+      || (session.provider !== "claude" && session.provider !== "codex")
+      || (!chatSignInFailure && !usageLimitResume) || usageLimitResume?.state === "resuming") return primarySignInSlot;
+    return (
+      <>
+        {primarySignInSlot}
+        <ChatAccountRecovery
+          key={JSON.stringify([session.sessionId, chatEffectiveBinding.key, session.provider, session.instanceId, chatSignInFailure?.eventKey, usageLimitResume?.updatedAt])}
+          provider={session.provider === "codex" ? "codex" : "claude"}
+          pin={chatEffectiveBinding}
+          currentId={session.instanceId ?? null}
+          limit={Boolean(usageLimitResume)}
+          onSwitchModel={handleListChooseProviderFailureModel}
+          onPick={async (instanceId) => {
+            if (selectedSessionIdRef.current !== session.sessionId || (chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current) !== chatEffectiveBinding.key) return "The chat moved. Choose an account again.";
+            const result = await withChatPin(chatApiPin(chatEffectiveBinding, isBoundScopePaneRef.current), pin =>
+              agentChatApiRef.current.switchAccount({ sessionId: session.sessionId, instanceId }, pin));
+            if (!result.ok) return result.message;
+            void refreshSessions({ force: true }).catch(() => {});
+            return null;
+          }}
+        />
+      </>
+    );
+  }, [chatComputerAway, chatEffectiveBinding, chatScope, chatSignInFailure, cloudWorkChat, handleListChooseProviderFailureModel,
+    isPersistentIdentitySurface, isTileVisible, modelSelectionDiffersFromSession, primarySignInSlot, refreshSessions,
+    renderedSessionId, selectedSession, selectedSessionAwaitingInput, sessionProvider, subagentView, turnActive, usageLimitResume]);
+
   /**
    * Above the box, stacked, never one in place of another: the sign-in or
    * recovery card first (it blocks the send), then the ADE Cloud label, then
@@ -31356,8 +31449,9 @@ function AgentChatPaneContent({
             onJumpToThreadComment={requestThreadCommentFocus}
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
-            cloudChatMode={adeCloudMode && workDraftKind === "chat"}
-            cloudCodexKeySaved={cloudCodexHasSavedKey}
+            cloudChatMode={cloudWorkChat ? recovery.codex === "absent" || recovery.codex === "saved" : adeCloudMode && workDraftKind === "chat"}
+            cloudClaudeKeySaved={cloudWorkChat ? recovery.claude === "saved" : false}
+            cloudCodexKeySaved={cloudWorkChat ? recovery.codex === "saved" : cloudCodexHasSavedKey}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.
@@ -31572,7 +31666,7 @@ function AgentChatPaneContent({
                 />
               </div>
             ) : composerAboveSlot}
-            sendBlockedReason={cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
+            sendBlockedReason={recovery.blocked ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={cloudClaudePaused ? undefined : handleSendBlocked}
             sendBlockExempt={cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
@@ -33115,6 +33209,26 @@ function AgentChatPaneContent({
             // "Auto-fill" for branch variables tries the composer's model family first.
             defaultModelId={modelId || null}
             defaultProvider={sessionProvider ?? null}
+          />
+        </Suspense>
+      ) : null}
+      {cliHandoff && selectedSession && cliHandoff.sessionId === selectedSession.sessionId
+        && renderedSessionId === cliHandoff.sessionId && !chatScope && !isPersistentIdentitySurface
+        && !selectedSession.orchestrationParentSessionId && !turnActive && !selectedSessionAwaitingInput
+        && !selectedSession.automationId && !selectedSession.launchedBySessionId
+        ? (
+        <Suspense fallback={null}>
+          <ChatToCliDialog
+            key={cliHandoff.sessionId}
+            session={selectedSession}
+            events={selectedEventsForDisplay}
+            pin={chatEffectiveBinding}
+            away={Boolean(chatComputerAway)}
+            provider={cliHandoff.provider}
+            modelId={cliHandoff.modelId ?? (selectedSession.provider === cliHandoff.provider && !selectedSession.presetId
+              ? selectedSession.modelId ?? undefined : undefined)}
+            draft={stripPendingAttachmentTokens(draftStore.get())}
+            onClose={() => setCliHandoff(null)}
           />
         </Suspense>
       ) : null}

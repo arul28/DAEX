@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
-import { defaultUnattendedModelId as defaultModelId, unattendedSubscriptionNotice } from "../../../../shared/unattendedModel";
+import { defaultUnattendedModelId as defaultModelId } from "../../../../shared/unattendedModel";
 import type { ModelConfig, ThinkingLevel } from "../../../../shared/types";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
+import { useAppStore } from "../../../state/appStore";
+import { UnattendedSignIn } from "../../shared/UnattendedSignIn";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
 import { labelCls } from "../designTokens";
@@ -23,7 +26,7 @@ function PermissionPicker({
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
   if (!permissionControlsForModel(modelId)) return null;
   return (
-    <div className="block space-y-1">
+    <div className="flex min-w-0 flex-col gap-1">
       <span className={labelCls}>Permissions</span>
       <RulePermissionPicker
         modelId={modelId}
@@ -116,7 +119,9 @@ export function AgentStepEditor({
   onChange: (next: WorkflowStep) => void;
 }) {
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
+  const fieldId = useId();
 
+  const pin = useAppStore(state => state.projectBinding);
   const setModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
     // A new selection replaces the previous route, even for the same model.
     const next: ModelConfig = {
@@ -138,32 +143,41 @@ export function AgentStepEditor({
 
   return (
     <div className="space-y-3">
-      <VariableInput
-        value={step.sessionTitle ?? ""}
-        onChange={(v) => onChange({ ...step, sessionTitle: v })}
-        triggerType={triggerType}
-        placeholder="Chat title (optional)"
-        showVariables={false}
-      />
-      <VariableTextarea
-        value={step.prompt ?? ""}
-        onChange={(v) => onChange({ ...step, prompt: v })}
-        triggerType={triggerType}
-        placeholder="What should the agent do? Reference issue and PR fields with variables."
-        rows={5}
-      />
+      <div className="space-y-1">
+        <label htmlFor={`${fieldId}-title`} className={labelCls}>Chat title (optional)</label>
+        <VariableInput
+          id={`${fieldId}-title`}
+          value={step.sessionTitle ?? ""}
+          onChange={(v) => onChange({ ...step, sessionTitle: v })}
+          triggerType={triggerType}
+          showVariables={false}
+        />
+      </div>
+      <div className="space-y-1">
+        <label htmlFor={`${fieldId}-prompt`} className={labelCls}>Prompt</label>
+        <VariableTextarea
+          id={`${fieldId}-prompt`}
+          value={step.prompt ?? ""}
+          onChange={(v) => onChange({ ...step, prompt: v })}
+          triggerType={triggerType}
+          placeholder="What should the agent do? Reference issue and PR fields with variables."
+          rows={5}
+        />
+      </div>
 
-      <div className="grid gap-2 sm:grid-cols-3">
-        <div className="space-y-1">
+      {/* Columns follow the card's own width: the builder is narrow in a wide window too. */}
+      <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr))]">
+        <div className="flex min-w-0 flex-col gap-1">
           <span className={labelCls}>Model</span>
           <ModelPicker
             value={modelId}
             onChange={setModel}
             hidePermissionRail
-            triggerClassName="w-full justify-between"
+            className="flex min-w-0"
+            triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
         </div>
-        <div className="space-y-1">
+        <div className="flex min-w-0 flex-col gap-1">
           <span className={labelCls}>Reasoning</span>
           <ReasoningEffortPicker
             modelId={modelId}
@@ -175,8 +189,13 @@ export function AgentStepEditor({
         <PermissionPicker step={step} onChange={onChange} />
       </div>
 
-      {!step.modelConfig?.credentialId && !step.modelConfig?.presetId && unattendedSubscriptionNotice(modelId) && (
-        <p className="text-xs text-muted-fg">{unattendedSubscriptionNotice(modelId)}</p>
+      {!step.modelConfig?.presetId && (!step.modelConfig?.credentialId || step.modelConfig.credentialId === DEFAULT_API_CREDENTIAL_ID) && (
+        <UnattendedSignIn
+          modelId={modelId}
+          home={pin}
+          selected={Boolean(step.modelConfig?.credentialId)}
+          onChange={(useKey) => setModel(modelId, useKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : undefined)}
+        />
       )}
       <AgentLimits step={step} onChange={onChange} />
     </div>

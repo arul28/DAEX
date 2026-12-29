@@ -42,7 +42,8 @@ import {
 import { BRAND } from "../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
 import { accountProjectOrigins } from "../../desktop/src/shared/accountProject";
-import { botChatPinId, defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName, parseBotPinId } from "../../desktop/src/shared/botRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../desktop/src/shared/types/apiCredentials";
+import { keepBotApiKey, botChatPinId, defaultBotLookFor, firstFreeBotSkin, newBotId, normalizeBotName, parseBotPinId } from "../../desktop/src/shared/botRegistry";
 import {
   BOT_ANIMALS,
   BOT_ASK_MAX_TEXT_CHARS,
@@ -716,7 +717,7 @@ function buildBrainPlan(args: string[]): CliPlan {
     steps: [
       listStep,
       routeStep("models", ref, "chat.models", () => ({}), true, 20_000),
-      { ...writeStep("result", (bot, values) => ({ part: "brain", botId: bot.id, value: { modelId: check(values).id, reasoningEffort: effort } }), ref), optional: true },
+      { ...writeStep("result", (bot, values) => ({ part: "brain", botId: bot.id, value: { modelId: check(values).id, reasoningEffort: effort, ...(keepBotApiKey(bot.brain, check(values).id) ? { useApiKey: true } : {}) } }), ref), optional: true },
       // A home that answers moves the live chat now (as the settings page does); else its next ensure reads the row.
       routeStep("identity", ref, "updateIdentity", () => ({}), true, 15_000),
       routeStep("session", ref, "chat.updateSession", () => ({}), true, 15_000),
@@ -729,8 +730,13 @@ function buildBrainPlan(args: string[]): CliPlan {
         params: (values: JsonObject) => {
           const bot = resolveScoutRef(registryOf(values.list).bots, ref);
           const id = check(values).id;
-          return step.key === "identity"
-            ? { botId: bot.id, method: "updateIdentity", args: { patch: { modelPreferences: { modelId: id, reasoningEffort: effort } } } }
+          const keepKey = keepBotApiKey(bot.brain, id);
+          if (step.key === "identity") {
+            const modelPreferences = { modelId: id, reasoningEffort: effort, ...(keepKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}) };
+            return { botId: bot.id, method: "updateIdentity", args: { patch: { modelPreferences } } };
+          }
+          return bot.brain?.useApiKey
+            ? { botId: bot.id, method: "ensureSession", args: {} }
             : { botId: bot.id, method: "chat.updateSession", args: { modelId: id, reasoningEffort: effort } };
         },
       };

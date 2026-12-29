@@ -1069,6 +1069,30 @@ function SessionContextMenuPanel({
       {deletingLabel ?? (isLead ? "Delete Lead…" : isChat ? "Delete chat" : "Delete session")}
     </button>
   );
+  const continueInCli = !isActivelyRunning && !session.orchestrationParentSessionId && !session.launchedBySessionId && !isLead ? (
+    <MenuSubmenu role="menuitem" label="Continue this thread in…" icon={<MenuRowIcon icon={TerminalWindow} />} className={MENU_ITEM_CLASS}>
+      {(["codex-cli", "claude-cli"] as const).map(intent => (
+        <button
+          key={intent}
+          role="menuitem"
+          type="button"
+          className={MENU_ITEM_CLASS}
+          onClick={() => {
+            if (cloud?.rest === "asleep") {
+              void runOnAwakeComputer("Hand off", session.id, binding, pin => onOpenChatHandoff(session, intent, pin));
+            } else {
+              onOpenChatHandoff(session, intent, binding);
+            }
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={TerminalWindow} />
+          {intent === "codex-cli" ? "Codex CLI…" : "Claude Code CLI…"}
+        </button>
+      ))}
+    </MenuSubmenu>
+  ) : null;
+
   const cliHandoffItems = (
     <>
       <button
@@ -1279,6 +1303,7 @@ function SessionContextMenuPanel({
                   <MenuRowIcon icon={GitFork} />
                   Local handoff…
                 </button>
+                {continueInCli}
                 <CrossMachineMoveSubmenu
                   session={session}
                   binding={binding}
@@ -1411,6 +1436,7 @@ function SessionContextMenuPanel({
             <MenuRowIcon icon={GitFork} />
             Local handoff…
           </button>
+          {continueInCli}
           <CrossMachineMoveSubmenu
             session={session}
             binding={binding}

@@ -120,7 +120,7 @@ describe("restoreCloudChat for a chat", () => {
     { sessionId: "c1", timestamp: T2, sequence: 2, event: { type: "done", status: "completed" } },
   ].map((envelope) => JSON.stringify(envelope)).join("\n");
 
-  const setup = (transcriptEnd: { at: string | null; sequence: number | null } | undefined, failFirst: boolean) => {
+  const setup = (transcriptEnd: { at: string | null; sequence: number | null } | undefined, failFirst: boolean, preflightChat?: CloudChatRestoreDeps["preflightChat"]) => {
     const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
       v: 1,
       capsule: { version: 1, source: { provider: "claude", title: "Footer" }, target: { targetModelId: "claude-sonnet" }, forkTransport: { kind: "claude-jsonl" } },
@@ -153,6 +153,7 @@ describe("restoreCloudChat for a chat", () => {
       instanceId: "newbox1234",
       machineKey: "key-new",
       logger: { info: () => {}, warn: () => {} },
+      preflightChat,
       restore: async (args: { capsule: unknown }) => {
         steps.push(`restore with ${args.capsule ? "capsule" : "replay"}`);
         if (state.failures-- > 0) throw new Error("The chat could not be made.");
@@ -165,6 +166,12 @@ describe("restoreCloudChat for a chat", () => {
     const args = { fromMachineKey: "key-old", chatId: "c1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "chat" as const };
     return { steps, run: () => restoreCloudChat(deps, args) };
   };
+
+  it("keeps the original saved chat and capsule when the destination refuses the model", async () => {
+    const chat = setup({ at: T2, sequence: 2 }, false, async () => { throw new Error("CLI only"); });
+    await expect(chat.run()).rejects.toThrow("CLI only");
+    expect(chat.steps).toEqual([]);
+  });
 
   it.each<[string, { at: string | null; sequence: number | null } | undefined, boolean, string[]]>([
     ["a capsule as new as the transcript resumes the agent, and goes once used", { at: T2, sequence: 2 }, false,

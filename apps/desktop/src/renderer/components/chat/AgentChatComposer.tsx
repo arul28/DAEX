@@ -2802,6 +2802,7 @@ function AgentChatComposerImpl({
   onOpenAiSettings,
   aboveComposerSlot,
   cloudChatMode = false,
+  cloudClaudeKeySaved = false,
   cloudCodexKeySaved = false,
   sendBlockedReason = null,
   onSendBlocked,
@@ -3266,6 +3267,7 @@ function AgentChatComposerImpl({
    */
   aboveComposerSlot?: React.ReactNode;
   cloudChatMode?: boolean;
+  cloudClaudeKeySaved?: boolean;
   cloudCodexKeySaved?: boolean;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
@@ -10186,6 +10188,7 @@ function AgentChatComposerImpl({
         <>
           <ModelPicker
             cloudChatMode={cloudChatMode}
+            cloudClaudeKeySaved={cloudClaudeKeySaved}
             cloudCodexKeySaved={cloudCodexKeySaved}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
@@ -10253,6 +10256,7 @@ function AgentChatComposerImpl({
           >
           <ModelPicker
             cloudChatMode={cloudChatMode}
+            cloudClaudeKeySaved={cloudClaudeKeySaved}
             cloudCodexKeySaved={cloudCodexKeySaved}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
@@ -10372,7 +10376,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudClaudeKeySaved, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

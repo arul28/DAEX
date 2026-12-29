@@ -76,6 +76,10 @@ import {
   SettingsToggle,
   type SettingsTone,
 } from "../settings/primitives";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { keepBotApiKey } from "../../../shared/botRegistry";
+import { unattendedSubscriptionNotice } from "../../../shared/unattendedModel";
+import { UnattendedSignIn, type SignInHome } from "../shared/UnattendedSignIn";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { CtoAccountPicker } from "./CtoAccountPicker";
@@ -154,7 +158,8 @@ export type CtoSettingsPageProps = {
   modelPickerScope?: { providerAuthStatus: Partial<Record<ProviderFamily, "ok">>; catalogScopeKey: string } | null;
   loadingModels: boolean;
   switchingModel: boolean;
-  onModelChange: (modelId: string, reasoningEffort: string | null) => void | Promise<void>;
+  signInHome?: SignInHome | null;
+  onModelChange: (modelId: string, reasoningEffort: string | null, useKey?: boolean) => void | Promise<void>;
   /** The CTO chat's fallback chain and where it stands (`shared/chatFallbackChain.ts`). */
   fallbackChain?: AgentChatFallbackChain | null;
   fallbackChainState?: AgentChatFallbackChainState | null;
@@ -246,6 +251,8 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
   const hasCustomRoute = Boolean(
     identity?.modelPreferences?.presetId?.trim() || identity?.modelPreferences?.credentialId?.trim(),
   );
+  const usesStoredKey = identity?.modelPreferences?.credentialId === DEFAULT_API_CREDENTIAL_ID;
+  const unattended = Boolean(unattendedSubscriptionNotice(mainModelId));
   const runningOnBackup = Boolean(currentModelId && mainModelId && currentModelId !== mainModelId);
 
   // Copilot's context window for the main model (the row hides itself elsewhere).
@@ -309,7 +316,8 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
       });
       if (!ok) return;
     }
-    await onModelChange(modelId, reasoningEffort);
+    const keepKey = keepBotApiKey({ modelId: mainModelId, useApiKey: usesStoredKey ? true : undefined }, modelId);
+    await onModelChange(modelId, reasoningEffort, keepKey ? true : undefined);
   };
 
   const runRefresh = async () => {
@@ -390,7 +398,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
                     onChange={(effort) => void onModelChange(mainModelId, effort)}
                   />
                 ) : null}
-                {onAccountChange && !hasCustomRoute ? (
+                {onAccountChange && !hasCustomRoute && !unattended ? (
                   <CtoAccountPicker
                     modelId={mainModelId}
                     value={identity?.modelPreferences?.instanceId ?? null}
@@ -402,6 +410,21 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
               </span>
             }
           />
+          {unattended && (!hasCustomRoute || usesStoredKey) ? (
+            <ModernRow
+              title="Sign-in"
+              control={(
+                <UnattendedSignIn
+                  compact
+                  modelId={mainModelId}
+                  home={props.signInHome === undefined ? pin : props.signInHome}
+                  selected={usesStoredKey}
+                  disabled={switchingModel}
+                  onChange={(useKey) => void onModelChange(mainModelId, mainReasoningEffort, useKey)}
+                />
+              )}
+            />
+          ) : null}
           {onContextTierChange ? (
             <CtoContextWindowRow
               pin={pin}

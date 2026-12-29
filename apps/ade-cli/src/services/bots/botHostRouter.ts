@@ -46,7 +46,16 @@ import { cloudSizeFieldsOf } from "../../../../desktop/src/shared/cloudTiers";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { ctoIdentityPatchPersonOnlyFields } from "../../../../desktop/src/shared/adeActionAccess";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
-import { BOT_SETTING_SCOPE, botSettingKey, botLookToLegacyAvatar, ctoBotIdFor } from "../../../../desktop/src/shared/botRegistry";
+import {
+  BOT_SETTING_SCOPE,
+  botBrainModelIdForPreferences,
+  botBrainNativeProvider,
+  botBrainPreferencesUseApiKey,
+  botSettingKey,
+  botLookToLegacyAvatar,
+  ctoBotIdFor,
+} from "../../../../desktop/src/shared/botRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../desktop/src/shared/types/apiCredentials";
 import {
   BOT_ASK_MAX_TEXT_CHARS,
   isBotId,
@@ -67,6 +76,7 @@ import {
   normalizeCtoArchiveQuery,
   normalizeCtoRecallArgs,
   type CtoIdentity,
+  type CtoModelPreferences,
 } from "../../../../desktop/src/shared/types/cto";
 import {
   BOTS_CALL_READ_METHODS,
@@ -254,6 +264,8 @@ export type BotResolution =
   | { kind: "no_home"; bot: BotSummary }
   | { kind: "deleted"; botId: BotId }
   | { kind: "unknown"; botId: BotId };
+
+type ScoutEnsureArgs = Parameters<AgentChatService["ensureIdentitySession"]>[0];
 
 /** One scout hosted here, as a call needs it. */
 type LocalHost = {
@@ -544,11 +556,49 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     return botComputerScreenOf(status, owner);
   };
 
+  const hostPreferences = (host: LocalHost): CtoModelPreferences | null => {
+    try {
+      return host.set.state.getIdentity().modelPreferences ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Whether this scout's effective route uses the native default stored key.
+   * Identity preferences win when they name the same model as the launch: a
+   * registry row still carrying `useApiKey` after a local switch away from the
+   * key (or missing it right after a switch to it) must not resurrect the old
+   * route. With no matching local pick, the stored brain row decides.
+   */
+  const launchUsesApiKey = (botId: BotId, host: LocalHost, requestedModelId?: string | null): boolean => {
+    const brain = registry.get(botId)?.brain ?? null;
+    const prefs = hostPreferences(host);
+    const prefsModelId = prefs?.modelId?.trim() || null;
+    const brainModelId = brain?.modelId?.trim() || null;
+    const launchModelId = requestedModelId?.trim() || prefsModelId || brainModelId;
+    if (!launchModelId || botBrainNativeProvider(launchModelId) === null) return false;
+    if (requestedModelId?.trim()) {
+      if (prefsModelId === launchModelId) return botBrainPreferencesUseApiKey(prefs);
+      if (brainModelId === launchModelId) return brain?.useApiKey === true && botBrainNativeProvider(brainModelId) !== null;
+      return false;
+    }
+    if (prefsModelId) return botBrainPreferencesUseApiKey(prefs);
+    return brain?.useApiKey === true && botBrainNativeProvider(brainModelId) !== null;
+  };
+
   /** The scout's chat id, made when it has none (`ensureIdentitySession` is serialized per scout). */
   const scoutSessionId = async (botId: BotId, host: LocalHost, options: { create: boolean }): Promise<string | null> => {
     const existing = (await host.chat.listBotSessions(botId))[0]?.sessionId ?? null;
     if (existing || !options.create) return existing;
-    const session = await host.chat.ensureIdentitySession({ identityKey: "cto", botId, laneId: await host.laneId(), permissionMode: "full-auto" });
+    const ensureArgs: ScoutEnsureArgs = {
+      identityKey: "cto",
+      botId,
+      laneId: await host.laneId(),
+      permissionMode: "full-auto",
+      ...(launchUsesApiKey(botId, host) ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+    };
+    const session = await host.chat.ensureIdentitySession(ensureArgs);
     return session.id;
   };
 
@@ -605,14 +655,17 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     };
     switch (method) {
       case "ensureSession": {
-        const session = await host.chat.ensureIdentitySession({
+        const modelId = text("modelId");
+        const ensureArgs: ScoutEnsureArgs = {
           identityKey: "cto",
           botId,
           laneId: await host.laneId(),
-          modelId: text("modelId"),
+          modelId,
           reasoningEffort: text("reasoningEffort"),
+          ...(launchUsesApiKey(botId, host, modelId) ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
           permissionMode: "full-auto",
-        });
+        };
+        const session = await host.chat.ensureIdentitySession(ensureArgs);
         return (await host.chat.getSessionSummary(session.id)) ?? session;
       }
       case "getState":
@@ -2404,8 +2457,15 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       logger.warn("bots.brain_memo_write_failed", { botId, error: errorText(error) });
     }
   };
-  const brainKey = (brain: { modelId?: string | null; reasoningEffort?: string | null } | null | undefined): string =>
-    `${brain?.modelId?.trim() ?? ""}|${brain?.reasoningEffort?.trim() ?? ""}`;
+  const brainKey = (brain: { modelId?: string | null; reasoningEffort?: string | null; useApiKey?: boolean } | null | undefined): string =>
+    `${brain?.modelId?.trim() ?? ""}|${brain?.reasoningEffort?.trim() ?? ""}|${brain?.useApiKey === true ? "default-key" : ""}`;
+  const prefsKeyOf = (prefs: CtoModelPreferences | null | undefined): string => brainKey({
+    modelId: prefs?.modelId ?? null,
+    reasoningEffort: prefs?.reasoningEffort ?? null,
+    ...(botBrainPreferencesUseApiKey(prefs) ? { useApiKey: true } : {}),
+  });
+  const rowUsesApiKey = (row: BotBrain | null | undefined): boolean =>
+    row?.useApiKey === true && botBrainNativeProvider(row.modelId) !== null;
   /**
    * A model this home can seat the scout on: one the registry knows, on a
    * provider that takes a live redirect (the same wherever the scout runs).
@@ -2428,7 +2488,14 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     }
     brainMovesPending.delete(botId);
     // The ensure reconciles an idle chat with the identity's pick (`ensureIdentitySession`).
-    await host.chat.ensureIdentitySession({ identityKey: "cto", botId, laneId: await host.laneId(), permissionMode: "full-auto" });
+    const ensureArgs: ScoutEnsureArgs = {
+      identityKey: "cto",
+      botId,
+      laneId: await host.laneId(),
+      permissionMode: "full-auto",
+      ...(launchUsesApiKey(botId, host) ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+    };
+    await host.chat.ensureIdentitySession(ensureArgs);
   };
 
   /**
@@ -2453,9 +2520,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return;
     }
     const prefs = identity.modelPreferences;
-    const prefsKey = brainKey(prefs);
+    const prefsKey = prefsKeyOf(prefs);
     const row: BotBrain | null = bot.brain;
-    const rowKey = row ? brainKey(row) : null;
+    const rowApiKey = rowUsesApiKey(row);
+    const rowKey = row ? brainKey({ modelId: row.modelId, reasoningEffort: row.reasoningEffort, ...(rowApiKey ? { useApiKey: true } : {}) }) : null;
     const rowStamp = registry.rowStamp?.("brain", botId) ?? null;
     const memo = readBrainMemos().get(botId) ?? null;
     // The pick changed here since last seen: that change is now.
@@ -2468,11 +2536,20 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const rowIsNew = Boolean(row?.modelId)
       && (!prefs?.modelId || (rowStamp != null && rowStamp !== memo?.rowStamp && rowStamp > prefsAt));
     const writeRowFromPick = (): void => {
-      if (!prefs?.modelId) {
+      const modelId = botBrainModelIdForPreferences(prefs);
+      if (!prefs?.modelId || !modelId) {
+        if (prefs?.modelId && memo?.prefsKey !== prefsKey) {
+          logger.warn("bots.brain_row_model_not_syncable", { botId });
+        }
         rememberBrain(botId, { rowStamp, prefsKey, prefsAt });
         return;
       }
-      const value: BotBrain = { modelId: prefs.modelId, reasoningEffort: prefs.reasoningEffort ?? null };
+      const useApiKey = botBrainPreferencesUseApiKey(prefs) && botBrainNativeProvider(modelId) !== null;
+      const value: BotBrain = {
+        modelId,
+        reasoningEffort: prefs.reasoningEffort ?? null,
+        ...(useApiKey ? { useApiKey: true as const } : {}),
+      };
       // The row's change notice brings the new stamp back here.
       rememberBrain(botId, { rowStamp, prefsKey, prefsAt });
       void registry.write([{ part: "brain", botId, value }]).catch((error: unknown) => {
@@ -2489,12 +2566,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return;
     }
     try {
-      state.updateIdentity({ modelPreferences: { modelId: row.modelId, reasoningEffort: row.reasoningEffort ?? null } as never });
+      state.updateIdentity({
+        modelPreferences: {
+          modelId: row.modelId,
+          reasoningEffort: row.reasoningEffort ?? null,
+          ...(rowApiKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+        } as never,
+      });
     } catch (error) {
       logger.warn("bots.brain_row_apply_failed", { botId, modelId: row.modelId, error: errorText(error) });
       return;
     }
-    const applied = brainKey(state.getIdentity().modelPreferences);
+    const applied = prefsKeyOf(state.getIdentity().modelPreferences);
     rememberBrain(botId, { rowStamp, prefsKey: applied, prefsAt: rowStamp ?? prefsAt });
     if (applied !== rowKey) {
       logger.warn("bots.brain_row_model_not_runnable", { botId, modelId: row.modelId });

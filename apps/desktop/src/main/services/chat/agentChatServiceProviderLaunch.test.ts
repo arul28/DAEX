@@ -65,6 +65,15 @@ it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPE
     await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
       .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
 
+    const source = await service.createSession({
+      laneId: "lane-1", provider: "opencode", model: "openai/gpt-5.4-mini", modelId: "opencode/openai/gpt-5.4-mini",
+    });
+    const change = { sessionId: source.id, modelId: "openai/gpt-5.4" };
+    await expect(service.updateSession(change)).rejects.toThrow(/only run in a CLI session/);
+    expect(await service.getSessionSummary(source.id)).toMatchObject({
+      provider: "opencode", modelId: source.modelId,
+    });
+
     // Saved ChatGPT auth.json must still be refused even when an ambient OPENAI_API_KEY exists.
     fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "t" } }));
     vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
@@ -75,6 +84,8 @@ it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPE
     fs.unlinkSync(path.join(codexHome, "auth.json"));
     const allowed = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
     expect(allowed.provider).toBe("codex");
+    await service.updateSession(change);
+    expect((await service.getSessionSummary(source.id))?.provider).toBe("codex");
   } finally {
     vi.unstubAllEnvs();
     service.forceDisposeAll();

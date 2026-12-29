@@ -17,6 +17,8 @@ import type { CtoHomeBridge } from "../cto/ctoHomeBridge";
 import { updateBotRecord } from "./avatar/botLookRegistry";
 import { botCopyCall, type BotHomeView } from "./botHome";
 import { useBotModelOptions } from "./useBotModelOptions";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
+import { machineScopePin } from "../../../shared/machineScope";
 import { BotBrainPicker } from "./BotBrainPicker";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { CtoCopyBody } from "../cto/CtoAccountCopyView";
@@ -145,29 +147,39 @@ export function BotSettings({
     setIdentity(snapshot?.identity ?? null);
   }, [bot, home.label, home.offline, target]);
 
-  const onModelChange = useCallback(async (modelId: string, reasoningEffort: string | null) => {
+  const onModelChange = useCallback(async (modelId: string, reasoningEffort: string | null, useKey?: boolean) => {
     const selection = resolveModelSelection(modelId, reasoningEffort);
     if (!selection || switchingModel) return;
+    const previous = identity?.modelPreferences;
+    const sameModel = previous?.modelId === selection.modelId;
+    const useApiKey = useKey ?? (sameModel && previous?.credentialId === DEFAULT_API_CREDENTIAL_ID);
+    const keepRoute = sameModel && useKey === undefined;
     setSwitchingModel(true);
     try {
       // The registry's brain is the scout's main model everywhere (a new home reads it).
-      await writeBotPart({ part: "brain", botId: bot.id, value: { modelId: selection.modelId, reasoningEffort: selection.reasoningEffort ?? null } });
+      await writeBotPart({ part: "brain", botId: bot.id, value: { modelId: selection.modelId, reasoningEffort: selection.reasoningEffort ?? null, ...(useApiKey ? { useApiKey: true } : {}) } });
       if (target) {
         const saved = await window.ade.bots.call<CtoSnapshot>({
           botId: bot.id,
           method: "updateIdentity",
-          args: { patch: { modelPreferences: { provider: selection.provider, model: selection.model, modelId: selection.modelId, reasoningEffort: selection.reasoningEffort } } },
+          args: { patch: { modelPreferences: {
+            ...(keepRoute ? previous : {}),
+            provider: selection.provider,
+            model: selection.model,
+            modelId: selection.modelId,
+            reasoningEffort: selection.reasoningEffort,
+            ...(useApiKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : {}),
+          } } },
         }, target);
         setIdentity(saved?.identity ?? null);
-        await window.ade.bots.call({ botId: bot.id, method: "chat.updateSession", args: { modelId: selection.modelId, reasoningEffort: selection.reasoningEffort } }, target)
-          .catch(() => {
-            // The next ensure applies the saved preference.
-          });
+        // Reconcile from the identity, including its credential. A bare update
+        // would lose the key, and could move a running fallback back to main.
+        await window.ade.bots.call({ botId: bot.id, method: "ensureSession", args: {} }, target);
       }
     } finally {
       setSwitchingModel(false);
     }
-  }, [bot.id, switchingModel, target]);
+  }, [bot.id, identity, switchingModel, target]);
 
   const currentModelId = liveSummary?.modelId ?? identity?.modelPreferences?.modelId ?? bot.brain?.modelId ?? "";
   const currentEffort = liveSummary?.reasoningEffort ?? identity?.modelPreferences?.reasoningEffort ?? bot.brain?.reasoningEffort ?? null;
@@ -211,6 +223,9 @@ export function BotSettings({
       modelPickerScope={modelPickerScope}
       loadingModels={loadingModels}
       switchingModel={switchingModel}
+      signInHome={home.kind === "cloud" ? "cloud" : projectPin ?? (home.kind === "this"
+        ? machineScopePin({ kind: "this", name: home.label })
+        : target?.machineId ? machineScopePin({ kind: "remote", targetId: target.machineId, name: home.label }) : null)}
       onModelChange={onModelChange}
       // A read or saved view wins, also when it removed the chain (null).
       fallbackChain={fallbackView ? fallbackView.fallbackChain : liveSummary?.fallbackChain ?? null}
@@ -253,7 +268,7 @@ function RestingPane({
     loadingModels: boolean;
     catalogScopeKey: string;
     switchingModel: boolean;
-    onModelChange: (modelId: string, reasoningEffort: string | null) => Promise<void>;
+    onModelChange: (modelId: string, reasoningEffort: string | null, useKey?: boolean) => Promise<void>;
   };
   canWake: boolean;
   waking: boolean;
@@ -303,12 +318,14 @@ function RestingPane({
                 reasoningEffort={brain.reasoningEffort}
                 availableModelIds={brain.availableModelIds}
                 modelsFromAccount
+                signInHome="cloud"
+                useApiKey={bot.brain?.useApiKey}
                 catalogScopeKey={brain.catalogScopeKey}
                 disabled={brain.switchingModel || brain.loadingModels || brain.availableModelIds.length === 0}
                 emptyLabel={brain.availableModelIds.length ? "Not chosen yet" : "No models listed"}
-                onChange={(next, effort) => {
+                onChange={(next, effort, useKey) => {
                   setBrainError(null);
-                  void brain.onModelChange(next, effort).catch((err) => setBrainError(ipcErrorMessage(err) || "Couldn't save."));
+                  void brain.onModelChange(next, effort, useKey).catch((err) => setBrainError(ipcErrorMessage(err) || "Couldn't save."));
                 }}
               />
             )}

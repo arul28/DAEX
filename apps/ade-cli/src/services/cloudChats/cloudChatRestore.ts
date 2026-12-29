@@ -49,6 +49,7 @@ export type CloudChatRestoreDeps = {
   /** This computer's machine key: the saved copy moves here. */
   machineKey: string;
   logger: Logger;
+  preflightChat?: (modelId: string) => Promise<void>;
   restore: (args: {
     credentialId?: string;
     sessionId: string;
@@ -409,6 +410,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   const modelId = capsule?.target.targetModelId || args.modelId || saved.chat.model;
   if (args.credentialId && args.modelId !== modelId) throw new Error("The saved chat could not switch to the selected key and model.");
   if (!modelId) throw new Error(`${BRAND.NAME} can't tell which model this chat used, so it can't continue it here.`);
+  if (from !== machineKey) await deps.preflightChat?.(modelId);
   // The copy moves to this computer's key BEFORE any part of this chat uploads
   // here (CONTRACTS: moveSavedChat). A failed move stops the continue: a
   // restored chat would otherwise upload as a second copy of the same chat.

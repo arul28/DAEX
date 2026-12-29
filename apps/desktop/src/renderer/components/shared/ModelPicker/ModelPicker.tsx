@@ -201,6 +201,7 @@ export type ModelPickerProps = {
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   cloudChatMode?: boolean;
+  cloudClaudeKeySaved?: boolean;
   cloudCodexKeySaved?: boolean;
   allowCliOnlyModels?: boolean;
   /**
@@ -315,6 +316,7 @@ export const ModelPicker = memo(function ModelPicker({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   cloudChatMode = false,
+  cloudClaudeKeySaved = false,
   cloudCodexKeySaved = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
@@ -880,6 +882,7 @@ export const ModelPicker = memo(function ModelPicker({
                 refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
                 cloudChatMode={cloudChatMode}
+                cloudClaudeKeySaved={cloudClaudeKeySaved}
                 cloudCodexKeySaved={cloudCodexKeySaved}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}

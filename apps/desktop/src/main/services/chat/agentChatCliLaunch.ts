@@ -161,7 +161,16 @@ export async function launchAgentChatCli(
   const requestedInstanceId = presetPlan ? null : (namedInstanceId || pickedInstanceId);
   let accountCommitted = false;
   try {
-  let instance = presetPlan ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+  const resolveLaunchAccount = () => {
+    const account = presetPlan ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+    // A named account is a billing choice. If it disappeared after the picker
+    // opened, don't launch a different subscription or use ambient credentials.
+    if (namedInstanceId && (provider === "claude" || provider === "codex") && account?.id !== namedInstanceId) {
+      throw new Error("The selected account is no longer available on this computer. Choose another account.");
+    }
+    return account;
+  };
+  let instance = resolveLaunchAccount();
   if (instance?.id && instance.id !== providerKey && !isAdeCloudComputer()) {
     await awaitCliProviderLogin(providerKey, {
       event: "agentChat.launchCli.provider_login",
@@ -169,7 +178,7 @@ export async function launchAgentChatCli(
       instanceId: instance.id,
     });
     // Re-resolve after renewal without counting a second smart balance assignment.
-    instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+    instance = resolveLaunchAccount();
   }
   if (arg.automationId && (provider === "claude" || provider === "codex")) {
     const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");

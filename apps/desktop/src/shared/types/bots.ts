@@ -208,8 +208,14 @@ export type BotProjectNote = {
   mainAt?: string | null;
 } | null;
 
-/** The bot's main model and effort. No account or provider-instance ids: those are per machine. */
-export type BotBrain = { modelId: string | null; reasoningEffort: string | null };
+/**
+ * The bot's main model and effort. No account, provider-instance or API-key
+ * credential ids: those are per machine. `useApiKey: true` is the one route
+ * choice that travels: it means this native Claude or Codex model runs on the
+ * home's default stored API key (`credentialId: "default"`), as the person
+ * chose on that home, never a raw key or another machine's credential.
+ */
+export type BotBrain = { modelId: string | null; reasoningEffort: string | null; useApiKey?: true };
 
 /** Who made a bot. A run nobody watches never makes one (`BOTS_MADE_BY_BOTS_PER_DAY` caps the rest). */
 export type BotCreatedBy = { kind: "person" } | { kind: "bot"; botId: BotId };

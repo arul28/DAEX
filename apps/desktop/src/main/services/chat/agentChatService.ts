@@ -1991,7 +1991,7 @@ import { bindFollowTools, createCtoChatFollows, type CtoChatFollows } from "../c
 import type { CtoFollowChatsDeps } from "../ai/tools/ctoFollowTools";
 import { createCtoOrphanReportRouter, newestRelinkParent, relinkScoutSession } from "../cto/ctoOrphanReports";
 import type { BotHostPort } from "./botHostPort";
-import { ctoBotScopeFor, readActivityLine } from "../../../shared/botRegistry";
+import { botBrainPreferencesUseApiKey, ctoBotScopeFor, readActivityLine } from "../../../shared/botRegistry";
 import { ctoStepWords, ctoToolBaseName } from "../../../renderer/components/chat/cto/ctoToolWords";
 import { ctoChildReportDelivered } from "../cto/ctoChildReports";
 import { createChatWebhookRegistry, type ChatWebhookRegistry } from "./chatWebhookRegistry";
@@ -17633,6 +17633,30 @@ export function createAgentChatService(args: {
     return cloudSubscriptionRefusalMessage(provider);
   };
 
+  // All Scout entry points, including relayed asks, must agree with the
+  // saved billing choice. The home may still be applying a changed brain.
+  const scoutKeyBlock = (managed: ManagedChatSession): string | null => {
+    const session = managed.session;
+    if (session.identityKey !== "cto" || session.fallbackChainState?.origin) return null;
+    const prefs = scoutServicesForManaged(managed).state?.getIdentity().modelPreferences;
+    if (botBrainPreferencesUseApiKey(prefs) && (
+      session.credentialId !== DEFAULT_API_CREDENTIAL_ID || session.presetId
+      || session.provider !== foldCtoPreferenceProvider(prefs?.provider)
+    )) {
+      return "This Scout hasn’t switched to its selected API key yet. Check its sign-in under Brain before retrying.";
+    }
+    if (session.credentialId !== DEFAULT_API_CREDENTIAL_ID || !isProviderInstanceProvider(session.provider)) return null;
+    // Recheck even on a warm runtime: a cached launch plan can outlive a key.
+    return nativeKeyRefusal(session.provider);
+  };
+
+  const nativeKeyRefusal = (provider: "claude" | "codex"): string | null => {
+    const plan = resolveLaunchBrain({ provider, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
+    return plan?.status === "ready" && plan.provider === provider && !plan.instanceId
+      && (provider !== "claude" || !hasClaudeOAuthToken(plan.env))
+      ? null : "The selected API key is unavailable on this computer. Check the key in Provider settings or choose another model.";
+  };
+
   /**
    * Why this chat's turn must not run, or null when it may.
    *
@@ -17647,6 +17671,8 @@ export function createAgentChatService(args: {
   ): string | null => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
+    const keyBlock = scoutKeyBlock(managed);
+    if (keyBlock) return keyBlock;
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
     const refusal = cloudSubscriptionRefusalSync(managed.session.provider, presetId, credentialId, managed.session.instanceId);
@@ -17667,6 +17693,8 @@ export function createAgentChatService(args: {
   ): Promise<string | null> => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
+    const keyBlock = scoutKeyBlock(managed);
+    if (keyBlock) return keyBlock;
     const captureRoute = (currentPresetId: string, currentCredentialId: string) => ({
       provider: managed.session.provider,
       instanceId: managed.session.instanceId,
@@ -33831,6 +33859,16 @@ export function createAgentChatService(args: {
     }
     if (!from || !to || to.provider !== provider) {
       return { ok: false, message: `${BRAND.NAME} could not find that account.` };
+    }
+    // A subscription-only destination cannot receive a Cloud chat. Do this
+    // before lifting held prompts, stopping a runtime or copying its history.
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(provider, "", "", to.id);
+      if (refusal) return { ok: false, message: refusal };
+      if (managed.session.provider !== provider || resolveSessionInstance(managed)?.id !== from.id
+        || providerThreadIdsForMove(managed).join("\0") !== threadIds.join("\0")) {
+        return { ok: false, message: "This chat changed while checking the account. Choose an account again." };
+      }
     }
     // Stop the runtime first, so nothing writes the thread while it is copied.
     // The kept resume pointer still serves the old account if the copy fails.
@@ -74763,6 +74801,10 @@ export function createAgentChatService(args: {
     const requestedTargetLaneId = typeof args.targetLaneId === "string" ? args.targetLaneId.trim() : "";
     const targetLaneId = requestedTargetLaneId || row.laneId;
     const targetProvider = resolveProviderGroupForModel(targetDescriptor);
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(targetProvider, "", "");
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    }
     if (handoffMode !== "fork" || !context.provider || !context.conversationId || handoffNote) {
       await guardAutomationHandoff(args, targetProvider, targetLaneId);
     }
@@ -75036,9 +75078,17 @@ export function createAgentChatService(args: {
       && providerSupportsHandoffFork(sourceProvider)
       && targetProvider === sourceProvider
       && (!forkFromEarlierTurn || codexForkBeforeTurnId != null || sourceProvider === "copilot" || sourceProvider === "pi");
-    // A native fork resumes the source's provider thread, which lives in the
-    // source account's config home, so the fork must run as that same account.
-    const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
+    // A native fork needs the source account's history. Both forks and briefs
+    // keep an explicit credential within its provider. Use the same choice for
+    // Cloud preflight and creation, without also picking a subscription.
+    const forkPreset = nativeFork && targetDescriptor.id === managed.session.modelId ? managed.session.presetId?.trim() : undefined;
+    const forkKey = !forkPreset && targetProvider === sourceProvider
+      ? managed.session.credentialId?.trim() : undefined;
+    const forkInstanceId = nativeFork && !forkPreset && !forkKey ? resolveSessionInstance(managed)?.id : undefined;
+    if (isAdeCloudComputer()) {
+      const refusal = await cloudSubscriptionRefusal(targetProvider, forkPreset ?? "", forkKey ?? "", forkInstanceId);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    }
     if (handoffMode === "brief" || args.handoffNote?.trim()) {
       await guardAutomationHandoff(args, targetProvider, targetLaneId, forkInstanceId);
     }
@@ -75218,9 +75268,9 @@ export function createAgentChatService(args: {
       provider: targetProvider,
       model: targetModel,
       modelId: targetDescriptor.id,
-      ...(targetProvider === managed.session.provider && managed.session.credentialId
-        ? { credentialId: managed.session.credentialId }
-        : forkInstanceId ? { instanceId: forkInstanceId } : {}),
+      ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
+      ...(forkPreset ? { presetId: forkPreset } : {}),
+      ...(forkKey ? { credentialId: forkKey } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
       fastMode: handoffFastMode,
@@ -104771,6 +104821,8 @@ export function createAgentChatService(args: {
     const alreadyTaken = managed.botAskInFlight?.requestId === requestId
       || Boolean(managed.pendingBotAsks?.some((entry) => entry.requestId === requestId));
     if (alreadyTaken) return { accepted: true, requestId, delivery: "live" };
+    const keyBlock = scoutKeyBlock(managed);
+    if (keyBlock) return botAskRefusal("home_offline", keyBlock);
     // A route with no queued ask is one a crash cut off between the two saves
     // below: the resend queues it again rather than answering for nothing.
     const routeKept = Boolean(relay?.pendingFor(sessionId).some((entry) => entry.requestId === requestId));
@@ -105187,6 +105239,8 @@ export function createAgentChatService(args: {
      */
     botId?: BotId | null;
     laneId: string;
+    /** Internal Scout launch only. A model picked with a stored key must keep that route. */
+    credentialId?: string | null;
     modelId?: string | null;
     reasoningEffort?: string | null;
     permissionMode?: AgentChatSession["permissionMode"];
@@ -105298,12 +105352,13 @@ export function createAgentChatService(args: {
       routePrefs: { presetId?: string | null; credentialId?: string | null } | null | undefined,
       explicitModelRef: string | null,
     ) => {
-      const rawPresetId = explicitModelRef ? null : (routePrefs?.presetId?.trim() || null);
+      const explicitKey = args.identityKey === "cto" ? args.credentialId?.trim() : undefined;
+      const rawPresetId = explicitModelRef || explicitKey ? null : (routePrefs?.presetId?.trim() || null);
       const presetTarget = rawPresetId
         ? readPresetLaunchTarget(rawPresetId, resolveMachineAdeDir())
         : null;
       const presetId = presetTarget?.model ? rawPresetId : null;
-      const credentialId = explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null);
+      const credentialId = explicitKey || (explicitModelRef || presetId ? null : (routePrefs?.credentialId?.trim() || null));
       return { presetId, presetTarget, credentialId };
     };
 
@@ -105445,6 +105500,9 @@ export function createAgentChatService(args: {
               ...(clearingCredential ? { clearCredential: true } : {}),
             });
           } catch (error) {
+            // A rejected key selection must not leave a caller sending work
+            // on the previous account after a seemingly successful ensure.
+            if (desiredCredentialId || credentialDiffers) throw error;
             reconciled = false;
             logger.warn("agent_chat.cto_model_reconcile_failed", {
               sessionId: managed.session.id,
@@ -105522,6 +105580,10 @@ export function createAgentChatService(args: {
       throw new Error(ctoLiveRedirectRefusal("Pick one in CTO settings.", newChatScope));
     }
 
+    if (preferredCredentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(provider)) {
+      const refusal = nativeKeyRefusal(provider);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    }
     const preferredModel = preferredPresetTarget?.model?.trim()
       || (typeof pref?.model === "string" && pref.model.trim().length ? pref.model.trim() : "")
       || fallbackModelForProvider(provider);
@@ -105803,10 +105865,15 @@ export function createAgentChatService(args: {
     providerSetUpHere: async (provider) => (await readProviderModelsHere(provider)).length > 0,
     async unattendedTargetRefusal(managed, target) {
       const { provider, presetId } = target;
-      if (!isProviderInstanceProvider(provider) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
+      if (!isProviderInstanceProvider(provider)) return null;
       // A model-only move leaves the preset but keeps a key on the same provider.
       const credentialId = presetId ? undefined : target.credentialId
         || (provider === managed.session.provider ? managed.session.credentialId : undefined);
+      if (isAdeCloudComputer()) {
+        const refusal = await cloudSubscriptionRefusal(provider, presetId ?? "", credentialId ?? "", target.instanceId);
+        if (refusal) return refusal;
+      }
+      if (!isUnattendedSession(managed.session, lookupChatAncestor)) return null;
       const plan = presetId || credentialId ? resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false }) : null;
       if (plan?.status === "unsupported") return plan.unsupported;
       const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;
@@ -111551,7 +111618,7 @@ export function createAgentChatService(args: {
     // Every check the model switch and the server replacement make runs here,
     // before either commits anything: a refused update must leave the old
     // servers, the old reports, and a live runtime exactly as they were.
-    let requestedModel: {
+    type RequestedModel = {
       /** Null for a preset's model that ADE files under another provider (DeepSeek in Claude Code). */
       descriptor: ModelDescriptor | null;
       nextProvider: AgentChatProvider;
@@ -111559,7 +111626,30 @@ export function createAgentChatService(args: {
       presetId?: string;
       /** A preset's model as its launch names it, when the chat moves onto that preset. */
       launchModel?: string;
-    } | null = null;
+    };
+    let requestedModel: RequestedModel | null = null;
+    const instanceForModelSwitch = (provider: AgentChatProvider) => (isProviderInstanceProvider(provider)
+      ? policy.instanceId?.trim() || parkedThreadAccountFor(managed, provider) || undefined
+      : undefined) ?? currentDefaultInstanceId(provider);
+    const switchRoute = (target: RequestedModel | null) => {
+      // Preflight and teardown must agree on which key or preset stays.
+      const providerChanged = Boolean(target && managed.session.provider !== target.nextProvider);
+      const sameModel = !target || (target.descriptor
+        ? managed.session.modelId === target.descriptor.id
+        : managed.session.model === target.nextModel);
+      const route = launchRouteTransition({
+        currentPresetId: managed.session.presetId?.trim() || null,
+        hasCredential: Boolean(managed.session.credentialId?.trim()),
+        nextPresetId: target?.presetId ?? null,
+        explicitLeave: requestedPresetIdArg === null,
+        sameModel,
+        providerChanged,
+        previouslyLeft: managed.leftLaunchRoute,
+      });
+      const restoredCredentialId = policy.credentialId?.trim();
+      const clearingCredential = policy.clearCredential === true && Boolean(managed.session.credentialId?.trim());
+      return { providerChanged, sameModel, route, restoredCredentialId, clearingCredential };
+    };
     if (requestedPreset || modelId !== undefined) {
       const turnBefore = lastTurnStartedAtBySession.get(sessionId);
       const busyBefore = runtimeMidTurn(managed);
@@ -111587,6 +111677,34 @@ export function createAgentChatService(args: {
           credentialId: policy.clearCredential === true ? null : policy.credentialId,
           leavesPreset: requestedPresetIdArg === null,
         });
+      }
+      // The send gate alone is too late: switching parks the source thread,
+      // drops its fallback chain and publishes a handoff before the first send.
+      // Check the destination while the source is intact, inside the same
+      // concurrency guards as model discovery.
+      const target = requestedModel.nextProvider;
+      if (managed.session.identityKey === "cto" && policy.credentialId === DEFAULT_API_CREDENTIAL_ID && isProviderInstanceProvider(target)) {
+        const refusal = nativeKeyRefusal(target);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      if ((target === "claude" || target === "codex") && isAdeCloudComputer()) {
+        const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
+        if (providerChanged || !sameModel || route.joinsPreset || route.leavesPreset || clearingCredential || restoredCredentialId) {
+          const instance = () => providerChanged ? instanceForModelSwitch(target) : managed.session.instanceId;
+          const account = instance();
+          const sourceProvider = managed.session.provider;
+          const sourceModel = managed.session.modelId;
+          const preset = requestedModel.presetId || (route.leavesPreset ? "" : presetNow());
+          const credential = preset ? "" : restoredCredentialId || (route.leavesCredential || clearingCredential ? "" : credentialNow());
+          const refusal = await cloudSubscriptionRefusal(target, preset, credential, account);
+          refuseIfChatEnded();
+          assertExpectedFallbackChain();
+          if (refusal) throw new AdeExpectedError(refusal, "user");
+          if (sourceProvider !== managed.session.provider || sourceModel !== managed.session.modelId
+            || account !== instance() || presetBefore !== presetNow() || credentialBefore !== credentialNow()) {
+            throw new AdeExpectedError("The account changed while checking the model. Choose the model again.", "user");
+          }
+        }
       }
       // Both can wait for a list of models, and all of these can happen in that time.
       refuseIfChatEnded();
@@ -111724,23 +111842,7 @@ export function createAgentChatService(args: {
     // change overtook it (the checks above can wait on the Cursor SDK).
     assertExpectedFallbackChain();
 
-    // Use the same route decision for the consent check and the eventual
-    // runtime teardown. A saved key or preset can stay on the current route.
-    const providerChanged = Boolean(requestedModel && managed.session.provider !== requestedModel.nextProvider);
-    const sameModel = !requestedModel || (requestedModel.descriptor
-      ? managed.session.modelId === requestedModel.descriptor.id
-      : managed.session.model === requestedModel.nextModel);
-    const route = launchRouteTransition({
-      currentPresetId: managed.session.presetId?.trim() || null,
-      hasCredential: Boolean(managed.session.credentialId?.trim()),
-      nextPresetId: requestedModel?.presetId ?? null,
-      explicitLeave: requestedPresetIdArg === null,
-      sameModel,
-      providerChanged,
-      previouslyLeft: managed.leftLaunchRoute,
-    });
-    const restoredCredentialId = policy.credentialId?.trim();
-    const clearingCredential = policy.clearCredential === true && Boolean(managed.session.credentialId?.trim());
+    const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
     // Resume a dormant conversation on its old model before asking Copilot
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
@@ -111932,9 +112034,7 @@ export function createAgentChatService(args: {
         // (a fallback step may name the account it runs on).
         // Back on a provider whose thread the chat kept: the account that
         // thread lives in, so the move back can resume it.
-        const nextInstanceId = (isProviderInstanceProvider(nextProvider)
-          ? policy.instanceId?.trim() || parkedThreadAccountFor(managed, nextProvider) || undefined
-          : undefined) ?? currentDefaultInstanceId(nextProvider);
+        const nextInstanceId = instanceForModelSwitch(nextProvider);
         if (nextInstanceId) managed.session.instanceId = nextInstanceId;
         else delete managed.session.instanceId;
         modelHandoff = {
@@ -119773,6 +119873,17 @@ ${schedule.prompt}`
     acceptCrossMachineHandoff,
     markCrossMachineHandoff,
     // ADE Cloud fork-continue restore (marked block above).
+    // The restore service moves the account copy before creating the new
+    // thread. Check the receiving host before it takes ownership.
+    async preflightSavedCloudChat(modelId: string) {
+      if (!isAdeCloudComputer()) return;
+      const descriptor = getModelById(modelId) ?? resolveModelAlias(modelId);
+      if (!descriptor || descriptor.deprecated) {
+        throw new Error(`This chat's model '${modelId}' is not available on this computer.`);
+      }
+      const refusal = await cloudSubscriptionRefusal(resolveProviderGroupForModel(descriptor), "", "");
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+    },
     restoreSavedCloudChat,
     /**
      * A chat's whole transcript from its file, oldest first (a plain chat made

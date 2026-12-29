@@ -383,17 +383,13 @@ describe("launchAgentChatCli attached issue ids", () => {
       expect(createArg.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
     });
 
-    it("falls back to the default account when the id names nothing, without failing the launch", async () => {
+    it("refuses a removed account before launching on another billing identity", async () => {
       const deps = makeDeps();
-
-      const result = await launchAgentChatCli(
+      await expect(launchAgentChatCli(
         makeArgs({ provider: "claude", instanceId: "deleted-account" }),
         deps,
-      );
-
-      const createArg = deps.create.mock.calls[0]?.[0] as PtyCreateArgs;
-      expect(createArg.env?.CLAUDE_CONFIG_DIR).not.toBe(WORK_HOME);
-      expect(result).toMatchObject({ ptyId: "pty-1" });
+      )).rejects.toThrow(/selected account/i);
+      expect(deps.create).not.toHaveBeenCalled();
     });
 
     it("ignores an account id for a provider that has only one identity", async () => {

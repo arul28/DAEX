@@ -40657,6 +40657,7 @@ async function runServe(
       instanceId: cloudInstanceId,
       machineKey: machineCloudRelayStore.getMachineIdentity().machineKey,
       logger: headlessProjectLogger,
+      preflightChat: (modelId) => chat.preflightSavedCloudChat(modelId),
       restore: (restoreArgs) => chat.restoreSavedCloudChat(restoreArgs),
       restoreCli: (restoreArgs) => chat.restoreSavedCloudCli(restoreArgs),
       adopt: adoptRestoredCloudChat,

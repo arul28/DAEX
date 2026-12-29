@@ -29,11 +29,15 @@ import { botNoticeLine } from "./botPush";
 import { cloudSizeFieldsOf } from "./cloudTiers";
 import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "./ctoAccountCopy";
 import type { CtoHomeMachineRecord } from "./ctoHomeMachine";
+import { getModelById, resolveChatProviderForDescriptor } from "./modelRegistry";
+import { DEFAULT_API_CREDENTIAL_ID } from "./types/apiCredentials";
 import {
   CTO_PERSONALITIES,
   DEFAULT_CTO_AVATAR_LOOK,
+  foldCtoPreferenceProvider,
   type CtoAvatarLook,
   type CtoAvatarShape,
+  type CtoModelPreferences,
   type CtoPersonality,
 } from "./types/cto";
 import {
@@ -772,11 +776,63 @@ function readHome(value: unknown): BotHome | undefined {
   return undefined;
 }
 
+/**
+ * The native provider a scout brain model runs on, for the one synced route
+ * choice: Claude or Codex on the home's default stored API key. Null for every
+ * other model and for a local credential route (`<harness>:<other id>:<model>`).
+ */
+export function botBrainNativeProvider(modelId: string | null | undefined): "claude" | "codex" | null {
+  const id = modelId?.trim();
+  if (!id) return null;
+  const descriptor = getModelById(id);
+  if (descriptor) {
+    const provider = resolveChatProviderForDescriptor(descriptor).provider;
+    return provider === "claude" || provider === "codex" ? provider : null;
+  }
+  const credentialRow = /^(claude|codex):([^:]+):.+$/.exec(id);
+  if (credentialRow) return credentialRow[2] === DEFAULT_API_CREDENTIAL_ID ? credentialRow[1] as "claude" | "codex" : null;
+  // A model a newer build's manifest added: its vendor prefix still names its native provider.
+  if (/^anthropic\//i.test(id)) return "claude";
+  if (/^openai\//i.test(id)) return "codex";
+  return null;
+}
+
+/** A model change may keep the selected key only within the same native provider. */
+export function keepBotApiKey(brain: Pick<BotBrain, "modelId" | "useApiKey"> | null | undefined, next: string): boolean {
+  if (!brain?.useApiKey) return false;
+  const provider = botBrainNativeProvider(brain.modelId);
+  return provider !== null && provider === botBrainNativeProvider(next);
+}
+
+/** Whether a stored preference explicitly chose the native default API key. */
+export function botBrainPreferencesUseApiKey(
+  prefs: Pick<CtoModelPreferences, "provider" | "modelId" | "presetId" | "credentialId"> | null | undefined,
+): boolean {
+  if (!prefs || prefs.presetId?.trim() || prefs.credentialId?.trim() !== DEFAULT_API_CREDENTIAL_ID) return false;
+  const provider = foldCtoPreferenceProvider(prefs.provider);
+  return (provider === "claude" || provider === "codex") && botBrainNativeProvider(prefs.modelId) === provider;
+}
+
+/**
+ * The model id a brain row can carry for these preferences. A provider-card
+ * key row names `<harness>:<credential id>:<model>`; an arbitrary local
+ * credential id is never synced, only the default key's route is.
+ */
+export function botBrainModelIdForPreferences(prefs: Pick<CtoModelPreferences, "modelId"> | null | undefined): string | null {
+  const id = prefs?.modelId?.trim() ?? "";
+  if (!id) return null;
+  const credentialRow = /^(claude|codex):([^:]+):.+$/.exec(id);
+  if (credentialRow && credentialRow[2] !== DEFAULT_API_CREDENTIAL_ID) return null;
+  return id;
+}
+
 function readBrain(value: unknown): BotBrain | undefined {
   if (!isRecordObject(value)) return undefined;
   const modelId = value.modelId ?? null;
   const reasoningEffort = value.reasoningEffort ?? null;
-  return isStringOrNull(modelId) && isStringOrNull(reasoningEffort) ? { modelId, reasoningEffort } : undefined;
+  if (!isStringOrNull(modelId) || !isStringOrNull(reasoningEffort)) return undefined;
+  const useApiKey = value.useApiKey === true && botBrainNativeProvider(modelId) !== null;
+  return { modelId, reasoningEffort, ...(useApiKey ? { useApiKey: true as const } : {}) };
 }
 
 function readStatus(value: unknown): BotStatus | undefined {

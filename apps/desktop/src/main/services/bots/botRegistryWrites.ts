@@ -17,6 +17,7 @@ import { BRAND } from "../../../shared/brand";
 import {
   BOT_SETTING_KEY_PREFIX,
   BOT_SETTING_SCOPE,
+  botBrainNativeProvider,
   botHomeToCtoHomeRecord,
   ctoBotIdFor,
   ctoBotScopeFor,
@@ -104,6 +105,26 @@ export function readBotRegistryWrite(raw: unknown): BotRegistryWrite {
   ]);
   if (parsed.skipped.some((skip) => skip.key === key)) {
     refuse(`That ${part} can't be saved for a ${BRAND.BOT_NOUN}: ${BRAND.NAME} can't read it back.`);
+  }
+  if (part === "brain") {
+    const brain = value as Record<string, unknown>;
+    const extra = Object.keys(brain).filter((key) => key !== "modelId" && key !== "reasoningEffort" && key !== "useApiKey");
+    if (extra.length) refuse(`That model setting can't be saved for a ${BRAND.BOT_NOUN}: it holds more than a model, effort and API-key choice.`);
+    if (brain.useApiKey !== undefined && brain.useApiKey !== true && brain.useApiKey !== false) {
+      refuse(`That API-key setting can't be saved for a ${BRAND.BOT_NOUN}.`);
+    }
+    if (brain.useApiKey === true && botBrainNativeProvider(brain.modelId as string | null | undefined) === null) {
+      refuse(`That API-key setting can't be saved for a ${BRAND.BOT_NOUN}: it is only for a native Claude or Codex model.`);
+    }
+    return {
+      part,
+      botId,
+      value: {
+        modelId: (brain.modelId as string | null | undefined) ?? null,
+        reasoningEffort: (brain.reasoningEffort as string | null | undefined) ?? null,
+        ...(brain.useApiKey === true ? { useApiKey: true as const } : {}),
+      },
+    } as BotRegistryWrite;
   }
   return { part, botId, value } as BotRegistryWrite;
 }

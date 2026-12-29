@@ -1,7 +1,8 @@
 import React, { useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
-import { unattendedSubscriptionNotice } from "../../../shared/unattendedModel";
+import { UnattendedSignIn, type SignInHome } from "../shared/UnattendedSignIn";
+import { keepBotApiKey } from "../../../shared/botRegistry";
 import { botMayRunOnProvider } from "../../../shared/botBrain";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
@@ -71,6 +72,8 @@ export function useBotHomeModelOptions(where: { kind: "cloud" } | { kind: "machi
 export function BotBrainPicker({
   modelId,
   reasoningEffort,
+  signInHome,
+  useApiKey = false,
   availableModelIds,
   modelsFromAccount = false,
   catalogScopeKey,
@@ -80,13 +83,15 @@ export function BotBrainPicker({
 }: {
   modelId: string;
   reasoningEffort: string | null;
+  signInHome: SignInHome | null;
+  useApiKey?: boolean;
   availableModelIds: string[];
   /** Its home is on DAEX Cloud: the list is the account's, and no computer is asked. */
   modelsFromAccount?: boolean;
   catalogScopeKey?: string;
   disabled?: boolean;
   emptyLabel?: string;
-  onChange: (modelId: string, reasoningEffort: string | null) => void;
+  onChange: (modelId: string, reasoningEffort: string | null, useApiKey: boolean) => void;
 }) {
   const providerAuthStatus = useMemo(
     () => authStatusOf(availableModelIds, catalogScopeKey, modelsFromAccount),
@@ -109,7 +114,7 @@ export function BotBrainPicker({
         constrainToAvailableModelIds
         skipRuntimeCatalogFilter
         modelsFromAccount={modelsFromAccount}
-        onChange={(next) => onChange(next, reasoningEffort)}
+        onChange={(next) => onChange(next, reasoningEffort, keepBotApiKey({ modelId, useApiKey: useApiKey ? true : undefined }, next))}
       />
       {modelId ? (
         <ReasoningEffortPicker
@@ -118,12 +123,16 @@ export function BotBrainPicker({
           {...(catalogScopeKey ? { catalogScopeKey } : {})}
           preferAccount={modelsFromAccount}
           disabled={disabled}
-          onChange={(effort) => onChange(modelId, effort)}
+          onChange={(effort) => onChange(modelId, effort, useApiKey)}
         />
       ) : null}
-      {unattendedSubscriptionNotice(modelId) && (
-        <span className="basis-full text-xs text-muted-fg">{unattendedSubscriptionNotice(modelId)}</span>
-      )}
+      <UnattendedSignIn
+        modelId={modelId}
+        home={signInHome}
+        selected={useApiKey}
+        disabled={disabled}
+        onChange={(useKey) => onChange(modelId, reasoningEffort, useKey)}
+      />
     </span>
   );
 }

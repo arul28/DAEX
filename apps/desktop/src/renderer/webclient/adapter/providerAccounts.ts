@@ -6,6 +6,7 @@ import type {
   ProviderInstanceSettings,
   ProviderLoginStatus,
 } from "../../../shared/types/providerInstances";
+import type { RuntimePinArg } from "./runtimePinGuard";
 import type { AdeNamespace, MiscCall } from "./types";
 import { BRAND } from "../../../shared/brand";
 
@@ -22,7 +23,7 @@ import { BRAND } from "../../../shared/brand";
  * host, which a browser cannot do. The panel signs in with `loginStart`.
  * `setAccent` stays absent too: no account screen offers a colour any more.
  */
-export function createProviderAccountsNamespace(call: MiscCall): AdeNamespace<"providerInstances"> {
+export function createProviderAccountsNamespace(call: MiscCall, checkMachine: (pin: RuntimePinArg) => void): AdeNamespace<"providerInstances"> {
   const unavailable = (): never => {
     throw new Error(`This ${BRAND.NAME} host cannot manage provider accounts remotely yet. Update ${BRAND.NAME} on the host.`);
   };
@@ -36,7 +37,10 @@ export function createProviderAccountsNamespace(call: MiscCall): AdeNamespace<"p
   const login = (result: { login: ProviderLoginStatus }): ProviderLoginStatus => result.login;
 
   return {
-    list: async (args) => (await cached<{ instances: ProviderInstance[] }>("list", args)).instances,
+    list: async (args, pin) => {
+      checkMachine(pin);
+      return (await cached<{ instances: ProviderInstance[] }>("list", args)).instances;
+    },
     create: (args) => live<ProviderInstanceCreateResult>("create", args),
     remove: (args) => live<ProviderInstanceRemoveResult>("remove", args),
     setDefault: async (args) => instance(await live("setDefault", args)),

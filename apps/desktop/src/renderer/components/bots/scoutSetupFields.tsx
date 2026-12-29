@@ -22,7 +22,7 @@ import { useBotWhereOptions, type BotWhereOption } from "./botWhereOptions";
 import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizePick, scoutCloudSizeBlock, withScoutCloudSize } from "./ScoutCloudSize";
 
 export type CloudPlanState = "off" | "reading" | "failed" | "known";
-export type BrainPick = { whereId: string; modelId: string; reasoningEffort: string | null };
+export type BrainPick = { useApiKey?: true; whereId: string; modelId: string; reasoningEffort: string | null };
 
 /** The cloud cost line: how many of the plan's computers are in use, from the account as already read. */
 export function botCloudComputersLine(
@@ -90,7 +90,7 @@ export async function createScoutInRegistry(args: {
       part: "brain",
       botId: args.id,
       value: args.brain
-        ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort }
+        ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort, ...(args.brain.useApiKey ? { useApiKey: true as const } : {}) }
         : { modelId: null, reasoningEffort: null },
     });
     if (!brainWrite.ok) throw new Error(brainWrite.message ?? "Couldn't save its model.");
@@ -101,7 +101,7 @@ export async function createScoutInRegistry(args: {
     ...record,
     project: args.projectNote,
     home,
-    brain: args.brain ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort } : null,
+    brain: args.brain ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort, ...(args.brain.useApiKey ? { useApiKey: true as const } : {}) } : null,
     muted: false,
     status: null,
     readSeq: 0,
@@ -259,8 +259,19 @@ export function ScoutWhereAndBrainFields({
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                disabled={busy}
+                tabIndex={selected || (!where && option === whereOptions[0]) ? 0 : -1}
+                onKeyDown={(event) => {
+                  const delta = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1
+                    : ["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 0;
+                  if (!delta) return;
+                  event.preventDefault();
+                  const index = (whereOptions.indexOf(option) + delta + whereOptions.length) % whereOptions.length;
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[index]?.focus();
+                  onSelectWhere(whereOptions[index]!.id);
+                }}
                 onClick={() => onSelectWhere(option.id)}
-                className={cn("ade-bot-where", selected && "is-selected")}
+                className={cn("ade-bot-where disabled:opacity-50", selected && "is-selected")}
               >
                 <span className="ade-bot-where-icon">{option.icon}</span>
                 <span className="min-w-0 flex-1">
@@ -322,10 +333,12 @@ export function ScoutWhereAndBrainFields({
             modelId={brain?.modelId ?? ""}
             reasoningEffort={brain?.reasoningEffort ?? null}
             availableModelIds={brainModels.availableModelIds}
+            signInHome={where.models?.kind === "cloud" ? "cloud" : where.models?.pin ?? null}
+            useApiKey={brain?.useApiKey}
             modelsFromAccount={where.models?.kind === "cloud" || brainModels.machineUnread}
             disabled={busy || brainModels.loadingModels || brainModels.availableModelIds.length === 0}
-            emptyLabel={brainModels.loadingModels ? "Reading its models…" : brainModels.availableModelIds.length ? "Home picks" : "No models signed in there"}
-            onChange={(modelId, reasoningEffort) => onChangeBrain({ whereId: where.id, modelId, reasoningEffort })}
+            emptyLabel={brainModels.loadingModels ? "Reading its models…" : brainModels.availableModelIds.length ? "Choose automatically" : "No models signed in there"}
+            onChange={(modelId, reasoningEffort, useKey) => onChangeBrain({ whereId: where.id, modelId, reasoningEffort, ...(useKey ? { useApiKey: true } : {}) })}
           />
           {showUnreadHint && brainModels.machineUnread ? (
             <span className="px-0.5 text-[11px] text-[var(--kit-text-3)]" data-testid={tid("brain-unread")}>

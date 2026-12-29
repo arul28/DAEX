@@ -90,3 +90,36 @@ describe("bots.groups account row", () => {
     expect(() => readBotRegistryChange({ part: "groups", value: oversized })).toThrow(/too large to sync/);
   });
 });
+
+describe("bots.brain API-key route", () => {
+  const modelId = "anthropic/claude-opus-5-6";
+
+  it("reads and writes only the native default-key flag, never a credential id", () => {
+    const parsed = parseBotRows([
+      row(`bots.bot.${BOT_SCANNER}`, scannerRecord()),
+      row(`bots.brain.${BOT_SCANNER}`, { modelId, reasoningEffort: "high", useApiKey: true, credentialId: "secret-id", apiKey: "sk-never" }),
+    ]);
+    expect(parsed.bots[0]?.brain).toEqual({ modelId, reasoningEffort: "high", useApiKey: true });
+
+    expect(readBotRegistryChange({ part: "brain", botId: BOT_SCANNER, value: { modelId, reasoningEffort: "high", useApiKey: true } }))
+      .toEqual({ part: "brain", botId: BOT_SCANNER, value: { modelId, reasoningEffort: "high", useApiKey: true } });
+    expect(() => readBotRegistryChange({
+      part: "brain",
+      botId: BOT_SCANNER,
+      value: { modelId, reasoningEffort: "high", useApiKey: true, credentialId: "secret-id" },
+    })).toThrow(/can't be saved/);
+    expect(() => readBotRegistryChange({
+      part: "brain",
+      botId: BOT_SCANNER,
+      value: { modelId: "opencode/anthropic/claude-sonnet-5", reasoningEffort: "high", useApiKey: true },
+    })).toThrow(/native Claude or Codex/);
+  });
+
+  it("does not treat an arbitrary local credential row as the default-key opt-in", () => {
+    const parsed = parseBotRows([
+      row(`bots.bot.${BOT_SCANNER}`, scannerRecord()),
+      row(`bots.brain.${BOT_SCANNER}`, { modelId: "claude:work:claude-opus-5-6", reasoningEffort: null, useApiKey: true }),
+    ]);
+    expect(parsed.bots[0]?.brain).toEqual({ modelId: "claude:work:claude-opus-5-6", reasoningEffort: null });
+  });
+});

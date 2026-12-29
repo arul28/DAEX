@@ -461,7 +461,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       ensureFromResult(result);
       return chatSessionFromRemoteSummary(result);
     },
-    launchCli: async (args) => {
+    launchCli: async (args, pin) => {
+      guardPin("launchCli", pin);
       const result = await callRequiredMutation<AgentChatLaunchCliResult>("chat.launchCli", args);
       ensureFromResult(result);
       // The launch answers with ids, not a session summary; bind the pty so

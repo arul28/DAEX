@@ -239,6 +239,7 @@ export type ModelPickerContentProps = {
   onOpenSignIn?: (family?: ProviderFamily, authTypes?: readonly AuthType[]) => void;
   hideSignInFamilies?: readonly ProviderFamily[];
   cloudChatMode?: boolean;
+  cloudClaudeKeySaved?: boolean;
   cloudCodexKeySaved?: boolean;
   allowCliOnlyModels?: boolean;
   /**
@@ -377,6 +378,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   hideSignInFamilies,
   hidePermissionRail = false,
   cloudChatMode = false,
+  cloudClaudeKeySaved = false,
   cloudCodexKeySaved = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
@@ -1805,7 +1807,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         } : {})}
                         omitProviderInDetail={providerScopedList && m.family === activeProviderFamily}
                         cloudCliOnly={cloudChatMode && !m.credentialId && (
-                          resolveProviderGroupForModel(m) === "claude"
+                          (resolveProviderGroupForModel(m) === "claude" && !cloudClaudeKeySaved)
                           || (resolveProviderGroupForModel(m) === "codex" && !cloudCodexKeySaved)
                         )}
                         freeBadge={freeModelEntry(m)?.badge ?? null}
