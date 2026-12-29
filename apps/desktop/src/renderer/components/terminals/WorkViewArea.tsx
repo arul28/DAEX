@@ -39,7 +39,6 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 import { isWebClientMode } from "../../lib/webClientMode";
-import { markNewDraftRequests } from "../../lib/draftLaunchJobs";
 import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
@@ -1296,7 +1295,7 @@ type ParkedDraftLayerProps = {
   draftLaneId: string | null;
   draftMachineId: string | null;
   draftContextTargetId: string | null;
-  onPickStartMode: (kind: StartDraftMode) => void;
+  onPickStartMode: (kind: StartDraftMode, options?: { automatic?: boolean }) => void;
   onSelectItem: (id: string) => void;
   onGoToLane?: (laneId: string) => void;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
@@ -1392,7 +1391,7 @@ const ParkedDraftLayer = memo(
               onOpenChatSession={onOpenChatSession}
               onLaunchPtySession={onLaunchPtySession}
               onShowChatDraft={showChatDraft}
-              onShowCliDraft={() => onPickStartMode("cli")}
+              onShowCliDraft={(options) => onPickStartMode("cli", options)}
               onImportedSession={onImportedSession}
               onOpenExistingImportedSession={onOpenExistingImportedSession}
               onDraftLaneChange={onDraftLaneChange}
@@ -1490,7 +1489,7 @@ function WorkViewAreaUnmemoized({
   ) => void;
   onDraftLaneChange?: (laneId: string) => void;
   onDraftMachineChange?: (machineId: string | null) => void;
-  onShowDraftKind: (kind: WorkDraftKind) => void;
+  onShowDraftKind: (kind: WorkDraftKind, options?: { automatic?: boolean }) => void;
   closingPtyIds: Set<string>;
   onContextMenu?: (session: TerminalSessionSummary, e: React.MouseEvent) => void;
   onContinueCliSession?: ContinueCliSession;
@@ -1578,9 +1577,9 @@ function WorkViewAreaUnmemoized({
   const parkedSingleChatRef = useRef<TerminalSessionSummary | null>(null);
   // Stable, so the draft pane's launch callback keeps its identity across renders.
   const showChatDraft = useCallback(() => onShowDraftKind("chat"), [onShowDraftKind]);
-  const pickStartMode = useCallback((kind: StartDraftMode) => {
+  const pickStartMode = useCallback((kind: StartDraftMode, options?: { automatic?: boolean }) => {
     setLeadDraftMode(projectKey, kind === "lead");
-    onShowDraftKind(kind === "lead" ? "chat" : kind);
+    onShowDraftKind(kind === "lead" ? "chat" : kind, options);
   }, [onShowDraftKind, projectKey]);
   const listedActiveSession = showingDraft ? null : sessionsById.get(activeItemId) ?? null;
   // The open chat, with its machine, as the list last had it. While that
@@ -1651,7 +1650,7 @@ function WorkViewAreaUnmemoized({
   // draft: the view stays on it. Otherwise the swap takes the field away
   // mid-word (an open IME composition is lost, and the keyboard with it) and
   // the text turns up in the draft on the next launch.
-  const claimDraftWhileChatLoads = activeItemId != null && !activeSession
+  const claimDraftWhileChatLoads = (activeItemId != null && !activeSession) || (isWebClientMode() && hasPendingSessionLink)
     ? () => onShowDraftKind(draftKind)
     : undefined;
   const workAreaMode: "grid" | "single" | "empty" = activeGridSet
@@ -1688,11 +1687,8 @@ function WorkViewAreaUnmemoized({
   // live terminal session or grid reveals immediately here.
   useEffect(() => {
     if (!pageActive) return;
-    if (projectKey && showingDraft && workAreaMode === "empty" && !hasRememberedSelection && isWebClientMode()) {
-      const deliberate = markNewDraftRequests(projectKey).count > 0;
-      if (deliberate || !hasPendingSessionLink) {
-        noteWorkDraftVisible({ deliberate });
-      }
+    if (projectKey && showingDraft && workAreaMode === "empty" && !hasRememberedSelection && !hasPendingSessionLink && isWebClientMode()) {
+      noteWorkDraftVisible();
     }
     if (
       workAreaMode === "grid"

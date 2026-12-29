@@ -102,9 +102,10 @@ type Gate = {
   draftReadsOpen: boolean;
   waiters: GateWaiter[];
   historyStarted: boolean;
+  historySettled: boolean;
   noChatTimer: ReturnType<typeof setTimeout> | null;
   hardCapTimer: ReturnType<typeof setTimeout> | null;
-  opening: boolean;
+  openingKind: "none" | "no_chat" | "history_settled";
 };
 
 let gate: Gate | null = null;
@@ -117,9 +118,10 @@ function getGate(): Gate {
     draftReadsOpen: !active,
     waiters: [],
     historyStarted: false,
+    historySettled: false,
     noChatTimer: null,
     hardCapTimer: null,
-    opening: false,
+    openingKind: "none",
   };
   if (active) gate.hardCapTimer = setTimeout(openNow, HARD_CAP_MS);
   return gate;
@@ -153,10 +155,27 @@ function afterPaintThenIdle(run: () => void): void {
   }
 }
 
-function openWhenSettled(): void {
+function openWhenSettled(kind: "no_chat" | "history_settled"): void {
   const current = getGate();
-  if (current.open || current.opening) return;
-  current.opening = true;
+  if (current.open) return;
+  if (kind === "no_chat") {
+    if (current.openingKind !== "none" || current.historyStarted) return;
+    current.openingKind = "no_chat";
+    afterPaintThenIdle(() => {
+      if (current.open) return;
+      // If a chat started loading its history between the no-chat timeout and
+      // this idle callback, defer opening until that history actually settles
+      // (while `hardCapTimer` still bounds total wait at HARD_CAP_MS).
+      if (current.historyStarted && !current.historySettled) {
+        if (current.openingKind === "no_chat") current.openingKind = "none";
+        return;
+      }
+      openNow();
+    });
+    return;
+  }
+  if (current.openingKind === "history_settled") return;
+  current.openingKind = "history_settled";
   afterPaintThenIdle(openNow);
 }
 
@@ -167,13 +186,14 @@ function openWhenSettled(): void {
 export function waitForBootPriority(action: string): Promise<void> | null {
   const current = getGate();
   if (current.open || !isDeferredBootRead(action)) return null;
-  if (current.draftReadsOpen && WORK_DRAFT_READS.has(action)) return null;
-  // The person left the chat (for example, to Home) before it painted: the
-  // page they look at now needs these reads, so nothing waits any more.
+  // The person left the chat (for example, to Home or Bots) before it painted:
+  // the page they look at now needs these reads, so open the full gate FIRST
+  // before checking the draft-only shortcut.
   if (!opensOnChat()) {
     openNow();
     return null;
   }
+  if (current.draftReadsOpen && WORK_DRAFT_READS.has(action)) return null;
   return new Promise<void>((resolve) => current.waiters.push({ action, resolve }));
 }
 
@@ -200,7 +220,7 @@ export function noteBootCriticalRead(action: string): () => void {
     if (current.open || current.historyStarted || current.noChatTimer) return;
     current.noChatTimer = setTimeout(() => {
       current.noChatTimer = null;
-      if (!current.historyStarted) openWhenSettled();
+      if (!current.historyStarted) openWhenSettled("no_chat");
     }, NO_CHAT_MS);
   };
 }
@@ -213,11 +233,16 @@ export function noteChatHistoryStarted(): void {
     clearTimeout(current.noChatTimer);
     current.noChatTimer = null;
   }
+  if (current.openingKind === "no_chat") {
+    current.openingKind = "none";
+  }
 }
 
 /** A chat's history read settled (with an answer or not): open after it paints. */
 export function noteChatHistorySettled(): void {
-  openWhenSettled();
+  const current = getGate();
+  current.historySettled = true;
+  openWhenSettled("history_settled");
 }
 
 /**

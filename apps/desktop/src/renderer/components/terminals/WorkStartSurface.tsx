@@ -32,7 +32,7 @@ type WorkStartSurfaceProps = {
   onLaunchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
   /** Switch this draft to a chat, keeping its prompt for Chat-only Free Models. */
   onShowChatDraft?: () => void;
-  onShowCliDraft?: () => void;
+  onShowCliDraft?: (options?: { automatic?: boolean }) => void;
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,

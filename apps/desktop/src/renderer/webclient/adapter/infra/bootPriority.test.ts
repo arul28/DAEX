@@ -135,11 +135,13 @@ describe("webclient bootPriority gate", () => {
     expect(resolved.has("whenBootPriorityOpen")).toBe(true);
   });
 
-  it("does not defer reads on non-Work routes and opens the full gate if the user navigates away from Work", async () => {
+  it("does not defer reads on non-Work routes and opens the full gate when leaving Work even after partial draft release", async () => {
     setWindowLocation("/", "");
     expect(waitForBootPriority("ai.getStatus")).toBeNull();
     expect(waitForBootPriority("prs.list")).toBeNull();
 
+    // Partial release on /work, then navigate to /bots and call waitForBootPriority("ai.getStatus"):
+    // `!opensOnChat()` must run before the `draftReadsOpen` shortcut so heavy waiters unblock.
     resetBootPriorityForTests();
     setWindowLocation("/work", "");
     const deferredStatus = waitForBootPriority("ai.getStatus");
@@ -151,11 +153,80 @@ describe("webclient bootPriority gate", () => {
     void deferredPrs!.then(() => resolved.add("prs.list"));
     void bgOpen.then(() => resolved.add("whenBootPriorityOpen"));
 
-    setWindowLocation("/chats", "");
-    expect(waitForBootPriority("chat.modelCatalog")).toBeNull();
+    noteWorkDraftVisible();
     await Promise.resolve();
     expect(resolved.has("ai.getStatus")).toBe(true);
+    expect(resolved.has("prs.list")).toBe(false);
+    expect(resolved.has("whenBootPriorityOpen")).toBe(false);
+
+    setWindowLocation("/bots", "");
+    expect(waitForBootPriority("ai.getStatus")).toBeNull();
+    await Promise.resolve();
     expect(resolved.has("prs.list")).toBe(true);
     expect(resolved.has("whenBootPriorityOpen")).toBe(true);
+  });
+
+  it("defers opening to actual settlement when history starts between no-chat timeout and idle callback, while preserving the 12s hard cap", async () => {
+    vi.useFakeTimers();
+    const idleQueue: Array<() => void> = [];
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        location: { pathname: "/work", search: "" },
+        requestIdleCallback: (cb: () => void) => {
+          idleQueue.push(cb);
+          return idleQueue.length;
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const endListSessions = noteBootCriticalRead("work.listSessions");
+    const deferredPrs = waitForBootPriority("prs.list");
+    const bgOpen = whenBootPriorityOpen();
+    const resolved = new Set<string>();
+    void deferredPrs!.then(() => resolved.add("prs.list"));
+    void bgOpen.then(() => resolved.add("whenBootPriorityOpen"));
+
+    // No-chat timeout fires at 4 s and schedules an idle callback.
+    endListSessions();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(idleQueue.length).toBeGreaterThan(0);
+
+    // Chat history starts before the idle callback runs: stale no-chat idle must not open the gate.
+    noteChatHistoryStarted();
+    while (idleQueue.length) idleQueue.shift()!();
+    await Promise.resolve();
+    expect(resolved.has("prs.list")).toBe(false);
+    expect(resolved.has("whenBootPriorityOpen")).toBe(false);
+
+    // Settling history opens the gate on the next idle callback.
+    noteChatHistorySettled();
+    expect(idleQueue.length).toBeGreaterThan(0);
+    while (idleQueue.length) idleQueue.shift()!();
+    await Promise.resolve();
+    expect(resolved.has("prs.list")).toBe(true);
+    expect(resolved.has("whenBootPriorityOpen")).toBe(true);
+
+    // Hard cap (12 s) still opens the gate if history never settles.
+    resetBootPriorityForTests();
+    idleQueue.length = 0;
+    const endList2 = noteBootCriticalRead("work.listSessions");
+    const prs2 = waitForBootPriority("prs.list");
+    const bg2 = whenBootPriorityOpen();
+    const resolved2 = new Set<string>();
+    void prs2!.then(() => resolved2.add("prs.list"));
+    void bg2.then(() => resolved2.add("whenBootPriorityOpen"));
+
+    endList2();
+    await vi.advanceTimersByTimeAsync(4_000);
+    noteChatHistoryStarted();
+    while (idleQueue.length) idleQueue.shift()!();
+    await Promise.resolve();
+    expect(resolved2.size).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(8_050);
+    expect(resolved2.has("prs.list")).toBe(true);
+    expect(resolved2.has("whenBootPriorityOpen")).toBe(true);
   });
 });

@@ -21,6 +21,7 @@ import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { resolveLaneMenuForRow, SessionListPane } from "./SessionListPane";
 import { WorkGroupEditDialog } from "./WorkGroupUi";
 import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
@@ -1817,6 +1818,16 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       });
     });
   });
+  // Explicit draft requests inside WorkViewArea (early typing, StartModeSwitch,
+  // Switch-to-CLI click) supersede any in-flight hydration focus on web while
+  // keeping automatic CLI fallback and desktop behavior untouched.
+  const workViewShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
+    if (isWebClientMode() && !args[1]?.automatic) {
+      pendingSessionFocusRef.current = null;
+      dropPendingGridReveal();
+    }
+    return work.showDraftKind(...args);
+  });
   // The handlers passed here are `useLatestCallback`s. Most of them read
   // `work`, which changes identity whenever any session state moves; as
   // `useCallback`s they broke this memo and re-rendered the whole Work view,
@@ -1843,7 +1854,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onOpenExistingImportedSession={work.openExistingImportedSession}
         onDraftLaneChange={work.setDraftLaneId}
         onDraftMachineChange={work.setDraftMachineId}
-        onShowDraftKind={work.showDraftKind}
+        onShowDraftKind={workViewShowDraftKind}
         closingPtyIds={work.closingPtyIds}
         onContextMenu={handleContextMenu}
         onContinueCliSession={handleContinueCliSession}
@@ -1880,7 +1891,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       draftContextTargetId,
       work.setDraftLaneId,
       work.setDraftMachineId,
-      work.showDraftKind,
+      workViewShowDraftKind,
       work.setActiveItemId,
       work.closeTab,
       work.launchPtySession,
@@ -2020,11 +2031,21 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const listShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
     setLeadDraftMode(projectStateKey, false);
     clearLaneShareWorkSelection();
+    if (isWebClientMode() && !args[1]?.automatic) {
+      pendingSessionFocusRef.current = null;
+      dropPendingGridReveal();
+      if (work.workViewMode === "board") work.setWorkViewMode("list");
+    }
     if (work.workFocusGrid) work.setWorkFocusGrid(false);
     return work.showDraftKind(...args);
   });
   const listNewLead = useLatestCallback(() => {
     clearLaneShareWorkSelection();
+    if (isWebClientMode()) {
+      pendingSessionFocusRef.current = null;
+      dropPendingGridReveal();
+      if (work.workViewMode === "board") work.setWorkViewMode("list");
+    }
     if (work.workFocusGrid) work.setWorkFocusGrid(false);
     setLeadDraftMode(projectStateKey, true);
     work.showDraftKind("chat");
