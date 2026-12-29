@@ -45,8 +45,10 @@ function optionValue(name, fallback) {
 const DIST_DIR = path.resolve(optionValue("--dist", path.join(repoRoot, "apps/desktop/dist/web-client")));
 const RTT_MS = Math.max(0, Number(optionValue("--rtt", "90")));
 const BW_MBPS = Math.max(0, Number(optionValue("--bw", "4"))); // MB/s downstream; 0 = unlimited
-const WARM_SAMPLES = Math.max(2, Number(optionValue("--samples", "12")));
+const WARM_SAMPLES = Math.max(2, Number(optionValue("--samples", "20")));
 const POST_TTL_WAIT_MS = Math.max(0, Number(optionValue("--post-ttl-wait-ms", "5500")));
+const QUIET_WINDOW_MS = Math.max(180, Number(optionValue("--quiet-ms", String(Math.max(180, RTT_MS * 2)))));
+const QUIET_MAX_WAIT_MS = Math.max(QUIET_WINDOW_MS, Number(optionValue("--quiet-max-ms", String(Math.max(1500, RTT_MS * 10)))));
 const RUN_VERIFY = !argv.includes("--no-verify");
 const JSON_OUT = argv.includes("--json");
 const VERBOSE = argv.includes("--verbose");
@@ -632,19 +634,23 @@ function createFakeSyncHost({
       this.subscribes = 0;
       this.unsubscribes = 0;
       this.bytesOut = 0;
+      this.liveEventsOut = 0;
       this.byAction = {};
     },
     commands: 0,
     subscribes: 0,
     unsubscribes: 0,
     bytesOut: 0,
+    liveEventsOut: 0,
+    inFlight: 0,
+    lastActivityAt: 0,
     byAction: {},
   };
 
   let downFreeAt = 0;
   const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
-  async function sendWithPipe(ws, envelope) {
+  async function sendWithPipe(ws, envelope, options = {}) {
     const raw = JSON.stringify({
       version: 1,
       compression: "none",
@@ -653,12 +659,15 @@ function createFakeSyncHost({
     });
     const bytes = Buffer.byteLength(raw, "utf8");
     stats.bytesOut += bytes;
+    if (options.isLiveEvent) stats.liveEventsOut += 1;
+    else stats.lastActivityAt = performance.now();
     const now = performance.now();
     const start = Math.max(now, downFreeAt);
     const transferMs = bwMBps > 0 ? (bytes / (bwMBps * 1024 * 1024)) * 1000 : 0;
     downFreeAt = start + transferMs;
     const waitMs = (downFreeAt - now) + rttMs / 2;
     if (waitMs > 0) await sleep(waitMs);
+    if (!options.isLiveEvent) stats.lastActivityAt = performance.now();
     if (ws.readyState === 1) ws.send(raw);
   }
 
@@ -666,51 +675,128 @@ function createFakeSyncHost({
   const activeSockets = new Set();
   const chatSubs = new Map(); // sessionId -> Set<ws>
 
+  const makeModel = (id, provider, family, groupKey, displayName, extra = {}) => ({
+    id,
+    provider,
+    family,
+    groupKey,
+    label: displayName,
+    displayName,
+    available: extra.isAvailable ?? true,
+    isAvailable: extra.isAvailable ?? true,
+    supportsReasoning: extra.supportsReasoning ?? true,
+    supportsTools: true,
+    reasoningEfforts: extra.reasoningEfforts ?? [
+      { effort: "low", label: "Low" },
+      { effort: "medium", label: "Medium" },
+      { effort: "high", label: "High" },
+    ],
+    ...extra,
+  });
   const claudeModels = [
-    {
-      id: "claude-sonnet-4-5",
-      provider: "claude",
-      family: "anthropic",
-      label: "Claude Sonnet 4.5",
-      displayName: "Claude Sonnet 4.5",
-      available: true,
-      isAvailable: true,
-    },
-    {
-      id: "claude-opus-4-5",
-      provider: "claude",
-      family: "anthropic",
-      label: "Claude Opus 4.5",
-      displayName: "Claude Opus 4.5",
-      available: true,
-      isAvailable: true,
-    },
+    makeModel("claude-sonnet-4-5", "claude", "anthropic", "claude", "Claude Sonnet 4.5"),
+    makeModel("claude-opus-4-5", "claude", "anthropic", "claude", "Claude Opus 4.5"),
+    makeModel("claude-haiku-4-5", "claude", "anthropic", "claude", "Claude Haiku 4.5", { supportsReasoning: false, reasoningEfforts: [] }),
+    makeModel("claude-sonnet-4-6", "claude", "anthropic", "claude", "Claude Sonnet 4.6"),
+    makeModel("claude-opus-4-6", "claude", "anthropic", "claude", "Claude Opus 4.6"),
+    makeModel("claude-3-7-sonnet", "claude", "anthropic", "claude", "Claude 3.7 Sonnet"),
   ];
-  const modelCatalog = {
-    groups: [
+  const codexModels = [
+    makeModel("gpt-5.4", "codex", "openai", "codex", "GPT-5.4", { serviceTiers: ["default", "fast"] }),
+    makeModel("gpt-5.3-codex", "codex", "openai", "codex", "GPT-5.3 Codex", { serviceTiers: ["default", "fast"] }),
+    makeModel("gpt-5.2-codex", "codex", "openai", "codex", "GPT-5.2 Codex"),
+    makeModel("gpt-5.1-codex-mini", "codex", "openai", "codex", "GPT-5.1 Codex Mini"),
+    makeModel("o4-mini", "codex", "openai", "codex", "o4-mini"),
+    makeModel("gpt-4.1", "codex", "openai", "codex", "GPT-4.1", { supportsReasoning: false, reasoningEfforts: [] }),
+  ];
+  const cursorModels = [
+    makeModel("cursor-composer-1", "cursor", "cursor", "cursor", "Cursor Composer 1", { cursorAvailability: { sdk: true, cli: true } }),
+    makeModel("cursor-sonnet-4-5", "cursor", "cursor", "cursor", "Cursor Sonnet 4.5", { cursorAvailability: { sdk: true, cli: true } }),
+    makeModel("cursor-opus-4-5", "cursor", "cursor", "cursor", "Cursor Opus 4.5", { cursorAvailability: { sdk: true, cli: true } }),
+    makeModel("cursor-gpt-5", "cursor", "cursor", "cursor", "Cursor GPT-5", { cursorAvailability: { sdk: true, cli: false } }),
+    makeModel("cursor-gemini-2.5", "cursor", "cursor", "cursor", "Cursor Gemini 2.5 Pro", { cursorAvailability: { sdk: true, cli: true } }),
+    makeModel("cursor-fast-1", "cursor", "cursor", "cursor", "Cursor Fast", { cursorAvailability: { sdk: true, cli: true } }),
+  ];
+  const copilotModels = [
+    makeModel("copilot/claude-sonnet-4.5", "copilot", "github-copilot", "copilot", "Copilot Claude Sonnet 4.5", { copilotCategory: "versatile", costTier: "1x", supportedContextTiers: ["128k", "200k"] }),
+    makeModel("copilot/gpt-5.2", "copilot", "github-copilot", "copilot", "Copilot GPT-5.2", { copilotCategory: "versatile", costTier: "1x", supportedContextTiers: ["128k"] }),
+    makeModel("copilot/o4-mini", "copilot", "github-copilot", "copilot", "Copilot o4-mini", { copilotCategory: "reasoning", costTier: "0.33x" }),
+    makeModel("copilot/gemini-2.5-pro", "copilot", "github-copilot", "copilot", "Copilot Gemini 2.5 Pro", { copilotCategory: "versatile", costTier: "1x" }),
+    makeModel("copilot/gpt-4.1", "copilot", "github-copilot", "copilot", "Copilot GPT-4.1", { copilotCategory: "fast", costTier: "0x" }),
+    makeModel("copilot/claude-opus-4.5", "copilot", "github-copilot", "copilot", "Copilot Claude Opus 4.5", { copilotCategory: "powerful", costTier: "3x" }),
+  ];
+  const opencodeModels = [
+    makeModel("opencode/deepseek-r1", "opencode", "opencode", "opencode", "DeepSeek R1"),
+    makeModel("opencode/qwen-3-coder", "opencode", "opencode", "opencode", "Qwen 3 Coder"),
+    makeModel("opencode/kimi-k2", "opencode", "opencode", "opencode", "Kimi K2"),
+    makeModel("opencode/llama-4-maverick", "opencode", "opencode", "opencode", "Llama 4 Maverick"),
+    makeModel("opencode/glm-4.5", "opencode", "opencode", "opencode", "GLM 4.5"),
+    // Intentional duplicate ID across subsections to exercise duplicate-ID filtering/descriptors.
+    makeModel("claude-sonnet-4-5", "opencode", "opencode", "opencode", "Claude Sonnet 4.5 (OpenCode)", { isAvailable: false }),
+  ];
+  const ollamaModels = [
+    makeModel("ollama/qwen2.5-coder:32b", "ollama", "ollama", "ollama", "Qwen 2.5 Coder 32B"),
+    makeModel("ollama/deepseek-r1:32b", "ollama", "ollama", "ollama", "DeepSeek R1 32B"),
+    makeModel("ollama/llama3.3:70b", "ollama", "ollama", "ollama", "Llama 3.3 70B"),
+    makeModel("ollama/devstral:24b", "ollama", "ollama", "ollama", "Devstral 24B"),
+  ];
+  const allCatalogModels = [
+    ...claudeModels,
+    ...codexModels,
+    ...cursorModels,
+    ...copilotModels,
+    ...opencodeModels,
+    ...ollamaModels,
+  ];
+  const makeCatalogGroup = (key, label, providerKey, family, models) => ({
+    key,
+    label,
+    providers: [
       {
-        key: "frontier",
-        label: "Frontier",
-        providers: [
+        key: providerKey,
+        provider: providerKey,
+        family,
+        displayName: label,
+        label,
+        available: true,
+        modelCount: models.length,
+        subsections: [
           {
-            provider: "claude",
-            family: "anthropic",
-            label: "Claude",
-            available: true,
-            subsections: [
-              {
-                id: "claude-main",
-                label: "Claude",
-                models: claudeModels,
-              },
-            ],
+            key: `${providerKey}-main`,
+            id: `${providerKey}-main`,
+            label,
+            models,
           },
         ],
       },
     ],
+  });
+  const modelCatalog = {
+    groups: [
+      makeCatalogGroup("claude", "Claude", "claude", "anthropic", claudeModels),
+      makeCatalogGroup("codex", "Codex", "codex", "openai", codexModels),
+      makeCatalogGroup("cursor", "Cursor", "cursor", "cursor", cursorModels),
+      makeCatalogGroup("copilot", "Copilot", "copilot", "github-copilot", copilotModels),
+      makeCatalogGroup("opencode", "OpenCode", "opencode", "opencode", opencodeModels),
+      makeCatalogGroup("ollama", "Ollama", "ollama", "ollama", ollamaModels),
+    ],
     fetchedAt: new Date().toISOString(),
     stale: false,
   };
+  const realisticSlashCommands = [
+    { name: "/clear", description: "Clear chat history", source: "builtin" },
+    { name: "/compact", description: "Compact conversation context", source: "builtin" },
+    { name: "/review", description: "Review local diff for correctness and risk", source: "skill" },
+    { name: "/quality", description: "Run quality review pass on changed files", source: "skill" },
+    { name: "/test", description: "Validate local contracts and run focused checks", source: "skill" },
+    { name: "/ship", description: "Publish reviewed branch and monitor checks", source: "skill" },
+    { name: "/plan", description: "Design a feature in structured rounds", source: "skill" },
+    { name: "/context", description: "Inspect active feature area docs and perf skills", source: "skill" },
+    { name: "/audit", description: "Trace error paths and edge cases in recent work", source: "skill" },
+    { name: "/finalize", description: "Simplify code and run local validation gates", source: "skill" },
+    { name: "/optimize", description: "Profile CPU, memory, IPC, and render hot paths", source: "skill" },
+    { name: "/release", description: "Coordinate desktop, iOS, and web release checks", source: "skill" },
+  ];
 
   function handleCommand(action, args) {
     switch (action) {
@@ -751,6 +837,11 @@ function createFakeSyncHost({
         return {
           providers: {
             claude: { available: true, signedIn: true, cliInstalled: true, models: claudeModels },
+            codex: { available: true, signedIn: true, cliInstalled: true, models: codexModels },
+            cursor: { available: true, signedIn: true, cliInstalled: true, models: cursorModels },
+            copilot: { available: true, signedIn: true, cliInstalled: true, models: copilotModels },
+            opencode: { available: true, signedIn: true, cliInstalled: true, models: opencodeModels },
+            ollama: { available: true, signedIn: true, cliInstalled: true, models: ollamaModels },
           },
         };
       case "chat.listSessions":
@@ -784,14 +875,11 @@ function createFakeSyncHost({
           : { sessionId: args.sessionId, events: [], envelopeStartOffsets: [], startOffset: 0, hasMore: false, sessionFound: false };
       }
       case "chat.models":
-        return claudeModels;
+        return allCatalogModels;
       case "chat.modelCatalog":
         return modelCatalog;
       case "chat.getSlashCommands":
-        return [
-          { name: "/clear", description: "Clear chat history", source: "builtin" },
-          { name: "/compact", description: "Compact context", source: "builtin" },
-        ];
+        return realisticSlashCommands;
       case "chat.getSessionCapabilities":
         return { supportsSubagentInspection: false, supportsSubagentControl: false, supportsReviewMode: false, subagent: { supported: false } };
       case "chat.listPendingInputs":
@@ -835,11 +923,11 @@ function createFakeSyncHost({
           : { sessionId: args.sessionId, events: [], envelopeStartOffsets: [], startOffset: 0, hasMore: false, sessionFound: false };
       }
       case "personalChats.models":
-        return modelCatalog.groups[0].models;
+        return allCatalogModels;
       case "personalChats.modelCatalog":
         return modelCatalog;
       case "personalChats.slashCommands":
-        return [{ name: "/clear", description: "Clear chat history", source: "builtin" }];
+        return realisticSlashCommands;
       case "personalChats.streamEvents":
         return { events: [], nextCursor: Number(args.cursor || 0), hasMore: false, eventEpoch: "epoch-1" };
       case "personalChats.create": {
@@ -964,33 +1052,39 @@ function createFakeSyncHost({
       }
       if (env.type === "chat_subscribe") {
         stats.subscribes += 1;
+        stats.inFlight += 1;
+        stats.lastActivityAt = performance.now();
         stats.byAction["chat_subscribe"] = (stats.byAction["chat_subscribe"] || 0) + 1;
         const sid = env.payload?.sessionId;
         if (sid) {
           if (!chatSubs.has(sid)) chatSubs.set(sid, new Set());
           chatSubs.get(sid).add(ws);
         }
-        await sleep(rttMs / 2);
-        const tr = workMap.get(sid) || personalMap.get(sid);
-        const maxBytes = Number(env.payload?.maxBytes || 128 * 1024);
-        const snap = tr
-          ? sliceTail(tr, 20_000, maxBytes, null, null)
-          : { sessionId: sid, events: [], truncated: false, tailStartOffset: 0, hasOlderHistory: false };
-        await sendWithPipe(ws, {
-          type: "chat_subscribe",
-          requestId: env.requestId ?? null,
-          projectId: env.projectId ?? null,
-          payload: {
-            sessionId: sid,
-            capturedAt: new Date().toISOString(),
-            truncated: snap.truncated,
-            tailStartOffset: snap.tailStartOffset,
-            hasOlderHistory: snap.hasOlderHistory,
-            cursorKind: "byte",
-            events: snap.events,
-            threadComments: getComments(sid),
-          },
-        });
+        try {
+          await sleep(rttMs / 2);
+          const tr = workMap.get(sid) || personalMap.get(sid);
+          const maxBytes = Number(env.payload?.maxBytes || 128 * 1024);
+          const snap = tr
+            ? sliceTail(tr, 20_000, maxBytes, null, null)
+            : { sessionId: sid, events: [], truncated: false, tailStartOffset: 0, hasOlderHistory: false };
+          await sendWithPipe(ws, {
+            type: "chat_subscribe",
+            requestId: env.requestId ?? null,
+            projectId: env.projectId ?? null,
+            payload: {
+              sessionId: sid,
+              capturedAt: new Date().toISOString(),
+              truncated: snap.truncated,
+              tailStartOffset: snap.tailStartOffset,
+              hasOlderHistory: snap.hasOlderHistory,
+              cursorKind: "byte",
+              events: snap.events,
+              threadComments: getComments(sid),
+            },
+          });
+        } finally {
+          stats.inFlight = Math.max(0, stats.inFlight - 1);
+        }
         return;
       }
       if (env.type === "chat_unsubscribe") {
@@ -1003,19 +1097,25 @@ function createFakeSyncHost({
       if (env.type === "command") {
         const { commandId, action, args } = env.payload || {};
         stats.commands += 1;
+        stats.inFlight += 1;
+        stats.lastActivityAt = performance.now();
         stats.byAction[action] = (stats.byAction[action] || 0) + 1;
-        await sleep(rttMs / 2 + (action === "personalChats.create" ? personalCreateDelayMs : 0));
-        const result = handleCommand(action, args || {});
-        await sendWithPipe(ws, {
-          type: "command_result",
-          requestId: env.requestId ?? commandId,
-          projectId: env.projectId ?? null,
-          payload: {
-            commandId,
-            ok: true,
-            result,
-          },
-        });
+        try {
+          await sleep(rttMs / 2 + (action === "personalChats.create" ? personalCreateDelayMs : 0));
+          const result = handleCommand(action, args || {});
+          await sendWithPipe(ws, {
+            type: "command_result",
+            requestId: env.requestId ?? commandId,
+            projectId: env.projectId ?? null,
+            payload: {
+              commandId,
+              ok: true,
+              result,
+            },
+          });
+        } finally {
+          stats.inFlight = Math.max(0, stats.inFlight - 1);
+        }
       }
     });
   });
@@ -1037,17 +1137,14 @@ function createFakeSyncHost({
         text: `Live streaming delta ${streamSeq} `,
       },
     };
-    const frame = JSON.stringify({
-      version: 1,
+    const env = {
       type: "chat_event",
       projectId: projectSummary?.id ?? null,
       requestId: null,
-      compression: "none",
-      payloadEncoding: "json",
       payload,
-    });
+    };
     for (const ws of subs) {
-      if (ws.readyState === 1) ws.send(frame);
+      if (ws.readyState === 1) void sendWithPipe(ws, env, { isLiveEvent: true });
     }
   }, 150) : null;
 
@@ -1091,22 +1188,21 @@ function createFakeSyncHost({
       const subs = chatSubs.get(sessionId);
       if (tr && subs) {
         for (const ev of tr.events.slice(-3)) {
-          const frame = JSON.stringify({
-            version: 1,
+          const env = {
             type: "chat_event",
             projectId: projectSummary?.id ?? null,
             requestId: null,
-            compression: "none",
-            payloadEncoding: "json",
             payload: ev,
-          });
+          };
           for (const ws of subs) {
-            if (ws.readyState === 1) ws.send(frame);
+            if (ws.readyState === 1) void sendWithPipe(ws, env, { isLiveEvent: true });
           }
         }
       }
       return true;
     },
+    catalogModelCount: allCatalogModels.length,
+    slashCommandCount: realisticSlashCommands.length,
     setPersonalCreateDelayMs(ms) {
       personalCreateDelayMs = ms;
     },
@@ -1266,7 +1362,8 @@ function summarize(name, samples) {
   const pct = (arr, p) => {
     if (!arr.length) return 0;
     const sorted = [...arr].sort((a, b) => a - b);
-    const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+    // Nearest-rank percentile: for p95, index === max iff n < 20 (reported via p95IsMax).
+    const idx = Math.max(0, Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1));
     return Math.round(sorted[idx] * 10) / 10;
   };
   const sum = (arr) => Math.round(arr.reduce((a, b) => a + b, 0) * 10) / 10;
@@ -1282,6 +1379,7 @@ function summarize(name, samples) {
   return {
     scenario: name,
     samples: samples.length,
+    p95IsMax: samples.length < 20,
     clickToMessageMs: { p50: pct(nums("clickToMessageMs"), 50), p95: pct(nums("clickToMessageMs"), 95), max: pct(nums("clickToMessageMs"), 100) },
     clickToInteractiveMs: { p50: pct(nums("clickToInteractiveMs"), 50), p95: pct(nums("clickToInteractiveMs"), 95), max: pct(nums("clickToInteractiveMs"), 100) },
     clickToTypedMs: { p50: pct(nums("clickToTypedMs"), 50), p95: pct(nums("clickToTypedMs"), 95), max: pct(nums("clickToTypedMs"), 100) },
@@ -1292,9 +1390,24 @@ function summarize(name, samples) {
     commandsTotal: sum(nums("commands")),
     subscribesTotal: sum(nums("subscribes")),
     bytesOutKBTotal: Math.round(sum(nums("bytesOut")) / 1024),
+    inFlightAtCapTotal: sum(nums("inFlightAtCap")),
     heapEndMB: samples.length ? Math.round(samples.at(-1).heapMB * 10) / 10 : 0,
     byAction: actionTotals,
   };
+}
+
+async function waitForHostsQuiet(hosts, quietMs = QUIET_WINDOW_MS, maxWaitMs = QUIET_MAX_WAIT_MS) {
+  const start = performance.now();
+  while (performance.now() - start < maxWaitMs) {
+    const anyInFlight = hosts.some((h) => h.stats.inFlight > 0);
+    const lastActivity = Math.max(start, ...hosts.map((h) => h.stats.lastActivityAt || 0));
+    if (!anyInFlight && performance.now() - lastActivity >= quietMs) {
+      return { quietWaitMs: Math.round(performance.now() - start), inFlightAtCap: 0 };
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const inFlightAtCap = hosts.reduce((acc, h) => acc + h.stats.inFlight, 0);
+  return { quietWaitMs: Math.round(performance.now() - start), inFlightAtCap };
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,8 +1820,9 @@ async function main() {
         console.error("Work switch host1 actions:", host1.stats.byAction);
         throw new Error(`Work switch failed for ${targetChat.sessionId}: ${JSON.stringify(result)}`);
       }
-      // Small quiet window so trailing switch RPCs (summary/comments/etc.) are counted
-      await new Promise((r) => setTimeout(r, 120));
+      // Drain host-side in-flight RPCs until quiet so trailing switch traffic
+      // (summary/comments/slash/older-page backfill) is attributed accurately.
+      const quiet = await waitForHostsQuiet([host1]);
       const perfAfter = await getPerfMetrics(cdp);
       const longTasks = await evalJs(cdp, `window.__benchLongTasks.filter((e) => e.start >= ${t0LongTask})`);
       return {
@@ -1725,6 +1839,8 @@ async function main() {
         commands: host1.stats.commands,
         subscribes: host1.stats.subscribes,
         bytesOut: host1.stats.bytesOut,
+        quietWaitMs: quiet.quietWaitMs,
+        inFlightAtCap: quiet.inFlightAtCap,
         byAction: { ...host1.stats.byAction },
       };
     }
@@ -2155,6 +2271,70 @@ async function main() {
         })()`);
         verifyResults.zoomedResizeObserver = zoomChecks;
       }
+
+      // (4) Resizing narrower while away from a scrolled-up heavy chat must discard stale full-width row heights
+      {
+        const target = fixtures.workChats[3]; // work-chat-04 (heavy)
+        const other = fixtures.workChats[0];
+        await measureWorkSwitch(target, prevWorkMarker);
+        prevWorkMarker = target.uniqueMarker;
+        // Measure total scrollHeight and column width at full 1440px viewport while scrolled up
+        const wideState = await evalJs(cdp, `(async () => {
+          const pane = [...document.querySelectorAll('.ade-chat-timeline-pane')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+          if (!pane) return null;
+          pane.scrollTop = Math.round(pane.scrollHeight * 0.4);
+          pane.dispatchEvent(new Event('scroll'));
+          await new Promise((r) => setTimeout(r, 420));
+          const col = pane.querySelector('[data-chat-virtualized-row]')?.parentElement;
+          return {
+            colWidth: col ? Math.round(col.clientWidth) : 0,
+            scrollHeight: Math.round(pane.scrollHeight),
+            distFromBottom: Math.round(pane.scrollHeight - pane.scrollTop - pane.clientHeight),
+          };
+        })()`);
+        // Switch away to another chat, then narrow the viewport (simulating Tools pane / narrower tile)
+        await measureWorkSwitch(other, prevWorkMarker);
+        prevWorkMarker = other.uniqueMarker;
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 900,
+          height: 900,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await new Promise((r) => setTimeout(r, 250));
+        // Return to target scrolled up
+        await evalJs(cdp, `(() => {
+          const card = [...document.querySelectorAll('[data-session-id]')].find((el) => el.getAttribute('data-session-id') === ${JSON.stringify(target.sessionId)} && el.offsetParent !== null);
+          const hit = card?.querySelector('[aria-label][class*="cursor-pointer"]') || card?.querySelector('[aria-label]') || card;
+          hit?.click();
+        })()`);
+        await new Promise((r) => setTimeout(r, 500));
+        const narrowState = await evalJs(cdp, `(() => {
+          const pane = [...document.querySelectorAll('.ade-chat-timeline-pane')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+          if (!pane) return null;
+          const col = pane.querySelector('[data-chat-virtualized-row]')?.parentElement;
+          return {
+            colWidth: col ? Math.round(col.clientWidth) : 0,
+            scrollHeight: Math.round(pane.scrollHeight),
+            distFromBottom: Math.round(pane.scrollHeight - pane.scrollTop - pane.clientHeight),
+          };
+        })()`);
+        // Restore viewport and bottom scroll so later steps start clean
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+        await new Promise((r) => setTimeout(r, 250));
+        await evalJs(cdp, `(() => {
+          const pane = [...document.querySelectorAll('.ade-chat-timeline-pane')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+          if (pane) { pane.scrollTop = pane.scrollHeight; pane.dispatchEvent(new Event('scroll')); }
+        })()`);
+        prevWorkMarker = target.uniqueMarker;
+        verifyResults.resizeDiscardsStaleHeights = {
+          wideState,
+          narrowState,
+          columnNarrowed: Boolean(wideState && narrowState && narrowState.colWidth > 0 && narrowState.colWidth < wideState.colWidth - 40),
+          scrollHeightAdapted: Boolean(wideState && narrowState && narrowState.scrollHeight > wideState.scrollHeight + 100),
+          keptScrolledUp: Boolean(narrowState && narrowState.distFromBottom > 150),
+        };
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -2319,7 +2499,7 @@ async function main() {
         console.error("Personal switch net:", combineHostStats(), "host1:", host1.stats.byAction, "host2:", host2.stats.byAction);
         throw new Error(`Personal switch failed for ${target.rowId}: ${JSON.stringify(result)}`);
       }
-      await new Promise((r) => setTimeout(r, 120));
+      const quiet = await waitForHostsQuiet([host1, host2]);
       const perfAfter = await getPerfMetrics(cdp);
       const longTasks = await evalJs(cdp, `window.__benchLongTasks.filter((e) => e.start >= ${t0LongTask})`);
       const net = combineHostStats();
@@ -2334,6 +2514,8 @@ async function main() {
         longTaskCount: longTasks.length,
         worstLongTaskMs: Math.round(Math.max(0, ...longTasks.map((t) => t.duration)) * 10) / 10,
         heapMB: Math.round(perfAfter.heapMB * 10) / 10,
+        quietWaitMs: quiet.quietWaitMs,
+        inFlightAtCap: quiet.inFlightAtCap,
         ...net,
       };
     }
@@ -2592,43 +2774,189 @@ async function main() {
         dragDraftSafe,
         pendingSendNewChatSafe,
       };
+
+      // (d) Warm personal switch immediate slash menu (12 realistic commands) + realistic multi-provider catalog picker
+      await measurePersonalSwitch(chatA, prevPersonalMarker);
+      prevPersonalMarker = chatA.uniqueMarker;
+      const slashAndPicker = await evalJs(cdp, `(async () => {
+        const scope = document.querySelector('[data-testid="personal-chats-page"]') || document;
+        const composer = [...scope.querySelectorAll('[data-chat-composer-text]')].find((el) => el.offsetParent !== null && !el.closest('[data-ade-surface-hidden]'));
+        if (!composer) return { slashMenuImmediate: false, slashCount: 0, tailCommandMatched: false, pickerOpened: false, railTabs: [], visibleCatalogModels: 0 };
+        const setComposer = (val) => {
+          composer.focus();
+          if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
+            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(composer), 'value')?.set?.call(composer, val);
+            composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: val ? 'insertText' : 'deleteContentBackward' }));
+          } else {
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            if (val) document.execCommand('insertText', false, val);
+            else document.execCommand('delete', false);
+          }
+        };
+        setComposer('/');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const menuText = (document.body?.innerText || '');
+        const expectedCmds = ['/clear', '/compact', '/review', '/quality', '/test', '/ship', '/plan', '/context', '/audit', '/finalize', '/optimize', '/release'];
+        const foundCmds = expectedCmds.filter((cmd) => menuText.includes(cmd));
+        // Also verify filtering to the 12th command ('/release') works immediately
+        setComposer('/rel');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const tailCommandMatched = (document.body?.innerText || '').includes('/release');
+        setComposer('');
+        await new Promise((r) => requestAnimationFrame(r));
+        // Open ModelPicker trigger and confirm realistic multi-model catalog renders
+        const pickerTrigger = [...scope.querySelectorAll('button')].find((b) =>
+          b.offsetParent !== null && !b.closest('[data-ade-surface-hidden]') && /Claude Sonnet/i.test(b.innerText || '')
+        );
+        let pickerOpened = false;
+        let railTabs = [];
+        let visibleCatalogModelIds = [];
+        let openaiCatalogModelIds = [];
+        if (pickerTrigger) {
+          pickerTrigger.click();
+          await new Promise((r) => setTimeout(r, 250));
+          railTabs = [...document.querySelectorAll('[data-model-picker-rail="true"] [role="tab"]')].map(
+            (el) => el.getAttribute('aria-label') || el.getAttribute('data-rail-selection') || ''
+          ).filter(Boolean);
+          visibleCatalogModelIds = [...document.querySelectorAll('[role="option"][data-model-id]')]
+            .map((el) => el.getAttribute('data-model-id'))
+            .filter(Boolean);
+          const openaiTab = [...document.querySelectorAll('[data-model-picker-rail="true"] [role="tab"]')].find(
+            (el) => (el.getAttribute('aria-label') || '') === 'OpenAI'
+          );
+          if (openaiTab) {
+            openaiTab.click();
+            await new Promise((r) => setTimeout(r, 200));
+            openaiCatalogModelIds = [...document.querySelectorAll('[role="option"][data-model-id]')]
+              .map((el) => el.getAttribute('data-model-id'))
+              .filter(Boolean);
+          }
+          pickerOpened = railTabs.length >= 6 && visibleCatalogModelIds.length >= 3 && openaiCatalogModelIds.length >= 3;
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        return {
+          slashMenuImmediate: foundCmds.length >= 5 && tailCommandMatched,
+          slashCount: foundCmds.length,
+          tailCommandMatched,
+          pickerOpened,
+          railTabCount: railTabs.length,
+          visibleCatalogModels: visibleCatalogModelIds.length,
+          openaiCatalogModels: openaiCatalogModelIds.length,
+          sampleVisibleModels: visibleCatalogModelIds.slice(0, 6),
+          sampleOpenaiModels: openaiCatalogModelIds.slice(0, 6),
+        };
+      })()`);
+      verifyResults.warmPersonalSlashAndCatalog = slashAndPicker;
     }
 
+    const failedChecks = [];
+    const check = (name, ok) => {
+      if (!ok) failedChecks.push(name);
+    };
+    check("rapidWork.finalClickToReadyMs", rapidWork?.finalClickToReadyMs != null);
+    check("rapidWork.stayedOnTarget", rapidWork?.stayedOnTarget === true);
+    check("evictedChangedWork.updatedVisible", evictedChangedWork?.updatedVisible === true);
+    if (rapidChats) {
+      check("rapidChats.finalClickToReadyMs", rapidChats.finalClickToReadyMs != null);
+      check("rapidChats.stayedOnTarget", rapidChats.stayedOnTarget === true);
+    }
+    if (RUN_VERIFY) {
+      const tc = verifyResults.threadCommentsConvergence;
+      check("verify.threadCommentsConvergence.editedConverged", tc?.editedConverged === true);
+      check("verify.threadCommentsConvergence.deletedConverged", tc?.deletedConverged === true);
+      const sa = verifyResults.scrolledUpAnchor;
+      check("verify.scrolledUpAnchor.arrivalKeptAnchor", sa?.arrivalKeptAnchor === true);
+      check("verify.scrolledUpAnchor.returnKeptScrolledUp", sa?.returnKeptScrolledUp === true);
+      check("verify.scrolledUpAnchor.returnKeptAnchor", sa?.returnKeptAnchor === true);
+      check("verify.scrolledUpAnchor.prependGrewAndKeptAwayFromBottom", sa?.prependGrewAndKeptAwayFromBottom === true);
+      const zr = Array.isArray(verifyResults.zoomedResizeObserver) ? verifyResults.zoomedResizeObserver : [];
+      check("verify.zoomedResizeObserver.count", zr.length === 3);
+      for (const item of zr) {
+        check(`verify.zoomedResizeObserver[${item.factor}].rootMatchesClient`, item.rootMatchesClient === true);
+        check(`verify.zoomedResizeObserver[${item.factor}].scrollBorderBoxMatchesClient`, item.scrollBorderBoxMatchesClient === true);
+        if (item.padBottom >= 20) {
+          check(`verify.zoomedResizeObserver[${item.factor}].contentRectOmittedPadding`, item.contentRectOmittedPadding === true);
+        }
+      }
+      const rz = verifyResults.resizeDiscardsStaleHeights;
+      check("verify.resizeDiscardsStaleHeights.columnNarrowed", rz?.columnNarrowed === true);
+      check("verify.resizeDiscardsStaleHeights.scrollHeightAdapted", rz?.scrollHeightAdapted === true);
+      check("verify.resizeDiscardsStaleHeights.keptScrolledUp", rz?.keptScrolledUp === true);
+      if (verifyResults.personalDraftSafety) {
+        const pd = verifyResults.personalDraftSafety;
+        check("verify.personalDraftSafety.personalRemountedOnSwitch", pd.personalRemountedOnSwitch === true);
+        check("verify.personalDraftSafety.dragDraftSafe", pd.dragDraftSafe?.ok === true);
+        check("verify.personalDraftSafety.pendingSendNewChatSafe", pd.pendingSendNewChatSafe?.ok === true);
+      }
+      if (verifyResults.warmPersonalSlashAndCatalog) {
+        const sc = verifyResults.warmPersonalSlashAndCatalog;
+        check("verify.warmPersonalSlashAndCatalog.slashMenuImmediate", sc.slashMenuImmediate === true);
+        check("verify.warmPersonalSlashAndCatalog.pickerOpened", sc.pickerOpened === true);
+      }
+    }
+
+    const summaries = [
+      summarize("work-cold", workColdSamples),
+      summarize("work-warm-immediate", workWarmImmediateSamples),
+      ...(workWarmPostTtlSamples.length ? [summarize("work-warm-post-ttl", workWarmPostTtlSamples)] : []),
+      summarize("work-warm-large-resident", workWarmLargeResidentSamples),
+      summarize("chats-cold", chatsColdSamples),
+      summarize("chats-warm", chatsWarmSamples),
+      ...(chatsWarmSameMachineSamples.length ? [summarize("chats-warm-same-machine", chatsWarmSameMachineSamples)] : []),
+    ];
+
     const report = {
-      config: { rttMs: RTT_MS, bwMBps: BW_MBPS, warmSamples: WARM_SAMPLES, postTtlWaitMs: POST_TTL_WAIT_MS, personalRowsFound: availablePersonalRows.length },
-      summaries: [
-        summarize("work-cold", workColdSamples),
-        summarize("work-warm-immediate", workWarmImmediateSamples),
-        ...(workWarmPostTtlSamples.length ? [summarize("work-warm-post-ttl", workWarmPostTtlSamples)] : []),
-        summarize("work-warm-large-resident", workWarmLargeResidentSamples),
-        summarize("chats-cold", chatsColdSamples),
-        summarize("chats-warm", chatsWarmSamples),
-        ...(chatsWarmSameMachineSamples.length ? [summarize("chats-warm-same-machine", chatsWarmSameMachineSamples)] : []),
-      ],
+      config: {
+        rttMs: RTT_MS,
+        bwMBps: BW_MBPS,
+        warmSamplesRequested: WARM_SAMPLES,
+        postTtlWaitMs: POST_TTL_WAIT_MS,
+        quietWindowMs: QUIET_WINDOW_MS,
+        quietMaxWaitMs: QUIET_MAX_WAIT_MS,
+        liveEventsShaped: true,
+        catalogModelCount: host1.catalogModelCount,
+        slashCommandCount: host1.slashCommandCount,
+        personalRowsFound: availablePersonalRows.length,
+        sampleCounts: Object.fromEntries(summaries.map((s) => [s.scenario, s.samples])),
+      },
+      summaries,
       rapidWork,
       evictedChangedWork,
       rapidChats,
       ...(RUN_VERIFY ? { verify: verifyResults } : {}),
+      allChecksPassed: failedChecks.length === 0,
+      failedChecks,
     };
 
     if (JSON_OUT) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(`\n=== DAEX Web Chat-Switch Benchmark (rtt=${RTT_MS}ms, bw=${BW_MBPS}MB/s, postTtl=${POST_TTL_WAIT_MS}ms) ===`);
+      console.log(`\n=== DAEX Web Chat-Switch Benchmark (rtt=${RTT_MS}ms, bw=${BW_MBPS}MB/s, quiet=${QUIET_WINDOW_MS}ms, models=${host1.catalogModelCount}, slash=${host1.slashCommandCount}, postTtl=${POST_TTL_WAIT_MS}ms) ===`);
       for (const s of report.summaries) {
+        const tailLabel = s.p95IsMax ? "p95(=max)" : "p95";
         console.log(`\n[${s.scenario}] (n=${s.samples})`);
-        console.log(`  click->msg   : p50=${s.clickToMessageMs.p50}ms  p95=${s.clickToMessageMs.p95}ms  max=${s.clickToMessageMs.max}ms`);
-        console.log(`  click->ready : p50=${s.clickToInteractiveMs.p50}ms  p95=${s.clickToInteractiveMs.p95}ms  max=${s.clickToInteractiveMs.max}ms`);
-        console.log(`  click->typed : p50=${s.clickToTypedMs.p50}ms  p95=${s.clickToTypedMs.p95}ms  max=${s.clickToTypedMs.max}ms`);
-        console.log(`  script       : p50=${s.scriptMs.p50}ms  p95=${s.scriptMs.p95}ms  avg=${s.scriptMs.avg}ms  layout+style p50=${s.layoutStyleMs.p50}ms`);
+        console.log(`  click->msg   : p50=${s.clickToMessageMs.p50}ms  ${tailLabel}=${s.clickToMessageMs.p95}ms  max=${s.clickToMessageMs.max}ms`);
+        console.log(`  click->ready : p50=${s.clickToInteractiveMs.p50}ms  ${tailLabel}=${s.clickToInteractiveMs.p95}ms  max=${s.clickToInteractiveMs.max}ms`);
+        console.log(`  click->typed : p50=${s.clickToTypedMs.p50}ms  ${tailLabel}=${s.clickToTypedMs.p95}ms  max=${s.clickToTypedMs.max}ms`);
+        console.log(`  script       : p50=${s.scriptMs.p50}ms  ${tailLabel}=${s.scriptMs.p95}ms  avg=${s.scriptMs.avg}ms  layout+style p50=${s.layoutStyleMs.p50}ms`);
         console.log(`  longTasks    : total=${s.longTasksTotal}  worst p50=${s.worstLongTaskMs.p50}ms  max=${s.worstLongTaskMs.max}ms  heap=${s.heapEndMB}MB`);
-        console.log(`  network      : cmds=${s.commandsTotal}  subs=${s.subscribesTotal}  bytesOut=${s.bytesOutKBTotal}KB`);
+        console.log(`  network      : cmds=${s.commandsTotal}  subs=${s.subscribesTotal}  bytesOut=${s.bytesOutKBTotal}KB  inFlightAtCap=${s.inFlightAtCapTotal}`);
         console.log(`  byAction     : ${JSON.stringify(s.byAction)}`);
       }
       console.log(`\n[rapid-work]      ${JSON.stringify(rapidWork)}`);
       console.log(`[evicted-work]    ${JSON.stringify(evictedChangedWork)}`);
       console.log(`[rapid-chats]     ${JSON.stringify(rapidChats)}`);
       if (RUN_VERIFY) console.log(`\n[verify]          ${JSON.stringify(verifyResults, null, 2)}`);
+      console.log(`\n[checks]          allChecksPassed=${report.allChecksPassed} failed=${JSON.stringify(failedChecks)}`);
+    }
+    if (failedChecks.length > 0) {
+      console.error(`\nERROR: ${failedChecks.length} benchmark check(s) failed: ${failedChecks.join(", ")}`);
+      process.exitCode = 1;
     }
   } finally {
     cdp?.close();
