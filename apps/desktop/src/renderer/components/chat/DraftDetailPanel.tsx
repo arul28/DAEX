@@ -10,6 +10,7 @@ export type DraftDetailPanelProps = {
   text: string;
   onTextChange: (value: string) => void;
   conflict: boolean;
+  savedEntry: DraftEntry | null;
   onRefresh?: (() => void) | undefined;
   onDiscard: () => void;
   busy: boolean;
@@ -37,6 +38,7 @@ export function DraftDetailPanel({
   text,
   onTextChange,
   conflict,
+  savedEntry,
   onRefresh,
   onDiscard,
   busy,
@@ -75,7 +77,7 @@ export function DraftDetailPanel({
 
               <div className="min-h-0 flex-1 overflow-y-auto p-3">
                 <div className="font-sans text-[9.5px] font-semibold uppercase tracking-wide text-muted-fg/40">
-                  {needsAttention(entry) ? "Needs you" : isScheduledEntry(entry) ? "Scheduled" : "Draft"}
+                  {conflict || onRefresh ? "Your edit" : needsAttention(entry) ? "Needs you" : scheduled ? "Scheduled" : "Draft"}
                 </div>
                 <textarea
                   value={text}
@@ -87,7 +89,11 @@ export function DraftDetailPanel({
                   <p className="mt-2 text-xs text-amber-200">
                     {onRefresh
                       ? "Refresh to check the saved version. Your edit is still here."
-                      : "The original draft changed or was removed. Save your edit as a new, unscheduled draft."}
+                      : savedEntry && isScheduledEntry(savedEntry) && (savedEntry.status ?? "scheduled") === "scheduled"
+                        ? "The saved version is still scheduled to send without your edits. Saving a new draft leaves that schedule in place."
+                        : savedEntry?.status === "sending"
+                          ? "The saved version is being sent without your edits. You can keep your edit as a new, unscheduled draft."
+                          : "The original draft changed or was removed. Save your edit as a new, unscheduled draft."}
                   </p>
                 ) : null}
                 {draftAttachmentCount(entry) > 0 ? (
@@ -106,25 +112,25 @@ export function DraftDetailPanel({
                     <span className="rounded bg-fg/[0.06] px-1 py-px">{entry.permissionMode}</span>
                   ) : null}
                 </div>
-                {isScheduledEntry(entry) ? (
+                {!onRefresh && savedEntry && isScheduledEntry(savedEntry) ? (
                   <div className="mt-2 flex items-center gap-1.5 font-sans text-[10.5px] text-fg/65">
                     <CalendarBlank size={12} className="text-muted-fg/45" aria-hidden />
-                    {draftMetaLine(entry)}
-                    {entry.deliveryPolicy ? (
+                    {draftMetaLine(savedEntry)}
+                    {savedEntry.deliveryPolicy ? (
                       <span className="text-muted-fg/42">
-                        · {entry.deliveryPolicy === "wait" ? "wait for me" : entry.deliveryPolicy}
+                        · {savedEntry.deliveryPolicy === "wait" ? "wait for me" : savedEntry.deliveryPolicy}
                       </span>
                     ) : null}
                   </div>
                 ) : null}
-                {needsAttention(entry) ? (
+                {!onRefresh && savedEntry && needsAttention(savedEntry) ? (
                   <Banner
                     layout="inline"
                     style={{ marginTop: 8 }}
                     model={{
                       id: `draft-needs-you-${entry.id}`,
                       tone: "warning",
-                      title: entry.lastError?.trim() || "This send could not go out.",
+                      title: savedEntry.lastError?.trim() || "This send could not go out.",
                     }}
                   />
                 ) : null}

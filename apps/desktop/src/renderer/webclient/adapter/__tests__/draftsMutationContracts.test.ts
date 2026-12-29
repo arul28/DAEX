@@ -94,8 +94,8 @@ describe("webclient agentChat drafts mutation contracts", () => {
     expect(calls).toBe(2);
   });
 
-  it("invalidates cached drafts.list on claim and never replays a cached claim while offline", async () => {
-    const { drafts, sendCommand } = createFixture(["chat.listDrafts", "chat.claimDraft"]);
+  it("requires a host reply for drafts.list and never replays a cached claim while offline", async () => {
+    const { drafts, sendCommand, setDescriptors } = createFixture(["chat.listDrafts", "chat.claimDraft"]);
     sendCommand.mockImplementation(async (action) => {
       if (action === "chat.listDrafts") return [SAMPLE_DRAFT];
       if (action === "chat.claimDraft") return SAMPLE_DRAFT;
@@ -110,6 +110,12 @@ describe("webclient agentChat drafts mutation contracts", () => {
 
     await expect(drafts.list(TEST_PIN)).rejects.toThrow("Connection lost.");
     await expect(drafts.claim({ id: SAMPLE_DRAFT.id }, TEST_PIN)).rejects.toThrow("Connection lost.");
+    setDescriptors([]);
+    await expect(drafts.list(TEST_PIN)).rejects.toThrow(/chat\.listDrafts/);
+    setDescriptors(["chat.listDrafts"]);
+    sendCommand.mockResolvedValueOnce(null).mockResolvedValueOnce([]);
+    await expect(drafts.list(TEST_PIN)).rejects.toThrow(/Invalid draft list/);
+    await expect(drafts.list(TEST_PIN)).resolves.toEqual([]);
   });
 
   it("rejects drafts.claim and drafts.update on hosts that do not advertise them", async () => {

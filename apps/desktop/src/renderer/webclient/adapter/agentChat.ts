@@ -539,8 +539,12 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     drafts: {
       list: async (pin?: RuntimePinArg) => {
         guardPin("drafts.list", pin);
-        const result = await call<unknown>("chat.listDrafts", {}, []);
-        return Array.isArray(result) ? result as DraftEntry[] : [];
+        // Only a host response can confirm a draft is missing.
+        const result = await commands.call<unknown>("chat.listDrafts", {}, {
+          fallback: [], authoritative: true, retainLastRead: false,
+        });
+        if (!Array.isArray(result)) throw new Error("Invalid draft list.");
+        return result as DraftEntry[];
       },
       create: async (args: DraftCreateArgs, pin?: RuntimePinArg) => {
         guardPin("drafts.create", pin);

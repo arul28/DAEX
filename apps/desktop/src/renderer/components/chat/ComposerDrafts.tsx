@@ -30,7 +30,7 @@ import {
 import { cn } from "../ui/cn";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { useStateSkippingSameValue } from "../../lib/stableIdentity";
-import { isReadStillOwned, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
@@ -85,7 +85,8 @@ type DraftEdit = { base: DraftEntry; text: string; needsRefresh?: boolean };
 function sameDraftVersion(a: DraftEntry, b: DraftEntry): boolean {
   const left = draftVersionGuard(a);
   const right = draftVersionGuard(b);
-  return left.expectedUpdatedAt === right.expectedUpdatedAt && left.expectedStatus === right.expectedStatus;
+  return left.expectedUpdatedAt === right.expectedUpdatedAt && left.expectedStatus === right.expectedStatus
+    && a.text === b.text;
 }
 
 function normalizedProjectRoot(rootPath: string): string {
@@ -255,6 +256,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const edit = selectedEntry && edits.get(selectedEntry.id);
   const savedEntry = selectedEntry && draftSnapshot.entries.find((row) => row.id === selectedEntry.id);
   const openEntry = edit?.base ?? savedEntry ?? null;
+  useEffect(() => {
+    if (selectedEntry && !openEntry) setOpenEntry(null);
+  }, [openEntry, selectedEntry]);
   const editText = edit?.text ?? openEntry?.text ?? "";
   const latestEditTextRef = useRef(editText);
   latestEditTextRef.current = editText;
@@ -271,7 +275,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     [attachments],
   );
   const currentBindingKey = composerMachineBinding?.key ?? null;
-  const accountEpoch = useAccountOwnedDropEpoch();
+  const accountEpoch = useAccountOwnedReadEpoch(currentBindingKey);
   const ownerRef = useRef({ accountEpoch, currentBindingKey });
   const entriesOwnerBinding = draftSnapshot.ownerBinding;
   const entriesOwnerBindingKey = entriesOwnerBinding?.key ?? null;
@@ -286,7 +290,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const changeEdit = useCallback((base: DraftEntry, text: string | null) => {
     setEdits((current) => {
       const next = new Map(current);
-      if (text === null || (!busy && text === savedEntry?.text)) next.delete(base.id);
+      if (text === null || (!busy && !next.get(base.id)?.needsRefresh && text === savedEntry?.text)) next.delete(base.id);
       else next.set(base.id, { ...next.get(base.id), base, text });
       return next;
     });
@@ -336,8 +340,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         if (!current.size) return current;
         const remaining = new Map(current);
         for (const [id, held] of current) {
-          if (next.some((row) => row.id === id && row.text === held.text)) remaining.delete(id);
-          else if (held.needsRefresh) remaining.set(id, { ...held, needsRefresh: false });
+          if (held.needsRefresh) remaining.set(id, { ...held, needsRefresh: false });
         }
         return remaining;
       });
@@ -357,6 +360,24 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setError(draftErrorMessage(refreshError, "Could not load drafts."));
     }
   }, [setError]);
+
+  // A refresh during a save can still show the old text. Wait for the
+  // mutation to rebase or transfer newer typing before retiring edits.
+  useEffect(() => {
+    if (busy || operationInFlightRef.current || !edits.size) return;
+    const matched = savedEntries.filter((row) => {
+      const held = edits.get(row.id);
+      return held && !held.needsRefresh && row.text === held.text;
+    });
+    if (!matched.length) return;
+    setEdits((current) => {
+      const next = new Map(current);
+      for (const { id } of matched) {
+        if (next.get(id) === edits.get(id)) next.delete(id);
+      }
+      return next;
+    });
+  }, [busy, edits, savedEntries]);
 
   useLayoutEffect(() => {
     if (ownerRef.current.accountEpoch === accountEpoch && ownerRef.current.currentBindingKey === currentBindingKey) return;
@@ -751,13 +772,25 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       if (draftAttachmentsUnavailable(entry) || draftAttachmentCount(entry) !== attachments.length) {
         throw new Error("Connect to the computer with the images to save a copy.");
       }
-      const created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
-        text: editedText ?? entry.text,
-        ...(attachments.length ? { attachments } : {}),
-        provider: entry.provider,
-        modelId: entry.modelId,
-        originSessionId: entry.originSessionId ?? null,
-      }, chatPin));
+      let created: DraftEntry;
+      try {
+        created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
+          text: editedText ?? entry.text,
+          ...(attachments.length ? { attachments } : {}),
+          provider: entry.provider,
+          modelId: entry.modelId,
+          originSessionId: entry.originSessionId ?? null,
+        }, chatPin));
+      } catch (failure) {
+        // The host may have committed the copy before the reply was lost.
+        if (!stillHere()) return;
+        await refresh(operationBinding);
+        if (stillHere()) {
+          const reason = draftErrorMessage(failure, "Could not confirm the copy.");
+          setError(`${reason} Check Drafts for a copy before trying again.`);
+        }
+        return;
+      }
       if (!stillHere()) return;
       const confirmed = draftAttachments(created);
       if (draftAttachmentsUnavailable(created) || confirmed.length !== attachments.length
@@ -766,22 +799,26 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         if (stillHere()) setError("The copy may be missing images. Check Drafts before trying again.");
         return;
       }
+      // Move the edit before showing the new row. A focus refresh could
+      // already have exposed it while create was waiting for its reply.
+      if (editedText !== undefined) {
+        setEdits((current) => {
+          const held = current.get(entry.id);
+          if (!held || (held.text !== editedText && current.has(created.id))) return current;
+          const next = new Map(current);
+          next.delete(entry.id);
+          if (held.text !== editedText) next.set(created.id, { base: created, text: held.text });
+          return next;
+        });
+      }
       setDraftSnapshot((current) => ({
         ...current,
         entries: [created, ...current.entries.filter((row) => row.id !== created.id)],
       }));
-      await refresh(operationBinding);
-      if (!stillHere()) return;
-      if (editedText !== undefined) {
-        setEdits((current) => {
-          const next = new Map(current);
-          const held = next.get(entry.id);
-          next.delete(entry.id);
-          if (held && held.text !== editedText) next.set(created.id, { base: created, text: held.text });
-          return next;
-        });
+      if (editedText !== undefined || latestEditTextRef.current === entry.text) {
+        setOpenEntry((current) => current?.id === entry.id ? created : current);
       }
-      setOpenEntry((current) => current?.id === entry.id ? created : current);
+      await refresh(operationBinding);
     });
   }, [entriesOwnerBinding, refresh, runDraftOperation, setError]);
 
@@ -917,8 +954,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               text={editText}
               onTextChange={(text) => changeEdit(openEntry, text)}
               conflict={conflict}
+              savedEntry={savedEntry ?? null}
               onRefresh={edit?.needsRefresh ? () => void refresh() : undefined}
-              onDiscard={() => { changeEdit(openEntry, null); setError(null); }}
+              onDiscard={() => {
+                changeEdit(openEntry, null);
+                setError(null);
+                if (edit?.needsRefresh) {
+                  setOpenEntry(null);
+                  void refresh();
+                }
+              }}
               busy={busy}
               composerMachineBinding={entriesOwnerBinding}
               onBack={() => setOpenEntry(null)}
