@@ -458,7 +458,10 @@ struct WorkProofCitationView: View {
     return cache
   }()
 
+  private static var savedImageWipes = 0
+
   static func clearSavedImageCache() {
+    savedImageWipes += 1
     savedImageCache.removeAllObjects()
   }
 
@@ -471,7 +474,9 @@ struct WorkProofCitationView: View {
     let ownerPrefix = workProofMediaOwnerNamespace(ownerKey).map { "\($0):" } ?? ""
     let key = "\(ownerPrefix)\(artifactId):\(proof.data.count)" as NSString
     if let cached = savedImageCache.object(forKey: key) { return cached }
-    guard let image = await workDecodedProofImageOffMain(proof.data) else { return nil }
+    let wipesAtStart = savedImageWipes
+    // The account can leave during the decode: its picture is not kept or shown.
+    guard let image = await workDecodedProofImageOffMain(proof.data), savedImageWipes == wipesAtStart else { return nil }
     let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale) * 4)
     savedImageCache.setObject(image, forKey: key, cost: cost)
     return image
@@ -597,7 +602,12 @@ struct WorkProofCitationView: View {
         .background(Color.black.opacity(0.85))
       }
     case .text:
-      textProofLine("This proof is text. Open the proof sheet to read it.")
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        textProofLine("This proof is text.")
+        Button("Read") { viewerOpen = true }
+          .font(.footnote.weight(.semibold))
+          .buttonStyle(.borderless)
+      }
     case .error(let message):
       if drawsPicture(artifact) {
         box(artifact) {

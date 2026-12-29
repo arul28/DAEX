@@ -3,15 +3,16 @@ import type { AdeAccountStatus, ComputerUseArtifactView, OpenProjectBinding } fr
 import { publishAccountStatus } from "../lib/account";
 import { accountScope } from "./accountScopedStorage";
 import type { CrossMachineMachineLanes } from "./appStore";
-import { findProofOwner, forgetProofOwner, helperMachineIds, proofOwnerNow, type ProofPeer } from "./proofOwners";
+import { findProofOwner, forgetProofOwner, helperMachineIds, proofOwnerNow, recheckProofOwner, type ProofPeer } from "./proofOwners";
 
 type Rows = ComputerUseArtifactView[];
 
 const listArtifacts = vi.fn<[{ artifactId: string }, OpenProjectBinding], Promise<Rows>>();
 const proof = (id: string) => ({ id, uri: `.ade/artifacts/${id}.png` }) as ComputerUseArtifactView;
-const peer = (targetId: string, tier = 1): ProofPeer => ({
+const peer = (targetId: string, tier = 1, link = "1"): ProofPeer => ({
   machineName: targetId,
   tier,
+  link,
   pin: {
     kind: "remote", key: `remote:${targetId}:project`, targetId, runtimeName: targetId,
     projectId: "project", rootPath: `/${targetId}`, displayName: "ADE",
@@ -70,6 +71,21 @@ describe("findProofOwner", () => {
     expect(await findProofOwner("gone", peers)).toEqual({ status: "absent" });
     expect(asked()).toEqual(["windows"]);
     expect(proofOwnerNow("gone")).toBeNull();
+    // A new connection is a new question: the proof can be there by now.
+    machines({ macbook: ["gone"] });
+    expect((await findProofOwner("gone", [peer("macbook", 1, "2")])).status).toBe("found");
+  });
+
+  it("forgets the owner when the proof was deleted there, not when that computer gives no answer", async () => {
+    machines({ windows: ["p1"] });
+    await findProofOwner("p1", [peer("windows")]);
+    const owner = proofOwnerNow("p1")!;
+    machines({}, ["windows"]);
+    await recheckProofOwner(owner);
+    expect(proofOwnerNow("p1")).toBe(owner);
+    machines({});
+    await recheckProofOwner(owner);
+    expect(proofOwnerNow("p1")).toBeNull();
   });
 
   it("keeps an answer that comes after the timeout", async () => {

@@ -1060,6 +1060,9 @@ final class ADEImageCache {
     for file in files { try? fileManager.removeItem(at: file) }
   }
 
+  /// Moves on each `removeAll`: a read that began before it must not store after it.
+  var wipes: Int { wipeCount.withLock { $0 } }
+
   func store(_ data: Data, for key: String) {
     let nsKey = key as NSString
     memoryCache.setObject(data as NSData, forKey: nsKey, cost: data.count)

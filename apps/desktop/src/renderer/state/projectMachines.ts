@@ -135,7 +135,8 @@ function noteLinkReadiness(snapshot: RemoteRuntimeConnectionSnapshot): void {
   }
 }
 
-function linkEpoch(targetId: string | null): number {
+/** How many times the target's link has become ready: another number is another connection. */
+export function linkEpoch(targetId: string | null): number {
   return targetId ? linkReadiness.get(targetId)?.epoch ?? 0 : 0;
 }
 

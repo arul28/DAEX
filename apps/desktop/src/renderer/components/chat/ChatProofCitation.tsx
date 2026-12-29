@@ -30,7 +30,10 @@ import { BRAND } from "../../../shared/brand";
 import { SavedProofPicture, useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
 import { useProofFileSource } from "./proofFileSource";
 import { runFileCopy } from "../files/v2/fileTransfer";
-import { forgetProofOwner, type ProofOwner } from "../../state/proofOwners";
+import { sameBindingKey } from "../../lib/pathUtils";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { forgetProofOwner, recheckProofOwner, type ProofOwner } from "../../state/proofOwners";
+import { ProofFilePlace } from "./ProofFilePlace";
 import { useRemoteTargetRemoved, useRemoteTargetState } from "../../state/projectMachines";
 import { proofElsewhereSentence, useKnownProofOwner, useProofOwnerSearch, type ProofElsewhere } from "./useProofOwner";
 import {
@@ -46,8 +49,8 @@ import {
 type ProofCitationContextValue = {
   artifactsById: ReadonlyMap<string, ComputerUseArtifactView>;
   allowLocalArtifactProtocol: boolean;
-  /** The proof is on another computer than the chat: a path there is no path for the chat's agent. */
-  onOtherComputer?: boolean;
+  /** The copy that holds the proof, when it is not the chat's own. */
+  owner?: ProofOwner;
 };
 
 const EMPTY_CONTEXT: ProofCitationContextValue = {
@@ -95,6 +98,7 @@ type FetchedArtifactRequest = {
 };
 
 const fetchedArtifacts = new Map<string, FetchedArtifactRequest>();
+registerAccountOwnedCache("cited proof records", () => fetchedArtifacts.clear());
 
 type CitedArtifactState =
   | { status: "loading" }
@@ -115,7 +119,9 @@ function useCitedProofArtifact(artifactId: string, enabled = true): CitedArtifac
   const machineKey = ownProof === undefined
     ? `${JSON.stringify(scope.pin ?? null)}:${scope.rootPath ?? ""}`
     : `${paneScope?.modelCatalogScopeKey}:${ownProof ? "live" : "off"}`;
-  const key = `${machineKey}|${artifactId}`;
+  // Another account reads under another key, so an answer for the last one is never shown.
+  const accountEpoch = useAccountOwnedDropEpoch();
+  const key = `${accountEpoch}|${machineKey}|${artifactId}`;
   // A failed lookup is not kept, so the pinned machine coming back asks again
   // instead of leaving the card on "couldn't load" until a remount.
   const online = scope.online;
@@ -127,6 +133,11 @@ function useCitedProofArtifact(artifactId: string, enabled = true): CitedArtifac
 
   useEffect(() => {
     if (known || !enabled) return;
+    // A read of a computer that is not connected would dial it. Only the person's Retry does that.
+    if (!online && attempt === 0 && ownProof === undefined) {
+      setFetched({ key, lookup: { ok: false } });
+      return;
+    }
     let cancelled = false;
     const cached = fetchedArtifacts.get(key);
     // A lookup begun while the machine was offline may still be pending when it
@@ -220,7 +231,7 @@ function CitedProofMedia({
   /** Shown in place of the failure notice when this machine cannot load the file. */
   fallback?: React.ReactNode;
 }) {
-  const { allowLocalArtifactProtocol, onOtherComputer } = useContext(ProofCitationContext);
+  const { allowLocalArtifactProtocol, owner } = useContext(ProofCitationContext);
   const scope = useChatRuntimeScope();
   const { containerRef, preview, fullPreview, loading, failed, explanation, onMediaError, retry, retryLabel, held, showHeld } = useArtifactPreview<HTMLSpanElement>(
     artifact,
@@ -241,6 +252,11 @@ function CitedProofMedia({
   const copySource = useProofFileSource(artifact);
   // The computer rests or is gone: the copy it saved before it rested, read from the account.
   const saved = useSavedChatProof(artifact.id, failed && fallback == null);
+  // The file may be gone because the proof was deleted there: then the search starts again.
+  const recheck = failed && scope.online ? owner : undefined;
+  useEffect(() => {
+    if (recheck) void recheckProofOwner(recheck);
+  }, [recheck]);
 
   if (failed && fallback != null) return <>{fallback}</>;
   // Marked while it loads too, so a comment keeps its place; only a proof
@@ -250,7 +266,7 @@ function CitedProofMedia({
       kind: image ? "image" : "video",
       source: `ade-proof://${artifact.id}`,
       label: text,
-      attachPath: preview && !failed ? proofAttachPath(artifact, onOtherComputer ? null : scope.rootPath, image) : null,
+      attachPath: preview && !failed ? proofAttachPath(artifact, owner ? null : scope.rootPath, image) : null,
     })
     : null;
   // By the caption: the media's top corner holds the thread's own actions.
@@ -321,7 +337,12 @@ function CitedProofMedia({
           className={cn("m-0 block h-auto max-w-full rounded-xl border border-fg/[0.07] bg-black", mediaHeight)}
         />
       ) : !image && !video ? (
-        <CitationPlaceholder>{`${text} (${artifact.kind.replace(/_/g, " ")}) cannot show inline. It is in the proof drawer.`}</CitationPlaceholder>
+        <CitationPlaceholder>
+          <span className="min-w-0">
+            {`${text} (${artifact.kind.replace(/_/g, " ")}) cannot show inline. It is ${owner ? `on ${owner.machineName}` : "in the proof drawer"}.`}
+            {owner ? <>{" "}<ProofFilePlace artifact={artifact} rootPath={owner.pin.rootPath} /></> : null}
+          </span>
+        </CitationPlaceholder>
       ) : null}
       {preview && video ? (
         <DemoChapters metadata={artifact.metadata} videoRef={videoRef}>{captionLine}</DemoChapters>
@@ -366,6 +387,8 @@ function ProofOnOtherComputer({ owner, caption, compact, renderNonMedia }: {
   renderNonMedia?: RenderNonMedia;
 }) {
   const { artifact, pin } = owner;
+  // The chat can run in the copy that holds the proof: a path there is then a path for its agent.
+  const ownCopy = sameBindingKey(useChatRuntimeScope().binding?.key, pin.key);
   const targetId = pin.kind === "remote" ? pin.targetId : null;
   // From the same connection list as the search that found it.
   const online = useRemoteTargetState(targetId) !== "offline";
@@ -376,8 +399,8 @@ function ProofOnOtherComputer({ owner, caption, compact, renderNonMedia }: {
   const context = useMemo<ProofCitationContextValue>(() => ({
     artifactsById: new Map([[artifact.id, artifact]]),
     allowLocalArtifactProtocol: pin.kind === "local",
-    onOtherComputer: true,
-  }), [artifact, pin.kind]);
+    owner: ownCopy ? undefined : owner,
+  }), [artifact, owner, ownCopy, pin.kind]);
   if (renderNonMedia && !isImageArtifact(artifact) && !isVideoArtifact(artifact)) return <>{renderNonMedia(artifact, pin)}</>;
   // The chat that made it: a cloud computer's saved copy is under that chat.
   const madeBy = artifact.links?.find((link) => link.ownerKind === "chat_session")?.ownerId ?? null;
@@ -464,7 +487,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
       label,
       attachPath: null,
     });
-    return (
+    const picture = (
       <span data-proof-citation={artifactId} className="block min-w-0" {...mediaAttributes}>
         <SavedProofPicture
           artifactId={artifactId}
@@ -481,6 +504,10 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
         ) : null}
       </span>
     );
+    // A helper's still: its computer plays the video when it is connected, so look for it behind the still.
+    return fromHelper && shown.source === "video" && searchable
+      ? <ProofOwnerSearching artifactId={artifactId}>{() => picture}</ProofOwnerSearching>
+      : picture;
   }
   if (saved.status === "loading" || state.status === "loading" || helper.status === "loading") {
     return <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />;
@@ -503,7 +530,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
         </CitationPlaceholder>
       );
     };
-    if (!searchable) return missing({ status: "absent", helperNames: [], awayNames: [] });
+    if (!searchable) return missing({ status: "absent", helperNames: [], awayNames: [], allKnown: true });
     return <ProofOwnerSearching artifactId={artifactId}>{missing}</ProofOwnerSearching>;
   }
   if (state.status === "unreadable") {
@@ -519,7 +546,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     const unreadable = (elsewhere: ProofElsewhere | null) => {
       // Only what helps: a computer that probably has it, or one to ask again.
       const hint = !elsewhere || elsewhere.status === "searching" ? null
-        : proofElsewhereSentence(elsewhere.status === "absent" ? { ...elsewhere, awayNames: [] } : elsewhere);
+        : proofElsewhereSentence(elsewhere.status === "absent" ? { ...elsewhere, awayNames: [], allKnown: true } : elsewhere);
       const askAgain = elsewhere?.status === "unanswered" ? elsewhere.retry : null;
       const button = action ?? (askAgain ? { label: "Retry", run: () => undefined } : null);
       return (

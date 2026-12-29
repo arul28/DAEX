@@ -358,7 +358,7 @@ describe("createFederatedWebAdapter", () => {
     vi.stubGlobal("ade", federated.ade);
     try {
       const pin = binding("machine-b");
-      const search = await findProofOwner(proof.id, [{ pin, machineName: "Windows PC", tier: 1 }]);
+      const search = await findProofOwner(proof.id, [{ pin, machineName: "Windows PC", tier: 1, link: "1" }]);
       expect(search).toMatchObject({ status: "found", owner: { pin, artifact: proof } });
       const owner = proofOwnerNow(proof.id)!;
 

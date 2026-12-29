@@ -5715,11 +5715,22 @@ struct WorkSessionDestinationContent: View {
   /// project on this one from that project.
   @MainActor
   func loadThisChatArtifact(_ artifact: ComputerUseArtifactSummary, _ intent: WorkArtifactLoadIntent) async {
-    if let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id),
-       !artifacts.contains(where: { $0.id == artifact.id }) {
+    let ownsIt = artifacts.contains { $0.id == artifact.id }
+    if !ownsIt, let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id) {
       await SyncFleetTaskRoute.$chat.withValue(owner.place) {
         await loadArtifactContent(artifact, intent)
       }
+      if case .error = artifactContent[artifact.id],
+         await syncService.proofWasDeleted(owner, sessionId: sessionId),
+         syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id) == owner {
+        searchAgainForProof(artifact.id)
+      }
+    } else if !ownsIt, !readsProofFromScoutHome, citedProofArtifacts[artifact.id] != nil,
+              syncService.chatProofRoute(for: sessionId) != nil,
+              syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: artifact.id) == nil {
+      // Its computer was removed from this phone. The chat's own computer never
+      // had this file, so it is not asked for it.
+      searchAgainForProof(artifact.id)
     } else if readsProofFromScoutHome {
       await SyncFleetTaskRoute.$botChat.withValue(sessionId) {
         await loadArtifactContent(artifact, intent)
@@ -5735,6 +5746,16 @@ struct WorkSessionDestinationContent: View {
     } else {
       await loadArtifactContent(artifact, intent)
     }
+  }
+
+  /// The computer that held a cited proof has it no more: its card starts over.
+  @MainActor
+  private func searchAgainForProof(_ artifactId: String) {
+    WorkProofOwners.shared.forget(artifactId)
+    citedProofArtifacts.removeValue(forKey: artifactId)
+    workRemoveLoadedArtifactTempFile(artifactContent[artifactId])
+    removeArtifactContent(for: artifactId)
+    proofRetryGeneration &+= 1
   }
 
   /// A scout's chat: its proof is on the scout's home.

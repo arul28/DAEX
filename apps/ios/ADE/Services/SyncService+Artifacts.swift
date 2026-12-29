@@ -470,6 +470,8 @@ struct WorkProofPeer: Equatable {
   let place: SyncRemoteMachineChat
   let machineName: String
   let tier: Int
+  /// Names the connection: on a new one the copy is asked again.
+  var link = ""
 }
 
 /// The other copy that holds a cited proof.
@@ -499,11 +501,12 @@ final class WorkProofOwners {
 
   private struct Question: Hashable {
     let place: SyncRemoteMachineChat
+    let link: String
     let artifactId: String
   }
 
   private static let limit = 500
-  /// A copy that said "no such proof" is not asked again for this long.
+  /// A copy that said "no such proof" is not asked again for this long on the same connection.
   private static let absentKept: TimeInterval = 60
 
   private var owners: [String: WorkProofOwner] = [:]
@@ -532,11 +535,11 @@ final class WorkProofOwners {
     for request in waiting.values { request.finish(.failure(CancellationError())) }
   }
 
-  /// Asks `peers` a tier at a time. A copy that already holds another cited
-  /// proof is asked first: a helper's proofs are together.
+  /// Asks `peers` a tier at a time. Of the ordinary copies, one that already
+  /// holds another cited proof is asked first: proofs are together.
   func find(_ artifactId: String, peers: [WorkProofPeer], ask: @escaping Ask) async throws -> WorkProofOwnerSearch {
     let holders = Set(owners.values.map(\.place))
-    let tiers = Dictionary(grouping: peers) { holders.contains($0.place) ? 0 : $0.tier }
+    let tiers = Dictionary(grouping: peers) { $0.tier * 2 - ($0.tier == 1 && holders.contains($0.place) ? 1 : 0) }
     var unanswered: [String] = []
     for tier in tiers.keys.sorted() {
       try Task.checkCancellation()
@@ -570,14 +573,14 @@ final class WorkProofOwners {
   }
 
   private func answer(of peer: WorkProofPeer, artifactId: String, ask: @escaping Ask) async throws -> WorkProofOwner? {
-    let question = Question(place: peer.place, artifactId: artifactId)
+    let question = Question(place: peer.place, link: peer.link, artifactId: artifactId)
     if let saidNoAt = absentAt[question], Date().timeIntervalSince(saidNoAt) < Self.absentKept { return nil }
     if let running = pending[question] { return try await running.wait() }
     let request = WorkProofCoalescedRequest<WorkProofOwner?>()
     pending[question] = request
     let startEpoch = epoch
     Task { @MainActor in
-      let result: Result<WorkProofOwner?, Error>
+      var result: Result<WorkProofOwner?, Error>
       do {
         result = .success(try await ask(peer).map {
           WorkProofOwner(place: peer.place, machineName: peer.machineName, artifact: $0)
@@ -589,7 +592,9 @@ final class WorkProofOwners {
       guard self.epoch == startEpoch else { return }
       self.pending.removeValue(forKey: question)
       switch result {
-      case .success(let owner?): self.keep(owner)
+      case .success(let owner?):
+        // A faster copy has it too: its picture is on screen, so it stays the owner.
+        if let held = self.owners[artifactId], held.place != owner.place { result = .success(held) } else { self.keep(owner) }
       case .success(nil):
         if self.absentAt.count >= Self.limit {
           self.absentAt = self.absentAt.filter { Date().timeIntervalSince($0.value) < Self.absentKept }
@@ -948,6 +953,17 @@ extension SyncService {
     return (nil, workProofElsewhereMessage(search, awayHelpers: places.awayHelpers, away: ownFailed ? [] : places.away))
   }
 
+  /// Its file did not load: whether that copy now says that it has no such proof.
+  /// False when it gives no answer.
+  func proofWasDeleted(_ owner: WorkProofOwner, sessionId: String) async -> Bool {
+    let peer = WorkProofPeer(place: owner.place, machineName: owner.machineName, tier: 0)
+    do {
+      return try await readCitedProof(owner.artifact.id, at: peer, sessionId: sessionId) == nil
+    } catch {
+      return false
+    }
+  }
+
   /// The links that a proof search can use now. A new one is a reason to ask again.
   var proofPeerLinks: Set<String> {
     var links = Set((machineFleet?.machines ?? []).filter(\.hasLink).map { machine in
@@ -966,14 +982,17 @@ extension SyncService {
     for sessionId: String
   ) -> (peers: [WorkProofPeer], awayHelpers: [String], away: [String]) {
     guard let route = chatProofRoute(for: sessionId), !route.isBot else { return ([], [], []) }
-    typealias Host = (key: String, name: String, live: Bool, isCloud: Bool, projects: [RemoteRosterProject])
+    typealias Host = (key: String, name: String, live: Bool, link: String, isCloud: Bool, projects: [RemoteRosterProject])
     var hosts: [Host] = ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
       .filter { $0.machineKey != workspaceMachineKey }
-      .map { ($0.machineKey, $0.name, $0.hasLink, $0.isCloud, $0.projects) }
+      .map { machine in
+        let link = machineFleet?.connection(for: machine.machineKey)?.linkRevision ?? 0
+        return (machine.machineKey, machine.name, machine.hasLink, "\(link)", machine.isCloud, machine.projects)
+      }
     if let workspaceMachineKey {
       hosts.append((
         workspaceMachineKey, workspaceMachineDisplayName, canSendLiveRequests(),
-        isCloudFleetKey(workspaceMachineKey), rosterProjectsIncludingOlderChats
+        "\(connectionGeneration)", isCloudFleetKey(workspaceMachineKey), rosterProjectsIncludingOlderChats
       ))
     }
 
@@ -1019,7 +1038,8 @@ extension SyncService {
             machineName: host.name,
             // A cloud computer last: its cited pictures are read from the
             // account first, and a read is work for a computer that wants to rest.
-            tier: hasHelper ? 0 : host.isCloud ? 2 : 1
+            tier: host.isCloud ? 2 : hasHelper ? 0 : 1,
+            link: host.link
           ))
         } else if host.key != own {
           if hasHelper { awayHelpers.append(host.name) } else { away.append(host.name) }

@@ -3,7 +3,7 @@ import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { sameBindingKey } from "../../lib/pathUtils";
 import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
-import { linkReadyNow, useLinkEpochs, useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { linkEpoch, linkReadyNow, useLinkEpochs, useRemoteConnectionSnapshot } from "../../state/projectMachines";
 import {
   findProofOwner,
   helperMachineIds,
@@ -13,7 +13,7 @@ import {
   type ProofPeer,
 } from "../../state/proofOwners";
 import { copyMachineName, pinKeys, useRepositoryTabForBinding } from "../../state/repositoryScope";
-import { useRepositoryCopies } from "../../state/useRepositoryCopies";
+import { useAccountProjectList, useRepositoryCopies } from "../../state/useRepositoryCopies";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 const subscribeNothing = () => () => undefined;
@@ -30,8 +30,10 @@ export type ProofElsewhere =
   /**
    * No connected computer has it. `helperNames` are computers not connected
    * now that ran a helper of this chat, `awayNames` the rest of them.
+   * `allKnown` false: the account does not list this project, so a computer
+   * that is not connected can have a copy that nobody knows of here.
    */
-  | { status: "absent"; helperNames: string[]; awayNames: string[] }
+  | { status: "absent"; helperNames: string[]; awayNames: string[]; allKnown: boolean }
   | { status: "unanswered"; machineNames: string[]; retry: () => void };
 
 const nameList = (names: readonly string[], joiner: "and" | "or"): string =>
@@ -40,11 +42,11 @@ const nameList = (names: readonly string[], joiner: "and" | "or"): string =>
 /** What the citation says; null when every computer was asked, so the proof does not exist. */
 export function proofElsewhereSentence(elsewhere: Exclude<ProofElsewhere, { status: "searching" }>): string | null {
   if (elsewhere.status === "unanswered") return `Couldn't load this proof from ${nameList(elsewhere.machineNames, "or")}.`;
-  const { helperNames, awayNames } = elsewhere;
+  const { helperNames, awayNames, allKnown } = elsewhere;
   if (helperNames.length > 0) {
     return `This proof may be on ${nameList(helperNames, "or")}, which is not connected. It shows here once that computer is back.`;
   }
-  if (awayNames.length === 0) return null;
+  if (awayNames.length === 0) return allKnown ? null : "None of your connected computers has this proof.";
   const away = awayNames.length > 3 ? `${awayNames.length} computers` : nameList(awayNames, "and");
   return `None of your connected computers has this proof. ${away} ${awayNames.length > 1 ? "are" : "is"} not connected.`;
 }
@@ -58,33 +60,44 @@ export function proofElsewhereSentence(elsewhere: Exclude<ProofElsewhere, { stat
  */
 export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
   const scope = useChatRuntimeScope();
-  const copies = useRepositoryCopies(useRepositoryTabForBinding(scope.binding));
-  const { loaded } = useRemoteConnectionSnapshot(true);
+  const tab = useRepositoryTabForBinding(scope.binding);
+  const copies = useRepositoryCopies(tab);
+  const accountProjects = useAccountProjectList();
+  const allKnown = tab?.kind !== "account" || accountProjects.projects.some((project) => project.id === tab.id);
+  const { loaded, snapshot } = useRemoteConnectionSnapshot(true);
   const accountEpoch = useAccountOwnedDropEpoch();
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((count) => count + 1), []);
 
-  const { peers, away } = useMemo(() => {
-    const helpers = helperMachineIds(scope.sessionId, rootAppStoreApi.getState().crossMachineLanesByMachineId);
-    const nextPeers: ProofPeer[] = [];
+  const { peers, away, unlisted } = useMemo(() => {
+    const byMachineId = rootAppStoreApi.getState().crossMachineLanesByMachineId;
+    const helpers = helperMachineIds(scope.sessionId, byMachineId);
+    const nextPeers: Array<Omit<ProofPeer, "link">> = [];
+    const nextUnlisted: string[] = [];
     const nextAway: Array<{ name: string; helper: boolean }> = [];
     for (const copy of copies) {
       const pin = copy.address;
       if (pin && sameBindingKey(pin.key, scope.pin?.key)) continue;
       const helper = helpers.has(copy.machineId) || (copy.machineKey != null && helpers.has(copy.machineKey));
       const name = pin ? copyMachineName(pin, copy.machineName) : copy.machineName;
-      if (!copy.online) {
+      // A cloud computer that went to sleep can read as connected for a while.
+      const asleep = pin?.kind === "remote" && copy.isAdeCloud && byMachineId[pin.targetId]?.online === false;
+      if (!copy.online || asleep) {
         // The chat's own computer has its own card.
         const own = scope.pin?.kind === "remote" && scope.pin.targetId === copy.machineId;
         if (!own && !nextAway.some((entry) => entry.name === name)) nextAway.push({ name, helper });
       } else if (pin && !isAdeCloudBinding(pin)) {
         // A cloud computer last: its cited pictures are read from the account
         // first, and a read is work for a computer that wants to rest.
-        nextPeers.push({ pin, machineName: name, tier: helper ? 0 : copy.isAdeCloud ? 2 : 1 });
+        nextPeers.push({ pin, machineName: name, tier: copy.isAdeCloud ? 2 : helper ? 0 : 1 });
+      } else if (!pin && !nextUnlisted.includes(name)) {
+        // Connected, and its project list is not here yet: it was not asked.
+        const connection = snapshot?.connections.find((entry) => entry.target.id === copy.machineId);
+        if (connection && !connection.projects?.length) nextUnlisted.push(name);
       }
     }
-    return { peers: nextPeers, away: nextAway };
-  }, [copies, scope.pin, scope.sessionId]);
+    return { peers: nextPeers, away: nextAway, unlisted: nextUnlisted };
+  }, [copies, scope.pin, scope.sessionId, snapshot]);
 
   const peersRef = useRef(peers);
   peersRef.current = peers;
@@ -98,7 +111,10 @@ export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
   useEffect(() => {
     if (!loaded) return;
     let stopped = false;
-    const ready = peersRef.current.filter(({ pin }) => pin.kind !== "remote" || linkReadyNow(pin.targetId));
+    const ready = peersRef.current.flatMap((peer) => {
+      if (peer.pin.kind !== "remote") return [{ ...peer, link: "" }];
+      return linkReadyNow(peer.pin.targetId) ? [{ ...peer, link: String(linkEpoch(peer.pin.targetId)) }] : [];
+    });
     void findProofOwner(artifactId, ready, () => stopped).then((result) => {
       if (stopped || result.status === "found") return;
       setAnswer({ askKey, unanswered: result.status === "unanswered" ? result.machineNames : [] });
@@ -111,10 +127,12 @@ export function useProofOwnerSearch(artifactId: string): ProofElsewhere {
   // The computers changed since the answer: they are asked again now.
   if (!loaded || answer?.askKey !== askKey) return { status: "searching" };
   if (reconnecting) return { status: "searching" };
-  if (answer.unanswered.length > 0) return { status: "unanswered", machineNames: answer.unanswered, retry };
+  const unanswered = [...new Set([...answer.unanswered, ...unlisted])];
+  if (unanswered.length > 0) return { status: "unanswered", machineNames: unanswered, retry };
   return {
     status: "absent",
     helperNames: away.filter((entry) => entry.helper).map((entry) => entry.name),
     awayNames: away.filter((entry) => !entry.helper).map((entry) => entry.name),
+    allKnown,
   };
 }

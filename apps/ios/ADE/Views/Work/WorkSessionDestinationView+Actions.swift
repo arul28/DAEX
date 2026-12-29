@@ -1723,7 +1723,8 @@ extension WorkSessionDestinationContent {
       return "This recording is too large for the machine's \(Brand.name) version. Update \(Brand.name) there to play it."
     }
     let nsError = error as NSError
-    if nsError.domain == "ADE", nsError.code == SyncService.fileRequestOfflineErrorCode {
+    // 14: the route to another computer of the fleet, which is not connected.
+    if nsError.domain == "ADE", [14, SyncService.fileRequestOfflineErrorCode].contains(nsError.code) {
       return "The machine that holds this proof is offline."
     }
     return "Preview unavailable."

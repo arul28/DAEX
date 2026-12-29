@@ -19,8 +19,11 @@ import { withMachineTimeout } from "./projectMachines";
  *   next render reads there at once and asks nobody else.
  */
 
-/** One connected computer with a copy of the project. A lower `tier` is asked first. */
-export type ProofPeer = { pin: OpenProjectBinding; machineName: string; tier: number };
+/**
+ * One connected computer with a copy of the project. A lower `tier` is asked
+ * first. `link` names its connection: a new connection is asked again.
+ */
+export type ProofPeer = { pin: OpenProjectBinding; machineName: string; tier: number; link: string };
 
 export type ProofOwner = { pin: OpenProjectBinding; machineName: string; artifact: ComputerUseArtifactView };
 
@@ -34,7 +37,7 @@ export type ProofOwnerSearch =
 type PeerAnswer = ProofOwner | "absent" | "unanswered";
 
 const MAX_KEPT = 500;
-/** A computer that said "no such proof" is not asked again for this long. */
+/** A computer that said "no such proof" is not asked again for this long on the same connection. */
 const ABSENT_KEPT_MS = 60_000;
 
 const owners = new Map<string, ProofOwner>();
@@ -76,8 +79,15 @@ export function forgetProofOwner(owner: ProofOwner): void {
   notify();
 }
 
+/** Its file did not load: asks that computer if it still has the proof, and forgets it when it says no. */
+export async function recheckProofOwner(owner: ProofOwner): Promise<void> {
+  const artifactId = owner.artifact.id;
+  const rows = await window.ade.computerUse.listArtifacts({ artifactId, limit: 1 }, owner.pin).catch(() => null);
+  if (rows && !rows.some((row) => row.id === artifactId)) forgetProofOwner(owner);
+}
+
 function askPeer(artifactId: string, peer: ProofPeer): Promise<PeerAnswer> {
-  const key = `${peer.pin.key}\0${artifactId}`;
+  const key = `${peer.pin.key}\0${peer.link}\0${artifactId}`;
   const saidNoAt = absentAt.get(key);
   if (saidNoAt != null && Date.now() - saidNoAt < ABSENT_KEPT_MS) return Promise.resolve("absent");
   const running = pending.get(key);
@@ -92,6 +102,9 @@ function askPeer(artifactId: string, peer: ProofPeer): Promise<PeerAnswer> {
       keep(absentAt, key, Date.now());
       return "absent";
     }
+    // A faster computer has it too: its picture is on screen, so it stays the owner.
+    const held = owners.get(artifactId);
+    if (held && held.pin.key !== peer.pin.key) return held;
     const owner: ProofOwner = { pin: peer.pin, machineName: peer.machineName, artifact };
     // Kept here, not by the search: an answer later than the timeout still counts.
     keep(owners, artifactId, owner);
@@ -120,8 +133,8 @@ function firstOwner(asked: ReadonlyArray<Promise<PeerAnswer>>): Promise<ProofOwn
 }
 
 /**
- * Asks `peers` for one proof, a tier at a time. A computer that already holds
- * another cited proof is asked first: a helper's proofs are together.
+ * Asks `peers` for one proof, a tier at a time. Of the ordinary computers, one
+ * that already holds another cited proof is asked first: proofs are together.
  * `stopped` true: the citation left the screen, so no further tier is asked.
  */
 export async function findProofOwner(
@@ -132,7 +145,7 @@ export async function findProofOwner(
   const holders = new Set([...owners.values()].map((owner) => owner.pin.key));
   const tiers = new Map<number, ProofPeer[]>();
   for (const peer of peers) {
-    const tier = holders.has(peer.pin.key) ? 0 : peer.tier;
+    const tier = peer.tier === 1 && holders.has(peer.pin.key) ? 0.5 : peer.tier;
     tiers.set(tier, [...(tiers.get(tier) ?? []), peer]);
   }
   const machineNames: string[] = [];

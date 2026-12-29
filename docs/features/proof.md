@@ -251,7 +251,10 @@ artifact id, and send every read of the file (preview, full size, download) to
 that owner. Desktop and web: `state/proofOwners.ts`, `useProofOwner.ts`; iOS:
 `WorkProofOwners` (`SyncService+Artifacts.swift`). A computer that is off or
 asleep is never asked or woken: the card names it, and asks once it connects.
-Scout, personal and shared chats do not search.
+A "no" counts for that connection only, so a computer that connects again is
+asked again. When a file read fails, the owner is asked if it still has the
+proof. A log or other text proof shows its computer and path on desktop and web,
+because Files refuses the proof folder; the iPhone reads the text. Scout, personal and shared chats do not search.
 
 ### Proof in the CTO's answer
 

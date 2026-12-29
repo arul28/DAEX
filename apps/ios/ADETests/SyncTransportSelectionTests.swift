@@ -809,9 +809,10 @@ extension SyncTransportSelectionTests {
 
   @MainActor
   func testCitedProofThatNoCopyHasIsNotAskedForAgainAtOnce() async throws {
-    func peer(_ name: String) -> WorkProofPeer {
+    func peer(_ name: String, link: String = "1") -> WorkProofPeer {
       WorkProofPeer(
-        place: SyncRemoteMachineChat(machineKey: "machine:\(name)", projectId: "p", rootPath: ""), machineName: name, tier: 1
+        place: SyncRemoteMachineChat(machineKey: "machine:\(name)", projectId: "p", rootPath: ""),
+        machineName: name, tier: 1, link: link
       )
     }
     let owners = WorkProofOwners()
@@ -829,6 +830,9 @@ extension SyncTransportSelectionTests {
     let second = try await owners.find("bogus", peers: [peer("Windows"), peer("Mac")], ask: ask)
     XCTAssertEqual(second, .absent)
     XCTAssertEqual(asked.sorted(), ["Mac", "Mac", "Windows"])
+    // On a new connection the proof can be there by now.
+    _ = try await owners.find("bogus", peers: [peer("Windows", link: "2"), peer("Mac")], ask: ask)
+    XCTAssertEqual(asked.last, "Windows")
   }
 
   @MainActor
