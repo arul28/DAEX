@@ -8094,13 +8094,18 @@ function AgentChatPaneContent({
   const holdUnconfirmedSummary = useCallback((sessionId: string) => {
     setUnconfirmedSummarySessionId(sessionId);
     // A pick saves at once, and then the chat's own effort counts. One made with
-    // a model that waits for Send is held only here.
-    if (!isDeferredComposerModelSelection(
+    // a model or a preset that waits for Send is held only here.
+    const waitsForSend = isDeferredComposerModelSelection(
       composerModelIdRef.current,
       selectedSessionModelRef.current.modelId,
       deferredComposerSessionIdRef.current,
       sessionId,
-    )) setPickedEffort(null);
+    ) || isPendingSessionRoutePick(
+      sessionRoutePickRef.current,
+      sessionId,
+      sessionsRef.current.find((session) => session.sessionId === sessionId)?.presetId,
+    );
+    if (!waitsForSend) setPickedEffort(null);
   }, []);
   const summaryNotRead = (isRemoteChat || computerSlept) && summaryGeneration !== listGeneration;
   const proofNotRead = !renderedStateSnapshot || computerUseSnapshot?.generation !== listGeneration;
