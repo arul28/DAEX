@@ -853,6 +853,7 @@ import {
 } from "../../lib/aiDiscoveryCache";
 import { getProjectConfigCached, onProjectConfigChanged } from "../../lib/projectConfigCache";
 import {
+  clearBundledSummaryOlderThan,
   clearCachedBundledSummary,
   clearCachedBundledThreadComments,
   consumePendingOpenBundleSummary,
@@ -8091,7 +8092,11 @@ function AgentChatPaneContent({
   const takeSummaryRead = useCallback((sessionId: string, read: { seq: number }, answered: boolean) => {
     const last = answeredSummaryReadRef.current;
     if (last?.sessionId === sessionId && last.seq > read.seq) return false;
-    if (answered) answeredSummaryReadRef.current = { sessionId, seq: read.seq };
+    if (answered) {
+      answeredSummaryReadRef.current = { sessionId, seq: read.seq };
+      // The ref holds one chat, so the way back to this one needs its own guard.
+      clearBundledSummaryOlderThan(sessionId, chatRuntimePinRef.current, read.seq);
+    }
     return true;
   }, []);
   const [summaryGeneration, setSummaryGeneration] = useState<number | null>(null);

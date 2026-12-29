@@ -156,13 +156,24 @@ function createBundledSeedStore<T>() {
     cachedByKey.delete(key);
   };
 
+  /** Forget what a read sent before `seq` brought, or will bring. */
+  const invalidateOlderThan = (key: string, seq: number): void => {
+    const pending = pendingByKey.get(key);
+    if (pending && pending.seq < seq) {
+      pendingByKey.delete(key);
+      pending.miss();
+    }
+    const cached = cachedByKey.get(key);
+    if (cached && cached.seq < seq) cachedByKey.delete(key);
+  };
+
   const clear = (): void => {
     for (const pending of pendingByKey.values()) pending.miss();
     pendingByKey.clear();
     cachedByKey.clear();
   };
 
-  return { begin, consume, invalidate, clear };
+  return { begin, consume, invalidate, invalidateOlderThan, clear };
 }
 
 const bundledSummaryStore = createBundledSeedStore<AgentChatSessionSummary | null>();
@@ -351,6 +362,16 @@ export function clearCachedBundledSummary(
 ): void {
   if (!sessionId || !pin) return;
   bundledSummaryStore.invalidate(bundledKey(pin.key, sessionId));
+}
+
+/** A read sent at `seq` was shown: a bundle asked for before it must not come back over it. */
+export function clearBundledSummaryOlderThan(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  seq: number,
+): void {
+  if (!sessionId || !pin) return;
+  bundledSummaryStore.invalidateOlderThan(bundledKey(pin.key, sessionId), seq);
 }
 
 /** Forget the bundled thread comments, and the list a request already out will bring. */

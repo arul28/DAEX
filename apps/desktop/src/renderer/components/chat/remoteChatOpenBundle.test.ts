@@ -9,6 +9,7 @@ import type {
 import type { ChatThreadComment } from "../../../shared/threadComments";
 import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import {
+  clearBundledSummaryOlderThan,
   clearCachedBundledSummary,
   clearCachedBundledThreadComments,
   consumePendingOpenBundleSummary,
@@ -20,6 +21,7 @@ import {
   resetOpenBundleUnsupportedPinsForTests,
   savedChatHistoryConnectionMark,
 } from "./remoteChatOpenBundle";
+import { nextChatReadSequence } from "../../lib/agentChatSessionListCache";
 import { getAiStatusCached, invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
 import { getProjectConfigCached, invalidateProjectConfigCache } from "../../lib/projectConfigCache";
 import {
@@ -312,6 +314,15 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
       .toEqual({ hit: false });
     expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+
+    // The bundle's own answer keeps it for the next return; a read sent later replaces it for good.
+    await readBundle({ api, sessionId: "sess-warm", connectionMark: "conn-2" });
+    const own = await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" });
+    clearBundledSummaryOlderThan("sess-warm", REMOTE_PIN, own.hit ? own.seq : Infinity);
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" })).toEqual(own);
+    clearBundledSummaryOlderThan("sess-warm", REMOTE_PIN, nextChatReadSequence());
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
       .toEqual({ hit: false });
   });
 

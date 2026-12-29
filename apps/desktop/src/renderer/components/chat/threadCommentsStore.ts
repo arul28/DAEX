@@ -57,7 +57,8 @@ export function useThreadComments(
     // Re-open on a new connection, even if the machine has the same pin.
     // A lost send acknowledgement can leave no live update or reply at all.
     const reopened = !last || last.sessionId !== sessionId || last.pinKey !== pinKey;
-    const reconnected = connectionMark && last?.connectionMark !== connectionMark;
+    // A first look is no reconnect: the bundle's own mark keeps an earlier connection's comments out.
+    const reconnected = Boolean(last && last.pinKey === pinKey && connectionMark && last.connectionMark !== connectionMark);
     const finishedWithComments = last?.turnActive && !turnActive && current.kind === "remote" && hostThreadComments(sessionId)?.length;
     if (reopened || reconnected) {
       if (hasUnsavedThreadComments(sessionId)) flushThreadCommentSync(sessionId, { pin: current, machineRests });
