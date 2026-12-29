@@ -113,6 +113,11 @@ describe("draft image persistence across cleanup and scheduled delivery", () => 
         error: expect.stringMatching(/gone/i),
       });
 
+      fs.truncateSync(fullPath);
+      await expect(service.sendDraftNow(presentDraft.id)).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/images/i),
+      });
       fs.unlinkSync(fullPath);
       const missingDraft = createDraft(db, {
         text: "send with missing image",

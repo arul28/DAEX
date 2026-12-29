@@ -8,10 +8,10 @@ import {
   pastedTextStagedName,
   projectAttachmentsDir,
   resolveSniffedImageExtension,
-  resolveStagedAttachmentExtension,
   stagedAttachmentDestPath,
   stagedPastedAttachmentPath,
   unlinkStagedAttachmentQuietly,
+  uploadedAttachmentExtension,
 } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../../desktop/src/shared/types/chat";
 import { pathComparisonKey } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -387,9 +387,8 @@ export function createAttachmentUploadRegistry(options?: {
         return;
       }
 
-      // Clipboard images can arrive without an extension. Require bytes before sniffing their format.
-      const mayBeImage = !entry.ext || Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[entry.ext]);
-      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength, mayBeImage);
+      const image = Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[entry.ext]);
+      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength, image);
       if (!result.ok) {
         await unlinkStagedAttachmentQuietly(partPath);
         if (result.reason === "too_large") {
@@ -415,7 +414,7 @@ export function createAttachmentUploadRegistry(options?: {
         if (isPastedDest) {
           destPath = await commitPastedAttachmentPart(partPath, destPath, attachmentsDir, entry.ext);
         } else {
-          if (mayBeImage) {
+          if (!entry.ext || image) {
             destPath = await resolveUploadedImageDestPath(partPath, destPath, attachmentsDir, entry.ext);
           }
           await commitStagedAttachmentPart(partPath, destPath);
@@ -447,10 +446,7 @@ export function createAttachmentUploadRegistry(options?: {
       pending.set(ticket, {
         ticket,
         projectRoot: root,
-        // Same resolver the chunked registry uses. Two spellings of "what
-        // extension may a client contribute" for one destination directory is
-        // one edit away from the two routes disagreeing.
-        ext: resolveStagedAttachmentExtension(trimmedName, null),
+        ext: uploadedAttachmentExtension(trimmedName),
         pastedName: pastedTextStagedName(trimmedName),
         expiresAtMs,
         deviceId: typeof deviceId === "string" && deviceId.trim() ? deviceId.trim() : null,

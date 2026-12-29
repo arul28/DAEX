@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { type AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { draftAttachmentsReady } from "./draftDelivery";
 import {
   claimDraft,
   claimScheduledDraft,
@@ -163,7 +164,12 @@ describe("draftService", () => {
     expect(listDrafts(db)).toEqual([]);
   });
 
-  it("preserves valid attachments when reading an older mixed row containing a legacy held path", () => {
+  const heldImage = { path: "ade-held:legacy-1/stale.png", type: "image" };
+  it.each([
+    ["a held image alone", [heldImage], [], []],
+    ["a held image alongside valid images", [heldImage, localImage, portableImage], [localImage, portableImage], [localImage.path]],
+    ["a malformed image alongside a valid image", [{ type: "image" }, portableImage], [portableImage], []],
+  ] as const)("keeps valid images but prevents incomplete delivery of a legacy draft with %s", (_label, stored, visible, paths) => {
     db.run(
       `
         insert into prompt_stashes(
@@ -172,26 +178,23 @@ describe("draftService", () => {
         values (?, ?, ?, ?, null, null, ?)
       `,
       [
-        "legacy-mixed-held",
-        "older mixed draft",
-        JSON.stringify([
-          { path: "ade-held:legacy-1/stale.png", type: "image" },
-          localImage,
-          portableImage,
-        ]),
+        "legacy",
+        "older draft",
+        JSON.stringify(stored),
         db.sync.getSiteId(),
         "2026-07-28T12:00:00.000Z",
       ],
     );
 
-    expect(getDraft(db, "legacy-mixed-held")).toMatchObject({
-      id: "legacy-mixed-held",
-      attachments: [localImage, portableImage],
-      attachmentCount: 2,
-      attachmentsAvailable: true,
+    const draft = getDraft(db, "legacy")!;
+    expect(draft).toMatchObject({
+      attachments: visible,
+      attachmentCount: stored.length,
+      attachmentsAvailable: false,
     });
-    expect(listDraftAttachmentPaths(db)).toEqual(new Set([localImage.path]));
-    expect(claimDraft(db, "legacy-mixed-held")?.attachments).toEqual([localImage, portableImage]);
+    expect(draftAttachmentsReady(draft, () => true)).toBe(false);
+    expect(listDraftAttachmentPaths(db)).toEqual(new Set(paths));
+    expect(claimDraft(db, "legacy")).toEqual(draft);
   });
 
   it("preserves multi-image and duplicate attachment entries through save, list, protection, and claim", () => {

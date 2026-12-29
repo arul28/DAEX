@@ -366,12 +366,14 @@ describe("attachmentUploadService", () => {
     expect(path.extname(convertedBody.path)).toBe(".jpg");
 
     // Ordinary 0-byte non-image files and non-image extensions stay unaffected.
-    const emptyTxtTicket = registry.issue({ projectRoot: tempRoot, filename: "empty.txt" });
-    const emptyTxtRes = await upload(emptyTxtTicket.ticket, Buffer.alloc(0));
-    expect(emptyTxtRes.status).toBe(200);
-    const emptyTxtBody = (await emptyTxtRes.json()) as { path: string };
-    expect(path.extname(emptyTxtBody.path)).toBe(".txt");
-    expect(fs.readFileSync(emptyTxtBody.path).byteLength).toBe(0);
+    for (const filename of ["empty.txt", ".gitkeep", "README"]) {
+      const ticket = registry.issue({ projectRoot: tempRoot, filename });
+      const response = await upload(ticket.ticket, Buffer.alloc(0));
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { path: string };
+      expect(path.extname(body.path)).toBe(path.extname(filename));
+      expect(fs.statSync(body.path).size).toBe(0);
+    }
 
     const svgTxtTicket = registry.issue({ projectRoot: tempRoot, filename: "snippet.txt" });
     const svgTxtRes = await upload(svgTxtTicket.ticket, Buffer.from("<svg></svg>"));

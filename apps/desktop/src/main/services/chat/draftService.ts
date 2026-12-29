@@ -98,10 +98,7 @@ function objectRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function normalizeAttachmentItem(
-  candidate: unknown,
-  options: { rejectHeld: boolean },
-): AgentChatFileRef | null {
+function normalizeAttachmentItem(candidate: unknown): AgentChatFileRef {
   if (!candidate || typeof candidate !== "object") {
     throw new Error("Draft attachments are invalid.");
   }
@@ -130,10 +127,7 @@ function normalizeAttachmentItem(
     throw new Error("Draft attachment type is invalid.");
   }
   if (path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
-    if (options.rejectHeld) {
-      throw new Error("Draft image must be uploaded before saving.");
-    }
-    return null;
+    throw new Error("Draft image must be uploaded before saving.");
   }
   return { path, type: "image" };
 }
@@ -143,26 +137,27 @@ function normalizeAttachments(value: unknown): AgentChatFileRef[] {
   if (value.length > MAX_DRAFT_ATTACHMENTS) {
     throw new Error(`A draft can include at most ${MAX_DRAFT_ATTACHMENTS} attachments.`);
   }
-  return value.map((candidate) => normalizeAttachmentItem(candidate, { rejectHeld: true })!);
+  return value.map(normalizeAttachmentItem);
 }
 
-function parseAttachments(json: string): AgentChatFileRef[] {
+function parseAttachments(json: string): { items: AgentChatFileRef[]; count: number } {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(json);
-    if (!Array.isArray(parsed) || parsed.length > MAX_DRAFT_ATTACHMENTS) return [];
-    const items: AgentChatFileRef[] = [];
-    for (const candidate of parsed) {
-      try {
-        const normalized = normalizeAttachmentItem(candidate, { rejectHeld: false });
-        if (normalized) items.push(normalized);
-      } catch {
-        // Keep other valid attachments in older mixed rows instead of dropping all.
-      }
-    }
-    return items;
+    parsed = JSON.parse(json);
   } catch {
-    return [];
+    return { items: [], count: 0 };
   }
+  if (!Array.isArray(parsed)) return { items: [], count: 0 };
+  if (parsed.length > MAX_DRAFT_ATTACHMENTS) return { items: [], count: parsed.length };
+  const items: AgentChatFileRef[] = [];
+  for (const candidate of parsed) {
+    try {
+      items.push(normalizeAttachmentItem(candidate));
+    } catch {
+      // Keep valid neighbors, but count unusable references so delivery waits for every image.
+    }
+  }
+  return { items, count: parsed.length };
 }
 
 type DraftSiteDb = Pick<AdeDb, "get"> & Partial<Pick<AdeDb, "sync">>;
@@ -214,15 +209,15 @@ function fromRow(row: DraftRow, localSiteId: string | null): DraftEntry {
     localSiteId
     && normalizeSiteId(row.attachment_origin_site_id) === localSiteId,
   );
-  const attachments = storedAttachments.filter((attachment) => (
+  const attachments = storedAttachments.items.filter((attachment) => (
     attachment.type !== "image" || originMatches
   ));
   return {
     id: row.id,
     text: row.text,
     attachments,
-    attachmentCount: storedAttachments.length,
-    attachmentsAvailable: attachments.length === storedAttachments.length,
+    attachmentCount: storedAttachments.count,
+    attachmentsAvailable: attachments.length === storedAttachments.count,
     provider: row.provider,
     modelId: row.model_id,
     model: row.model,
@@ -402,9 +397,9 @@ export function listDraftAttachmentPaths(
   );
   return new Set(rows.flatMap((row) => (
     !localSiteId || normalizeSiteId(row.attachment_origin_site_id) === localSiteId
-      ? parseAttachments(row.attachments_json)
-      .filter((attachment) => attachment.type === "image")
-      .map((attachment) => attachment.path)
+      ? parseAttachments(row.attachments_json).items
+        .filter((attachment) => attachment.type === "image")
+        .map((attachment) => attachment.path)
       : []
   )));
 }
@@ -746,7 +741,7 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
     if (args.text.length > MAX_DRAFT_TEXT_CHARS) {
       throw new Error("This prompt is too large to save.");
     }
-    if (!args.text.trim() && parseAttachments(existing.attachments_json).length === 0) {
+    if (!args.text.trim() && parseAttachments(existing.attachments_json).items.length === 0) {
       // `createDraft` refuses an empty draft; an edit must not be the way in.
       throw new Error("A draft cannot be empty.");
     }

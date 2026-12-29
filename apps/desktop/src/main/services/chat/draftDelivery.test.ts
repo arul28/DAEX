@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { DraftEntry } from "../../../shared/types/chat";
 import {
@@ -49,6 +50,24 @@ describe("deliverDraft", () => {
       text: "check the migration",
       attachments: [],
     });
+  });
+
+  it("delivers the same project images it checked even when the target uses another worktree", async () => {
+    const projectRoot = path.resolve("project");
+    const relative = { type: "image" as const, path: ".ade\\attachments\\shot.png" };
+    const url = "https://example.com/diagram.png";
+    const link = { type: "image-url" as const, path: url, url };
+    const absolute = { type: "image" as const, path: path.resolve("other-worktree", "photo.png") };
+    const expected = [{ ...relative, path: path.join(projectRoot, ".ade", "attachments", "shot.png") }, link, absolute];
+    for (const targetKind of ["existing", "new"] as const) {
+      const entry = draft({ targetKind, targetLaneId: "lane-2", attachments: [relative, link, absolute] });
+      const delivery = deps({ projectRoot, attachmentsReady: vi.fn(() => true) });
+      expect((await deliverDraft(entry, delivery)).status).toBe("sent");
+      expect(delivery.attachmentsReady).toHaveBeenCalledWith(expect.objectContaining({ attachments: expected }));
+      expect(targetKind === "new" ? delivery.createChatAndSend : delivery.sendToChat)
+        .toHaveBeenCalledWith(expect.objectContaining({ attachments: expected }));
+      expect(relative.path).toBe(".ade\\attachments\\shot.png");
+    }
   });
 
   it("blocks when the target chat is gone instead of throwing", async () => {

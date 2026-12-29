@@ -118413,6 +118413,7 @@ ${schedule.prompt}`
     }
   };
   const draftDeliveryDeps = {
+    projectRoot,
     now: () => Date.now(),
     targetChatExists: (sessionId: string) => {
       const row = sessionService.get(sessionId);
@@ -118420,13 +118421,9 @@ ${schedule.prompt}`
     },
     isChatMovedAway: (sessionId: string) => Boolean(getCrossMachineMoveLock(sessionId, "draft_delivery")),
     attachmentsReady: (draft: DraftEntry) => draftAttachmentsReady(draft, (filePath) => {
-      const resolved = path.isAbsolute(filePath)
-        ? path.resolve(filePath)
-        : args.projectRoot
-          ? path.resolve(args.projectRoot, filePath.replace(/\\/g, "/"))
-          : path.resolve(filePath);
       try {
-        return fs.statSync(resolved).isFile();
+        const stat = fs.statSync(filePath);
+        return stat.isFile() && stat.size > 0;
       } catch {
         return false;
       }
@@ -120790,8 +120787,8 @@ ${schedule.prompt}`
           }
           return false;
         };
-        const cleanupDir = (dirPath: string, verifyOwnPlace: boolean) => {
-          if (verifyOwnPlace && !isAtOwnPlace(projectRoot, dirPath)) return;
+        const cleanupDir = (dirPath: string) => {
+          if (!isAtOwnPlace(projectRoot, dirPath)) return;
           const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
           for (const entry of fs.readdirSync(dirPath)) {
             try {
@@ -120800,7 +120797,7 @@ ${schedule.prompt}`
               if (lstat.mtimeMs >= cutoff) continue;
               if (lstat.isDirectory() && !lstat.isSymbolicLink()) {
                 if (directoryContainsProtectedPath(filePath)) {
-                  cleanupDir(filePath, false);
+                  cleanupDir(filePath);
                   continue;
                 }
               } else if (hasProtectedPaths) {
@@ -120817,8 +120814,8 @@ ${schedule.prompt}`
           }
         };
 
-        cleanupDir(projectAttachmentsDir(projectRoot), true);
-        cleanupDir(path.join(resolveAdeLayout(projectRoot).tmpDir, "agent-chat-attachments"), true);
+        cleanupDir(projectAttachmentsDir(projectRoot));
+        cleanupDir(path.join(resolveAdeLayout(projectRoot).tmpDir, "agent-chat-attachments"));
       } catch { /* ignore */ }
     },
     setComputerUseArtifactBrokerService(svc: ComputerUseArtifactBrokerService) {

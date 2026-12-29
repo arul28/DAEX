@@ -209,13 +209,11 @@ describe("stageAttachmentBytes", () => {
     })).rejects.toThrow(/empty/i);
     expect(fs.existsSync(attachmentsDir)).toBe(false);
 
-    const emptyText = await stageAttachmentBytes({
-      content: Buffer.alloc(0),
-      filename: "empty.txt",
-      attachmentsDir,
-    });
-    expect(path.extname(emptyText.path)).toBe(".txt");
-    expect(fs.readFileSync(emptyText.path).byteLength).toBe(0);
+    for (const filename of ["empty.txt", ".gitkeep", "README"]) {
+      const staged = await stageAttachmentBytes({ content: Buffer.alloc(0), filename, attachmentsDir });
+      expect(path.extname(staged.path)).toBe(path.extname(filename));
+      expect(fs.statSync(staged.path).size).toBe(0);
+    }
   });
 
   it("aligns staged image extensions to sniffed bytes without rewriting non-image extensions", async () => {
@@ -283,6 +281,19 @@ describe("stageAttachmentCopy", () => {
     const projectRoot = path.dirname(path.dirname(attachmentsDir));
     expect(fs.existsSync(path.join(projectRoot, "evil.sh"))).toBe(false);
     expect(fs.existsSync(path.join(projectRoot, ".daex", "evil.sh"))).toBe(false);
+  });
+
+  it("refuses an empty image before copying but keeps empty non-image files", async () => {
+    const sourcePath = path.join(sourceDir, "empty.PNG");
+    await fs.promises.writeFile(sourcePath, "");
+    await expect(stageAttachmentCopy({ sourcePath, attachmentsDir })).rejects.toThrow(/empty/i);
+    const placeholder = path.join(sourceDir, ".gitkeep");
+    await fs.promises.writeFile(placeholder, "");
+    await expect(stageAttachmentCopy({ sourcePath: placeholder, filename: "picture.jpeg", attachmentsDir }))
+      .rejects.toThrow(/empty/i);
+    expect(fs.existsSync(attachmentsDir)).toBe(false);
+    const copy = await stageAttachmentCopy({ sourcePath: placeholder, attachmentsDir });
+    expect(fs.statSync(copy.path).size).toBe(0);
   });
 
   it("rejects a source above the file attachment ceiling before copying a byte", async () => {
