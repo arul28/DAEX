@@ -16,13 +16,18 @@ function readyChatEventApi(readApi: () => AgentChatApi | null | undefined): Agen
  * pane does not stay without live events until a pin or visibility change.
  * On the desktop the API is always there: this subscribes at once and sets no
  * timer. The returned function unsubscribes, and stops a retry still waiting.
+ *
+ * `onGap` is told when events could be missed: at once when the feed cannot
+ * attach yet, and again right before a retry attaches it.
  */
 export function subscribeWhenChatApiReady(
   readApi: () => AgentChatApi | null | undefined,
   attach: (api: AgentChatApi) => () => void,
+  onGap?: () => void,
 ): () => void {
   const now = readyChatEventApi(readApi);
   if (now) return attach(now);
+  onGap?.();
 
   let detach: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -41,6 +46,7 @@ export function subscribeWhenChatApiReady(
         return;
       }
       try {
+        onGap?.();
         detach = attach(api);
       } catch (error) {
         // A throw from a timer is uncaught; the pane's own recovery reads the
