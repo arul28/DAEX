@@ -1462,6 +1462,13 @@ struct WorkChatSessionView: View, Equatable {
   @State private var composerBaseHeight: CGFloat = 48
   @State private var blockedNoticeHeight: CGFloat = 0
   @State private var badgeRowHasContent = false
+  /// The pills' own width, and the width of the row they are in. A Lead's
+  /// status shares the row only while both fit (`leadStatusSharesPillRow`).
+  @State private var badgeRowPillsWidth: CGFloat = 0
+  @State private var composerRowWidth: CGFloat = 0
+  /// The Now Live pill draws from its own store; this counts it among the pills.
+  @State private var nowLivePillShown = false
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The transcript's frame in the chat column's space. It extends under the
   /// header and the composer; the insets are derived from how far.
   @State var transcriptFrameInColumn: CGRect = .zero
@@ -2165,6 +2172,8 @@ struct WorkChatSessionView: View, Equatable {
           lhs.leadConfig == rhs.leadConfig,
           lhs.leadStatusNote == rhs.leadStatusNote,
           lhs.leadWaitsLine == rhs.leadWaitsLine,
+          lhs.leadFailureLine == rhs.leadFailureLine,
+          lhs.leadFailureShortTag == rhs.leadFailureShortTag,
           lhs.leadComputerAway == rhs.leadComputerAway,
           lhs.leadPromotion == rhs.leadPromotion,
           lhs.canPageOlderHistoryWhileOffline == rhs.canPageOlderHistoryWhileOffline,
@@ -2910,7 +2919,7 @@ struct WorkChatSessionView: View, Equatable {
   /// shows renders selected. The row scrolls sideways when it overflows and
   /// never narrows the prompt box.
   @ViewBuilder
-  var composerBadgeChipRow: some View {
+  func composerBadgeChipRow(sharesRow: Bool = false) -> some View {
     DuoPaneReader(pane: duoPane, read: { $0.isOpen ? $0.tab : nil }, fallback: nil) { selected in
       let chips = HStack(spacing: 8) {
         // First: the single calm Now Live pill (inline on the one pill row, never stacked!).
@@ -2962,10 +2971,11 @@ struct WorkChatSessionView: View, Equatable {
           )
         }
       }
-      // Now Live observes its own store. Read only whether the mounted chips
-      // occupy space, so a new stream can restore even a collapsed empty row.
-      .onGeometryChange(for: Bool.self) { $0.size.width > 0 } action: { occupied in
-        badgeRowHasContent = occupied
+      // Now Live observes its own store. Read only the room the mounted chips
+      // take, so a new stream can restore even a collapsed empty row.
+      .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded(.up) } action: { width in
+        badgeRowPillsWidth = width
+        badgeRowHasContent = width > 0
       }
       // The common case fits, and a plain HStack leaves the rest of the
       // row non-interactive — important now that the row floats over the
@@ -2988,9 +2998,37 @@ struct WorkChatSessionView: View, Equatable {
           }
         }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
+      // Beside a Lead's status the one pill keeps its size; the status gives way.
+      .fixedSize(horizontal: sharesRow, vertical: false)
+      .frame(maxWidth: sharesRow ? nil : .infinity, alignment: .leading)
       .frame(height: workChatComposerChipRowHeight, alignment: .leading)
     }
+  }
+
+  /// How many floating pills the row draws now.
+  private var composerPillCount: Int {
+    let nowLive = nowLivePillShown && workToolsEnabled && inputLockMessage == nil
+      && !isPersonalChat && !chatSummaryContext.isSideChat
+    return [
+      nowLive, showsComposerCompactFirstPill, showsComposerSideChatChip, showsComposerThreadCommentsChip,
+      showsComposerChatInfoBadge, showsComposerPrBadge, showsComposerPendingSettingsChip,
+      shownModelUpgradeOffer != nil,
+    ].count { $0 }
+  }
+
+  /// A Lead's status and a single pill are one row. Two or more pills, a
+  /// notice in the pill row, large text, or a pill too wide to leave the
+  /// status readable room put the status on its own line above.
+  private var leadStatusSharesPillRow: Bool {
+    guard !dynamicTypeSize.isAccessibilitySize,
+          composerPillCount <= 1, composerFeedback == nil,
+          composerBlockedNotice != nil || !isChatReconnectingOrOffline,
+          leadFooterLine != nil
+    else { return false }
+    // The jump button comes and goes as the person scrolls, so its room is
+    // always kept: scrolling must never move the row.
+    let room = composerRowWidth - badgeRowPillsWidth - (workChatComposerChipRowHeight + 16)
+    return composerRowWidth <= 0 || room >= 160
   }
 
   /// Nil on the phone (a pill opens a sheet); on a wide display, whether the
@@ -3819,32 +3857,47 @@ struct WorkChatSessionView: View, Equatable {
   /// waits without one: the card already says what is needed.
   @ViewBuilder
   private var leadWorkingFooter: some View {
-    let waiting = leadConfig == nil ? [] : leadWaitingThreads
-    if let leadConfig, !waitingForClaudeSignIn, !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) {
-      let working = workLeadStatusLine(
-        isLeadRunning: isStreamingTurn,
-        step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
-        statusNote: leadStatusNote,
-        crew: leadActiveCrew
+    if let leadConfig, let line = leadFooterLine {
+      let tap = leadFooterTap(waiting: line.waiting)
+      WorkLeadWorkingFooter(
+        lead: leadConfig,
+        seed: session.id,
+        status: line.status,
+        waitingCount: line.waiting.count,
+        asks: line.waiting.first?.childAsk,
+        atRest: !line.working && !line.failed,
+        failed: line.failed,
+        failureTag: line.working ? leadFailureShortTag : nil,
+        hint: tap.hint,
+        onOpen: tap.action
       )
-      let failureWhenIdle = waiting.isEmpty && working == nil ? leadFailureLine : nil
-      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? failureWhenIdle ?? leadRestingLine {
-        let tap = leadFooterTap(waiting: waiting)
-        WorkLeadWorkingFooter(
-          lead: leadConfig,
-          seed: session.id,
-          status: status,
-          waitingCount: waiting.count,
-          asks: waiting.first?.childAsk,
-          atRest: working == nil && failureWhenIdle == nil,
-          failed: failureWhenIdle != nil,
-          failureTag: working != nil ? leadFailureShortTag : nil,
-          hint: tap.hint,
-          onOpen: tap.action
-        )
-        .transition(.opacity)
-      }
+      .transition(.opacity)
     }
+  }
+
+  /// What a thread that waits for the person asks, as VoiceOver says it.
+  private var leadSpokenRequest: String? {
+    guard let line = leadFooterLine, let first = line.waiting.first else { return nil }
+    return WorkLeadWorkingFooter.spokenRequest(
+      status: line.status, waitingCount: line.waiting.count, asks: first.childAsk
+    )
+  }
+
+  /// What the Lead's status says now; nil while it says nothing.
+  private var leadFooterLine: (status: String, waiting: [WorkSubagentSnapshot], working: Bool, failed: Bool)? {
+    guard leadConfig != nil, !waitingForClaudeSignIn else { return nil }
+    let waiting = leadWaitingThreads
+    guard !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) else { return nil }
+    let working = workLeadStatusLine(
+      isLeadRunning: isStreamingTurn,
+      step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
+      statusNote: leadStatusNote,
+      crew: leadActiveCrew
+    )
+    let failureWhenIdle = waiting.isEmpty && working == nil ? leadFailureLine : nil
+    guard let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? failureWhenIdle ?? leadRestingLine
+    else { return nil }
+    return (status, waiting, working != nil, failureWhenIdle != nil)
   }
 
   private func leadFooterTap(waiting: [WorkSubagentSnapshot]) -> (hint: String, action: (() -> Void)?) {
@@ -4312,16 +4365,29 @@ struct WorkChatSessionView: View, Equatable {
         .id(session.id)
       }
 
-      leadWorkingFooter
+      let collapseEmptyRow = budget.collapseEmptyRow || (hasPendingInputGate && composerPillRowEmpty)
+      let sharesRow = !collapseEmptyRow && leadStatusSharesPillRow
+      if !sharesRow { leadWorkingFooter }
 
-      composerControls(collapseEmptyRow: budget.collapseEmptyRow || (hasPendingInputGate && composerPillRowEmpty))
+      composerControls(collapseEmptyRow: collapseEmptyRow, leadStatusInRow: sharesRow)
+        // Here, not on the status: that moves between two rows, and a move is no new request.
+        .onChange(of: leadSpokenRequest, initial: true) { _, request in
+          if let request { AccessibilityNotification.Announcement(request).post() }
+        }
     }
   }
 
-  private func composerControls(collapseEmptyRow: Bool) -> some View {
+  private func composerControls(collapseEmptyRow: Bool, leadStatusInRow: Bool) -> some View {
     VStack(spacing: collapseEmptyRow ? 0 : 10) {
-      composerPillRow
-        .frame(height: collapseEmptyRow ? 0 : workChatComposerChipRowHeight)
+      composerPillRow(leadStatusInRow: leadStatusInRow)
+        // What a waiting thread asks takes a second line, so a shared row can grow.
+        .frame(minHeight: collapseEmptyRow ? 0 : workChatComposerChipRowHeight)
+        .frame(height: leadStatusInRow ? nil : collapseEmptyRow ? 0 : workChatComposerChipRowHeight)
+        // Always the full width, whatever is in the row: the row's layout reads it.
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { composerRowWidth = $0 }
+        .onReceive(activeLivePillStore.objectWillChange.receive(on: RunLoop.main)) { _ in syncNowLivePillShown() }
+        .onAppear(perform: syncNowLivePillShown)
 
       if let signIn = shownProviderSignIn {
         // The chat's agent is signed out on its machine: the sign-in card
@@ -4826,20 +4892,27 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   /// Keep the pill row mounted even when a tight blocked chat reclaims the gap.
-  var composerPillRow: some View {
+  /// A Lead's status leads the row when it shares it (`leadStatusSharesPillRow`).
+  private func composerPillRow(leadStatusInRow: Bool) -> some View {
     HStack(alignment: .center, spacing: 8) {
+      if leadStatusInRow { leadWorkingFooter }
       if let composerFeedback {
         composerFeedbackNotice(composerFeedback, inline: true)
       } else if composerBlockedNotice == nil, isChatReconnectingOrOffline {
         WorkComposerDraftKeptNotice(draftRef: composerDraftRef)
       }
-      composerBadgeChipRow
+      composerBadgeChipRow(sharesRow: leadStatusInRow)
       if jumpToLatestVisible {
         jumpToLatestButton
       }
     }
     // Only what comes and goes inside the row is animated, never the chrome.
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: composerPillRowKey)
+  }
+
+  private func syncNowLivePillShown() {
+    let shown = activeLivePillStore.isPillVisible
+    if nowLivePillShown != shown { nowLivePillShown = shown }
   }
 
   private var composerPillRowKey: [Bool] {
@@ -6499,7 +6572,7 @@ private struct WorkChatComposerDraftInput: View {
   /// model/access controls row. The CTO's composer is this same card.
   var body: some View {
     // Nothing is stacked over the card here: pills and notices ride the chat's
-    // one pill row (`composerPillRow`), whose height never changes.
+    // one pill row (`composerPillRow`).
     ADEGlassComposerCard(
       collapsed: showsFoldedCapsule,
       isDictating: isDictating,

@@ -2754,6 +2754,21 @@ struct WorkSessionDestinationContent: View {
     }
   }
 
+  /// On a Lead's chat, the instant before which a helper's failure is history.
+  private var leadFailuresSettledAt: Date? {
+    guard chatLead != nil, let session else { return nil }
+    let roster = effectiveChatChildRoster.withLiveRows(liveLeadChildren)
+    return workLeadFailuresSettledAt(
+      session: session,
+      summary: composerChatSummary,
+      state: workCanonicalSessionState(session: session, summary: composerChatSummary, now: Date()),
+      latestOwnChildStartedAt: workLatestOwnChildStart(
+        // By id: a helper this open chat just started is in no list yet.
+        of: sessionId, in: roster.childrenById.values, summaries: roster.summaries, archivedIds: roster.archivedIds
+      )
+    )
+  }
+
   /// Chat Info over this chat's own transcript snapshot. Shared by the sheet and
   /// the pane so the two can never show different rosters.
   @ViewBuilder
@@ -2777,6 +2792,7 @@ struct WorkSessionDestinationContent: View {
       subagentSnapshots: subagentSnapshots,
       managedChildIds: effectiveChatChildRoster.managedIds,
       leadConfig: chatLead,
+      failuresSettledAt: leadFailuresSettledAt,
       managedLaneNamesById: managedLaneNamesById,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
@@ -5093,15 +5109,12 @@ struct WorkSessionDestinationContent: View {
       let canonical = workCanonicalSessionState(session: session, summary: composerChatSummary, now: now)
       let interrupted = session.lastTurnInterrupted == true || composerChatSummary?.lastTurnInterrupted == true
       let leadOwnFailed = canonical.phase == .failed && !interrupted
-      let leadRecoveryAt: Date? = (!leadOwnFailed && !interrupted)
-        ? workParsedDate(composerChatSummary?.idleSinceAt ?? session.chatIdleSinceAt)
-        : nil
-      let unresolvedFailedHelpers = workChatInfoSubagents(subagentSnapshots).filter { helper in
-        guard helper.status == .failed else { return false }
-        if let leadRecoveryAt, let updatedAt = workParsedDate(helper.updatedAt), leadRecoveryAt > updatedAt {
-          return false
-        }
-        return true
+      // Child chats only, as on desktop: a native subagent's failure goes
+      // straight back to the Lead's own turn.
+      let settledAt = leadFailuresSettledAt
+      let unresolvedFailedHelpers = subagentSnapshots.filter {
+        $0.status == .failed && workChatInfoChildSessionId($0) != nil
+          && !workSubagentFailureIsSettled($0, settledAt: settledAt)
       }
       chatView.leadStatusNote = session.statusNote
       chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: now)
@@ -6423,7 +6436,9 @@ struct WorkSessionDestinationContent: View {
       roster: roster,
       // The live summary cache first: the roster is the list's copy, and the
       // list stops rebuilding while a chat covers it on a phone.
-      summary: { id in syncService.chatSummaryCache[id] ?? roster.summaries[id] }
+      summary: { id in syncService.chatSummaryCache[id] ?? roster.summaries[id] },
+      // A child on another computer has no summary here until it is opened.
+      rosterModel: { id in syncService.remoteMachineRosterChatLookup(sessionId: id)?.chat.model }
     )
     .map(markingWaitingSubagents(workWaitingSubagentKeys(
       from: transcript,

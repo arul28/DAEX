@@ -28343,6 +28343,7 @@ function AgentChatPaneContent({
       onRetryTerminalWatches={chatTerminalWatches.retry}
       runtimeAlive={chatComputerGone ? false : selectedSession?.runtimeAlive}
       childChatStatuses={knownChatStatusesById}
+      failuresSettledMs={chatLead ? chatLeadStatus.failuresSettledMs : null}
       waitingSubagentKeys={waitingSubagentKeys}
       events={selectedEvents}
       taskList={selectedTaskList}

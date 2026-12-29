@@ -148,9 +148,14 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   for one) with waiting counts separated (`· M waiting`) and stepped opacity dots (still under
   reduced motion). Pure passive waiting (PR watches, scheduled checks with purpose + next time
   like `Checking Apple review at 1:32 PM`, or running monitors) renders a quiet static icon with
-  no busy animation; a truly idle Lead removes the status line completely. Historical child
-  failures recovered by subsequent Lead turns never leave the Lead red, while genuine unresolved
-  failures and needs-you approvals remain visible and consistent across sidebar and thread.
+  no busy animation; a truly idle Lead removes the status line completely. A helper's
+  failure is history once the Lead has moved on: it began a later turn, finished one cleanly, or
+  started another helper of its own more than two minutes after (`failuresSettledMs`, iOS
+  `workLeadFailuresSettledAt`). It then leaves the status line and sits under **Done** in the
+  chat's info; a failure during the current turn stays red. A helper that needs you takes two
+  lines: its name with the counts, then what it asks. On iPhone the status line has no box and
+  shares one row with a single floating pill; with more pills, or at accessibility text sizes,
+  it sits above them.
   Delete Lead (`resolveLeadSourcesForDelete`) strictly verifies the Lead's own computer while
   degrading unrelated unreachable/unavailable non-owner Cloud boxes to `off` without waking them.
 - **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when

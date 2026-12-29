@@ -210,6 +210,7 @@ import { createMockExternalSessionsApi } from "./browserMockExternalSessions";
 import { applyBrowserMockToolsPane } from "./browserMockToolsPane";
 import { applyBrowserMockToolUse } from "./browserMockToolUse";
 import { applyBrowserMockDeleteUx } from "./browserMockDeleteUx";
+import { applyBrowserMockLeadFooter, browserMockLeadFooterEvents } from "./browserMockLeadFooter";
 import { attachBrowserRuntimeBridge } from "./browserRuntimeBridge";
 import { rendererPlatformAttribute } from "./lib/platform";
 import { applyHostedWebZoom } from "./lib/webZoom";
@@ -5707,6 +5708,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
     ...browserMockScoutPrLinkEvents(sessionId),
     ...browserMockScoutChildEvents(sessionId),
     ...browserMockTeamStartEvents(sessionId, base.at(-1)?.timestamp ?? null),
+    ...browserMockLeadFooterEvents(sessionId),
     ...(browserMockSentEvents.get(sessionId) ?? []),
   ];
 }
@@ -15357,6 +15359,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   // `?mockToolUse=`: the tools each session uses now (row, chat and CLI header marks).
   applyBrowserMockToolUse(w.ade, { sessions: MOCK_SESSIONS });
   applyBrowserMockDeleteUx(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS }); // `?mockDeleteUx=1`: synthetic delete/manage UX fixture
+  applyBrowserMockLeadFooter({ sessions: MOCK_SESSIONS }); // `?mockLeadFooter=`: a Lead's working line
   void attachBrowserRuntimeBridge();
   if (browserMockBrainDownScenario() === "updating") {
     // After the mock project has opened; that open clears transition errors.

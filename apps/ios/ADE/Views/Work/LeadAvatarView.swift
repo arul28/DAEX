@@ -73,7 +73,7 @@ struct WorkLeadStatus: Equatable, Hashable, Sendable {
 /// Derives both avatar appearance and urgency for a Lead and its crew in one
 /// pass. Applies Lead precedence (`needsYou > running > failed`) from
 /// `crew.needsYouCount` and `crew.runningCount` while ignoring historical child
-/// failures superseded by a later clean Lead completion and keeping genuine
+/// failures the Lead has moved on from and keeping genuine
 /// unresolved failures surfaced via `hasUnresolvedFailure` even beside work.
 func workLeadStatus(
   session: TerminalSessionSummary,
@@ -92,18 +92,12 @@ func workLeadStatus(
   let atWork = isLeadRunning || activeCrewCount > 0
   let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
   let leadOwnFailed = phase == .failed && !interrupted
-  // Clean recovery timestamp: only a completed clean Lead turn (`idleSinceAt`)
-  // counts — never `lastActivityAt`, which advances on in-progress turns and
-  // idle bookkeeping (scheduled-work updates, metadata edits, etc.).
-  let leadCleanRecoveryAt: Date? = {
-    guard !leadOwnFailed && !interrupted else { return nil }
-    return workParsedDate(summary?.idleSinceAt ?? session.chatIdleSinceAt)
-  }()
-  let childFailedSuperseded: Bool = {
-    guard let recovery = leadCleanRecoveryAt, let childFail = crew?.latestFailedAt else { return false }
-    return recovery > childFail
-  }()
-  let unresolvedChildFailed = crew?.status == .failed && !childFailedSuperseded
+  let settledAt = workLeadFailuresSettledAt(
+    session: session, summary: summary, state: canonical,
+    latestOwnChildStartedAt: crew?.latestOwnChildStartedAt
+  )
+  let childFailureSettled = settledAt.flatMap { settled in crew?.latestFailedAt.map { $0 < settled } } ?? false
+  let unresolvedChildFailed = crew?.status == .failed && !childFailureSettled
   let hasUnresolvedFailure = leadOwnFailed || unresolvedChildFailed
   let hasFailed = hasUnresolvedFailure && !needsYou && !atWork
   let isWaiting = !atWork && !needsYou && !hasFailed && (
