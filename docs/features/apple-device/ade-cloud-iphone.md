@@ -507,9 +507,13 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   view (no rail, no 3D). Desktop reaches `cloud_phone` by its runtime pin; web
   through `cloudPhone.*` sync commands on the chat's machine.
 - **Status card and top bar** share `renderer/state/cloudPhoneLive.ts`. The card
-  (`CloudPhoneStatusCard.tsx`) has the model and time on beside Stop, then the
-  credits left, the price and the idle stop. In the last 90 s the countdown is
-  its title, beside Keep on. The pane
+  (`CloudPhoneStatusCard.tsx`) floats over the pane's one backdrop, with the
+  stage below it: a native view lies over everything the pane draws, so the
+  flat screen must never reach the card. It has the model and time on beside
+  Stop, then what the phone uses now and the idle stop. In the last 90 s the
+  countdown stands where the time on was, beside Keep on (under the buttons in
+  a narrow pane), and nothing else moves. The credits left show only while no
+  phone runs, and in the rail's menu. The pane
   reads every 30 s while running; the top bar on focus, every 30 s while
   running, every 2 minutes otherwise, never while hidden. The countdown is the
   earliest stop, since another machine may use the phone.
