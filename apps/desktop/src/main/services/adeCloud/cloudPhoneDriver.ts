@@ -28,7 +28,7 @@ import { isPathInside } from "../shared/pathCompare";
 import { markExpected } from "../../../shared/expectedError";
 import type { CloudProvider } from "./cloudProvider";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
-import type { NomacProjectSyncPlan, ProjectFiles } from "./cloudPhonePack";
+import type { NomacProjectSyncPlan, ProjectFiles, ScopedSync } from "./cloudPhonePack";
 
 export const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
 export const STOREKIT_FILENAME_PATTERN = /^[A-Za-z0-9._ -]{1,120}\.storekit$/i;
@@ -333,8 +333,14 @@ export type CloudPhoneNomacPrefetch = {
 export type CloudPhoneRunInput = {
   /** Packed project tarball, or a lazy thunk that packs `.tar.gz` only when an archive upload is actually needed. */
   project: CloudPhonePacked | (() => Promise<CloudPhonePacked>);
-  /** Pre-enumerated project file listing (avoids redundant `git ls-files` walks during NoMac git/delta sync). */
+  /** The files that go up, already listed: the app's own and what it uses (`cloudPhoneUploadScope.ts`), or the whole project's. */
   projectFiles?: ProjectFiles;
+  /** The workspace those files sync to, and how to list them again. */
+  scopedSync?: ScopedSync;
+  /** Set by the driver when the phone checked out the whole repository itself, so nothing narrower went up. */
+  checkedOut?: boolean;
+  /** Set when only what changed was sent: the size of the whole list the phone now has, as last read. */
+  synced?: { files: number; bytes: number };
   /** Pre-started NoMac git/delta sync preparation overlapped with phone boot. */
   nomacPrefetch?: CloudPhoneNomacPrefetch;
   /** Local project root when available (enables incremental delta sync and `/sync/git` fast paths). */

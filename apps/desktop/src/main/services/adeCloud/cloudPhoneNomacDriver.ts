@@ -34,7 +34,7 @@ import {
   type CloudPhoneToolAnswer,
   type VerifiedStoreKitFile,
 } from "./cloudPhoneDriver";
-import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry, type ProjectFiles } from "./cloudPhonePack";
+import { detectCleanGitRemote, prepareNomacDeltaSync, type NomacManifestEntry, type ScopedSync } from "./cloudPhonePack";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
 import { BRAND } from "../../../shared/brand";
 
@@ -893,11 +893,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   /**
    * Fast Path A: `/sync/git` when `root` is on a clean pushed commit at a
-   * public GitHub/GitLab/Bitbucket remote (zero archive upload). Returns the
+   * public GitHub/GitLab/Bitbucket remote (zero archive upload). The phone
+   * checks out the whole commit, so the whole project is compared, never a
+   * narrowed list, and its workspace is the checkout's own. Returns the
    * workspace root on success, or null to fall back cleanly (e.g. private repo
    * or checkout became dirty/moved during phone boot).
    */
-  async function tryGitSync(phone: CloudPhoneHeld, root: string, _preEnumerated?: ProjectFiles, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
+  async function tryGitSync(phone: CloudPhoneHeld, root: string, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
     let remote: { url: string; ref: string } | null;
     if (prefetch) {
       const prefetched = await prefetch.gitRemote();
@@ -938,7 +940,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * packing & uploading full project tarballs on repeat `app_run` / `tests_run`.
    * Returns workspace root on success, or null (unsupported, or a file changed meanwhile) so caller falls back.
    */
-  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, _preEnumerated?: ProjectFiles, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
+  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, input: CloudPhoneRunInput): Promise<string | null> {
+    const { scopedSync, nomacPrefetch: prefetch } = input;
     let plan: Awaited<ReturnType<typeof prepareNomacDeltaSync>> | null = null;
     if (prefetch) {
       const prefetched = await prefetch.deltaPlan();
@@ -954,7 +957,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
     }
     if (!plan) {
-      plan = await prepareNomacDeltaSync(root).catch((error: unknown) => {
+      plan = await prepareNomacDeltaSync(root, undefined, undefined, scopedSync).catch((error: unknown) => {
         ctx.logger?.warn?.("cloud_phone.nomac_sync_delta_prepare_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;
       });
@@ -1055,6 +1058,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (placed.status !== 200) throw failureOf(placed, "Applying synced project files");
       if (placed.body?.state === "done" && typeof placed.body.root === "string") {
         ctx.logger?.info?.("cloud_phone.nomac_sync_delta", { files: plan.entries.length, sent: missing.length });
+        input.synced = { files: plan.entries.length, bytes: plan.entries.reduce((sum, entry) => sum + entry.size, 0) };
         return placed.body.root;
       }
       if (placed.body?.state !== "running") throw new CloudPhoneError(`Syncing the project failed: ${why}.`, "fetch_failed");
@@ -1066,9 +1070,11 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   /** Syncs the project using `/sync/git` -> incremental delta sync -> lazy full tarball fallback. */
   async function syncProject(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<string> {
     if (input.root) {
-      const gitRoot = await tryGitSync(phone, input.root, input.projectFiles, input.nomacPrefetch);
+      const gitRoot = await tryGitSync(phone, input.root, input.nomacPrefetch);
+      input.checkedOut = gitRoot !== null;
+      input.synced = undefined;
       if (gitRoot) return gitRoot;
-      const deltaRoot = await tryDeltaSync(phone, input.root, input.projectFiles, input.nomacPrefetch);
+      const deltaRoot = await tryDeltaSync(phone, input.root, input);
       if (deltaRoot) return deltaRoot;
     }
     return (await uploadPacked(phone, await resolvePackedProject(input.project), input.name, "the project")).root;

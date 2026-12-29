@@ -75,7 +75,7 @@ import {
   DEVICE_BUILD,
   appDigest,
   bundleIdOfApp,
-  cacheKeyOf,
+  cloudPhoneCacheKey,
   cloudPhoneCanonicalRepoName,
   cloudPhoneProjectName,
   detectCleanGitRemote,
@@ -86,7 +86,10 @@ import {
   prepareNomacDeltaSync,
   type PackedProject,
   type PlannedProject,
+  type PreparedProject,
   type ProjectFiles,
+  type ScopedSync,
+  type UploadScopeName,
   supportedPlatformOf,
   writeOutput,
 } from "./cloudPhonePack";
@@ -2616,19 +2619,35 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * When a ready phone is already held, delta hashing stays lazy until `/sync/git` declines so
    * clean public checkouts on a warm phone pay zero SHA-256 cost.
    */
-  function createNomacPrefetch(root: string, files: ProjectFiles | undefined, alreadyReady: boolean, signal?: AbortSignal): CloudPhoneNomacPrefetch {
-    const gitRemotePromise = detectCleanGitRemote(root, files, signal).catch(() => null);
+  function createNomacPrefetch(root: string, prepared: PreparedProject | undefined, alreadyReady: boolean, signal?: AbortSignal): CloudPhoneNomacPrefetch {
+    // A checkout is the whole commit: compared with the whole project's listing, whatever goes up otherwise.
+    const gitRemotePromise = detectCleanGitRemote(root, prepared?.repositoryFiles, signal).catch(() => null);
+    const scoped = prepared ? scopedSyncOf(prepared) : undefined;
     let deltaPlanPromise: Promise<Awaited<ReturnType<typeof prepareNomacDeltaSync>> | null> | null = alreadyReady
       ? null
-      : prepareNomacDeltaSync(root, files, signal).catch(() => null);
+      : prepareNomacDeltaSync(root, prepared?.projectFiles, signal, scoped).catch(() => null);
     return {
       gitRemote: () => gitRemotePromise,
       deltaPlan: () => {
-        // When lazily started after phone boot (`alreadyReady`), re-enumerate fresh rather than trusting pre-boot `files`.
-        deltaPlanPromise ??= prepareNomacDeltaSync(root, undefined, signal).catch(() => null);
+        // When lazily started after phone boot (`alreadyReady`), re-enumerate fresh rather than trusting the pre-boot listing.
+        deltaPlanPromise ??= prepareNomacDeltaSync(root, undefined, signal, scoped).catch(() => null);
         return deltaPlanPromise;
       },
     };
+  }
+
+  const scopedSyncOf = (prepared: PreparedProject): ScopedSync => ({ workspaceKey: prepared.scope.workspaceKey, relist: prepared.relistScope });
+
+  /** What goes up and why, by counts and the reason's code alone: its words name files. */
+  function logUploadScope(prepared: PreparedProject): void {
+    deps.logger?.info?.("cloud_phone.upload_scope", {
+      mode: prepared.scope.mode,
+      files: prepared.projectFiles.files.length,
+      bytes: totalSourceBytes(prepared.projectFiles),
+      projectFiles: prepared.repositoryFiles.files.length,
+      projectBytes: totalSourceBytes(prepared.repositoryFiles),
+      ...(prepared.scope.fallbackReason ? { reason: prepared.scope.fallbackReason.split(":", 1)[0] } : {}),
+    });
   }
 
   const totalSourceBytes = (files: ProjectFiles | undefined): number => {
@@ -2661,7 +2680,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       lockfiles: string[];
       fingerprint: string;
       scheme?: string;
-      projectFiles?: ProjectFiles;
+      prepared?: PreparedProject;
+      scope?: UploadScopeName;
       project: CloudPhoneRunInput["project"];
       packedBytes: () => number;
       cleanup: () => Promise<void>;
@@ -2669,11 +2689,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     }) => {
       // Mutable NoMac workspace names (`name`) and per-tree reuse maps (`lastBuilds`)
       // stay scoped per worktree/checkout root; truly content-addressed dependency caches (`cacheKey`)
-      // share the canonical repo ID across lanes/worktrees.
-      const name = cloudPhoneProjectName(root);
+      // share the canonical repo ID across lanes/worktrees. A narrowed upload has its own of each (`scope`).
       const canonicalCacheName = cloudPhoneCanonicalRepoName(root);
       const effectiveScheme = scheme ?? meta.scheme;
-      const buildKey = `${name}\0${meta.sub ?? ""}\0${effectiveScheme ?? ""}`;
+      const placeOf = (scope: UploadScopeName | undefined, builtScheme: string | undefined) => {
+        const name = cloudPhoneProjectName(root, scope);
+        return { name, cacheKey: cloudPhoneCacheKey(canonicalCacheName, meta.sub, scope), buildKey: `${name}\0${meta.sub ?? ""}\0${builtScheme ?? ""}` };
+      };
+      const { name, cacheKey, buildKey } = placeOf(meta.scope, effectiveScheme);
       const reuseKey = (fingerprint: string): string => `${fingerprint}\0${configuration ?? ""}\0${xcode ?? ""}`;
       // An Expo app's native code, for a Debug build with a dev client or a Release one (which an unnamed configuration is).
       const nativeKind = !meta.expo ? null : devClient ? "debug" as const : !configuration || configuration === "Release" ? "release" as const : null;
@@ -2681,14 +2704,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const native = nativeKind ? () => (nativeRead ??= expoNativeFingerprint({
         root, appDir: path.join(root, meta.sub ?? ""), kind: nativeKind, lockfiles: meta.lockfiles, ...(deps.logger?.warn ? { logger: { warn: (event, info) => deps.logger?.warn?.(event, info) } } : {}),
       })) : undefined;
+      const reuseKeyOf = (place: string): string => (devClient ? `${place}\0dev-client` : place);
       // Only a dev client loads its JavaScript from a dev server, so only it may take another source's build.
       const reuse: BuildReuse = {
-        key: devClient ? `${buildKey}\0dev-client` : buildKey, fingerprint: reuseKey(meta.fingerprint), planned: reuseKey(meta.fingerprint),
+        key: reuseKeyOf(buildKey), fingerprint: reuseKey(meta.fingerprint), planned: reuseKey(meta.fingerprint),
         ...(devClient && native ? { native } : {}), ...(clean ? { fresh: true } : {}),
       };
       const input: CloudPhoneRunInput = {
         project: meta.project,
-        ...(meta.projectFiles ? { projectFiles: meta.projectFiles } : {}),
+        ...(meta.prepared ? { projectFiles: meta.prepared.projectFiles, scopedSync: scopedSyncOf(meta.prepared) } : {}),
         root,
         name,
         ...(meta.sub ? { sub: meta.sub } : {}),
@@ -2700,7 +2724,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         builds: meta.expo ? ["expo"] : [],
         ...(meta.expo ? { expo: true } : {}),
         lockfiles: meta.lockfiles,
-        cacheKey: cacheKeyOf(canonicalCacheName, meta.sub),
+        cacheKey,
         ...(xcode ? { xcode } : {}),
         fingerprint: meta.fingerprint,
         ...(native ? { nativeFingerprint: native } : {}),
@@ -2711,14 +2735,22 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         input.project = async () => {
           const packed = await rawThunk();
           meta.syncPreparedMeta?.(input);
+          // An edit during the wait can change what goes up, and so where.
+          const place = placeOf(meta.prepared?.scope ?? meta.scope, input.scheme);
+          input.name = place.name;
+          input.cacheKey = place.cacheKey;
+          reuse.key = reuseKeyOf(place.buildKey);
           if (packed.fingerprint) reuse.fingerprint = reuseKey(packed.fingerprint);
           return packed;
         };
       }
+      // Where the phone checked out the repository itself, that is what it got, not the narrower list.
+      const checkedOut = (): ProjectFiles | undefined => (input.checkedOut ? meta.prepared?.repositoryFiles : undefined);
       return {
-        get count() { return meta.count(); },
+        get count() { return checkedOut()?.files.length ?? input.synced?.files ?? meta.count(); },
+        prepared: meta.prepared,
         fingerprint: meta.fingerprint,
-        packedBytes: meta.packedBytes,
+        packedBytes: () => (input.checkedOut && meta.prepared ? totalSourceBytes(checkedOut()) : input.synced?.bytes ?? meta.packedBytes()),
         cleanup: meta.cleanup,
         input,
         buildKey,
@@ -2728,6 +2760,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const prepareFromPlan = async (plan: PlannedProject, signal?: AbortSignal) => {
       if (plan.prepare) {
         const prepared = await plan.prepare(signal);
+        logUploadScope(prepared);
         let packedFile: string | null = null;
         let packedSize: number | null = null;
         let packingPromise: Promise<CloudPhonePacked & { fingerprint: string }> | null = null;
@@ -2753,6 +2786,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         };
         const syncPreparedMeta = (targetInput: CloudPhoneRunInput): void => {
           targetInput.projectFiles = prepared.projectFiles;
+          targetInput.scopedSync = scopedSyncOf(prepared);
           targetInput.lockfiles = prepared.lockfiles;
           if (!scheme) {
             if (prepared.scheme) targetInput.scheme = prepared.scheme;
@@ -2767,7 +2801,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           lockfiles: prepared.lockfiles,
           fingerprint: prepared.fingerprint,
           ...(prepared.scheme ? { scheme: prepared.scheme } : {}),
-          projectFiles: prepared.projectFiles,
+          prepared,
+          scope: prepared.scope,
           project: lazyPack,
           packedBytes: () => packedSize ?? totalSourceBytes(prepared.projectFiles),
           cleanup,
@@ -2783,6 +2818,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         lockfiles: packed.lockfiles,
         fingerprint: packed.fingerprint,
         ...(packed.scheme ? { scheme: packed.scheme } : {}),
+        ...(packed.scope ? { scope: packed.scope } : {}),
         project: packed,
         packedBytes: () => packed.size,
         cleanup: () => removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed"),
@@ -2795,6 +2831,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       lockfiles: packed.lockfiles,
       fingerprint: packed.fingerprint,
       ...(packed.scheme ? { scheme: packed.scheme } : {}),
+      ...(packed.scope ? { scope: packed.scope } : {}),
       project: packed,
       packedBytes: () => packed.size,
       cleanup: () => removePackedFile(packed.file, deps.logger, "cloud_phone.project_cleanup_failed"),
@@ -3838,7 +3875,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (input.root && !command.cancelled()) {
           const heldNow = heldFor(slot);
           const alreadyReady = Boolean(heldNow && Date.now() - heldNow.checkedAt < READY_TRUST_MS);
-          input.nomacPrefetch = createNomacPrefetch(input.root, input.projectFiles, alreadyReady, command.signal);
+          input.nomacPrefetch = createNomacPrefetch(input.root, preparedBuild.prepared, alreadyReady, command.signal);
         }
         const answer = await withPhone(chatSessionId, (phone, driver) => {
           devClientBySlot.delete(slot);
@@ -4086,17 +4123,23 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (plan.expo) return textAnswer(`The cloud iPhone runs XCTest suites of Xcode projects, not an Expo app's tests. Run them where you work (npx jest), or drive the app with ${BRAND.CLI} apple launch and ${BRAND.CLI} apple act.`, true);
         let testSub: string | undefined;
         let testFingerprint: string;
-        let testProjectFiles: ProjectFiles | undefined;
+        let testPrepared: PreparedProject | undefined;
+        let testScope: UploadScopeName | undefined;
+        let testInput: CloudPhoneRunInput | undefined;
         let testProject: CloudPhoneRunInput["project"];
         if (plan.prepare) {
           const prepared = await plan.prepare(command.signal);
           testSub = prepared.sub;
           testFingerprint = prepared.fingerprint;
-          testProjectFiles = prepared.projectFiles;
+          testPrepared = prepared;
+          testScope = prepared.scope;
+          logUploadScope(prepared);
           testProject = () => {
             if (!packState.promise) {
               const attempt = prepared.packTar(command.signal).then((packed) => {
                 packState.file = packed.file;
+                // An edit during the wait can change what goes up, and so where.
+                if (testInput) testInput.name = cloudPhoneProjectName(root, prepared.scope);
                 return packed;
               });
               packState.promise = attempt;
@@ -4111,22 +4154,25 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           packState.file = packed.file;
           testSub = packed.sub;
           testFingerprint = packed.fingerprint;
+          testScope = packed.scope;
           testProject = packed;
         }
         return await joinSameWork(command, chatSessionId, ["tests", root, testSub, testFingerprint, scheme, only], async () => {
           const heldNow = heldFor(slot);
           const alreadyReady = Boolean(heldNow && Date.now() - heldNow.checkedAt < READY_TRUST_MS);
-          const nomacPrefetch = !command.cancelled() ? createNomacPrefetch(root, testProjectFiles, alreadyReady, command.signal) : undefined;
-          return explainBuildFailure(await withPhone(chatSessionId, (phone, driver) => abilityCall(driver.test, "tests").call(driver, phone, {
+          const nomacPrefetch = !command.cancelled() ? createNomacPrefetch(root, testPrepared, alreadyReady, command.signal) : undefined;
+          const input: CloudPhoneRunInput & { only?: string } = {
             project: testProject,
-            ...(testProjectFiles ? { projectFiles: testProjectFiles } : {}),
+            ...(testPrepared ? { projectFiles: testPrepared.projectFiles, scopedSync: scopedSyncOf(testPrepared) } : {}),
             ...(nomacPrefetch ? { nomacPrefetch } : {}),
             root,
-            name: cloudPhoneProjectName(root),
+            name: cloudPhoneProjectName(root, testScope),
             ...(testSub ? { sub: testSub } : {}),
             ...(scheme ? { scheme } : {}),
             ...(only ? { only } : {}),
-          }), "tests", { slot, command }));
+          };
+          testInput = input;
+          return explainBuildFailure(await withPhone(chatSessionId, (phone, driver) => abilityCall(driver.test, "tests").call(driver, phone, input), "tests", { slot, command }));
         });
       } finally {
         command.release();

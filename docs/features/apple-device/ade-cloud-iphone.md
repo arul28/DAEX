@@ -23,6 +23,7 @@ access, credits and limits; clients only show the answer.
 | `apps/account-directory/src/cloud/credits.ts` | Credit rate (`PHONE_CREDIT_MILLI_PER_MINUTE`) and charging. |
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `cloudPhoneEligibility.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds per-slot phone tokens, lazy archive packing, and per-slot stop/launch isolation); ability-based eligibility and daily spend-cap enforcement; what a build uploads; the `.zip` an app is registered from. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneUploadScope.ts`, `cloudPhoneUploadScopeParse.ts` | Which of a repository's files a build of one app needs (`resolveUploadScope`), and the parsers it reads projects, scripts and manifests with. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts` | Run bookkeeping and chat notices. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneViewHost.ts`, `cloudPhoneNomacSurface.ts` | The provider's own page for the desktop pane, when the phone has no direct link: a native view over the flat screen, or a hidden window whose GPU frames 3D draws. |
@@ -820,6 +821,36 @@ in points.
   appends LF copies to a plain tar, gzipped in Node. `install --app` on
   Windows sends each Mach-O binary and `#!` script of the bundle executable.
 
+## What a launch uploads
+
+An app at the repository's root sends every file `projectFiles` allows. For an
+app in a folder, `resolveUploadScope` picks from that same list, never adding to
+it: the app's folder, the manifests, lockfiles and tool settings above it, and
+everything they name, followed until nothing new turns up (Xcode projects and
+workspaces, build settings, build phases and the scripts they run, file lists,
+`Package.swift`, `Podfile`, `package.json` workspaces, `.xcconfig`,
+`project.yml`, symlinks). Paths stay relative to the repository. DAEX's own
+`apps/ios` (2026-12-29): 13,268 files to 1,371, and 195 MB packed to 34 MB.
+
+- **Unsure means everything.** A path worked out only when a script runs, an
+  unknown `$VAR`, a manifest that can't be read, or a path that leaves the
+  repository sends the full list (`mode: "full"` with a `fallbackReason`).
+  Reading a new kind of file must follow the same rule: throw `ScopeUnclear`,
+  never skip. The log event `cloud_phone.upload_scope` has the counts and the
+  reason's code, no file names.
+- **A narrowed upload has its own workspace.** NoMac writes only what changed
+  since the last archive of the same workspace name. A narrowed upload that
+  shared the full project's name lost a build script on 2026-12-09. The NoMac
+  project id and archive name, and Revyl's cache key, now come from
+  `uploadWorkspaceKey` (repository, app folder, `narrow-v1`). Change what
+  narrowing means and you must change `narrow-v1`. Full uploads keep their old
+  names.
+- **Every relist works the scope out again**, so a file added to
+  `project.pbxproj` while the phone boots is sent. An archive whose scope changed
+  while it was packed is packed again, up to 4 times.
+- A clean public repository that NoMac fetches from Git is a full checkout, and
+  is reported as one.
+
 ## Limits
 
 - Three models: iPhone 17 Pro (default), iPhone 17 Pro Max, iPad Pro 11-inch
@@ -834,11 +865,7 @@ in points.
   A control view on any computer or the phone app marks the phone
   (`cloud_phones.person_at`, migration 0110, `personAt` in its state), and the
   holder's brain reads that mark before it stops the phone, so a person
-  driving it through another computer is never stopped. A launch still sends the whole repository
-  (DAEX's own: 226 MB packed). Sending only a self-contained app folder (29
-  MB) was tried on 2026-12-09 and reverted: NoMac unpacked the narrowed archive
-  without one of its files (`Scripts/validate-posthog-project-token.sh`, in the
-  archive but missing on the phone), so its build failed.
+  driving it through another computer is never stopped. See "What a launch uploads" for how much it sends.
 - Upload at most 2 GB packed. NoMac keeps the account's workspace 48 hours after
   last use; a stop removes the phone's apps but keeps the project and build
   cache.
