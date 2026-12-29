@@ -1,4 +1,4 @@
-import { Suspense, forwardRef, useEffect, useRef, useState, type MouseEvent } from "react";
+import { Suspense, forwardRef, useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
 import { ArrowClockwise, Check, CircleNotch, Clipboard, Copy, DownloadSimple, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
@@ -617,6 +617,7 @@ function PendingImageAttachmentPreview({
  */
 function FileAttachmentChip({
   attachment,
+  transferring,
   toneClassName,
   sizeBytes,
   machinePin,
@@ -626,6 +627,7 @@ function FileAttachmentChip({
   onHoverChange,
 }: {
   attachment: AgentChatFileRef;
+  transferring: boolean;
   toneClassName: string;
   sizeBytes?: number;
   machinePin: OpenProjectBinding | null;
@@ -717,6 +719,7 @@ function FileAttachmentChip({
     );
   }
   const { icon: Icon, color } = getFileIcon(name);
+  const icon = <Icon size={13} weight="bold" style={{ color }} className="shrink-0" />;
   const sizeLabel = typeof sizeBytes === "number" && Number.isFinite(sizeBytes)
     ? formatAttachmentSize(sizeBytes)
     : null;
@@ -751,7 +754,7 @@ function FileAttachmentChip({
         });
       }}
     >
-      <Icon size={13} weight="bold" style={{ color }} className="shrink-0" />
+      {transferring ? <TransferStatus name={name} className="size-[13px]">{icon}</TransferStatus> : icon}
       <span className="min-w-0 max-w-[240px] truncate text-[11px] font-medium text-fg/85">
         {middleTruncateFilename(name)}
       </span>
@@ -876,8 +879,30 @@ function ImageUrlAttachmentChip({
   );
 }
 
+function TransferStatus({ name, className, children }: { name: string; className: string; children?: ReactElement }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 500);
+    return () => window.clearTimeout(timer);
+  }, []);
+  if (!visible) return children ?? null;
+  return (
+    <span
+      role="status"
+      className={cn("pointer-events-none inline-flex shrink-0 items-center justify-center", className)}
+    >
+      <CircleNotch size={12} weight="bold" className="motion-safe:animate-spin" aria-hidden />
+      <span className="sr-only">Copying {name} to the selected machine</span>
+    </span>
+  );
+}
+
 type ChatAttachmentTrayProps = {
   attachments: AgentChatFileRef[];
+  transferPaths?: ReadonlySet<string> | null;
+  /** Keep the remove control, but do not read a path without a known owner. */
+  unverifiedPaths?: ReadonlySet<string> | null;
+  previewOwner?: (path: string) => OpenProjectBinding | null;
   contextAttachments?: AgentChatContextAttachment[];
   pendingImageAttachments?: ChatAttachmentPendingImage[];
   imagePreviewUrls?: Record<string, string | undefined>;
@@ -920,6 +945,9 @@ type ChatAttachmentTrayProps = {
 
 export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayProps>(function ChatAttachmentTray({
   attachments,
+  transferPaths,
+  unverifiedPaths,
+  previewOwner = attachmentMachine,
   contextAttachments = [],
   pendingImageAttachments = [],
   imagePreviewUrls = {},
@@ -1009,11 +1037,36 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
             />
           );
         }
+        if (onRemove && unverifiedPaths?.has(attachment.path)) {
+          const name = attachmentName(attachment.path);
+          return (
+            <span key={itemKey} className={cn("inline-flex max-w-full items-center gap-2 rounded-full border px-2.5 py-1.5", chipTone)}>
+              <span className="max-w-[240px] truncate text-[11px]">{middleTruncateFilename(name)}</span>
+              <button type="button" aria-label={`Remove ${name}`} onClick={() => onRemove(attachment.path)}>
+                <X size={12} weight="bold" />
+              </button>
+            </span>
+          );
+        }
         // A draft can include a file staged on another computer until it is copied.
-        const ownerPin = (onRemove ? attachmentMachine(attachment.path) : null) ?? machinePin;
+        const ownerPin = (onRemove ? previewOwner(attachment.path) : null) ?? machinePin;
+        const transferring = Boolean(onRemove && transferPaths?.has(attachment.path));
+        // Keep the same wrapper and key throughout a move so the preview
+        // stays mounted. Progress never takes up space in the tray.
+        const withTileStatus = (position: string, item: ReactElement) => !onRemove ? item : (
+          <div key={itemKey} className="relative inline-flex max-w-full">
+            {item}
+            {transferring && (
+              <TransferStatus
+                name={attachmentName(attachment.path)}
+                className={cn("absolute size-4 rounded-full bg-black/75 text-white", position)}
+              />
+            )}
+          </div>
+        );
         if (attachment.type === "image") {
           const annotation = annotationCallbacksFor(annotationHandlers, { id: draftId, path: attachment.path });
-          return (
+          return withTileStatus("bottom-1 right-1",
             <ImageAttachmentPreview
               key={itemKey}
               attachment={attachment}
@@ -1033,7 +1086,9 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
         // images; a sent message keeps its chip (and its inline audio player).
         const media = onRemove ? attachmentMedia(attachment, attachment.path) : null;
         if (media && onRemove) {
-          return (
+          // Leave the bottom label, top-right remove button and video play glyph clear.
+          const position = media.kind === "video" ? "left-1 top-1/2 -translate-y-1/2" : "left-1 top-1";
+          return withTileStatus(position,
             <MediaAttachmentTile
               key={itemKey}
               attachment={attachment}
@@ -1052,6 +1107,7 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
           <FileAttachmentChip
             key={itemKey}
             attachment={attachment}
+            transferring={transferring}
             toneClassName={chipTone}
             sizeBytes={attachmentSizes[attachment.path]}
             machinePin={ownerPin}

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type Dispatch,
@@ -21,13 +22,22 @@ import {
   stripDataUrlPrefix,
 } from "../../lib/visualContextFormatting";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
-import { attachmentMachine, draftAttachmentSource, rememberAttachmentMachine, rememberDraftAttachmentSource } from "./draftAttachmentSources";
+import {
+  attachmentMachine,
+  draftAttachmentSource,
+  isRecentDraftAttachmentPath,
+  rememberAttachmentMachine,
+  rememberDraftAttachmentSource,
+} from "./draftAttachmentSources";
 import type { AgentChatApi } from "./agentChatApi";
 import { readAttachmentStagingMode } from "./chatAttachmentStaging";
 import type { ChatNoticeAction } from "./chatNotice";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
 import { isHeldAttachmentPath } from "./heldChatAttachments";
+import { onAccountScopeChange } from "../../state/accountScopedStorage";
 
 
 export type DraftAttachmentMachineScope = {
@@ -126,8 +136,13 @@ export async function copyDraftAttachmentsToMachine(args: {
   targetBinding: OpenProjectBinding;
   api?: Pick<AgentChatApi, "stageBrowserAttachment" | "saveTempAttachment" | "stageFileAttachment" | "getAttachmentStagingMode">;
   onTarget?: <T>(write: (pin: OpenProjectBinding) => Promise<T>) => Promise<T>;
+  /** Draft switches only. A send owns its own route and lifetime. */
+  cancelled?: () => boolean;
 }): Promise<AgentChatLocalFileRef[]> {
   const api = args.api ?? window.ade.agentChat;
+  const checkCurrent = () => {
+    if (args.cancelled?.()) throw new Error("Attachment transfer cancelled.");
+  };
   const onTarget = args.onTarget ?? (<T>(write: (pin: OpenProjectBinding) => Promise<T>) => write(args.targetBinding));
   // One run on the target per file: the staging probe and the copy both go
   // to the pin the route reached (a woken computer's, on a send).
@@ -136,8 +151,10 @@ export async function copyDraftAttachmentsToMachine(args: {
     source: ReturnType<typeof draftAttachmentSource>,
     pin: OpenProjectBinding,
   ): Promise<{ path: string }> => {
+    checkCurrent();
     const readBack = async (sourceBinding: OpenProjectBinding) => {
       const { dataUrl } = await readAttachmentImageDataUrl(attachment.path, sourceBinding);
+      checkCurrent();
       const filename = attachment.path.split(/[\\/]/).pop() || "attachment.png";
       return api.saveTempAttachment({ data: stripDataUrlPrefix(dataUrl), filename }, pin);
     };
@@ -147,8 +164,13 @@ export async function copyDraftAttachmentsToMachine(args: {
     if (source?.kind === "bytes") return api.saveTempAttachment({ data: source.data, filename: source.filename }, pin);
     if (source?.kind === "browser") {
       const { mode } = await readAttachmentStagingMode(pin, api);
+      checkCurrent();
       if (mode === "chunked" && api.stageBrowserAttachment) {
-        return api.stageBrowserAttachment({ file: source.file, filename: source.filename }, pin);
+        return api.stageBrowserAttachment({
+          file: source.file,
+          filename: source.filename,
+          cancelled: args.cancelled,
+        }, pin);
       }
       if (attachment.type === "image" && sourceBinding) return readBack(sourceBinding);
       throw new Error("This machine cannot receive browser files. Update it and try again.");
@@ -158,6 +180,7 @@ export async function copyDraftAttachmentsToMachine(args: {
       // host (or a relay route) takes base64 alone. An image can still be
       // read back from the machine it was saved on.
       const { mode } = await readAttachmentStagingMode(pin, api);
+      checkCurrent();
       if (mode === "upload" || mode === "copy") return api.stageFileAttachment({ sourcePath: source.sourcePath, filename: source.filename }, pin);
       if (attachment.type !== "image" || !sourceBinding) {
         throw new Error(`${BRAND.NAME} on that machine can't receive files from this computer; attach it again there`);
@@ -170,6 +193,7 @@ export async function copyDraftAttachmentsToMachine(args: {
   return Promise.all(args.attachments.map(async (attachment) => {
     const source = draftAttachmentSource(attachment.path);
     const { path } = await onTarget((pin) => copyOn(attachment, source, pin));
+    checkCurrent();
     if (source) rememberDraftAttachmentSource(path, source);
     rememberAttachmentMachine(path, args.targetBinding);
     return { ...attachment, path };
@@ -212,16 +236,39 @@ function leftBehindMessage(args: {
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
+type DraftCopy = {
+  paths: Map<string, string>;
+  inFlight?: Promise<AgentChatLocalFileRef>;
+};
+
+// Only a staged, immutable source can stand for the same bytes later. A
+// native path picked for a remote project may still refer to the user's
+// editable file. A saved draft alone doesn't establish source identity.
+function reusablePath(attachment: AgentChatLocalFileRef, copy: DraftCopy, target: OpenProjectBinding): string | null {
+  const source = draftAttachmentSource(attachment.path);
+  // Keep no more routes than the bounded source/owner caches still know.
+  for (const [key, path] of copy.paths) {
+    if (!source || draftAttachmentSource(path) !== source || attachmentMachine(path)?.key !== key
+      || !isRecentDraftAttachmentPath(path)) copy.paths.delete(key);
+  }
+  if (source?.kind === "local" && attachmentMachine(source.sourcePath)?.kind !== "local") return null;
+  return copy.paths.get(target.key) ?? null;
+}
+
 export function useDraftAttachmentTransfer(args: {
   enabled: boolean;
   machine: {
     id: string;
     name: string;
     binding: OpenProjectBinding | null;
+    /** A personal chat's own API: the copies are saved through it. Absent: the project API. */
+    api?: AgentChatApi;
   };
   scopeKey: string;
   scopeReady: boolean;
   attachments: AgentChatFileRef[];
+  attachmentsRef: MutableRefObject<AgentChatFileRef[]>;
+  attachmentDraftIdsRef: MutableRefObject<string[]>;
   /**
    * Sets the list. Give one that renumbers the draft's `[Image #k]` tokens
    * with it, so a file left behind takes its token along and the rest keep
@@ -229,10 +276,10 @@ export function useDraftAttachmentTransfer(args: {
    */
   setAttachments: Dispatch<SetStateAction<AgentChatFileRef[]>>;
   /**
-   * Puts each moved attachment (by its old path) in place, keeping its stable
+   * Puts each moved attachment (by object identity) in place, keeping its stable
    * draft id and its spot in the list and the text.
    */
-  replaceAttachmentPaths: (moved: ReadonlyMap<string, AgentChatFileRef>) => void;
+  replaceAttachmentPaths: (moved: ReadonlyMap<AgentChatFileRef, AgentChatFileRef>) => void;
   attachmentOwnerBindingRef: MutableRefObject<OpenProjectBinding | null>;
   getLinkedVisualAttachmentPaths: () => ReadonlySet<string>;
   visualContextCount: number;
@@ -240,6 +287,7 @@ export function useDraftAttachmentTransfer(args: {
   setError: Dispatch<ChatNoticeAction>;
 }): {
   pending: boolean;
+  pendingPaths: ReadonlySet<string> | null;
   blockedReason: string | null;
 } {
   const {
@@ -248,6 +296,8 @@ export function useDraftAttachmentTransfer(args: {
     scopeKey,
     scopeReady,
     attachments,
+    attachmentsRef,
+    attachmentDraftIdsRef,
     setAttachments,
     replaceAttachmentPaths,
     attachmentOwnerBindingRef,
@@ -258,42 +308,105 @@ export function useDraftAttachmentTransfer(args: {
   } = args;
   const previousMachineRef = useRef<(typeof machine & { scopeKey: string }) | null>(null);
   const attachmentOwnerMachineIdRef = useRef<string | null>(null);
-  const lastTransferAttemptRef = useRef<string | null>(null);
-  const transferSequenceRef = useRef(0);
-  const [pending, setPending] = useState(false);
-  const [blockedReason, setBlockedReason] = useState<string | null>(null);
+  const lastTransferAttemptRef = useRef<{ key: string; list: AgentChatFileRef[] } | null>(null);
+  // The pane preserves objects through reordering/removal. Annotation, a new
+  // attachment at the same path, and draft restore all give us new objects.
+  const copiesRef = useRef(new Map<AgentChatFileRef, DraftCopy>());
+  // Hydration recreates objects, but preserves the id of each attachment.
+  // A mode change can pause transfers without removing these files.
+  const [interruptedIds, setInterruptedIds] = useState<ReadonlySet<string> | null>(null);
+  const interrupted = interruptedIds && attachmentDraftIdsRef.current.some((id) => interruptedIds.has(id));
+  const [pendingPaths, setPendingPaths] = useState<ReadonlySet<string> | null>(null);
+  const [transferFailure, setBlockedReason] = useState<string | null>(null);
+  const hasMachineOwnedDraftContent = attachments.some((attachment) => !isPortableDraftAttachment(attachment))
+    || visualContextCount > 0;
+  // Older personal drafts stored the window's project (or nothing), which
+  // cannot identify the machine that staged a file. Never read a guessed
+  // path, discard the chip, or send it on the newly selected computer.
+  const unknownPersonalOwner = enabled && scopeReady && hasMachineOwnedDraftContent
+    && Boolean(personalAttachmentMachineId(machine.binding))
+    && !personalAttachmentMachineId(attachmentOwnerBindingRef.current);
+  const blockedReason = interrupted
+    ? "The account changed. Remove the affected attachments and attach them again."
+    : unknownPersonalOwner
+      ? "This draft doesn’t say which computer holds its files. Remove and reattach the files or selections before sending."
+      : transferFailure;
+
+  // Invalidate before a late promise can land between commit and passive
+  // effects. A target that disappears while reconnecting also ends the run.
+  useLayoutEffect(() => {
+    const copies = copiesRef.current;
+    return () => {
+      lastTransferAttemptRef.current = null;
+      for (const copy of copies.values()) copy.inFlight = undefined;
+    };
+  }, [enabled, machine.id, machine.binding?.key, scopeKey, scopeReady]);
+
+  useLayoutEffect(() => {
+    const copies = copiesRef.current;
+    return () => copies.clear();
+  }, [scopeKey]);
+
+  useLayoutEffect(() => onAccountScopeChange(() => {
+    const copies = copiesRef.current;
+    // A batch publishes one owner. Even siblings with a reusable destination
+    // still belong to the old account until that commit. A remote draft can
+    // also be between attempts (reconnecting or switched to Cloud).
+    // A completed return to this computer leaves only local files. Cached
+    // routes still need to go, but those files can stay in the draft.
+    const owner = attachmentOwnerBindingRef.current;
+    const personalId = personalAttachmentMachineId(owner);
+    if (owner?.kind === "remote" || (personalId && personalId !== THIS_MACHINE_ID)
+      || (copies.size && (!owner || owner.key !== machine.binding?.key))) {
+      const ids = attachmentDraftIdsRef.current.filter((_, index) => {
+        const file = attachmentsRef.current[index];
+        return file && !isPortableDraftAttachment(file);
+      });
+      if (ids.length) setInterruptedIds((previous) => new Set([...(previous ?? []), ...ids]));
+    }
+    copies.clear();
+    lastTransferAttemptRef.current = null;
+    setPendingPaths(null);
+  }), [attachmentDraftIdsRef, attachmentOwnerBindingRef, attachmentsRef, machine.binding?.key]);
 
   useEffect(() => {
     if (!blockedReason) return;
-    if (attachments.some((attachment) => !isPortableDraftAttachment(attachment))) return;
-    setBlockedReason(null);
-    setError((current) => current === blockedReason ? null : current);
-  }, [attachments, blockedReason, setError]);
+    if (interrupted) setError(blockedReason);
+    else if (unknownPersonalOwner) setError({ kind: "hint", message: blockedReason });
+    return () => setError((current) => current === blockedReason ? null : current);
+  }, [blockedReason, interrupted, setError, unknownPersonalOwner]);
 
   useEffect(() => {
+    const copies = copiesRef.current;
+    for (const file of copies.keys()) {
+      if (!attachments.includes(file)) copies.delete(file);
+    }
+    if (interrupted || unknownPersonalOwner) {
+      lastTransferAttemptRef.current = null;
+      setPendingPaths(null);
+      setBlockedReason(null);
+      return;
+    }
     if (!enabled) {
       previousMachineRef.current = null;
       attachmentOwnerMachineIdRef.current = null;
       lastTransferAttemptRef.current = null;
-      transferSequenceRef.current += 1;
-      setPending(false);
+      setPendingPaths(null);
       setBlockedReason(null);
       return;
     }
+    // Hydration can replace the live list in an earlier effect of this
+    // render. Never send a leaving draft's files to the incoming machine.
+    if (attachments !== attachmentsRef.current || !scopeReady) {
+      setPendingPaths(null);
+      return;
+    }
     const currentMachine = { ...machine, scopeKey };
-    const hasMachineOwnedDraftContent = attachments.some((attachment) => !isPortableDraftAttachment(attachment))
-      || visualContextCount > 0;
     let previousMachine = previousMachineRef.current;
     if (!previousMachine || previousMachine.scopeKey !== currentMachine.scopeKey) {
-      transferSequenceRef.current += 1;
-      setPending(false);
+      copies.clear();
+      setPendingPaths(null);
       setBlockedReason(null);
-      if (!scopeReady) {
-        previousMachineRef.current = null;
-        attachmentOwnerMachineIdRef.current = null;
-        lastTransferAttemptRef.current = null;
-        return;
-      }
       previousMachineRef.current = currentMachine;
       // A saved draft being opened names its files' owner before this run sees the files: it stays.
       const ownerBinding = attachmentOwnerBindingRef.current;
@@ -316,7 +429,8 @@ export function useDraftAttachmentTransfer(args: {
     // non-portable attachments and clears visual context.
     if (!currentMachine.binding) {
       lastTransferAttemptRef.current = null;
-      setPending(false);
+      setPendingPaths(null);
+      if (!hasMachineOwnedDraftContent) setBlockedReason(null);
       return;
     }
     const ownerBinding = attachmentOwnerBindingRef.current;
@@ -338,13 +452,17 @@ export function useDraftAttachmentTransfer(args: {
     // (a draft moved here from another prompt box) get their own attempt.
     if (!hasMachineOwnedDraftContent || ownerBinding?.key === currentMachine.binding.key) {
       lastTransferAttemptRef.current = null;
+      setPendingPaths(null);
+      setBlockedReason(null);
     }
     const restoredContentNeedsTransfer = hasMachineOwnedDraftContent
       && ownerBinding?.key !== currentMachine.binding.key
-      && lastTransferAttemptRef.current !== transferAttemptKey;
+      && (lastTransferAttemptRef.current?.key !== transferAttemptKey || lastTransferAttemptRef.current.list !== attachments);
     previousMachineRef.current = currentMachine;
+    // A restored personal draft can first render without a connection. When
+    // its owner comes back, even files without a retained source stay put.
+    if (personalAttachmentMachineId(ownerBinding) && ownerBinding?.key === currentMachine.binding.key) return;
     if (!machineChanged && !restoredContentNeedsTransfer) return;
-    lastTransferAttemptRef.current = transferAttemptKey;
 
     const {
       portableAttachments,
@@ -352,15 +470,15 @@ export function useDraftAttachmentTransfer(args: {
       removedAttachments,
       linkedAttachments,
     } = partitionDraftMachineAttachments(attachments, getLinkedVisualAttachmentPaths());
-    const transferSequence = transferSequenceRef.current + 1;
-    transferSequenceRef.current = transferSequence;
     setBlockedReason(null);
-    setPending(movableAttachments.length > 0);
+    setPendingPaths(null);
     // What stays keeps its order: `[Image #k]` tokens are positional, so a
     // reordered list would point them at other pictures. The same objects
     // keep their draft ids.
     const staying = new Set<AgentChatFileRef>([...portableAttachments, ...movableAttachments]);
-    setAttachments(attachments.filter((attachment) => staying.has(attachment)));
+    if (staying.size !== attachments.length) setAttachments(attachments.filter((attachment) => staying.has(attachment)));
+    const attempt = { key: transferAttemptKey, list: attachmentsRef.current };
+    lastTransferAttemptRef.current = attempt;
     clearVisualContext();
 
     // A file picked on one machine is not on the other: a status, not a failure.
@@ -383,7 +501,6 @@ export function useDraftAttachmentTransfer(args: {
     const sourceBinding = ownerBinding
       ?? (ownerMachineId === previousMachine.id ? previousMachine.binding : null);
     if (!sourceBinding && movableAttachments.some(needsSourceMachine)) {
-      setPending(false);
       if (ownerMachineId === currentMachine.id) {
         attachmentOwnerMachineIdRef.current = currentMachine.id;
         attachmentOwnerBindingRef.current = currentMachine.binding;
@@ -400,31 +517,79 @@ export function useDraftAttachmentTransfer(args: {
     if (sourceBinding?.key === currentMachine.binding.key) {
       attachmentOwnerMachineIdRef.current = currentMachine.id;
       attachmentOwnerBindingRef.current = currentMachine.binding;
-      setPending(false);
       return;
     }
-    void copyDraftAttachmentsToMachine({
-      attachments: movableAttachments,
-      sourceBinding,
-      targetBinding: currentMachine.binding,
-    }).then((transferred) => {
-      if (transferSequenceRef.current !== transferSequence) return;
-      const transferredPaths = new Map(
-        movableAttachments.map((attachment, index) => [
-          attachment.path,
-          transferred[index]!,
-        ]),
-      );
-      replaceAttachmentPaths(transferredPaths);
+    const target = currentMachine.binding;
+    let failed = false;
+    const current = () => !failed && lastTransferAttemptRef.current === attempt
+      && attachmentsRef.current === attempt.list
+      && attachmentOwnerBindingRef.current?.key === ownerBinding?.key;
+    const moved = new Map<AgentChatFileRef, AgentChatLocalFileRef>();
+    const commit = () => {
+      if (!current()) return;
+      // The persisted draft has one owner. Publish every path together.
+      for (const [file, next] of moved) {
+        const copy = copies.get(file)!;
+        copy.inFlight = undefined;
+        copies.delete(file);
+        copies.set(next, copy);
+      }
+      replaceAttachmentPaths(moved);
       attachmentOwnerMachineIdRef.current = currentMachine.id;
-      attachmentOwnerBindingRef.current = currentMachine.binding;
-      setPending(false);
-    }).catch((transferError: unknown) => {
-      if (transferSequenceRef.current !== transferSequence) return;
-      setPending(false);
+      attachmentOwnerBindingRef.current = target;
+      setPendingPaths(null);
+    };
+    const pending = new Set<string>();
+    const writes: Promise<void>[] = [];
+    for (const file of movableAttachments) {
+      const copy: DraftCopy = copies.get(file) ?? { paths: new Map() };
+      copies.set(file, copy);
+      const savedOn = attachmentMachine(file.path);
+      if (savedOn) copy.paths.set(savedOn.key, file.path);
+      const path = reusablePath(file, copy, target);
+      if (path) {
+        moved.set(file, { ...file, path });
+        continue;
+      }
+      pending.add(file.path);
+      // Removing a sibling starts a new batch, but keeps this upload. A
+      // replacement at the same path or a new destination cannot inherit it.
+      if (!copy.inFlight) {
+        const cancelled = (): boolean => copy.inFlight !== work
+          || copies.get(file) !== copy
+          || !attachmentsRef.current.includes(file)
+          || attachmentOwnerBindingRef.current?.key !== ownerBinding?.key;
+        const work = Promise.resolve().then(async () => {
+          const [result] = await copyDraftAttachmentsToMachine({
+            attachments: [file], sourceBinding, targetBinding: target, cancelled, api: currentMachine.api,
+          });
+          if (!cancelled()) copy.paths.set(target.key, result!.path);
+          return result!;
+        }).finally(() => {
+          if (copy.inFlight === work) copy.inFlight = undefined;
+        });
+        copy.inFlight = work;
+      }
+      writes.push(copy.inFlight.then((result) => {
+        if (!current()) return;
+        moved.set(file, result);
+        pending.delete(file.path);
+        if (pending.size) setPendingPaths(new Set(pending));
+      }));
+    }
+    if (!writes.length) {
+      commit();
+      return;
+    }
+    setPendingPaths(new Set(pending));
+    void Promise.all(writes).then(commit).catch((transferError: unknown) => {
+      if (!current()) return;
+      failed = true;
+      setPendingPaths(null);
+      const from = previousMachine.binding?.key === sourceBinding?.key ? previousMachine.name : "the source machine";
       const message =
         `Couldn't move ${attachmentNoun(movableAttachments)} `
-        + `to ${currentMachine.name}. Switch back to ${previousMachine.name} or remove `
+        + `to ${currentMachine.name}. Switch back to ${from} or remove `
         + `${movableAttachments.length === 1 ? "it" : "them"} before sending: `
         + `${plainErrorText(transferError, "the copy did not finish.")}`;
       setBlockedReason(message);
@@ -433,17 +598,21 @@ export function useDraftAttachmentTransfer(args: {
   }, [
     attachmentOwnerBindingRef,
     attachments,
+    attachmentsRef,
     clearVisualContext,
     enabled,
     getLinkedVisualAttachmentPaths,
+    hasMachineOwnedDraftContent,
+    interrupted,
     machine,
     replaceAttachmentPaths,
     scopeReady,
     scopeKey,
     setAttachments,
     setError,
+    unknownPersonalOwner,
     visualContextCount,
   ]);
 
-  return { pending, blockedReason };
+  return { pending: Boolean(pendingPaths), pendingPaths, blockedReason };
 }

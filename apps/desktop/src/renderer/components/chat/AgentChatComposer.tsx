@@ -237,6 +237,9 @@ import {
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
+import { isPortableDraftAttachment } from "./draftAttachmentTransfer";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
+import { onAccountScopeChange } from "../../state/accountScopedStorage";
 import {
   holdAttachmentBytes,
   isHeldAttachmentPath,
@@ -437,7 +440,7 @@ import {
 } from "../../lib/nativeLaunchControls";
 import { devinChatPermissionMode, type PiPermissionMode } from "../../../shared/modelPermissions";
 import { isAttachmentConnectionError } from "../../lib/attachmentRetry";
-import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
+import { chatApiPin, chatAttachmentPin, requireChatPin, withChatPin } from "./chatMachinePin";
 
 /** The Devin modes a parallel slot's OpenCode word carries without loss. */
 const DEVIN_PARALLEL_SLOT_MODES: ReadonlySet<AgentChatDevinPermissionMode> = new Set(["plan", "accept-edits", "bypass"]);
@@ -2685,7 +2688,8 @@ function AgentChatComposerImpl({
   modelRuntimePin = null,
   catalogScopeKey,
   attachmentPersistenceUnavailableReason = null,
-  attachmentTransferPending = false,
+  attachmentTransferPaths = null,
+  draftAttachmentOwner,
   onUseThisComputer,
   contextAttachments = [],
   allowAttachmentOnlySubmit = false,
@@ -3027,7 +3031,9 @@ function AgentChatComposerImpl({
   catalogScopeKey?: string;
   /** Fail-closed reason shown when the selected runtime cannot own new attachments. */
   attachmentPersistenceUnavailableReason?: string | null;
-  attachmentTransferPending?: boolean;
+  attachmentTransferPaths?: ReadonlySet<string> | null;
+  /** Undefined outside machine-switchable drafts, null while the file owner is unknown. */
+  draftAttachmentOwner?: OpenProjectBinding | null;
   /** Clears an unavailable draft machine without changing the project tab. */
   onUseThisComputer?: () => void;
   contextAttachments?: AgentChatContextAttachment[];
@@ -3172,7 +3178,7 @@ function AgentChatComposerImpl({
   ) => void | Promise<boolean>;
   onImplementPlanInNewChat?: () => void;
   planHandoffResponding?: boolean;
-  onAddAttachment: (attachment: AgentChatFileRef) => void;
+  onAddAttachment: (attachment: AgentChatFileRef) => boolean | void;
   /** Register this composer's attachment pipeline with its larger chat shell. */
   onRegisterDropTarget?: (target: AgentChatAttachmentDropTarget | null) => void;
   onRemoveAttachment: (path: string) => void;
@@ -3455,6 +3461,7 @@ function AgentChatComposerImpl({
   // send created is the same chat, so that is not a switch. Opening another
   // chat from the draft is one: the draft's upload must not land there.
   const attachmentSessionRef = useRef(sessionId ?? null);
+  const attachmentDraftKeyRef = useRef(dictationDraftKey);
   const attachmentSessionEpochRef = useRef(0);
   // Set when this draft hands its text to a send that opens a new chat; the
   // next session the composer shows is then that chat.
@@ -3464,12 +3471,13 @@ function AgentChatComposerImpl({
   // below. A commit and its layout effects run in one task, so an upload that
   // settles right after a switch already sees the new epoch.
   useLayoutEffect(() => {
-    if ((sessionId ?? null) === attachmentSessionRef.current) return;
+    if ((sessionId ?? null) === attachmentSessionRef.current && dictationDraftKey === attachmentDraftKeyRef.current) return;
     const draftBecameItsChat = attachmentSessionRef.current === null && draftSendOpensSessionRef.current;
     if (!draftBecameItsChat) attachmentSessionEpochRef.current += 1;
     draftSendOpensSessionRef.current = false;
     attachmentSessionRef.current = sessionId ?? null;
-  }, [sessionId]);
+    attachmentDraftKeyRef.current = dictationDraftKey;
+  }, [dictationDraftKey, sessionId]);
   const handledAttachmentSessionEpochRef = useRef(0);
   // An upload still out when the composer goes away belongs to nothing on
   // screen: the bump makes it drop its result instead of reaching the pane.
@@ -3498,12 +3506,26 @@ function AgentChatComposerImpl({
   } | null>(null);
   // Hover peek for an image chip: the tray's preview when it has one, else one
   // read through the machine that owns the attachment.
-  const peekAttachment = attachmentChipPeek
+  // Old personal drafts saved a project pin instead of a file owner. Even a
+  // thumbnail would read a guessed path on whichever machine is selected now.
+  const unverifiedPaths = useMemo(() => {
+    if (chatPaneScope?.kind !== "personal" || sessionId || personalAttachmentMachineId(draftAttachmentOwner)) return null;
+    return new Set(attachments.filter((file) => !isPortableDraftAttachment(file)).map((file) => file.path));
+  }, [attachments, chatPaneScope?.kind, draftAttachmentOwner, sessionId]);
+  const peekAttachment = attachmentChipPeek && !unverifiedPaths?.has(attachmentChipPeek.path)
     ? attachments.find((entry) => entry.path === attachmentChipPeek.path && isImageAttachmentRef(entry)) ?? null
     : null;
+  const previewOwner = useCallback((path: string) => {
+    const saved = attachmentMachine(path);
+    if (saved || !draftAttachmentOwner) return saved;
+    // After a reload only the draft owner survives. Relative project
+    // references still resolve on the selected machine.
+    const file = attachments.find((entry) => entry.path === path);
+    return file && !isPortableDraftAttachment(file) ? draftAttachmentOwner : null;
+  }, [attachments, draftAttachmentOwner]);
   const peekThumbnail = useAttachmentThumbnail(
     peekAttachment,
-    (peekAttachment && attachmentMachine(peekAttachment.path)) ?? composerMachineBinding ?? null,
+    (peekAttachment && previewOwner(peekAttachment.path)) ?? composerMachineBinding,
     peekAttachment ? imagePreviewUrls[peekAttachment.path] ?? null : null,
   );
 
@@ -3826,7 +3848,7 @@ function AgentChatComposerImpl({
   // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
   const holdWritesOnDevice = holdFilesOnDevice
     || ((chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId));
-  const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
+  const attachmentMachineBinding = chatPaneScope?.attachmentBinding ?? composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
   // No machine at all is a link that dropped, not a move: the upload goes on to
@@ -3834,6 +3856,9 @@ function AgentChatComposerImpl({
   // as a move, a short reconnect took the picture out of the box.
   const attachmentMachineMoved = (startedOn: OpenProjectBinding | null | undefined) => {
     const current = latestComposerMachineBindingRef.current;
+    // An idle personal draft stays mounted. Its upload finishes through the
+    // original adapter, and the pane moves that path with the other files.
+    if (chatPaneScope?.kind === "personal" && !sessionId && chatPaneScope.attachmentBinding) return false;
     return current != null && current.key !== startedOn?.key;
   };
   // Read when an attachment fails: "<machine> is updating" instead of "the
@@ -4160,6 +4185,12 @@ function AgentChatComposerImpl({
   // is not a question, or an external `inputLockMessage` — letting files be
   // staged into a composer that refuses text and sending, to ride some later
   // turn the user never connected them to.
+  const attachmentTransferPending = Boolean(attachmentTransferPaths);
+  // Save, history stash and scheduling read images through the selected machine.
+  // Its binding can change a render before the transfer starts.
+  const draftImageSaveBlocked = attachments.some((file) => file.type === "image" && !isPortableDraftAttachment(file))
+    && (attachmentTransferPending || Boolean(attachmentPersistenceUnavailableReason)
+      || (draftAttachmentOwner !== undefined && (!draftAttachmentOwner || draftAttachmentOwner.key !== composerMachineBinding?.key)));
   const canAttach = !attachmentTransferPending && !attachmentPersistenceUnavailableReason
     && !composerInputLocked
     && (!parallelChatMode || attachmentSlotsUsed < PARALLEL_CHAT_MAX_ATTACHMENTS);
@@ -4169,7 +4200,7 @@ function AgentChatComposerImpl({
   useLayoutEffect(() => {
     const scope = uploadScopeRef;
     return () => { scope.current += 1; };
-  }, [sessionId, sessionLaneId, draftStore, agentChatApi, attachmentMachineBinding?.key]);
+  }, [sessionId, sessionLaneId, dictationDraftKey, draftStore, agentChatApi, attachmentMachineBinding?.key]);
   const canRetryUpload = useLatestCallback((scope: number, pendingId?: string) =>
     scope === uploadScopeRef.current
     && !holdWritesOnDevice
@@ -4178,13 +4209,14 @@ function AgentChatComposerImpl({
     && !attachmentPersistenceUnavailableReason
     && (!pendingId || !cancelledPendingImageAttachmentsRef.current.has(pendingId))
     && !attachmentMachineUpdatingNow(attachmentMachineBinding, composerMachineLabelRef.current));
-  const transferProgress = attachmentTransferPending ? "Moving attached images to the selected machine." : null;
-  const attachBlockedReason = transferProgress ?? attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
-    composerInputLocked,
-    composerInputLockMessage,
-    parallelChatMode,
-    attachmentCount: attachmentSlotsUsed,
-  });
+  const attachBlockedReason = attachmentTransferPending
+    ? "Wait for attachments to finish copying."
+    : attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
+      composerInputLocked,
+      composerInputLockMessage,
+      parallelChatMode,
+      attachmentCount: attachmentSlotsUsed,
+    });
   const contextAttachmentCount = contextAttachments.length;
   const canAttachIssueContext = !composerInputLocked && typeof onAddContextAttachment === "function";
   const showLaunchClipboardNotice =
@@ -4893,7 +4925,7 @@ function AgentChatComposerImpl({
   // the editor drops once its record is gone and every send strips), the
   // Retry closures, and the attach error. Their uploads see the new epoch and
   // drop their results.
-  useEffect(() => {
+  const clearPendingUploads = useCallback(() => {
     if (handledAttachmentSessionEpochRef.current === attachmentSessionEpochRef.current) return;
     handledAttachmentSessionEpochRef.current = attachmentSessionEpochRef.current;
     pendingImageRetriesRef.current.clear();
@@ -4906,7 +4938,13 @@ function AgentChatComposerImpl({
     setPendingImageAttachments((current) => (current.length ? [] : current));
     setAttachErrorState(null);
     setAttachRetryFiles(null);
-  }, [sessionId]);
+  }, []);
+  useEffect(clearPendingUploads, [clearPendingUploads, dictationDraftKey, sessionId]);
+  useLayoutEffect(() => onAccountScopeChange(() => {
+    attachmentSessionEpochRef.current += 1;
+    uploadScopeRef.current += 1;
+    clearPendingUploads();
+  }), [clearPendingUploads]);
 
   const handleRemoveAttachment = useCallback((path: string) => {
     clearPreviewForPath(path);
@@ -5063,7 +5101,7 @@ function AgentChatComposerImpl({
       setAttachError(`You can attach up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} files for parallel launch.`);
       return;
     }
-    onAddAttachment(attachment);
+    if (onAddAttachment(attachment) === false) return;
     // A picked attachment has no caret position to belong to: its chip goes
     // at the end of the prompt.
     if (!attachedPaths.has(attachment.path)) queueAttachmentChip(attachment.path, { kind: "end" });
@@ -5123,9 +5161,9 @@ function AgentChatComposerImpl({
     const attachmentOwnerBinding = attachmentMachineBinding;
     // A file kept on this device goes with the draft to any machine.
     const uploadMachineMoved = () => !holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding);
-    const attachmentApi = agentChatApiRef.current;
+    const attachmentApi = chatPaneScope?.agentChat ?? agentChatApiRef.current;
     // A personal pane's adapter knows its computer; it has no binding when no project is open.
-    const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
+    const attachmentApiPin = chatAttachmentPin(attachmentOwnerBinding, chatPaneScope);
     try {
       let addedInBatch = 0;
       const initialSlotCount = attachmentSlotsUsed;
@@ -5236,11 +5274,17 @@ function AgentChatComposerImpl({
               rememberDraftAttachmentSource(staged.path, { ...source, pastedLines: pastedLineCount });
             }
           }
-          onAddAttachment({
+          const accepted = onAddAttachment({
             path: staged.path,
             type: attachmentType,
             ...(isPastedTextAttachmentFile(file) ? { intent: "user_prompt" as const } : {}),
           });
+          if (accepted === false) {
+            notAttached();
+            if (chatPaneScope?.kind === "personal") throw new Error("The draft moved. Retry on the selected computer.");
+            if (pendingImage) dropPendingImageAttachment(pendingImage.id);
+            break;
+          }
           queueAttachmentChip(staged.path, fileChipPlacement);
           chipPlacement = { kind: "afterChip", path: staged.path, fallback: chipPlacement };
           if (pendingImage) dropPendingImageAttachment(pendingImage.id);
@@ -5349,7 +5393,7 @@ function AgentChatComposerImpl({
       setPendingImageAttachments((current) => current.map((entry) => (
         entry.id === pendingImage.id ? { ...entry, previewUrl: localPreview } : entry
       )));
-      await uploadClipboardImage(image, localPreview, pendingImage, pendingChipPlacement,
+      await uploadClipboardImageRef.current(image, localPreview, pendingImage, pendingChipPlacement,
         () => canRetryUpload(uploadScope, pendingImage.id));
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
@@ -5380,8 +5424,8 @@ function AgentChatComposerImpl({
     canRetry?: () => boolean,
   ) => {
     const attachmentOwnerBinding = attachmentMachineBinding;
-    const attachmentApi = agentChatApiRef.current;
-    const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
+    const attachmentApi = chatPaneScope?.agentChat ?? agentChatApiRef.current;
+    const attachmentApiPin = chatAttachmentPin(attachmentOwnerBinding, chatPaneScope);
     const filename = image.filename || "clipboard.png";
     const ownerEpoch = attachmentSessionEpochRef.current;
     const retry = () => void uploadClipboardImageRef.current(image, localPreview, pendingImage, pendingChipPlacement);
@@ -5441,8 +5485,15 @@ function AgentChatComposerImpl({
         rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
         rememberAttachmentMachine(tempPath, attachmentApiPin);
       }
-      onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) });
-      queueAttachmentChip(tempPath, pendingChipPlacement);
+      if (onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) }) === false) {
+        notAttached();
+        if (chatPaneScope?.kind === "personal") {
+          failPendingImageAttachment(pendingImage.id, "The draft moved. Retry on the selected computer.", retry);
+          return;
+        }
+      } else {
+        queueAttachmentChip(tempPath, pendingChipPlacement);
+      }
       dropPendingImageAttachment(pendingImage.id);
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
@@ -10681,13 +10732,14 @@ function AgentChatComposerImpl({
     if (!attachmentChipPreview) return null;
     const index = attachmentChipPreview.id ? chipIds.indexOf(attachmentChipPreview.id) : -1;
     const attachment = index >= 0 ? attachments[index] : null;
+    if (unverifiedPaths?.has(attachment?.path ?? attachmentChipPreview.path)) return null;
     if (!attachment || attachment.path === attachmentChipPreview.path) return attachmentChipPreview;
     return {
       ...attachmentChipPreview,
       path: attachment.path,
       fallbackImageDataUrl: imagePreviewUrls[attachment.path] ?? null,
     };
-  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls]);
+  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls, unverifiedPaths]);
   const attachmentPreviewAnnotation = useMemo((): ChatAttachmentAnnotateCallbacks | null => {
     if (!attachmentPreviewTarget || !annotationHandlers) return null;
     const attachment = attachments.find((entry) => entry.path === attachmentPreviewTarget.path);
@@ -10697,11 +10749,11 @@ function AgentChatComposerImpl({
   const attachmentPreviewDialog = useMemo(() => (
     <ChatAttachmentPreviewDialog
       target={attachmentPreviewTarget}
-      pin={(attachmentPreviewTarget && attachmentMachine(attachmentPreviewTarget.path)) ?? composerMachineBinding}
+      pin={(attachmentPreviewTarget && previewOwner(attachmentPreviewTarget.path)) ?? composerMachineBinding}
       annotation={attachmentPreviewAnnotation}
       onClose={() => setAttachmentChipPreview(null)}
     />
-  ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
+  ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding, previewOwner]);
 
   /* Hiding the model / permission / effort row while a question blocks is the
      point; hiding the whole footer took the interrupt with it. A question always
@@ -10790,7 +10842,7 @@ function AgentChatComposerImpl({
         </>
       ) : undefined}
       trays={
-        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || transferProgress || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
+        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
               <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
@@ -10990,13 +11042,6 @@ function AgentChatComposerImpl({
                 </div>
               </div>
             ) : null}
-            {transferProgress ? (
-              <Banner
-                layout="inline"
-                style={{ margin: "0 12px" }}
-                model={{ id: "chat-composer-attachment-transfer", tone: "info", title: transferProgress, report: false }}
-              />
-            ) : null}
             {failedPendingImageAttachments.length ? (() => {
               // One line for the images that didn't attach; each tile and its
               // token in the prompt also has Retry and Remove.
@@ -11110,12 +11155,15 @@ function AgentChatComposerImpl({
               ref={attachmentTrayRef}
               attachments={attachments}
               attachmentDraftIds={attachmentDraftIds}
+              transferPaths={attachmentTransferPaths}
+              unverifiedPaths={unverifiedPaths}
               annotationHandlers={annotationHandlers}
               contextAttachments={contextAttachments}
               pendingImageAttachments={pendingImageAttachments}
               imagePreviewUrls={imagePreviewUrls}
               attachmentSizes={attachmentSizes}
               machinePin={composerMachineBinding}
+              previewOwner={previewOwner}
               mode={surfaceMode}
               onRemove={handleRemoveAttachment}
               onRemoveContext={onRemoveContextAttachment}
@@ -11244,7 +11292,7 @@ function AgentChatComposerImpl({
             active={isActive}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
-            disabled={hasPendingAttachments}
+            disabled={hasPendingAttachments || draftImageSaveBlocked}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}

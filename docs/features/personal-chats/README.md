@@ -184,6 +184,48 @@ a **new** chat runs; nothing on the page moves the window's project tab. The
 Browser tab's docked chat runs on the window's machine, so "Open in the
 Browser tab" is offered only for that machine's chats.
 
+On web, `activateChats` records each selection at the click. Only the newest
+choice can activate a machine, even if the connections finish out of order.
+A live machine can become active while its project catalog is still loading.
+While a new connection is pending, Send is disabled for the draft. An open
+chat keeps its own destination. Opening Home or a project, cancelling or
+signing out supersedes the pending choice. A project switch already sent
+to the host may finish, but it cannot take focus after a newer choice.
+
+Desktop keeps the selected computer through a disconnect or a restart.
+Until it reconnects, the draft keeps its attachments and selections. The
+picker lets the user explicitly choose another computer. A personal draft
+saved by an older version may name only the window's project as the file
+owner. Keep those files visible by name and require reattachment before
+previewing or sending them. A project pin cannot identify their computer.
+
+An unsent draft stays mounted across machine changes. The file owner in
+`ChatPaneScope.attachmentBinding` identifies the computer that holds the
+files. Use this binding only for files. `useDraftAttachmentTransfer` copies
+them to the new machine and blocks Send until they arrive. Pending uploads
+can finish on the original machine and transfer from there. If the new
+destination already owns other files in the draft, retry the late upload
+on that destination. Finish moving all files before saving or reverting an
+image edit. Capture a new screenshot if the machine changes during a capture
+or crop.
+
+Once a first message is sending, its destination stays fixed. Switching
+computers opens a separate pane. The first chat joins the list when ready
+without taking focus. Once the computer accepts the message, the new pane
+clears the original prompt only if it is still unchanged. A transfer can
+change a file's path without changing the draft. Editing a file or typing
+a new prompt keeps the draft. Switching accounts cancels pending delivery
+before dispatch, including messages waiting behind a send in an existing
+chat. Pending personal messages leave the queue display when the account
+changes. A delayed save from the previous account cannot overwrite a new
+edit. A request already sent can still finish. When the first message is
+accepted, windows on the same account clear matching text, attachments and
+context, even if a second window reopened the draft. Identical text retyped
+in a different window can still match. Older compatibility copies must have
+a timestamp and remain unchanged during the send. After an account change,
+cleanup requires the exact saved record tracked by the submitting window
+and leaves the current account's composer alone.
+
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per
 machine and starts a new one only after **New**. A new draft remembers the last

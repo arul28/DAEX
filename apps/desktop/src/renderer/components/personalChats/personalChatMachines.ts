@@ -97,12 +97,18 @@ export type PersonalChatMachinesState = {
   /** True once the machine list has been read; before that a short list may just be unread. */
   settled: boolean;
   /** The picker beside the composer: where a new chat runs. */
-  draftOptions: Array<{ id: string; name: string }>;
+  draftOptions: Array<{ id: string; name: string; unavailableReason?: string }>;
   draftOptionId: string;
-  /** The machine a new chat is created on, or null while none is reachable. */
+  /** The draft's intended destination. Keep its identity through desktop reconnects. */
   draftMachineId: string | null;
-  /** Resolves to an error message, or null when the pick landed. */
+  draftMachineUnavailable: boolean;
+  /** Resolves to an error message, or null when the pick landed or a newer one replaced it. */
   selectDraft: (optionId: string) => Promise<string | null>;
+  /**
+   * The name of the picked machine while it connects (web only). `draftMachineId`
+   * is still the previous machine then, so a draft must not be sent.
+   */
+  draftSwitchingTo: string | null;
   /** The machine the window is bound to: the Browser tab's docked chat lives there. */
   boundMachineId: string | null;
 };
@@ -125,7 +131,7 @@ function storeDraftMachine(machineId: string): void {
   }
 }
 
-function boundMachineIdFor(binding: OpenProjectBinding | null | undefined): string {
+export function boundMachineIdFor(binding: OpenProjectBinding | null | undefined): string {
   return binding?.kind === "remote" ? binding.targetId : THIS_MACHINE_ID;
 }
 
@@ -170,22 +176,35 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
         machines,
         settled: true,
         draftOptions: webMachines.options,
-        draftOptionId: webMachines.machineId ?? "",
+        draftOptionId: webMachines.switchingTo?.id ?? webMachines.machineId ?? "",
         draftMachineId: webMachines.targetId,
+        draftMachineUnavailable: false,
         selectDraft: webMachines.select,
+        draftSwitchingTo: webMachines.switchingTo?.name ?? null,
         boundMachineId: webMachines.targetId,
       };
     }
-    // A machine picked earlier that is not connected now: new chats run here
-    // until it is back, and the pick is kept for then.
-    const draftMachineId = desktopMachines.some((machine) => machine.id === storedDraft) ? storedDraft : THIS_MACHINE_ID;
+    // A missing connection is not a pick. Falling back to This computer here
+    // would move a saved draft's files before their owner even reconnects.
+    const draftOptions: PersonalChatMachinesState["draftOptions"] = desktopMachines.map(({ id, name }) => ({ id, name }));
+    const draftMachineUnavailable = !desktopMachines.some((machine) => machine.id === storedDraft);
+    if (draftMachineUnavailable) {
+      const target = snapshot?.connections.find((connection) => connection.target.id === storedDraft)?.target;
+      draftOptions.push({
+        id: storedDraft,
+        name: target?.name || target?.hostname || "Selected computer",
+        unavailableReason: "Reconnect or choose another computer.",
+      });
+    }
     return {
       machines: desktopMachines,
       settled: loaded || snapshot != null,
-      draftOptions: desktopMachines.map(({ id, name }) => ({ id, name })),
-      draftOptionId: draftMachineId,
-      draftMachineId,
+      draftOptions,
+      draftOptionId: storedDraft,
+      draftMachineId: storedDraft,
+      draftMachineUnavailable,
       selectDraft: selectDesktopDraft,
+      draftSwitchingTo: null,
       boundMachineId: boundMachineIdFor(projectBinding),
     };
   }, [desktopMachines, loaded, projectBinding, selectDesktopDraft, snapshot, storedDraft, webMachines]);
