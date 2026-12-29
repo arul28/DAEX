@@ -684,13 +684,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     [visibleSections],
   );
   const composerOccupied = hasDraft || attachments.length > 0;
-  // Held edits whose row is not in a list that loaded for this owner: another
-  // device (or a delete here) took the row, and the typed text is still here.
+  // Ordinary edits need a successful list to establish that the row is gone.
+  // Recovery text must also be reachable while this computer is offline.
   const listLoadedForOwner = entriesOwnerBinding != null
     && entriesOwnerBindingKey === currentBindingKey
     && currentListError === null;
   const detachedEdits = useMemo(() => {
-    if (!entriesOwnerBinding || entriesOwnerBindingKey !== currentBindingKey) return [];
     const liveIds = new Set(entries.map((entry) => entry.id));
     return Object.values(heldEdits).filter((held) => (
       held.ownerKey === currentOwnerKey
@@ -699,7 +698,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       && (listLoadedForOwner || held.keepIfUnchanged)
       && !liveIds.has(held.base.id)
     ));
-  }, [currentBindingKey, currentOwnerKey, entries, entriesOwnerBinding, entriesOwnerBindingKey, heldEdits, listLoadedForOwner]);
+  }, [currentBindingKey, currentOwnerKey, entries, heldEdits, listLoadedForOwner]);
   // Unsaved text without its row still needs the list, so it counts as content.
   const nothingToShow = !hasComposerContent && entries.length === 0 && detachedEdits.length === 0;
   // A failed list read with no rows says nothing about what is saved, so the
@@ -711,6 +710,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // The opened row against the list the runtime last sent: another device may
   // have edited, sent or taken it while it was open here.
   const liveOpenEntry = openEntry ? entries.find((entry) => entry.id === openEntry.id) ?? null : null;
+  // The open edit has already passed the composer owner checks. Without a
+  // live row, the last list can belong to a different computer.
+  const detailBinding = openEntry && !liveOpenEntry ? composerMachineBinding : entriesOwnerBinding;
   const openEditDirty = openEntry != null && (editText !== openEntry.text || openEntryState?.keepIfUnchanged === true);
   const editMatchesSavedText = liveOpenEntry?.text === editText;
   const openLiveState: DraftLiveState = !openEntry
@@ -1580,7 +1582,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             setOpenEntryState((current) => current === open ? { ...current, keepIfUnchanged: true } : current);
           } else {
             const key = heldEditKey(recovery.ownerKey, claimed.id);
-            setHeldEdits((current) => current[key] ? current : withHeldEdit(current, key, recovery));
+            setHeldEdits((current) => {
+              const edited = current[key];
+              return withHeldEdit(current, key, edited ? { ...edited, keepIfUnchanged: true } : recovery);
+            });
           }
           if (isDraftMutationAccountCurrent(opOwner.accountStamp)) {
             const detail = draftErrorMessage(restoreError, "Could not put the draft back.");
@@ -1932,7 +1937,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
    * becomes a new draft.
    */
   const duplicate = useCallback(async (entry: DraftEntry, text?: string) => {
-    const operationBinding = entriesOwnerBinding;
+    const operationBinding = detailBinding;
     const operationBindingKey = operationBinding?.key ?? null;
     if (operationInFlightRef.current) return;
     if (text === undefined && hasUnsavedEdit(entry.id)) {
@@ -2057,7 +2062,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
       }
     });
-  }, [entriesOwnerBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, readHeldEdit, refresh, runDraftOperation, setMutationError]);
+  }, [detailBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, readHeldEdit, refresh, runDraftOperation, setMutationError]);
 
   /**
    * Open a row's detail. Reopening the row whose edit was left unsaved brings
@@ -2452,7 +2457,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                 : draftAttachmentsUnavailable(openEntry)
                   ? IMAGES_ELSEWHERE_MESSAGE
                   : null}
-              composerMachineBinding={entriesOwnerBinding}
+              composerMachineBinding={detailBinding}
               shortcutLabel={shortcutLabel}
               onBack={leaveDetail}
               onClose={() => { leaveDetail(); updateMenuOpen(false); }}

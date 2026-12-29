@@ -134,7 +134,7 @@ export function DraftDetailPanel({
   }, [copied]);
 
   const savedOnlyReason = gone
-    ? "This draft is no longer here."
+    ? "The original draft is unavailable."
     : dirty
       ? SAVE_FIRST
       : null;
@@ -272,7 +272,7 @@ export function DraftDetailPanel({
             model={{
               id: `draft-gone-${entry.id}`,
               tone: "warning",
-              title: "This draft was opened, sent or deleted.",
+              title: "The original draft is unavailable.",
               detail: "Your text is still here. Save it as a new draft or copy it.",
             }}
           />

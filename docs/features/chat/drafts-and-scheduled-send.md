@@ -75,8 +75,9 @@ on two machines are settled by CRR convergence afterwards.
 If the composer changes during Open, the desktop and web clients try to
 put the claimed draft back once, without scheduling it. If the host cannot
 confirm the text and images, the pane keeps the text and image references
-in **Unsaved edits** for the original chat. Check the list before saving a
-new copy in case the reply was lost. This recovery lasts only in memory
+in **Unsaved edits** for the original chat. You can return to that computer
+and copy the text even if its draft list fails to load. Check the list before
+saving a new copy in case the reply was lost. This recovery lasts only in memory
 and still needs the image files to be available on the original host.
 
 ## Concurrent edits and sends

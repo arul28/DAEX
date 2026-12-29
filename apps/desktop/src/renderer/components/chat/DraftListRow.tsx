@@ -251,7 +251,7 @@ export function DetachedEditRow({
       >
         <div className="truncate font-sans text-[11.5px] leading-5 text-fg/82">{label}</div>
         <div className="truncate font-mono text-[9.5px] leading-4 text-amber-200/70">
-          Its draft is gone. Open to copy it or save it as new.
+          Open to copy the text or save it as a new draft.
         </div>
       </button>
       <button
