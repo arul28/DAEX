@@ -2689,7 +2689,7 @@ function AgentChatComposerImpl({
   catalogScopeKey,
   attachmentPersistenceUnavailableReason = null,
   attachmentTransferPaths = null,
-  draftAttachmentOwner = null,
+  draftAttachmentOwner,
   onUseThisComputer,
   contextAttachments = [],
   allowAttachmentOnlySubmit = false,
@@ -3032,7 +3032,7 @@ function AgentChatComposerImpl({
   /** Fail-closed reason shown when the selected runtime cannot own new attachments. */
   attachmentPersistenceUnavailableReason?: string | null;
   attachmentTransferPaths?: ReadonlySet<string> | null;
-  /** A restored draft can still be waiting for its files to leave this machine. */
+  /** Undefined outside machine-switchable drafts, null while the file owner is unknown. */
   draftAttachmentOwner?: OpenProjectBinding | null;
   /** Clears an unavailable draft machine without changing the project tab. */
   onUseThisComputer?: () => void;
@@ -4186,6 +4186,11 @@ function AgentChatComposerImpl({
   // staged into a composer that refuses text and sending, to ride some later
   // turn the user never connected them to.
   const attachmentTransferPending = Boolean(attachmentTransferPaths);
+  // Save, history stash and scheduling read images through the selected machine.
+  // Its binding can change a render before the transfer starts.
+  const draftImageSaveBlocked = attachments.some((file) => file.type === "image" && !isPortableDraftAttachment(file))
+    && (attachmentTransferPending || Boolean(attachmentPersistenceUnavailableReason)
+      || (draftAttachmentOwner !== undefined && (!draftAttachmentOwner || draftAttachmentOwner.key !== composerMachineBinding?.key)));
   const canAttach = !attachmentTransferPending && !attachmentPersistenceUnavailableReason
     && !composerInputLocked
     && (!parallelChatMode || attachmentSlotsUsed < PARALLEL_CHAT_MAX_ATTACHMENTS);
@@ -11287,7 +11292,7 @@ function AgentChatComposerImpl({
             active={isActive}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
-            disabled={hasPendingAttachments}
+            disabled={hasPendingAttachments || draftImageSaveBlocked}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}
