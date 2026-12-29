@@ -28,14 +28,16 @@ daex_image_ade="$daex_root/ade/bin/ade"
 daex_image_runtime="$daex_root/ade/runtime/$daex_target"
 daex_home_ade="$ADE_HOME/bin/ade"
 daex_home_runtime="$ADE_HOME/runtime/$daex_target"
-# A binary's size and time: GNU stat's options first, because macOS's stat
+# A binary's file number, size, and modified and changed times (seconds): a
+# replaced or rewritten binary has another file number or a later change, even
+# with its size and time kept. GNU stat's options first, because macOS's stat
 # refuses them quietly, while GNU's reads macOS's as something else.
 daex_stamp() {
-  stat -c '%s:%Y' "$1" 2>/dev/null || stat -f '%z:%m' "$1" 2>/dev/null
+  stat -c '%i:%s:%Y:%Z' "$1" 2>/dev/null || stat -f '%i:%z:%m:%c' "$1" 2>/dev/null
 }
 # The version of the binary $1 with the runtime $2. Starting DAEX to ask it
 # takes 0.1 to 0.5 s, on every boot and every command the server runs, so the
-# answer is kept beside the binary (bin/.version, "<version> <size>:<time>")
+# answer is kept beside the binary (bin/.version, "<version> <stamp>")
 # and read while that binary is the one it was asked of. Anything else (no
 # file, a binary replaced by any update) asks the binary and writes it again.
 daex_version() {
@@ -51,6 +53,8 @@ daex_version() {
   fi
   found=$(ADE_RUNTIME_ROOT="$2" "$1" --version 2>/dev/null | sed -n -E 's/^(ade|daex) //p' | head -n 1) || found=""
   if [ -n "$found" ] && [ -n "$stamp" ]; then
+    # With what a shell killed here before left behind.
+    find "${cache%/*}" -maxdepth 1 -name '.version.*' -exec rm -f {} + 2>/dev/null || true
     { printf '%s %s\n' "$found" "$stamp" > "$cache.$$" && mv -f "$cache.$$" "$cache"; } 2>/dev/null || rm -f "$cache.$$" 2>/dev/null || true
   fi
   printf '%s\n' "$found"
@@ -59,6 +63,7 @@ daex_version() {
 # brain that ended at once (a build that no longer runs must lose its turn).
 daex_forget_versions() {
   rm -f "${daex_image_ade%/*}/.version" "${daex_home_ade%/*}/.version"
+  find "${daex_image_ade%/*}" "${daex_home_ade%/*}" -maxdepth 1 -name '.version.*' -exec rm -f {} + 2>/dev/null || true
 }
 daex_newest() {
   printf '%s\n%s\n' "$1" "$2" | sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/'

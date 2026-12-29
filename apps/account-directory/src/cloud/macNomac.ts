@@ -49,10 +49,11 @@ export type MacSession = {
   cost?: { billed_seconds?: number; accrued_microunits?: string } | null;
   /**
    * `waiting_for_save`: a new session that waits for the drive's last save to
-   * finish before it can start (true, or the seconds NoMac expects it to take,
-   * bare or as `seconds_remaining`).
+   * finish before it can start: an object whose `eta_seconds` is what NoMac
+   * expects it to take (null when it can't say). True, bare seconds and
+   * `seconds_remaining` are read too.
    */
-  drive?: { used_bytes?: number | null; saved_version?: number | null; waiting_for_save?: boolean | number | { seconds_remaining?: number | null } | null } | null;
+  drive?: { used_bytes?: number | null; saved_version?: number | null; waiting_for_save?: boolean | number | { eta_seconds?: number | null; seconds_remaining?: number | null } | null } | null;
 };
 
 export const isoMs = (value: unknown): number | null => {
@@ -123,7 +124,7 @@ export const MAC_START_FAILED_WITHOUT_MARK_SQL = `case when mac_start_failed = '
 export function macDriveSavingMarkOf(session: MacSession | null, now: number): string | null {
   const waiting = session?.drive?.waiting_for_save;
   if (waiting == null || waiting === false) return null;
-  const raw = typeof waiting === "number" ? waiting : typeof waiting === "object" ? waiting.seconds_remaining : null;
+  const raw = typeof waiting === "number" ? waiting : typeof waiting === "object" ? waiting.eta_seconds ?? waiting.seconds_remaining : null;
   const seconds = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, 24 * 3_600) : null;
   if (seconds == null) return MAC_DRIVE_SAVING_MARK;
   return `${MAC_DRIVE_SAVING_MARK}@${Math.ceil((now + seconds * 1000) / DRIVE_SAVING_STEP_MS) * DRIVE_SAVING_STEP_MS}`;

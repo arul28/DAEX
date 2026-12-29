@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_MAC_SHAPE } from "../src/cloud/contract";
 import { unexplainedMacMinutes } from "../src/cloud/cronReconcile";
 import { runMacDriveUpkeep } from "../src/cloud/macDrives";
+import { macDriveSavingMarkOf } from "../src/cloud/macNomac";
+import { runMacTick } from "../src/cloud/macProvider";
 import { MAC_MILLI_PER_MINUTE, utcDay } from "../src/cloud/plans";
 import { buildCloudHarness, computer, DAY, HOUR, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { stubCloudMac } from "./cloudMacFixture";
@@ -91,6 +93,124 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect(provider.starts).toEqual([]);
   });
 
+  /* ---- Two writers at once ---- */
+
+  const STARTING: Row = { status: "starting", awake_since: null, mac_state: "starting", mac_booted_session: null };
+  const stop = () => harness.send(OWNER, "POST", `/cloud/instances/${MAC}/stop`);
+  const closed = { status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_start_failed: null };
+
+  it.each<[string, () => Promise<unknown>]>([
+    ["mac.ready", () => provider.deliver("mac.ready")],
+    ["a client's read", () => harness.send(OWNER, "GET", `/cloud/instances/${MAC}`)],
+    ["the tick", () => runMacTick(harness.env, clock)],
+  ])("a Mac that turns ready while NoMac takes its stop never runs or bills: seen by %s", async (_by, seeReady) => {
+    seedMac(STARTING);
+    provider.during.stop = seeReady;
+    expect((await stop()).status).toBe(200);
+    expect(computer(harness, MAC)).toMatchObject(closed);
+    expect([provider.bootKeys, usedMilli()]).toEqual([[], 0]);
+  });
+
+  it("a tick that read the Mac ready before its stop moves nothing after it", async () => {
+    seedMac(STARTING);
+    provider.during.read = stop;
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject(closed);
+    expect([provider.bootKeys, usedMilli()]).toEqual([[], 0]);
+  });
+
+  it("a stop closes the meter even when its stretch was restarted while NoMac answered", async () => {
+    seedMac({ awake_since: NOW - 5 * MINUTE });
+    provider.during.stop = async () => harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - MINUTE, MAC);
+    expect((await stop()).status).toBe(200);
+    expect(computer(harness, MAC)).toMatchObject(closed);
+    expect(usedMilli()).toBe(500);
+  });
+
+  it("an end read against an older row leaves the Mac to the next read, never a meter open with no session", async () => {
+    seedMac(STARTING);
+    Object.assign(session, { state: "failed", shutdown_at: new Date(NOW).toISOString() });
+    // `mac.ready` came late, while the tick already read the end.
+    provider.during.read = () => provider.deliver("mac.ready", {}, { state: "ready", shutdown_at: null });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ status: "running", mac_session_id: "ses_mac" });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject(closed);
+  });
+
+  it("a stop NoMac never answered is asked again by the tick, and the Mac never runs meanwhile", async () => {
+    seedMac(STARTING);
+    Object.assign(provider, { stopStatus: 503, readStatus: 503 });
+    expect((await stop()).status).toBe(503);
+    Object.assign(provider, { stopStatus: 200, readStatus: 200 });
+    await provider.deliver("mac.ready");
+    expect(computer(harness, MAC)).toMatchObject({ status: "starting", awake_since: null });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject(closed);
+  });
+
+  it("a stop NoMac failed while the Mac runs on leaves it to start", async () => {
+    seedMac(STARTING);
+    provider.stopStatus = 503;
+    expect((await stop()).status).toBe(503);
+    await provider.deliver("mac.ready");
+    expect(computer(harness, MAC)).toMatchObject({ status: "running", mac_state: "running", mac_stopped_session_id: null });
+  });
+
+  it.each([["no_capacity", "queue_expired"], ["drive_unavailable", "drive_lost"]])("a start the tick saw end first still learns NoMac's reason %s; an older one never does", async (reason, failed) => {
+    seedMac(STARTING);
+    Object.assign(session, { state: "failed", ready_at: null, shutdown_at: new Date(NOW).toISOString() });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ mac_state: "stopped", mac_start_failed: "unavailable" });
+    // The same news of a start before it.
+    const older = { id: "ses_old", created_at: new Date(NOW - HOUR).toISOString() };
+    harness.insert("cloud_mac_sessions", { session_id: "ses_old", instance_id: MAC, user_id: OWNER, created_at: NOW - HOUR, ended_at: NOW - HOUR });
+    await provider.deliverRaw("mac.ended", { reason, session: { ...session, ...older } }, "evt_old");
+    expect(computer(harness, MAC).mac_start_failed).toBe("unavailable");
+    await provider.deliver("mac.ended", { reason });
+    expect(computer(harness, MAC)).toMatchObject({ status: "stopped", mac_start_failed: failed });
+  });
+
+  const HELD: Row = { ...STARTING, mac_state: "queued", mac_session_id: null, mac_start_failed: "drive_saving", mac_start_token: "held" };
+
+  it("the tick and drive.saved at once ask NoMac for one Mac", async () => {
+    setting("mac_template_drive_stable", "adem:template:stable");
+    seedMac(HELD);
+    provider.during.start = () => afterAnswer(driveSaved);
+    await runMacTick(harness.env, clock);
+    expect(provider.starts).toHaveLength(1);
+    expect(computer(harness, MAC)).toMatchObject({ mac_state: "starting", mac_session_id: "ses_mac" });
+  });
+
+  it("a start whose Worker was cut is tried again at the next tick", async () => {
+    setting("mac_template_drive_stable", "adem:template:stable");
+    seedMac({ ...HELD, mac_start_token: `${NOW}.cut` });
+    clock = NOW + MINUTE;
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ mac_state: "starting", mac_session_id: "ses_mac" });
+  });
+
+  it.each<[string, string | null, number]>([
+    ["another session", "ses_newer", 1], ["the same session", "ses_mac", 0], ["none yet, its own start under way", null, 0],
+  ])("a session a lost start was given is stopped only when nothing can adopt it: the row has %s", async (_name, held, stops) => {
+    setting("mac_template_drive_stable", "adem:template:stable");
+    seedMac(HELD);
+    provider.during.start = async () => harness.exec("update cloud_computers set mac_start_token = 'newer', mac_session_id = ? where instance_id = ?", held, MAC);
+    await runMacTick(harness.env, clock);
+    expect(provider.calls.filter((call) => call.startsWith("DELETE"))).toHaveLength(stops);
+    expect(computer(harness, MAC).mac_session_id).toBe(held);
+  });
+
+  // `eta_seconds` as `@nomac/sdk` types it; the end is kept to the half minute, so a tick's read rarely rewrites the row.
+  it.each<[unknown, string | null]>([
+    [undefined, null], [false, null], [true, "drive_saving"], [90, `drive_saving@${NOW + 90_000}`],
+    [{ eta_seconds: 90 }, `drive_saving@${NOW + 90_000}`], [{ eta_seconds: 91 }, `drive_saving@${NOW + 120_000}`],
+    [{ eta_seconds: null }, "drive_saving"], [{ eta_seconds: 0 }, "drive_saving"], [{ seconds_remaining: 60 }, `drive_saving@${NOW + 60_000}`],
+  ])("a start that waits for its drive's save, as NoMac says it: %j", (waiting_for_save, mark) => {
+    expect(NOW % 30_000).toBe(0);
+    expect(macDriveSavingMarkOf({ id: "ses_mac", state: "queued", drive: { waiting_for_save } } as never, NOW)).toBe(mark);
+  });
+
   // `mac.ending_soon` names its session by id and label alone.
   it.each([["time_limit", 1, []], ["spend_cap", 0, ["nomac_mac_ending_spend_cap"]], ["credit", 0, ["nomac_mac_ending_credit"]]])(
     "NoMac about to stop a Mac for its %s: extended %i times, or the owner is told", async (reason, extensions, alerts) => {
@@ -135,6 +255,42 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect(computer(harness, MAC)).toMatchObject({ status: "stopped", mac_session_id: null, mac_last_session_at: ran ? clock : NOW - 26 * DAY });
   });
 
+  const upkeepRow = () => harness.row("select instance_id, end_reason, billed_seconds, cost_micros, ended_at from cloud_mac_sessions where session_id = 'ses_mac'");
+
+  it("an upkeep session's end told twice only raises what it cost", async () => {
+    seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY });
+    await runMacDriveUpkeep(harness.env, clock);
+    const ended = (id: string, billed_seconds: number, accrued_microunits: string) => provider.deliverRaw("mac.ended", {
+      session: { ...session, state: "ended", ready_at: new Date(NOW).toISOString(), cost: { billed_seconds, accrued_microunits } },
+    }, id);
+    // The first end replaces the two-minute estimate, also with less.
+    for (const [id, seconds, cost, kept] of [["a", 60, "10000", 10_000], ["b", 75, "12500", 12_500], ["c", 60, "10000", 12_500]] as const) {
+      await ended(id, seconds, cost);
+      expect(upkeepRow()).toMatchObject({ cost_micros: kept });
+    }
+  });
+
+  it.each([["mac_template_drive_beta", []], ["mac_template_drive", []], ["mac_template_drive_stable", ["nomac_mac_template_missing"]]])(
+    "the template drive of %s is kept, its session under its name; a missing one is told", async (key, alerts) => {
+      setting(key, "adem:template");
+      provider.drives = alerts.length ? [] : [{ name: "adem:template", last_used_at: new Date(NOW - 26 * DAY).toISOString() }];
+      await runMacDriveUpkeep(harness.env, clock);
+      expect(harness.rows("select kind from cloud_owner_alerts where kind like 'nomac_%'").map((row) => row.kind)).toEqual(alerts);
+      expect(provider.starts).toMatchObject(alerts.length ? [] : [{ access: { drive: "adem:template" } }]);
+      if (alerts.length) return;
+      expect(upkeepRow()).toMatchObject({ instance_id: "adem:template", ended_at: null });
+      // Ready, and NoMac fails its stop: still open, then stopped by the next run at NoMac's own cost.
+      Object.assign(session, { state: "ready", ready_at: new Date(NOW).toISOString(), cost: { billed_seconds: 60, accrued_microunits: "10000" } });
+      provider.stopStatus = 503;
+      await afterAnswer(() => provider.deliverRaw("mac.ready", { session: { ...session, label: null } }));
+      expect(upkeepRow()).toMatchObject({ ended_at: null });
+      provider.stopStatus = 200;
+      clock = NOW + DAY;
+      provider.drives = [];
+      await runMacDriveUpkeep(harness.env, clock);
+      expect(upkeepRow()).toMatchObject({ end_reason: "upkeep", billed_seconds: 60, cost_micros: 10_000, ended_at: clock });
+    });
+
   it("the daily check tells the Mac minutes NoMac billed that DAEX has no session for, and counts nobody's upkeep or other environment", async () => {
     const [known, unseen] = [MAC, `mac${"a".repeat(32)}`];
     const day = Date.parse(`${utcDay(NOW)}T00:00:00Z`) - DAY;
@@ -146,10 +302,20 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     provider.usagePages = [[label(`adem:${known}`, 61), label(`ademdev:${unseen}`, 400)], [label(`adem:${unseen}`, 90), label("ade:someone", 0)]];
     const check = () => unexplainedMacMinutes(harness.env, utcDay(day), utcDay(NOW), NOW);
     const before = usedMilli();
-    expect(await check()).toEqual([{ instanceId: unseen, day: utcDay(day), minutes: 90 }]);
+    expect(await check()).toEqual({ complete: true, unexplained: [{ instanceId: unseen, day: utcDay(day), minutes: 90 }] });
     expect(usedMilli()).toBe(before);
     setting("mac_computers", "off");
     provider.calls.length = 0;
-    expect([await check(), provider.calls]).toEqual([[], []]);
+    expect([await check(), provider.calls]).toEqual([{ complete: false, unexplained: [] }, []]);
+  });
+
+  // A part of NoMac's answer is no answer: the days are read again, whole, by the next run.
+  it.each<[string, (page: Row[]) => Row[][]]>([
+    ["its second page fails", (page) => Object.assign([page], { length: 2 })],
+    ["it has more pages than one check reads", (page) => Array.from({ length: 21 }, () => page)],
+    ["its next page is the same one", (page) => { provider.usageNext = 0; return [page]; }],
+  ])("the daily check is not done when %s", async (_name, pages) => {
+    provider.usagePages = pages([{ label: `adem:${MAC}`, macs: { minutes: 90 } }]);
+    expect(await unexplainedMacMinutes(harness.env, null, utcDay(NOW), NOW)).toEqual({ complete: false, unexplained: [] });
   });
 });

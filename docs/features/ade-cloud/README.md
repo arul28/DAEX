@@ -299,6 +299,14 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   `credit.auto_top_up` alerts when a charge failed, it paused, or it reached
   its monthly limit (`alertNomacCredit`). The webhook must be subscribed to
   these events at NoMac.
+- **Two writers at once.** A webhook, the tick, a client's read and a stop may
+  all hold an older copy of the row, so the rules are in the writes. Once
+  `stopMac` marks a session (`mac_stopped_session_id`), nothing moves its Mac
+  to running; a stop NoMac never answered is asked again by the tick
+  (`stop_retried`). An end lands only on the status and meter it was read
+  with, else the next read ends it, so no meter stays open without a session.
+  A held start's retries take a timed claim (`MAC_START_CLAIM_MS`), so the
+  tick and `drive.saved` ask NoMac once.
 - **Template drive.** A channel with
   no template drive uses stable's; with none at all, no Mac is made or
   started (NoMac copies a template only into a new drive).
@@ -323,7 +331,8 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   Mac minutes, drive saves and upkeep. The daily check
   (`unexplainedMacMinutes`, `GET /api/v1/usage/labels`) emails the owner Mac
   minutes NoMac billed that no session DAEX knows explains (over 15); it
-  changes no one's credits.
+  changes no one's credits. It keeps its own last day (`mac_reconciled_day`),
+  so days NoMac couldn't give in full are read again, up to 3 back.
 - **Delete while the drive saves.** NoMac refuses a label's delete while a
   session of the label shuts down (`label_in_use`) or the drive saves
   (`label_busy`, `drive_saving`), and a 5xx, 429 or timeout is a wait too

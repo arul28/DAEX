@@ -187,35 +187,39 @@ export async function reconcileDays(
   return unexplained;
 }
 
+/** The setting with the last day the Macs' check read NoMac in full: its own, as a failed read must not fail the day's other work. */
+export const MAC_RECONCILED_DAY = "mac_reconciled_day";
 /** NoMac may count a session a little after its end: one that ended this recently before the window still explains it. */
 const MAC_SETTLE_SLACK_MS = 60 * 60_000;
 
 /**
  * The Macs' part of the daily check: the minutes NoMac billed each Mac's label
- * over the days since the last run (at most `RECONCILE_DAYS_BEHIND`), against
+ * over the days since the last full read (at most `RECONCILE_DAYS_BEHIND`), against
  * the sessions DAEX knows of (`cloud_mac_sessions`, its own upkeep included).
  * Only told to the owner, never charged or given back: a Mac is metered from
  * its own ready and end as they happen, NoMac's label total holds DAEX's
  * upkeep too, and NoMac doesn't say which day a session over midnight counts
  * on. So every session that touches the window counts whole on DAEX's side,
  * and what is left is time NoMac bills that DAEX has no record of (a session
- * that ran on unseen). No NoMac call while the Mac is off.
+ * that ran on unseen). No NoMac call while the Mac is off. `complete` is false
+ * when nothing was checked (off, or a page NoMac didn't give): the caller then
+ * keeps its Mac day (`MAC_RECONCILED_DAY`), so the next run reads those days again.
  */
-export async function unexplainedMacMinutes(env: CloudEnv, last: string | null, today: string, now: number): Promise<Array<{ instanceId: string; day: string; minutes: number }>> {
-  if (await macMode(env) === "off") return [];
+export async function unexplainedMacMinutes(env: CloudEnv, last: string | null, today: string, now: number): Promise<{ complete: boolean; unexplained: Array<{ instanceId: string; day: string; minutes: number }> }> {
+  if (await macMode(env) === "off") return { complete: false, unexplained: [] };
   const to = Date.parse(`${today}T00:00:00Z`);
   const oldest = to - RECONCILE_DAYS_BEHIND * 86_400_000;
   const from = Math.min(to - 86_400_000, Math.max(oldest, last ? Date.parse(`${last}T00:00:00Z`) : oldest));
   const usage = await readMacLabelUsage(env, from, to);
   if (!usage) {
     reportCloudFailure("cloud.mac_reconcile_read_failed", { day: utcDay(from) }, "cloud-mac");
-    return [];
+    return { complete: false, unexplained: [] };
   }
   const billed = usage.flatMap(({ label, minutes }) => {
     const instanceId = instanceIdOfMacLabel(env, label);
     return instanceId && minutes > UNEXPLAINED_MINUTES ? [{ instanceId, minutes }] : [];
   });
-  if (!billed.length) return [];
+  if (!billed.length) return { complete: true, unexplained: [] };
   const known = new Map(((await env.DB.prepare(`
     select instance_id, sum((billed_seconds + 59) / 60) as minutes from cloud_mac_sessions
     where instance_id in (select value from json_each(?)) and created_at < ? and coalesce(ended_at, ?) >= ?
@@ -224,7 +228,10 @@ export async function unexplainedMacMinutes(env: CloudEnv, last: string | null, 
     .map((row) => [row.instance_id, row.minutes]));
   const lastDay = utcDay(to - 1);
   const day = utcDay(from) === lastDay ? lastDay : `${utcDay(from)} to ${lastDay}`;
-  return billed
-    .map(({ instanceId, minutes }) => ({ instanceId, day, minutes: minutes - (known.get(instanceId) ?? 0) }))
-    .filter((entry) => entry.minutes > UNEXPLAINED_MINUTES);
+  return {
+    complete: true,
+    unexplained: billed
+      .map(({ instanceId, minutes }) => ({ instanceId, day, minutes: minutes - (known.get(instanceId) ?? 0) }))
+      .filter((entry) => entry.minutes > UNEXPLAINED_MINUTES),
+  };
 }

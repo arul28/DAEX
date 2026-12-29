@@ -985,8 +985,12 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `npx wrangler secret put AGENT37_WEBHOOK_SECRET [--env production]`.
 - `POST /cloud/nomac/webhook`: NoMac's deliveries, checked against
   `NOMAC_WEBHOOK_SECRET` (`nomac-signature`, refused past 5 minutes), each id
-  taken once. `phone.*` settle a phone; `credit.low` emails the owner.
-  Make the webhook at NoMac with `phone.ready`, `phone.ended` and `credit.low`.
+  taken once. `phone.*` settle a phone, `mac.*` and `drive.*` move a DAEX
+  Cloud Mac (`docs/features/ade-cloud/README.md`), and the credit events email
+  the owner. Make the webhook at NoMac with `phone.ready`, `phone.ended`,
+  `mac.ready`, `mac.ended`, `mac.ending_soon`, `drive.saved`, `drive.deleted`,
+  `credit.low` and `credit.auto_top_up`. An event it isn't subscribed to is
+  missed, not refused: the minute tick covers the Mac's own, not the credit's.
 - Secrets: `NOMAC_API_KEY` (`nmk_…`), `NOMAC_WEBHOOK_SECRET`, and optional
   `NOMAC_EMBED_SECRET` (`nme_…`) for NoMac; `REVYL_PARTNER_API_KEY` for Revyl,
   which makes one workspace per account (`ade-<userId>`, a synthetic

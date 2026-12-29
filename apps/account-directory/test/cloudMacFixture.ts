@@ -25,6 +25,16 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     /** What each start asked, and NoMac's answers to `GET /usage/labels`, a page each. */
     starts: [] as Row[],
     usagePages: [] as Row[][],
+    /** Runs while NoMac holds its answer to that call, once: what else happens meanwhile. A read answers with the session from before it. */
+    during: {} as Partial<Record<"read" | "stop" | "start", () => Promise<unknown>>>,
+    /** NoMac's status for a stop: anything but 200 leaves the session as it is. */
+    stopStatus: 200,
+    /** NoMac's status for a session's read. */
+    readStatus: 200,
+    /** Overrides where NoMac says the next page of `usagePages` starts. */
+    usageNext: undefined as number | undefined,
+    /** NoMac's answer to `GET /mac/drives`; unset, it isn't there. */
+    drives: undefined as Row[] | undefined,
     /** Unset: a delivery's work after its answer is dropped, as when its Worker is cut. */
     waitUntil: undefined as CloudWaitUntil | undefined,
     deliver(type: string, data: Row = {}, delivered: Row = {}) {
@@ -41,6 +51,11 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
       }), env, now(), provider.waitUntil);
     },
   };
+  const meanwhile = async (call: "read" | "stop" | "start") => {
+    const run = provider.during[call];
+    delete provider.during[call];
+    await run?.();
+  };
   const network = globalThis.fetch;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -49,7 +64,9 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     provider.calls.push(call);
     if (call === "GET /mac/sessions/ses_mac") {
       provider.reads += 1;
-      return Response.json({ session });
+      const asRead = { ...session };
+      await meanwhile("read");
+      return provider.readStatus === 200 ? Response.json({ session: asRead }) : Response.json({ error: { code: "unavailable" } }, { status: provider.readStatus });
     }
     if (call === "POST /mac/sessions/ses_mac/extend") {
       const body = JSON.parse(String(init?.body));
@@ -71,15 +88,21 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     }
     if (call === "POST /mac/sessions") {
       provider.starts.push(JSON.parse(String(init?.body)));
+      await meanwhile("start");
       Object.assign(session, { state: "starting", ready_at: null, shutdown_at: null });
       return Response.json({ session }, { status: 201 });
     }
     if (call.startsWith("GET /usage/labels?")) {
       const offset = Number(new URL(url).searchParams.get("offset"));
-      return Response.json({ labels: provider.usagePages[offset] ?? [], next_offset: offset + 1 < provider.usagePages.length ? offset + 1 : null });
+      const page = provider.usagePages[offset];
+      if (!page) return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+      return Response.json({ labels: page, next_offset: provider.usageNext ?? (offset + 1 < provider.usagePages.length ? offset + 1 : null) });
     }
+    if (call === "GET /mac/drives" && provider.drives) return Response.json({ drives: provider.drives });
     if (call.startsWith("GET /mac/sessions?")) return Response.json({ sessions: [session] });
     if (call === "DELETE /mac/sessions/ses_mac?confirm=true") {
+      await meanwhile("stop");
+      if (provider.stopStatus !== 200) return Response.json({ error: { code: "unavailable" } }, { status: provider.stopStatus });
       Object.assign(session, { state: "ended", shutdown_at: new Date(now()).toISOString() });
       return Response.json({ session });
     }

@@ -2745,19 +2745,25 @@ export async function handleNomacWebhook(request: Request, env: CloudEnv, now: n
 async function alertNomacCredit(env: CloudEnv, type: "credit.low" | "credit.auto_top_up", data: Record<string, unknown>, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
   const day = new Date(now).toISOString().slice(0, 10);
   const word = (value: unknown): string | null => (typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : null);
+  // After the answer when it can: the email's own send can outlast the 5 s NoMac waits. It never throws.
+  const alertOwner = async (alert: Parameters<typeof sendOwnerAlert>[1]): Promise<void> => {
+    const sent = sendOwnerAlert(env, alert, now, waitUntil);
+    if (waitUntil) waitUntil(sent);
+    else await sent;
+  };
   const topUp = data.auto_top_up && typeof data.auto_top_up === "object" ? data.auto_top_up as Record<string, unknown> : null;
   if (type === "credit.low") {
     if (topUp?.state === "on") {
       logCloud("cloud.nomac_credit_low_topping_up", {});
       return;
     }
-    await sendOwnerAlert(env, {
+    await alertOwner({
       key: `nomac_credit_low:${day}`,
       kind: "nomac_credit_low",
       userId: null,
       subject: "DAEX Cloud: NoMac credit is low",
       reason: `NoMac's prepaid credit covers less than an hour of the Macs and iPhones running now${topUp?.state === "paused" ? ", and its auto top-up is paused" : ""}. Add credit at nomac.app before every DAEX Cloud Mac and iPhone stops.`,
-    }, now, waitUntil);
+    });
     return;
   }
   const action = word(data.action);
@@ -2770,13 +2776,13 @@ async function alertNomacCredit(env: CloudEnv, type: "credit.low" | "credit.auto
     return;
   }
   const why = word(data.reason);
-  await sendOwnerAlert(env, {
+  await alertOwner({
     key: `nomac_auto_top_up:${action}:${day}`,
     kind: "nomac_auto_top_up",
     userId: null,
     subject: "DAEX Cloud: NoMac auto top-up stopped",
     reason: `NoMac's auto top-up ${what}${why ? ` (${why.replaceAll("_", " ")})` : ""}, so no more credit comes by itself. Fix it or add credit at nomac.app before every DAEX Cloud Mac and iPhone stops.`,
-  }, now, waitUntil);
+  });
 }
 
 /* ---- The ten-minute check (`cron.ts`) ---- */
