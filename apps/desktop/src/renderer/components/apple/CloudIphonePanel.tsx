@@ -407,10 +407,13 @@ function cloudPhoneLeftText(minutesLeft: number, words: CloudUnitWords, priceTex
   return `${cloudPhoneCreditsLeft(minutesLeft, words)} left, ${priceText ?? `${words.count(words.phoneMilliPerMinute / 1000)} a minute`}`;
 }
 
+const sentences = (...parts: (string | null | undefined)[]): string | null =>
+  parts.filter(Boolean).map((part) => (/[.!?]$/.test(part!) ? part : `${part}.`)).join(" ") || null;
+
 /** The price's facts for the card: "1 credit/min", and the second price or why it is full. */
 function cloudPhoneCardPrice({ price, words }: CloudPhoneControl): { rate: string; note: string | null } {
   if (!price) return { rate: `${words.count(words.phoneMilliPerMinute / 1000)}/min`, note: null };
-  return { rate: price.short, note: [price.reason, price.other].filter(Boolean).join(" · ") || null };
+  return { rate: price.short, note: price.reason ? sentences(price.reason, price.other) : price.other };
 }
 
 /** "418 credits left". */
@@ -418,9 +421,6 @@ function CloudPhoneCreditsFact({ minutesLeft, words }: { minutesLeft: number; wo
   const [value, unit] = cloudPhoneCreditsLeft(minutesLeft, words).split(" ");
   return <CloudPhoneFact value={value ?? ""} after={`${unit} left`} />;
 }
-
-const sentences = (...parts: (string | null | undefined)[]): string | null =>
-  parts.filter(Boolean).map((part) => (/[.!?]$/.test(part!) ? part : `${part}.`)).join(" ") || null;
 
 /** The card on top: a failure, else the phone's state, its numbers and what to do about it. */
 function CloudPhoneStrip({ control, failure = control.failure }: { control: CloudPhoneControl; failure?: unknown }) {
@@ -590,7 +590,7 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
       facts={facts}
       rate={rate}
       aside={build
-        ? <CloudPhoneFact before={model.label} value={onFor ?? ""} />
+        ? onFor ? <CloudPhoneFact before={`${model.label} on`} value={onFor} /> : model.label
         : stopAt != null ? <CloudPhoneFact before="Idle stop" value={formatPhoneSpan(stopAt - now, false)} /> : null}
       note={priceNote}
     />

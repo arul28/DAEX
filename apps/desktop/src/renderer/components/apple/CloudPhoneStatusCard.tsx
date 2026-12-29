@@ -61,7 +61,7 @@ export function CloudPhoneStatusCard({
     <div
       data-apple-status-strip={tone === "warn" ? "warning" : "notice"}
       data-testid="cloud-iphone-status"
-      className="kit-card mx-2 my-1.5 shrink-0 gap-1 py-2 pl-3 pr-2"
+      className="kit-panel @container mx-2 my-1.5 flex shrink-0 flex-col gap-1 py-2 pl-3 pr-2"
     >
       <div className="flex min-h-[26px] min-w-0 items-center gap-2">
         <span className="kit-dot" data-state={tone === "off" ? undefined : tone} aria-hidden="true" />
@@ -89,7 +89,7 @@ export function CloudPhoneStatusCard({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 pl-3.5 pr-1 text-[11.5px] leading-[18px] text-[var(--kit-text-3)]">
           {facts}
           {rate ? <span className="kit-tag">{rate}</span> : null}
-          {aside ? <span className="ml-auto">{aside}</span> : null}
+          {aside ? <span className="ml-auto @max-[315px]:ml-0">{aside}</span> : null}
         </div>
       ) : null}
       {error || note ? (
