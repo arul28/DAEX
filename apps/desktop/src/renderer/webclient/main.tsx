@@ -8,7 +8,7 @@ import { WebClientBoot } from "./shell/WebClientBoot";
 import { installScrollingIndicator } from "../lib/scrollingIndicator";
 import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
-import { installStaleChunkReload, reloadForStaleChunk, withOptionalChunkImport } from "../lib/staleChunkReload";
+import { installStaleChunkReload, isChunkLoadFailure, withOptionalChunkImport } from "../lib/staleChunkReload";
 import { rememberSignupSourceFromUrl, resolveWebGravityRegion } from "./preConnectAnalytics";
 
 // Mark web-client mode before any renderer module loads, so desktop-only chrome
@@ -71,8 +71,12 @@ installAnimationPhaseAlignment();
 // console line or a crash report.
 window.addEventListener("unhandledrejection", (event) => {
   if (isAdeUnavailableError(event.reason)) event.preventDefault();
-  // A chunk a deploy removed: reload once for the new build.
-  else if (reloadForStaleChunk(event.reason)) event.preventDefault();
+  // Background dynamic imports after a deploy must not force-reload an active
+  // workspace; foreground routes and boot boundaries handle required reloads.
+  else if (isChunkLoadFailure(event.reason)) {
+    event.preventDefault();
+    console.warn("[ade-web] suppressed background chunk load failure without reloading", event.reason);
+  }
 });
 installStaleChunkReload();
 

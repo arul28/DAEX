@@ -137,7 +137,9 @@ export function noteCloudSponsoredState(next: CloudSponsoredState | null | undef
  */
 /** Reads the account again, for a rate the server just moved. (Lazy: the shared list's module imports this one.) */
 export function refreshCloudAccount(): void {
-  void import("../components/remoteTargets/useCloudMachines").then(({ refreshCloudMachines }) => refreshCloudMachines());
+  void import("../components/remoteTargets/useCloudMachines")
+    .then(({ refreshCloudMachines }) => refreshCloudMachines())
+    .catch(() => undefined);
 }
 
 /**
@@ -147,9 +149,11 @@ export function refreshCloudAccount(): void {
  */
 export function refreshCloudAccountIfOlder(ageMs: number): void {
   if (Date.now() - lastAccountAt < ageMs) return;
-  void import("../components/remoteTargets/useCloudMachines").then(({ cloudMachinesReading, refreshCloudMachines }) => {
-    if (!cloudMachinesReading()) refreshCloudMachines();
-  });
+  void import("../components/remoteTargets/useCloudMachines")
+    .then(({ cloudMachinesReading, refreshCloudMachines }) => {
+      if (!cloudMachinesReading()) refreshCloudMachines();
+    })
+    .catch(() => undefined);
 }
 
 /**
