@@ -16555,12 +16555,14 @@ function AgentChatPaneContent({
     return true;
   }, [claimDraftAttachmentOwner, notePersonalDraftEdit, setAttachments]);
 
+  // The caller resumes in a separate microtask. Recheck the same owner there
+  // before treating the selection as a new edit, even on a text-only fallback.
   const saveContextScreenshot = useCallback(async (args: {
     dataUrl: string;
     filename: string;
     surfaceLabel: string;
-  }): Promise<{ path: string | null; cancelled: boolean }> => {
-    if (!claimDraftAttachmentOwner({ checkOnly: true })) return { path: null, cancelled: true };
+  }): Promise<{ path: string | null; stillHere: () => boolean } | null> => {
+    if (!claimDraftAttachmentOwner({ checkOnly: true })) return null;
     const account = accountReadStamp();
     const draftKey = composerDraftStorageKeyRef.current;
     const session = selectedSessionIdRef.current;
@@ -16572,7 +16574,7 @@ function AgentChatPaneContent({
       || launchRunsOnAdeCloudRef.current;
     if (!selectedSessionIdRef.current && !holdScreenshotOnDevice && draftExecutionBindingRequiredRef.current && !attachmentOwnerBinding) {
       setError({ message: `Reconnect the selected machine project or choose another machine before adding ${args.surfaceLabel} context.`, kind: "status" });
-      return { path: null, cancelled: true };
+      return null;
     }
     const stillHere = () => {
       if (!paneMountedRef.current || !isAccountReadCurrent(account)
@@ -16602,17 +16604,17 @@ function AgentChatPaneContent({
           }, chatPin));
       if (!stillHere()) {
         if (heldPath) releaseHeldAttachments([heldPath]);
-        return { path: null, cancelled: true };
+        return null;
       }
       if (!heldPath) rememberAttachmentMachine(saved.path, chatScopeRef.current?.attachmentBinding);
       if (!addAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") })) {
-        return { path: null, cancelled: true };
+        return null;
       }
-      return { path: saved.path, cancelled: false };
+      return { path: saved.path, stillHere };
     } catch (error) {
-      if (!stillHere()) return { path: null, cancelled: true };
+      if (!stillHere()) return null;
       setError(plainErrorText(error, `${BRAND.NAME} couldn't save the screenshot.`));
-      return { path: null, cancelled: false };
+      return { path: null, stillHere };
     }
   }, [addAttachment, claimDraftAttachmentOwner]);
 
@@ -16630,7 +16632,7 @@ function AgentChatPaneContent({
         filename: android ? "android-element.png" : "ios-element.png",
         surfaceLabel: android ? "Android" : "iOS",
       });
-      if (saved.cancelled) return;
+      if (!saved?.stillHere()) return;
       attachmentPath = saved.path;
     }
     if (!claimDraftAttachmentOwner()) return;
@@ -16669,7 +16671,7 @@ function AgentChatPaneContent({
         filename: "app-control-selection.png",
         surfaceLabel: "App Control",
       });
-      if (saved.cancelled) return;
+      if (!saved?.stillHere()) return;
       attachmentPath = saved.path;
     }
     if (!claimDraftAttachmentOwner()) return;
@@ -16703,7 +16705,7 @@ function AgentChatPaneContent({
         filename: "built-in-browser-selection.png",
         surfaceLabel: "Browser",
       });
-      if (saved.cancelled) return;
+      if (!saved?.stillHere()) return;
       attachmentPath = saved.path;
     }
 
