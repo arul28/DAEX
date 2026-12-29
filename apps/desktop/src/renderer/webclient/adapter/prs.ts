@@ -18,8 +18,8 @@ import { ADE_CLOUD_NEEDS_LANE_SENTENCE } from "../../../shared/adeCloud/accountR
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { markExpected } from "../../../shared/expectedError";
 import type { AdapterInfra, AdeNamespace } from "./types";
-import type { WebDomainCacheWriteToken } from "../sync/domainCache";
 import { createCoalescingReadCache } from "./infra/coalescingReadCache";
+import { createConditionalList } from "./infra/domainReads";
 import { unavailableOnHost } from "./misc";
 import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
@@ -86,75 +86,20 @@ const PINNED_METHOD_ARG_INDEX: Record<string, number> = {
   cleanupBranch: 1,
 };
 
-function samePrsSnapshot(left: unknown, right: unknown): boolean {
-  try {
-    return JSON.stringify(left) === JSON.stringify(right);
-  } catch {
-    return false;
-  }
-}
-
 export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
-  const { client, commands, domainCache, events, state } = infra;
+  const { commands, events } = infra;
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the wrapper too.
   const mutation = { idempotent: false } as const;
-  let cachedPrList: { prs: PrSummary[]; signature: string | null } | null = null;
-  let prsDirty = false;
-  let prsSwrInFlight = false;
-  let prsEpoch = 0;
-  let disposed = false;
-
-  infra.addDispose(() => {
-    disposed = true;
-    prsEpoch += 1;
-    cachedPrList = null;
-    prsDirty = false;
-    prsSwrInFlight = false;
+  const prList = createConditionalList<PrSummary>(infra, {
+    action: "prs.list",
+    domain: "prs",
+    field: "prs",
+    onChanged: (prs) => {
+      if (!events.hasListeners("prsEvent")) return;
+      events.emit("prsEvent", { type: "prs-updated", polledAt: new Date().toISOString(), prs });
+    },
   });
-
-  function prsCacheScope(): { machineKey: string; projectId: string } | null {
-    const projectId = state.getProjectId();
-    if (!projectId) return null;
-    const status = client.getStatus();
-    const machineKey = status.selectedEnvId?.trim() || status.hostDeviceId?.trim() || "";
-    if (!machineKey) return null;
-    return { machineKey, projectId };
-  }
-
-  function rememberPrList(
-    prs: PrSummary[],
-    signature: string | null,
-    writeToken: WebDomainCacheWriteToken | null,
-  ): void {
-    if (disposed) return;
-    cachedPrList = { prs, signature };
-    const scope = prsCacheScope();
-    if (scope && domainCache) {
-      domainCache.put({
-        machineKey: scope.machineKey,
-        projectId: scope.projectId,
-        domain: "prs",
-        subKey: "all",
-        value: prs,
-        signature,
-        token: writeToken,
-      });
-    }
-  }
-
-  function peekPersistedPrList(): { prs: PrSummary[]; signature: string | null } | null {
-    const scope = prsCacheScope();
-    if (!scope || !domainCache) return null;
-    const hit = domainCache.peek<PrSummary[]>({
-      machineKey: scope.machineKey,
-      projectId: scope.projectId,
-      domain: "prs",
-      subKey: "all",
-    });
-    if (!hit || !Array.isArray(hit.value)) return null;
-    return { prs: hit.value, signature: hit.signature };
-  }
 
   const emptyMobileSnapshot = (): PrMobileSnapshot => ({
     generatedAt: new Date().toISOString(),
@@ -174,96 +119,14 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
    * `scanRebaseNeeds()` git sweep, which head-of-line-blocks every other call on
    * the peer. Older hosts without `prs.list` still fall back to the aggregate.
    */
-  async function fetchPrListConditional(
-    options: { surfaceErrors?: boolean },
-    known: { prs: PrSummary[]; signature: string | null } | null,
-  ): Promise<{ prs: PrSummary[]; changed: boolean; stale: boolean }> {
-    const requestEpoch = prsEpoch;
-    const writeToken = domainCache?.captureWriteToken() ?? null;
-    const fallback = options.surfaceErrors
-      ? unavailableOnHost("The PR list is temporarily unavailable.")
-      : () => [] as PrSummary[];
-    type ConditionalPrsResponse = { prs?: PrSummary[]; signature?: string | null; notModified?: boolean };
-    const raw = await commands.call<PrSummary[] | ConditionalPrsResponse>("prs.list", {
-      conditional: true,
-      ...(known?.signature ? { ifNoneMatch: known.signature } : {}),
-    }, {
-      fallback,
-      idempotent: true,
-      cacheTtlMs: READ_CACHE_TTL_MS,
-    });
-    const isStale = (): boolean => disposed || requestEpoch !== prsEpoch;
-    if (Array.isArray(raw)) {
-      if (isStale()) return { prs: raw, changed: false, stale: true };
-      prsDirty = false;
-      const changed = !known || known.signature !== null || !samePrsSnapshot(known.prs, raw);
-      rememberPrList(raw, null, writeToken);
-      return { prs: raw, changed, stale: false };
-    }
-    if (raw && typeof raw === "object") {
-      const signature = typeof raw.signature === "string" && raw.signature.trim() ? raw.signature : null;
-      if (raw.notModified === true) {
-        if (known) {
-          if (isStale()) return { prs: known.prs, changed: false, stale: true };
-          prsDirty = false;
-          rememberPrList(known.prs, signature ?? known.signature, writeToken);
-          return { prs: known.prs, changed: false, stale: false };
-        }
-        const fresh = await commands.call<PrSummary[] | ConditionalPrsResponse>(
-          "prs.list",
-          { conditional: true },
-          { fallback, idempotent: true, cacheTtlMs: 0 },
-        );
-        const list = Array.isArray(fresh) ? fresh : (Array.isArray(fresh?.prs) ? fresh.prs : []);
-        const freshSig = !Array.isArray(fresh) && typeof fresh?.signature === "string" ? fresh.signature : null;
-        if (isStale()) return { prs: list, changed: false, stale: true };
-        prsDirty = false;
-        rememberPrList(list, freshSig, writeToken);
-        return { prs: list, changed: true, stale: false };
-      }
-      if (Array.isArray(raw.prs)) {
-        if (isStale()) return { prs: raw.prs, changed: false, stale: true };
-        prsDirty = false;
-        const changed = !known
-          || known.signature !== signature
-          || (signature === null && !samePrsSnapshot(known.prs, raw.prs));
-        rememberPrList(raw.prs, signature, writeToken);
-        return { prs: raw.prs, changed, stale: false };
-      }
-    }
-    return { prs: known?.prs ?? [], changed: false, stale: isStale() };
-  }
-
   async function listPrs(options: { surfaceErrors?: boolean } = {}): Promise<PrSummary[]> {
     if (commands.hasAction("prs.list")) {
-      if (!cachedPrList && !prsDirty && !options.surfaceErrors) {
-        const persisted = peekPersistedPrList();
-        if (persisted) {
-          cachedPrList = persisted;
-          if (!prsSwrInFlight) {
-            prsSwrInFlight = true;
-            void fetchPrListConditional({ surfaceErrors: false }, persisted)
-              .then(({ prs, changed, stale }) => {
-                if (!stale && changed && events.hasListeners("prsEvent")) {
-                  events.emit("prsEvent", {
-                    type: "prs-updated",
-                    polledAt: new Date().toISOString(),
-                    prs,
-                  });
-                }
-              })
-              .catch(() => {
-                prsDirty = true;
-              })
-              .finally(() => {
-                prsSwrInFlight = false;
-              });
-          }
-          return persisted.prs;
-        }
-      }
-      const { prs } = await fetchPrListConditional(options, cachedPrList);
-      return prs;
+      return await prList.read({}, {
+        unavailable: options.surfaceErrors
+          ? unavailableOnHost("The PR list is temporarily unavailable.")
+          : () => [],
+        allowSaved: !options.surfaceErrors,
+      });
     }
     const snapshot = await commands.call<PrMobileSnapshot>("prs.getMobileSnapshot", {}, {
       fallback: options.surfaceErrors
@@ -322,18 +185,9 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
    * pane showing pre-write data. Every invalidation goes through here so the
    * two cannot drift apart.
    */
-  infra.addDispose(
-    events.on("projectBoundary", () => {
-      prsEpoch += 1;
-      cachedPrList = null;
-      prsDirty = false;
-      prsSwrInFlight = false;
-    }),
-  );
-
   function invalidatePrsReads(): void {
-    prsEpoch += 1;
-    prsDirty = true;
+    // A write came before this as often as a push did: never show the saved list after it.
+    prList.invalidate({ dropSaved: true });
     commands.invalidateCache(["prs."]);
     githubDetailBatches.clear();
   }

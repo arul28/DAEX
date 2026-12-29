@@ -142,6 +142,8 @@ function writeUserDisconnected(entries: ReadonlyMap<string, number | null>): voi
  * found the way any unconnected one is: through the account, or by a person.
  */
 const REST_LOOK_DELAYS_MS = [2_000, 15_000, 90_000] as const;
+/** How long the page must be hidden before its return dials the machines that have no connection. */
+const FOREGROUND_WAKE_MIN_HIDDEN_MS = 10_000;
 
 /**
  * How a connect behaves.
@@ -278,6 +280,8 @@ export class WebMachineSessionManager {
   private readonly authCleanupInFlight = new WeakSet<SessionRecord>();
   private readonly environmentConnects = new Map<string, ConnectFlight>();
   private readonly accountMachineConnects = new Map<string, ConnectFlight>();
+  /** The project last asked for on each machine, while that switch is on its way. */
+  private readonly projectSwitchTargets = new Map<string, string>();
   private admissionTail: Promise<void> = Promise.resolve();
   private readonly catalogs = new Map<string, WebClientMachineCatalogRecord>();
   private catalogStore: WebMachineCatalogStore | null = null;
@@ -295,10 +299,16 @@ export class WebMachineSessionManager {
     this.availableClients.push(primaryClient);
     this.catalogStore = catalogStore;
     if (typeof document !== "undefined") {
+      let hiddenAtMs: number | null = null;
       const onVisibility = () => {
-        if (document.visibilityState === "visible") {
-          this.wakeAllOnForeground();
+        if (document.visibilityState !== "visible") {
+          hiddenAtMs ??= Date.now();
+          return;
         }
+        const hiddenMs = hiddenAtMs == null ? 0 : Date.now() - hiddenAtMs;
+        hiddenAtMs = null;
+        // A look at another tab for a moment starts no new dials.
+        if (hiddenMs >= FOREGROUND_WAKE_MIN_HIDDEN_MS) this.wakeAllOnForeground();
       };
       document.addEventListener("visibilitychange", onVisibility);
       this.lifecycleDisposers.push(() => document.removeEventListener("visibilitychange", onVisibility));
@@ -806,11 +816,17 @@ export class WebMachineSessionManager {
     let session = await this.connectEnvironment(targetId);
     let project = session.projects.find((entry) => entry.id === projectId) ?? null;
     if (!project) throw new Error("That project is no longer available on this machine.");
-    if (session.activeProjectId !== projectId) {
+    const pendingSwitch = this.projectSwitchTargets.get(targetId);
+    // Back to the open project while a switch away is on its way: ask for it
+    // again, or that switch would win over the later choice.
+    if (session.activeProjectId !== projectId || (pendingSwitch != null && pendingSwitch !== projectId)) {
       const record = this.sessions.get(targetId);
       const recordClient = record?.client;
       if (!record || !recordClient) throw new Error("The machine session was closed.");
-      const result = await recordClient.switchProject(projectId);
+      this.projectSwitchTargets.set(targetId, projectId);
+      const result = await recordClient.switchProject(projectId).finally(() => {
+        if (this.projectSwitchTargets.get(targetId) === projectId) this.projectSwitchTargets.delete(targetId);
+      });
       if (!result.ok) {
         throw new Error(result.message?.trim() || `Could not open ${project.displayName}.`);
       }
@@ -975,7 +991,12 @@ export class WebMachineSessionManager {
     for (const dispose of this.lifecycleDisposers.splice(0)) dispose();
     for (const targetId of [...this.sessions.keys()]) this.disposeSession(targetId);
     bindProjectHostRecoveryClient(null);
-    for (const client of this.allClients) client.disconnect();
+    for (const client of this.allClients) {
+      // The primary client belongs to the shell. The others have no other
+      // owner, and only `dispose` removes their page listeners.
+      if (client === this.primaryClient) client.disconnect();
+      else client.dispose();
+    }
     this.availableClients.length = 0;
     this.allClients.clear();
     this.listeners.clear();

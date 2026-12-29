@@ -6,6 +6,7 @@ import type {
   SyncRemoteCommandDescriptor,
 } from "../../../shared/types/sync";
 import { createAdeWebAdapter } from "../adapter";
+import { stableCacheKey } from "../adapter/infra/cacheKey";
 import {
   AdeSyncClient,
   encodeEnvelopeText,
@@ -32,6 +33,10 @@ const TEST_PIN: OpenProjectBinding = {
   rootPath: "/repos/demo",
   displayName: "Demo",
 };
+
+/** The lane roster's own query: the only shape answered from the saved copy. */
+const ROSTER_LANES = { includeArchived: false };
+const ROSTER_LANES_KEY = stableCacheKey(ROSTER_LANES);
 
 const SIGNED_IN_RELAY: WebRelayAccess = {
   kind: "signed_in",
@@ -302,7 +307,7 @@ describe("Web instant sync architecture contracts", () => {
     expect(cache.put({
       machineKey: "m1",
       projectId: "p1",
-      domain: "chatTranscript",
+      domain: "chatSummary",
       subKey: "huge",
       value: { text: "x".repeat(4_000) },
     })).toBe(false);
@@ -447,6 +452,7 @@ describe("Web instant sync architecture contracts", () => {
       client.subscribeChat("lead-chat-1", {}, {});
       await vi.advanceTimersByTimeAsync(10);
       expect(sockets[0]!.sent.filter((e) => e.type === "chat_subscribe")).toHaveLength(1);
+      sockets[0]!.serverSend({ type: "chat_event", payload: { sessionId: "lead-chat-1", seq: 7, event: { type: "status" } } });
 
       const resumed = vi.fn();
       client.onForegroundResumed(resumed);
@@ -457,7 +463,9 @@ describe("Web instant sync architecture contracts", () => {
       await vi.advanceTimersByTimeAsync(50);
 
       expect(resumed).toHaveBeenCalledTimes(1);
-      expect(sockets[0]!.sent.filter((e) => e.type === "chat_subscribe")).toHaveLength(2);
+      const subscribes = sockets[0]!.sent.filter((e) => e.type === "chat_subscribe");
+      expect(subscribes).toHaveLength(2);
+      expect(subscribes[1]!.payload).toMatchObject({ sessionId: "lead-chat-1", sinceSeq: 7 });
       client.dispose();
     } finally {
       vi.useRealTimers();
@@ -600,6 +608,8 @@ describe("Web instant sync architecture contracts", () => {
       value: [{ id: "a-secret" }],
       token: userAToken,
     });
+    // The write is already on its way to the disk when the account is cleared.
+    void cache.flush();
     const clearPromise = cache.clearAll();
     const hydrateB = cache.hydrate("user-b");
     await Promise.all([clearPromise, hydrateB]);
@@ -626,7 +636,9 @@ describe("Web instant sync architecture contracts", () => {
       token: userBToken,
     })).toBe(true);
     await cache.flush();
-    expect(cache.peek({ machineKey: "m1", projectId: "p1", domain: "lanes", subKey: "k1" })?.value).toEqual([
+    const reloaded = new WebDomainCache(storage, { writeCoalesceMs: 0 });
+    await reloaded.hydrate("user-b");
+    expect(reloaded.peek({ machineKey: "m1", projectId: "p1", domain: "lanes", subKey: "k1" })?.value).toEqual([
       { id: "b-clean" },
     ]);
   });
@@ -708,6 +720,87 @@ describe("Web instant sync architecture contracts", () => {
       client.disconnect();
       await vi.advanceTimersByTimeAsync(10);
       await switch3Rejected;
+      expect(sockets).toHaveLength(1);
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps its project and its work through a host handoff it did not finish yet, or did not ask for", async () => {
+    const storage = new MemoryStorage();
+    const env = await seedEnvironment(storage, "project-1");
+    const sockets: ScriptedSocket[] = [];
+    vi.useFakeTimers();
+    try {
+      const client = new AdeSyncClient({
+        storage,
+        document: null,
+        socketFactory: (url) => {
+          const socket = new ScriptedSocket(url, (sock, envelope) => {
+            if (envelope.type !== "hello") return;
+            const base = makeHelloOk();
+            sock.serverSend({
+              type: "hello_ok",
+              requestId: envelope.requestId,
+              payload: { ...base, features: { ...base.features, projectSwitchInPlaceV1: true } },
+            });
+          });
+          sockets.push(socket);
+          return socket;
+        },
+      });
+      const connecting = client.connect(env.envId, SIGNED_IN_RELAY);
+      await vi.advanceTimersByTimeAsync(10);
+      await connecting;
+      const sock = sockets[0]!;
+      const sent = (type: SyncEnvelope["type"]) => sock.sent.filter((entry) => entry.type === type);
+      const project = (id: string, isOpen: boolean) => ({ id, displayName: id, rootPath: `/${id}`, isOpen, isAvailable: true });
+      const hostChanged = (projectId: string) => sock.serverSend({
+        type: "project_host_changed",
+        payload: {
+          projectId,
+          rootPath: `/${projectId}`,
+          serverDbSiteId: `site-${projectId}`,
+          serverDbVersion: 2,
+          features: { ...makeHelloOk().features, projectSwitchInPlaceV1: true },
+        },
+      });
+
+      client.subscribeChat("scout-chat", { chatScope: "bot", botId: "scout-1" }, {});
+      expect(sent("chat_subscribe")).toHaveLength(1);
+
+      // Another device moves the computer: the old host answers nothing more.
+      const lost = expect(client.sendCommand("lanes.list", {})).rejects.toMatchObject({
+        code: "connection_lost_outcome_unknown",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      hostChanged("project-2");
+      await lost;
+      expect(sent("chat_subscribe").map((entry) => (entry.payload as { sessionId: string }).sessionId))
+        .toEqual(["scout-chat", "scout-chat"]);
+      expect(client.getStatus().activeProjectId).toBe("project-1");
+
+      // This browser's own switch: the old host's catalog names the target
+      // before the new host does. It must not be read as another client's move.
+      const switching = client.switchProject("project-2");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent("project_switch_request")).toHaveLength(1);
+      sock.serverSend({
+        type: "project_switch_result",
+        requestId: sent("project_switch_request")[0]!.requestId,
+        payload: { ok: true, project: project("project-2", true) },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      sock.serverSend({
+        type: "project_catalog",
+        payload: { projects: [project("project-1", false), project("project-2", true)] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      hostChanged("project-2");
+      expect((await switching).ok).toBe(true);
+      expect(sent("project_switch_request")).toHaveLength(1);
+      expect(client.getStatus().activeProjectId).toBe("project-2");
       expect(sockets).toHaveLength(1);
       client.dispose();
     } finally {
@@ -808,7 +901,7 @@ describe("Web instant sync architecture contracts", () => {
       machineKey: "env-1",
       projectId: "project-1",
       domain: "lanes",
-      subKey: "object:{}",
+      subKey: ROSTER_LANES_KEY,
       value: [{ id: "lane-1", name: "old-name" }],
       signature: null,
     });
@@ -855,7 +948,7 @@ describe("Web instant sync architecture contracts", () => {
     adapter.ade.lanes.onLifecycleEvent((event) => lifecycleEvents.push(event), TEST_PIN);
 
     // SWR paints cached lane immediately and kicks off call #1 in background.
-    expect(await adapter.ade.lanes.list({}, TEST_PIN)).toEqual([{ id: "lane-1", name: "old-name" }]);
+    expect(await adapter.ade.lanes.list(ROSTER_LANES, TEST_PIN)).toEqual([{ id: "lane-1", name: "old-name" }]);
     expect(resolveFirstFetch).not.toBeNull();
 
     // Invalidation lands BEFORE call #1 resolves.
@@ -870,16 +963,15 @@ describe("Web instant sync architecture contracts", () => {
 
     // Call #1 resolves late with stale data: must NOT emit a bogus update or overwrite cache.
     resolveFirstFetch!([{ id: "lane-1", name: "stale-in-flight" }]);
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
     expect(lifecycleEvents.length).toBe(invalidationsBeforeLateResolve);
-    expect(cache.peek({ machineKey: "env-1", projectId: "project-1", domain: "lanes", subKey: "object:{}" })?.value)
+    expect(cache.peek({ machineKey: "env-1", projectId: "project-1", domain: "lanes", subKey: ROSTER_LANES_KEY })?.value)
       .toEqual([{ id: "lane-1", name: "old-name" }]);
 
     // Fresh fetch returns same-length array with a renamed lane (legacy bare array host).
-    const fresh = await adapter.ade.lanes.list({}, TEST_PIN);
+    const fresh = await adapter.ade.lanes.list(ROSTER_LANES, TEST_PIN);
     expect(fresh).toEqual([{ id: "lane-1", name: "renamed-same-length" }]);
-    expect(cache.peek({ machineKey: "env-1", projectId: "project-1", domain: "lanes", subKey: "object:{}" })?.value)
+    expect(cache.peek({ machineKey: "env-1", projectId: "project-1", domain: "lanes", subKey: ROSTER_LANES_KEY })?.value)
       .toEqual([{ id: "lane-1", name: "renamed-same-length" }]);
     adapter.dispose();
   });

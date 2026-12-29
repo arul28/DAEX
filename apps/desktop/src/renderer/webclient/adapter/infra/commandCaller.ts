@@ -393,7 +393,7 @@ function isRecoverable(error: unknown): boolean {
   );
 }
 
-function isTransportFailure(error: unknown): boolean {
+export function isTransportFailure(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
   if (TRANSPORT_FAILURE_CODES.has(code)) return true;

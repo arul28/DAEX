@@ -2383,7 +2383,7 @@ export class SyncConnection {
       if (this.hiddenAtMs === 0) this.hiddenAtMs = Date.now();
     } else {
       const online = this.networkChangedWhileHidden;
-      this.handleReturn(online ? 0 : RETURN_QUIET_MS, { online });
+      this.handleReturn(online ? 0 : RETURN_QUIET_MS, { online, skipCoalesce: online });
     }
   };
 
@@ -2424,7 +2424,9 @@ export class SyncConnection {
   ): void {
     if (!visible(this.documentRef)) return;
     const now = Date.now();
-    if (!options.skipCoalesce && now - this.lastReturnHandledAtMs < RETURN_EVENT_COALESCE_MS) {
+    // Only a live socket: one that closed while the page was hidden has no dial
+    // of its own, so this event can be the only one that starts it.
+    if (!options.skipCoalesce && this.isConnected() && now - this.lastReturnHandledAtMs < RETURN_EVENT_COALESCE_MS) {
       return;
     }
     this.lastReturnHandledAtMs = now;

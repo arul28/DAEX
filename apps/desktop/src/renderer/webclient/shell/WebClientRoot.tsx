@@ -1,4 +1,6 @@
 import { createAccountSentPromptHistory, SentPromptHistoryContext } from "../../components/chat/chatPromptHistory";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountScope } from "../../state/accountScopedStorage";
 import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
@@ -138,6 +140,13 @@ async function loadAppRoot(
 }
 
 const ACCOUNT_LEASE_CHECK_INTERVAL_MS = 30_000;
+
+// The shell can open the new account's copy before this signal comes. A clear
+// then would turn the saved lists off until the next load.
+registerAccountOwnedCache("webDomainCache", () => {
+  const cache = sharedWebDomainCache();
+  if (cache.getActiveOwnerUserId() !== accountScope()) void cache.clearAll();
+});
 
 function accountEnvironmentOwner(snapshot: BrowserAccountSnapshot): string | null {
   return browserAccountIsSignedIn(snapshot.state) ? snapshot.userId : null;

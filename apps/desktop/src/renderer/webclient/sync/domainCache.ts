@@ -1,14 +1,13 @@
-import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
-
 /**
  * Persistent, strictly account-scoped IndexedDB stale-while-revalidate (SWR)
  * domain cache for DAEX Web.
  *
  * Caches Work rosters (`sessions`), Lanes (`lanes` + conditional signatures),
- * PRs (`prs` + conditional signatures), individual chat/Lead summaries
- * (`chatSummary`), and recent transcript snapshots (`chatTranscript`) so
- * cold/warm reloads, tab switches, and Lead clicks paint real titles, badges,
- * and transcripts on frame 1 before live network revalidation completes.
+ * PRs (`prs` + conditional signatures) and individual chat/Lead summaries
+ * (`chatSummary`) so cold/warm reloads, tab switches, and Lead clicks paint
+ * real titles and badges on frame 1 before live network revalidation
+ * completes. Transcripts are not saved here: `state/cloudTranscriptDiskCache`
+ * owns them, and scrubs secrets before it writes.
  *
  * Security & bounds:
  * - Every record is keyed by and tagged with `ownerUserId`. Nothing is ever
@@ -25,8 +24,7 @@ export type WebDomainCacheDomain =
   | "sessions"
   | "lanes"
   | "prs"
-  | "chatSummary"
-  | "chatTranscript";
+  | "chatSummary";
 
 export type WebDomainCacheRecord<T = unknown> = {
   key: string;
@@ -294,6 +292,8 @@ export class MemoryDomainCacheStorage implements WebDomainCacheStorage {
 }
 
 export class WebDomainCache {
+  /** Told which account `clearAll` dropped, so the other tabs drop it too. */
+  onAccountCleared: ((ownerUserId: string) => void) | null = null;
   private readonly storage: WebDomainCacheStorage;
   private readonly limits: Required<WebDomainCacheLimits>;
   private activeOwnerUserId: string | null = null;
@@ -485,7 +485,8 @@ export class WebDomainCache {
    * account can never land after the clear, and a newer account's hydrate
    * queued after clearAll is never wiped by a stale clear.
    */
-  async clearAll(): Promise<void> {
+  async clearAll(options: { announce?: boolean } = {}): Promise<void> {
+    const clearedOwner = this.activeOwnerUserId;
     this.activeOwnerUserId = null;
     this.accountEpoch += 1;
     const epoch = this.accountEpoch;
@@ -494,6 +495,7 @@ export class WebDomainCache {
     this.cancelPendingWrites();
     this.hot.clear();
     this.hotTotalBytes = 0;
+    if (clearedOwner && options.announce !== false) this.onAccountCleared?.(clearedOwner);
     await this.enqueueStorageOp(async () => {
       if (epoch !== this.accountEpoch) return;
       try {
@@ -522,9 +524,7 @@ export class WebDomainCache {
     if (!record || record.ownerUserId !== owner) return null;
     const now = Date.now();
     if (now - record.savedAt > this.limits.maxAgeMs) {
-      this.hot.delete(key);
-      this.hotTotalBytes = Math.max(0, this.hotTotalBytes - record.estimatedBytes);
-      this.enqueueDelete(key);
+      this.dropRecord(key);
       return null;
     }
     // Refresh LRU recency.
@@ -559,7 +559,11 @@ export class WebDomainCache {
     const estimatedBytes = key.length * 2
       + estimateValueBytes(entry.value, this.limits.maxEntryBytes + 1)
       + 128;
-    if (estimatedBytes > this.limits.maxEntryBytes) return false;
+    if (estimatedBytes > this.limits.maxEntryBytes) {
+      // Too large to save, and newer than the copy saved before: that one goes.
+      this.dropRecord(key);
+      return false;
+    }
 
     const now = Date.now();
     const record: WebDomainCacheRecord<T> = {
@@ -607,9 +611,7 @@ export class WebDomainCache {
       if (filter.projectId !== undefined && record.projectId !== filter.projectId) continue;
       if (filter.domain !== undefined && record.domain !== filter.domain) continue;
       if (filter.subKey !== undefined && record.subKey !== filter.subKey) continue;
-      this.hot.delete(key);
-      this.hotTotalBytes = Math.max(0, this.hotTotalBytes - record.estimatedBytes);
-      this.enqueueDelete(key);
+      this.dropRecord(key);
       removed += 1;
     }
     return removed;
@@ -665,6 +667,14 @@ export class WebDomainCache {
     return evicted;
   }
 
+  private dropRecord(key: string): void {
+    const record = this.hot.get(key);
+    if (!record) return;
+    this.hot.delete(key);
+    this.hotTotalBytes = Math.max(0, this.hotTotalBytes - record.estimatedBytes);
+    this.enqueueDelete(key);
+  }
+
   private enqueueDelete(key: string): void {
     this.pendingPuts.delete(key);
     this.pendingDeletes.add(key);
@@ -689,8 +699,9 @@ export class WebDomainCache {
   }
 }
 
+const ACCOUNT_CLEARED_CHANNEL = "daex-web-domain-cache-cleared";
+
 let sharedInstance: WebDomainCache | null = null;
-let accountCacheRegistered = false;
 
 /**
  * Returns the shared WebDomainCache ONLY if it has already been initialized by
@@ -701,16 +712,29 @@ export function peekSharedWebDomainCache(): WebDomainCache | null {
   return sharedInstance;
 }
 
+/**
+ * The one cache of this page. `WebClientRoot` registers its account drop: this
+ * module is in the first download, before the account modules can start.
+ */
 export function sharedWebDomainCache(): WebDomainCache {
-  sharedInstance ??= new WebDomainCache();
-  if (!accountCacheRegistered) {
-    accountCacheRegistered = true;
-    registerAccountOwnedCache("webDomainCache", () => {
-      void sharedInstance?.clearAll();
-    });
+  if (!sharedInstance) {
+    const cache = new WebDomainCache();
+    sharedInstance = cache;
+    if (typeof BroadcastChannel === "function") {
+      // Every tab of this browser writes to one database. A tab that still shows
+      // the account that signed out in another tab must not save it again.
+      const channel = new BroadcastChannel(ACCOUNT_CLEARED_CHANNEL);
+      cache.onAccountCleared = (ownerUserId) => channel.postMessage({ ownerUserId });
+      channel.onmessage = (event: MessageEvent<{ ownerUserId?: unknown } | null>) => {
+        const cleared = event.data?.ownerUserId;
+        if (typeof cleared === "string" && cleared === cache.getActiveOwnerUserId()) {
+          void cache.clearAll({ announce: false });
+        }
+      };
+    }
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", () => {
-        void sharedInstance?.flush();
+        void cache.flush();
       });
     }
   }

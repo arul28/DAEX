@@ -442,6 +442,8 @@ export class AdeSyncClient {
   private streamSubscriptionsPaused = false;
   private disposed = false;
   private projectSwitchTail: Promise<void> = Promise.resolve();
+  /** Switches sent over the live socket whose new project is not applied here yet. */
+  private inPlaceProjectSwitchesInProgress = 0;
   private readonly inPlaceProjectSwitchWaiters = new Map<string, {
     resolve: (event: { payload: SyncProjectHostChangedPayload; requestId: string | null } | null) => void;
     requestId: string;
@@ -569,6 +571,8 @@ export class AdeSyncClient {
       ), { preserveTerminalInputs: true });
     });
     this.connection.on("projectHostChanged", (event) => {
+      // With a request id the host only confirms that it did not change.
+      if (event.requestId == null) this.handleProjectHostHandoff();
       for (const waiter of this.inPlaceProjectSwitchWaiters.values()) {
         if (
           waiter.generation === this.clientGeneration
@@ -600,8 +604,10 @@ export class AdeSyncClient {
         // Re-assert active chat subscriptions with their current sequence
         // cursor so any stream silently dropped during tab hibernation or host
         // handoff resumes immediately without duplicate transcript bytes.
+        // Without a cursor the host answers with a whole snapshot, so such a
+        // chat relies on `foregroundResumed` listeners to read its tail again.
         for (const subscription of this.chatSubscriptions.values()) {
-          this.sendChatSubscribe(subscription, false);
+          if (subscription.sinceSeq != null) this.sendChatSubscribe(subscription, false);
         }
         this.emit("foregroundResumed", info);
       }
@@ -640,6 +646,9 @@ export class AdeSyncClient {
       if (openProject && openProject.id === this.activeProjectId && this.ownProjectReassertedAtMs > 0) {
         this.ownProjectHeldAfterReassert = true;
       }
+      // This browser's own in-place switch has not moved `activeProjectId` yet:
+      // a catalog that already names the target is not another client's move.
+      if (this.inPlaceProjectSwitchesInProgress > 0) return;
       // Moved away again after this browser asked for its project back, on the
       // same connection: another client wants this brain on its project. This
       // browser follows the brain, so the two do not keep moving it.
@@ -1436,13 +1445,33 @@ export class AdeSyncClient {
     rootPath: string | null = null,
     progress?: ReassertProgress,
   ): Promise<SyncProjectSwitchResultPayload> {
+    let inPlace = this.supportsProjectSwitchInPlace();
+    if (inPlace) this.inPlaceProjectSwitchesInProgress += 1;
+    const endInPlace = () => {
+      if (!inPlace) return;
+      inPlace = false;
+      this.inPlaceProjectSwitchesInProgress -= 1;
+    };
+    try {
+      return await this.runProjectSwitch(projectId, rootPath, progress, inPlace, endInPlace);
+    } finally {
+      endInPlace();
+    }
+  }
+
+  private async runProjectSwitch(
+    projectId: string,
+    rootPath: string | null,
+    progress: ReassertProgress | undefined,
+    canSwitchInPlace: boolean,
+    endInPlace: () => void,
+  ): Promise<SyncProjectSwitchResultPayload> {
     const generation = this.requireReadyGeneration();
     const startEnvId = this.selectedEnvId;
     const requestId = uuid();
     const isSwitchStillOwned = () => !this.disposed
       && this.clientGeneration === generation
       && this.selectedEnvId === startEnvId;
-    const canSwitchInPlace = this.supportsProjectSwitchInPlace();
     let inPlaceWaiterPromise: Promise<{ payload: SyncProjectHostChangedPayload; requestId: string | null } | null> | null = null;
     const clearInPlaceWaiter = () => {
       const waiter = this.inPlaceProjectSwitchWaiters.get(requestId);
@@ -1554,17 +1583,17 @@ export class AdeSyncClient {
         if (!sameProject) {
           this.advanceActiveProjectBoundary();
           this.retireActiveProjectStreams();
-          this.rebindForeignProjectStreams();
         } else {
           this.resubscribeStreams();
         }
-        if (progress) progress.stage = "persist_environment";
-        await this.persistCurrentEnvironment((environment) => ({
+        // Not awaited: the switch is announced below in this same turn, before
+        // a newer catalog or a lost connection can make it out of date.
+        void this.persistCurrentEnvironment((environment) => ({
           ...environment,
           port: result.connection?.port ?? environment.port,
           addressCandidates: result.connection?.addressCandidates ?? environment.addressCandidates,
           hostIdentity: result.connection?.hostIdentity ?? environment.hostIdentity,
-          activeProjectId: this.activeProjectId,
+          activeProjectId: targetProjectId,
         })).catch(() => undefined);
         if (updatedCatalog) {
           this.emit("projectCatalog", updatedCatalog);
@@ -1583,6 +1612,7 @@ export class AdeSyncClient {
       }
     }
 
+    endInPlace();
     // Legacy fallback (older host, projectless brain, or socket dropped during
     // handoff): tear down and re-dial starting with the last working endpoint.
     // Never dial again if the client was disconnected, disposed, or switched.
@@ -2501,12 +2531,36 @@ export class AdeSyncClient {
     }
   }
 
+  /**
+   * This socket moved to another project's host. The host before it dropped
+   * every request in flight and each chat stream of another project, and no
+   * socket close reports that. Switch requests stay: the new host answers them.
+   */
+  private handleProjectHostHandoff(): void {
+    const ownSwitchMovesAway = [...this.inPlaceProjectSwitchWaiters.values()]
+      .some((waiter) => waiter.targetProjectId !== this.activeProjectId);
+    this.rejectPendingProjectRequests(ownSwitchMovesAway
+      ? this.activeProjectChangedError()
+      : connectionLost(
+          "The computer opened another project. Check the current state before retrying.",
+          "connection_lost_outcome_unknown",
+        ));
+    this.rebindForeignProjectStreams();
+  }
+
+  private rejectPendingProjectRequests(error: Error): void {
+    this.rejectPendingCommands(error);
+    this.rejectAllIn(this.pendingFiles, error);
+    this.rejectAllIn(this.pendingTerminalHistory, error);
+  }
+
   private rebindForeignProjectStreams(): void {
     if (this.readiness !== "ready" || !this.connection.isConnected()) return;
     for (const subscription of this.chatSubscriptions.values()) {
+      // A Scout chat names no project here, but its home is another project.
       const isForeignProject = !subscription.bindsActiveProject
         && subscription.payload.chatScope !== "personal"
-        && Boolean(subscription.payload.projectId);
+        && (Boolean(subscription.payload.projectId) || subscription.payload.chatScope === "bot");
       if (!isForeignProject) continue;
       // The shared-listener handoff deliberately carries only the new active
       // project's stream state. Re-open explicit foreign-project quick looks
@@ -2519,22 +2573,8 @@ export class AdeSyncClient {
   private advanceActiveProjectBoundary(): void {
     const error = this.activeProjectChangedError();
     this.clientGeneration += 1;
-    this.rejectPendingCommands(error);
-    for (const [requestId, pending] of this.pendingFiles) {
-      clearTimeout(pending.timer);
-      this.pendingFiles.delete(requestId);
-      pending.reject(error);
-    }
-    for (const [requestId, pending] of this.pendingTerminalHistory) {
-      clearTimeout(pending.timer);
-      this.pendingTerminalHistory.delete(requestId);
-      pending.reject(error);
-    }
-    for (const [requestId, pending] of this.pendingProjectSwitches) {
-      clearTimeout(pending.timer);
-      this.pendingProjectSwitches.delete(requestId);
-      pending.reject(error);
-    }
+    this.rejectPendingProjectRequests(error);
+    this.rejectAllIn(this.pendingProjectSwitches, error);
     this.rejectTerminalInputQueue(error);
   }
 

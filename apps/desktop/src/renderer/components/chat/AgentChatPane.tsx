@@ -2736,6 +2736,12 @@ function peekWebDomainCachedSummary(
   return hit?.value?.sessionId === sessionId ? hit.value : null;
 }
 
+/**
+ * Total bytes are recomputed from the live entries on each write (one number
+ * per cached chat), so no running counter can drift. The list of entries is
+ * built only when the cache is over its limit: this runs on every flush of a
+ * retained chat.
+ */
 function evictAgentChatSessionViewCacheOverflow(): void {
   let totalBytes = 0;
   for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
@@ -2749,10 +2755,7 @@ function evictAgentChatSessionViewCacheOverflow(): void {
   for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
 }
 
-function readAgentChatSessionViewCache(
-  sessionId: string | null | undefined,
-  pin?: OpenProjectBinding | null,
-): AgentChatSessionViewCache | null {
+function readAgentChatSessionViewCache(sessionId: string | null | undefined): AgentChatSessionViewCache | null {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED || !sessionId) return null;
   const inRam = agentChatSessionViewCacheBySessionId.get(sessionId);
   if (inRam) {
@@ -2762,62 +2765,17 @@ function readAgentChatSessionViewCache(
     return inRam;
   }
   const onDisk = touchCloudTranscriptDiskCache(sessionId);
-  if (onDisk) {
-    const promoted = viewCacheFromDiskEntry(onDisk);
-    agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
-    evictAgentChatSessionViewCacheOverflow();
-    // Seed the locked summary fallback from disk metadata so the composer shows
-    // the last known model immediately instead of "Loading model…" until RPC lands.
-    if (!lastLockedSessionSummaryById.has(sessionId)) {
-      const summary = fallbackSessionSummaryFromDiskCache(onDisk);
-      if (summary) rememberLockedSessionSummary(summary);
-    }
-    return promoted;
+  if (!onDisk) return null;
+  const promoted = viewCacheFromDiskEntry(onDisk);
+  agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
+  evictAgentChatSessionViewCacheOverflow();
+  // Seed the locked summary fallback from disk metadata so the composer shows
+  // the last known model immediately instead of "Loading model…" until RPC lands.
+  if (!lastLockedSessionSummaryById.has(sessionId)) {
+    const summary = fallbackSessionSummaryFromDiskCache(onDisk);
+    if (summary) rememberLockedSessionSummary(summary);
   }
-  if (pin?.kind === "remote") {
-    const cache = peekSharedWebDomainCache();
-    if (!cache) return null;
-    const cachedSummary = peekWebDomainCachedSummary(sessionId, pin);
-    if (cachedSummary && !lastLockedSessionSummaryById.has(sessionId)) {
-      rememberLockedSessionSummary(cachedSummary);
-    }
-    const domainHit = cache.peek<{
-      sessionId: string;
-      events: AgentChatEventEnvelope[];
-      truncated?: boolean;
-      tailEndOffset?: number;
-      historyGeneration?: number;
-    }>({
-      machineKey: pin.targetId,
-      projectId: pin.projectId,
-      domain: "chatTranscript",
-      subKey: sessionId,
-    });
-    if (domainHit?.value && Array.isArray(domainHit.value.events) && domainHit.value.events.length > 0) {
-      const events = domainHit.value.events;
-      const derived = deriveRuntimeState(events);
-      const isTruncated = domainHit.value.truncated === true;
-      const promoted: AgentChatSessionViewCache = {
-        events,
-        turnActive: derived.turnActive,
-        pendingInputs: derived.pendingInputs,
-        pendingSteers: derived.pendingSteers,
-        historyCursor: isTruncated ? null : 0,
-        headTrimmed: isTruncated,
-        fromDiskCache: true,
-        diskSource: "live",
-        resumeMeta: typeof domainHit.value.tailEndOffset === "number" && typeof domainHit.value.historyGeneration === "number"
-          ? { routeKey: pin.key, offset: domainHit.value.tailEndOffset, generation: domainHit.value.historyGeneration }
-          : null,
-        cachedAtMs: domainHit.savedAt,
-        estimatedBytes: residentChatEventBytes(events),
-      };
-      agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
-      evictAgentChatSessionViewCacheOverflow();
-      return promoted;
-    }
-  }
-  return null;
+  return promoted;
 }
 
 function updateAgentChatSessionViewCacheHistoryCursor(
@@ -2915,20 +2873,7 @@ function writeAgentChatSessionViewCache(
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
   syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
-  // Total bytes are recomputed from the live entries on each write (one number
-  // per cached chat), so no running counter can drift. The list of entries is
-  // built only when the cache is over its limit: this runs on every flush of a
-  // retained chat.
-  let totalBytes = 0;
-  for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
-  if (totalBytes <= MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL) return;
-  const evictions = selectAgentChatSessionViewEvictions(
-    [...agentChatSessionViewCacheBySessionId].map(([id, entry]) => ({
-      sessionId: id,
-      estimatedBytes: entry.estimatedBytes,
-    })),
-  );
-  for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
+  evictAgentChatSessionViewCacheOverflow();
 }
 
 /**
@@ -12402,7 +12347,7 @@ function AgentChatPaneContent({
   }, []);
 
   const applyCachedSessionView = useCallback((sessionId: string): boolean => {
-    const cached = readAgentChatSessionViewCache(sessionId, chatRuntimePinRef.current);
+    const cached = readAgentChatSessionViewCache(sessionId);
     if (!cached) return false;
     // Never flash an obviously clipped disk/trimmed cache (raw closing scene
     // HTML/JS) when the chat's runtime is reachable and `openBundle` is about

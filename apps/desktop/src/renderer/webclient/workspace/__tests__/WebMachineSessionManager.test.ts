@@ -464,6 +464,31 @@ describe("WebMachineSessionManager", () => {
     expect(manager.getSession("machine-2")?.state).toBe("live");
   });
 
+  it("keeps the last project asked for when it is the open one and a switch away is on its way", async () => {
+    const primary = new FakeSyncClient();
+    const manager = new WebMachineSessionManager(primary.asClient(), accountClient);
+    manager.replaceEnvironments([environment(1)]);
+    await manager.connectEnvironment("machine-1");
+    const answer = primary.switchProject.getMockImplementation()!;
+    let finishFirst!: () => void;
+    const first = new Promise<void>((resolve) => { finishFirst = resolve; });
+    primary.switchProject.mockImplementation(async (projectId: string) => {
+      await first;
+      return await answer(projectId);
+    });
+
+    const away = manager.openProject("machine-1", "alternate-machine-1");
+    await vi.waitFor(() => expect(primary.switchProject).toHaveBeenCalledTimes(1));
+    const back = manager.openProject("machine-1", "project-machine-1");
+    await vi.waitFor(() => expect(primary.switchProject).toHaveBeenCalledTimes(2));
+    finishFirst();
+    await Promise.all([away, back]);
+
+    expect(primary.switchProject.mock.calls.map(([projectId]) => projectId))
+      .toEqual(["alternate-machine-1", "project-machine-1"]);
+    expect(manager.getSession("machine-1")?.activeProjectId).toBe("project-machine-1");
+  });
+
   it("opens a project without a second catalog round-trip and converges on the push", async () => {
     const primary = new FakeSyncClient();
     const manager = new WebMachineSessionManager(primary.asClient(), accountClient);
