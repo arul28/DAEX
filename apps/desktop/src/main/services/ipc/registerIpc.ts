@@ -6446,7 +6446,7 @@ export function registerIpc({
   handle(IPC.aiAntigravitySignInStart, async (_event, arg: AntigravitySignInStartArgs): Promise<AntigravitySignInState> => {
     const { startAntigravitySignIn, setAntigravitySignInLogger } = await import("../ai/antigravitySignIn");
     setAntigravitySignInLogger(getCtx().logger);
-    return startAntigravitySignIn(arg);
+    return startAntigravitySignIn({ ...arg, transport: arg?.transport ?? "browser-loopback" });
   });
   handle(IPC.aiAntigravitySignInComplete, async (_event, arg: AntigravitySignInCompleteArgs): Promise<AntigravitySignInState> => {
     const { completeAntigravitySignIn } = await import("../ai/antigravitySignIn");

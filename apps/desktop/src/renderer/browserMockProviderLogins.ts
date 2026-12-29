@@ -204,7 +204,7 @@ function applyGrokRow(state: MockState, now: number): void {
 
 function providerRows(state: MockState, own = true): ProviderLoginProviderStatus[] {
   const carry = (provider: ProviderLoginProvider): ProviderLoginProviderStatus["carry"] => {
-    if (provider === "claude" || provider === "codex") return "never";
+    if (provider === "claude" || provider === "codex" || provider === "antigravity") return "never";
     if (provider === "muse") return "fallback";
     if (provider === "copilot" && state.scenario === "copilot-fallback") return "fallback";
     return "carried";
@@ -476,7 +476,7 @@ export function applyBrowserMockProviderLogins(ade: any): void {
 
   const computersShown = state.scenario === "none" ? [] : state.scenario === "one" ? CLOUD_COMPUTERS.slice(0, 1) : CLOUD_COMPUTERS;
   const awake = new Set<string>(awakeComputers(state).map((computer) => computer.id));
-  const savedList = () => (["codex", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
+  const savedList = () => (["codex", "antigravity", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
     .map((id) => ({ id, saved: state.saved.has(id), savedAt: state.saved.has(id) ? Date.now() - 5 * DAY : null }));
   const signInListeners = new Set<() => void>();
   const signInStatus = (): CloudSignInStatus => ({ saved: savedList(), unknown: false });

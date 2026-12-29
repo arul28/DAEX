@@ -141,6 +141,8 @@ func workProviderSignedOutBeforeSend(_ status: Any, provider: String) -> Bool {
         let connection = connections[id] as? [String: Any] else { return false }
   return connection["runtimeDetected"] as? Bool == true
     && connection["authAvailable"] as? Bool == false
+    // A keychain the machine can't read is not a missing login.
+    && connection["signInState"] as? String != "unknown"
     // A login ADE cannot see but the machine still runs with is not a missing one.
     && connection["runtimeAvailable"] as? Bool == false
 }
@@ -200,6 +202,31 @@ func workSignInPageURL(_ url: String?) -> URL? {
   return link
 }
 
+/// How Antigravity signs in on a machine (`ai.antigravitySignInStart`).
+enum AntigravitySignInMethod: Equatable {
+  /// Google's page, with its code pasted back.
+  case google
+  /// The Gemini API key saved on that machine.
+  case geminiKey
+  /// Google Cloud's Agent Platform. An empty project or location clears the saved one.
+  case agentPlatform(project: String, location: String)
+
+  /// The phone is never the machine, so Google's code always comes back by paste.
+  var startArgs: [String: Any] {
+    switch self {
+    case .google:
+      return ["method": "oauth-personal", "transport": "paste"]
+    case .geminiKey:
+      return ["method": "gemini-api-key", "transport": "paste"]
+    case .agentPlatform(let project, let location):
+      return [
+        "method": "agent-platform", "transport": "paste",
+        "agentPlatform": ["project": project, "location": location],
+      ]
+    }
+  }
+}
+
 /// One sign-in on the chat's machine, whichever host flow the provider uses.
 @MainActor
 final class WorkProviderSignInController: ObservableObject {
@@ -215,13 +242,17 @@ final class WorkProviderSignInController: ObservableObject {
 
   let provider: String
   let kind: WorkProviderSignInKind
-  private let host: ProviderAccountsHost?
+  /// Antigravity's method of the current try.
+  private var method: AntigravitySignInMethod = .google
+  private(set) var host: ProviderAccountsHost?
   private let pollLoop: SignInPollLoop
   private let startRetryWaitsNanoseconds: [UInt64]
   private let submitRetryWaitsNanoseconds: [UInt64]
   private let openURLHandler: (URL) -> Void
   private var loginId: String?
   private var openedLoginId: String?
+  /// The Antigravity sign-in that asked for a code. Once it stops asking, it has the code.
+  private var askedForCodeLoginId: String?
   private var attempt = 0
 
   init(
@@ -257,13 +288,23 @@ final class WorkProviderSignInController: ObservableObject {
   }
   #endif
 
+  /// Changes with every start, cancel and close: work that ends later compares it.
+  var attemptToken: Int { attempt }
   var signingIn: Bool { phase == .starting || phase == .waiting || phase == .verifying }
   /// The phone has a connection to the chat's machine to sign in on.
   var canReachMachine: Bool { host != nil }
 
-  func start(kimiRegion: String = "global") async {
-    guard let host, !signingIn else { return }
+  /// `newHost`: the live connection of a computer this tap just woke.
+  func start(
+    kimiRegion: String = "global",
+    method: AntigravitySignInMethod = .google,
+    on newHost: ProviderAccountsHost? = nil
+  ) async {
+    guard let host = newHost ?? host, !signingIn else { return }
     await stopOnHost()
+    self.host = host
+    self.method = method
+    askedForCodeLoginId = nil
     attempt += 1
     let current = attempt
     phase = .starting
@@ -305,7 +346,7 @@ final class WorkProviderSignInController: ObservableObject {
       guard current == attempt else { return false }
       applyCli(raw)
     case .antigravity:
-      let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStart", args: ["method": "oauth-personal"])
+      let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStart", args: method.startArgs)
       guard current == attempt else { return false }
       applyAntigravity(raw)
     case .terminal, .settings:
@@ -365,6 +406,8 @@ final class WorkProviderSignInController: ObservableObject {
     } catch {
       guard current == attempt else { return }
       reconnecting = false
+      // The first send arrived and only its answer was lost: the check is on.
+      guard phase != .verifying, phase != .done else { return }
       message = signInFailureMessage(error)
     }
   }
@@ -446,6 +489,13 @@ final class WorkProviderSignInController: ObservableObject {
         case .antigravity:
           let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:])
           guard current == self.attempt else { return }
+          // The status is the machine's newest sign-in: never follow one that another client started.
+          if let loginId = self.loginId, !loginId.isEmpty,
+             let running = (raw as? [String: Any])?["flowId"] as? String, running != loginId {
+            self.phase = .failed
+            self.message = "Another Antigravity sign-in started on that computer. Try again."
+            return
+          }
           self.applyAntigravity(raw)
         case .terminal, .settings:
           return
@@ -461,7 +511,8 @@ final class WorkProviderSignInController: ObservableObject {
 
   private func apply(state: String, loginId: String, url: String?, deviceCode: String?, awaitingCode: Bool, message: String?) {
     self.loginId = loginId
-    self.url = url
+    // A stopped sign-in sends no link; the steps still show it stopped after the page opened.
+    self.url = url ?? (state == "failed" ? self.url : nil)
     self.deviceCode = deviceCode
     self.awaitingCode = awaitingCode
     switch state {
@@ -472,6 +523,7 @@ final class WorkProviderSignInController: ObservableObject {
       self.message = nil
     case "verifying":
       phase = .verifying
+      self.message = nil
     case "running":
       phase = .waiting
       openOnce(loginId: loginId, url: url)
@@ -499,10 +551,16 @@ final class WorkProviderSignInController: ObservableObject {
     guard let dict = raw as? [String: Any] else { return }
     let flowId = dict["flowId"] as? String ?? loginId ?? ""
     let phaseText = dict["phase"] as? String ?? "failed"
+    let asksForCode = dict["acceptsCallbackUrl"] as? Bool ?? false
+    if asksForCode { askedForCodeLoginId = flowId }
     let state: String
     switch phaseText {
     case "succeeded": state = "succeeded"
     case "verifying": state = "verifying"
+    // The code arrived there and Google still checks it.
+    case "waiting" where !asksForCode && askedForCodeLoginId == flowId: state = "verifying"
+    // A key has no page to approve: the machine only checks it.
+    case "starting" where method != .google, "waiting" where method != .google: state = "verifying"
     case "starting", "waiting": state = "running"
     case "cancelled", "idle": state = "cancelled"
     default: state = "failed"
@@ -512,8 +570,7 @@ final class WorkProviderSignInController: ObservableObject {
       loginId: flowId,
       url: dict["authorizationUrl"] as? String,
       deviceCode: nil,
-      // The phone is never the machine, so Google's return address is pasted back.
-      awaitingCode: dict["acceptsCallbackUrl"] as? Bool ?? false,
+      awaitingCode: asksForCode,
       message: dict["message"] as? String
     )
   }
@@ -538,6 +595,9 @@ struct WorkProviderSignInCard: View {
   let onUseFreeModel: (() -> Void)?
   private let authHost: ProviderAccountsHost?
   private let authInstanceId: String?
+  /// The DAEX Cloud computer of a chat with no connection of its own (it
+  /// sleeps): only a tap wakes it.
+  private let cloudInstanceId: String?
   @State private var showTerminal = false
   @State private var activeTerminalHost: ProviderAccountsHost?
   @State private var wakingCloud = false
@@ -555,6 +615,7 @@ struct WorkProviderSignInCard: View {
     machineName: String,
     host: ProviderAccountsHost?,
     instanceId: String?,
+    cloudInstanceId: String? = nil,
     reason: WorkProviderSignInReason = .failedTurn,
     onSignedIn: @escaping () -> Void,
     onDismiss: @escaping () -> Void,
@@ -568,6 +629,7 @@ struct WorkProviderSignInCard: View {
     self.onUseFreeModel = onUseFreeModel
     authHost = host
     authInstanceId = instanceId
+    self.cloudInstanceId = cloudInstanceId
     _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
@@ -575,11 +637,20 @@ struct WorkProviderSignInCard: View {
   private var tint: Color { providerTint(provider) }
   private var linkHost: String? { controller.url.flatMap { URL(string: $0)?.host }.map { $0.replacingOccurrences(of: "www.", with: "") } }
 
+  /// The connection to sign in on: the one a wake brought, else the chat's own.
+  private var signInHost: ProviderAccountsHost? { activeTerminalHost ?? authHost }
+
+  /// The DAEX Cloud computer a tap has to wake first. A read, never a wake.
+  private var sleepingCloudId: String? {
+    guard signInHost?.providerAccountsConnected != true else { return nil }
+    return SyncMenuSafePublisher.shared.service.sleepingCloudInstanceId(for: authHost) ?? cloudInstanceId
+  }
+
   var body: some View {
     if provider == "claude" || provider == "codex" {
       let shortLabel = provider == "codex" ? "Codex" : "Claude"
-      let connected = authHost?.providerAccountsConnected == true
-      let sleepingCloudId = connected ? nil : SyncMenuSafePublisher.shared.service.sleepingCloudInstanceId(for: authHost)
+      let connected = signInHost?.providerAccountsConnected == true
+      let sleepingCloudId = self.sleepingCloudId
       let safeInstanceId: String? = {
         guard let raw = authInstanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         if raw.hasPrefix("claude-pass-") { return nil }
@@ -607,15 +678,15 @@ struct WorkProviderSignInCard: View {
                 wakeFailed = true
               }
             }
-          } else if let authHost, connected {
-            activeTerminalHost = authHost
+          } else if let signInHost, connected {
+            activeTerminalHost = signInHost
             showTerminal = true
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
         .disabled(wakingCloud || (!connected && sleepingCloudId == nil))
         .sheet(isPresented: $showTerminal) {
-          if let host = activeTerminalHost ?? authHost {
+          if let host = signInHost {
             ClaudeTerminalSignInSheet(
               provider: provider,
               host: host,
@@ -679,7 +750,12 @@ struct WorkProviderSignInCard: View {
         .fixedSize(horizontal: false, vertical: true)
 
       if controller.kind != .settings {
-        if controller.canReachMachine {
+        if controller.signingIn || controller.phase == .done {
+          // A dropped link mid-flow keeps the steps: the page stays open in Safari.
+          actionRow
+        } else if wakingCloud || sleepingCloudId != nil {
+          wakeRow
+        } else if controller.canReachMachine {
           actionRow
         } else {
           Text("The phone can't reach \(machineName) right now. Reconnect to it to sign in.")
@@ -689,12 +765,9 @@ struct WorkProviderSignInCard: View {
         }
       }
 
-      if let authHost, ProviderSignInKeySheet.supports(provider), controller.phase != .done {
+      if signInHost != nil, ProviderSignInKeySheet.supports(provider), controller.phase != .done, !wakingCloud, sleepingCloudId == nil {
         Button("Use API key instead") { addingKey = true }
           .font(.caption).foregroundStyle(.secondary)
-          .sheet(isPresented: $addingKey) {
-            ProviderSignInKeySheet(provider: provider, host: authHost, onSaved: { controller.close(); onDismiss() })
-          }
       }
 
       if let onUseFreeModel, !controller.signingIn, controller.phase != .done {
@@ -711,6 +784,16 @@ struct WorkProviderSignInCard: View {
     .padding(14)
     .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
+    // On the card, not on its button: a dropped link must not close it.
+    .sheet(isPresented: $addingKey) {
+      if let signInHost {
+        ProviderSignInKeySheet(provider: provider, host: signInHost, onSaved: {
+          controller.close()
+          // Antigravity's sheet also connects it with the key, so it can run now.
+          if controller.kind == .antigravity { onSignedIn() } else { onDismiss() }
+        })
+      }
+    }
     .onAppear { controller.setSceneActive(scenePhase == .active) }
     .onChange(of: scenePhase) { _, next in
       controller.setSceneActive(next == .active)
@@ -720,6 +803,56 @@ struct WorkProviderSignInCard: View {
     }
     .onDisappear { controller.close() }
     .accessibilityElement(children: .contain)
+  }
+
+  /// The chat's DAEX Cloud computer sleeps: the tap wakes it, then the sign-in starts there.
+  private var wakeRow: some View {
+    let awake = SyncMenuSafePublisher.shared.service.cloudServerInstances.first { $0.id == sleepingCloudId }?.isAwake == true
+    return VStack(alignment: .leading, spacing: 8) {
+      Button {
+        guard let sleepingCloudId, !wakingCloud else { return }
+        wakeFailed = false
+        wakingCloud = true
+        let token = controller.attemptToken
+        Task {
+          let liveHost = await SyncMenuSafePublisher.shared.service.claudeAuthHost(instanceId: sleepingCloudId, wake: true)
+          // The card closed during the wake: no sign-in page opens on another screen.
+          guard token == controller.attemptToken else { return }
+          wakingCloud = false
+          guard let liveHost else {
+            wakeFailed = true
+            return
+          }
+          activeTerminalHost = liveHost
+          await controller.start(kimiRegion: kimiRegion, on: liveHost)
+        }
+      } label: {
+        HStack(spacing: 6) {
+          if wakingCloud { ProgressView().controlSize(.small).tint(.white) }
+          Text(wakingCloud
+            ? (awake ? "Connecting to \(Brand.cloudName)…" : "Waking \(Brand.cloudName)…")
+            : (awake ? "Connect and sign in" : "Wake and sign in"))
+            .font(.subheadline.weight(.semibold))
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 40)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(tint)
+      .disabled(wakingCloud)
+      if wakeFailed {
+        Text(awake ? "Couldn’t connect to \(Brand.cloudName). Try again." : "Couldn’t wake \(Brand.cloudName). Try again.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.dangerText)
+      } else {
+        Text(awake
+          ? "This phone isn't connected to \(machineName) right now."
+          : "\(machineName) is asleep. \(CloudBalanceWords(AccountCloudStore.shared.account).wakingUses)")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
   }
 
   @ViewBuilder

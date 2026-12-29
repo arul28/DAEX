@@ -866,7 +866,8 @@ struct ADEBrand: Equatable {
     case "kimi": return make([0x1D4F94, 0x111214, 0x050506], "ProviderKimi", ink: 0xFFFFFF)
     case "grok": return make([0x3A3A3E, 0x0A0A0A, 0x000000], "ProviderXAI", ink: 0xFFFFFF)
     case "devin": return make([0x2A2A2C, 0x050505], "ProviderDevin", ink: 0xF2F2F2, scale: 0.66)
-    case "antigravity": return make([0x4285F4, 0x9B72CB], "ProviderAntigravity", ink: 0xFFFFFF)
+    // The ribbon carries Google's colors: an ink would paint over them.
+    case "antigravity": return make([0x1B1C20, 0x0E0F12], "ProviderAntigravity", ink: nil, scale: 0.68)
     case "anthropic": return make([0xC9653F, 0xD97757, 0xE0896A], "ProviderAnthropic", ink: 0xFFF4EA)
     case "openai": return make([0x2A2A2F, 0x0B0B0D], "ProviderOpenAI", ink: 0xFFFFFF)
     case "google": return make([0xFFFFFF, 0xE8F0FE], "ProviderGemini", ink: nil, scale: 0.68, edge: Color.black.opacity(0.08))

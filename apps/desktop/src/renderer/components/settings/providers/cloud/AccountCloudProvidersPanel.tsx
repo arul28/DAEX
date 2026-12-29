@@ -225,7 +225,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
             {openCodeOnly
               ? "OpenCode can use your API keys or an OpenRouter key."
               : onOpenAccounts
-              ? `Claude Code and Codex use the accounts on your computers. API keys saved here are for ${BRAND.CLOUD_NAME} chats.`
+              ? `Claude Code, Codex, and Antigravity use the sign-ins on your computers. API keys saved here are for ${BRAND.CLOUD_NAME} chats.`
               : sharingOff
                 ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
                 : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
@@ -277,7 +277,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
             const accounts = onOpenAccounts && hasComputerAccounts(descriptor.id) ? () => onOpenAccounts(descriptor.id) : undefined;
             const action: ProviderTileAction | null = openCode && edit
               ? { kind: "button", label: saved?.saved ? "Edit OpenRouter" : "OpenRouter", aria: saved?.saved ? "Edit OpenRouter key" : "Add OpenRouter key", run: edit }
-              : (accounts || descriptor.id === "codex") && edit && saved?.saved
+              : (accounts || descriptor.id === "codex" || descriptor.id === "antigravity") && edit && saved?.saved
               // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
               ? { kind: "button", label: "Edit key", aria: `Edit your ${descriptor.label} key`, run: edit }
               : edit && !saved?.saved && tile.state !== "connected"
@@ -297,7 +297,7 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
                 action={action}
                 onOpen={openCode && !openCodeOnly
                   ? onOpenCode
-                  : accounts ?? (descriptor.id === "claude" || descriptor.id === "codex"
+                  : accounts ?? (hasComputerAccounts(descriptor.id)
                     ? () => navigate(settingsRouteFor(`agents.provider.${descriptor.id}`, "cloud"))
                     : edit)}
                 wrapFacts
@@ -342,8 +342,8 @@ export function AccountCloudProvidersPanel({ onOpenAccounts, openCodeOnly, onOpe
 
 type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "warn" | undefined; fact: string; key: boolean; signsIn: boolean };
 
-/** Claude and Codex keep their accounts on each computer. */
-const hasComputerAccounts = (provider: string): boolean => provider === "claude" || provider === "codex";
+/** Claude, Codex, and Antigravity keep their sign-ins per computer and open the machine-first page. */
+const hasComputerAccounts = (provider: string): boolean => provider === "claude" || provider === "codex" || provider === "antigravity";
 
 /** A provider the account server didn't list: still being read, not reachable now, or not on DAEX Cloud. */
 function unlistedTile(listed: boolean, failed: boolean): AccountTile {
@@ -355,7 +355,17 @@ function unlistedTile(listed: boolean, failed: boolean): AccountTile {
 /** A tile while a computer is connected: accounts are its own, and other sign-ins happen on it. */
 function connectedTile(provider: string, tile: AccountTile): AccountTile {
   if (tile.state === "connected") return tile;
-  if (hasComputerAccounts(provider)) return { ...tile, state: "unknown", chipLabel: null, chipTone: undefined, fact: "Manage accounts on your computers" };
+  if (hasComputerAccounts(provider)) {
+    return {
+      ...tile,
+      state: "unknown",
+      chipLabel: null,
+      chipTone: undefined,
+      fact: provider === "antigravity"
+        ? "Manage Google sign-in on your computers, or save a Gemini API key"
+        : "Manage accounts on your computers",
+    };
+  }
   return tile.signsIn ? { ...tile, signsIn: false, fact: `Sign in from ${BRAND.NAME} on your computer` } : tile;
 }
 
@@ -365,7 +375,7 @@ function accountTile(
   facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
-  const key = kind === "api_key" || provider.provider === "codex";
+  const key = kind === "api_key" || provider.provider === "codex" || provider.provider === "antigravity";
   if (provider.provider === "opencode" && provider.models.some(model =>
     isOpenCodeApiConnectionProviderId(model.id.split("/", 2)[1])
   )) {
@@ -382,6 +392,16 @@ function accountTile(
       chipLabel: null,
       chipTone: undefined,
       fact: "Signs in on each cloud computer, or save an OpenAI API key",
+      key: true,
+      signsIn: false,
+    };
+  }
+  if (provider.provider === "antigravity") {
+    return {
+      state: "unknown",
+      chipLabel: null,
+      chipTone: undefined,
+      fact: "Signs in with Google on each cloud computer, or save a Gemini API key",
       key: true,
       signsIn: false,
     };
@@ -447,9 +467,12 @@ function ProviderKeyDialog({
     if (key) void change(`Couldn't save the key for ${label}`, (api) => api.saveSignIn(signIn.id, key));
   };
   const remove = async () => {
+    const message = signIn.id === "antigravity"
+      ? `${BRAND.CLOUD_NAME} computers signed in with Google keep working; computers without a Google sign-in will ask you to sign in.`
+      : `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`;
     const ok = await confirmDialog({
       title: `Remove your ${label} key?`,
-      message: `${BRAND.CLOUD_NAME} chats can't use this provider until you add a key again.`,
+      message,
       confirmLabel: "Remove",
       destructive: true,
     });

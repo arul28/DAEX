@@ -6,6 +6,7 @@ import { BRAND } from "./brand";
 export type CloudSignInId =
   | "claude"
   | "codex"
+  | "antigravity"
   | "cursor"
   | "droid"
   | "grok"
@@ -44,6 +45,16 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     // A ChatGPT sign-in can't be copied: each machine refreshes it, and
     // OpenAI then refuses the copies ("refresh token was already used").
     note: "Billed to your OpenAI API account. A ChatGPT sign-in can't be shared between machines, so sign in on the machine to use your plan.",
+  },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    providers: ["antigravity"],
+    method: "key",
+    env: "GEMINI_API_KEY",
+    keyName: "Gemini API key",
+    keyUrl: "https://aistudio.google.com/apikey",
+    note: "Billed to your Gemini API account. Google account sign-ins stay on each computer and take priority.",
   },
   {
     id: "cursor",
@@ -183,10 +194,11 @@ export const CLOUD_KEY_API_STORE_KIND = "provider_api_key";
 
 /**
  * The provider id each ADE Cloud key has in the one API key store. A key that
- * clashed with a different key of a computer's own goes to `<provider>#ade-cloud`.
+ * needs its own row goes to `<provider>#ade-cloud`.
  */
 export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
   codex: "openai",
+  antigravity: "antigravity-gemini",
   cursor: "cursor",
   grok: "xai",
   openrouter: "openrouter",
@@ -197,7 +209,15 @@ export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
   qwen: "dashscope",
 };
 
-/** One ADE Cloud key's two rows in the one store: the provider's own, then the copy beside a different key. */
+/**
+ * Gemini's default belongs to the computer even when its value matches the Cloud key.
+ * Always replace the dedicated row so removing it cannot uncover an older Cloud key.
+ */
+export function cloudKeyUsesDedicatedRow(id: string): boolean {
+  return id === "antigravity";
+}
+
+/** The provider's own row and the row reserved for Cloud. */
 export function cloudKeyApiStoreRows(id: string): { own: string; cloud: string } | null {
   const provider = CLOUD_KEY_API_PROVIDER[id];
   return provider ? { own: provider, cloud: `${provider}#ade-cloud` } : null;
@@ -211,16 +231,14 @@ export type CloudKeyApiStore = {
 };
 
 /**
- * Puts a saved ADE Cloud key into the one API key store, so computers and
- * cloud computers read one key. The provider's row takes it when the row is
- * empty or holds this key. Any other key there may be a person's own (even
- * one ADE Cloud also had): it stays, and this one goes beside it as
- * `<provider>#ade-cloud`, which cloud computers read first. False when the
- * store didn't answer or a write failed.
+ * Cloud computers read `<provider>#ade-cloud` first. Use that row for dedicated
+ * keys and whenever the provider's default holds a different key. Otherwise
+ * share the default. Return false when the store cannot read or write a row.
  */
 export async function mirrorCloudKeyToApiStore(store: CloudKeyApiStore, id: string, token: string): Promise<boolean> {
   const rows = cloudKeyApiStoreRows(id);
   if (!rows) return true;
+  if (cloudKeyUsesDedicatedRow(id)) return store.write(rows.cloud, token);
   const own = await store.read(rows.own);
   if (own === undefined) return false;
   if (own !== null && own !== token) return await store.write(rows.cloud, token);
@@ -231,14 +249,14 @@ export async function mirrorCloudKeyToApiStore(store: CloudKeyApiStore, id: stri
   return beside === null || (await store.remove(rows.cloud));
 }
 
-/** Removes ADE Cloud's copy from the one store: the row beside, and the provider's row when it holds the key ADE Cloud had. */
+/** Remove the Cloud row and, for providers that share the default, its matching copy. */
 export async function unmirrorCloudKeyFromApiStore(store: CloudKeyApiStore, id: string, held: string | null): Promise<boolean> {
   const rows = cloudKeyApiStoreRows(id);
   if (!rows) return true;
   const beside = await store.read(rows.cloud);
   if (beside === undefined) return false;
   if (beside !== null && !(await store.remove(rows.cloud))) return false;
-  if (!held) return true;
+  if (!held || cloudKeyUsesDedicatedRow(id)) return true;
   const own = await store.read(rows.own);
   if (own === undefined) return false;
   return own !== held || (await store.remove(rows.own));

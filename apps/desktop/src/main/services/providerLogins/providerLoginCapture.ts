@@ -405,7 +405,7 @@ export function createCapture(s: SyncShared) {
         if (vault && deps.accountUserId()) retireLegacyLoginRows(vault);
       }
       const state = s.appliedCache ?? readAppliedState(deps.adeDir);
-      if (state?.applied.antigravity) {
+      if (state?.applied.antigravity && !isSavedKeySource(state.applied.antigravity.source)) {
         try {
           const { kept } = await removeApplied(state.applied.antigravity, ctx.homeDir);
           if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "antigravity", place: "antigravity", kept });

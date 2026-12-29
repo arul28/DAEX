@@ -29,15 +29,20 @@ const MAX_CONSECUTIVE_SERVER_POLL_ERRORS = 10;
 type CloudAccountPricing = Pick<NonNullable<CloudMachinesResult["account"]>, "pricing"> | null | undefined;
 
 /** Whether running this computer awake can use credits (an unknown size or a priced Small counts as one that does). */
-function machineUsesCredits(machine: CloudMachine, account?: CloudAccountPricing): boolean {
+export function machineUsesCredits(machine: CloudMachine, account?: CloudAccountPricing): boolean {
   const listed = cloudComputerPriceOf(account, machine.instanceId);
   if (listed) return listed.rateMilli > 0 || listed.otherRateMilli > 0;
   return machine.hoursRate !== 0;
 }
 
 /** Whether waking this computer uses credits (one already awake or starting is not woken here). */
-const wakeUsesCredits = (machine: CloudMachine, account?: CloudAccountPricing): boolean =>
+export const wakeUsesCredits = (machine: CloudMachine, account?: CloudAccountPricing): boolean =>
   machine.state !== "running" && machine.state !== "starting" && machineUsesCredits(machine, account);
+
+/** Whether a Cloud remote sign-in job is still in flight and should keep polling. */
+function isCloudJobActive(state: CloudRemoteSignInStatus["state"] | undefined): boolean {
+  return state === "pending" || state === "running" || state === "verifying";
+}
 
 /**
  * The computer a sign-in runs on: one that is awake, then one already waking,
@@ -135,19 +140,23 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
   }, [codeSentAt]);
 
   const apply = useCallback((next: Job) => {
-    if (next.state !== "pending") {
+    const active = isCloudJobActive(next.state);
+    if (!active) {
       setReconnecting(false);
       setCodeSentAt(null);
     }
     setJob((last) => {
-      if (next.state !== "pending") return next;
-      // A computer still waking answers with no link yet: keep the one on screen.
-      if (!next.url && !next.userCode && last) return last;
+      if (!active) return next;
+      // Preserve the sign-in link/code while the job moves across pending/running/verifying
+      // if a follow-up status omits them, without dropping the new state or reason.
+      if (!next.url && !next.userCode && last) {
+        return { ...last, ...next, url: last.url, userCode: last.userCode };
+      }
       return next;
     });
   }, []);
 
-  const jobId = job?.state === "pending" ? job.jobId : null;
+  const jobId = isCloudJobActive(job?.state) ? job!.jobId : null;
   useSignInPoll({
     active: jobId !== null && !sending,
     intervalMs: CLOUD_STATUS_POLL_MS,
@@ -198,18 +207,21 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
         if (!read) throw new Error(`${BRAND.NAME} couldn't check whether ${name} is still awake. Try again.`);
         const live = await read(instanceId, jobId);
         if (!mountedRef.current || mine !== attempt.current) return;
-        if (live.state !== "pending") {
+        if (!isCloudJobActive(live.state)) {
           apply(live);
           return;
         }
       }
       const answer = await send({ instanceId, jobId, code: value });
       if (!mountedRef.current || mine !== attempt.current) return;
-      if (answer.state === "failed" || answer.state === "done") {
+      if (answer.verdict === "refused" && answer.state !== "failed") {
+        setCodeError(answer.reason ?? CLOUD_SIGN_IN_CODE_REFUSED);
+        if (isCloudJobActive(answer.state)) {
+          apply(answer);
+        }
+      } else if (answer.state === "failed" || answer.state === "done") {
         setCode("");
         apply(answer);
-      } else if (answer.verdict === "refused") {
-        setCodeError(answer.reason ?? CLOUD_SIGN_IN_CODE_REFUSED);
       } else {
         setCode("");
         setCodeSentAt(Date.now());
@@ -256,12 +268,13 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
   }, [asksFirst, checkingRetry, instanceId, job, start, usesCredits]);
 
   const failed = failure !== null || job?.state === "failed";
-  const checkingCode = codeSentAt !== null;
+  const checkingCode = codeSentAt !== null || job?.state === "verifying";
   const stage: SignInStage = !confirmed ? "form"
     : failed ? "failed"
       : job?.state === "done" ? "done"
-        : !job || (!job.url && !job.userCode) ? "starting"
-          : sending || checkingCode ? "verifying" : "waiting";
+        : sending || checkingCode ? "verifying"
+          : !job || (!job.url && !job.userCode) ? "starting"
+            : "waiting";
 
   const signedIn = job?.state === "done";
   const onSignedInRef = useRef(onSignedIn);
@@ -278,7 +291,7 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
   const view: SignInSheetView = {
     stage,
     startHint: job ? `Waiting for ${providerLabel}'s sign-in link…` : `Getting ${name} ready…`,
-    verifyingHint: codeSentAt !== null || sending ? "Checking the code…" : null,
+    verifyingHint: checkingCode || sending ? "Checking the code…" : null,
     url: job?.url ?? null,
     deviceCode: job?.userCode ?? null,
     codeHint: job?.userCode
@@ -286,7 +299,7 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, a
       : job?.needsPastedCode
         ? "The page shows a code once you approve. Paste it below."
         : "Sign in there, then approve.",
-    paste: job?.needsPastedCode
+    paste: job?.needsPastedCode && job.state !== "verifying"
       ? {
           label: "Paste the code from the sign-in page",
           value: code,

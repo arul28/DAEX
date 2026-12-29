@@ -108,7 +108,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
   });
 });
 
-describe("Codex Cloud boot sign-in wait contracts", () => {
+describe("Cloud boot sign-in wait contracts", () => {
   let dir: string;
   beforeEach(() => {
     resetSharedProviderInstanceStoresForTests();
@@ -118,6 +118,115 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("requires a matching agy method or Google login before starting native Cloud Chat", async () => {
+    const auth = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
+    const spawn = await import("../../../../desktop/src/main/services/shared/offThreadSpawn");
+    vi.spyOn(os, "homedir").mockReturnValue(dir);
+    vi.spyOn(spawn, "execFileAuto").mockResolvedValue({ exitCode: process.platform === "win32" ? 0 : 44, timedOut: false, stdout: "", stderr: "", error: null });
+    auth.invalidateAntigravityAuthCache();
+    const ready = createProviderReady(async () => [], { HOME: dir, GEMINI_API_KEY: "test-key" });
+    const settings = path.join(auth.antigravityCliDir(), "settings.json");
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    expect(await ready("antigravity", { cli: false })).toBe("missing");
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    expect(await ready("antigravity", { cli: false })).toBe("ready");
+    expect(auth.pointAntigravitySettingsAtGoogle()).toBe("switched");
+    expect(await ready("antigravity")).toBe("missing");
+    fs.writeFileSync(path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE), "native");
+    expect(await ready("antigravity")).toBe("ready");
+    auth.invalidateAntigravityAuthCache();
+  });
+
+  it("lets the chat attempt authentication when the initial Google keyring read is unknown", async () => {
+    const show = vi.fn(async () => true);
+    const start = vi.fn(async () => { throw new Error("unexpected sign-in"); });
+    const result = await waitForSignIn({
+      logger, providerReady: async () => "unknown",
+      remoteSignIn: { start, status: async () => { throw new Error("unexpected poll"); } },
+    }, "antigravity", { show, logMeta: {} }, async () => { throw new Error("unexpected wait"); });
+    expect(result).toEqual({ kind: "ready", waited: false });
+    expect(start).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it.each(["verifying", "unreadable"])("keeps the Google probe alive when the token is on disk and status is %s", async status => {
+    const job = { jobId: "a_12345678", url: "https://accounts.google.com/", needsPastedCode: true, userCode: null, reason: null };
+    let polls = 0;
+    const show = vi.fn(async () => true);
+    const result = await waitForSignIn({
+      logger, providerReady: async (_provider, options) => options?.fresh ? "missing" : polls === 2 ? "ready" : "unknown",
+      remoteSignIn: {
+        start: async () => ({ ...job, state: "running" }),
+        status: async () => {
+          if (++polls === 1) return { ...job, state: "running" };
+          if (polls === 2 && status === "unreadable") throw new Error("status unavailable");
+          return { ...job, needsPastedCode: false, state: polls === 2 ? "verifying" : "done" };
+        },
+      },
+    }, "antigravity", { show, logMeta: {}, route: { cli: false } }, async () => {});
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({ kind: "url_paste", signInId: "antigravity", jobId: job.jobId }));
+    expect(polls).toBe(3);
+    expect(result).toEqual({ kind: "ready", waited: true });
+  });
+
+  it.each(["verified replacement", "Gemini key"])("ignores a failed Google job's token until a %s takes over", async recovery => {
+    const auth = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
+    vi.spyOn(os, "homedir").mockReturnValue(dir);
+    const cliDir = auth.antigravityCliDir();
+    fs.mkdirSync(cliDir, { recursive: true });
+    const ready = createProviderReady(async () => [], { HOME: dir, GEMINI_API_KEY: "test-key" });
+    const job = { url: "https://accounts.google.com/", needsPastedCode: true, userCode: null, reason: null };
+    const cancel = vi.fn(async () => {});
+    let starts = 0;
+    let polls = 0;
+    const result = await waitForSignIn({
+      logger,
+      providerReady: (provider, options) => options?.fresh ? Promise.resolve("missing") : ready(provider, options),
+      remoteSignIn: {
+        start: async () => ({ ...job, jobId: "a_" + ++starts, state: "running" }),
+        status: async jobId => {
+          if (++polls === 1) {
+            fs.writeFileSync(path.join(cliDir, auth.ANTIGRAVITY_TOKEN_FILE), "unverified");
+            return { ...job, jobId, state: "failed", reason: "SUBSCRIPTION_REQUIRED" };
+          }
+          if (polls === 3 && recovery === "Gemini key") {
+            fs.writeFileSync(path.join(cliDir, "settings.json"), JSON.stringify({ auth: { type: "gemini-api-key" } }));
+          }
+          return { ...job, jobId, state: polls === 3 && recovery === "verified replacement" ? "done" : "running" };
+        },
+        cancel,
+      },
+    }, "antigravity", { show: async () => true, logMeta: {} }, async () => {
+      if (polls >= 3) throw new Error("unexpected extra poll");
+    });
+    expect(result).toEqual({ kind: "ready", waited: true });
+    expect(polls).toBe(3);
+    expect(starts).toBe(2);
+    expect(cancel).toHaveBeenCalledWith("a_2", expect.any(String));
+  });
+
+  it("reuses the waiter's identity on a lost Google start response and releases that waiter", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const ids: Array<string | undefined> = [];
+    const job = { jobId: "a_retry", url: null, needsPastedCode: false, userCode: null, reason: null };
+    const cancel = vi.fn(async () => {});
+    const result = await waitForSignIn({
+      logger, providerReady: async () => "missing",
+      remoteSignIn: {
+        start: async (_provider, options) => {
+          ids.push(options?.waiterId);
+          if (ids.length === 1) throw new Error("response lost");
+          return { ...job, state: "running" };
+        },
+        status: async () => ({ ...job, state: "done" }),
+        cancel,
+      },
+    }, "antigravity", { show: async () => true, logMeta: {} }, async ms => { now.mockReturnValue(Date.now() + ms); });
+    expect(result).toEqual({ kind: "ready", waited: true });
+    expect(ids).toEqual([expect.any(String), ids[0]]);
+    expect(cancel).toHaveBeenCalledWith(job.jobId, ids[0]);
   });
 
   it("isolates a real named secondary Codex account from ambient OPENAI_API_KEY in both CLI and SDK chat modes", async () => {

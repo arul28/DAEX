@@ -6,7 +6,7 @@ import { ADE_CLOUD_PLACE_ID, PROVIDER_COMPUTER_PARAM, ProvidersPlaceProvider, op
 import { useSettingsMachinePage } from "../settings/SettingsMachinesNav";
 import { SettingsMachinesContext, settingsMachineNames, type ProviderPageLink, type SettingsMachinesValue } from "../settings/machines/settingsMachinesContext";
 import { settingsProviderLabel } from "../settings/providers/providerLabels";
-import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { isMachineFirstSettingsProvider } from "../settings/providers/providerPageModel";
 import { BRAND } from "../../../shared/brand";
 import { MachinePicker, reachableMachines } from "../settings/ProvidersMachinePicker";
 import { useProjectMachines, type ProjectMachine } from "../../state/projectMachines";
@@ -124,7 +124,7 @@ export function SettingsPage({
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
   const onComputer = searchParams.get(PROVIDER_COMPUTER_PARAM);
   const requestedComputer = onComputer ?? requestedMachine;
-  const machineFirstProvider = isProviderInstanceProvider(openProvider) ? openProvider : null;
+  const machineFirstProvider = isMachineFirstSettingsProvider(openProvider) ? openProvider : null;
   const providerComputer = machineFirstProvider && requestedComputer ? claudeMachineParam(requestedComputer) : requestedComputer;
   const legacyCloudClaude = Boolean(machineFirstProvider) && (tabParam === "cloud" || tabParam === "ade-cloud"
     || (providerComputer === "cloud" && (onComputer !== "cloud" || requestedMachine != null || tabParam !== "agents")));

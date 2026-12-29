@@ -11,7 +11,8 @@ struct NewChatCloudPick {
   /// What the start runs on, as far as the phone knows.
   let startSize: CloudStartSize
   /// A fresh computer may need a desktop-only sign-in. Existing lanes
-  /// check the login on their own computer.
+  /// check the login on their own computer. Antigravity can sign in during
+  /// launch even when an older catalog says `desktop`.
   let sendRefusal: String?
   /// Why the picked model can't run on a Mac, while the Mac is picked.
   let macRefusal: String?
@@ -56,10 +57,7 @@ struct NewChatCloudPick {
     }
     if !isCloud || !isNewLane || cli {
       sendRefusal = nil
-    } else if provider == "antigravity" {
-      // A new computer cannot use a copy advertised by an older account server.
-      sendRefusal = cloudDesktopSignInSentence(label: "Antigravity")
-    } else if provider != "claude", let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
+    } else if provider != "claude", provider != "antigravity", let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
       sendRefusal = cloudDesktopSignInSentence(label: entry.label)
     } else {
       sendRefusal = nil

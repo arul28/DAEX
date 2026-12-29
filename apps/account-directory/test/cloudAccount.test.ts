@@ -5686,20 +5686,20 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(body.carriedOn).toEqual(carriedOn);
   });
 
-  it.each([true, false])("purges only Antigravity copies with key listing available = %s", async (narrow) => {
+  it.each([true, false])("purges Antigravity copies and the Cloud key with key listing available = %s", async (narrow) => {
     seedAccount(harness, OWNER);
     const deleted = withRelay(narrow);
     expect((await harness.send(OWNER, "DELETE", "/cloud/sign-ins/antigravity")).status).toBe(200);
     expect(deleted).toEqual([
       "/attention/account/vault/all/provider_login/antigravity/0123456789ab.default",
       "/attention/account/vault/all/provider_login/antigravity/b.business",
+      "/attention/account/vault/all/integration/cloud-key-antigravity",
     ]);
   });
 
   it("rejects retired login uploads before contacting the vault", async () => {
     seedAccount(harness, OWNER);
     expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/claude", {})).status).toBe(410);
-    expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/antigravity", {})).status).toBe(410);
   });
 
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {

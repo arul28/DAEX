@@ -26,6 +26,7 @@ import {
   snapshotInfoFor,
   type CloudLaunchSnapshotInfo,
   CLOUD_KNOWN_FREE_MODELS_QUERY,
+  CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY,
   CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   CLOUD_LAUNCH_JOIN_TTL_MS,
@@ -289,6 +290,7 @@ export type LaunchRouteDeps = {
    * `kind: "desktop"` so older apps never open a hardcoded Claude sheet.
    */
   codexTerminal?: boolean;
+  antigravityRemote?: boolean;
   /** Whether the account currently has a saved Cloud OpenAI API key (for non-CLI chat model switch to Codex). */
   hasSavedCodexKey?: () => Promise<boolean>;
   /** The request's own `waitUntil`, for the step's events. */
@@ -807,9 +809,11 @@ function canSwitchToFreeModel(row: LaunchRow, request: CloudServerLaunchRequest 
 
 const CODEX_TERMINAL_UPGRADE_REASON = "Update DAEX to sign in to Codex on DAEX Cloud, or add an OpenAI API key in Settings.";
 
-/** A Codex terminal step an older client would draw as Claude's becomes a plain "Update DAEX" step. */
-export function adaptSignInForClient(signIn: CloudLaunchSignIn, codexTerminal: boolean): CloudLaunchSignIn {
-  if (codexTerminal || signIn.provider !== "codex" || signIn.kind !== "terminal") return signIn;
+/** Hide unsupported flows, including their links and job handles, from older clients. */
+export function adaptSignInForClient(signIn: CloudLaunchSignIn, client: Pick<LaunchRouteDeps, "codexTerminal" | "antigravityRemote">): CloudLaunchSignIn {
+  const oldCodex = !client.codexTerminal && signIn.provider === "codex" && signIn.kind === "terminal";
+  const oldAntigravity = !client.antigravityRemote && signIn.provider === "antigravity" && signIn.kind === "url_paste";
+  if (!oldCodex && !oldAntigravity) return signIn;
   return {
     ...signIn,
     kind: "desktop",
@@ -817,7 +821,8 @@ export function adaptSignInForClient(signIn: CloudLaunchSignIn, codexTerminal: b
     url: null,
     userCode: null,
     needsPastedCode: false,
-    reason: CODEX_TERMINAL_UPGRADE_REASON,
+    reason: oldCodex ? CODEX_TERMINAL_UPGRADE_REASON
+      : "Update DAEX to sign in to Antigravity on DAEX Cloud, or save a Gemini API key in Settings → DAEX Cloud.",
   };
 }
 
@@ -829,7 +834,7 @@ export function adaptSignInForClient(signIn: CloudLaunchSignIn, codexTerminal: b
 async function withSignInFacts<T extends { machineKey?: string | null; signIn?: CloudLaunchSignIn | null; state?: string; endNote?: string | null }>(
   env: CloudEnv,
   rows: Array<{ row: LaunchRow; answer: T }>,
-  deps: Pick<LaunchRouteDeps, "signInExtras" | "zenFreeModel" | "codexTerminal">,
+  deps: Pick<LaunchRouteDeps, "signInExtras" | "zenFreeModel" | "codexTerminal" | "antigravityRemote">,
 ): Promise<void> {
   // An ended wait that had no free window: its note reads the computer's rate (a deleted computer's row stays).
   for (const { row, answer } of rows) {
@@ -865,7 +870,7 @@ async function withSignInFacts<T extends { machineKey?: string | null; signIn?: 
       freeModel: offered && canSwitchToFreeModel(row, request) ? offered : null,
       ownComputer: extras?.ownComputer ?? false,
       charge: signInChargeOf(row, computer),
-    }, deps.codexTerminal === true);
+    }, deps);
   }
 }
 
@@ -3459,6 +3464,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   const deps: LaunchRouteDeps = {
     ...routeDeps,
     zenFreeModel: url.searchParams.get(CLOUD_LAUNCH_ZEN_QUERY) === "1",
+    antigravityRemote: url.searchParams.get(CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY) === "1",
     codexTerminal: url.searchParams.get(CLOUD_LAUNCH_CODEX_TERMINAL_QUERY) === "1",
   };
   if (path === CLOUD_PATHS.launches) {
@@ -3537,7 +3543,7 @@ const LIVE_BOT_STATES: ReadonlySet<string> = new Set(["making", "joining", "need
 async function handleActiveList(
   env: CloudEnv,
   userId: string,
-  deps: Pick<LaunchRouteDeps, "now" | "signInExtras" | "zenFreeModel" | "codexTerminal">,
+  deps: Pick<LaunchRouteDeps, "now" | "signInExtras" | "zenFreeModel" | "codexTerminal" | "antigravityRemote">,
   botIdParam?: string | null,
 ): Promise<Response> {
   const now = deps.now;

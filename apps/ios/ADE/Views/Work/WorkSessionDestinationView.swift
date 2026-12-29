@@ -5102,6 +5102,7 @@ struct WorkSessionDestinationContent: View {
       toolsRelay: toolsRelay
     )
     chatView.composerSync = syncInputs.composer
+    chatView.providerSignInCloudInstanceId = providerSignInCloudInstanceId
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
     if chatView.leadConfig != nil {
