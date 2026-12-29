@@ -1,6 +1,6 @@
 import { Clipboard, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { SlowLinkHeldPicture } from "./SlowLinkHeldPicture";
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ComputerUseArtifactView } from "../../../shared/types";
 import type { ProofCompareBlock } from "../../../shared/proofCitation";
 import { proofRecordedBeforeRequestLine, readProofProvenance } from "../../../shared/proofProvenance";
@@ -29,6 +29,7 @@ import { useChatPaneScope } from "./agentChatApi";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 import { SavedProofPicture, useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
+import { isShowOnlyProofArtifact } from "./chatActionsCloudState";
 import { useProofFileSource } from "./proofFileSource";
 import { runFileCopy } from "../files/v2/fileTransfer";
 import { sameBindingKey } from "../../lib/pathUtils";
@@ -116,7 +117,12 @@ function useCitedProofArtifact(artifactId: string, enabled = true): CitedArtifac
   const paneScope = useChatPaneScope();
   // A scout's chat: its home answers, never the tab's machine.
   const ownProof = paneScope?.kind === "bot" ? paneScope.proof ?? null : undefined;
-  const known = artifactsById.get(artifactId) ?? null;
+  const rawKnown = artifactsById.get(artifactId) ?? null;
+  // Synthetic citation-only records built from saved transcripts carry no live
+  // file address on the chat's computer and must not mask helper/peer lookup.
+  const known = rawKnown && !isShowOnlyProofArtifact(rawKnown) && !rawKnown.uri?.startsWith("ade-proof://")
+    ? rawKnown
+    : null;
   const [fetched, setFetched] = useState<{ key: string; lookup: CitedArtifactLookup } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const machineKey = ownProof === undefined
@@ -230,12 +236,15 @@ function CitedProofMedia({
   caption,
   compact = false,
   fallback,
+  onBytesUnavailable,
 }: {
   artifact: ComputerUseArtifactView;
   caption: string | null;
   compact?: boolean;
   /** Shown in place of the failure notice when this machine cannot load the file. */
   fallback?: React.ReactNode;
+  /** Reports when this machine has metadata for a media proof but its bytes could not be loaded. */
+  onBytesUnavailable?: (unavailable: boolean) => void;
 }) {
   const { allowLocalArtifactProtocol, owner, ownCopy } = useContext(ProofCitationContext);
   const scope = useChatRuntimeScope();
@@ -258,6 +267,16 @@ function CitedProofMedia({
   const copySource = useProofFileSource(artifact);
   // The computer rests or is gone: the copy it saved before it rested, read from the account.
   const saved = useSavedChatProof(artifact.id, failed && fallback == null);
+  const bytesUnavailable = failed
+    && !loading
+    && fallback == null
+    && (image || video)
+    && !externalUrl
+    && saved.status !== "ready"
+    && saved.status !== "loading";
+  useEffect(() => {
+    onBytesUnavailable?.(bytesUnavailable);
+  }, [bytesUnavailable, onBytesUnavailable]);
   // The file may be gone because the proof was deleted there: then the search starts again.
   const recheck = failed && scope.online ? owner : undefined;
   useEffect(() => {
@@ -428,6 +447,12 @@ function ProofOwnerSearching({ artifactId, children }: { artifactId: string; chi
   return <>{children(useProofOwnerSearch(artifactId))}</>;
 }
 
+/** Runs `useProofOwnerSearch` as a sibling without wrapping or remounting the visible tile. */
+function ProofOwnerSearchProbe({ artifactId, allowCloudPeers }: { artifactId: string; allowCloudPeers?: boolean }) {
+  useProofOwnerSearch(artifactId, { allowCloudPeers });
+  return null;
+}
+
 function ProofLoadingFigure({ artifactId, caption, compact }: { artifactId: string; caption: string | null; compact?: boolean }) {
   return (
     <span data-proof-citation={artifactId} className="block min-w-0">
@@ -472,12 +497,18 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   const saved = useSavedChatProof(artifactId, fallback == null && owner == null);
   const savedShown = saved.status === "ready" && !(saved.proof.source === "video" && reach == null);
   const own = useCitedProofArtifact(artifactId, !(owner != null || saved.status === "loading" || savedShown));
-  // Computers that sync copy the record to each other, but not the file: the file can be on the one that made it.
+  const ownMediaKey = `${artifactId}\0${scope.pin?.key ?? ""}\0${scope.online ? 1 : 0}`;
+  const [ownBytesFailedKey, setOwnBytesFailedKey] = useState<string | null>(null);
+  const handleOwnBytesUnavailable = useCallback((unavailable: boolean) => {
+    setOwnBytesFailedKey((current) => (unavailable ? ownMediaKey : current === ownMediaKey ? null : current));
+  }, [ownMediaKey]);
   const state: CitedArtifactState = searchable && own.status === "ready" && isBrokenArtifact(own.artifact) ? { status: "missing" } : own;
-  // Neither has it: a chat this one started may have made it, on another computer (a Lead's helper).
-  const ownMissed = saved.status !== "ready" && (state.status === "missing" || state.status === "unreadable");
+  const ownBytesUnavailable = state.status === "ready" && ownBytesFailedKey === ownMediaKey;
+  // Neither has it (or own bytes failed): a chat this one started may have made it, on another computer (a Lead's helper).
+  const ownMissed = saved.status !== "ready"
+    && (state.status === "missing" || state.status === "unreadable" || ownBytesUnavailable);
   const helper = useHelperSavedProof(artifactId, fallback == null && owner == null && ownMissed);
-  if (owner && state.status !== "ready") {
+  if (owner) {
     return <ProofOnOtherComputer key={owner.pin.key} owner={owner} caption={caption} compact={compact} renderNonMedia={renderNonMedia} />;
   }
   if (fallback != null && state.status !== "ready") return <>{fallback}</>;
@@ -519,8 +550,17 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
       ? <ProofOwnerSearching artifactId={artifactId}>{() => picture}</ProofOwnerSearching>
       : picture;
   }
-  if (saved.status === "loading" || state.status === "loading" || helper.status === "loading") {
-    return <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />;
+  if (saved.status === "loading" || state.status === "loading" || (state.status !== "ready" && helper.status === "loading")) {
+    // While helper saved-proof pagination runs for a missed or sleeping parent,
+    // ask connected own machines (e.g. a local or paired Mac helper) in parallel
+    // without poking awake Cloud computers or waking sleeping ones.
+    const probeOwnMachines = searchable && ownMissed && saved.status !== "loading" && helper.status === "loading";
+    return (
+      <>
+        <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />
+        {probeOwnMachines ? <ProofOwnerSearchProbe artifactId={artifactId} allowCloudPeers={false} /> : null}
+      </>
+    );
   }
   const cited = caption?.trim() ? ` It was cited as "${caption.trim()}".` : "";
   if (state.status === "missing") {
@@ -578,7 +618,20 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   if (renderNonMedia && !isImageArtifact(state.artifact) && !isVideoArtifact(state.artifact)) {
     return <>{renderNonMedia(state.artifact, null)}</>;
   }
-  return <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
+  return (
+    <>
+      <CitedProofMedia
+        artifact={state.artifact}
+        caption={caption}
+        compact={compact}
+        fallback={fallback}
+        onBytesUnavailable={fallback == null ? handleOwnBytesUnavailable : undefined}
+      />
+      {ownBytesUnavailable && searchable && owner == null
+        ? <ProofOwnerSearchProbe artifactId={artifactId} allowCloudPeers={helper.status !== "loading"} />
+        : null}
+    </>
+  );
 }
 
 /** `![caption](ade-proof://<id>)` in an answer. */

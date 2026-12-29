@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from "vitest";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { createComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
+import { configureExternalChatStore, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
+import { createHelperProofSaver, saveHelperProof } from "./helperProofSave";
 import { openFreshKvDb } from "../../../../desktop/src/test/freshKvDb";
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
@@ -1235,14 +1237,14 @@ describe("createCloudRestSave PR wakes", () => {
       db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('project-1', ?, 'P', 'main', '2026-01-01', '2026-01-01')", [dir]);
       const broker = createComputerUseArtifactBrokerService({ db, projectId: "project-1", projectRoot: dir, logger: quiet });
       const prUrl = "https://github.com/acme/widgets/pull/7";
-      const file = (name: string, withPrOwner = false) => {
+      const file = (name: string, withPrOwner = false, chatId = "helper") => {
         const source = path.join(dir, `${name}.png`);
         fs.writeFileSync(source, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(name)]));
         return broker.ingest({
           backend: { name: "ade-cli", style: "manual" },
           inputs: [{ kind: "screenshot", title: name, path: source }],
           owners: [
-            { kind: "chat_session", id: "helper" },
+            { kind: "chat_session", id: chatId },
             ...(withPrOwner ? [{ kind: "github_pr" as const, id: prUrl, relation: "published_to" as const }] : []),
           ],
         }).artifacts[0]!.id;
@@ -1302,6 +1304,78 @@ describe("createCloudRestSave PR wakes", () => {
       expect(await save()).toHaveLength(19);
       fs.appendFileSync(transcript, says("m2", `![It](ade-proof://${cited})`));
       expect(await save()).toEqual([cited]);
+
+      // Same files, but now the helper is a personal machine. Only the
+      // citation it owns goes to the Cloud parent, even on a later backfill.
+      const other = file("private", false, "other");
+      const rejected = file("rejected");
+      fs.writeFileSync(transcript, says("m3", "![It](ade-pro") + says("m3", `of://${cited}) ![Other](ade-proof://${other}) ![Skipped](ade-proof://${rejected})`));
+      const foreign = "remote:device:parent";
+      configureExternalChatStore(null);
+      rememberExternalChat(foreign, { machineKey: "cloud", machineName: null, permissionLevel: null });
+      const uploaded: string[] = [];
+      let account = "owner";
+      const request = () => saveHelperProof({
+        db, projectId: "project-1", transcripts, broker, logger: quiet,
+        parentOf: () => foreign, account: () => account,
+        client: () => ({
+          savedChatProofList: async () => ({ machineKey: "moved", copy: "generation", artifactIds: uploaded }),
+          putHelperProof: async (machine, parent, id, copy, bytes) => {
+            expect([machine, parent, copy]).toEqual(["moved", "parent", "generation"]);
+            if (id === rejected) throw new CloudApiError("Unsupported", "proof_unsupported", 415);
+            uploaded.push(id);
+            return { ok: true, bytes: bytes.byteLength };
+          },
+        }),
+      }, "helper", () => true);
+      try {
+        const stale = request();
+        account = "changed";
+        expect(await stale).toBe("retry");
+        expect(uploaded).toEqual([]);
+        account = "owner";
+        expect(await request()).toBe("done");
+        expect(await request()).toBe("done");
+        expect(uploaded).toEqual([cited]);
+
+        // A personal helper can finish minutes before the first Cloud turn.
+        // A concurrent startup scan must not cancel the pending upload.
+        db.run("insert into lanes(id, project_id, name, base_ref, branch_ref, worktree_path, status, created_at) values ('lane', 'project-1', 'L', 'main', 'main', ?, 'active', '2026-01-01')", [dir]);
+        db.run("insert into terminal_sessions(id, lane_id, title, status, started_at, transcript_path) values ('helper', 'lane', 'Helper', 'completed', '2026-01-01', ?)", [transcript]);
+        db.run("insert into session_spawn_lineage(session_id, orchestration_parent_session_id, spawn_kind) values ('helper', ?, 'subagent')", [foreign]);
+        const lookup = vi.fn(async () => ({ machineKey: "cloud", copy: null, artifactIds: [] }));
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const saver = createHelperProofSaver({
+          db, projectId: "project-1", transcripts, broker, logger: quiet,
+          parentOf: () => foreign, account: () => account, flush: async () => {},
+          client: () => ({ savedChatProofList: lookup, putHelperProof: async () => { throw new Error("No copy"); } }),
+        });
+        try {
+          saver.backfill();
+          // After a restart we only know about this turn from the saved transcript.
+          await vi.advanceTimersByTimeAsync(70_000);
+          expect(lookup).toHaveBeenCalledWith("cloud", "parent");
+          expect(lookup).toHaveBeenCalledTimes(3);
+          lookup.mockClear();
+          saver.noteTurnEnded("helper");
+          await vi.advanceTimersByTimeAsync(4_000);
+          saver.backfill();
+          await vi.advanceTimersByTimeAsync(66_000);
+          expect(lookup).toHaveBeenCalledTimes(3);
+          saver.noteChatDeleted("helper");
+          await vi.advanceTimersByTimeAsync(3_600_000);
+          expect(lookup).toHaveBeenCalledTimes(3);
+          await vi.advanceTimersByTimeAsync(30 * 60_000);
+          saver.backfill();
+          await vi.advanceTimersByTimeAsync(150_000);
+          expect(lookup).toHaveBeenCalledTimes(4);
+        } finally {
+          saver.dispose();
+          vi.useRealTimers();
+        }
+      } finally {
+        configureExternalChatStore(null);
+      }
     } finally {
       db.close();
       fs.rmSync(dir, { recursive: true, force: true });

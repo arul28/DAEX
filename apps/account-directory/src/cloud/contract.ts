@@ -2311,6 +2311,8 @@ export const CLOUD_CHAT_PROOF_MAX_PER_CHAT = 60;
 export const CLOUD_CHAT_PROOF_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** The computer says what the saved picture is of (`image`, or `video` for a still); the read answers it back. */
 export const CLOUD_CHAT_PROOF_SOURCE_HEADER = "x-ade-proof-source";
+/** A helper can fill a missing picture only for the saved generation it inspected. */
+export const CLOUD_CHAT_PROOF_COPY_HEADER = "x-ade-proof-copy";
 export type CloudChatProofSource = "image" | "video";
 export type CloudChatProofKind = "webp" | "png" | "jpeg" | "gif";
 export const CLOUD_CHAT_PROOF_MIME: Readonly<Record<CloudChatProofKind, string>> = {
@@ -2320,9 +2322,12 @@ export const CLOUD_CHAT_PROOF_MIME: Readonly<Record<CloudChatProofKind, string>>
   gif: "image/gif",
 };
 
-/** `/cloud/chats/:machine/:chat/proof/:artifact`. */
+/** One small account read before a helper converts or sends any pictures. */
+export const cloudChatProofListPath = (machineKey: string, chatId: string): string =>
+  `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/proof`;
+
 export const cloudChatProofPath = (machineKey: string, chatId: string, artifactId: string): string =>
-  `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/proof/${encodeURIComponent(artifactId)}`;
+  `${cloudChatProofListPath(machineKey, chatId)}/${encodeURIComponent(artifactId)}`;
 
 /**
  * What a picture's first bytes say it is, or null for anything else (SVG,

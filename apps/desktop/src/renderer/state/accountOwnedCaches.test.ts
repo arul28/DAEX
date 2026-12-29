@@ -20,6 +20,32 @@ afterEach(() => {
 });
 
 describe("caches of another machine's data", () => {
+  it("shares a saved screenshot read with a streamed citation and drops a late picture on account change", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    const { prefetchSavedChatProofs, readSavedChatProofCached, cachedSavedChatProof, savedChatProofCacheKey } = await import("./savedChatProofCache");
+    publishAccountStatus(status("user-a"));
+    const key = savedChatProofCacheKey("cloud", "parent", "shot");
+    const picture = { dataUrl: "data:image/png;base64,AAAA", source: "image" as const };
+    let finish!: (value: typeof picture) => void;
+    const waiting = new Promise<typeof picture>((resolve) => { finish = resolve; });
+    const read = vi.fn(() => waiting);
+    prefetchSavedChatProofs({
+      machineKey: "cloud", chatId: "parent", tag: "rest", readProof: read,
+      events: ["![Shot](ade-pro", "of://shot)"].map((text, sequence) => ({
+        sessionId: "parent", sequence, timestamp: "2026-01-01T00:00:00Z",
+        event: { type: "text" as const, messageId: "a", turnId: "turn", text },
+      })),
+    });
+    const visible = readSavedChatProofCached(key, "rest", () => Promise.reject(new Error("duplicate read")));
+    await Promise.resolve();
+    expect(read).toHaveBeenCalledWith({ machineKey: "cloud", chatId: "parent", artifactId: "shot" });
+    publishAccountStatus(status("user-b"));
+    finish(picture);
+    expect(await visible).toBeNull();
+    expect(cachedSavedChatProof(key, "rest")).toBeNull();
+  });
+
   it("drops queued personal messages across account changes and rejects late replies for the same chat", async () => {
     vi.resetModules();
     const { publishAccountStatus } = await import("../lib/account");
