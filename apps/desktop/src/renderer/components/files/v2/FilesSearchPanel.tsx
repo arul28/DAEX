@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { CaretDown, CaretRight, CheckSquare, MagnifyingGlass, Square, X } from "@phosphor-icons/react";
-import type { FilesQuickOpenItem, FilesSearchTextMatch } from "../../../../shared/types";
+import type { FileChangeEvent, FilesQuickOpenItem, FilesSearchTextMatch, RemoteRuntimeConnectionSnapshot } from "../../../../shared/types";
 import type { OpenProjectBinding } from "../../../../shared/types/core";
+import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
+import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../../../shared/runtimeErrors";
+import { isHostUnavailableCode, isProjectHostTransportDrop } from "../../../../shared/syncHostRecoveryUi";
 import { normalizePath } from "../../../lib/pathUtils";
 import { COLORS, MONO_FONT, outlineButton } from "../../lanes/laneDesignTokens";
 import { getFileIcon, useFileIconColor } from "../filePresentation";
 import { isImeComposing } from "../../../lib/imeComposition";
-import { ipcErrorMessage } from "../../../lib/format";
+import { ipcErrorMessage, isConnectionTroubleText } from "../../../lib/format";
+import { isWebRuntimePinUnroutableError } from "../../../webclient/adapter/runtimePinGuard";
 import { BRAND } from "../../../../shared/brand";
 
 /** File names come from an in-memory index, so they can land almost immediately. */
@@ -94,11 +98,37 @@ type FlatItem = { kind: "file"; path: string } | { kind: "line"; path: string; l
  * `error` is the sentence of a search that failed (a lane at rest says its
  * computer is needed): the panel shows it instead of "No matches".
  */
-type NameState = { key: string; items: FilesQuickOpenItem[]; error: string | null };
-type ContentState = { key: string; groups: FileMatchGroup[]; error: string | null };
+type NameState = { key: string; scope: string; items: FilesQuickOpenItem[]; error: string | null; transient: boolean };
+type ContentState = { key: string; scope: string; groups: FileMatchGroup[]; error: string | null; transient: boolean };
+
+const EMPTY_NAMES: FilesQuickOpenItem[] = [];
+const EMPTY_GROUPS: FileMatchGroup[] = [];
 
 function searchFailureSentence(error: unknown): string {
   return ipcErrorMessage(error) || `${BRAND.NAME} couldn't search these files. Try again.`;
+}
+
+function isTransientSearchError(error: unknown, pin: OpenProjectBinding): boolean {
+  if (isAccountAnsweredPin(pin)) return false;
+  if (isWebRuntimePinUnroutableError(error)) return false;
+  const code = error && typeof error === "object" && "code" in error
+    ? String((error as { code?: unknown }).code ?? "")
+    : "";
+  if (code === "project_changed") return false;
+  if (
+    isProjectHostTransportDrop(error)
+    || isRemoteMachineAwayError(error)
+    || isRelayHostOfflineError(error)
+    || isHostUnavailableCode(code)
+    || code === "ECONNRESET"
+    || code === "ETIMEDOUT"
+    || code === "EPIPE"
+  ) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return isConnectionTroubleText(message)
+    || /(?:machine|computer|socket|runtime) (?:is )?(?:offline|disconnected)|connection was lost|connection changed before the request completed/i.test(message);
 }
 
 function baseName(path: string): string {
@@ -162,8 +192,10 @@ export function FilesSearchPanel({
   // has to name the highlighted row for a screen reader to follow along.
   const resultsListId = useId();
   const fileIconColorFor = useFileIconColor();
-  const [names, setNames] = useState<NameState>({ key: "", items: [], error: null });
-  const [contents, setContents] = useState<ContentState>({ key: "", groups: [], error: null });
+  const [names, setNames] = useState<NameState>({ key: "", scope: "", items: [], error: null, transient: false });
+  const [contents, setContents] = useState<ContentState>({ key: "", scope: "", groups: [], error: null, transient: false });
+  const [nameRetry, setNameRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
+  const [contentRetry, setContentRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [active, setActive] = useState(0);
 
@@ -184,57 +216,84 @@ export function FilesSearchPanel({
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = `${pin.kind}:${pin.key}`;
+  const accountAnswered = isAccountAnsweredPin(pin);
 
+  // Scope pins results to the active (machine, project, workspace) so a project
+  // or workspace switch can never leave another project's results on screen.
+  const scopeKey = JSON.stringify([pinKey, workspaceId]);
   // Identity of the answer we want on screen. Results carrying a different key
   // are stale, which is also how "still searching" is derived.
-  const searchKey = hasQuery ? JSON.stringify([workspaceId, includeIgnored, trimmed]) : "";
+  const searchKey = hasQuery ? JSON.stringify([pinKey, workspaceId, includeIgnored, trimmed]) : "";
+  const isNameRetry = nameRetry.key === searchKey && nameRetry.count > 0;
+  const isContentRetry = contentRetry.key === searchKey && contentRetry.count > 0;
+  const nameAttemptKey = isNameRetry ? `${searchKey}#${nameRetry.count}` : searchKey;
+  const contentAttemptKey = isContentRetry ? `${searchKey}#${contentRetry.count}` : searchKey;
 
   useEffect(() => {
     if (!searchKey) {
-      setNames({ key: "", items: [], error: null });
+      setNames({ key: "", scope: scopeKey, items: [], error: null, transient: false });
       return;
     }
     let cancelled = false;
+    const currentPin = pinRef.current;
     const timer = setTimeout(() => {
       window.ade.files
-        .quickOpen({ workspaceId, query: trimmed, limit: NAME_LIMIT, includeIgnored }, pinRef.current)
+        .quickOpen({ workspaceId, query: trimmed, limit: NAME_LIMIT, includeIgnored }, currentPin)
         .then((items) => {
-          if (!cancelled) setNames({ key: searchKey, items, error: null });
+          if (!cancelled) setNames({ key: nameAttemptKey, scope: scopeKey, items, error: null, transient: false });
         })
         .catch((error: unknown) => {
-          if (!cancelled) setNames({ key: searchKey, items: [], error: searchFailureSentence(error) });
+          if (!cancelled) {
+            setNames({
+              key: nameAttemptKey,
+              scope: scopeKey,
+              items: [],
+              error: searchFailureSentence(error),
+              transient: isTransientSearchError(error, currentPin),
+            });
+          }
         });
-    }, NAME_DEBOUNCE_MS);
+    }, isNameRetry ? 0 : NAME_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-    // `searchKey` already encodes workspaceId / includeIgnored / trimmed.
+    // `nameAttemptKey` already encodes pinKey / workspaceId / includeIgnored / trimmed / retry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchKey, pinKey]);
+  }, [nameAttemptKey]);
 
   useEffect(() => {
     if (!searchKey) {
-      setContents({ key: "", groups: [], error: null });
+      setContents({ key: "", scope: scopeKey, groups: [], error: null, transient: false });
       return;
     }
     let cancelled = false;
+    const currentPin = pinRef.current;
     const timer = setTimeout(() => {
       window.ade.files
-        .searchText({ workspaceId, query: trimmed, limit: CONTENT_LIMIT, includeIgnored }, pinRef.current)
+        .searchText({ workspaceId, query: trimmed, limit: CONTENT_LIMIT, includeIgnored }, currentPin)
         .then((matches) => {
-          if (!cancelled) setContents({ key: searchKey, groups: groupMatches(matches), error: null });
+          if (!cancelled) setContents({ key: contentAttemptKey, scope: scopeKey, groups: groupMatches(matches), error: null, transient: false });
         })
         .catch((error: unknown) => {
-          if (!cancelled) setContents({ key: searchKey, groups: [], error: searchFailureSentence(error) });
+          if (!cancelled) {
+            setContents({
+              key: contentAttemptKey,
+              scope: scopeKey,
+              groups: [],
+              error: searchFailureSentence(error),
+              transient: isTransientSearchError(error, currentPin),
+            });
+          }
         });
-    }, CONTENT_DEBOUNCE_MS);
+    }, isContentRetry ? 0 : CONTENT_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
+    // `contentAttemptKey` already encodes pinKey / workspaceId / includeIgnored / trimmed / retry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchKey, pinKey]);
+  }, [contentAttemptKey]);
 
   useEffect(() => {
     setCollapsed(new Set());
@@ -246,14 +305,107 @@ export function FilesSearchPanel({
     });
   }, [searchKey]);
 
-  // Results whose key no longer matches are left on screen (no flicker) but do
-  // not count as an answer to the current query.
-  const nameItems = names.items;
-  const contentGroups = contents.groups;
-  const namesPending = hasQuery && names.key !== searchKey;
-  const contentsPending = hasQuery && contents.key !== searchKey;
+  // Results whose query key no longer matches stay on screen within the same
+  // workspace (no flicker) but never cross a project/workspace boundary, and
+  // never count as an answer to the current query.
+  const nameItems = names.scope === scopeKey ? names.items : EMPTY_NAMES;
+  const contentGroups = contents.scope === scopeKey ? contents.groups : EMPTY_GROUPS;
+  const namesPending = hasQuery && names.key !== nameAttemptKey;
+  const contentsPending = hasQuery && contents.key !== contentAttemptKey;
   // A search that failed says why; a search that answered with nothing is "No matches".
-  const searchError = (names.key === searchKey ? names.error : null) ?? (contents.key === searchKey ? contents.error : null);
+  const namesError = names.key === nameAttemptKey ? names.error : null;
+  const contentsError = contents.key === contentAttemptKey ? contents.error : null;
+  const namesTransient = names.key === nameAttemptKey && names.transient;
+  const contentsTransient = contents.key === contentAttemptKey && contents.transient;
+  const searchError = namesError ?? contentsError;
+  const hasTransientError = hasQuery && !accountAnswered && (namesTransient || contentsTransient);
+
+  const retryFailed = useCallback(() => {
+    if (!searchKey) return;
+    if (namesError) {
+      setNameRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+    if (contentsError) {
+      setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+  }, [searchKey, namesError, contentsError]);
+
+  const retryTransient = useCallback(() => {
+    if (!searchKey) return;
+    if (namesTransient) {
+      setNameRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+    if (contentsTransient) {
+      setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+  }, [searchKey, namesTransient, contentsTransient]);
+
+  // Recover transient connection errors automatically when the connection comes
+  // back, using existing push signals only (no polling, at most one retry per
+  // failed leg per reconnect).
+  useEffect(() => {
+    if (!hasTransientError) return;
+    let recovered = false;
+    const recoverOnce = () => {
+      if (recovered) return;
+      recovered = true;
+      retryTransient();
+    };
+
+    const currentPin = pinRef.current;
+    let unsubFiles: (() => void) | undefined;
+    try {
+      unsubFiles = window.ade?.files?.onChange?.((event) => {
+        const ev = event as FileChangeEvent;
+        if (ev.origin === "self" || ev.path || ev.oldPath) return;
+        if (ev.workspaceId !== "*" && ev.workspaceId !== workspaceId) return;
+        recoverOnce();
+      }, currentPin);
+    } catch {
+      // Unroutable pin cannot attach a file listener.
+    }
+
+    let unsubRemote: (() => void) | undefined;
+    if (currentPin.kind === "remote") {
+      const targetId = currentPin.targetId;
+      const remoteRuntime = window.ade?.remoteRuntime;
+      const isTargetReady = (snapshot: RemoteRuntimeConnectionSnapshot | null | undefined): boolean => {
+        const connection = snapshot?.connections?.find((entry) => entry.target.id === targetId);
+        return connection?.state === "connected" && connection.reconnectingSinceMs == null;
+      };
+      let sawNotReady = false;
+      let snapshotKnown = false;
+      const handleSnapshot = (snapshot: RemoteRuntimeConnectionSnapshot | null | undefined) => {
+        const ready = isTargetReady(snapshot);
+        if (!ready) {
+          sawNotReady = true;
+          snapshotKnown = true;
+          return;
+        }
+        if (sawNotReady) recoverOnce();
+        snapshotKnown = true;
+      };
+      unsubRemote = remoteRuntime?.onConnectionSnapshotChanged?.(handleSnapshot);
+      void remoteRuntime?.getConnectionSnapshot?.()
+        .then((snapshot) => {
+          if (!recovered && !snapshotKnown && !isTargetReady(snapshot)) {
+            sawNotReady = true;
+            snapshotKnown = true;
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    const onOnline = () => recoverOnce();
+    if (typeof window !== "undefined") window.addEventListener("online", onOnline);
+
+    return () => {
+      recovered = true;
+      unsubFiles?.();
+      unsubRemote?.();
+      if (typeof window !== "undefined") window.removeEventListener("online", onOnline);
+    };
+  }, [hasTransientError, pinKey, retryTransient, workspaceId]);
 
   const flat = useMemo<FlatItem[]>(() => {
     const items: FlatItem[] = nameItems.map((item) => ({ kind: "file", path: item.path }));
@@ -416,9 +568,32 @@ export function FilesSearchPanel({
       Search this workspace by file name and by what is inside the files.
     </div>
   ) : nameItems.length === 0 && contentGroups.length === 0 ? (
-    <div className="px-3 py-3 text-xs" style={{ color: COLORS.textDim }}>
-      {namesPending || contentsPending ? "Searching…" : searchError ?? "No matches"}
-    </div>
+    namesPending || contentsPending ? (
+      <div className="px-3 py-3 text-xs" style={{ color: COLORS.textDim }}>
+        Searching…
+      </div>
+    ) : searchError ? (
+      <div
+        className="flex items-center justify-between gap-2 px-3 py-3 text-xs"
+        role="alert"
+        style={{ color: COLORS.textDim }}
+      >
+        <span className="min-w-0 flex-1">{searchError}</span>
+        {!accountAnswered ? (
+          <button
+            type="button"
+            onClick={retryFailed}
+            className="shrink-0 rounded-md px-2 py-1 text-[11px] font-medium text-accent hover:bg-fg/[0.05]"
+          >
+            Retry
+          </button>
+        ) : null}
+      </div>
+    ) : (
+      <div className="px-3 py-3 text-xs" style={{ color: COLORS.textDim }}>
+        No matches
+      </div>
+    )
   ) : (
     // A listbox the input can point into: the highlight moves with the arrow
     // keys while focus stays in the field, so without this a screen reader
@@ -516,6 +691,24 @@ export function FilesSearchPanel({
       {contentsPending ? (
         <div className="px-3 py-2 text-[11px]" style={{ color: COLORS.textDim }}>
           Searching inside files…
+        </div>
+      ) : null}
+      {!namesPending && !contentsPending && searchError ? (
+        <div
+          className="flex items-center justify-between gap-2 px-3 py-2 text-[11px]"
+          role="alert"
+          style={{ color: COLORS.textDim }}
+        >
+          <span className="min-w-0 flex-1">{searchError}</span>
+          {!accountAnswered ? (
+            <button
+              type="button"
+              onClick={retryFailed}
+              className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-accent hover:bg-fg/[0.05]"
+            >
+              Retry
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>

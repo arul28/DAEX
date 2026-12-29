@@ -7,6 +7,7 @@ import { EventBus } from "./infra/eventBus";
 import { createLocalState } from "./infra/localState";
 import { createProjectState } from "./infra/projectState";
 import { TerminalRegistry } from "./infra/registries";
+import type { AdapterEvents } from "./types";
 
 const pin = {
   kind: "remote", key: "remote:env:project", targetId: "env", runtimeName: "private-machine",
@@ -95,4 +96,163 @@ it("preserves the editor rejection if reporting a project handoff fails", async 
   connectSentry({ withScope, captureException() {}, addBreadcrumb() {}, logger: { warn() {}, error() {} } });
   await expect(editor()).rejects.toBe(handoff);
   expect(withScope).toHaveBeenCalledOnce();
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function searchFixture() {
+  let status: { selectedEnvId: string; state: string; readiness: string; activeProjectId: string } = {
+    selectedEnvId: pin.targetId,
+    state: "connected",
+    readiness: "ready",
+    activeProjectId: pin.projectId,
+  };
+  const requestFile = vi.fn();
+  const events = new EventBus<AdapterEvents>();
+  const client = {
+    getStatus: () => status,
+    getCommandDescriptors: () => [],
+    onProjectCatalog: () => () => {},
+    sendCommand: vi.fn(),
+    requestFile,
+  } as unknown as AdeSyncClient;
+  const state = createProjectState(client);
+  state.bindProject({ ...pin, baseRef: "main" }, pin.projectId);
+  const files = createFilesNamespace({
+    client, state, commands: new CommandCaller(client, state), events, addDispose() {},
+    localState: createLocalState(() => state.getProjectId()), terminalRegistry: new TerminalRegistry(),
+  });
+  return {
+    files,
+    events,
+    state,
+    requestFile,
+    setStatus(next: Partial<typeof status>) {
+      status = { ...status, ...next };
+    },
+  };
+}
+
+it("surfaces search failures, preserves empty results, coalesces/caches repeats, and invalidates on writes, refreshIndex, disconnect, and reconnect", async () => {
+  const { files, events, requestFile, setStatus } = searchFixture();
+  const disconnect = new AdeSyncError("Reconnecting to this computer.", "not_connected");
+
+  // Failed searches reject instead of returning fake empty arrays, and errors are never cached.
+  requestFile.mockRejectedValueOnce(disconnect).mockRejectedValueOnce(disconnect);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
+    .rejects.toBe(disconnect);
+  await expect(files.searchText!({ workspaceId: "primary", query: "TODO", limit: 300, includeIgnored: false }, pin))
+    .rejects.toBe(disconnect);
+  expect(requestFile).toHaveBeenCalledTimes(2);
+
+  // Genuine empty answers are preserved cleanly.
+  requestFile.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "empty", limit: 30, includeIgnored: false }, pin))
+    .resolves.toEqual([]);
+  await expect(files.searchText!({ workspaceId: "primary", query: "empty", limit: 300, includeIgnored: false }, pin))
+    .resolves.toEqual([]);
+
+  // Overlapping and repeated equivalent searches coalesce and reuse the short-TTL cache.
+  const inflightQuick = deferred<Array<{ path: string }>>();
+  const inflightText = deferred<Array<{ path: string; line: number; column: number; preview: string }>>();
+  requestFile.mockReturnValueOnce(inflightQuick.promise).mockReturnValueOnce(inflightText.promise);
+
+  const q1 = files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin);
+  const q2 = files.quickOpen!({ workspaceId: "primary", query: " app ", limit: 30 }, pin);
+  const t1 = files.searchText!({ workspaceId: "primary", query: "TODO", limit: 300, includeIgnored: false }, pin);
+  const t2 = files.searchText!({ workspaceId: "primary", query: " TODO ", limit: 300 }, pin);
+  expect(requestFile).toHaveBeenCalledTimes(6);
+  inflightQuick.resolve([{ path: "src/app.ts" }]);
+  inflightText.resolve([{ path: "src/app.ts", line: 1, column: 1, preview: "// TODO" }]);
+  await expect(Promise.all([q1, q2])).resolves.toEqual([[{ path: "src/app.ts" }], [{ path: "src/app.ts" }]]);
+  await expect(Promise.all([t1, t2])).resolves.toEqual([
+    [{ path: "src/app.ts", line: 1, column: 1, preview: "// TODO" }],
+    [{ path: "src/app.ts", line: 1, column: 1, preview: "// TODO" }],
+  ]);
+
+  // Cached repeat hits zero wire requests while connected.
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
+    .resolves.toEqual([{ path: "src/app.ts" }]);
+  expect(requestFile).toHaveBeenCalledTimes(6);
+
+  // While reconnecting/disconnected, search bypasses cache and surfaces the live disconnect error.
+  setStatus({ state: "reconnecting", readiness: "disconnected" });
+  requestFile.mockRejectedValueOnce(disconnect);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
+    .rejects.toBe(disconnect);
+  expect(requestFile).toHaveBeenCalledTimes(7);
+
+  // Reconnect invalidation clears search cache and notifies files.onChange listeners.
+  setStatus({ state: "connected", readiness: "ready" });
+  const received: unknown[] = [];
+  const off = files.onChange!((event) => received.push(event), pin);
+  events.emit("filesInvalidated", { tables: [], domains: ["files"], at: "2026-12-29T00:00:00.000Z" });
+  off();
+  expect(received).toContainEqual({
+    workspaceId: "primary",
+    type: "modified",
+    path: "",
+    ts: "2026-12-29T00:00:00.000Z",
+  });
+
+  // refreshIndex bypasses and evicts cached quickOpen; writeText evicts workspace search cache.
+  requestFile.mockResolvedValueOnce([{ path: "src/reconnected.ts" }]);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
+    .resolves.toEqual([{ path: "src/reconnected.ts" }]);
+  requestFile.mockResolvedValueOnce([{ path: "src/refreshed.ts" }]);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, refreshIndex: true }, pin))
+    .resolves.toEqual([{ path: "src/refreshed.ts" }]);
+  requestFile.mockResolvedValueOnce({ content: "" }).mockResolvedValueOnce([{ path: "src/after-write.ts" }]);
+  await files.writeText!({ workspaceId: "primary", path: "src/app.ts", text: "next" }, pin);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
+    .resolves.toEqual([{ path: "src/after-write.ts" }]);
+  expect(requestFile).toHaveBeenCalledTimes(11);
+});
+
+it("rejects in-flight searches across a project switch and never leaks prior-project cached results", async () => {
+  const { files, events, state, requestFile, setStatus } = searchFixture();
+  const pinB = {
+    ...pin,
+    key: "remote:env:project-b",
+    projectId: "project-b",
+    rootPath: "/private-b",
+    displayName: "private-project-b",
+  } as const;
+
+  const inflightQuick = deferred<Array<{ path: string }>>();
+  const inflightText = deferred<Array<{ path: string; line: number; column: number; preview: string }>>();
+  requestFile.mockReturnValueOnce(inflightQuick.promise).mockReturnValueOnce(inflightText.promise);
+
+  const quickPromise = files.quickOpen!({ workspaceId: "primary", query: "shared", limit: 30 }, pin);
+  const textPromise = files.searchText!({ workspaceId: "primary", query: "shared", limit: 300 }, pin);
+
+  // Switch active project before the host answers.
+  events.emit("projectBoundary", { projectId: pinB.projectId });
+  setStatus({ activeProjectId: pinB.projectId });
+  state.bindProject({ ...pinB, baseRef: "main" }, pinB.projectId);
+  events.emit("projectChanged", { ...pinB, baseRef: "main" });
+
+  inflightQuick.resolve([{ path: "project-a/secret.ts" }]);
+  inflightText.resolve([{ path: "project-a/secret.ts", line: 1, column: 1, preview: "secret" }]);
+
+  await expect(quickPromise).rejects.toMatchObject({ code: "project_changed" });
+  await expect(textPromise).rejects.toMatchObject({ code: "project_changed" });
+
+  // Searching the same workspaceId and query on project-b hits the host under project-b.
+  requestFile.mockResolvedValueOnce([{ path: "project-b/index.ts" }]);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "shared", limit: 30 }, pinB))
+    .resolves.toEqual([{ path: "project-b/index.ts" }]);
+  expect(requestFile).toHaveBeenLastCalledWith(
+    "quickOpen",
+    { workspaceId: "primary", query: "shared", limit: 30 },
+    { projectId: pinB.projectId },
+  );
 });
