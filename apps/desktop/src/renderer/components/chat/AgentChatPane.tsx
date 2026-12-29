@@ -12341,14 +12341,15 @@ function AgentChatPaneContent({
   // Set during render, so a read in flight across a chat switch is already
   // stale by the time it resolves, even before the effects below run.
   lockedSummarySessionRef.current = lockSessionId ?? null;
-  // A chat switch or unmount drops the retry: the next chat starts its own.
+  // A chat switch, machine-scope change, or unmount drops the retry: the next
+  // target starts its own.
   useEffect(() => {
     lockedSummarySessionRef.current = lockSessionId ?? null;
     return () => {
       lockedSummarySessionRef.current = null;
       resetLockedSummaryRetry();
     };
-  }, [lockSessionId, resetLockedSummaryRetry]);
+  }, [lockSessionId, lockedSummaryScopeKey, resetLockedSummaryRetry]);
 
   const refreshSessions = useCallback(async (options?: { force?: boolean }) => {
     if (lockedSingleSessionMode && lockSessionId) {
@@ -14149,7 +14150,7 @@ function AgentChatPaneContent({
     return () => {
       cancelled = true;
     };
-  }, [accountDropEpoch, lockSessionId, projectRoot, refreshSessions, usableInitialSessionSummary]);
+  }, [accountDropEpoch, lockSessionId, lockedSummaryScopeKey, projectRoot, refreshSessions, usableInitialSessionSummary]);
 
   // "Send with Enter" applies to a chat that is already open.
   useEffect(() => {
