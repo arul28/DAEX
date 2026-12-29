@@ -634,6 +634,7 @@ function createFakeSyncHost({
       this.subscribes = 0;
       this.unsubscribes = 0;
       this.bytesOut = 0;
+      this.liveBytesOut = 0;
       this.liveEventsOut = 0;
       this.byAction = {};
     },
@@ -641,6 +642,7 @@ function createFakeSyncHost({
     subscribes: 0,
     unsubscribes: 0,
     bytesOut: 0,
+    liveBytesOut: 0,
     liveEventsOut: 0,
     inFlight: 0,
     lastActivityAt: 0,
@@ -658,9 +660,13 @@ function createFakeSyncHost({
       ...envelope,
     });
     const bytes = Buffer.byteLength(raw, "utf8");
-    stats.bytesOut += bytes;
-    if (options.isLiveEvent) stats.liveEventsOut += 1;
-    else stats.lastActivityAt = performance.now();
+    if (options.isLiveEvent) {
+      stats.liveBytesOut += bytes;
+      stats.liveEventsOut += 1;
+    } else {
+      stats.bytesOut += bytes;
+      stats.lastActivityAt = performance.now();
+    }
     const now = performance.now();
     const start = Math.max(now, downFreeAt);
     const transferMs = bwMBps > 0 ? (bytes / (bwMBps * 1024 * 1024)) * 1000 : 0;
@@ -1390,6 +1396,7 @@ function summarize(name, samples) {
     commandsTotal: sum(nums("commands")),
     subscribesTotal: sum(nums("subscribes")),
     bytesOutKBTotal: Math.round(sum(nums("bytesOut")) / 1024),
+    liveBytesOutKBTotal: Math.round(sum(nums("liveBytesOut")) / 1024),
     inFlightAtCapTotal: sum(nums("inFlightAtCap")),
     heapEndMB: samples.length ? Math.round(samples.at(-1).heapMB * 10) / 10 : 0,
     byAction: actionTotals,
@@ -1839,6 +1846,7 @@ async function main() {
         commands: host1.stats.commands,
         subscribes: host1.stats.subscribes,
         bytesOut: host1.stats.bytesOut,
+        liveBytesOut: host1.stats.liveBytesOut,
         quietWaitMs: quiet.quietWaitMs,
         inFlightAtCap: quiet.inFlightAtCap,
         byAction: { ...host1.stats.byAction },
@@ -2390,6 +2398,7 @@ async function main() {
         commands: host1.stats.commands + host2.stats.commands,
         subscribes: host1.stats.subscribes + host2.stats.subscribes,
         bytesOut: host1.stats.bytesOut + host2.stats.bytesOut,
+        liveBytesOut: host1.stats.liveBytesOut + host2.stats.liveBytesOut,
         byAction,
       };
     }
@@ -2945,7 +2954,7 @@ async function main() {
         console.log(`  click->typed : p50=${s.clickToTypedMs.p50}ms  ${tailLabel}=${s.clickToTypedMs.p95}ms  max=${s.clickToTypedMs.max}ms`);
         console.log(`  script       : p50=${s.scriptMs.p50}ms  ${tailLabel}=${s.scriptMs.p95}ms  avg=${s.scriptMs.avg}ms  layout+style p50=${s.layoutStyleMs.p50}ms`);
         console.log(`  longTasks    : total=${s.longTasksTotal}  worst p50=${s.worstLongTaskMs.p50}ms  max=${s.worstLongTaskMs.max}ms  heap=${s.heapEndMB}MB`);
-        console.log(`  network      : cmds=${s.commandsTotal}  subs=${s.subscribesTotal}  bytesOut=${s.bytesOutKBTotal}KB  inFlightAtCap=${s.inFlightAtCapTotal}`);
+        console.log(`  network      : cmds=${s.commandsTotal}  subs=${s.subscribesTotal}  rpcBytesOut=${s.bytesOutKBTotal}KB  liveBytesOut=${s.liveBytesOutKBTotal}KB  inFlightAtCap=${s.inFlightAtCapTotal}`);
         console.log(`  byAction     : ${JSON.stringify(s.byAction)}`);
       }
       console.log(`\n[rapid-work]      ${JSON.stringify(rapidWork)}`);

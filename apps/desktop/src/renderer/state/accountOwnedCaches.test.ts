@@ -575,6 +575,149 @@ describe("persisted lane cache of another machine's copy", () => {
       await pOldCached;
       expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer-refresh");
 
+      // 3b) A refresh-stale provider answer is not dropped by a later quick cached read.
+      const pRefreshStale = fetchSharedRuntimeCatalog({ scopeKey, mode: "refresh-stale", refreshProvider: "codex" });
+      const pQuickCached = fetchSharedRuntimeCatalog({ scopeKey, mode: "cached" });
+      pendingReads[9]!.resolve(makeCatalog("quick-cached", ["claude"]));
+      await pQuickCached;
+      pendingReads[8]!.resolve(makeCatalog("refresh-stale-codex", ["codex", "claude"]));
+      await pRefreshStale;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("refresh-stale-codex");
+
+      // 3c) Cursor cross-source isolation + old-host protection (both overlapping orders, sequential, and cached).
+      const cursorScope = catalogCache.personalChatCatalogScopeKey("machine-cursor-race");
+      const cursorReads: Array<{
+        mode: string;
+        refreshProvider?: string;
+        cursorSource?: string;
+        resolve: (c: import("../../shared/types").AgentChatModelCatalog) => void;
+      }> = [];
+      const unregisterCursor = modelCatalog.registerPersonalCatalogReader(cursorScope, (args) => (
+        new Promise((resolve) => {
+          cursorReads.push({
+            mode: args.mode ?? "cached",
+            refreshProvider: args.refreshProvider,
+            cursorSource: args.cursorSource,
+            resolve,
+          });
+        })
+      ));
+      const makeCursorCatalog = (
+        tag: string,
+        cursorModels: Array<{ id: string; cursorAvailability: { sdk: boolean; cli: boolean } }>,
+        extraGroups: string[] = [],
+      ) => ({
+        tag,
+        stale: false,
+        groups: [
+          {
+            key: "cursor",
+            label: "Cursor",
+            providers: [{
+              key: "cursor",
+              displayName: "Cursor",
+              modelCount: cursorModels.length,
+              subsections: [{
+                key: "cursor-main",
+                label: "Cursor",
+                models: cursorModels.map((m) => ({
+                  id: m.id,
+                  displayName: m.id,
+                  isAvailable: true,
+                  groupKey: "cursor",
+                  cursorAvailability: m.cursorAvailability,
+                })),
+              }],
+            }],
+          },
+          ...extraGroups.map((key) => ({
+            key,
+            label: key,
+            providers: [{
+              key,
+              displayName: key,
+              modelCount: 1,
+              subsections: [{
+                key: `${key}-sub`,
+                label: key,
+                models: [{ id: `${key}-model-${tag}`, displayName: `${key} ${tag}`, isAvailable: true, groupKey: key }],
+              }],
+            }],
+          })),
+        ],
+      } as unknown as import("../../shared/types").AgentChatModelCatalog);
+      const cursorIdsIn = (c: import("../../shared/types").AgentChatModelCatalog | null) =>
+        (c?.groups ?? [])
+          .find((g) => g.key === "cursor")
+          ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models.map((m) => m.id))) ?? [];
+      try {
+        const sdkModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: true, cli: true } },
+          { id: "cursor/sdk-new", cursorAvailability: { sdk: true, cli: false } },
+        ];
+        const staleAllModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: true, cli: true } },
+          { id: "cursor/cli-only", cursorAvailability: { sdk: false, cli: true } },
+        ];
+        const cliModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: true, cli: true } },
+          { id: "cursor/cli-only", cursorAvailability: { sdk: false, cli: true } },
+        ];
+
+        // Old-host order A: slow copilot starts first, cursor:sdk finishes first, copilot returns stale cursor:all.
+        const pSlowCopilotA = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pSdkA = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[1]!.resolve(makeCursorCatalog("sdk-a", sdkModels));
+        await pSdkA;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+        cursorReads[0]!.resolve(makeCursorCatalog("copilot-old-host-a", staleAllModels, ["copilot"]));
+        await pSlowCopilotA;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        // Old-host order B: cursor:sdk starts first, copilot starts while sdk is in flight, sdk finishes first, copilot returns stale cursor:all.
+        const pSdkB = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        const pCopilotB = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        cursorReads[2]!.resolve(makeCursorCatalog("sdk-b", sdkModels));
+        await pSdkB;
+        cursorReads[3]!.resolve(makeCursorCatalog("copilot-old-host-b", staleAllModels, ["copilot"]));
+        await pCopilotB;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+
+        // Overlapping cursor:cli landing after cursor:sdk clears sdk freshness (never leaves missing chat-only rows marked fresh),
+        // and a subsequent mode:"cached" read does not falsely mark sdk fresh.
+        const pCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+        const pSdkC = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[5]!.resolve(makeCursorCatalog("sdk-c", sdkModels));
+        await pSdkC;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        cursorReads[4]!.resolve(makeCursorCatalog("cli-c", cliModels));
+        await pCli;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/cli-only"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+
+        const pCachedAfterCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "cached" });
+        cursorReads[6]!.resolve(makeCursorCatalog("cached-after-cli", cliModels));
+        await pCachedAfterCli;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(true);
+
+        // Old-host older full force finishing after newer cursor:sdk preserves sdk rows.
+        const pOldFull = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force" });
+        const pNewSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[8]!.resolve(makeCursorCatalog("sdk-d", sdkModels));
+        await pNewSdk;
+        cursorReads[7]!.resolve(makeCursorCatalog("old-full", staleAllModels, ["copilot"]));
+        await pOldFull;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+      } finally {
+        unregisterCursor();
+      }
+
       // 4) Duplicate model IDs under a filtered picker must preserve the full unfiltered descriptor.
       const dupCatalog = makeCatalog("dup", ["claude"], [
         { id: "dup-model", displayName: "First Copy", isAvailable: true, groupKey: "claude" },

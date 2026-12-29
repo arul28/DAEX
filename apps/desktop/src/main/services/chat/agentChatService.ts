@@ -107690,7 +107690,15 @@ export function createAgentChatService(args: {
    * provider's discovery) publishes these, not the reads it made when it
    * started, so it cannot put back a list another build has since replaced.
    */
-  let providerModelReads = { generation: providerModelsGeneration(), models: new Map<string, AgentChatModelInfo[]>() };
+  type CursorModelReadRecord = {
+    models: AgentChatModelInfo[];
+    source: AgentChatCursorModelSource;
+  };
+  let providerModelReads = {
+    generation: providerModelsGeneration(),
+    models: new Map<string, AgentChatModelInfo[]>(),
+    latestCursor: null as CursorModelReadRecord | null,
+  };
   let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
   const providerModelReadKey = (provider: ModelProviderGroup, cursorSource?: AgentChatCursorModelSource): string =>
@@ -107767,9 +107775,18 @@ export function createAgentChatService(args: {
     refreshProvider: AgentChatModelCatalogRefreshProvider,
     refreshedAt: number,
     cursorSource?: AgentChatCursorModelSource,
+    catalog?: AgentChatModelCatalog,
   ): void => {
     if (refreshProvider === "cursor") {
       for (const source of cursorSourcesFor(cursorSource)) {
+        if (
+          cursorSource !== "sdk"
+          && cursorSource !== "cli"
+          && catalog
+          && !modelCatalogContainsRefreshProvider(catalog, "cursor", source)
+        ) {
+          continue;
+        }
         cursorCatalogSourceRefreshedAt.set(source, refreshedAt);
       }
       return;
@@ -108479,9 +108496,10 @@ export function createAgentChatService(args: {
     // Concurrent builds share discoveries only within the same sign-in.
     // Late replies from the previous login still write to their original map.
     if (providerModelReads.generation !== modelsGenerationAtStart) {
-      providerModelReads = { generation: modelsGenerationAtStart, models: new Map() };
+      providerModelReads = { generation: modelsGenerationAtStart, models: new Map(), latestCursor: null };
     }
-    const latestProviderModelReads = providerModelReads.models;
+    const currentReads = providerModelReads;
+    const latestProviderModelReads = currentReads.models;
 
     const activateAllDynamic = mode === "force" && !refreshProvider;
     // A rebuild of every provider follows a stale catalog, not a person asking
@@ -108546,6 +108564,22 @@ export function createAgentChatService(args: {
         })();
         // Recorded as it lands, so the map holds the last read to complete.
         latestProviderModelReads.set(providerModelReadKey(provider, catalogArgs?.cursorSource), read.models);
+        // Track the latest active Cursor probe separately so unrelated provider
+        // refreshes (which read passive `cursor:all`) never roll back a newer
+        // `cursor:sdk` / `cursor:cli` probe or mix sources. An empty probe from
+        // the other Cursor source (e.g. CLI not installed while SDK is active)
+        // must not wipe the working source's cached models.
+        if (provider === "cursor" && shouldRefreshProvider("cursor")) {
+          const source = catalogArgs?.cursorSource ?? "all";
+          if (
+            read.models.length > 0
+            || !currentReads.latestCursor
+            || currentReads.latestCursor.source === source
+            || source === "all"
+          ) {
+            currentReads.latestCursor = { models: read.models, source };
+          }
+        }
         return { provider, models: read.models, copilotLive: read.copilotLive };
       }),
     );
@@ -108578,8 +108612,24 @@ export function createAgentChatService(args: {
     // provider publishes its last completed read across builds, and an ACP
     // provider that listed models takes its rows again from the registry now:
     // whichever build publishes last carries the newest lists for that login.
+    // Source-specific Cursor requests stay scoped to their own source; builds
+    // without a `cursorSource` reuse the latest active Cursor probe so a slow
+    // unrelated refresh cannot roll Cursor back to its initial passive `all`
+    // snapshot.
+    const publishedCursorRead: CursorModelReadRecord = catalogArgs?.cursorSource
+      ? {
+          models: latestProviderModelReads.get(providerModelReadKey("cursor", catalogArgs.cursorSource)) ?? [],
+          source: catalogArgs.cursorSource,
+        }
+      : currentReads.latestCursor
+        ?? {
+            models: latestProviderModelReads.get("cursor:all") ?? [],
+            source: "all",
+          };
     const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
-      latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
+      provider === "cursor"
+        ? publishedCursorRead.models
+        : latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
     // Qwen's settings are the one await left (they name its models), so they
     // are read first. Everything after is taken with no await before the
     // publish below: the latest completed read of every provider and each
@@ -108877,6 +108927,14 @@ export function createAgentChatService(args: {
     modelCatalogBuiltCopilotGen = copilotGenAtBuild;
     modelCatalogInputsChangedMemo = null;
     if (modelManifestGeneration === manifestGenerationAtStart) modelCatalogManifestStale = false;
+    // Publishing a single-source Cursor catalog drops rows exclusive to the
+    // other Cursor source, so clear the other source's freshness mark rather
+    // than leaving it marked fresh against a catalog missing its exclusive rows.
+    if (publishedCursorRead.source === "sdk") {
+      cursorCatalogSourceRefreshedAt.delete("cli");
+    } else if (publishedCursorRead.source === "cli") {
+      cursorCatalogSourceRefreshedAt.delete("sdk");
+    }
     // Only mark providers fresh when this build actually probed them: a passive
     // `mode: "refresh-stale"` build with no `refreshProvider` never activates
     // dynamic providers (`activateAllDynamic` is false), so marking them fresh
@@ -108888,8 +108946,9 @@ export function createAgentChatService(args: {
       modelCatalogAskedAgents = true;
       const refreshedAt = Date.now();
       for (const provider of providersToMark) {
-        if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, catalogArgs?.cursorSource)) {
-          markModelCatalogProviderFresh(provider, refreshedAt, catalogArgs?.cursorSource);
+        const cursorSourceForFresh = provider === "cursor" ? publishedCursorRead.source : undefined;
+        if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, cursorSourceForFresh)) {
+          markModelCatalogProviderFresh(provider, refreshedAt, cursorSourceForFresh, catalog);
         }
       }
     }

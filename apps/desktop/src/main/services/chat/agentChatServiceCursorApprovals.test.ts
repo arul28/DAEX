@@ -1,14 +1,17 @@
 import {
   AgentChatEventEnvelope,
   createService,
+  cursorModelsListMock,
   mockState,
   parkCursorSend,
   path,
+  probeOpenCodeProviderInventory,
   releaseCursorSdkConnection,
   tmpRoot,
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, vi } from "vitest";
+import { clearCursorCliModelsCache } from "./cursorModelsDiscovery";
 
 describe("Cursor approval cards", () => {
   it("keeps Cursor SDK approvals live when preview persistence fails", async () => {
@@ -381,6 +384,70 @@ describe("Cursor approval cards", () => {
     } finally {
       releaseGate();
       await pendingTurn;
+    }
+  });
+
+  it("preserves latest Cursor SDK probe across overlapping/sequential unrelated refreshes and clears cross-source freshness", async () => {
+    process.env.CURSOR_API_KEY = "crsr_test";
+    clearCursorCliModelsCache();
+    const cursorIdsOf = (catalog: Awaited<ReturnType<ReturnType<typeof createService>["service"]["getModelCatalog"]>>) =>
+      catalog.groups
+        .find((group) => group.key === "cursor")
+        ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models.map((m) => m.id))) ?? [];
+
+    const { service } = createService();
+    let started!: () => void;
+    let release!: () => void;
+    const probing = new Promise<void>((resolve) => { started = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      cursorModelsListMock.mockResolvedValue([
+        { id: "composer-old", displayName: "Composer Old" },
+      ]);
+      await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+
+      vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+        started();
+        await blocked;
+        return { modelIds: [], providers: [], descriptors: [], error: null };
+      });
+      const slowUnrelated = service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+      await probing;
+
+      cursorModelsListMock.mockResolvedValue([
+        { id: "composer-old", displayName: "Composer Old" },
+        { id: "composer-new", displayName: "Composer New" },
+      ]);
+      const sdkFresh = await service.getModelCatalog({
+        mode: "force",
+        refreshProvider: "cursor",
+        cursorSource: "sdk",
+      });
+      expect(cursorIdsOf(sdkFresh)).toContain("cursor/composer-new");
+
+      release();
+      const unrelatedResult = await slowUnrelated;
+      expect(cursorIdsOf(unrelatedResult)).toContain("cursor/composer-new");
+      const cached = await service.getModelCatalog({ mode: "cached" });
+      expect(cursorIdsOf(cached)).toContain("cursor/composer-new");
+      expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(false);
+      expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "cli" })).stale).toBe(true);
+
+      vi.mocked(probeOpenCodeProviderInventory).mockResolvedValueOnce({
+        modelIds: [],
+        providers: [],
+        descriptors: [],
+        error: null,
+      });
+      const sequentialUnrelated = await service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+      expect(cursorIdsOf(sequentialUnrelated)).toContain("cursor/composer-new");
+      expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "cli" })).stale).toBe(true);
+
+      await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+      expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(true);
+    } finally {
+      release?.();
+      service.forceDisposeAll();
     }
   });
 });
