@@ -111,7 +111,7 @@ function loadTargetPaths(): Promise<typeof import("./webTargetPaths")> {
 
 async function loadAppRoot(
   accountClient: BrowserAccountClient,
-  options: { standaloneSettings?: boolean } = {},
+  options: { standaloneSettings?: boolean; workspacePreload?: Promise<void> } = {},
 ): Promise<{
   AppRoot: React.ComponentType;
   publishAccountStatus: (status: AdeAccountStatus) => void;
@@ -125,6 +125,7 @@ async function loadAppRoot(
     import("./WebCloudPlanLink"),
     import("../../state/cloudTranscriptDiskCache"),
     import("../../lib/account"),
+    options.workspacePreload,
   ]);
   await preloadLaunchGate();
   // Vite marks failed CSS preloads as seen on the first attempt, so a failed
@@ -220,6 +221,7 @@ export function WebClientRoot({
   initialAccount,
   initialWasCallback,
   initialPendingTarget,
+  workspacePreload,
 }: {
   client: AdeSyncClient;
   accountClient: BrowserAccountClient;
@@ -228,6 +230,7 @@ export function WebClientRoot({
   /** This page load is the return from the sign-in. */
   initialWasCallback: boolean;
   initialPendingTarget: DeeplinkTarget | null;
+  workspacePreload?: Promise<void>;
 }) {
   // The catalog cache is its own store instance: it holds no credentials, so it
   // must not wait behind the sync client's environment/trust bookkeeping.
@@ -960,7 +963,10 @@ export function WebClientRoot({
         || initialPath === "/settings"
         || initialPath.startsWith("/settings?")
         || initialPath.startsWith("/settings#");
-      const { AppRoot, publishAccountStatus } = await loadAppRoot(accountClient, { standaloneSettings: settingsLanding && restored !== "project" });
+      const { AppRoot, publishAccountStatus } = await loadAppRoot(accountClient, {
+        standaloneSettings: settingsLanding && restored !== "project",
+        workspacePreload,
+      });
       if (!disposed) {
         publishAccountStatusRef.current = publishAccountStatus;
         setPhase({ kind: "ready", AppRoot });
@@ -1013,6 +1019,7 @@ export function WebClientRoot({
     resolveOwnedTarget,
     sessionManager,
     settleOwnedLink,
+    workspacePreload,
   ]);
 
   /**
