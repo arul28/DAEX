@@ -569,6 +569,7 @@ struct CloudSponsoredDevice: Encodable, Equatable {
 enum CloudSponsoredTracking {
   static let authorized = "authorized"
   static let notDetermined = "not_determined"
+  static let restricted = "restricted"
 
   @MainActor static var status: String { name(ATTrackingManager.trackingAuthorizationStatus) }
 
@@ -584,7 +585,7 @@ enum CloudSponsoredTracking {
     switch status {
     case .authorized: return authorized
     case .denied: return "denied"
-    case .restricted: return "restricted"
+    case .restricted: return restricted
     case .notDetermined: return notDetermined
     @unknown default: return notDetermined
     }
@@ -830,6 +831,9 @@ func cloudSaveFreeModelsConsent(_ consent: String, termsVersion: Int?) async -> 
   guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else {
     return .failure(CloudSponsoredSaveFailure(message: "Sign in to \(Brand.name), then try again."))
   }
+  guard generation == AccountCloudStore.shared.generation else {
+    return .failure(CloudSponsoredSaveFailure(message: "You signed in to another account. Try again."))
+  }
   do {
     let state = try await client.setFreeModelsConsent(consent, termsVersion: termsVersion)
     guard generation == AccountCloudStore.shared.generation else {
@@ -1038,7 +1042,8 @@ final class CloudSponsoredStore: ObservableObject {
   }
 
   /// Apple's prompt, once and only when never answered (`CloudSponsoredTracking.askOnce`).
-  /// Ask only with its reason on screen. A changed answer flips `tracking`, and the
+  /// Ask only with its reason on screen, or as a DAEX Free Model message is sent
+  /// (Apple's own words give the reason there). A changed answer flips `tracking`, and the
   /// Free Models report sends it at once (`noteFreeModelsSeen` skips its wait on a change).
   func askTrackingOnce() async {
     _ = await CloudSponsoredTracking.askOnce()

@@ -785,12 +785,13 @@ export async function buildProviderConnections(
       ],
       blocker: !runtimeDetected
         ? runtimeMissingBlocker(provider, cli)
+        : cli?.authUnknown ? "The keyring is locked or unreadable. Unlock it and check the sign-in again."
         : !authAvailable
           ? metadata.loginCommand
             ? `No ${metadata.statusLabel} login was detected. Run: ${metadata.loginHint}`
             : `No ${metadata.statusLabel} login was detected: ${metadata.loginHint}.`
           : null,
-      signInState: cli?.installed && cli.verified && !cli.authenticated
+      signInState: cli?.authUnknown ? "unknown" : cli?.installed && cli.verified && !cli.authenticated
         ? "signed-out"
         : authAvailable ? "signed-in" : "signed-out",
     };

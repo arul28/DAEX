@@ -390,7 +390,7 @@ export function useArtifactPreview<E extends HTMLElement = HTMLDivElement>(
       return;
     }
     if (!allowLocalArtifactProtocol && remoteOffline) {
-      setState((s) => ({ ...s, preview: null, failure: "offline", loaded: true }));
+      setState((s) => ({ ...s, preview: null, failure: "offline", loading: false, loaded: true }));
       return;
     }
     let cancelled = false;

@@ -7,7 +7,7 @@ import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessag
 import { runLinearRenewalCron } from "./linearRenewal";
 import { captureCloudDay, type CloudDayCost, type CloudWaitUntil } from "./analytics";
 import { captureAdoptedComputerAction } from "./adoptedActionAnalytics";
-import { reconcileDays } from "./cronReconcile";
+import { MAC_RECONCILED_DAY, reconcileDays, unexplainedMacMinutes } from "./cronReconcile";
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
@@ -873,13 +873,22 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   await writeSetting(env, "daily_claim_at", String(now), now);
 
   await settleOpenStretches(env, computers, now);
+  const macCheck = unexplainedMacMinutes(env, last, today, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.mac_reconcile_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+    return { complete: false, unexplained: [] };
+  });
   const unexplained = await reconcileDays(env, provider, last, today, now);
+  const mac = await macCheck;
+  unexplained.push(...mac.unexplained);
+  let told = true;
   if (unexplained.length) {
     const lines = unexplained.map((entry) => `${entry.instanceId} on ${entry.day}: ${entry.minutes} minutes`);
     // A billing mismatch: the provider counted awake time ADE didn't.
     reportCloudFailure("cloud.reconcile_unexplained", { count: unexplained.length });
-    await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud minutes the power log can't explain", text: lines.join("\n") });
+    told = await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud minutes the power log can't explain", text: lines.join("\n") }) !== "failed";
   }
+  // Mac minutes whose email didn't go out are read and told again by the next run.
+  if (mac.complete && (told || !mac.unexplained.length)) await writeSetting(env, MAC_RECONCILED_DAY, today, now);
   const yesterday = utcDay(Date.parse(`${today}T00:00:00Z`) - 86_400_000);
   // Each step stands alone: one failing must not cost the others or the day's mark.
   const step = async (name: string, run: () => Promise<void>) => {

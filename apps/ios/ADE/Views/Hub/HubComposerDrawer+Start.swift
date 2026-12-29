@@ -106,6 +106,8 @@ extension HubInlineComposer {
         return false
       }
     }
+    // A computer's DAEX Free Models need the same answers as DAEX Cloud's.
+    guard await askFreeModelsIfNeeded(submission) else { return false }
     let request: WorkChatStartRequest
     do {
       request = try WorkChatStartRequest.composer(
@@ -408,6 +410,69 @@ extension HubInlineComposer {
     }
   }
 
+  /// OpenCode Zen's free model where this chat would run.
+  var freeModelsZenId: String? {
+    NewChatCloudPick.zenModelId(onCloud: pickedAccountCloud, cloudLaunches: cloudLaunches)
+  }
+
+  /// OpenCode Zen as the person's pick (Work's rule): the free default leaves it alone.
+  func pickOpenCodeZen(_ zen: String) {
+    guard !busy else { return }
+    modelPickedByPerson = true
+    cloudFreeDefaultPick = nil
+    useCloudModel(provider: "opencode", modelId: zen)
+  }
+
+  /// Before a send: the DAEX Free Models question, and whether the send may
+  /// go. False: nothing is sent, and the message comes back to the box.
+  @MainActor
+  func askFreeModelsIfNeeded(_ submission: HubComposerLiveSelection.Submission) async -> Bool {
+    // An open question is kept with its message for the next layout (a pose
+    // change), which asks again; only this layout's answer clears it.
+    let live = liveSelection
+    let question = HubComposerLiveSelection.FreeModelsQuestion(
+      owner: layoutId, text: submission.text, attachments: submission.attachments, issues: submission.issues
+    )
+    let ask = Binding<WorkCloudFreeModelsAsk?>(
+      get: { cloudFreeModelsAsk },
+      set: { opened in
+        cloudFreeModelsAsk = opened
+        if opened != nil { live.freeModelsQuestion = question }
+      }
+    )
+    let goes = await askFreeModels(into: ask)
+    if live.freeModelsQuestion?.owner == question.owner { live.freeModelsQuestion = nil }
+    // The person signed out, or the next layout asks this again: nothing starts here.
+    return goes && liveSelection.submission(submission.id) != nil
+  }
+
+  /// `NewChatCloudPick.askFreeModelsIfNeeded` for this composer's model, with its answer applied.
+  @MainActor
+  func askFreeModels(turningOn: Bool = false, into ask: Binding<WorkCloudFreeModelsAsk?>) async -> Bool {
+    guard sessionMode == .chat, workIsAdeFreeModel(modelId) else { return true }
+    let asked = modelId
+    let name = cloudLaunches.catalog?.providers.first { $0.provider == provider }?.models.first { $0.id == asked }?.displayName
+      ?? prettyWorkChatModelName(asked)
+    busy = true
+    let answer = await NewChatCloudPick.askFreeModelsIfNeeded(
+      modelId: asked, modelName: name, turningOn: turningOn, cloudStore: cloudStore,
+      zenModelId: { freeModelsZenId }, into: ask
+    )
+    // Set before `busy` ends: a start ending runs the free default again.
+    adsOffModelId = answer == .adsOff ? asked : (answer == .stop(nil) ? adsOffModelId : nil)
+    busy = false
+    switch answer {
+    case .send: return true
+    case .sendOn(let zen):
+      pickOpenCodeZen(zen)
+      return true
+    case .adsOff: return false
+    case .stop(let message):
+      if let message { errorMessage = message }
+      return false
+    }
+  }
+
   /// A chat on ADE Cloud through the account server (as the Work screen
   /// starts one): a new cloud lane, or an existing one. The project's Work
   /// tab opens on the launch's page as soon as the launch has its id.
@@ -432,41 +497,9 @@ extension HubInlineComposer {
       errorMessage = "Pick a project first."
       return false
     }
-    // The first message on a DAEX Free Model asks about its ads first; a no sends it on OpenCode Zen's.
-    let modelName = cloudLaunches.catalog?.providers.first { $0.provider == provider }?.models.first { $0.id == modelId }?.displayName ?? modelId
-    // An open question is kept with its message for the next layout (a pose
-    // change), which asks again; only this layout's answer clears it.
-    let live = liveSelection
-    let question = HubComposerLiveSelection.FreeModelsQuestion(
-      owner: layoutId, text: rawText, attachments: attachments, issues: issues
-    )
-    let ask = Binding<WorkCloudFreeModelsAsk?>(
-      get: { cloudFreeModelsAsk },
-      set: { opened in
-        cloudFreeModelsAsk = opened
-        if opened != nil { live.freeModelsQuestion = question }
-      }
-    )
-    busy = true
-    let answer = await NewChatCloudPick.askFreeModelsIfNeeded(
-      modelId: modelId, modelName: modelName, cloudStore: cloudStore, cloudLaunches: cloudLaunches, into: ask
-    )
-    if live.freeModelsQuestion?.owner == question.owner { live.freeModelsQuestion = nil }
-    busy = false
-    // The person signed out, or the next layout asks this again: nothing starts here.
-    guard live.submission(submission.id) != nil else { return false }
-    switch answer {
-    case .send: break
-    case .sendOn(let zen):
-      // As the person's pick (Work's rule): the free default leaves it alone.
-      modelPickedByPerson = true
-      cloudFreeDefaultPick = nil
-      useCloudModel(provider: "opencode", modelId: zen)
-    case .stop(let message):
-      if let message { errorMessage = message }
-      return false
-    }
-    // A no to the ads moved the model: the Mac's refusal reads the one that sends.
+    // The first message on a DAEX Free Model asks about its ads first; a no sends nothing.
+    guard await askFreeModelsIfNeeded(submission) else { return false }
+    // Tracking left off can move the model: the Mac's refusal reads the one that sends.
     let pick = cloudPick
     guard let entry = cloudLaunches.catalog?.providers.first(where: { $0.provider == provider }),
           entry.models.contains(where: { $0.id == modelId }) else {
@@ -506,7 +539,7 @@ extension HubInlineComposer {
     errorMessage = nil
     errorIsGitHubHold = false
     guard let project = await cloudStartProject(prompt: rawText, requestId: submission.hostedRequestId),
-          live.submission(submission.id) != nil else {
+          liveSelection.submission(submission.id) != nil else {
       busy = false
       return false
     }
@@ -549,7 +582,7 @@ extension HubInlineComposer {
       using: syncService,
       onCreated: { launchId in
         // The launch holds the message and its files from here on.
-        live.accept(submission.id)
+        liveSelection.accept(submission.id)
         // The launch's page opens at once, in the project's Work tab: the
         // start can take a minute, and the page shows it, then the chat. A
         // start that fails says so there, with Retry.

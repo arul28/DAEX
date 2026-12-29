@@ -919,6 +919,8 @@ struct WorkChatTranscriptRowInputs: Equatable {
   var allProofRevision = 0
   /// The usage-limit pill is up, which hides the quota card saying the same.
   var hasUsageLimitResume = false
+  /// `WorkChatSessionView.freeModelAdsNeedYes`, which changes a refused turn's buttons.
+  var freeModelAdsNeedYes = false
   /// `WorkChatSessionView.cloudComputerAtRest`, which rests a live CI card.
   var cloudComputerAtRest = false
   /// Per-turn CTO spawn/chip overlay signatures (empty for non-CTO chats).
@@ -1056,6 +1058,10 @@ func workChatTranscriptRowRevision(
       hasher.combine("reasoning-live")
       touched = true
     }
+    if card.freeModelRefusal == .consent, inputs.freeModelAdsNeedYes {
+      hasher.combine("ads-need-yes")
+      touched = true
+    }
   case .pendingQuestion:
     // An in-flight action is an interaction change (see
     // `transcriptInteractionRevision`), not part of this row's revision.
@@ -1161,6 +1167,8 @@ final class WorkChatSessionActions {
   var onDispatchSteerInterrupt: (@MainActor (String) async -> Void)?
   var onMoveSteer: (@MainActor (String, Int) async -> Void)?
   var onSelectModel: @MainActor (String, String?) async -> Bool
+  /// Turn ads on (DAEX Free Models): true once the stopped message may go.
+  var onTurnFreeModelAdsOn: @MainActor () async -> Bool = { false }
   var onSelectRuntimeMode: @MainActor (String) async -> Bool
   var onSelectEffort: @MainActor (String) async -> Void
   var onSelectCodexFastMode: @MainActor (Bool) async -> Bool
@@ -1705,6 +1713,9 @@ struct WorkChatSessionView: View, Equatable {
   /// Model the person agreed to (on any machine). Nil otherwise, and wherever
   /// the host doesn't set it. Read through `sponsoredChatFreeModels`.
   var sponsoredFreeModels: CloudFreeModelsState? = nil
+  /// The DAEX Free Model the last send stopped on because ads are off, while
+  /// the chat still has it and they still are: the card above the prompt box.
+  var adsOffModelId: String? = nil
   /// Pricing v3: this chat holds (or recently held) the live cloud iPhone (`cloudHeldPhoneId`), so
   /// it shows ads on any machine. False wherever the host doesn't set it.
   var sponsoredHoldsPhone = false
@@ -1947,6 +1958,10 @@ struct WorkChatSessionView: View, Equatable {
     get { actions.onSelectModel }
     set { actions.onSelectModel = newValue }
   }
+  var onTurnFreeModelAdsOn: @MainActor () async -> Bool {
+    get { actions.onTurnFreeModelAdsOn }
+    set { actions.onTurnFreeModelAdsOn = newValue }
+  }
   var onSelectRuntimeMode: @MainActor (String) async -> Bool {
     get { actions.onSelectRuntimeMode }
     set { actions.onSelectRuntimeMode = newValue }
@@ -2165,6 +2180,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.modelPickerUsesPersonalScope == rhs.modelPickerUsesPersonalScope,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
+          lhs.adsOffModelId == rhs.adsOffModelId,
           lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
           lhs.sponsoredChatTitle == rhs.sponsoredChatTitle,
           lhs.cloudLaneState == rhs.cloudLaneState,
@@ -2430,7 +2446,28 @@ struct WorkChatSessionView: View, Equatable {
         return
       }
       let delivered = await onSend(text, attachments, .queue)
+      composerDraftRef.actions.noteStopped(delivered ? nil : {
+        retryFailedTurn(turnId: turnId, allowFallback: allowFallback, onFinished: onFinished)
+      })
       onFinished?(delivered)
+    }
+  }
+
+  /// Turn ads on, then `resend` once the message may go.
+  func turnFreeModelAdsOn(then resend: (() -> Void)?) {
+    let turnOn = onTurnFreeModelAdsOn
+    Task { @MainActor in
+      if await turnOn() { resend?() }
+    }
+  }
+
+  /// OpenCode Zen's free model for this chat; the person sends.
+  func useOpenCodeZen() {
+    guard !modelUpdateInFlight else { return }
+    modelUpdateInFlight = true
+    Task { @MainActor in
+      defer { modelUpdateInFlight = false }
+      _ = await onSelectModel(workFreeModelFallbackDefaultId, "opencode")
     }
   }
 
@@ -3309,12 +3346,20 @@ struct WorkChatSessionView: View, Equatable {
     return rows
   }
 
+  /// The chat's own proof that a citation can show. A record without its file is
+  /// looked for on the other computers instead.
+  private var citableArtifactsById: [String: ComputerUseArtifactSummary] {
+    Dictionary(
+      artifacts.lazy.filter { $0.fileIsGone != true }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
+    )
+  }
+
   /// What each proof the rows cite looks like now: its record, its loaded
   /// picture, and the shape of its box. An `ade-proof://` citation renders once
   /// its artifact arrives, and only the rows that cite it change with it.
   private var citedProofRevisions: [String: Int] {
     guard let rowProofIds = frame?.rowProofIds, !rowProofIds.isEmpty else { return [:] }
-    let records = Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let records = citableArtifactsById
     var revisions: [String: Int] = [:]
     for id in rowProofIds.values.joined() where revisions[id] == nil {
       let record = records[id] ?? citedProofArtifacts[id]
@@ -3345,6 +3390,7 @@ struct WorkChatSessionView: View, Equatable {
     for artifact in artifacts {
       hasher.combine(artifact.id)
       hasher.combine(artifact.uri)
+      hasher.combine(artifact.fileIsGone)
     }
     for id in citedProofArtifacts.keys.sorted() {
       hasher.combine(id)
@@ -3450,6 +3496,7 @@ struct WorkChatSessionView: View, Equatable {
       proofRevisions: citedProofRevisions,
       allProofRevision: allProofRevision,
       hasUsageLimitResume: chatSummaryContext.usageLimitResume != nil,
+      freeModelAdsNeedYes: freeModelAdsNeedYes,
       cloudComputerAtRest: cloudComputerAtRest,
       ctoTurnOverlaySignatureByTurnId: ctoTurnOverlaySignatureByTurnId,
       modelPickerCardSignature: modelPickerCardSignature
@@ -3552,6 +3599,12 @@ struct WorkChatSessionView: View, Equatable {
             parentSessionId: chatSummaryContext.orchestrationParentSessionId
           ) else { return nil }
     return sponsoredFreeModels
+  }
+
+  /// The chat still runs a DAEX Free Model the account has not agreed to: a turn
+  /// refused for it offers Turn ads on. Once agreed, that old card only retries.
+  var freeModelAdsNeedYes: Bool {
+    sponsoredFreeModels == nil && workIsAdeFreeModel(chatSummaryContext.currentModelId)
   }
 
   /// A chat that may show sponsored cards: an ADE Cloud chat, a Free Models chat, or one holding Cloud iPhone.
@@ -4355,6 +4408,16 @@ struct WorkChatSessionView: View, Equatable {
           if let freeModels = sponsoredChatFreeModels {
             WorkFreeModelsChatNotice(state: freeModels)
           }
+          if let adsOffModelId {
+            WorkFreeModelsAdsOffCard(
+              modelId: adsOffModelId,
+              disabled: sendingSnapshot,
+              onTurnAdsOn: { turnFreeModelAdsOn(then: composerDraftRef.actions.resendStopped) },
+              onUseZen: openModelPicker == nil ? nil : { useOpenCodeZen() },
+              onOtherModels: openModelPicker
+            )
+            .padding(.bottom, 8)
+          }
           WorkChatComposerCard(
             draftRef: composerDraftRef,
             sync: composerSync,
@@ -4392,7 +4455,8 @@ struct WorkChatSessionView: View, Equatable {
               && !chatSummaryContext.isSideChat
               && !(isPersonalChat && !personalSessionUpdatesAvailable),
             hasSendableThreadComments: hasSendableThreadComments,
-            hostHasProviderProfiles: hostHasProviderProfiles
+            hostHasProviderProfiles: hostHasProviderProfiles,
+            adsOff: adsOffModelId != nil
           )
           .equatable()
           .workComposerHidden(hasPendingInputGate)
@@ -4467,10 +4531,11 @@ struct WorkChatSessionView: View, Equatable {
   /// The chat's proof, for `ade-proof://` citations in its answers.
   private var proofCitationContext: WorkProofCitationContext {
     WorkProofCitationContext(
-      artifactsById: Dictionary(artifacts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
+      artifactsById: citableArtifactsById,
       lookup: { [syncServiceReference, citedProofArtifacts, sessionId = session.id] id in
         citedProofArtifacts[id]
           ?? syncServiceReference.service?.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id)
+          ?? syncServiceReference.service?.proofOwnerElsewhere(sessionId: sessionId, artifactId: id)?.artifact
       },
       content: artifactContent,
       load: onLoadArtifact,
@@ -5156,6 +5221,7 @@ struct WorkChatSessionView: View, Equatable {
           instanceId: sponsoredChatInstanceId,
           slot: sponsoredSlot,
           freeModelsChatId: sponsoredChatFreeModels == nil ? nil : session.id,
+          unansweredFreeModelsChatId: freeModelAdsNeedYes ? session.id : nil,
           chatId: sponsoredChatShowsCards ? session.id : nil,
           holdsPhone: sponsoredChatHoldsPhone,
           sentTurn: sponsoredSentTurn,
@@ -5833,6 +5899,14 @@ final class WorkChatComposerActions {
   /// machine asks where the message goes). False keeps the draft untouched
   /// and shows no failure, because nothing was sent.
   var sendGate: (@MainActor (String) async -> Bool)?
+  /// Sends the last message that did not go again (Turn ads on, `WorkFreeModelsAdsOffCard`).
+  private(set) var resendStopped: (() -> Void)?
+
+  /// `resend` sends the message that did not go; nil once one went. Not kept
+  /// off screen (`isOnScreen`): a send can end after the chat closed.
+  func noteStopped(_ resend: (() -> Void)?) {
+    resendStopped = isOnScreen ? resend : nil
+  }
 
   func appear() { isOnScreen = true }
 
@@ -5847,6 +5921,7 @@ final class WorkChatComposerActions {
     sendStarts = {}
     sent = {}
     sendGate = nil
+    resendStopped = nil
   }
 }
 
@@ -5926,6 +6001,8 @@ private struct WorkChatComposerCard: View, Equatable {
   var hasSendableThreadComments = false
   /// See `WorkChatSessionView.hostHasProviderProfiles`.
   var hostHasProviderProfiles = false
+  /// The ads-off card above says why nothing was sent: no "Couldn't send" row with it.
+  var adsOff = false
 
   static func == (lhs: WorkChatComposerCard, rhs: WorkChatComposerCard) -> Bool {
     lhs.draftRef === rhs.draftRef
@@ -5956,6 +6033,7 @@ private struct WorkChatComposerCard: View, Equatable {
       && lhs.canSelectRuntimeMode == rhs.canSelectRuntimeMode
       && lhs.hasSendableThreadComments == rhs.hasSendableThreadComments
       && lhs.hostHasProviderProfiles == rhs.hostHasProviderProfiles
+      && lhs.adsOff == rhs.adsOff
   }
 
   var body: some View {
@@ -5989,6 +6067,7 @@ private struct WorkChatComposerCard: View, Equatable {
       canSelectRuntimeMode: canSelectRuntimeMode,
       hasSendableThreadComments: hasSendableThreadComments,
       hostHasProviderProfiles: hostHasProviderProfiles,
+      adsOff: adsOff,
       // The saved draft is in the field on its first frame.
       draftState: WorkChatComposerDraftState.opened(persistenceKey: draftPersistenceKey)
     )
@@ -6038,6 +6117,8 @@ private struct WorkChatComposerDraftInput: View {
   var hasSendableThreadComments = false
   /// See `WorkChatSessionView.hostHasProviderProfiles`.
   var hostHasProviderProfiles = false
+  /// The ads-off card above says why nothing was sent: no "Couldn't send" row with it.
+  var adsOff = false
 
   /// For actions only. What the box draws from the service is in `sync`.
   private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
@@ -6391,10 +6472,12 @@ private struct WorkChatComposerDraftInput: View {
         // later attachment can never reuse a sent message's ref.
         WorkComposerAttachmentUploads.shared.release(restoredAttachments.map(\.id))
         WorkImageAnnotationOriginals.shared.forget(restoredAttachments.map(\.id))
+        actions.noteStopped(nil)
         actions.sent()
       } else {
         inputAttachments = restoredAttachments
         draftState.restoreUnsentText(originalText)
+        actions.noteStopped { performSend(mode: mode) }
         sendFailureNotice = workChatAttachmentUploadTimedOutMessage
       }
     }
@@ -6404,7 +6487,7 @@ private struct WorkChatComposerDraftInput: View {
   /// was just restored into.
   @ViewBuilder
   private var sendFailureRow: some View {
-    if let sendFailureNotice {
+    if let sendFailureNotice, !adsOff {
       Button {
         performSend(mode: lastSendMode)
       } label: {
@@ -6629,6 +6712,10 @@ private struct WorkChatComposerDraftInput: View {
       }
       guard !Task.isCancelled else { return }
       persistDraftAttachments(for: draftPersistenceKey)
+    }
+    // Ads turned on, or another model picked: the row would name a failure that is over.
+    .onChange(of: adsOff) { _, off in
+      if !off { sendFailureNotice = nil }
     }
     .task(id: draftPersistenceKey) {
       // A failure notice belongs to the chat it happened in.

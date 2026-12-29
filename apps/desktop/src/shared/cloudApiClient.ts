@@ -664,7 +664,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         ...(options.deleteComputer && options.computerId ? [`${CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY}=${encodeURIComponent(options.computerId)}`] : []),
       ), { beforeSend: options.beforeSend }),
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
-    launchFreeModel: (launchId: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: {} }),
+    launchFreeModel: (launchId: string, modelId?: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: modelId ? { modelId } : {} }),
     /** A chat waiting in its sign-in step switches to ANY chosen provider/model on the same cloud computer. */
     launchSwitchModel: (launchId: string, args: { provider: string; modelId: string }) =>
       request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/model`), { body: args }),

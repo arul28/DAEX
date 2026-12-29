@@ -117,26 +117,14 @@ extension WorkSessionDestinationContent {
     // the message from the comments alone.
     guard !text.isEmpty || includeThreadComments else { return false }
     guard canSendChatMessages else { return false }
-    // Hard block: never send on an ad-supported DAEX Free Model while ATT tracking is off.
-    // Suspend inside `sendMessage` while the recovery sheet is open so switching to
-    // OpenCode Zen or turning on tracking completes the send in-place and clears the composer draft.
-    if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
-       CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-      finishTrackingOffRecovery(shouldSend: false)
-      let shouldSend = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-        trackingOffRecoveryContinuation = continuation
-        trackingOffRecoveryPresented = true
-      }
-      guard shouldSend else { return false }
-      // Refresh steer/send preconditions after suspending across the recovery sheet.
+    // Never send on a DAEX Free Model before its ads are agreed to and this iPhone
+    // allows tracking. Waits here for the answer, so a yes completes the send in
+    // place and clears the draft; a no keeps the message and shows the ads-off card.
+    if let heldModel = freeModelHoldingSend(useSteer: useSteer) {
+      guard await askFreeModels(heldModel) else { return false }
+      // Refresh steer/send preconditions after the wait, and the model it runs on now.
       useSteer = shouldSteerActiveTurn
-      guard !sending || useSteer, canSendChatMessages else { return false }
-      // Re-verify after recovery: if the outgoing send is still on an ad-supported
-      // model without tracking authorized, refuse to send.
-      if sponsoredFreeModelsForOutgoingSend(useSteer: useSteer) != nil,
-         CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
-        return false
-      }
+      guard !sending || useSteer, canSendChatMessages, freeModelHoldingSend(useSteer: useSteer) == nil else { return false }
     }
     if workChatBlocksManualCompactSend(
       text: text,
@@ -1447,7 +1435,8 @@ extension WorkSessionDestinationContent {
         break
       }
       await existing.wait()
-      guard scope.isActive, !Task.isCancelled,
+      // Stopped for a copy on another computer: its own card reads that one.
+      guard scope.isActive, !Task.isCancelled, !existing.isCancelled,
             currentProofOwnerKey == expectedOwnerKey,
             isCurrentArtifact(artifact, registerLookup: true)
       else { return }
@@ -1488,7 +1477,9 @@ extension WorkSessionDestinationContent {
     registerLookup: Bool = false
   ) -> Bool {
     if let owned = artifacts.first(where: { $0.id == artifact.id }) {
-      return owned.uri == artifact.uri && owned.createdAt == artifact.createdAt
+      let same = owned.uri == artifact.uri && owned.createdAt == artifact.createdAt
+      // Without its file here, another computer's copy can be the one on screen.
+      if same || owned.fileIsGone != true { return same }
     }
     if let cited = citedProofArtifacts[artifact.id] {
       return cited.uri == artifact.uri && cited.createdAt == artifact.createdAt
@@ -1503,6 +1494,12 @@ extension WorkSessionDestinationContent {
           WorkChatProofMetadataCache.shared.storeCitedArtifact(ownerCached, for: ownerKey)
         }
       }
+      return true
+    }
+    // Never in the chat's own metadata cache: that one names the chat's copy.
+    if let elsewhere = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id)?.artifact {
+      guard elsewhere.uri == artifact.uri, elsewhere.createdAt == artifact.createdAt else { return false }
+      if registerLookup { citedProofArtifacts[artifact.id] = elsewhere }
       return true
     }
     return false
@@ -1531,6 +1528,9 @@ extension WorkSessionDestinationContent {
 
     let cacheKey = workProofImageCacheKey(artifact, ownerKey: expectedOwnerKey)
     let isVideo = workArtifactIsVideo(artifact)
+    // From before the download: an account that leaves during it gets nothing saved.
+    let imageWipes = ADEImageCache.shared.wipes
+    let videoWipes = WorkProofMediaCache.wipes
 
     // Cache hits bypass the remote download concurrency gate completely.
     if !isVideo, let cachedImage = await workSavedProofImage(cacheKey) {
@@ -1580,7 +1580,9 @@ extension WorkSessionDestinationContent {
     /// of this chat (and Save and Share) does not fetch it again.
     let videoRevision = WorkProofMediaCache.revision(of: artifact, ownerKey: expectedOwnerKey)
     func cachedVideo(_ downloaded: URL) -> URL {
-      WorkProofMediaCache.store(downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension)
+      WorkProofMediaCache.store(
+        downloaded, artifactId: artifact.id, revision: videoRevision, fileExtension: videoExtension, wipesAtStart: videoWipes
+      )
     }
 
     // Already downloaded once: shown at once, even a video over the eager
@@ -1652,9 +1654,9 @@ extension WorkSessionDestinationContent {
           if isVideo {
             try data.write(to: videoURL, options: .atomic)
             publish(.video(cachedVideo(videoURL)))
-          } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
+          } else if let image = await workStoredProofImage(data, cacheKey: cacheKey, wipesAtStart: imageWipes) {
             publish(.image(image))
-          } else {
+          } else if ADEImageCache.shared.wipes == imageWipes {
             publish(.text(blob.content))
           }
         } catch is CancellationError {
@@ -1662,7 +1664,7 @@ extension WorkSessionDestinationContent {
         } catch where workArtifactIsImage(artifact) && workArtifactHostRefusedWholeFileRead(error) {
           guard scope.isActive, !Task.isCancelled else { return }
           do {
-            publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, scope: scope)))
+            publish(.image(try await loadLargeProofImage(artifact, cacheKey: cacheKey, wipesAtStart: imageWipes, scope: scope)))
           } catch is CancellationError {
             return
           } catch {
@@ -1689,6 +1691,7 @@ extension WorkSessionDestinationContent {
   private func loadLargeProofImage(
     _ artifact: ComputerUseArtifactSummary,
     cacheKey: String,
+    wipesAtStart: Int,
     scope: WorkArtifactLoadScope
   ) async throws -> UIImage {
     let file = FileManager.default.temporaryDirectory
@@ -1701,7 +1704,7 @@ extension WorkSessionDestinationContent {
       shouldContinue: { scope.isActive && !Task.isCancelled }
     )
     let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
-    guard let image = await workStoredProofImage(data, cacheKey: cacheKey) else {
+    guard let image = await workStoredProofImage(data, cacheKey: cacheKey, wipesAtStart: wipesAtStart) else {
       throw NSError(domain: "ADE", code: 8, userInfo: [NSLocalizedDescriptionKey: "The machine returned an unreadable image preview."])
     }
     return image
@@ -1719,7 +1722,8 @@ extension WorkSessionDestinationContent {
       return "This recording is too large for the machine's \(Brand.name) version. Update \(Brand.name) there to play it."
     }
     let nsError = error as NSError
-    if nsError.domain == "ADE", nsError.code == SyncService.fileRequestOfflineErrorCode {
+    // 14: the route to another computer of the fleet, which is not connected.
+    if nsError.domain == "ADE", [14, SyncService.fileRequestOfflineErrorCode].contains(nsError.code) {
       return "The machine that holds this proof is offline."
     }
     return "Preview unavailable."

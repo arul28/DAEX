@@ -342,16 +342,18 @@ describe("account vault store", () => {
     expect(fs.statSync(store.cachePathForTests()).mode & 0o777).toBe(0o600);
   });
 
-  it("discards offline and parked Claude and Codex login uploads on restart but sends their deletes", async () => {
+  it("discards offline and parked retired login uploads on restart but sends their deletes", async () => {
     const claudeKey = "claude-pass/0123456789ab";
     const codexKey = "codex/0123456789ab.base";
+    const agyKey = "antigravity/0123456789ab.personal";
     const codexExtraKey = "codex/0123456789ab/x.work";
     const kind = "provider_login";
     const at = "2026-09-16T00:00:00.000Z";
     const row = { value: "retired", updatedAt: at, writerDeviceId: null, refreshOwner: null };
     fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({
-      version: 1, seqCounter: 4, accountUserId: USER, cursor: null,
+      version: 1, seqCounter: 5, accountUserId: USER, cursor: null,
       items: {
+        ["all\u0000provider_login\u0000" + agyKey]: row,
         ["all\u0000provider_login\u0000" + claudeKey]: row,
         "all\u0000integration\u0000cloud-claude-token": row,
         ["all\u0000provider_login\u0000" + codexKey]: row,
@@ -362,9 +364,13 @@ describe("account vault store", () => {
         { scope: "all", kind: "integration", key: "cloud-claude-token", value: row.value, deleted: false, refreshOwner: null, seq: 2 },
         { scope: "all", kind, key: codexKey, value: row.value, deleted: false, refreshOwner: null, seq: 3, parked: { reason: "refused", at } },
         { scope: "all", kind, key: codexExtraKey, value: row.value, deleted: false, refreshOwner: null, seq: 4 },
+        { scope: "all", kind, key: agyKey, value: row.value, deleted: false, refreshOwner: null, seq: 5 },
       ],
     }));
     const store = makeStore();
+    expect(store.get("all", kind, agyKey)).toBeNull();
+    expect(store.set("all", kind, agyKey, "new")).toBe(false);
+    expect(store.remove("all", kind, agyKey)).toBe(true);
     expect(store.get("all", kind, claudeKey)).toBe(row.value);
     expect(store.get("all", kind, codexKey)).toBeNull();
     expect(store.get("all", kind, codexExtraKey)).toBeNull();
@@ -383,7 +389,29 @@ describe("account vault store", () => {
       [expect.objectContaining({ scope: "all", kind: "integration", key: "cloud-key-codex" })],
       expect.anything(),
     );
-    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(2);
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps redacted retired rows deletable without turning them off on this computer", async () => {
+    const store = makeStore();
+    const keys = ["antigravity/0123456789ab.personal", "codex/0123456789ab.base"];
+    relay.getAccountVault.mockResolvedValueOnce({
+      items: keys.map((key) => ({
+        scope: "all", kind: "provider_login", key, value: null, updatedAt: "2026-09-18T00:00:00.000Z",
+        writerDeviceId: null, refreshOwner: null,
+      })),
+      cursor: null, truncated: false,
+    });
+    expect(await store.sync()).toBe("ready");
+    for (const key of keys) {
+      const row = store.list("all").find((entry) => entry.key === key);
+      expect(row).toMatchObject({ readable: false });
+      expect(row).not.toHaveProperty("withheld");
+      expect(store.get("all", "provider_login", key)).toBeNull();
+      expect(store.remove("all", "provider_login", key)).toBe(true);
+    }
+    expect(await store.sync()).toBe("ready");
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(keys.length);
   });
 
   it("ignores corrupt persisted rows and pending entries with one warning", () => {

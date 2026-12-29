@@ -581,6 +581,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     return out;
   }, [listsHarnessPresets, providersPresent, showsApiKeys, showsFreeEntry]);
 
+  // A recent model may be hidden now (DAEX Free Models with ads off): Recents would open empty.
+  const hasListedRecent = useMemo(() => expandedModels.some((m) => recentSet.has(m.id)), [expandedModels, recentSet]);
   const resolveOpenTargetRail = useCallback((target: ModelPickerOpenTarget): { rail: RailSelection; awaitingAuth: boolean } => {
     if (target.kind === "provider") {
       if (providersPresent.includes(target.rail)) {
@@ -593,7 +595,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     }
     // Smart target: favorites -> recents -> first signed-in provider -> free / first provider.
     if (favorites.length > 0) return { rail: "favorites", awaitingAuth: false };
-    if (recents.length > 0) return { rail: "recents", awaitingAuth: false };
+    if (hasListedRecent) return { rail: "recents", awaitingAuth: false };
     const authKeys = Object.keys(effectiveAuth);
     const firstAuthed = providersPresent.find((family) => providerIsReady(effectiveAuth[family]));
     if (firstAuthed) return { rail: `provider:${firstAuthed}`, awaitingAuth: false };
@@ -601,7 +603,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       rail: showsFreeEntry ? "free" : providersPresent[0] ? `provider:${providersPresent[0]}` : "favorites",
       awaitingAuth: authKeys.length === 0,
     };
-  }, [effectiveAuth, favorites.length, providersPresent, recents.length, showsFreeEntry]);
+  }, [effectiveAuth, favorites.length, hasListedRecent, providersPresent, showsFreeEntry]);
 
   const initialSelectionRef = useRef<RailSelection | null>(null);
   const smartTargetAwaitingAuthRef = useRef(false);
@@ -618,7 +620,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         initialSelectionRef.current = "apiKeys";
       } else if (freeModels?.nothingSignedIn && showsFreeEntry) {
         initialSelectionRef.current = "free";
-      } else if (recents.length > 0) {
+      } else if (hasListedRecent) {
         initialSelectionRef.current = "recents";
       } else if (activeModel && isFreeModel(activeModel)) {
         initialSelectionRef.current = "free";

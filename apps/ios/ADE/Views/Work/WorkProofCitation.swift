@@ -91,6 +91,7 @@ enum WorkProofShapes {
     loaded = []
     UserDefaults.standard.removeObject(forKey: defaultsKey)
     WorkChatProofMetadataCache.shared.removeAll()
+    WorkProofOwners.shared.removeAll()
     WorkProofCitationView.clearSavedImageCache()
   }
 
@@ -187,13 +188,14 @@ struct WorkProofCitationView: View {
       let failed = Self.isError(content)
       // A cloud chat's saved picture is the picture: shown first, awake or
       // not, so it never wakes the computer. A video plays only from it.
-      let savedFirst = saved.map { $0.source == .image || !citations.linkLive } ?? false
+      // A helper's video plays from the helper, whatever the chat's own computer does.
+      let savedFirst = saved.map { $0.source == .image || (!citations.linkLive && !savedByHelper) } ?? false
       VStack(alignment: .leading, spacing: 6) {
         Group {
           // The computer can't send it (asleep, deleted), or the account copy answers first.
           // It stays up while a retry of the live proof loads.
           if savedFirst || failed || content == nil, let saved {
-            savedMedia(saved, artifact: artifact, label: captionText(artifact), onOpen: { viewerOpen = true }) { await citations.load(artifact, .retry) }
+            savedMedia(saved, artifact: artifact, label: captionText(artifact), liveFailed: failed, onOpen: { viewerOpen = true }) { await citations.load(artifact, .retry) }
           } else {
             media(artifact: artifact, content: content, load: citations.load)
           }
@@ -334,8 +336,9 @@ struct WorkProofCitationView: View {
       .task(id: "\(artifactId)|\(ownerNamespace)|\(citations?.linkLive ?? false)|\(citations?.retryGeneration ?? 0)") {
         resolvedMissingAttempt = false
         await askSaved(fresh: citations?.linkLive == false)
-        // A saved picture needs nothing more; a video plays only from an awake computer.
-        if saved == nil || (saved?.source == .video && citations?.linkLive == true) {
+        // A saved picture needs nothing more; a video plays only from an awake
+        // computer: the chat's own, or a helper's that is connected.
+        if saved == nil || (saved?.source == .video && (savedByHelper || citations?.linkLive == true)) {
           await citations?.resolveMissing?(artifactId)
         }
         // Found by the host, this view is gone and its task cancelled.
@@ -457,7 +460,10 @@ struct WorkProofCitationView: View {
     return cache
   }()
 
+  private static var savedImageWipes = 0
+
   static func clearSavedImageCache() {
+    savedImageWipes += 1
     savedImageCache.removeAllObjects()
   }
 
@@ -470,7 +476,9 @@ struct WorkProofCitationView: View {
     let ownerPrefix = workProofMediaOwnerNamespace(ownerKey).map { "\($0):" } ?? ""
     let key = "\(ownerPrefix)\(artifactId):\(proof.data.count)" as NSString
     if let cached = savedImageCache.object(forKey: key) { return cached }
-    guard let image = await workDecodedProofImageOffMain(proof.data) else { return nil }
+    let wipesAtStart = savedImageWipes
+    // The account can leave during the decode: its picture is not kept or shown.
+    guard let image = await workDecodedProofImageOffMain(proof.data), savedImageWipes == wipesAtStart else { return nil }
     let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale) * 4)
     savedImageCache.setObject(image, forKey: key, cost: cost)
     return image
@@ -483,6 +491,7 @@ struct WorkProofCitationView: View {
     _ proof: CloudSavedChatProof,
     artifact: ComputerUseArtifactSummary?,
     label: String,
+    liveFailed: Bool = false,
     onOpen: (() -> Void)? = nil,
     retry: @escaping @MainActor () async -> Void
   ) -> some View {
@@ -519,9 +528,15 @@ struct WorkProofCitationView: View {
       }
       if savedByHelper {
         if proof.source == .video {
-          Text("A still from the video. The video is on the computer of the chat that made it.")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("A still from the video. The video is on the computer of the chat that made it.")
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textMuted)
+            if liveFailed {
+              Spacer(minLength: 8)
+              retryButton(retry)
+            }
+          }
         }
       } else if !(citations?.linkLive ?? false) {
         // An awake computer's picture shown from the account needs no note: it is
@@ -531,20 +546,24 @@ struct WorkProofCitationView: View {
             .font(.caption2)
             .foregroundStyle(ADEColor.textMuted)
           Spacer(minLength: 8)
-          // Asks for the live proof again; the saved copy stays until it comes.
-          Button(retrying ? "Retrying…" : "Retry") {
-            retrying = true
-            Task {
-              await retry()
-              retrying = false
-            }
-          }
-          .font(.caption2.weight(.semibold))
-          .buttonStyle(.borderless)
-          .disabled(retrying || waking)
+          retryButton(retry)
         }
       }
     }
+  }
+
+  /// Asks for the live proof again; the saved copy stays until it comes.
+  private func retryButton(_ retry: @escaping @MainActor () async -> Void) -> some View {
+    Button(retrying ? "Retrying…" : "Retry") {
+      retrying = true
+      Task {
+        await retry()
+        retrying = false
+      }
+    }
+    .font(.caption2.weight(.semibold))
+    .buttonStyle(.borderless)
+    .disabled(retrying || waking)
   }
 
   private var citationFailureMessage: String? {
@@ -596,7 +615,12 @@ struct WorkProofCitationView: View {
         .background(Color.black.opacity(0.85))
       }
     case .text:
-      textProofLine("This proof is text. Open the proof sheet to read it.")
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        textProofLine("This proof is text.")
+        Button("Read") { viewerOpen = true }
+          .font(.footnote.weight(.semibold))
+          .buttonStyle(.borderless)
+      }
     case .error(let message):
       if drawsPicture(artifact) {
         box(artifact) {

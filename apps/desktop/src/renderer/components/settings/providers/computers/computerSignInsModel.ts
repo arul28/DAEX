@@ -170,7 +170,7 @@ export function computerWords(computer: SignInComputer): string {
 
 /** These sign in once on each computer: their login can't be copied. */
 export function signsInOnEach(provider: ProviderLoginProvider): boolean {
-  return provider === "claude" || provider === "codex" || provider === "copilot" || provider === "muse";
+  return provider === "claude" || provider === "codex" || provider === "antigravity" || provider === "copilot" || provider === "muse";
 }
 
 /** More names than this read as a count. */
@@ -208,7 +208,7 @@ function signInId(signIn: ProviderLoginSignIn): string {
 }
 
 export function signInsOf(status: ProviderLoginStatus | null, provider: ProviderLoginProvider): ProviderLoginSignIn[] {
-  if (!status || provider === "codex") return [];
+  if (!status || provider === "codex" || provider === "antigravity") return [];
   return status.signIns.filter((signIn) =>
     signIn.provider === provider
     && !isClaudePassKey(signIn.key)
@@ -318,7 +318,7 @@ function unaskedRow(
 function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, account: ProviderLoginStatus | null, names: Names): ComputerRow {
   const row = (held: HeldAccount[], why: ComputerGap | null): ComputerRow => ({ computer, held, gap: why, lastKnown: false });
   if (!account) return row([], gap("checking", "Checking"));
-  if (provider === "claude") return row([], gap("none", "Sign in on each Cloud computer"));
+  if (provider === "claude" || provider === "antigravity") return row([], gap("none", "Sign in on each Cloud computer"));
   if (provider === "codex") {
     const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
       key === "key" && (place === provider || place.startsWith(`${provider}:`)));

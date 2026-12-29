@@ -138,7 +138,7 @@ describe("unshown saved-ad 55-minute expiry (Gravity 1-hour impression limit)", 
       emailHash: "e".repeat(64),
       text: "continue fixing the checkout bug",
       live: false,
-      settings,
+      settings, stillYes: async () => true,
     }, clock);
     expect(covered).toBe(true);
     expect(gravityCalls).toBe(beforeCover + 1);

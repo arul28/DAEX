@@ -525,7 +525,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             names.join()
             code = proc.wait()
             served["code"] = max(served["code"], code if code >= 0 else 128 - code)
-        # Claude and Codex sign in separately on each computer. Limit these globs
+        # Claude, Codex and Antigravity sign in per computer. Limit these globs
         # to their config roots so projects/-repo-credentials and .codex/sessions/
         # (and archived_sessions/) keep their history. The root .claude.json can
         # advertise an oauthAccount without credentials. Managed provider homes
@@ -533,6 +533,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         send_tar(EXCLUDE, ["."], [
             "--anchored", "--no-wildcards-match-slash",
             "--exclude=./.claude.json", "--exclude=./.claude/.credentials.json", "--exclude=./.claude/*credentials*", "--exclude=./.claude/*oauth*",
+            "--exclude=./.gemini/antigravity-cli/antigravity-oauth-token*",
             "--exclude=./.codex/auth.json", "--exclude=./.codex/*auth*", "--exclude=./.codex/*credentials*",
             "--no-anchored", "--wildcards-match-slash",
         ])

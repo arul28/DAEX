@@ -763,7 +763,10 @@ it.
   Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
-    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
+    isn't private): **Agree** or **Disable ads**. The answer is per account
+    (`PUT /cloud/free-models/consent`). In the US outside California nobody is
+    asked. After a no, a send stops with **Turn ads on** or another model
+    ([DAEX Cloud](../ade-cloud/README.md#daex-free-models-starting-on)).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.
@@ -799,10 +802,10 @@ it.
   - **Turning them off.** Settings > DAEX Cloud has a **DAEX Free Models**
     switch beside the add-ons (`CloudPlans.tsx`; iOS `CloudFreeModelsCard` on
     the cloud dashboard). Off saves the consent's no on the account, which
-    stops them on every device and deletes the viewer records; on (desktop and
-    web) opens the consent sheet. The phone turns them on from the picker only.
-    With the answer `declined`, the desktop and web picker lists no DAEX
-    Free Models rows; a chat already on one gets the server's sentence.
+    stops them on every device and deletes the viewer records; on opens the
+    consent sheet. With the answer `declined`, no picker lists the DAEX Free
+    Models rows; a send in a chat already on one stops with **Turn ads on** or
+    another model.
   - **Account level.** Consent, the viewer report and ad requests take no
     pin; only the chat's launch and turns go to its machine.
 - **DAEX Cloud drafts.** A new chat on DAEX Cloud lists
@@ -817,7 +820,7 @@ it.
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
-  for the person, asks for it with the consent sheet at Send, and a no sends the same message on Zen
+  for the person, asks for it with the consent sheet at Send, and a no keeps the message in the box with **Turn ads on** or another model
   ([DAEX Cloud › A new chat with nothing signed in](../ade-cloud/README.md#a-new-chat-with-nothing-signed-in)).
 - **A held free plan on DAEX Cloud.** When `freePlan.github` holds a free
   account (why its hours are 0), the label above the box and a resting lane

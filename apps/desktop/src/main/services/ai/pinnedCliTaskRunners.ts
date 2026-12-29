@@ -329,6 +329,7 @@ export async function runPiTask(args: ProviderTaskRunnerArgs): Promise<ProviderT
 export async function runAntigravityTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskRunnerResult> {
   const baseEnv = userProcessEnv();
   const credentials = await inspectAntigravityCredentials(baseEnv);
+  if (credentials.authUnknown) throw new Error("Antigravity’s keyring is locked or unreadable. Unlock it and try again.");
   if (!credentials.authenticated) {
     throw new Error("Antigravity is not signed in on this machine. Sign in from Settings > Providers > Antigravity.");
   }

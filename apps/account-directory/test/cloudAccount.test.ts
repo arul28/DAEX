@@ -5096,10 +5096,8 @@ describe("ADE Cloud server launcher", () => {
         harness.exec("delete from cloud_free_model_consent where user_id = ?", OWNER);
         if (consent) harness.insert("cloud_free_model_consent", { user_id: OWNER, consent, email_hash: "f".repeat(64), decided_at: NOW, country: "US", terms_version: CLOUD_FREE_MODELS_TERMS_VERSION });
       };
-      const moveRefusal = async (query: string) => {
-        const response = await harness.send(OWNER, "POST", `/cloud/launches/${LAUNCH}/free-model${query}`, {});
-        return [response.status, ((await response.json()) as { error?: { code?: string } }).error?.code];
-      };
+      const moveRefusal = (query: string, body: Row = {}) => harness.send(OWNER, "POST", `/cloud/launches/${LAUNCH}/free-model${query}`, body)
+        .then(async (response) => [response.status, ((await response.json()) as { error?: { code?: string } }).error?.code]);
       const offers: Array<[string, () => void, string | null, string]> = [
         ["yes", () => answered("granted"), DAEX, DAEX],
         ["no answer", () => answered(null), DAEX, DAEX],
@@ -5117,9 +5115,10 @@ describe("ADE Cloud server launcher", () => {
       expect(await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`)).toEqual([409, "free_models_consent"]);
       answered("declined");
       expect(await moveRefusal("")).toEqual([409, "free_models_consent"]);
+      expect(await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`, { modelId: DAEX })).toEqual([409, "free_models_consent"]); // the button named the DAEX model before the no
       harness.exec("delete from cloud_sponsored_testers where user_id = ?", OWNER);
       answered("granted");
-      expect(await moveRefusal("")).toEqual([409, "free_models_unavailable"]);
+      expect([await moveRefusal(""), await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`, { modelId: DAEX })]).toEqual([[409, "free_models_unavailable"], [409, "free_models_unavailable"]]);
       harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
       // A refused move changed nothing: the chat is still offered the way out.
       expect(await offered("")).toBe(DAEX);
@@ -5629,32 +5628,33 @@ describe("ADE Cloud account data and event wakes", () => {
   const vaultRows = [
     { scope: "all", kind: "provider_api_key", key: "anthropic", value: "sk-ant-secret-value", updatedAt: "2026-11-01T00:00:00.000Z" },
     { scope: "all", kind: "secret", key: "mcp/github/env/GITHUB_TOKEN", value: "ghp_secret_value", updatedAt: "2026-11-01T00:00:00.000Z" },
-    { scope: "all", kind: "provider_login", key: "antigravity/0123456789ab.default", value: "login-secret-blob", updatedAt: "2026-11-01T00:00:00.000Z" },
+    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab"]
+      .map((key) => ({ scope: "all", kind: "provider_login", key, value: "login-secret", updatedAt: "2026-11-01T00:00:00.000Z" })),
   ];
 
-  function withRelay(data: Harness, narrowRoutes: boolean): void {
-    Object.assign(data.env, {
-      PUSH_RELAY_URL: RELAY,
-      ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL) => {
-          const url = new URL(String(input));
-          const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-          if (url.pathname === "/attention/account/vault/keys") {
-            if (!narrowRoutes) return reply({ ok: false, error: "not found" }, 404);
-            return reply({ ok: true, items: vaultRows.map(({ value: _value, ...row }) => row) });
-          }
-          if (url.pathname === "/attention/account/vault") return reply({ ok: true, items: vaultRows, truncated: false, cursor: null });
-          return reply({ ok: false, error: "not found" }, 404);
-        },
-      },
-    });
+  function withRelay(narrowRoutes: boolean, setting?: Response | Row | null) {
+    const deleted: string[] = [];
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(String(input));
+      if (init?.method === "DELETE") {
+        deleted.push(decodeURIComponent(pathname));
+        return Response.json({ ok: true });
+      }
+      if (pathname === "/attention/account/vault/keys" && narrowRoutes) return Response.json({ ok: true, items: vaultRows.map(({ value: _value, ...row }) => row) });
+      if (pathname === "/attention/account/vault") return Response.json({ ok: true, items: vaultRows, truncated: false });
+      if (pathname === "/attention/account/settings") return setting instanceof Response ? setting
+        : Response.json({ settings: setting ? [{ key: "providerLogins.cloud", value: setting }] : [], truncated: false });
+      return Response.json({ ok: false, error: "not found" }, { status: 404 });
+    };
+    Object.assign(harness.env, { PUSH_RELAY_URL: RELAY, ACTIVITY_RELAY: { fetch } });
+    return deleted;
   }
 
   it.each([["a relay with the keys read", true], ["an older relay (full read)", false]])(
     "lists saved secrets by name only, never a value, from %s",
     async (_label, narrowRoutes) => {
       seedAccount(harness, OWNER);
-      withRelay(harness, narrowRoutes);
+      withRelay(narrowRoutes);
       const response = await harness.send(OWNER, "GET", "/cloud/account-secrets");
       expect(response.status).toBe(200);
       const text = await response.text();
@@ -5668,40 +5668,38 @@ describe("ADE Cloud account data and event wakes", () => {
     },
   );
 
-  // Which carried sign-ins DAEX Cloud may use: the vault's key names and the account's `providerLogins.cloud`
-  // setting; a setting that can't be read names none (never "all on").
+  // An unreadable providerLogins.cloud setting names no sign-ins.
   it.each<[string, Response | Row | null, Row | undefined]>([
-    ["never set: every carried sign-in on", null, { enabled: true, providers: { grok: true, antigravity: true } }],
-    ["one provider's key switched off", { off: ["grok/0123456789ab.default"] }, { enabled: true, providers: { antigravity: true } }],
-    ["all switched off", { enabled: false }, { enabled: false, providers: { grok: true, antigravity: true } }],
+    ["never set: every carried sign-in on", null, { enabled: true, providers: { grok: true } }],
+    ["one provider's key switched off", { off: ["grok/0123456789ab.default"] }, { enabled: true, providers: {} }],
+    ["all switched off", { enabled: false }, { enabled: false, providers: { grok: true } }],
     ["unreadable", new Response("{}", { status: 500 }), undefined],
     ["on a later page", new Response(JSON.stringify({ settings: [], truncated: true }), { status: 200 }), undefined],
   ])("a carried sign-in's switch for DAEX Cloud, setting %s", async (_label, setting, carriedOn) => {
     seedAccount(harness, OWNER);
-    const keys = ["grok/0123456789ab.default", "antigravity/0123456789ab.default", "codex/0123456789ab.default", "claude/0123456789ab.default", "claude-pass/0123456789ab"].map((key) => ({ scope: "all", kind: "provider_login", key, updatedAt: "2026-11-01T00:00:00.000Z" }));
-    Object.assign(harness.env, {
-      PUSH_RELAY_URL: RELAY,
-      ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL) => {
-          const url = new URL(String(input));
-          if (url.pathname === "/attention/account/vault/keys") return new Response(JSON.stringify({ ok: true, items: keys }), { status: 200 });
-          if (url.pathname !== "/attention/account/settings") return new Response("{}", { status: 404 });
-          if (setting instanceof Response) return setting;
-          return new Response(JSON.stringify({ settings: setting ? [{ key: "providerLogins.cloud", value: setting }] : [], truncated: false }), { status: 200 });
-        },
-      },
-    });
+    withRelay(true, setting);
     const response = await harness.send(OWNER, "GET", "/cloud/sign-ins");
     expect(response.status).toBe(200);
     const body = (await response.json()) as { carried?: Row; carriedOn?: Row };
-    // The setting never makes a stale Claude or Codex login a carried sign-in.
-    expect(body.carried).toEqual({ grok: true, antigravity: true });
+    // The setting never makes a retired login a carried sign-in.
+    expect(body.carried).toEqual({ grok: true, antigravity: false });
     expect(body.carriedOn).toEqual(carriedOn);
   });
 
-  it("rejects retired Claude sign-ins before contacting the vault", async () => {
+  it.each([true, false])("purges only Antigravity copies with key listing available = %s", async (narrow) => {
+    seedAccount(harness, OWNER);
+    const deleted = withRelay(narrow);
+    expect((await harness.send(OWNER, "DELETE", "/cloud/sign-ins/antigravity")).status).toBe(200);
+    expect(deleted).toEqual([
+      "/attention/account/vault/all/provider_login/antigravity/0123456789ab.default",
+      "/attention/account/vault/all/provider_login/antigravity/b.business",
+    ]);
+  });
+
+  it("rejects retired login uploads before contacting the vault", async () => {
     seedAccount(harness, OWNER);
     expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/claude", {})).status).toBe(410);
+    expect((await harness.send(OWNER, "PUT", "/cloud/sign-ins/antigravity", {})).status).toBe(410);
   });
 
   it("PUT /cloud/limits stores, normalizes, preserves and removes alwaysAllow rules, and rejects malformed ones", async () => {
@@ -11914,7 +11912,7 @@ describe("ADE Free Models", () => {
     ["the inference key is missing", () => { delete (harness.env as unknown as Row).GRAVITY_INFERENCE_KEY; }, {}, {}, 403, "free_models_off"],
     ["ads are test ads and the account is no tester", () => { setting("gravity_live", "off"); }, {}, {}, 403, "free_models_off"],
     ["the account never agreed", () => { harness.exec("delete from cloud_free_model_consent"); }, {}, {}, 403, "free_models_consent"],
-    ["the account agreed to older terms", () => { harness.exec("update cloud_free_model_consent set terms_version = 0"); }, {}, {}, 403, "free_models_consent"],
+    ["a yes nobody was asked for, from an unknown state", () => { harness.exec("update cloud_free_model_consent set terms_version = 0"); }, {}, {}, 403, "free_models_consent"],
     // The Free plan's GitHub rule (`freeModelsHoldOf`): the stored hold, checked before the yes.
     ["a Free account's GitHub account is too new", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new'"); }, {}, {}, 403, "free_models_locked"],
     ["a Free account's GitHub check is still running", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_checking'"); }, {}, {}, 403, "free_models_locked"],
@@ -12416,6 +12414,7 @@ describe("ADE Free Models", () => {
     it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
       ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
       ["uncovered after the server's card request: the fallback answers", [UNCOVERED, UNCOVERED], () => undefined, { gravity: 2, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered, and the person turned ads off meanwhile: nothing more goes out", [() => { harness.exec("update cloud_free_model_consent set consent = 'declined', email_hash = null"); return UNCOVERED(); }, streamed], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 403 }],
       ["uncovered and Gravity's ads are down: the fallback answers", [UNCOVERED], () => { adsDown = true; }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
       ["uncovered, its minute of card requests used: the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_cover", window_start: Math.floor(NOW / 60_000) * 60_000, count: 6 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["uncovered with the fallback off: refused, never a loop", [UNCOVERED, UNCOVERED], () => { setting("free_models_fallback", "off"); }, { gravity: 2, cards: 1, fallback: 0, status: 424 }],
@@ -16806,9 +16805,9 @@ describe("a DAEX Cloud Mac's reads", () => {
     expect(harness.rows("select 1 from cloud_wakes where instance_id = ?", MAC)).toEqual([]);
   });
 
-  // Every app on every device polls the same Mac: a client's read must never cost a provider call per poll,
-  // and it must never be what starts the charge (only the tick and the webhook move a Mac to running).
-  it("a client's read asks NoMac at most once a Mac in 10 s and writes nothing; the tick moves it to running and starts its charge", async () => {
+  // Every app on every device polls the same Mac: a client's read must never cost a provider call per poll.
+  // One that finds a Mac ready moves it as `mac.ready` would, and starts its charge there, once.
+  it("a client's read asks NoMac at most once a Mac in 10 s, and moves a ready Mac to running with one charge start", async () => {
     const background: Promise<unknown>[] = [];
     const read = async () => {
       const answer = await handleCloudRequest(new Request(`https://directory.test/cloud/instances/${MAC}`, { headers: { authorization: `Bearer ${tokens[OWNER]}` } }), harness.env, (work) => { background.push(work); });
@@ -16817,22 +16816,22 @@ describe("a DAEX Cloud Mac's reads", () => {
       return ((await answer.json()) as { status: string }).status;
     };
 
-    expect(await read()).toBe("starting");
+    expect(await read()).toBe("running");
     clock += 5_000;
-    expect(await read()).toBe("starting");
+    expect(await read()).toBe("running");
     expect(sessionReads).toEqual([NOW]);
-    expect(computer(harness, MAC)).toMatchObject({ status: "starting", awake_since: null, mac_state: "starting" });
-    // Past the hold: one more read, still no write.
+    expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: NOW, mac_state: "running" });
+    // Past the hold: one more read, nothing moves again.
     clock += 6_000;
-    expect(await read()).toBe("starting");
+    expect(await read()).toBe("running");
     expect(sessionReads).toEqual([NOW, NOW + 11_000]);
-    expect(computer(harness, MAC)).toMatchObject({ status: "starting", awake_since: null });
 
-    // The tick: running from its own time, the charge from there.
+    // The tick starts nothing again: a minute after the read that saw it ready, one minute is charged.
     clock = NOW + MINUTE;
     harness.exec("update machines set last_seen_at = ? where machine_key = 'mk-mac'", clock);
     await harness.tick();
-    expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: NOW + MINUTE, mac_state: "running" });
+    expect(usedMilli(harness)).toBe(500);
+    expect(harness.rows("select action from cloud_power_log where instance_id = ? and action = 'start'", MAC)).toHaveLength(1);
   });
 
   // Cross-machine contract: every app shows the drive the server returns, so a number from an earlier

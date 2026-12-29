@@ -29,6 +29,10 @@ enum WorkProofMediaCache {
   /// would each delete down to the budget and together delete too much.
   private static let trimState = OSAllocatedUnfairLock(initialState: (running: false, again: false))
 
+  /// Moves on each `removeAll`: a download that began before it must not store after it.
+  private static let wipeCount = OSAllocatedUnfairLock(initialState: 0)
+  static var wipes: Int { wipeCount.withLock { $0 } }
+
   private static var directory: URL? {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
       .appendingPathComponent(folderName, isDirectory: true)
@@ -70,7 +74,14 @@ enum WorkProofMediaCache {
   /// Moves a finished download into the cache and returns where it now is,
   /// pinned. When the move fails the download stays where it was and is
   /// returned, so the video still plays (and its temp file is cleaned up later).
-  static func store(_ downloaded: URL, artifactId: String, revision: String, fileExtension: String) -> URL {
+  /// The same when the account left since `wipesAtStart`.
+  static func store(
+    _ downloaded: URL,
+    artifactId: String,
+    revision: String,
+    fileExtension: String,
+    wipesAtStart: Int
+  ) -> URL {
     guard let destination = fileURL(artifactId: artifactId, revision: revision, fileExtension: fileExtension) else {
       return downloaded
     }
@@ -79,11 +90,14 @@ enum WorkProofMediaCache {
     do {
       try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
       // Moved in and pinned in one step, so a cleanup in between cannot take it.
-      try pinnedPaths.withLock { pins in
+      let stored = try pinnedPaths.withLock { pins -> Bool in
+        guard wipes == wipesAtStart else { return false }
         try? fileManager.removeItem(at: destination)
         try fileManager.moveItem(at: downloaded, to: destination)
         pins[path, default: 0] += 1
+        return true
       }
+      guard stored else { return downloaded }
     } catch {
       proofMediaCacheLog.error("proof_media_cache store failed: \(error.localizedDescription, privacy: .public)")
       return downloaded
@@ -106,12 +120,15 @@ enum WorkProofMediaCache {
     }
     if let cached = cachedRemoteVideo(url, artifactId: artifactId, ownerKey: ownerKey) { return cached }
     let (fileExtension, revision) = remoteKey(url, ownerKey: ownerKey)
+    let wipesAtStart = wipes
     let (downloaded, response) = try await URLSession.shared.download(from: url)
     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
       try? FileManager.default.removeItem(at: downloaded)
       throw URLError(.badServerResponse)
     }
-    return store(downloaded, artifactId: artifactId, revision: revision, fileExtension: fileExtension)
+    return store(
+      downloaded, artifactId: artifactId, revision: revision, fileExtension: fileExtension, wipesAtStart: wipesAtStart
+    )
   }
 
   /// A video the phone streams from a link, if it was saved (downloaded) once.
@@ -154,6 +171,7 @@ enum WorkProofMediaCache {
 
   /// Sign-out and a change of account: every cached recording goes.
   static func removeAll() {
+    wipeCount.withLock { $0 += 1 }
     pinnedPaths.withLock { $0.removeAll() }
     guard let directory else { return }
     try? FileManager.default.removeItem(at: directory)

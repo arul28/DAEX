@@ -1,3 +1,4 @@
+import { shallow } from "zustand/shallow";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type {
   RemoteRuntimeConnectionSnapshot,
@@ -153,6 +154,14 @@ const FOREGROUND_WAKE_MIN_HIDDEN_MS = 10_000;
  *   machine to make room, and it skips a machine the person disconnected.
  */
 export type WebMachineConnectOptions = { activate?: boolean; background?: boolean };
+
+/** A computer pushes its catalog again with no change: every field of every project, in the same order. */
+function sameProjectCatalog(
+  previous: readonly SyncMobileProjectSummary[],
+  next: readonly SyncMobileProjectSummary[],
+): boolean {
+  return previous.length === next.length && previous.every((project, index) => shallow(project, next[index]!));
+}
 
 /** A connect in flight, and whether nobody asked for it (it may be skipped). */
 type ConnectFlight = { promise: Promise<WebMachineSessionSnapshot>; background: boolean };
@@ -375,6 +384,9 @@ export class WebMachineSessionManager {
     this.emit();
   }
 
+  /** Computers whose last catalog did not reach the browser's storage. */
+  private readonly unsavedCatalogs = new WeakSet<SessionRecord>();
+
   private rememberCatalog(session: SessionRecord): void {
     if (session.projects.length === 0) return;
     const record: WebClientMachineCatalogRecord = {
@@ -387,7 +399,9 @@ export class WebMachineSessionManager {
       savedAt: Date.now(),
     };
     this.catalogs.set(record.machineKey, record);
-    void this.catalogStore?.saveMachineCatalog(record).catch(() => undefined);
+    this.unsavedCatalogs.delete(session);
+    // A failed save is tried again with the next catalog push, also an equal one.
+    void this.catalogStore?.saveMachineCatalog(record).catch(() => { this.unsavedCatalogs.add(session); });
   }
 
   setRelayAccess(relayAccess: WebRelayAccess): void {
@@ -1070,6 +1084,10 @@ export class WebMachineSessionManager {
       }),
       client.onProjectCatalog((payload) => {
         if (!isAttached()) return;
+        if (sameProjectCatalog(session.projects, payload.projects)) {
+          if (this.unsavedCatalogs.has(session)) this.rememberCatalog(session);
+          return;
+        }
         session.projects = payload.projects;
         this.rememberCatalog(session);
         this.emit();

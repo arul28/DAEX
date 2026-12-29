@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { isFreeModel, pickFreeDefaultModelId, zenFreeDefaultModelId } from "../../../shared/freeModels";
+import { isFreeModel, pickFreeDefaultModelId } from "../../../shared/freeModels";
 import type { AiSettingsStatus, OpenProjectBinding } from "../../../shared/types";
 import type { DraftLaunchSnapshot } from "../../lib/draftLaunchJobs";
 import { confirmFreeModelSend } from "./freeModelSendConsent";
-import { reconcileDraftModelControls } from "./draftModelControls";
 import { AI_STATUS_CACHE_UPDATED_EVENT } from "../../lib/aiDiscoveryCache";
 import { subscribeToolInstalled } from "../../lib/toolsCacheEvents";
-import { resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
+import { resolveModelDescriptorWithRuntimeCatalog } from "../shared/ModelPicker/modelCatalog";
 import { fetchSharedRuntimeCatalog } from "../shared/ModelPicker/sharedCatalogFetch";
 
 function isFreeInScope(modelId: string, scopeKey: string): boolean {
@@ -39,12 +38,13 @@ type ModelChangeRef = MutableRefObject<((modelId: string) => boolean) | null>;
  * The free default is ADE's pick: it is not remembered as the machine's
  * launch default or as "last used", and any model someone chose wins.
  *
- * `confirmCloudFreeModelSend`: the first message of a new DAEX Cloud chat on
- * a DAEX Free Model, while they can run for this person (available, not
- * locked) and the yes is not given, opens the one-time sheet once. A yes is
- * saved before the send; a no is saved and the same message goes on Zen's
- * free model (`zenFreeDefaultModelId` of DAEX Cloud's list); closing it sends
- * nothing. A second press while the sheet is open sends nothing.
+ * `confirmCloudFreeModelSend`: the first message of a new chat on a DAEX Free
+ * Model, while they can run for this person (available, not locked) and the
+ * account needs a yes that is not given, opens the one-time sheet. A yes is
+ * saved before the send. A no is saved and sends nothing: the draft keeps its
+ * message and its model, and `onAdsOff` shows the two ways on (turn ads on, or
+ * another model). Closing it sends nothing. A second press while the sheet is
+ * open sends nothing.
  */
 export function useFreeModelsDraft(args: {
   aiStatus: AiSettingsStatus | null;
@@ -81,21 +81,18 @@ export function useFreeModelsDraft(args: {
   /** True once a person, a caller or a restored draft chose the model. The pane resets it per draft. */
   draftModelChosenRef: MutableRefObject<boolean>;
   refreshAvailableModels: (options?: { revalidate?: boolean }) => Promise<unknown>;
-  /** The models DAEX Cloud lists for this account (`GET /cloud/models`), for the Zen model after a no at Send. */
-  cloudModelIds?: readonly string[] | null;
 }): {
   offerFreeModel: boolean;
   handleUseFreeModel: () => void;
   /**
-   * For a person's send of a DAEX Cloud chat: the snapshot to send (the same
-   * one, or the same message on Zen's free model after a no), or null to send
-   * nothing (closed, a second press, the pane gone via `stillWanted`, or no
-   * Zen model after a no: `onNoFreeModel`). The id and attachments stay.
+   * For a person's send of a new chat: whether it may go now. False sends
+   * nothing (closed, a second press, the pane gone via `stillWanted`, or ads
+   * are off: `onAdsOff`).
    */
   confirmCloudFreeModelSend: (
-    snapshot: DraftLaunchSnapshot,
-    options: { stillWanted: () => boolean; onNoFreeModel: () => void },
-  ) => Promise<DraftLaunchSnapshot | null>;
+    snapshot: Pick<DraftLaunchSnapshot, "modelId">,
+    options: { stillWanted: () => boolean; onAdsOff: () => void },
+  ) => Promise<boolean>;
 } {
   const {
     aiStatus,
@@ -113,7 +110,6 @@ export function useFreeModelsDraft(args: {
     draftKeepsMachineDefaultsRef,
     draftModelChosenRef,
     refreshAvailableModels,
-    cloudModelIds = null,
   } = args;
   // A DAEX Cloud draft reads no machine status: the account answers (`cloudDraft`).
   const status = cloudDraft ? null : aiStatus?.freeModels ?? null;
@@ -191,6 +187,11 @@ export function useFreeModelsDraft(args: {
   // effects when a pending account check or sheet releases the draft.
   const askingAtSendRef = useRef(false);
   const [askingAtSend, setAskingAtSend] = useState(false);
+  /**
+   * The model a send stopped on because ads are off. The no moves the free
+   * default to Zen; the draft stays put, so the person picks what happens next.
+   */
+  const adsOffModelRef = useRef<string | null>(null);
   /** The draft's opening model, and the free model ADE put in its place. */
   const freeDefaultRef = useRef<{ baseModelId: string | null; settled: boolean; appliedId: string | null }>({
     baseModelId: null,
@@ -201,9 +202,12 @@ export function useFreeModelsDraft(args: {
     // Another chat or draft: the next draft decides again. The pane resets
     // `draftModelChosenRef` itself, before the effects that set it.
     freeDefaultRef.current = { baseModelId: null, settled: false, appliedId: null };
+    adsOffModelRef.current = null;
   }, [draftKey]);
   useEffect(() => {
     if (askingAtSend || askingAtSendRef.current) return;
+    if (adsOffModelRef.current === modelId) return;
+    adsOffModelRef.current = null;
     const state = freeDefaultRef.current;
     // The answer moved while the draft still sits on the model it put there
     // (a DAEX Cloud account's `freeModels` read after its sign-ins and model
@@ -264,15 +268,13 @@ export function useFreeModelsDraft(args: {
     && status?.everSignedIn === false
     && freeDefaultModelId != null;
 
-  const sendInputsRef = useRef({ cloudModelIds, availableModelIds, catalogScopeKey });
-  sendInputsRef.current = { cloudModelIds, availableModelIds, catalogScopeKey };
   const confirmCloudFreeModelSend = useCallback(async (
-    snapshot: DraftLaunchSnapshot,
-    options: { stillWanted: () => boolean; onNoFreeModel: () => void },
-  ): Promise<DraftLaunchSnapshot | null> => {
+    snapshot: Pick<DraftLaunchSnapshot, "modelId">,
+    options: { stillWanted: () => boolean; onAdsOff: () => void },
+  ): Promise<boolean> => {
     // A second press while the sheet is open: that press sends nothing.
-    if (askingAtSendRef.current) return null;
-    if (!isAdeFreeModelId(snapshot.modelId)) return snapshot;
+    if (askingAtSendRef.current) return false;
+    if (!isAdeFreeModelId(snapshot.modelId)) return true;
     askingAtSendRef.current = true;
     setAskingAtSend(true);
     let answer;
@@ -282,20 +284,12 @@ export function useFreeModelsDraft(args: {
       askingAtSendRef.current = false;
       setAskingAtSend(false);
     }
-    if (!answer || !options.stillWanted()) return null;
-    if (answer === "granted") return snapshot;
-    const { cloudModelIds: listedCloud, availableModelIds: listedLocal, catalogScopeKey: scopeKey } = sendInputsRef.current;
-    const zenModelId = zenFreeDefaultModelId(listedCloud ?? listedLocal ?? []);
-    if (!zenModelId || !personModelChangeRef.current?.(zenModelId)) {
-      options.onNoFreeModel();
-      return null;
-    }
-    const zenControls = reconcileDraftModelControls(
-      resolveScopedModelDescriptor(zenModelId, scopeKey),
-      { reasoningEffort: snapshot.reasoningEffort, fastMode: false },
-    );
-    return { ...snapshot, modelId: zenModelId, reasoningEffort: zenControls.reasoningEffort, fastMode: false, fastTier: null, cursorCloudServiceTier: null };
-  }, [personModelChangeRef]);
+    if (!answer || !options.stillWanted()) return false;
+    if (answer === "granted") return true;
+    adsOffModelRef.current = snapshot.modelId;
+    options.onAdsOff();
+    return false;
+  }, []);
 
   return { offerFreeModel, handleUseFreeModel, confirmCloudFreeModelSend };
 }

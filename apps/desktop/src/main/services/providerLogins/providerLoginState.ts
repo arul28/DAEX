@@ -69,8 +69,6 @@ export type ProviderLoginStateFile = {
   accountUserId: string | null;
   bundles: Record<string, BundleMarks>;
   pushed: Record<string, PushedLogin>;
-  /** The person's last Allow of an OS keyring read, by provider (a desktop only): when, the slot, the key it wrote, and which login it was. */
-  keychain?: Record<string, { allowedAt: number; slot: string; key: string; familyHash?: string }>;
   /**
    * The write-back (step 3b), by vault key: the newer copy a cloud computer
    * renewed, which ADE wrote into this computer's login file. `contentHash`
@@ -133,7 +131,6 @@ export function readSavedLoginState(adeDir: string): ProviderLoginStateFile | nu
     accountUserId: typeof parsed.accountUserId === "string" ? parsed.accountUserId : null,
     bundles: isRecord(parsed.bundles) ? parsed.bundles as Record<string, BundleMarks> : {},
     pushed: isRecord(parsed.pushed) ? parsed.pushed as Record<string, PushedLogin> : {},
-    ...(isRecord(parsed.keychain) ? { keychain: parsed.keychain as NonNullable<ProviderLoginStateFile["keychain"]> } : {}),
     ...(isRecord(parsed.writtenBack) ? { writtenBack: parsed.writtenBack as Record<string, WrittenBack> } : {}),
     ...(isRecord(parsed.signedOut) ? { signedOut: parsed.signedOut as Record<string, number> } : {}),
     ...(isRecord(parsed.offHere) ? { offHere: parsed.offHere as Record<string, OffHereMark> } : {}),

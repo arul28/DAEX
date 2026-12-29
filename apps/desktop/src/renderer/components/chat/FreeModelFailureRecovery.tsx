@@ -25,7 +25,9 @@ import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import type { ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPickerRail";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { FREE_MODELS_ADS_OFF_TITLE } from "./adeFreeModelsRefusal";
 import { classifyFreeModelFailure } from "./freeModelFailure";
+import { freeModelFailureMark } from "./freeModelFailureMark";
 import { TurnFailureCard, type TurnFailureAction } from "./TurnFailureCard";
 
 const OWN_PROVIDERS: ReadonlyArray<{
@@ -90,6 +92,8 @@ export function FreeModelFailureRecovery({
   mark,
   daexDayUsed = false,
   planRequired = false,
+  onTurnAdsOn,
+  docked = false,
   resetAtMs,
   repeatCount = 1,
   disabled,
@@ -99,7 +103,8 @@ export function FreeModelFailureRecovery({
   onRetry,
 }: {
   onRunRoutine?: (scheduleId: string) => Promise<string | null>;
-  event: Extract<AgentChatEvent, { type: "error" }>;
+  /** The failed turn; none for a send that stopped before one (`FreeModelsAdsOffCard`). */
+  event?: Extract<AgentChatEvent, { type: "error" }>;
   presentation: ChatErrorPresentation;
   modelLabel?: string | null;
   /** The model's own mark, or DAEX Free Models' when their day is used. */
@@ -108,6 +113,14 @@ export function FreeModelFailureRecovery({
   daexDayUsed?: boolean;
   /** A Free account attempted to run a paid-plan DAEX Free Model (`free_models_plan_required`). */
   planRequired?: boolean;
+  /**
+   * Set when ads are off for the account, which is why nothing ran
+   * (`presentation` says so): the first step turns them on and sends the
+   * message. Resolves to an error message when it could not.
+   */
+  onTurnAdsOn?: () => Promise<string | null>;
+  /** Above the prompt box, right beside its model picker: no strip of providers. */
+  docked?: boolean;
   /** Optional reset timestamp for `daexDayUsed` copy when `freeModels.usage` isn't loaded yet. */
   resetAtMs?: number;
   repeatCount?: number;
@@ -117,7 +130,8 @@ export function FreeModelFailureRecovery({
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onRetry?: () => Promise<string | null>;
 }) {
-  const routineId = typeof event.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
+  const adsOff = onTurnAdsOn != null;
+  const routineId = !adsOff && typeof event?.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
   const scope = useChatRuntimeScope();
   const freeModels = useCloudAccount(daexDayUsed || planRequired)?.freeModels ?? null;
   const pickBinding = scope?.binding ?? scope?.homeBinding ?? null;
@@ -155,11 +169,11 @@ export function FreeModelFailureRecovery({
         summary: `Resets at ${resetTime}. Keep coding right now with DeepSeek or GLM:`,
       };
     }
-    if (daexDayUsed) {
+    if (daexDayUsed || adsOff || !event) {
       return { headline: presentation.title, summary: presentation.body };
     }
     return classifyFreeModelFailure(event, modelLabel);
-  }, [planRequired, daexDayUsed, noBarModels.length, freeModels?.usage?.resetsAt, resetAtMs, presentation.title, presentation.body, event, modelLabel]);
+  }, [planRequired, adsOff, daexDayUsed, noBarModels.length, freeModels?.usage?.resetsAt, resetAtMs, presentation.title, presentation.body, event, modelLabel]);
 
   const actions = useMemo<TurnFailureAction[]>(() => {
     // The automatic free-model shortcut may pick a model that cannot run unattended.
@@ -170,6 +184,24 @@ export function FreeModelFailureRecovery({
         disabled,
         onClick: () => onOpenModelPicker({ kind: "smart" }),
       }] : [];
+    }
+    if (onTurnAdsOn) {
+      return [
+        { label: "Turn ads on", testId: "free-model-turn-ads-on", disabled, run: onTurnAdsOn },
+        ...(onTryAnotherFreeModel ? [{
+          label: "Use OpenCode Zen",
+          icon: <ProviderLogo family="opencode" size={14} />,
+          testId: "free-model-use-zen",
+          disabled,
+          onClick: onTryAnotherFreeModel,
+        }] : []),
+        ...(docked && onOpenModelPicker ? [{
+          label: "Other models",
+          testId: "free-model-change-model",
+          disabled,
+          onClick: () => onOpenModelPicker({ kind: "smart" as const }),
+        }] : []),
+      ];
     }
     if (planRequired) {
       const list: TurnFailureAction[] = [{
@@ -211,7 +243,7 @@ export function FreeModelFailureRecovery({
       disabled,
       onClick: onTryAnotherFreeModel,
     }] : [];
-  }, [routineId, onOpenModelPicker, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
+  }, [routineId, onOpenModelPicker, onTurnAdsOn, docked, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
 
   const openProvidersSettings = (desktopEntryId = "agents.providers") => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
@@ -251,7 +283,7 @@ export function FreeModelFailureRecovery({
       body={routineId
         ? "To try sooner, change the model and choose Run now. Otherwise, the routine retries automatically."
         : info.summary}
-      detailsIncludeTitle={!daexDayUsed && !planRequired}
+      detailsIncludeTitle={!daexDayUsed && !planRequired && !adsOff}
       mark={mark}
       repeatCount={repeatCount}
       disabled={disabled}
@@ -259,7 +291,7 @@ export function FreeModelFailureRecovery({
       retryLabel={routineId ? "Run now" : undefined}
       onRetry={routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
       retryTestId="free-model-retry"
-      footer={(
+      footer={docked ? undefined : (
         <>
           <span className="ade-tfc-foot-label">Or use your own</span>
           {OWN_PROVIDERS.map((provider) => (
@@ -306,6 +338,40 @@ export function FreeModelFailureRecovery({
           ) : null}
         </>
       )}
+    />
+  );
+}
+
+/**
+ * The same card above the prompt box, for a send that stopped because ads are
+ * off (no turn ran, so the thread has no row for it). The message stays in the
+ * box. The pane drops it once ads are on, whichever screen turned them on.
+ */
+export function FreeModelsAdsOffCard({
+  modelId,
+  disabled,
+  onTurnAdsOn,
+  onUseZen,
+  onOpenModelPicker,
+}: {
+  modelId: string;
+  disabled: boolean;
+  onTurnAdsOn: () => Promise<string | null>;
+  onUseZen: () => void;
+  onOpenModelPicker: (target: ModelPickerOpenTarget) => void;
+}) {
+  return (
+    <FreeModelFailureRecovery
+      docked
+      presentation={{
+        title: FREE_MODELS_ADS_OFF_TITLE,
+        body: `Your message wasn't sent. ${BRAND.NAME} Free Models need ads.`,
+      }}
+      mark={freeModelFailureMark("consent", modelId)}
+      disabled={disabled}
+      onTurnAdsOn={onTurnAdsOn}
+      onTryAnotherFreeModel={onUseZen}
+      onOpenModelPicker={onOpenModelPicker}
     />
   );
 }

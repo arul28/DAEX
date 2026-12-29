@@ -1808,6 +1808,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
       && lhs.freeModelVersion == rhs.freeModelVersion
       && lhs.canSelectFreeModel == rhs.canSelectFreeModel
       && lhs.canPickProvider == rhs.canPickProvider
+      && lhs.canTurnAdsOn == rhs.canTurnAdsOn
+      && lhs.canUseZen == rhs.canUseZen
       && lhs.canSignIn == rhs.canSignIn
   }
 
@@ -1824,6 +1826,9 @@ struct WorkTurnErrorBlockView: View, Equatable {
   var onPickProvider: ((String) -> Void)?
   var freeModelVersion: String?
   var onSelectFreeModel: ((String) -> Void)?
+  /// Ads are off for the account (`WorkAdeFreeHeldRefusal.consent`): the question, then this message again.
+  var onTurnAdsOn: (() -> Void)?
+  var onUseZen: (() -> Void)?
   @State private var showsCloudPlans = false
   var onSignIn: (() -> Void)? = nil
   var onConnectGitHub: (() -> Void)? = nil
@@ -1832,6 +1837,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   let canSwitchModel: Bool
   let canSelectFreeModel: Bool
   let canPickProvider: Bool
+  let canTurnAdsOn: Bool
+  let canUseZen: Bool
   let canSignIn: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1849,6 +1856,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
     onPickProvider: ((String) -> Void)? = nil,
     freeModelVersion: String? = nil,
     onSelectFreeModel: ((String) -> Void)? = nil,
+    onTurnAdsOn: (() -> Void)? = nil,
+    onUseZen: (() -> Void)? = nil,
     onSignIn: (() -> Void)? = nil,
     onConnectGitHub: (() -> Void)? = nil
   ) {
@@ -1862,12 +1871,16 @@ struct WorkTurnErrorBlockView: View, Equatable {
     self.onPickProvider = onPickProvider
     self.freeModelVersion = freeModelVersion
     self.onSelectFreeModel = onSelectFreeModel
+    self.onTurnAdsOn = onTurnAdsOn
+    self.onUseZen = onUseZen
     self.onSignIn = onSignIn
     self.onConnectGitHub = onConnectGitHub
     self.canRetry = onRetry != nil
     self.canSwitchModel = onSwitchModel != nil
     self.canSelectFreeModel = onSelectFreeModel != nil
     self.canPickProvider = onPickProvider != nil
+    self.canTurnAdsOn = onTurnAdsOn != nil
+    self.canUseZen = onUseZen != nil
     self.canSignIn = onSignIn != nil
   }
 
@@ -1897,8 +1910,12 @@ struct WorkTurnErrorBlockView: View, Equatable {
     )
   }
 
+  /// Refused for ads that have been turned on since, or in a chat now on another model.
+  private var adsWereOff: Bool { card.freeModelRefusal == .consent && !canTurnAdsOn }
+
   private var displayTitle: String {
-    workTurnErrorDisplayTitle(
+    if adsWereOff { return "Ads were off" }
+    return workTurnErrorDisplayTitle(
       card.title,
       // GitHub isn't broken there, only not connected: the card's own title stands.
       authAction: card.offersGitHubConnect ? nil : authAction,
@@ -1932,6 +1949,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   /// Every other failure keeps its words behind Details.
   private var instruction: String? {
     guard authAction != nil || card.offersModelSwitch || resolvedCategory == "auth" else { return nil }
+    if adsWereOff { return "\(Brand.name) Free Models need ads, so this message got no answer." }
     let summary = friendlyContent.summary
     return [summary, specificHostNextAction(summary: summary)].compactMap { $0 }.joined(separator: " ")
   }
@@ -1959,6 +1977,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
     .accessibilityElement(children: .contain)
     .accessibilityLabel(displayTitle)
     .accessibilityIdentifier("Work.TurnError.Block")
+    .task(id: offersAdsOn || card.freeModelRefusal != .consent) {
+      // Refused, though this app's copy of the account may still say yes: read it again.
+      guard card.freeModelRefusal == .consent, !offersAdsOn else { return }
+      SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+    }
   }
 
   private var actionCard: some View {
@@ -2122,7 +2145,14 @@ struct WorkTurnErrorBlockView: View, Equatable {
             CloudPaneSheet(syncService: SyncMenuSafePublisher.shared.service)
           }
       }
-      if card.offersModelSwitch, let onSwitchModel {
+      if offersAdsOn {
+        if let onTurnAdsOn {
+          pill("Turn ads on", identifier: "Work.TurnError.TurnAdsOn", prominent: true, disabled: retryDisabled, action: onTurnAdsOn)
+        }
+        if let onUseZen {
+          pill("Use OpenCode Zen", identifier: "Work.TurnError.UseZen", prominent: false, disabled: retryDisabled, action: onUseZen)
+        }
+      } else if card.offersModelSwitch, let onSwitchModel {
         pill(
           card.freeModelRefusal == .modelDayOver ? "Change model" : "Switch model",
           identifier: "Work.TurnError.SwitchModel",
@@ -2131,7 +2161,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
         )
       }
       HStack(spacing: 16) {
-        if let onRetry {
+        if offersAdsOn {
+          if let onSwitchModel {
+            link("Other models", identifier: "Work.TurnError.SwitchModel", disabled: retryDisabled, action: onSwitchModel)
+          }
+        } else if let onRetry {
           link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
         }
         if !details.isEmpty { detailsLink }
@@ -2139,12 +2173,16 @@ struct WorkTurnErrorBlockView: View, Equatable {
     }
   }
 
-  private func pill(_ title: String, identifier: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+  /// Turn ads on replaces Retry: a retry alone would stop on the same refusal.
+  private var offersAdsOn: Bool { card.freeModelRefusal == .consent && canTurnAdsOn }
+
+  private func pill(_ title: String, identifier: String, prominent: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
     Button(title) {
       ADEHaptics.light()
       action()
     }
     .buttonStyle(ADEKitButtonStyle(prominent: prominent, adaptive: dynamicTypeSize.isAccessibilitySize))
+    .disabled(disabled)
     .accessibilityIdentifier(identifier)
   }
 

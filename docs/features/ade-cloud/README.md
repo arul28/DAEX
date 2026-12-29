@@ -278,14 +278,36 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   read, `?wait=20`, inside the request's `waitUntil`, `watchMacReady`, so a
   late or lost `mac.ready` doesn't wait for the tick; a client's read never
   long-polls); three failed boots stop the Mac and
-  fail its launch with what to do. A client's read answers with the Mac's last state
-  and writes none: only the tick and the webhook move a Mac to running and
-  start its charge. Whoever polls, one client read of a Mac in 10 s asks
-  NoMac (`mac_read_at`), for 1.5 s at most (NoMac takes seconds at the moment
+  fail its launch with what to do. A client's read writes one thing: a Mac
+  NoMac says is ready moves to running and starts its charge, by the same
+  guarded move as `mac.ready` (`moveMacToReady`), so a late webhook leaves
+  nobody on "Starting". The tick and the webhook write every other change.
+  Whoever polls, one client read of a Mac in 10 s asks NoMac (`mac_read_at`), for 1.5 s at most (NoMac takes seconds at the moment
   a Mac turns ready); it starts a boot that is due after its answer
   (`waitUntil`, 20 s), and the tick or the webhook finishes it. The tick also extends a session near
-  its time limit, and stops NoMac sessions no row holds. Webhooks (`mac.*`,
-  `drive.*`) re-read the Mac rather than trust the delivery. A channel with
+  its time limit, and stops NoMac sessions no row holds.
+- **Webhooks.** A signed delivery is trusted as sent, with no read before the
+  answer (NoMac waits 5 s; `handleMacWebhook`): `mac.ready` and `mac.ended`
+  apply the session they carry, for the row's own session only. NoMac says why
+  a session ended only in `mac.ended`'s `data.reason`, so a start that never
+  became ready is classified by it (`macStateOfSession`: `queue_expired`,
+  `no_capacity` and `drive_saving` can be started again, `drive_unavailable` is
+  a lost drive). `drive.saved` tries a held start at once instead of at the
+  next tick. `mac.ending_soon` extends the Mac for its time limit and alerts
+  the owner for the spend cap or the credit. Only `drive.deleted` is checked
+  with a short read. `credit.low` alerts the owner unless auto top-up is on;
+  `credit.auto_top_up` alerts when a charge failed, it paused, or it reached
+  its monthly limit (`alertNomacCredit`). The webhook must be subscribed to
+  these events at NoMac.
+- **Two writers at once.** A webhook, the tick, a client's read and a stop may
+  all hold an older copy of the row, so the rules are in the writes. Once
+  `stopMac` marks a session (`mac_stopped_session_id`), nothing moves its Mac
+  to running; a stop NoMac never answered is asked again by the tick
+  (`stop_retried`). An end lands only on the status and meter it was read
+  with, else the next read ends it, so no meter stays open without a session.
+  A held start's retries take a timed claim (`MAC_START_CLAIM_MS`), so the
+  tick and `drive.saved` ask NoMac once.
+- **Template drive.** A channel with
   no template drive uses stable's; with none at all, no Mac is made or
   started (NoMac copies a template only into a new drive).
 - **Test Worker.** A test Worker (`MAC_DIRECTORY_URL`, label prefix
@@ -303,9 +325,14 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   catalog's `mac.adCreditMilliPerMinute` is sent only under Pricing v3, and
   `/public/pricing` says `mac: true` only while `mac_computers` is `all` in
   force (`macMode`). The drive is the
-  Mac's (no plan disk). A kept drive unused for 25 days gets a short upkeep
-  session (DAEX pays). The owner report carries Mac minutes, drive saves and
-  upkeep.
+  Mac's (no plan disk). A kept drive, or a template drive, unused for 25 days
+  gets a short upkeep session (DAEX pays), stopped as soon as it is ready and
+  recorded at NoMac's own cost (0 when it never ran). The owner report carries
+  Mac minutes, drive saves and upkeep. The daily check
+  (`unexplainedMacMinutes`, `GET /api/v1/usage/labels`) emails the owner Mac
+  minutes NoMac billed that no session DAEX knows explains (over 15); it
+  changes no one's credits. It keeps its own last day (`mac_reconciled_day`),
+  so days NoMac couldn't give in full are read again, up to 3 back.
 - **Delete while the drive saves.** NoMac refuses a label's delete while a
   session of the label shuts down (`label_in_use`) or the drive saves
   (`label_busy`, `drive_saving`), and a 5xx, 429 or timeout is a wait too
@@ -329,17 +356,18 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   (`cloudRestingWorkState`), so the delete window asks for a tick. A session DAEX stopped itself (`mac_stopped_session_id`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
-- **Updates and the screen.** Before starting the brain on each session, the
-  drive's supervisor updates DAEX to the newer of the channel feed (selected by
-  `ADE_CLOUD_CHANNEL` from `bootMac` after `followAccountTrack`, falling back
-  to the running build's channel) and `ADE_MIN_VERSION` (`mac_min_version_<channel>`,
-  which `promote-template.mjs` advances alongside Linux promotions so older
-  drives update on their next wake too), bounded by `DAEX_UPDATE_SECONDS` /
-  `DAEX_UPDATE_APPLY_SECONDS`. If that startup update fails or times out, the
-  brain starts on the drive's existing build and retries once at an idle moment
-  (no chat turn, launch or terminal work, no chat waiting on the person): the
-  brain stops itself and the supervisor installs it before the next brain
-  starts (`updateIfBehind` in `cloudComputerReports.ts`). Each release also
+- **Updates and the screen.** Only a drive whose DAEX is below
+  `ADE_MIN_VERSION` (`mac_min_version_<channel>`, which `promote-template.mjs`
+  advances alongside Linux promotions) updates before its brain starts,
+  bounded by `DAEX_UPDATE_SECONDS` / `DAEX_UPDATE_APPLY_SECONDS`. Any other
+  drive starts its brain at once. Its supervisor looks up the channel feed's
+  newest build beside it (the channel is `ADE_CLOUD_CHANNEL` from `bootMac`
+  after `followAccountTrack`, else the running build's) and notes it for an idle
+  moment (no chat turn, launch or terminal work, no chat waiting on the
+  person): the brain stops itself and the supervisor installs it before the
+  next brain starts (`updateIfBehind` in `cloudComputerReports.ts`). A floor
+  update that fails starts the drive's own build and is noted the same way.
+  Each release also
   rebuilds its channel's template drive (`cloud-template.yml`), so a new Mac
   lane usually has nothing to update. The start grants the brain Screen Recording and
   Accessibility, so `daex screen` drives the Mac's own screen (including real
@@ -396,8 +424,8 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   drive still saves (`drive_saving`, `label_busy`) is queued with
   `MAC_DRIVE_SAVING_MARK`; the Mac's state says
   `CLOUD_MAC_DRIVE_SAVING_SENTENCE` ("Finishing saving your Mac's drive...",
-  with the minutes left when NoMac gave them) and carries `driveSaving:
-  { secondsLeft }`.
+  with the minutes left when NoMac gave them) in its `message`. The mark goes
+  when the Mac is ready, stops or ends.
 - **What each computer used.** `GET /cloud/instances` carries each
   computer's spend this period (`usedMilli` in the server's units, `usedCredits`
   as the reading app shows credits; `cloudMachineOfInstance` keeps both). The
@@ -686,19 +714,25 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
 - **Home** (`resolveHomeDefaultModel` in `HomeComposer.tsx`) reads no sign-ins:
   a new project on DAEX Cloud starts on the DAEX Free Model by this rule, then
   the last-used model if DAEX Cloud lists it, then OpenCode Zen's free model.
-- **The yes is asked at the first message.** When a person sends the first
-  message of a new DAEX Cloud chat on a DAEX Free Model, the account state
-  lists them as available and not locked, and `freeModels.consent` is not
-  `granted`, Send opens the existing consent sheet once (desktop and web:
-  `confirmCloudFreeModelSend` in `useFreeModelsDraft`, called from
-  `AgentChatPane`'s cloud send; iPhone: `workCloudFreeModelsAsk` from
-  `submitOnCloud`). Otherwise the send goes on as it is. A yes is saved, then the
-  message goes. A no is saved, the draft moves to the Zen model the rule
-  picks, and the same message goes on it with no second press (no Zen model
-  listed: nothing is sent). Closing the sheet sends nothing and keeps the
-  composer as it was; a save that fails keeps the sheet open with its error.
-  A second press while the sheet is open does nothing, and a model the
-  picker already asked for (a yes) is not asked again.
+- **The first message, by where the person is.**
+  - *The US outside California, no Global Privacy Control:* nobody is asked.
+    The account state already reads `freeModels.consent: granted`
+    ([Starting on](#daex-free-models-starting-on)), so the message goes.
+  - *California, the UK, Australia, Canada, or a browser with Global Privacy
+    Control:* Send opens the consent sheet once (desktop and web:
+    `confirmFreeModelSend`, from `confirmCloudFreeModelSend` in
+    `useFreeModelsDraft` for a new chat; iPhone:
+    `NewChatCloudPick.askFreeModelsIfNeeded`). **Agree** saves the yes, then
+    the message goes. **Disable ads** saves the no and sends nothing: the
+    draft keeps its message and its model, and `FreeModelsAdsOffCard`
+    (iPhone: `WorkFreeModelsAdsOffCard`) shows above the prompt box with **Turn ads on** (the sheet again, then the
+    message goes), **Use OpenCode Zen** and the model picker. A later Send
+    after a no shows the card, not the sheet. iPhone apps from before this
+    say **Not now**, and their no sends the message on Zen.
+  - *Anywhere else:* the draft starts on Zen's free model, and nothing is asked.
+  - Closing the sheet sends nothing and keeps the composer as it was; a save
+    that fails keeps the sheet open with its error. A second press while the
+    sheet is open does nothing.
 - A model picked by hand, a restored draft, CLI mode, a parallel set and a
   subagent keep their model. The pick is not remembered as a launch default.
 - Only the composer does this. A launch from an automation, an outside agent
@@ -1800,12 +1834,36 @@ the inference keys and handles consent and country checks
   OpenAI-compatible
   `GET /cloud/free-models/v1/models` and `POST /cloud/free-models/v1/chat/completions`
   with the chat in `X-ADE-Chat-Id`.
-- **Sending and recovery on desktop and web.** Before a Free Model send,
+- <a id="daex-free-models-starting-on"></a>**Starting on, with nobody asked.**
+  Where `startsOnFor` (`sponsoredConsent.ts`) holds, the US outside
+  California with no Global Privacy Control, an account that never answered
+  reads `consent: granted`, so no app, older ones included, asks at Send. A
+  read saves nothing. The person's first use (`/seen`, or a launch they sent)
+  saves the yes with the hashed email Gravity needs (`startFreeModels`), with
+  `terms_version` 0 (`FREE_MODELS_UNASKED_VERSION`, no terms were shown) in
+  `cloud_free_model_consent`; an email that can't be read saves nothing, and
+  the next use tries again. A server from before this reads such a row as no
+  answer and asks, so a rollback is safe. That yes holds only where the
+  models start on: in California or the UK the same person is asked, and their
+  first look from there drops the viewer rows, so a running chat stops: an app
+  sends one look for an open chat even while `consent` is null. A no is
+  never overridden. An unknown state or country is asked. Global Privacy
+  Control over no answer, or over an unasked yes, saves an unasked no: no device
+  starts them on after it, and the person is asked (`consent: null`).
+- **A no while a request is out** stops what would follow it: the answer is read
+  again right before each call to Gravity, a card request or the fallback. A
+  card request that says `freeModels: true`, and a thumbs up on a card asked
+  for such a chat, follow this answer even where no record of the chat is left.
+- **Sending and recovery.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing
   the sheet cancels the send. If the server still returns
-  `free_models_consent`, **Review and retry** reopens the sheet for that
-  message. **Switch model** lets the person choose another model instead.
-  A tracking refusal on the watching iPhone has its own instructions.
+  `free_models_consent`, the turn shows `FreeModelFailureRecovery` with
+  **Turn ads on** (the sheet, then that message again), **Use OpenCode Zen**
+  and the model picker.
+  The iPhone's failure card (`WorkTurnErrorBlockView`) does the same.
+  A tracking refusal on the watching iPhone has its own instructions. The app
+  asks Apple's tracking question itself before such a send
+  ([iOS companion](../sync-and-multi-device/ios-companion.md)).
   Only a viewer report that returns `ok: true` counts as a recent look.
   A rejected report makes the next send refresh the account.
 - **Cards in the composer.** A visible desktop or web pane can claim a
@@ -3088,6 +3146,8 @@ and cloud automations send it with no computer. Routes:
   gate: DAEX Free Models when they can take the chat (409
   `free_models_consent` while there is no answer yet: the client asks, then
   calls again), Zen's model when they can't or the account said no to them.
+  `modelId` in the body is the model the button named: the chat starts on that
+  one or the call is refused, whatever the account's state became since.
   The first message, its files and its id
   stay, the computer stays, `chat.switchedFrom` keeps the first choice (a Retry
   that sends it again keeps the move), it runs once per launch, and an outside
@@ -3194,8 +3254,9 @@ and cloud automations send it with no computer. Routes:
   say later that nobody used it. No sweep and no Retry deletes it. One that
   nobody needs stops by itself (no credits) and goes with the idle cleanup. A
   Mac that never signed in is deleted, as before.
-- A Mac's brain also sends `/use` every few minutes while it is busy, so NoMac
-  does not stop it. A `busy` report alone keeps the sign-in wait free.
+- A Mac's brain also sends `/use` every few minutes while it is busy, and the
+  server runs an empty command on it at most every 25 minutes (`touchMac`), so
+  NoMac does not stop it. A `busy` report alone keeps the sign-in wait free.
   A chat, a regular terminal or a person using the live screen starts billing.
 - Messages sent before the chat exists queue on the server (`launchMessages.ts`).
 - Continue launches: see

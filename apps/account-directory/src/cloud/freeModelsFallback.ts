@@ -449,6 +449,8 @@ export type FallbackCall = {
   gravity: "untried" | "busy" | "failed" | "never";
   /** The chat's scrambled id (`gravitySessionId`). */
   sessionId: string;
+  /** Asked right before the call goes: the refusal when the person's yes ended meanwhile, else null. */
+  stopped: () => Promise<Response | null>;
   /** Counts the call (meter, days, the chat's row), once the fallback answered; a no-op when Gravity counted it. */
   count: () => Promise<void>;
   /** The call's tokens, counted as any call's. */
@@ -507,6 +509,11 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     logFallback("no_room", { limit: hold.limit, spent: hold.spent });
     if (hold.limit === "fleet" && hold.spent) await call.keep(alertHardCap(env, call.settings, now, defer));
     return { kind: "no_room", refusal: hold };
+  }
+  const stopped = await call.stopped();
+  if (stopped) {
+    await call.keep(releaseHold(env, hold));
+    return { kind: "answer", response: stopped };
   }
   let answer: Response;
   try {

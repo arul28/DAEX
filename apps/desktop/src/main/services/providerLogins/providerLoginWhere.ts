@@ -11,6 +11,7 @@
  * - The person's three actions are in `providerLoginWhereActions.ts`.
  */
 
+import { isRetiredLoginCopy } from "../../../shared/cloudSignIns";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { accountIdentityOf, isProviderLoginProvider, type ProviderLoginOffHere, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
@@ -29,10 +30,8 @@ import {
   type AppliedStateFile,
 } from "./providerLoginApply";
 import type { ParsedLogin } from "./providerLoginCarry";
-import { keyringLogin } from "./providerLoginAllow";
-import { antigravityKeychainAccount, decodeKeychainSecret, isKeyringPlatform, readKeychainSecret, type AntigravityKeychainSlot } from "./providerLoginKeychain";
 import { notifyProviderLoginsChanged } from "./providerLoginHooks";
-import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, providerLoginKey, shortHash, spareOriginIds, type ProviderLoginMachine } from "./providerLoginPayload";
+import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, providerLoginKey, spareOriginIds, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { OffHereMark, ProviderLoginStateFile } from "./providerLoginState";
 import {
   accountHash,
@@ -46,7 +45,6 @@ import {
 } from "./providerLoginSyncShared";
 
 const REWRITE_MS = 8_000;
-const KEYRING_ASK_AGAIN_MS = 60 * 60_000;
 
 /** "Use it on", chosen just before a sign-in, is for that sign-in only. */
 const NEXT_WHERE_MS = 30 * 60_000;
@@ -62,10 +60,10 @@ function withMachine(where: WhereScope, machineKey: string): WhereScope {
     : { mode: "except", machines: where.machines.filter((key) => key !== machineKey) };
 }
 
-export function retireCodexRows(vault: ProviderLoginVault): void {
+export function retireLegacyLoginRows(vault: ProviderLoginVault): void {
   // Retired sign-ins are excluded from loginRows, including withheld rows.
   for (const row of vault.list(ACCOUNT_SCOPE_ALL)) {
-    if (row.kind !== PROVIDER_LOGIN_VAULT_KIND || !row.key.startsWith("codex/") || row.deleted) continue;
+    if (row.kind !== PROVIDER_LOGIN_VAULT_KIND || !isRetiredLoginCopy(row.kind, row.key) || row.deleted) continue;
     if (row.withheld) vault.forgetWithheld?.(ACCOUNT_SCOPE_ALL, row.kind, row.key);
     vault.remove(ACCOUNT_SCOPE_ALL, row.kind, row.key);
   }
@@ -73,7 +71,7 @@ export function retireCodexRows(vault: ProviderLoginVault): void {
 
 /** The sign-ins of the account, by vault key. */
 export function loginRows(vault: ProviderLoginVault): Map<string, VaultRow> {
-  return new Map(vault.list(ACCOUNT_SCOPE_ALL).filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !row.key.startsWith("codex/")).map((row) => [row.key, row]));
+  return new Map(vault.list(ACCOUNT_SCOPE_ALL).filter((row) => row.kind === PROVIDER_LOGIN_VAULT_KIND && !isRetiredLoginCopy(row.kind, row.key)).map((row) => [row.key, row]));
 }
 
 /** A person turned an account on for this computer while it was off (`setOnComputer` on another one). */
@@ -273,10 +271,6 @@ export function createWhere(s: SyncShared) {
       stuck.set(memo.key, "own_settings");
       return "waiting";
     }
-    if (!(await s.clearMirroredKeyring(provider))) {
-      stuck.set(memo.key, "in_use");
-      return "waiting";
-    }
     const remove = () => removeWholeLogin(entry);
     let kept = 1;
     try {
@@ -322,38 +316,6 @@ export function createWhere(s: SyncShared) {
     return "left";
   }
 
-  let keyringAskedAt = 0;
-
-  /** Antigravity's login in the OS keyring, which the person let DAEX copy: capture never sees it, so it leaves here. */
-  async function leaveKeyring(state: ProviderLoginStateFile, rows: Map<string, VaultRow>): Promise<void> {
-    const allowed = state.keychain?.antigravity;
-    const key = allowed?.key;
-    if (!key || deps.cloudComputer || !isOffHere(rows.get(key)) || !isKeyringPlatform(s.platform)) return;
-    // The read can ask the person, so a "no" is not asked again at each pass.
-    if (stuck.has(key) && now() - keyringAskedAt < KEYRING_ASK_AGAIN_MS) return;
-    try {
-      keyringAskedAt = now();
-      // The person may have signed in to another account since: that login stays.
-      const slot: AntigravityKeychainSlot = allowed.slot === "business" ? "business" : "personal";
-      const read = await readKeychainSecret({ account: antigravityKeychainAccount(slot), platform: s.platform, env: ctx.env });
-      if (!read.ok && read.reason !== "not_found") throw Object.assign(new Error("The keyring did not answer."), { code: read.reason });
-      const token = read.ok ? decodeKeychainSecret(read.data) : null;
-      const login = token ? keyringLogin(slot, token, ctx) : null;
-      const vault = deps.vault();
-      const family = allowed.familyHash ?? (vault ? metaFor(vault, rows.get(key)!)?.familyHash : null);
-      if (login && (!family || shortHash(login.familySecret) === family)) await deps.signOutOfOwnLogin?.("antigravity");
-    } catch (error) {
-      stuck.set(key, "in_use");
-      deps.logger.warn("provider_login.remove_failed", { provider: "antigravity", code: (error as NodeJS.ErrnoException)?.code ?? null });
-      return;
-    }
-    stuck.delete(key);
-    delete state.keychain!.antigravity;
-    delete state.pushed[key];
-    noteProviderLoginChanged("antigravity");
-    notifyProviderLoginsChanged();
-  }
-
   // ── between capture and apply ────────────────────────────────────────
 
   function turnedOnFor(machineKey: string): TurnedOn[] {
@@ -367,11 +329,10 @@ export function createWhere(s: SyncShared) {
   async function settleWhere(vault: ProviderLoginVault, accountUserId: string, machine: ProviderLoginMachine): Promise<void> {
     const state = loadState(accountUserId);
     const before = JSON.stringify(state);
-    retireCodexRows(vault);
+    retireLegacyLoginRows(vault);
     const rows = loginRows(vault);
     const pending = new Set(vault.pendingKeys?.(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND) ?? []);
     const applied = await jobs.loadApplied(accountUserId);
-    await leaveKeyring(state, rows);
     const here = new Set([
       ...Object.keys(state.pushed),
       ...Object.values(applied.applied).map((entry) => entry.source),
@@ -402,7 +363,7 @@ export function createWhere(s: SyncShared) {
 
   function turnOnHere(key: string, applied: AppliedStateFile): void {
     const parsed = parseProviderLoginKey(key);
-    if (!parsed || parsed.provider === "codex") return;
+    if (!parsed || isRetiredLoginCopy(PROVIDER_LOGIN_VAULT_KIND, key)) return;
     applied.chosen = { ...(applied.chosen ?? {}), [cloudChoiceKey(parsed.provider, parsed.slot)]: key };
     s.saveApplied(applied);
   }
@@ -411,13 +372,13 @@ export function createWhere(s: SyncShared) {
   function placeKeys(state: ProviderLoginStateFile): string[] {
     const appliedPresent = Object.values(s.appliedCache?.applied ?? {})
       .filter((entry) => {
-        if (!hasAppliedTargets(entry)) return false;
+        if (entry.provider === "antigravity" || !hasAppliedTargets(entry)) return false;
         const diskState = appliedEntryState(entry);
         const recognizedFromAccount = diskState === "changed"
           && [...(s.localStates.get(entry.provider)?.values() ?? [])].some((local) =>
             local.state === "from_account" && local.key === entry.source);
         if (diskState !== "present" && diskState !== "unreadable" && !recognizedFromAccount) return false;
-        return !isAppliedShadowedByOsStore(entry, state, ctx);
+        return !isAppliedShadowedByOsStore(entry, ctx);
       })
       .map((entry) => entry.source);
     return [
@@ -427,7 +388,7 @@ export function createWhere(s: SyncShared) {
   }
 
   function presentKeys(state: ProviderLoginStateFile): Set<string> {
-    return new Set(placeKeys(state).filter((key) => !key.startsWith("codex/")));
+    return new Set(placeKeys(state).filter((key) => !isRetiredLoginCopy(PROVIDER_LOGIN_VAULT_KIND, key)));
   }
 
   function offHereStatus(accountUserId: string | null, vault: ProviderLoginVault | null): ProviderLoginOffHere[] {

@@ -243,7 +243,8 @@ final class WorkChatProofMetadataCache {
     }
     var updatedById: [String: ComputerUseArtifactSummary] = [:]
     for artifact in artifacts {
-      container[artifact.id] = artifact
+      // Without its file it is nothing to show in another chat.
+      container[artifact.id] = artifact.fileIsGone == true ? nil : artifact
       updatedById[artifact.id] = artifact
     }
     storeContainer(container, for: containerKey)
@@ -255,7 +256,7 @@ final class WorkChatProofMetadataCache {
         guard var otherEntry = entries[otherKey], !otherEntry.citedById.isEmpty else { continue }
         var changed = false
         for (id, prior) in otherEntry.citedById {
-          if removed.contains(id) {
+          if removed.contains(id) || updatedById[id]?.fileIsGone == true {
             otherEntry.citedById.removeValue(forKey: id)
             changed = true
           } else if let fresh = updatedById[id], fresh != prior {
@@ -464,6 +465,189 @@ final class WorkChatProofMetadataCache {
   }
 }
 
+/// A connected copy of a chat's project on another computer, or another folder
+/// of it on the same one. A lower `tier` is asked first.
+struct WorkProofPeer: Equatable {
+  let place: SyncRemoteMachineChat
+  let machineName: String
+  let tier: Int
+  /// Names the connection: on a new one the copy is asked again.
+  var link = ""
+}
+
+/// The other copy that holds a cited proof.
+struct WorkProofOwner: Equatable {
+  let place: SyncRemoteMachineChat
+  let machineName: String
+  let artifact: ComputerUseArtifactSummary
+}
+
+enum WorkProofOwnerSearch: Equatable {
+  case found(WorkProofOwner)
+  /// Every copy answered, and none has the proof.
+  case absent
+  /// These did not answer, so the proof may be there.
+  case unanswered(machineNames: [String])
+}
+
+/// Which other copy of the project holds a cited proof: a Lead cites the proof
+/// of a helper that ran on another computer. Kept for the account signed in
+/// (`WorkProofShapes.removeAll` drops it), so the next chat that cites the proof
+/// reads it there at once and asks nobody else. The desktop's `proofOwners.ts`.
+@MainActor
+final class WorkProofOwners {
+  static let shared = WorkProofOwners()
+
+  typealias Ask = @MainActor (WorkProofPeer) async throws -> ComputerUseArtifactSummary?
+
+  private struct Question: Hashable {
+    let place: SyncRemoteMachineChat
+    let link: String
+    let artifactId: String
+  }
+
+  private static let limit = 500
+  /// A copy that said "no such proof" is not asked again for this long on the same connection.
+  private static let absentKept: TimeInterval = 60
+
+  private var owners: [String: WorkProofOwner] = [:]
+  /// Oldest first.
+  private var order: [String] = []
+  private var absentAt: [Question: Date] = [:]
+  private var pending: [Question: WorkProofCoalescedRequest<WorkProofOwner?>] = [:]
+  private var epoch: UInt64 = 0
+
+  func owner(of artifactId: String) -> WorkProofOwner? { owners[artifactId] }
+
+  /// The owner is no computer of this phone any more, or its copy is the chat's
+  /// own, which has no such proof: the next look searches again.
+  func forget(_ artifactId: String) {
+    owners.removeValue(forKey: artifactId)
+    order.removeAll { $0 == artifactId }
+  }
+
+  func removeAll() {
+    epoch &+= 1
+    owners.removeAll()
+    order.removeAll()
+    absentAt.removeAll()
+    let waiting = pending
+    pending.removeAll()
+    for request in waiting.values { request.finish(.failure(CancellationError())) }
+  }
+
+  /// Asks `peers` a tier at a time. Of the ordinary copies, one that already
+  /// holds another cited proof is asked first: proofs are together.
+  func find(_ artifactId: String, peers: [WorkProofPeer], ask: @escaping Ask) async throws -> WorkProofOwnerSearch {
+    let holders = Set(owners.values.map(\.place))
+    let tiers = Dictionary(grouping: peers) { $0.tier * 2 - ($0.tier == 1 && holders.contains($0.place) ? 1 : 0) }
+    var unanswered: [String] = []
+    let startEpoch = epoch
+    for tier in tiers.keys.sorted() {
+      try Task.checkCancellation()
+      // Another account signed in: the other computers are no longer this search's to ask.
+      guard epoch == startEpoch else { throw CancellationError() }
+      if let owner = owners[artifactId] { return .found(owner) }
+      // The first copy that has it answers for all: no wait for a slower one.
+      let found = await withTaskGroup(of: (name: String, answer: Result<WorkProofOwner?, Error>).self) { group -> WorkProofOwner? in
+        for peer in tiers[tier] ?? [] {
+          group.addTask { @MainActor in
+            do {
+              return (peer.machineName, .success(try await self.answer(of: peer, artifactId: artifactId, startEpoch: startEpoch, ask: ask)))
+            } catch {
+              return (peer.machineName, .failure(error))
+            }
+          }
+        }
+        for await (name, answer) in group {
+          switch answer {
+          case .success(let owner?):
+            group.cancelAll()
+            return owner
+          case .success(nil): break
+          case .failure: if !unanswered.contains(name) { unanswered.append(name) }
+          }
+        }
+        return nil
+      }
+      if let found, epoch == startEpoch { return .found(found) }
+    }
+    try Task.checkCancellation()
+    guard epoch == startEpoch else { throw CancellationError() }
+    return unanswered.isEmpty ? .absent : .unanswered(machineNames: unanswered)
+  }
+
+  private func answer(
+    of peer: WorkProofPeer,
+    artifactId: String,
+    startEpoch: UInt64,
+    ask: @escaping Ask
+  ) async throws -> WorkProofOwner? {
+    guard epoch == startEpoch else { throw CancellationError() }
+    let question = Question(place: peer.place, link: peer.link, artifactId: artifactId)
+    if let saidNoAt = absentAt[question], Date().timeIntervalSince(saidNoAt) < Self.absentKept { return nil }
+    if let running = pending[question] { return try await running.wait() }
+    let request = WorkProofCoalescedRequest<WorkProofOwner?>()
+    pending[question] = request
+    Task { @MainActor in
+      var result: Result<WorkProofOwner?, Error>
+      do {
+        result = .success(try await ask(peer).map {
+          WorkProofOwner(place: peer.place, machineName: peer.machineName, artifact: $0)
+        })
+      } catch {
+        result = .failure(error)
+      }
+      // Another account signed in meanwhile: `removeAll` answered the waiters.
+      guard self.epoch == startEpoch else { return }
+      self.pending.removeValue(forKey: question)
+      switch result {
+      case .success(let owner?):
+        // A faster copy has it too: its picture is on screen, so it stays the owner.
+        if let held = self.owners[artifactId], held.place != owner.place { result = .success(held) } else { self.keep(owner) }
+      case .success(nil):
+        if self.absentAt.count >= Self.limit {
+          self.absentAt = self.absentAt.filter { Date().timeIntervalSince($0.value) < Self.absentKept }
+          if self.absentAt.count >= Self.limit, let oldest = self.absentAt.min(by: { $0.value < $1.value }) {
+            self.absentAt.removeValue(forKey: oldest.key)
+          }
+        }
+        self.absentAt[question] = Date()
+      case .failure: break
+      }
+      request.finish(result)
+    }
+    return try await request.wait()
+  }
+
+  private func keep(_ owner: WorkProofOwner) {
+    let id = owner.artifact.id
+    order.removeAll { $0 == id }
+    order.append(id)
+    owners[id] = owner
+    while order.count > Self.limit { owners.removeValue(forKey: order.removeFirst()) }
+  }
+}
+
+/// What a citation says of a proof that no connected computer has. Nil when
+/// every computer was asked. The desktop's `proofElsewhereSentence`.
+func workProofElsewhereMessage(
+  _ search: WorkProofOwnerSearch,
+  awayHelpers: [String],
+  away: [String]
+) -> String? {
+  func list(_ names: [String], _ joiner: String) -> String {
+    names.count < 2 ? names.first ?? "" : names.dropLast().joined(separator: ", ") + " \(joiner) " + names[names.count - 1]
+  }
+  if case .unanswered(let names) = search { return "Couldn’t load this proof from \(list(names, "or"))." }
+  if !awayHelpers.isEmpty {
+    return "This proof may be on \(list(awayHelpers, "or")), which is not connected. It shows here once that computer is back."
+  }
+  guard !away.isEmpty else { return nil }
+  let names = away.count > 3 ? "\(away.count) computers" : list(away, "and")
+  return "None of your connected computers has this proof. \(names) \(away.count > 1 ? "are" : "is") not connected."
+}
+
 extension SyncService {
   /// Rows one proof list asks for; the broker allows up to 2,000.
   static let remoteChatProofPageSize = 500
@@ -591,12 +775,15 @@ extension SyncService {
 
   /// Owner-scoped lookup for a cited artifact within the same `(machineKey, ownerScope)`
   /// container (supporting cross-chat proof citations with zero network RTT when
-  /// already loaded by another chat of the same owner).
+  /// already loaded by another chat of the same owner). Nil for a record whose
+  /// file is gone there: another computer may have the file.
   func cachedOwnerProofArtifact(sessionId: String, artifactId: String) -> ComputerUseArtifactSummary? {
     let trimmedId = artifactId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty, let ownerKey = chatProofRoute(for: sessionId)?.ownerKey else { return nil }
     if let entry = WorkChatProofMetadataCache.shared.cachedEntry(for: ownerKey) {
-      if let owned = entry.artifacts.first(where: { $0.id == trimmedId }) { return owned }
+      if let owned = entry.artifacts.first(where: { $0.id == trimmedId }) {
+        return owned.fileIsGone == true ? nil : owned
+      }
       if let cited = entry.citedById[trimmedId] { return cited }
     }
     return WorkChatProofMetadataCache.shared.cachedArtifact(in: ownerKey.containerKey, artifactId: trimmedId)
@@ -673,10 +860,15 @@ extension SyncService {
         fallbackToActiveProjectScope: false,
         queueWhenOffline: false
       )
+      let gone = try self.artifactIdsWithoutFile(response)
       let parsed = try self.decodeArtifactSummaries(
         from: response,
         ownerId: route.ownerKey.sessionId
-      )
+      ).map { artifact in
+        var artifact = artifact
+        if gone.contains(artifact.id) { artifact.fileIsGone = true }
+        return artifact
+      }
       let artifacts = self.normalizedChatProofList(parsed)
       return (.loaded(artifacts), true)
     }
@@ -729,29 +921,13 @@ extension SyncService {
         return .unavailable
       }
 
-      let response = try await self.sendCommand(
-        action: action,
-        args: [
-          "artifactId": trimmedId,
-          "limit": 1,
-          "excludeMetadataKind": workProofExcludedMetadataKind,
-        ],
-        disconnectOnTimeout: false,
-        timeoutNanoseconds: Self.proofArtifactLookupTimeoutNanoseconds,
+      let found = try await self.readCitedProof(
+        trimmedId,
+        sessionId: route.ownerKey.sessionId,
         targetProjectId: route.targetProjectId,
-        targetProjectRootPath: route.targetProjectRootPath,
-        fallbackToActiveProjectScope: false,
-        queueWhenOffline: false
+        targetProjectRootPath: route.targetProjectRootPath
       )
-      let parsed = try self.decodeArtifactSummaries(
-        from: response,
-        ownerId: route.ownerKey.sessionId,
-        preserveSourceOwner: true
-      )
-      if let found = parsed.first(where: { $0.id == trimmedId && !workProofIsExcludedFromLists($0) }) {
-        return .found(found)
-      }
-      return .notFound
+      return found.map { .found($0) } ?? .notFound
     }
 
     if case .found(let found) = outcome,
@@ -759,6 +935,196 @@ extension SyncService {
       cache.storeCitedArtifact(found, for: route.ownerKey, expectedEpoch: startEpoch)
     }
     return outcome
+  }
+
+  // MARK: Proof on another computer
+
+  /// The other copy known to hold a proof this chat cites. Nil when the chat's
+  /// own copy has it, or while that computer is not one of this phone's.
+  func proofOwnerElsewhere(sessionId: String, artifactId: String) -> WorkProofOwner? {
+    guard let owner = WorkProofOwners.shared.owner(of: artifactId),
+          let route = chatProofRoute(for: sessionId), !route.isBot,
+          owner.place.machineKey != route.ownerKey.machineKey || owner.place.projectId != route.plainProjectId,
+          owner.place.machineKey == workspaceMachineKey || machineFleet?.connection(for: owner.place.machineKey) != nil,
+          cachedOwnerProofArtifact(sessionId: sessionId, artifactId: artifactId) == nil
+    else { return nil }
+    return owner
+  }
+
+  /// Looks for a cited proof that the chat's own copy does not have. Only
+  /// connected computers are asked; one that is off or asleep is named in the
+  /// message, never dialed and never woken. `ownFailed`: the chat's own copy gave
+  /// no answer, so the message names only computers that probably have the proof.
+  func findProofElsewhere(
+    sessionId: String,
+    artifactId: String,
+    ownFailed: Bool
+  ) async throws -> (owner: WorkProofOwner?, message: String?) {
+    if proofOwnerElsewhere(sessionId: sessionId, artifactId: artifactId) == nil {
+      WorkProofOwners.shared.forget(artifactId)
+    }
+    let places = proofPlacesElsewhere(for: sessionId)
+    let search = try await WorkProofOwners.shared.find(artifactId, peers: places.peers) { peer in
+      try await self.readCitedProof(artifactId, at: peer, sessionId: sessionId)
+    }
+    if case .found(let owner) = search { return (owner, nil) }
+    return (nil, workProofElsewhereMessage(search, awayHelpers: places.awayHelpers, away: ownFailed ? [] : places.away))
+  }
+
+  /// Its file did not load: whether that copy now says that it has no such proof.
+  /// False when it gives no answer.
+  func proofWasDeleted(_ owner: WorkProofOwner, sessionId: String) async -> Bool {
+    let peer = WorkProofPeer(place: owner.place, machineName: owner.machineName, tier: 0)
+    do {
+      return try await readCitedProof(owner.artifact.id, at: peer, sessionId: sessionId) == nil
+    } catch {
+      return false
+    }
+  }
+
+  /// Names one link to a computer. A computer paired again counts its links from the start, so its connection is named too.
+  private func proofLinkName(_ machineKey: String) -> String {
+    guard let link = machineFleet?.connection(for: machineKey) else { return "" }
+    return "\(link.incarnation).\(link.linkRevision)"
+  }
+
+  /// The links that a proof search can use now. A new one is a reason to ask again.
+  var proofPeerLinks: Set<String> {
+    var links = Set((machineFleet?.machines ?? []).filter(\.hasLink).map { machine in
+      return "\(machine.machineKey)#\(proofLinkName(machine.machineKey))#\(machine.rosterAnswered)"
+    })
+    if let workspaceMachineKey, connectionState == .connected {
+      links.insert("\(workspaceMachineKey)#\(connectionGeneration)")
+    }
+    return links
+  }
+
+  /// The other copies of the chat's repository, and the copies its helpers run
+  /// in. A folder that only shares the name is no copy.
+  private func proofPlacesElsewhere(
+    for sessionId: String
+  ) -> (peers: [WorkProofPeer], awayHelpers: [String], away: [String]) {
+    guard let route = chatProofRoute(for: sessionId), !route.isBot else { return ([], [], []) }
+    typealias Host = (key: String, name: String, live: Bool, link: String, isCloud: Bool, projects: [RemoteRosterProject])
+    var hosts: [Host] = ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
+      .filter { $0.machineKey != workspaceMachineKey }
+      .map { machine in
+        (machine.machineKey, machine.name, machine.hasLink, proofLinkName(machine.machineKey), machine.isCloud, machine.projects)
+      }
+    if let workspaceMachineKey {
+      hosts.append((
+        workspaceMachineKey, workspaceMachineDisplayName, canSendLiveRequests(),
+        "\(connectionGeneration)", isCloudFleetKey(workspaceMachineKey), rosterProjectsIncludingOlderChats
+      ))
+    }
+
+    let own = route.ownerKey.machineKey
+    let home = hosts.first { $0.key == own }?.projects.first { $0.projectId == route.plainProjectId }
+    var identity = workRepoIdentity(originUrl: home?.repoOriginUrl)
+    if identity == nil, own == workspaceMachineKey, let activeProject, activeProject.id == route.plainProjectId {
+      identity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
+    }
+    let gitHost = workRepoHost(originUrl: home?.repoOriginUrl)
+    func isCopy(_ project: RemoteRosterProject) -> Bool {
+      if let accountId = home?.accountProjectId, project.accountProjectId == accountId { return true }
+      guard let identity, workRepoIdentity(originUrl: project.repoOriginUrl) == identity else { return false }
+      return gitHost == nil || workRepoHost(originUrl: project.repoOriginUrl) == gitHost
+    }
+
+    // The chats below this one: its helpers, and theirs.
+    var children: [String: [String]] = [:]
+    for host in hosts {
+      for project in host.projects {
+        for chat in project.chats {
+          guard let parent = workParentChatRowId(chat.orchestrationParentSessionId ?? chat.launchedBySessionId) else { continue }
+          children[parent, default: []].append(chat.id)
+        }
+      }
+    }
+    var helpers = Set<String>()
+    var next = children[route.ownerKey.sessionId] ?? []
+    while let id = next.popLast() {
+      if helpers.insert(id).inserted { next += children[id] ?? [] }
+    }
+
+    var peers: [WorkProofPeer] = []
+    var awayHelpers: [String] = []
+    var away: [String] = []
+    for host in hosts {
+      for project in host.projects where host.key != own || project.projectId != route.plainProjectId {
+        let hasHelper = !helpers.isEmpty && project.chats.contains { helpers.contains($0.id) }
+        guard hasHelper || isCopy(project) else { continue }
+        if host.live {
+          peers.append(WorkProofPeer(
+            place: SyncRemoteMachineChat(machineKey: host.key, projectId: project.projectId, rootPath: project.rootPath ?? ""),
+            machineName: host.name,
+            // A cloud computer last: its cited pictures are read from the
+            // account first, and a read is work for a computer that wants to rest.
+            tier: host.isCloud ? 2 : hasHelper ? 0 : 1,
+            link: host.link
+          ))
+        } else if host.key != own {
+          if hasHelper { awayHelpers.append(host.name) } else { away.append(host.name) }
+        }
+      }
+    }
+    var seen = Set<String>()
+    awayHelpers = awayHelpers.filter { seen.insert($0).inserted }
+    away = away.filter { seen.insert($0).inserted }
+    return (peers, awayHelpers, away)
+  }
+
+  /// Asks one other copy for a proof by id, in its own project there.
+  func readCitedProof(
+    _ artifactId: String,
+    at peer: WorkProofPeer,
+    sessionId: String
+  ) async throws -> ComputerUseArtifactSummary? {
+    let place = peer.place
+    let onWorkspace = place.machineKey == workspaceMachineKey
+    let action = "computerUse.listArtifacts"
+    guard onWorkspace
+      ? supportsRemoteAction(action)
+      : machineFleet?.connection(for: place.machineKey)?.supportsAction(action) == true
+    else {
+      throw NSError(domain: "ADE", code: 17, userInfo: [
+        NSLocalizedDescriptionKey: "Update \(Brand.name) on \(peer.machineName) to load proof.",
+      ])
+    }
+    return try await readCitedProof(
+      artifactId,
+      sessionId: sessionId,
+      targetProjectId: onWorkspace
+        ? place.projectId
+        : syncFleetMarkedProjectId(machineKey: place.machineKey, projectId: place.projectId),
+      targetProjectRootPath: syncNormalizedProjectRootScope(place.rootPath)
+    )
+  }
+
+  private func readCitedProof(
+    _ artifactId: String,
+    sessionId: String,
+    targetProjectId: String?,
+    targetProjectRootPath: String?
+  ) async throws -> ComputerUseArtifactSummary? {
+    let response = try await sendCommand(
+      action: "computerUse.listArtifacts",
+      args: [
+        "artifactId": artifactId,
+        "limit": 1,
+        "excludeMetadataKind": workProofExcludedMetadataKind,
+      ],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: Self.proofArtifactLookupTimeoutNanoseconds,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: targetProjectRootPath,
+      fallbackToActiveProjectScope: false,
+      queueWhenOffline: false
+    )
+    // A copy can hold the record of a file that is gone: another copy may still have the file.
+    guard try !artifactIdsWithoutFile(response).contains(artifactId) else { return nil }
+    return try decodeArtifactSummaries(from: response, ownerId: sessionId, preserveSourceOwner: true)
+      .first { $0.id == artifactId && !workProofIsExcludedFromLists($0) }
   }
 
   /// Authoritative chat proof list from the owning machine. Nil when the host
@@ -808,6 +1174,13 @@ extension SyncService {
       return decoded
     }
     throw Self.malformedProofListResponseError()
+  }
+
+  /// The rows whose file the answering computer does not have.
+  private func artifactIdsWithoutFile(_ response: Any) throws -> Set<String> {
+    Set(try decodeArtifactRows(response).compactMap { row in
+      (row["availability"] as? String ?? "available") == "available" ? nil : row["id"] as? String
+    })
   }
 
   private func decodeArtifactSummaries(

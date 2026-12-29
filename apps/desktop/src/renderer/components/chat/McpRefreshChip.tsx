@@ -75,32 +75,45 @@ export function McpRefreshChip({
     }
     // The chat's machine is not known yet: there is nothing to compare, and
     // the effect runs again when the pin arrives.
-    if (!pinRef.current) {
+    const currentPin = pinRef.current;
+    if (!currentPin) {
       setAnswer(null);
       return undefined;
     }
     let active = true;
-    void withChatPin(pinRef.current, (chatPin) => read({ chatSessionId: sessionId }, chatPin))
-      .then((next) => {
-        if (!active) return;
-        const missing = Array.isArray(next?.missing) ? next.missing : [];
-        const changed = Array.isArray(next?.changed) ? next.changed : [];
-        setAnswer({
-          sessionId,
-          changes: {
-            added: missing.filter((name) => !changed.includes(name)),
-            changed,
-            removed: Array.isArray(next?.removed) ? next.removed : [],
-          },
-          needsSignIn: Array.isArray(next?.needsSignIn) ? next.needsSignIn.filter((name) => typeof name === "string") : [],
-          signInKeys: next?.signInKeys ?? {},
+    const fetchStatus = () => {
+      void withChatPin(currentPin, (chatPin) => read({ chatSessionId: sessionId }, chatPin))
+        .then((next) => {
+          if (!active) return;
+          const missing = Array.isArray(next?.missing) ? next.missing : [];
+          const changed = Array.isArray(next?.changed) ? next.changed : [];
+          setAnswer({
+            sessionId,
+            changes: {
+              added: missing.filter((name) => !changed.includes(name)),
+              changed,
+              removed: Array.isArray(next?.removed) ? next.removed : [],
+            },
+            needsSignIn: Array.isArray(next?.needsSignIn) ? next.needsSignIn.filter((name) => typeof name === "string") : [],
+            signInKeys: next?.signInKeys ?? {},
+          });
+        })
+        .catch((error: unknown) => {
+          // No chip is the safe fallback; report why the read failed.
+          captureError(error, { fingerprint: ["mcp_refresh_chip", "chat_status_read"] });
+          if (active) setAnswer(null);
         });
-      })
-      .catch((error: unknown) => {
-        // No chip is the safe fallback; report why the read failed.
-        captureError(error, { fingerprint: ["mcp_refresh_chip", "chat_status_read"] });
-        if (active) setAnswer(null);
-      });
+    };
+    // Defer the MCP drift/sign-in chip probe on remote/web switches so it never
+    // competes with `chat.openBundle` on the relay and cancels on quick switches.
+    if (currentPin.kind === "remote") {
+      const timer = window.setTimeout(fetchStatus, 350);
+      return () => {
+        active = false;
+        window.clearTimeout(timer);
+      };
+    }
+    fetchStatus();
     return () => { active = false; };
     // A rebuilt pin with the same key is the same machine.
     // eslint-disable-next-line react-hooks/exhaustive-deps
