@@ -130,8 +130,8 @@ final class CloudAccountRequestTests: XCTestCase {
         name: "sign-in: start with the free model instead",
         path: "/cloud/launches/launch-3/free-model",
         answer: #"{"launchId":"launch-3","state":"waiting_for_sign_in"}"#,
-        call: { _ = try await $0.startLaunchOnFreeModel("launch-3") },
-        expected: [:],
+        call: { _ = try await $0.startLaunchOnFreeModel("launch-3", modelId: "opencode/ade-free/deepseek-v4.1-flash") },
+        expected: ["modelId": "opencode/ade-free/deepseek-v4.1-flash"],
         absent: ["pin", "machineKey"]
       ),
       Case(
