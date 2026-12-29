@@ -21,29 +21,30 @@ import type { ToolMachine } from "./useToolMachines";
  * answers (`rereadKey`). No timer.
  */
 
-export type RemoteDeviceProbe = "running" | "off" | "unknown";
+export type RemoteDeviceProbe = "running" | "starting" | "off" | "unknown";
 
 type Target = { kind: DeviceKind; laneId: string; pin: OpenProjectBinding; useKey: string };
 
-async function readProbe(kind: DeviceKind, laneId: string, pin: OpenProjectBinding): Promise<boolean> {
+async function readProbe(kind: DeviceKind, laneId: string, pin: OpenProjectBinding): Promise<RemoteDeviceProbe> {
+  const read = (running: boolean): RemoteDeviceProbe => (running ? "running" : "off");
   switch (kind) {
     case "ios": {
       const listed = await window.ade?.iosSimulator?.deviceList?.({ laneId, installed: true, known: true }, pin);
-      return laneDeviceBooted(listed ?? null);
+      return read(laneDeviceBooted(listed ?? null));
     }
     case "android": {
       const status = await window.ade?.androidEmulator?.getStatus?.({ laneId, known: true }, pin);
       const state = status?.lane?.state;
-      return state === "booted" || state === "starting";
+      return state === "starting" ? "starting" : read(state === "booted");
     }
     case "screen": {
       const status = await window.ade?.macDesktop?.getStatus?.({ laneId, startDriver: false }, pin);
-      return Boolean(status?.display);
+      return read(Boolean(status?.display));
     }
     case "app": {
       const status = await window.ade?.appControl?.getStatus?.({ laneId }, pin);
       const session = status?.activeSession;
-      return Boolean(session && !["stopped", "exited", "failed"].includes(session.status));
+      return read(Boolean(session && !["stopped", "exited", "failed"].includes(session.status)));
     }
   }
 }
@@ -100,11 +101,9 @@ export function useRemoteDeviceProbes(args: {
       const read = () => {
         const mine = ++seq;
         void readProbe(target.kind, target.laneId, target.pin)
-          .then((running) => {
+          .then((probe) => {
             if (cancelled || mine !== seq) return;
-            setProbes((current) => (current[target.kind] === (running ? "running" : "off")
-              ? current
-              : { ...current, [target.kind]: running ? "running" : "off" }));
+            setProbes((current) => (current[target.kind] === probe ? current : { ...current, [target.kind]: probe }));
           })
           .catch(() => {
             if (cancelled || mine !== seq) return;

@@ -805,10 +805,10 @@ struct WorkIosDeviceToolTabView: View {
   private var cloudIphoneStage: some View {
     let words = CloudBalanceWords(accountStore.account)
     let isReady = cloudStatus?.isReady == true
-    let isStarting = cloudStatus?.isStarting == true || startingCloud
-    let deviceName = cloudIphoneDeviceName(cloudStatus?.phone?.device)
+    let isStarting = cloudStatus?.isStarting == true
 
-    if isReady, let syncService {
+    // One viewer from the boot to the picture, so its clock runs on.
+    if isReady || isStarting, let syncService {
       #if DEBUG
       let previewPhone: CloudIphoneStatus? = {
         if case .cloudIphone(let p)? = WorkSessionDestinationView.fixtureStagePreview(.cloudIphone) {
@@ -843,18 +843,22 @@ struct WorkIosDeviceToolTabView: View {
       .environment(\.liveStageEmbeddedInDrawer, true)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       #endif
+    } else if startingCloud || isStarting {
+      DeviceBootView(
+        name: cloudIphoneDeviceName(cloudStatus?.phone?.device),
+        subtitle: Brand.cloudName,
+        step: .booting
+      )
     } else {
       let minsHint = cloudPhoneMinutesShown(cloudStatus?.minutes, account: accountStore.account).map { words.phoneLeft($0).text }
       WorkToolStateView(
         tab: .ios,
-        title: isStarting ? "Starting \(Brand.cloudName) iPhone…" : "\(Brand.cloudName) iPhone",
-        subtitle: isStarting
-          ? "Provisioning \(deviceName). It will appear live right here as soon as it boots."
-          : "Boot a cloud iPhone with zero local Xcode setup. \(minsHint.map { "\($0)." } ?? "")",
-        loading: isStarting || (loading && cloudStatus == nil),
-        primaryTitle: isStarting ? nil : "Start \(Brand.cloudName) iPhone",
+        title: "\(Brand.cloudName) iPhone",
+        subtitle: "Boot a cloud iPhone with zero local Xcode setup. \(minsHint.map { "\($0)." } ?? "")",
+        loading: loading && cloudStatus == nil,
+        primaryTitle: "Start \(Brand.cloudName) iPhone",
         primarySymbol: "iphone.gen3",
-        onPrimary: isStarting ? nil : {
+        onPrimary: {
           Task { await startCloudIphone() }
         }
       )
@@ -1161,7 +1165,8 @@ struct WorkAndroidDeviceToolTabView: View {
         )
       case .lane(let targetLane, let machineName, _):
         let matchedAndroid = androidStatusLaneId == targetLane ? androidStatus : nil
-        let isUp = matchedAndroid.flatMap { androidDeviceState($0) } == "booted" || hintMatchesTarget(targetLane)
+        // The viewer draws the boot too, then carries on into the picture.
+        let isUp = ["booted", "starting"].contains(androidDeviceState(matchedAndroid)) || hintMatchesTarget(targetLane)
         if isUp {
           #if DEBUG
           let preview: AndroidDeviceViewerPreview? = {

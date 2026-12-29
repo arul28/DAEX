@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -56,7 +57,8 @@ import {
 } from "./workTools";
 import { useDeviceMachinePin } from "../apple/useDeviceMachinePin";
 import { useToolMachines } from "./useToolMachines";
-import { useChatToolActivity } from "./useChatToolActivity";
+import { useChatToolActivity, type ToolActivity } from "./useChatToolActivity";
+import { useCloudPhoneReady } from "../../state/cloudPhoneLive";
 import { useAgentBrowserPresenceSince } from "./agentBrowserPresence";
 import { useRemoteShellCount } from "./useRemoteShellCount";
 import { useRemoteDeviceProbes } from "./useRemoteDeviceProbes";
@@ -82,6 +84,24 @@ import { machineErrorText } from "../../lib/machineErrorText";
 
 /** An agent whose last call on a device is this recent still uses it. */
 const AGENT_DEVICE_USE_MS = 2 * 60_000;
+
+/** The agent works in short calls: between two of them the device is still its own. */
+function agentStillUses(act: ToolActivity | null | undefined, turnRunning: boolean): boolean {
+  return turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS);
+}
+
+/** `agentStillUses` for the row above the device, drawn again when the last call is no longer recent. */
+function useAgentUsesDevice(act: ToolActivity | null, turnRunning: boolean): boolean {
+  const [, expired] = useReducer((count: number) => count + 1, 0);
+  const recentUntil = turnRunning && act && !act.running ? act.at + AGENT_DEVICE_USE_MS : null;
+  useEffect(() => {
+    const left = recentUntil == null ? 0 : recentUntil - Date.now();
+    if (left <= 0) return undefined;
+    const timer = window.setTimeout(expired, left + 50);
+    return () => window.clearTimeout(timer);
+  }, [recentUntil]);
+  return agentStillUses(act, turnRunning);
+}
 
 /** Escape returns to the picker, but only from inside the pane — see `work.tools.picker`. */
 const TOOLS_PICKER_BINDING_ID = "work.tools.picker";
@@ -468,8 +488,12 @@ export function WorkSidebar({
     }
     return keys;
   }, [activityByTool]);
-  const pickerVisible = active && !effectiveTool;
-  const remoteProbes = useRemoteDeviceProbes({ active: pickerVisible, remoteWork, chosenRemote, rereadKeys });
+  // The picker's cards say it, and so does the row above a device open on another machine.
+  const openDeviceElsewhere = DEVICE_KIND_ORDER.some((kind) => {
+    const remote = chosenRemote[kind];
+    return remote != null && !remote.isCloudIphone && deviceKindTool(kind, remote) === effectiveTool;
+  });
+  const remoteProbes = useRemoteDeviceProbes({ active: active && (!effectiveTool || openDeviceElsewhere), remoteWork, chosenRemote, rereadKeys });
   // A turn of the chat the pane serves runs now: the row says so, or one of
   // its tool calls is still out.
   const turnRunning = Boolean(
@@ -723,12 +747,24 @@ export function WorkSidebar({
     onCleanUp: catalogState.onCleanUp,
   }), [catalogState.cleaningUp, catalogState.leftovers, catalogState.onCleanUp, tiles]);
 
-  // The rows above an open tool (`WorkToolPanelBar`): its notes to the agent
+  // The row above an open tool (`WorkToolPanelBar`): its notes to the agent
   // and the take-over are `useToolHandoff`'s.
   const openTile = effectiveTool ? tiles.find((tile) => tile.tool === effectiveTool) ?? null : null;
   const openHold = handoff.holdFor(openTile?.tool);
   // A hold outranks what the agent does: the row is the hold's, the machine menu the person's.
-  const barMode: PanelBarMode = !openHold && openTile?.agentNow ? "agent" : "free";
+  const openAct = openTile?.kind ? activityByTool[DEVICE_KINDS[openTile.kind].activity] ?? null : null;
+  const agentUsesDevice = useAgentUsesDevice(openAct, turnRunning);
+  const barMode: PanelBarMode = !openHold && (openTile?.agentNow || agentUsesDevice) ? "agent" : "free";
+  const cloudPhoneReady = useCloudPhoneReady();
+  const openDeviceLive = (() => {
+    const kind = openTile?.kind;
+    if (!openTile || !kind) return true;
+    if (openTile.machine?.isCloudIphone) return cloudPhoneReady;
+    if (!chosenRemote[kind]) return laneStatuses[openTile.tool]?.live === true;
+    // Not read yet, or out of reach: an agent that drives it is taken at its word.
+    const probe = remoteProbes[kind] ?? "unknown";
+    return probe === "running" || probe === "unknown";
+  })();
   const openHeld = openHold?.phase === "held";
   const { takeOver, touch } = handoff;
   // A device answers the first tap, scroll or key that reaches it, and from
@@ -756,9 +792,7 @@ export function WorkSidebar({
     if (!toolFrame || !openTile || !kind || !panelSessionId) return;
     const onDeviceInput = (event: Event) => {
       const continuous = (event as CustomEvent<{ continuous?: boolean }>).detail?.continuous === true;
-      // The agent works in short calls: between two of them the device is still its own.
-      const act = activityByTool[DEVICE_KINDS[kind].activity];
-      touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS), { continuous });
+      touch(openTile, agentStillUses(activityByTool[DEVICE_KINDS[kind].activity], turnRunning), { continuous });
     };
     toolFrame.addEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
     return () => toolFrame.removeEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
@@ -769,6 +803,7 @@ export function WorkSidebar({
       tile={openTile}
       mode={barMode}
       hold={openHold}
+      deviceLive={openDeviceLive}
       machines={toolMachines.machines}
       cloudIphone={toolMachines.cloudIphone}
       canChoose={catalogState.canChoose}

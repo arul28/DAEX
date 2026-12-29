@@ -135,21 +135,25 @@ export function applyBrowserMockToolUse(api: AnyApi, deps: { sessions: any[] }):
 
   // The account's cloud iPhone, on for 25 minutes, opened by a person, with what it builds with, what it can do and
   // this period's phones (the Dusk card's line, matrix and recent runs). `?mockPhoneStopping=1`: in its last 15 minutes.
-  const stopping = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("mockPhoneStopping") === "1";
+  // `?mockPhoneBuilding=1`: starting up while compiling an app, showing the live build progress card.
+  const searchParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const stopping = searchParams?.get("mockPhoneStopping") === "1";
+  const building = searchParams?.get("mockPhoneBuilding") === "1";
   const phone: AnyApi = {
     access: "on",
     minutes: { included: 300, used: 58, left: 242, usedSeconds: 58 * 60 + 12 },
     phone: {
       id: "mock-phone-1",
-      state: "ready",
+      state: building ? "starting" : "ready",
       device: "iphone",
-      readyAt: now - (stopping ? 108 : 25) * 60_000,
+      readyAt: building ? null : now - (stopping ? 108 : 25) * 60_000,
       queueUntil: null,
       endReason: null,
-      stopNotice: stopping ? "This phone stops in 12 minutes (its 2-hour limit). A new one starts on your next command." : null,
+      stopNotice: !building && stopping ? "This phone stops in 12 minutes (its 2-hour limit). A new one starts on your next command." : null,
       personAt: now - 4 * 60_000,
       idleSeconds: 300,
     },
+    ...(building ? { build: { tool: "app_run", seconds: 14, line: "Compiling Swift source files (18/24) — ContentView.swift", logLink: null } } : {}),
     abilities: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook"],
     toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: ["metal"] }],
     recent: [

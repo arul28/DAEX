@@ -89,7 +89,7 @@ function readCadence(status: CloudPhoneStatusView | null, failed: boolean): numb
 
 function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   // The account's phone, as any surface of this window last read it.
-  const status = useCloudPhoneLive().status;
+  const { status, readAt } = useCloudPhoneLive();
   const [error, setError] = useState<string | null>(null);
   // The account's live phone, read from the account server (no pin) when the
   // chat's machine can't answer (asleep, offline): the phone keeps costing, so
@@ -133,7 +133,7 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
   }, [cadence, hidden, refresh]);
   // A stop that went through: the phone is no longer stranded (the next read says so too).
   const forgetStranded = useCallback(() => setStranded(null), []);
-  return { status, error, stranded, forgetStranded, refresh };
+  return { status, readAt, error, stranded, forgetStranded, refresh };
 }
 
 function livePhoneOf(phone: { id: string; state: string } | null | undefined): { id: string } | null {
@@ -202,7 +202,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
  * Start / Stop. Always on the chat's machine (`pin`).
  */
 function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
-  const { status, error: statusError, stranded, forgetStranded, refresh } = useCloudPhoneStatus(pin, hidden);
+  const { status, readAt, error: statusError, stranded, forgetStranded, refresh } = useCloudPhoneStatus(pin, hidden);
   // The account (already read for the header's meter): the iPhone has no
   // minutes of its own and draws from the credits. Account level, no pin.
   const account = useCloudAccount();
@@ -244,6 +244,8 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const minutes = status?.minutes ?? null;
   return {
     status,
+    /** When `status` was read (ms). */
+    readAt,
     /** When the billing period ends and the credits refill (ms), when known. */
     periodEnd: account?.billing?.periodEnd ?? null,
     /** Extra credits are on: the iPhone may still start with the included credits used up. */
@@ -406,9 +408,15 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
   );
 }
 
+/** What the phone's running job is, in words (`JOB_TOOLS` of the phone's driver). */
+function cloudPhoneJobLabel(tool: string): string {
+  if (tool === "tests_run") return "Running tests";
+  return tool === "app_control" ? "Opening the app" : "Building the app";
+}
+
 /** Every viewport but the live phone: reading, not on this account, off, or starting. */
 function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): ReactNode | null {
-  const { status, off, minutesLine, model, family, ready, run } = control;
+  const { status, readAt, off, minutesLine, model, family, ready, run } = control;
   if (!status) return <PaneMessage title={`${BRAND.CLOUD_NAME} iPhone`} description="Reading this account's cloud iPhone…" />;
   if (status.access !== "on") {
     return <PaneMessage title={`${BRAND.CLOUD_NAME} iPhone`} description={status.reason} />;
@@ -429,6 +437,13 @@ function cloudPhoneIdleViewport(control: CloudPhoneControl, showing: boolean): R
         isNew
         family={family}
         stage={ready ? "streaming" : "starting"}
+        // The reads are up to 30 s apart: the card's clock runs from when the job began.
+        build={status.build ? {
+          label: cloudPhoneJobLabel(status.build.tool),
+          startedAt: readAt - status.build.seconds * 1_000,
+          line: status.build.line,
+          logLink: status.build.logLink,
+        } : null}
         onRetry={() => void run("start")}
       />
     );

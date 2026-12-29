@@ -1,12 +1,11 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { CaretDown, Check } from "@phosphor-icons/react";
-import type { CSSProperties } from "react";
 import type { DeviceKind } from "../../../shared/types/deviceSources";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { cn } from "../ui/cn";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { Spinner } from "../ui/Spinner";
-import { WORK_TOOL_CHROME_CHIP, WORK_TOOL_CHROME_ROW } from "./workToolChrome";
+import { WORK_TOOL_CHROME_CHIP } from "./workToolChrome";
 import { chatCloudKind, DEVICE_KINDS, machinesForKind, toolMachineInText, toolMachineLabel } from "./workToolCatalog";
 import type { CatalogCardView } from "./useWorkToolCatalog";
 import type { ToolMachine, ToolMachines } from "./useToolMachines";
@@ -28,18 +27,20 @@ export function toolNoun(tile: Pick<CatalogCardView, "kind" | "label">): string 
 export type PanelBarMode = "agent" | "free";
 
 /**
- * The rows above an open tool.
+ * The one row above an open tool (`ToolHoldBar`): the machine menu on the
+ * left, who has the tool on the right.
  *
- * - The agent is using it (`agent`): what it is doing, and Take over. The
+ * - The agent is using it (`agent`): what it is doing, and Take over once the
+ *   device is up (`deviceLive`): nothing can be taken over while it boots. The
  *   machine menu ASKS the agent: a pick sends it a note ("Please switch the
  *   Apple simulator to …") on the chat's own send path, and changes nothing
  *   itself. The agent keeps its turn.
- * - The agent handed it over or the person took it (`hold`): the hold row
- *   (`ToolHoldBar`). A hold lives on the brain that runs the chat,
+ * - The agent handed it over or the person took it (`hold`): why, for how
+ *   long, and Take over or the hand back. A hold lives on the brain that runs the chat,
  *   which refuses the agent's actions on the tool until the hand back,
  *   whichever provider runs the agent.
  * - Nobody is (`free`): for a device, the machine it runs on, switched in
- *   place. A switch is this chat's device choice (`chat.setDeviceSource`, the
+ *   place, and nothing else: the person can just use the device. A switch is this chat's device choice (`chat.setDeviceSource`, the
  *   setting `ade devices use` writes), so the tile, this row and the agent's
  *   next command agree. When the chat's brain cannot keep a choice
  *   (`viewOnly`), a pick changes only what this panel shows.
@@ -48,6 +49,7 @@ export function WorkToolPanelBar({
   tile,
   mode,
   hold,
+  deviceLive,
   machines,
   cloudIphone,
   canChoose,
@@ -63,6 +65,8 @@ export function WorkToolPanelBar({
   mode: PanelBarMode;
   /** The person holds the tool, or the agent handed it over: outranks `mode`. */
   hold: ToolHold | null;
+  /** The device is up (always true for a tool that is not a device). False while it is off or booting. */
+  deviceLive: boolean;
   machines: readonly ToolMachine[];
   /** The account's ADE Cloud iPhone (`useToolMachines`): listed only when it is on; "update" says to update the chat's machine. */
   cloudIphone: ToolMachines["cloudIphone"];
@@ -80,45 +84,32 @@ export function WorkToolPanelBar({
   onHandBack: HandBackHandler;
 }) {
   const noun = toolNoun(tile);
-  // A hands-on tool offers Take over while it is open, idle or not: the
-  // person may want it before the agent reaches for it.
-  const holdable = holdKindForWorkTool(tile.tool) != null && onTakeOver != null;
-  // Idle, the person can just use it: Take over is not needed for that.
-  const idleLine = mode === "free" ? `not using the ${noun}. You can use it now.` : null;
-  const head = !hold && mode === "free" && !holdable ? null : (
+  const kind = tile.kind;
+  const holdable = holdKindForWorkTool(tile.tool) != null;
+  return (
     <ToolHoldBar
       noun={noun}
       color={tile.color}
       hold={hold}
-      agentActivity={hold ? null : mode === "agent" ? tile.activity?.text ?? `using the ${noun}` : idleLine}
-      agentIdle={!hold && mode === "free"}
-      onTakeOver={onTakeOver}
+      agentActivity={deviceLive && mode === "agent" ? tile.activity?.text ?? `using the ${noun}` : null}
+      leading={kind ? (
+        <MachineMenu
+          tile={tile}
+          kind={kind}
+          machines={machines}
+          cloudIphoneNeedsUpdate={cloudIphone === "update"}
+          asking={mode === "agent"}
+          canChoose={canChoose}
+          viewOnly={viewOnly}
+          chooseUnavailableReason={chooseUnavailableReason}
+          pendingMachineKey={mode === "agent" ? null : pendingMachineKey}
+          onPick={(machine) => (mode === "agent" ? onAskMachine(kind, machine) : onChooseMachine(kind, machine))}
+        />
+      ) : null}
+      // An agent that asked for the person is answered whatever the device does.
+      onTakeOver={holdable && (deviceLive || hold) ? onTakeOver : null}
       onHandBack={onHandBack}
     />
-  );
-  const style = { ["--tool-color" as string]: tile.color } as CSSProperties;
-
-  const kind = tile.kind;
-  const machineRow = kind && hold?.phase !== "held" ? (
-    <MachineRow
-      tile={tile}
-      kind={kind}
-      machines={machines}
-      cloudIphoneNeedsUpdate={cloudIphone === "update"}
-      asking={mode === "agent"}
-      canChoose={canChoose}
-      viewOnly={viewOnly}
-      chooseUnavailableReason={chooseUnavailableReason}
-      pendingMachineKey={mode === "agent" ? null : pendingMachineKey}
-      onPick={(machine) => (mode === "agent" ? onAskMachine(kind, machine) : onChooseMachine(kind, machine))}
-    />
-  ) : null;
-  if (!head && !machineRow) return null;
-  return (
-    <div style={style} className="shrink-0">
-      {head}
-      {machineRow}
-    </div>
   );
 }
 
@@ -167,7 +158,7 @@ function useCloudIphonePrice(listed: boolean): { short: string; full: string } |
  * moves the device there, or asks the agent to (`asking`). Reasons and prices
  * are lines in the menu, so none of them is cut off in a narrow pane.
  */
-function MachineRow({
+function MachineMenu({
   tile,
   kind,
   machines,
@@ -211,59 +202,57 @@ function MachineRow({
   ].filter((note): note is string => Boolean(note));
   const label = shown ? toolMachineLabel(shown) : "Pick a computer";
   return (
-    <div className={cn(WORK_TOOL_CHROME_ROW, "px-2")} data-testid="work-tool-machine-bar">
-      <DropdownMenu.Root>
-        <DropdownMenu.Trigger asChild>
-          <button
-            type="button"
-            aria-label={going ? `Switching the ${noun} to ${toolMachineInText(going)}` : shown ? `${tile.label} on ${toolMachineInText(shown)}. Change computer` : label}
-            aria-busy={pendingMachineKey ? true : undefined}
-            className={cn(WORK_TOOL_CHROME_CHIP, "data-[state=open]:bg-fg/[0.09] data-[state=open]:text-fg")}
-            data-testid="work-tool-machine-menu"
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button
+          type="button"
+          aria-label={going ? `Switching the ${noun} to ${toolMachineInText(going)}` : shown ? `${tile.label} on ${toolMachineInText(shown)}. Change computer` : label}
+          aria-busy={pendingMachineKey ? true : undefined}
+          className={cn(WORK_TOOL_CHROME_CHIP, "data-[state=open]:bg-fg/[0.09] data-[state=open]:text-fg")}
+          data-testid="work-tool-machine-menu"
+        >
+          {pendingMachineKey ? <Spinner /> : shown ? <MachineOsMark machine={shown} size={12} /> : null}
+          <span className="min-w-0 truncate">{label}</span>
+          {shown && !shown.online ? <span className="shrink-0 text-[11px] font-normal text-muted-fg">offline</span> : null}
+          <CaretDown size={10} weight="bold" aria-hidden="true" className="shrink-0 text-muted-fg" />
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content align="start" sideOffset={4} className={MENU_CONTENT_CLASS}>
+          <DropdownMenu.Label className="px-2 pb-1 pt-1.5 text-[11.5px] text-muted-fg">{menuHeading(noun, asking, viewOnly)}</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup
+            value={chosen?.key ?? ""}
+            onValueChange={(key) => {
+              const machine = find(key);
+              if (machine && machine !== chosen) onPick(machine);
+            }}
           >
-            {pendingMachineKey ? <Spinner /> : shown ? <MachineOsMark machine={shown} size={12} /> : null}
-            <span className="min-w-0 truncate">{label}</span>
-            {shown && !shown.online ? <span className="shrink-0 text-[11px] font-normal text-muted-fg">offline</span> : null}
-            <CaretDown size={10} weight="bold" aria-hidden="true" className="shrink-0 text-muted-fg" />
-          </button>
-        </DropdownMenu.Trigger>
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content align="start" sideOffset={4} className={MENU_CONTENT_CLASS}>
-            <DropdownMenu.Label className="px-2 pb-1 pt-1.5 text-[11.5px] text-muted-fg">{menuHeading(noun, asking, viewOnly)}</DropdownMenu.Label>
-            <DropdownMenu.RadioGroup
-              value={chosen?.key ?? ""}
-              onValueChange={(key) => {
-                const machine = find(key);
-                if (machine && machine !== chosen) onPick(machine);
-              }}
-            >
-              {able.map((machine) => (
-                <DropdownMenu.RadioItem
-                  key={machine.key}
-                  value={machine.key}
-                  className={MENU_ITEM_CLASS}
-                  // A switch still out holds the menu: one answer, not one per click.
-                  disabled={machine !== chosen && (!enabled || Boolean(pendingMachineKey))}
-                  title={machine.isCloudIphone && cloudIphonePrice ? `It uses ${cloudIphonePrice.full}.` : undefined}
-                  data-machine-key={machine.key}
-                >
-                  <MachineOsMark machine={machine} size={12} />
-                  <span className="min-w-0 flex-1 truncate">{toolMachineLabel(machine)}</span>
-                  {machine.isCloudIphone && cloudIphonePrice ? <span className="shrink-0 text-muted-fg">{cloudIphonePrice.short}</span> : null}
-                  {!machine.online ? <span className="shrink-0 text-muted-fg">offline</span> : null}
-                  <span className="inline-flex w-3 shrink-0 justify-center">
-                    <DropdownMenu.ItemIndicator><Check size={11} weight="bold" /></DropdownMenu.ItemIndicator>
-                  </span>
-                </DropdownMenu.RadioItem>
-              ))}
-            </DropdownMenu.RadioGroup>
-            {notes.length ? <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} /> : null}
-            {notes.map((note) => (
-              <p key={note} className="px-2 py-1 leading-[16px] text-muted-fg">{note}</p>
+            {able.map((machine) => (
+              <DropdownMenu.RadioItem
+                key={machine.key}
+                value={machine.key}
+                className={MENU_ITEM_CLASS}
+                // A switch still out holds the menu: one answer, not one per click.
+                disabled={machine !== chosen && (!enabled || Boolean(pendingMachineKey))}
+                title={machine.isCloudIphone && cloudIphonePrice ? `It uses ${cloudIphonePrice.full}.` : undefined}
+                data-machine-key={machine.key}
+              >
+                <MachineOsMark machine={machine} size={12} />
+                <span className="min-w-0 flex-1 truncate">{toolMachineLabel(machine)}</span>
+                {machine.isCloudIphone && cloudIphonePrice ? <span className="shrink-0 text-muted-fg">{cloudIphonePrice.short}</span> : null}
+                {!machine.online ? <span className="shrink-0 text-muted-fg">offline</span> : null}
+                <span className="inline-flex w-3 shrink-0 justify-center">
+                  <DropdownMenu.ItemIndicator><Check size={11} weight="bold" /></DropdownMenu.ItemIndicator>
+                </span>
+              </DropdownMenu.RadioItem>
             ))}
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu.Root>
-    </div>
+          </DropdownMenu.RadioGroup>
+          {notes.length ? <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} /> : null}
+          {notes.map((note) => (
+            <p key={note} className="px-2 py-1 leading-[16px] text-muted-fg">{note}</p>
+          ))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
   );
 }

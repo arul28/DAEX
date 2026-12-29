@@ -805,7 +805,8 @@ cover dismisses the companion and keeps the original viewer mounted.
 
 - **Watching** is the default. The viewer fills the stage edge-to-edge with one
   draggable, tuckable Floating Orb (`LiveStageMenuButton` -> `LiveStageOrbMenu`
-  in `LiveStageOrbMenu.swift`) holding Take over, Placement (`Beside`, `Above`,
+  in `LiveStageOrbMenu.swift`) holding Take over ("Control simulator" while no
+  agent uses it), Placement (`Beside`, `Above`,
   `Full`), primary device tiles, Fold pose / Source rows, `More`, and an
   explicit `Exit viewer` action. Hold the picture to take over. Device tools
   include Build, Relaunch, inspection, recording and a searchable log where the

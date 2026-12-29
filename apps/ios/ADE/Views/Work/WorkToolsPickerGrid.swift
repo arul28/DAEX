@@ -347,6 +347,8 @@ struct WorkDrawerDeviceHeaderBar: View {
           sessionId: sessionId,
           laneId: laneId,
           agentActivity: agentActivity,
+          // Full screen opens the live device: without one there is none to take over.
+          deviceLive: showExpand,
           deviceLabel: deviceLabel,
           remoteDevices: remoteDevices,
           resolvedTarget: resolvedTarget,

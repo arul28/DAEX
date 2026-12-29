@@ -158,25 +158,7 @@ struct CloudIphoneSheet: View {
   // MARK: - Starting
 
   private func startingContent(_ status: CloudIphoneStatus) -> some View {
-    VStack(alignment: .leading, spacing: 14) {
-      header(status)
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(spacing: 10) {
-          ProgressView()
-          Text(cloudIphoneStartingLine(status))
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        Text("The chat's agents can use it as soon as it's ready.")
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .adeKitCard()
-      Spacer(minLength: 0)
-    }
-    .padding(16)
+    CloudIphoneBootView(status: status)
   }
 
   // MARK: - Off
@@ -935,12 +917,46 @@ func cloudIphoneEndLine(_ phone: CloudIphoneStatus.Phone?) -> String? {
   }
 }
 
-/// The line under the header while the phone starts.
+/// The first step's words while the phone starts, or waits in line.
 func cloudIphoneStartingLine(_ status: CloudIphoneStatus, now: Date = Date()) -> String {
   if let queueUntil = status.phone?.queueUntil, queueUntil > now.timeIntervalSince1970 * 1000 {
     return "Waiting for a free phone. It starts by \(cloudIphoneTime(queueUntil))."
   }
-  return "Starting the \(cloudIphoneDeviceName(status.phone?.device))…"
+  return "Booting device"
+}
+
+/// What the phone's running job is, in the desktop's words.
+func cloudIphoneJobLabel(_ tool: String) -> String {
+  switch tool {
+  case "tests_run": return "Running tests"
+  case "app_control": return "Opening the app"
+  default: return "Building the app"
+  }
+}
+
+/// The cloud iPhone's boot, with the app that builds for it: the live viewer and the sheet.
+struct CloudIphoneBootView: View {
+  let status: CloudIphoneStatus
+
+  var body: some View {
+    let device = status.phone?.device
+    DeviceBootView(
+      family: device == "ipad" ? "ipad" : "iphone",
+      name: cloudIphoneDeviceName(device),
+      subtitle: [status.toolchains.first?.sdk, Brand.cloudName].compactMap { $0 }.joined(separator: " · "),
+      step: status.isReady ? .streaming : .booting,
+      bootingLabel: cloudIphoneStartingLine(status),
+      slowNote: "The first boot of a simulator can take a minute.",
+      build: status.build.map { build in
+        DeviceBootBuild(
+          label: cloudIphoneJobLabel(build.tool),
+          startedAt: build.startedAt,
+          line: build.line,
+          logLink: build.logLink.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+        )
+      }
+    )
+  }
 }
 
 /// A sentence about the phone's coming stop, while one is up.

@@ -137,6 +137,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     stream.health.frameDecoded(at: Date())
     stream.speedStore.update(preview.speed)
     mode = preview.mode
+    starting = preview.starting
   }
   #endif
 
