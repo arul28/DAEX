@@ -380,6 +380,30 @@ describe("webclient bootPriority gate", () => {
       await flushFrames();
       expect(hit.has("prs") && hit.has("bg")).toBe(true);
 
+      // Opening a standalone terminal removes the grid. Only the latest
+      // owning tile's answer may release the waiters after unmount.
+      hit = armGate();
+      let inGrid = true;
+      const tile = { active: false, isCurrent: () => inGrid };
+      const finishOldGrid = noteChatHistoryStarted(tile);
+      const finishLastGrid = noteChatHistoryStarted(tile);
+      inGrid = false;
+      finishOldGrid();
+      await flushFrames();
+      expect(hit.size).toBe(0);
+      finishLastGrid();
+      await flushFrames();
+      expect(hit).toEqual(new Set(["prs", "bg"]));
+
+      hit = armGate();
+      inGrid = true;
+      const finishGridBeforeNew = noteChatHistoryStarted(tile);
+      inGrid = false;
+      noteWorkDraftVisible({ deliberate: true });
+      finishGridBeforeNew();
+      await flushFrames();
+      expect(hit.size).toBe(0);
+
       // Demoting hung A to terminal (cleanup alone never opens) lets U (in-flight or delayed)
       // open, unless a newer active B takes over (even before U's stale idle runs).
       hit = armGate();

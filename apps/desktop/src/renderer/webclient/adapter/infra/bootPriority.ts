@@ -103,6 +103,8 @@ type Gate = {
   waiters: GateWaiter[];
   historyStarted: boolean;
   historyGeneration: number;
+  /** Last terminal-focused grid read that took over from the no-chat timer. */
+  gridOwner: symbol | null;
   /** True while the latest active foreground chat effect is still focused (released on gate open). */
   activeHistoryStillFocused: (() => boolean) | null;
   noChatTimer: ReturnType<typeof setTimeout> | null;
@@ -121,6 +123,7 @@ function getGate(): Gate {
     waiters: [],
     historyStarted: false,
     historyGeneration: 0,
+    gridOwner: null,
     activeHistoryStillFocused: null,
     noChatTimer: null,
     hardCapTimer: null,
@@ -269,6 +272,7 @@ export function noteChatHistoryStarted(
   const stillCurrent = () => !isCurrent || isCurrent();
 
   if (isActive) {
+    current.gridOwner = null;
     current.historyStarted = true;
     current.historyGeneration += 1;
     const generation = current.historyGeneration;
@@ -287,7 +291,9 @@ export function noteChatHistoryStarted(
     };
   }
 
+  const tile = Symbol();
   if (!hasFocusedActiveHistory(current) && !current.draftReadsOpen) {
+    current.gridOwner = tile;
     current.historyStarted = true;
     clearNoChatTimer(current);
     if (current.openingKind === "no_chat") current.openingKind = "none";
@@ -297,7 +303,10 @@ export function noteChatHistoryStarted(
     if (settled) return;
     settled = true;
     if (gate !== current || current.open) return;
-    if (!stillCurrent() || hasFocusedActiveHistory(current) || current.draftReadsOpen) return;
+    if (hasFocusedActiveHistory(current) || current.draftReadsOpen) return;
+    // The grid can close while Work stays on a terminal. Its last owning
+    // read still has to settle the gate, even after the tile unmounts.
+    if (!stillCurrent() && current.gridOwner !== tile) return;
     if (current.openingKind === "history_settled") return;
     current.historyGeneration += 1;
     current.activeHistoryStillFocused = null;
