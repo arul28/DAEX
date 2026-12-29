@@ -34,12 +34,12 @@ import { listLocalDatabases } from "../../../../desktop/src/main/services/startu
 const UPDATE_RETRY_AFTER_MS = 60 * 60_000;
 
 /**
- * A DAEX Cloud Mac's idle-retry update handshake with its drive's supervisor
- * (`infra/ade-cloud-mac/drive/update.sh`): the supervisor updates to the
- * channel's newest release before starting the brain (`daex_update_at_start`),
- * and writes `runtime/mac-update-due` only if that startup update failed; at an
- * idle moment the brain names it in `runtime/mac-update-now` and stops, and the
- * supervisor retries installing it before the next brain starts.
+ * A DAEX Cloud Mac's idle update handshake with its drive's supervisor
+ * (`infra/ade-cloud-mac/drive/update.sh`): the supervisor starts the brain at
+ * once (only a drive below the server's floor updates first) and writes a newer
+ * release of the channel to `runtime/mac-update-due` beside it; at an idle
+ * moment the brain names it in `runtime/mac-update-now` and stops, and the
+ * supervisor installs it before the next brain starts.
  */
 const MAC_UPDATE_DUE_FILE = "mac-update-due";
 const MAC_UPDATE_NOW_FILE = "mac-update-now";

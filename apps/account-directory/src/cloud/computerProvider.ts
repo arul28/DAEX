@@ -94,7 +94,7 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
     async getInstance(id) {
       const row = await fresh(id);
       if (!row) return L().getInstance(id);
-      // A client's read answers with the row (the tick's state); a boot it finds due runs after the answer, or at the tick.
+      // A client's read moves a Mac NoMac says is ready to running, once; a boot it finds due runs after the answer, or at the tick.
       await syncMac(env, row, Date.now(), "seen", options.waitUntil ?? null);
       return macInstanceOf((await fresh(id)) ?? row);
     },

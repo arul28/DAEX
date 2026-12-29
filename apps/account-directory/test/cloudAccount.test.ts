@@ -16805,9 +16805,9 @@ describe("a DAEX Cloud Mac's reads", () => {
     expect(harness.rows("select 1 from cloud_wakes where instance_id = ?", MAC)).toEqual([]);
   });
 
-  // Every app on every device polls the same Mac: a client's read must never cost a provider call per poll,
-  // and it must never be what starts the charge (only the tick and the webhook move a Mac to running).
-  it("a client's read asks NoMac at most once a Mac in 10 s and writes nothing; the tick moves it to running and starts its charge", async () => {
+  // Every app on every device polls the same Mac: a client's read must never cost a provider call per poll.
+  // One that finds a Mac ready moves it as `mac.ready` would, and starts its charge there, once.
+  it("a client's read asks NoMac at most once a Mac in 10 s, and moves a ready Mac to running with one charge start", async () => {
     const background: Promise<unknown>[] = [];
     const read = async () => {
       const answer = await handleCloudRequest(new Request(`https://directory.test/cloud/instances/${MAC}`, { headers: { authorization: `Bearer ${tokens[OWNER]}` } }), harness.env, (work) => { background.push(work); });
@@ -16816,22 +16816,22 @@ describe("a DAEX Cloud Mac's reads", () => {
       return ((await answer.json()) as { status: string }).status;
     };
 
-    expect(await read()).toBe("starting");
+    expect(await read()).toBe("running");
     clock += 5_000;
-    expect(await read()).toBe("starting");
+    expect(await read()).toBe("running");
     expect(sessionReads).toEqual([NOW]);
-    expect(computer(harness, MAC)).toMatchObject({ status: "starting", awake_since: null, mac_state: "starting" });
-    // Past the hold: one more read, still no write.
+    expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: NOW, mac_state: "running" });
+    // Past the hold: one more read, nothing moves again.
     clock += 6_000;
-    expect(await read()).toBe("starting");
+    expect(await read()).toBe("running");
     expect(sessionReads).toEqual([NOW, NOW + 11_000]);
-    expect(computer(harness, MAC)).toMatchObject({ status: "starting", awake_since: null });
 
-    // The tick: running from its own time, the charge from there.
+    // The tick starts nothing again: a minute after the read that saw it ready, one minute is charged.
     clock = NOW + MINUTE;
     harness.exec("update machines set last_seen_at = ? where machine_key = 'mk-mac'", clock);
     await harness.tick();
-    expect(computer(harness, MAC)).toMatchObject({ status: "running", awake_since: NOW + MINUTE, mac_state: "running" });
+    expect(usedMilli(harness)).toBe(500);
+    expect(harness.rows("select action from cloud_power_log where instance_id = ? and action = 'start'", MAC)).toHaveLength(1);
   });
 
   // Cross-machine contract: every app shows the drive the server returns, so a number from an earlier
