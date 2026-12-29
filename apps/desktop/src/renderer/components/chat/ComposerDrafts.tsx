@@ -84,6 +84,8 @@ const DRAFTS_SEARCH_MIN_ENTRIES = 7;
 
 /** An unsaved detail edit of a row that is not open now. */
 type HeldDraftEdit = {
+  /** A late Save as new reply can only move edits from its own pane. */
+  pane?: symbol;
   /** The row as it was when the edit started; a conflict compares to it. */
   base: DraftEntry;
   text: string;
@@ -493,6 +495,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     accountStamp: AccountReadStamp;
   } | null>(null);
   const heldEdits = useHeldEdits();
+  const [pane] = useState(() => Symbol("draft pane"));
   const pendingEditRef = useRef<{ key: string; text: string } | null>(null);
   const [editTextState, setEditTextState] = useState<{
     entryId: string;
@@ -791,6 +794,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const keepIfUnchanged = open.keepIfUnchanged === true;
     if (!keepIfUnchanged && edit.text === open.entry.text) return;
     const held: HeldDraftEdit = {
+      pane,
       base: open.entry,
       text: edit.text,
       keepIfUnchanged,
@@ -799,7 +803,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       accountStamp: open.accountStamp,
     };
     setHeldEdits((current) => withHeldEdit(current, key, held));
-  }, []);
+  }, [pane]);
 
   useLayoutEffect(() => () => {
     // A claim that already removed its row must take the restore path,
@@ -1834,7 +1838,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         }
         throw updateError;
       }
-      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
+      // A replacement pane can hold a newer edit with the exact text this
+      // write saved, for example a revert during its own pending save.
+      if (operationSeqRef.current !== opSeq || !isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
       // Only this machine's list can contain the stale version.
       const sameBinding = isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp);
       if (sameBinding) refreshSequenceRef.current += 1;
@@ -1858,16 +1864,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             }
           : current
       ));
-      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
       // The list is shared, but a different chat may have its own edit of this
       // row. Only the initiating chat can advance the version its editor saw.
       setHeldEdits((current) => {
         const held = current[savedKey];
         if (!held || held.ownerBindingKey !== operationBindingKey) return current;
         if (held.text === updated.text) return withoutHeldEdit(current, savedKey);
-        // Another pane may now own this edit and still have the old list.
-        // Leave its comparison version intact until it sees the new row.
-        if (operationSeqRef.current !== opSeq) return current;
         return { ...current, [savedKey]: { ...held, base: updated, keepIfUnchanged: false } };
       });
       if (latestOwnerKeyRef.current !== ownerKey) return;
@@ -2024,6 +2026,20 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
+      // The host confirmed the copy, even if the next list read fails.
+      // Preserve a newer version already seen by an independent refresh.
+      setDraftSnapshot((current) => {
+        const rows = (current.ownerBinding?.key ?? null) === operationBindingKey
+          && isDraftBindingStillOwned(operationBindingKey, current.accountStamp)
+          ? current.entries
+          : [];
+        if (rows.some((row) => row.id === created.id)) return current;
+        return {
+          entries: [created, ...rows].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
+          ownerBinding: operationBinding,
+          accountStamp: opOwner.accountStamp,
+        };
+      });
       await refresh(operationBinding);
       if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) return;
       const ownerKey = draftsOwnerStorageKey(opOwner);
@@ -2046,7 +2062,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         const heldAfter = (base: HeldDraftEdit, typed: string): HeldDraftEdit => ({ ...base, base: created, text: typed });
         setHeldEdits((current) => {
           const held = current[oldKey];
-          if (!held) return current;
+          if (!held || held.pane !== pane) return current;
           if (held.text !== text && (current[newKey] || copyOpen)) return current;
           const rest = withoutHeldEdit(current, oldKey);
           return held.text === text ? rest : withHeldEdit(rest, newKey, heldAfter(held, held.text));
@@ -2095,7 +2111,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
       }
     });
-  }, [detailBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, readHeldEdit, refresh, runDraftOperation, setMutationError]);
+  }, [detailBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, pane, readCurrentOwner, readHeldEdit, refresh, runDraftOperation, setMutationError]);
 
   /**
    * Open a row's detail. Reopening the row whose edit was left unsaved brings
