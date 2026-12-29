@@ -9,6 +9,8 @@ import type {
 import type { ChatThreadComment } from "../../../shared/threadComments";
 import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import {
+  clearCachedBundledSummary,
+  clearCachedBundledThreadComments,
   consumePendingOpenBundleSummary,
   consumePendingOpenBundleThreadComments,
   invalidateRecentChatHistoryEvents,
@@ -47,6 +49,22 @@ const HISTORY: AgentChatEventHistorySnapshot = {
   sessionFound: true,
 };
 
+function readBundle(
+  overrides: Partial<Parameters<typeof readChatHistoryWithRemoteOpenBundle>[0]> & {
+    api: Parameters<typeof readChatHistoryWithRemoteOpenBundle>[0]["api"];
+  },
+) {
+  return readChatHistoryWithRemoteOpenBundle({
+    chatPin: REMOTE_PIN,
+    sessionId: "sess-1",
+    projectRoot: "/repo",
+    maxEvents: 200,
+    maxBytes: 128_000,
+    resumeFrom: null,
+    ...overrides,
+  });
+}
+
 describe("readChatHistoryWithRemoteOpenBundle", () => {
   beforeEach(() => {
     resetOpenBundleUnsupportedPinsForTests();
@@ -57,6 +75,7 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     resetOpenBundleUnsupportedPinsForTests();
     invalidateAiDiscoveryCache();
     invalidateProjectConfigCache();
@@ -73,13 +92,13 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     const aiGetStatus = vi.fn(async () => seededStatus);
     const projectConfigGet = vi.fn(async () => seededConfig);
     const slashCommands = vi.fn(async () => seededSlash);
-    (globalThis as unknown as { window?: unknown }).window = {
+    vi.stubGlobal("window", {
       ade: {
         ai: { getStatus: aiGetStatus },
         projectConfig: { get: projectConfigGet },
         agentChat: { slashCommands },
       },
-    };
+    });
 
     let releaseBundle!: () => void;
     const openBundle = vi.fn(async (args: AgentChatOpenBundleArgs) => {
@@ -95,15 +114,7 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     });
     const getEventHistory = vi.fn(async () => HISTORY);
 
-    const bundleCall = readChatHistoryWithRemoteOpenBundle({
-      api: { openBundle, getEventHistory },
-      chatPin: REMOTE_PIN,
-      sessionId: "sess-1",
-      projectRoot: "/repo",
-      maxEvents: 200,
-      maxBytes: 128_000,
-      resumeFrom: null,
-    });
+    const bundleCall = readBundle({ api: { openBundle, getEventHistory } });
 
     // Sibling hooks race while openBundle is still in flight.
     const racingAi = getAiStatusCached({ projectRoot: "/repo", pin: REMOTE_PIN });
@@ -161,11 +172,8 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     }));
     const getEventHistory = vi.fn(async () => HISTORY);
 
-    const bundleCall = readChatHistoryWithRemoteOpenBundle({
+    const bundleCall = readBundle({
       api: { openBundle, getEventHistory },
-      chatPin: REMOTE_PIN,
-      sessionId: "sess-1",
-      projectRoot: "/repo",
       maxEvents: 250,
       maxBytes: 256_000,
       resumeFrom: { offset: 4096, generation: 2 },
@@ -188,11 +196,11 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
   it("falls through to standalone RPCs when openBundle fails or omits a field", async () => {
     const fallbackStatus = { providers: { codex: { installed: true } } } as unknown as AiSettingsStatus;
     const aiGetStatus = vi.fn(async () => fallbackStatus);
-    (globalThis as unknown as { window?: unknown }).window = {
+    vi.stubGlobal("window", {
       ade: {
         ai: { getStatus: aiGetStatus },
       },
-    };
+    });
 
     const unsupportedError = Object.assign(
       new Error("Action 'chat.openBundle' is unavailable on the connected DAEX host."),
@@ -203,15 +211,7 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     });
     const getEventHistory = vi.fn(async () => HISTORY);
 
-    const historyPromise = readChatHistoryWithRemoteOpenBundle({
-      api: { openBundle, getEventHistory },
-      chatPin: REMOTE_PIN,
-      sessionId: "sess-1",
-      projectRoot: "/repo",
-      maxEvents: 200,
-      maxBytes: 128_000,
-      resumeFrom: null,
-    });
+    const historyPromise = readBundle({ api: { openBundle, getEventHistory } });
     const aiPromise = getAiStatusCached({ projectRoot: "/repo", pin: REMOTE_PIN });
 
     const [history, status] = await Promise.all([historyPromise, aiPromise]);
@@ -221,15 +221,7 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     expect(getEventHistory).toHaveBeenCalledTimes(1);
 
     // Unsupported pin is now cached: second open goes straight to getEventHistory.
-    await readChatHistoryWithRemoteOpenBundle({
-      api: { openBundle, getEventHistory },
-      chatPin: REMOTE_PIN,
-      sessionId: "sess-1",
-      projectRoot: "/repo",
-      maxEvents: 200,
-      maxBytes: 128_000,
-      resumeFrom: null,
-    });
+    await readBundle({ api: { openBundle, getEventHistory } });
     expect(openBundle).toHaveBeenCalledTimes(1);
     expect(getEventHistory).toHaveBeenCalledTimes(2);
   });
@@ -238,15 +230,7 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     const openBundle = vi.fn();
     const getEventHistory = vi.fn(async () => HISTORY);
 
-    const history = await readChatHistoryWithRemoteOpenBundle({
-      api: { openBundle, getEventHistory },
-      chatPin: RESTING_CLOUD_PIN,
-      sessionId: "sess-1",
-      projectRoot: "/repo",
-      maxEvents: 200,
-      maxBytes: 128_000,
-      resumeFrom: null,
-    });
+    const history = await readBundle({ api: { openBundle, getEventHistory }, chatPin: RESTING_CLOUD_PIN });
 
     expect(history).toEqual(HISTORY);
     expect(openBundle).not.toHaveBeenCalled();
@@ -270,5 +254,179 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     } finally {
       invalidateRecentChatHistoryEvents(RESTING_CLOUD_PIN.key, "sess-saved");
     }
+  });
+
+  it("reuses connection-bound bundled summary and threadComments across warm reselects until reconnect, invalidation, or a newer bundle", async () => {
+    const summaryV1 = { sessionId: "sess-warm", title: "V1" } as unknown as AgentChatSessionSummary;
+    const summaryV2 = { sessionId: "sess-warm", title: "V2" } as unknown as AgentChatSessionSummary;
+    const commentsV1 = [{ id: "c-1", sessionId: "sess-warm", body: "Initial" }] as unknown as ChatThreadComment[];
+    const commentsV2 = [{ id: "c-2", sessionId: "sess-warm", body: "After reconnect" }] as unknown as ChatThreadComment[];
+
+    let openCount = 0;
+    const openBundle = vi.fn(async () => {
+      openCount += 1;
+      return {
+        history: { ...HISTORY, sessionId: "sess-warm" },
+        summary: openCount === 1 ? summaryV1 : summaryV2,
+        threadComments: openCount === 1 ? commentsV1 : commentsV2,
+      };
+    });
+    const api = { openBundle, getEventHistory: vi.fn(async () => HISTORY) };
+
+    await readBundle({ api, sessionId: "sess-warm", connectionMark: "conn-1" });
+
+    // First consume on initial open + warm reselect reuse on the same connection mark.
+    const firstSummary = await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-1" });
+    expect(firstSummary).toEqual({ hit: true, summary: summaryV1, seq: expect.any(Number) });
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-1" }))
+      .toEqual(firstSummary);
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-1" }))
+      .toEqual({ hit: true, comments: commentsV1 });
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-1" }))
+      .toEqual({ hit: true, comments: commentsV1 });
+
+    // Reconnect (changed mark or allowCachedReuse: false) must never reuse pre-reconnect data.
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-1", allowCachedReuse: false }))
+      .toEqual({ hit: false });
+
+    // Explicit invalidations immediately clear cached reuse.
+    clearCachedBundledSummary("sess-warm", REMOTE_PIN);
+    clearCachedBundledThreadComments("sess-warm", REMOTE_PIN);
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-1" }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-1" }))
+      .toEqual({ hit: false });
+
+    // A fresh bundle replaces any earlier consumed cache cleanly with a strictly newer seq.
+    await readBundle({ api, sessionId: "sess-warm", connectionMark: "conn-2" });
+    const nextSummary = await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" });
+    expect(nextSummary).toEqual({ hit: true, summary: summaryV2, seq: expect.any(Number) });
+    expect(nextSummary.hit && firstSummary.hit && nextSummary.seq > firstSummary.seq).toBe(true);
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: true, comments: commentsV2 });
+    invalidateRecentChatHistoryEvents(REMOTE_PIN.key, "sess-warm");
+    expect(await consumePendingOpenBundleSummary("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-warm", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+  });
+
+  it("rejects mismatched connection marks on first consume/pending and guards inverted, failed, and microtask-invalidated races", async () => {
+    const summaryV1 = { sessionId: "sess-race", title: "Old V1" } as unknown as AgentChatSessionSummary;
+    const summaryV2 = { sessionId: "sess-race", title: "New V2" } as unknown as AgentChatSessionSummary;
+    const commentsV1 = [{ id: "c-1", sessionId: "sess-race", body: "Old" }] as unknown as ChatThreadComment[];
+    const commentsV2 = [{ id: "c-2", sessionId: "sess-race", body: "New" }] as unknown as ChatThreadComment[];
+    const getEventHistory = vi.fn(async () => HISTORY);
+
+    // 1. Unconsumed cached bundle from conn-1 must be rejected on first consume after reconnect to conn-2.
+    await readBundle({
+      api: {
+        openBundle: vi.fn(async () => ({ history: { ...HISTORY, sessionId: "sess-race" }, summary: summaryV1, threadComments: commentsV1 })),
+        getEventHistory,
+      },
+      sessionId: "sess-race",
+      connectionMark: "conn-1",
+    });
+    expect(await consumePendingOpenBundleSummary("sess-race", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+
+    // 2. Pending bundle for conn-1 rejects conn-2; inverted completion (conn-2 finishes first,
+    //    conn-1 finishes last) leaves conn-2 intact and unconsumed; older waiter gets hit:false.
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let call = 0;
+    const racedApi = {
+      openBundle: vi.fn(async () => {
+        call += 1;
+        if (call === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+          return { history: { ...HISTORY, sessionId: "sess-race" }, summary: summaryV1, threadComments: commentsV1 };
+        }
+        await new Promise<void>((resolve) => { releaseSecond = resolve; });
+        return { history: { ...HISTORY, sessionId: "sess-race" }, summary: summaryV2, threadComments: commentsV2 };
+      }),
+      getEventHistory,
+    };
+
+    const firstBundle = readBundle({ api: racedApi, sessionId: "sess-race", connectionMark: "conn-1" });
+    expect(await consumePendingOpenBundleSummary("sess-race", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, { connectionMark: "conn-2", allowCachedReuse: false }))
+      .toEqual({ hit: false });
+
+    const olderSummaryWaiter = consumePendingOpenBundleSummary("sess-race", REMOTE_PIN, { connectionMark: "conn-1" });
+    const olderCommentsWaiter = consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, { connectionMark: "conn-1" });
+
+    const secondBundle = readBundle({ api: racedApi, sessionId: "sess-race", connectionMark: "conn-2" });
+    releaseSecond();
+    await secondBundle;
+
+    releaseFirst();
+    await firstBundle;
+    expect(await olderSummaryWaiter).toEqual({ hit: false });
+    expect(await olderCommentsWaiter).toEqual({ hit: false });
+
+    expect(await consumePendingOpenBundleSummary("sess-race", REMOTE_PIN, { connectionMark: "conn-2", allowCachedReuse: false }))
+      .toEqual({ hit: true, summary: summaryV2, seq: expect.any(Number) });
+    expect(await consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, { connectionMark: "conn-2", allowCachedReuse: false }))
+      .toEqual({ hit: true, comments: commentsV2 });
+    expect(await consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, { connectionMark: "conn-2", allowCachedReuse: false }))
+      .toEqual({ hit: false });
+    expect(await consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, { connectionMark: "conn-2" }))
+      .toEqual({ hit: true, comments: commentsV2 });
+
+    // 3. Even if a newer bundle fails before an older bundle resolves, the older bundle's
+    //    superseded pending token still cannot repopulate the cache.
+    let releaseLateOld!: () => void;
+    let failCount = 0;
+    const failRaceApi = {
+      openBundle: vi.fn(async () => {
+        failCount += 1;
+        if (failCount === 1) {
+          await new Promise<void>((resolve) => { releaseLateOld = resolve; });
+          return { history: { ...HISTORY, sessionId: "sess-race" }, summary: summaryV1, threadComments: commentsV1 };
+        }
+        throw new Error("transient failure");
+      }),
+      getEventHistory,
+    };
+    const lateOldBundle = readBundle({ api: failRaceApi, sessionId: "sess-race", connectionMark: "conn-1" });
+    await readBundle({ api: failRaceApi, sessionId: "sess-race", connectionMark: "conn-3" });
+    releaseLateOld();
+    await lateOldBundle;
+    expect(await consumePendingOpenBundleSummary("sess-race", REMOTE_PIN, { connectionMark: "conn-1" }))
+      .toEqual({ hit: false });
+
+    // 4. Invalidation during the resolve microtask (e.g. from onSummary before waiter resumes)
+    //    forces the awaiting consumer to miss instead of returning invalidated data.
+    let releaseMicrotask!: () => void;
+    const microtaskApi = {
+      openBundle: vi.fn(async () => {
+        await new Promise<void>((resolve) => { releaseMicrotask = resolve; });
+        return { history: { ...HISTORY, sessionId: "sess-race" }, summary: summaryV2, threadComments: commentsV2 };
+      }),
+      getEventHistory,
+    };
+    const microtaskBundle = readBundle({
+      api: microtaskApi,
+      sessionId: "sess-race",
+      connectionMark: "conn-4",
+      onSummary: () => clearCachedBundledSummary("sess-race", REMOTE_PIN),
+    });
+    const invalidatedWaiter = consumePendingOpenBundleSummary("sess-race", REMOTE_PIN, { connectionMark: "conn-4" });
+    const validCommentsWaiter = consumePendingOpenBundleThreadComments("sess-race", REMOTE_PIN, {
+      connectionMark: "conn-4",
+      allowCachedReuse: false,
+    });
+    releaseMicrotask();
+    await microtaskBundle;
+    expect(await invalidatedWaiter).toEqual({ hit: false });
+    expect(await validCommentsWaiter).toEqual({ hit: true, comments: commentsV2 });
   });
 });

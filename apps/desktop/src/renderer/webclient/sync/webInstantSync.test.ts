@@ -6,7 +6,9 @@ import type {
   SyncRemoteCommandDescriptor,
 } from "../../../shared/types/sync";
 import { createAdeWebAdapter } from "../adapter";
+import { createFederatedWebAdapter } from "../adapter/federated";
 import { stableCacheKey } from "../adapter/infra/cacheKey";
+import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
 import {
   AdeSyncClient,
   encodeEnvelopeText,
@@ -1259,5 +1261,165 @@ describe("Web instant sync architecture contracts", () => {
       await expect(host.client.sendCommand(save, {}, { commandId: "same" })).resolves.toEqual({ nth: 2 });
       host.close();
     });
+  });
+
+  it("scopes synthetic in-place switch invalidation in federated + standalone adapters without suppressing real, handoff, or reconnect refreshes", async () => {
+    const storage = new MemoryStorage();
+    const env = await seedEnvironment(storage, "project-1");
+    const sent: Array<{ action: string; projectId: string | null }> = [];
+    let sock: ScriptedSocket | null = null;
+    let aiVersion = 1;
+    let openOnReconnect = "project-1";
+    const actions = ["lanes.list", "prs.list", "ai.getStatus"];
+    const features = {
+      ...makeHelloOk().features,
+      projectSwitchInPlaceV1: true,
+      commandRouting: {
+        supportedActions: actions,
+        actions: actions.map((action) => ({
+          action,
+          scope: action === "ai.getStatus" ? ("runtime" as const) : ("project" as const),
+          policy: { viewerAllowed: true },
+        })),
+      },
+    };
+    const p1 = { id: "project-1", displayName: "One", rootPath: "/one", defaultBaseRef: "main", lastOpenedAt: "", laneCount: 1, isCached: true, isOpen: true, isAvailable: true };
+    const p2 = { id: "project-2", displayName: "Two", rootPath: "/two", defaultBaseRef: "main", lastOpenedAt: "", laneCount: 1, isCached: true, isOpen: false, isAvailable: true };
+    const makeProjects = (openId: string) => [p1, p2].map((p) => ({ ...p, isOpen: p.id === openId }));
+    vi.useFakeTimers();
+    try {
+      const client = new AdeSyncClient({
+        storage,
+        document: null,
+        socketFactory: (url) => {
+          const s = new ScriptedSocket(url, (socket, envelope) => {
+            if (envelope.type === "hello") {
+              socket.serverSend({
+                type: "hello_ok",
+                requestId: envelope.requestId,
+                payload: { ...makeHelloOk(), projects: makeProjects(openOnReconnect), features },
+              });
+            } else if (envelope.type === "project_switch_request") {
+              const target = String((envelope.payload as { projectId?: string }).projectId ?? "");
+              const proj = target === "project-2" ? { ...p2, isOpen: true } : { ...p1, isOpen: true };
+              socket.serverSend({ type: "project_switch_result", requestId: envelope.requestId, payload: { ok: true, project: proj } });
+              socket.serverSend({
+                type: "project_host_changed",
+                requestId: envelope.requestId,
+                payload: { projectId: target, rootPath: proj.rootPath, serverDbSiteId: `site-${target}`, serverDbVersion: 3, features },
+              });
+            } else if (envelope.type === "command") {
+              const payload = envelope.payload as { commandId?: string; action?: string; projectId?: string | null };
+              const action = String(payload.action ?? "");
+              const projectId = payload.projectId ?? envelope.projectId ?? null;
+              sent.push({ action, projectId });
+              const result = action === "ai.getStatus"
+                ? { availableProviders: {}, version: aiVersion }
+                : action === "prs.list"
+                  ? { prs: [], signature: `prs-${projectId}` }
+                  : { lanes: [], signature: `lanes-${projectId}` };
+              socket.serverSend({ type: "command_result", requestId: envelope.requestId, payload: { commandId: String(payload.commandId ?? ""), ok: true, result } });
+            }
+          });
+          sock = s;
+          return s;
+        },
+      });
+      const fakeAccount = {
+        getSnapshot: () => ({ state: "signed_in", userId: "account-user-1", machines: [] }),
+        subscribe: () => () => {},
+        onMachinesChanged: () => () => {},
+        onSessionCleared: () => () => {},
+        getRelayBaseUrls: () => [],
+        getAccessToken: async () => "tok",
+        readAccountProjects: async () => ({ state: "ready", projects: [] }),
+        peekLatestReleases: () => ({ stable: null, beta: null }),
+        readLatestReleases: async () => ({ stable: null, beta: null }),
+      };
+      const manager = new WebMachineSessionManager(client, fakeAccount as never);
+      manager.setRelayAccess(SIGNED_IN_RELAY);
+      manager.replaceEnvironments([env]);
+      const federated = createFederatedWebAdapter({ manager, accountClient: fakeAccount as never, accountKey: "account-user-1", fallbackClient: client });
+      const connectP = manager.connectEnvironment(env.envId);
+      await vi.advanceTimersByTimeAsync(10);
+      await connectP;
+
+      // 1. Prime project-1 ai.getStatus (v1), switch to project-2, then switch back via federated.openProject.
+      const pin1 = await federated.openProject(env.envId, "project-1");
+      expect(((await federated.ade.ai.getStatus({}, pin1)) as { version?: number }).version).toBe(1);
+      const pin2 = await federated.openProject(env.envId, "project-2");
+      let pinnedP1Prs = 0;
+      let outgoingP2Lanes = 0;
+      const stopPinned1 = federated.ade.prs.onEvent(() => { pinnedP1Prs += 1; }, pin1);
+      const stopOutgoing2 = federated.ade.lanes.onLifecycleEvent(() => { outgoingP2Lanes += 1; }, pin2);
+      aiVersion = 2;
+      sent.length = 0;
+
+      await federated.openProject(env.envId, "project-1");
+      expect(outgoingP2Lanes).toBe(0);
+      expect(sent).toEqual([{ action: "prs.list", projectId: "project-1" }]);
+      expect(pinnedP1Prs).toBe(1);
+
+      // Post-switch mounted surface reads once (fresh ai.getStatus v2) with zero 250 ms duplicate wave.
+      let postMountLanes = 0;
+      const stopPostMount = federated.ade.lanes.onLifecycleEvent(() => { postMountLanes += 1; }, pin1);
+      await federated.ade.lanes.list({ includeArchived: false, includeStatus: false }, pin1);
+      expect(((await federated.ade.ai.getStatus({}, pin1)) as { version?: number }).version).toBe(2);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(postMountLanes).toBe(0);
+      expect(sent.filter((c) => c.action === "lanes.list")).toHaveLength(1);
+
+      // 2. Real fullRefresh batch right after switch AND unscoped batch after unsolicited handoff are never dropped.
+      sock!.serverSend({ type: "invalidation_batch", payload: { fromDbVersion: 3, toDbVersion: 4, tables: [], fullRefresh: true } });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(postMountLanes).toBe(1);
+
+      outgoingP2Lanes = 0;
+      sock!.serverSend({ type: "project_host_changed", requestId: null, payload: { projectId: "project-2", rootPath: "/two", serverDbSiteId: "site-project-2", serverDbVersion: 4, features } });
+      sock!.serverSend({ type: "invalidation_batch", payload: { fromDbVersion: 4, toDbVersion: 5, tables: ["lane_state_snapshots"], fullRefresh: false } });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(outgoingP2Lanes).toBe(1);
+
+      // 3. Reconnect never emits while readiness === "restoring" and refreshes once on "ready".
+      const readinessOnInvalidation: string[] = [];
+      const stopCheck = federated.ade.lanes.onLifecycleEvent(() => { readinessOnInvalidation.push(client.getStatus().readiness); }, pin1);
+      openOnReconnect = "project-1";
+      sock!.close(1006, "drop");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(readinessOnInvalidation).toEqual(["ready"]);
+      // Host restarting on another project reasserts project-1 once ready (never while restoring).
+      readinessOnInvalidation.length = 0;
+      openOnReconnect = "project-2";
+      sock!.close(1006, "drop-other");
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(readinessOnInvalidation.every((r) => r === "ready")).toBe(true);
+      expect(readinessOnInvalidation.length).toBeGreaterThanOrEqual(1);
+
+      // 4. Standalone project.switchToPath from unbound bindProject(null) resets caches & emits once.
+      const standalone = createAdeWebAdapter(client, [p1, p2]);
+      standalone.bindProject(null);
+      aiVersion = 3;
+      expect(((await standalone.ade.ai.getStatus()) as { version?: number }).version).toBe(3);
+      let standaloneLanes = 0;
+      standalone.ade.lanes.onLifecycleEvent(() => { standaloneLanes += 1; }, undefined as never);
+      aiVersion = 4;
+      const switched = await standalone.ade.project.switchToPath("/two");
+      expect(standaloneLanes).toBe(1);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(standaloneLanes).toBe(1);
+      expect(switched?.rootPath).toBe("/two");
+      expect(((await standalone.ade.ai.getStatus()) as { version?: number }).version).toBe(4);
+
+      stopCheck();
+      stopPostMount();
+      stopPinned1();
+      stopOutgoing2();
+      standalone.dispose();
+      federated.dispose();
+      manager.dispose();
+      client.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,11 +1,15 @@
 import type { ProjectInfo } from "../../../shared/types";
 import type { SyncMobileProjectSummary } from "../../../shared/types/sync";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { ALL_INVALIDATION_DOMAINS } from "./infra/invalidation";
 import { projectInfoFromCatalog } from "./infra/projectState";
 import { captureError } from "../../../shared/sentry/capture";
 
-export function createProjectNamespace(infra: AdapterInfra): AdeNamespace<"project"> {
-  const { client, events, localState, state } = infra;
+export function createProjectNamespace(
+  infra: AdapterInfra,
+  replaceProject?: (project: ProjectInfo, projectId: string) => void,
+): AdeNamespace<"project"> {
+  const { client, commands, events, localState, state, terminalRegistry } = infra;
 
   async function refreshCatalog(): Promise<SyncMobileProjectSummary[]> {
     const catalog = await client.getProjectCatalog().catch(() => ({ projects: state.getCatalogProjects() }));
@@ -47,6 +51,11 @@ export function createProjectNamespace(infra: AdapterInfra): AdeNamespace<"proje
   let latestSwitch = 0;
 
   async function switchToProject(project: SyncMobileProjectSummary, switchSeq: number): Promise<ProjectInfo> {
+    // Capture prior binding BEFORE awaiting `client.switchProject`: for an
+    // unbound standalone adapter, `state.getProjectId()` falls back to
+    // `client.getStatus().activeProjectId`, which `switchProject` updates.
+    const wasUnbound = state.getProject() === null;
+    const previousProjectId = state.getProjectId();
     const result = await client.switchProject(project.id);
     if (!result.ok) {
       throw new Error(result.message?.trim() || `Could not switch to ${project.displayName}.`);
@@ -60,9 +69,32 @@ export function createProjectNamespace(infra: AdapterInfra): AdeNamespace<"proje
           }
         : projectInfoFromCatalog(project);
     if (switchSeq !== latestSwitch) return nextProject;
-    state.bindProject(nextProject, result.project?.id ?? project.id);
-    events.emit("projectChanged", nextProject);
-    events.emit("projectBindingChanged", null);
+    const nextProjectId = result.project?.id ?? project.id;
+    // Standalone (non-federated) adapters bind the new project after
+    // `client.switchProject` returns. Route project transitions (including
+    // first bind from unbound) through the full boundary reset so pending
+    // debounces, terminals, namespace state, and command caches reset cleanly.
+    if (wasUnbound || previousProjectId !== nextProjectId) {
+      if (replaceProject) {
+        replaceProject(nextProject, nextProjectId);
+      } else {
+        events.emit("projectBoundary", { projectId: nextProjectId });
+        terminalRegistry.clear();
+        state.bindProject(nextProject, nextProjectId);
+        commands.invalidateCache();
+        events.emit("projectChanged", nextProject);
+        events.emit("projectBindingChanged", null);
+        events.emit("invalidation", {
+          tables: [],
+          domains: [...ALL_INVALIDATION_DOMAINS],
+          at: new Date().toISOString(),
+        });
+      }
+    } else {
+      state.bindProject(nextProject, nextProjectId);
+      events.emit("projectChanged", nextProject);
+      events.emit("projectBindingChanged", null);
+    }
     return nextProject;
   }
 
