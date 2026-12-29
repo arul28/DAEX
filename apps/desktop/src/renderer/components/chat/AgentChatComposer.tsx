@@ -238,6 +238,7 @@ import {
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
 import { isPortableDraftAttachment } from "./draftAttachmentTransfer";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
 import { onAccountScopeChange } from "../../state/accountScopedStorage";
 import {
   holdAttachmentBytes,
@@ -3505,7 +3506,13 @@ function AgentChatComposerImpl({
   } | null>(null);
   // Hover peek for an image chip: the tray's preview when it has one, else one
   // read through the machine that owns the attachment.
-  const peekAttachment = attachmentChipPeek
+  // Old personal drafts saved a project pin instead of a file owner. Even a
+  // thumbnail would read a guessed path on whichever machine is selected now.
+  const unverifiedPaths = useMemo(() => {
+    if (chatPaneScope?.kind !== "personal" || sessionId || personalAttachmentMachineId(draftAttachmentOwner)) return null;
+    return new Set(attachments.filter((file) => !isPortableDraftAttachment(file)).map((file) => file.path));
+  }, [attachments, chatPaneScope?.kind, draftAttachmentOwner, sessionId]);
+  const peekAttachment = attachmentChipPeek && !unverifiedPaths?.has(attachmentChipPeek.path)
     ? attachments.find((entry) => entry.path === attachmentChipPeek.path && isImageAttachmentRef(entry)) ?? null
     : null;
   const previewOwner = useCallback((path: string) => {
@@ -10720,13 +10727,14 @@ function AgentChatComposerImpl({
     if (!attachmentChipPreview) return null;
     const index = attachmentChipPreview.id ? chipIds.indexOf(attachmentChipPreview.id) : -1;
     const attachment = index >= 0 ? attachments[index] : null;
+    if (unverifiedPaths?.has(attachment?.path ?? attachmentChipPreview.path)) return null;
     if (!attachment || attachment.path === attachmentChipPreview.path) return attachmentChipPreview;
     return {
       ...attachmentChipPreview,
       path: attachment.path,
       fallbackImageDataUrl: imagePreviewUrls[attachment.path] ?? null,
     };
-  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls]);
+  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls, unverifiedPaths]);
   const attachmentPreviewAnnotation = useMemo((): ChatAttachmentAnnotateCallbacks | null => {
     if (!attachmentPreviewTarget || !annotationHandlers) return null;
     const attachment = attachments.find((entry) => entry.path === attachmentPreviewTarget.path);
@@ -11143,6 +11151,7 @@ function AgentChatComposerImpl({
               attachments={attachments}
               attachmentDraftIds={attachmentDraftIds}
               transferPaths={attachmentTransferPaths}
+              unverifiedPaths={unverifiedPaths}
               annotationHandlers={annotationHandlers}
               contextAttachments={contextAttachments}
               pendingImageAttachments={pendingImageAttachments}

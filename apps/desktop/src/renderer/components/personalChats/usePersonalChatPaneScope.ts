@@ -101,7 +101,9 @@ export function usePersonalChatPaneScope(
   // The window's machine when none is named (the Browser tab's dock shares the
   // Chats page's saved draft); a browser with no machine yet has none.
   const boundMachineId = useAppStore((state) => boundMachineIdFor(state.projectBinding));
-  const attachmentMachineId = machineId ?? (isWebClientMode() ? null : boundMachineId);
+  const attachmentMachineId = machineId
+    ? enabled ? machineId : null
+    : isWebClientMode() ? null : boundMachineId;
 
   const chatScope = useMemo<ChatPaneScope>(() => ({
     kind: "personal",
@@ -172,12 +174,12 @@ export function usePersonalChatPaneScope(
   // the tree before the first passive one, while children's passive effects
   // run before this parent's.
   useLayoutEffect(() => {
-    if (!machineId) return;
+    if (!enabled || !machineId) return;
     return registerPersonalCatalogReader(
       personalCatalogScopeKey,
       (args) => callPersonalOn<AgentChatModelCatalog>(machineId, "modelCatalog", args),
     );
-  }, [machineId, personalCatalogScopeKey]);
+  }, [enabled, machineId, personalCatalogScopeKey]);
 
   // A Refresh in the picker lands in the shared bucket for this machine; take
   // it, so the models it found are in this pane's list and can be picked.

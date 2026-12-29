@@ -900,6 +900,8 @@ function TransferStatus({ name, className, children }: { name: string; className
 type ChatAttachmentTrayProps = {
   attachments: AgentChatFileRef[];
   transferPaths?: ReadonlySet<string> | null;
+  /** Keep the remove control, but do not read a path without a known owner. */
+  unverifiedPaths?: ReadonlySet<string> | null;
   previewOwner?: (path: string) => OpenProjectBinding | null;
   contextAttachments?: AgentChatContextAttachment[];
   pendingImageAttachments?: ChatAttachmentPendingImage[];
@@ -944,6 +946,7 @@ type ChatAttachmentTrayProps = {
 export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayProps>(function ChatAttachmentTray({
   attachments,
   transferPaths,
+  unverifiedPaths,
   previewOwner = attachmentMachine,
   contextAttachments = [],
   pendingImageAttachments = [],
@@ -1032,6 +1035,17 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
               highlighted={highlighted}
               onHoverChange={onHoverChange}
             />
+          );
+        }
+        if (onRemove && unverifiedPaths?.has(attachment.path)) {
+          const name = attachmentName(attachment.path);
+          return (
+            <span key={itemKey} className={cn("inline-flex max-w-full items-center gap-2 rounded-full border px-2.5 py-1.5", chipTone)}>
+              <span className="max-w-[240px] truncate text-[11px]">{middleTruncateFilename(name)}</span>
+              <button type="button" aria-label={`Remove ${name}`} onClick={() => onRemove(attachment.path)}>
+                <X size={12} weight="bold" />
+              </button>
+            </span>
           );
         }
         // A draft can include a file staged on another computer until it is copied.
