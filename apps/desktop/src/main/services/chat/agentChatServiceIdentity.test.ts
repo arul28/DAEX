@@ -1046,12 +1046,12 @@ describe("createAgentChatService", () => {
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
       const scoutA = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
       const scoutB = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb";
-      const scoutSet = (botId: string) => {
+      const scoutSet = (botId: string, kind: "machine" | "project" = "machine") => {
         const adeDir = path.join(tmpRoot, "bots-state", "memory", botId);
         fs.mkdirSync(adeDir, { recursive: true });
         const memory = createCtoMemoryService({ adeDir });
         const state = createCtoStateService({ db, projectId: botId, adeDir, ctoMemoryService: memory });
-        return { botId, host: { kind: "machine" as const }, state, memory, learning: memory, accountCopy: null, kvSuffix: `:${botId}` };
+        return { botId, host: { kind }, state, memory, learning: memory, accountCopy: null, kvSuffix: `:${botId}` };
       };
       const sets = [scoutSet(scoutA), scoutSet(scoutB)];
       const botServices = {
@@ -1061,14 +1061,8 @@ describe("createAgentChatService", () => {
       };
       const { service } = createService({ ctoStateService, ctoMemoryService, botServices });
 
-      const [a1, b1, a2, b2, cto] = await Promise.all([
-        service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1", botId: scoutA }),
-        service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1", botId: scoutB }),
-        service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1", botId: scoutA }),
-        service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1", botId: scoutB }),
-        service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" }),
-      ]);
-
+      const ensure = (botId?: string) => service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1", botId });
+      const [a1, b1, a2, b2, cto] = await Promise.all([ensure(scoutA), ensure(scoutB), ensure(scoutA), ensure(scoutB), ensure()]);
       expect(a2.id).toBe(a1.id);
       expect(b2.id).toBe(b1.id);
       expect(new Set([a1.id, b1.id, cto.id]).size).toBe(3);
@@ -1079,10 +1073,15 @@ describe("createAgentChatService", () => {
       expect((await service.listBotSessions(scoutB)).map((entry) => entry.sessionId)).toEqual([b1.id]);
       expect((await service.listBotSessions()).map((entry) => entry.sessionId)).toEqual([cto.id]);
 
-      // One home at a time: a scout the scope let go of (moved away, deleted)
-      // has no services left here, and its chat refuses a send instead of running.
+      // A scout that moved away refuses a send.
       sets.splice(sets.findIndex((set) => set.botId === scoutB), 1);
       await expect(service.sendMessage({ sessionId: b1.id, text: "Still there?" })).rejects.toThrow(/doesn't live on this computer/);
+      const child = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", orchestrationParentSessionId: cto.id, spawnKind: "subagent" });
+      expect((await service.getSessionSummary(child.id))?.parentBotId).toBeUndefined();
+      const botId = "cto_aaaaaaaaaaaaaaaaaaaa";
+      sets.push(scoutSet(botId, "project"));
+      expect(await service.getSessionSummary(child.id)).toMatchObject({ parentIdentityKey: "cto", parentBotId: botId });
+      expect(await service.getHiddenChatMarker(cto.id)).toEqual({ identityKey: "cto" });
 
       db.close();
     });

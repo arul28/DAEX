@@ -66,7 +66,7 @@
  *    on a `localhost` listener without printing the link, so ADE does not use
  *    it for the Google account.
  * 2. `sessionCapabilities`: resume, close, load, list, additionalDirectories,
- *    fork (1.5.23+). With `session/close`, chats in one lane share one process.
+ *    fork (1.5.23+). With `session/close`, sharing is possible only without chat-scoped env.
  * 3. `mcpCapabilities`: `{ http: true }` (1.5.26+ in default single-process
  *    mode, with per-session header isolation; SSE still bridges over stdio via
  *    `daex mcp stdio-bridge`). Client MCP servers load tools lazily through

@@ -1,6 +1,8 @@
 import type { CSSProperties } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 
+import type { BotAvatarLook } from "../bots/avatar/BotAvatar";
+import { ReportingParentIcon } from "./ChatReportingMenu";
 import { Banner } from "../ui/notice";
 
 /**
@@ -10,11 +12,13 @@ import { Banner } from "../ui/notice";
  */
 export function ChatSubagentTakeoverBanner({
   parentTitle,
+  parentLook,
   onTakeOver,
   onKeepReporting,
   style,
 }: {
   parentTitle: string | null;
+  parentLook?: BotAvatarLook;
   onTakeOver: () => void;
   onKeepReporting: () => void;
   /** Outer spacing and width only (the caller lines it up with the composer). */
@@ -33,7 +37,7 @@ export function ChatSubagentTakeoverBanner({
         model={{
           id: "chat-subagent-takeover",
           tone: "accent",
-          icon: <ArrowsLeftRight size={13} weight="bold" />,
+          icon: parentLook ? <ReportingParentIcon look={parentLook} /> : <ArrowsLeftRight size={13} weight="bold" />,
           title: "Take over this chat?",
           detail: line,
           actions: [

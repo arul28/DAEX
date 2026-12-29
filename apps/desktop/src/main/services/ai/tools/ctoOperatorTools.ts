@@ -362,7 +362,7 @@ export interface CtoOperatorToolDeps {
   automationPlannerService?: {
     parseNaturalLanguage: (req: any) => Promise<any>;
     validateDraft: (req: any) => any;
-    saveDraft: (req: any) => any;
+    saveDraft: (req: any, creatorBotId?: BotId) => any;
     simulate: (req: any) => any;
   } | null;
   /** Automation rule lifecycle beyond the read/trigger pair `automationService` already carries. */
@@ -5228,7 +5228,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         draft: cleanDraft,
         savedBy: "agent",
         ...(confirmations?.length ? { confirmations } : {}),
-      }));
+      }, deps.bots?.selfBotId() ?? undefined));
     },
   }));
 

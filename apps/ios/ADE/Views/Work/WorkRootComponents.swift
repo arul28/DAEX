@@ -880,6 +880,54 @@ struct WorkSaveAsScoutLabel: View {
   }
 }
 
+/// "Open <ScoutName>" context-menu label showing the Scout's live mini avatar
+/// and live name.
+private struct WorkOpenParentScoutLabel: View {
+  let botId: String
+  @ObservedObject private var store = BotsStore.shared
+
+  var body: some View {
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    if let look = scout.look {
+      Label {
+        Text("Open \(scout.displayName)")
+      } icon: {
+        Image(uiImage: BotsIconArt.image([look], size: 18))
+      }
+    } else {
+      Label("Open \(scout.displayName)", systemImage: "arrow.up.left")
+    }
+  }
+}
+
+/// Live "Report back to <ScoutName>" / "Release from <ScoutName>" context-menu
+/// label so Scout renames update menu items in real time.
+private struct WorkScoutReportingMenuLabel: View {
+  let botId: String
+  let action: WorkReportingMenuAction
+  var subtitle: String? = nil
+  @ObservedObject private var store = BotsStore.shared
+
+  private var systemImage: String {
+    switch action {
+    case .reportBack: return "arrow.up.backward.and.arrow.down.forward"
+    case .stopReports: return "arrow.down.forward.and.arrow.up.backward"
+    }
+  }
+
+  var body: some View {
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    let title = workReportingMenuLabel(action, parentTitle: scout.displayName)
+    if let subtitle {
+      Text(title)
+      Text(subtitle)
+      Image(systemName: systemImage)
+    } else {
+      Label(title, systemImage: systemImage)
+    }
+  }
+}
+
 /// A chat that a menu, a question or a sheet is about, with where it was as that opened.
 struct WorkSessionTarget: Identifiable, Equatable {
   let session: TerminalSessionSummary
@@ -1632,15 +1680,29 @@ struct WorkSessionListRow: View {
   /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
+    let parentBotId = nonEmptyTrimmed(session.parentBotId)
+    // Legacy `isCtoChild` rows without a real `parentBotId` have no parent chat
+    // in Work to open, so omit the "Open …" item instead of showing a misleading
+    // "Open the chat that started it" label.
+    let showsOpenParentItem = moreMenu.onOpenParent != nil
+      && !(session.isCtoChild && parentBotId == nil)
     if canDemoteToPeer || canPromoteToSubagent
-      || ((isChat || terminalIsAgentCli(session)) && moreMenu.onOpenParent != nil)
+      || ((isChat || terminalIsAgentCli(session)) && showsOpenParentItem)
       || (isChat && (restartAvailable || leadMenu != nil || moreMenu.onFallbackChain != nil)) {
       Section {
-        if let onOpenParent = moreMenu.onOpenParent {
-          Button {
-            onOpenParent(session)
-          } label: {
-            Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
+        if showsOpenParentItem, let onOpenParent = moreMenu.onOpenParent {
+          if let botId = parentBotId {
+            Button {
+              onOpenParent(session)
+            } label: {
+              WorkOpenParentScoutLabel(botId: botId)
+            }
+          } else {
+            Button {
+              onOpenParent(session)
+            } label: {
+              Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
+            }
           }
         }
         if isChat, let leadMenu {
@@ -1689,12 +1751,20 @@ struct WorkSessionListRow: View {
           Button {
             onPromoteToSubagent(session)
           } label: {
-            // A menu item's second Text is its subtitle: the reason.
-            Text(workReportingMenuLabel(.reportBack, parentTitle: parentChatTitle))
-            if reportBackBlockedByFreeModel {
-              Text(workAdeFreeModelsReportBackBlockedLine)
+            if let botId = parentBotId {
+              WorkScoutReportingMenuLabel(
+                botId: botId,
+                action: .reportBack,
+                subtitle: reportBackBlockedByFreeModel ? workAdeFreeModelsReportBackBlockedLine : nil
+              )
+            } else {
+              // A menu item's second Text is its subtitle: the reason.
+              Text(workReportingMenuLabel(.reportBack, parentTitle: parentChatTitle))
+              if reportBackBlockedByFreeModel {
+                Text(workAdeFreeModelsReportBackBlockedLine)
+              }
+              Image(systemName: "arrow.up.backward.and.arrow.down.forward")
             }
-            Image(systemName: "arrow.up.backward.and.arrow.down.forward")
           }
           .disabled(reportBackBlockedByFreeModel)
         }
@@ -1702,10 +1772,14 @@ struct WorkSessionListRow: View {
           Button {
             onDemoteToPeer(session)
           } label: {
-            Label(
-              workReportingMenuLabel(.stopReports, parentTitle: parentChatTitle),
-              systemImage: "arrow.down.forward.and.arrow.up.backward"
-            )
+            if let botId = parentBotId {
+              WorkScoutReportingMenuLabel(botId: botId, action: .stopReports)
+            } else {
+              Label(
+                workReportingMenuLabel(.stopReports, parentTitle: parentChatTitle),
+                systemImage: "arrow.down.forward.and.arrow.up.backward"
+              )
+            }
           }
         }
       }

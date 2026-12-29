@@ -2394,33 +2394,33 @@ describe("pooling", () => {
     );
   });
 
-  it("shares one process between two sessions with the same key", async () => {
+  it.each([null, "ADE_CHAT_SESSION_ID", "DAEX_CHAT_SESSION_ID"])("scopes pooled shells by chat when the ID key is %s", async (key) => {
     const pool = createAcpSessionPool();
-    const agent = createMockAcpAgent();
-    const plan = grokDialect.buildSpawnPlan({ binaryPath: "/bin/grok", cwd: "/lane", baseEnv: {} });
-    const first = await withDeadline(
-      "acquire",
-      pool.acquire({
-        dialect: grokDialect,
-        spawnPlan: plan,
-        poolEnvKeys: grokDialect.poolEnvKeys,
-        sessionToken: "chat-1",
-        spawnOverride: () => agent.child,
-      }),
-    );
-    const second = await withDeadline(
-      "acquire again",
-      pool.acquire({
-        dialect: grokDialect,
-        spawnPlan: plan,
-        poolEnvKeys: grokDialect.poolEnvKeys,
-        sessionToken: "chat-2",
-        spawnOverride: () => agent.child,
-      }),
-    );
-    expect(second.connection).toBe(first.connection);
-    expect(pool.size()).toBe(1);
-    pool.disposeAll("test finished");
+    const owners: Array<string | undefined> = [];
+    const acquire = (sessionToken: string, parent?: string) => pool.acquire({
+      dialect: grokDialect,
+      spawnPlan: grokDialect.buildSpawnPlan({ binaryPath: "/bin/grok", cwd: "/lane",
+        baseEnv: key ? { [key]: sessionToken, ADE_PARENT_CHAT_SESSION_ID: parent } : {} }),
+      poolEnvKeys: grokDialect.poolEnvKeys,
+      sessionToken,
+      spawnOverride: ({ env }) => {
+        owners.push(key ? env[key] : undefined);
+        return createMockAcpAgent().child;
+      },
+    });
+    try {
+      const [first, second] = await withDeadline("concurrent chats", Promise.all([acquire("chat-a"), acquire("chat-b")]));
+      expect(second.connection === first.connection).toBe(key === null);
+      expect(owners).toEqual(key ? ["chat-a", "chat-b"] : [undefined]);
+      first.release();
+      second.release();
+      const warm = await acquire("chat-b");
+      expect(warm.connection).toBe(second.connection);
+      warm.release();
+      if (key) expect((await acquire("chat-b", "parent")).connection).not.toBe(second.connection);
+    } finally {
+      pool.disposeAll("test finished");
+    }
   });
 
   it("never shares a qwen process between two sessions", async () => {

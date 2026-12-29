@@ -1299,22 +1299,23 @@ describe("remote CLI moves", () => {
   const shell = { ...cli, id: "shell", toolType: "shell" };
   const untracked = { ...cli, id: "untracked", tracked: false };
 
-  it("projects move state on tracked CLI rows in Work lists and detail", async () => {
+  it("projects Scout parents and moves on tracked CLI rows in Work lists and detail", async () => {
+    const child = { ...cli, orchestrationParentSessionId: "parent", parentIdentityKey: "cto" };
     const moves = new Map([[cli.id, { state: "sending" }]]);
     const { service } = createService({
-      sessionService: { list: () => [cli, shell, untracked], get: () => cli },
-      agentChatService: { getCliCrossMachineMoves: (ids: string[]) => {
-        expect(ids).toEqual([cli.id]);
-        return moves;
-      } },
+      sessionService: { list: () => [child, shell, untracked], get: () => child },
+      agentChatService: {
+        getHiddenChatMarker: async (id: string) => id === "parent" ? { identityKey: "cto", botId: "release" } : null,
+        getCliCrossMachineMoves: (ids: string[]) => { expect(ids).toEqual([cli.id]); return moves; },
+      },
     });
     for (const openOnly of [false, true]) {
       const list = await service.execute(makePayload("work.listSessions", { laneId: cli.laneId, openOnly }));
-      expect(list).toMatchObject([{ id: cli.id, crossMachineHandoff: { state: "sending" } }, shell, untracked]);
+      expect(list).toMatchObject([{ ...child, parentBotId: "release", crossMachineHandoff: { state: "sending" } }, shell, untracked]);
     }
     moves.set(cli.id, { state: "failed" });
-    expect(await service.execute(makePayload("work.getSession", { sessionId: cli.id })))
-      .toMatchObject({ id: cli.id, crossMachineHandoff: { state: "failed" } });
+    const detail = await service.execute(makePayload("work.getSession", { sessionId: cli.id }));
+    expect(detail).toMatchObject({ ...child, parentBotId: "release", crossMachineHandoff: { state: "failed" } });
   });
 
   it.each(["start", "prepare", "preview"])("allows only a tracked CLI to %s a move without a target model", async (verb) => {

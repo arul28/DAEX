@@ -106,7 +106,7 @@ import {
   type AcpToolCall,
 } from "./acpProtocolTypes";
 import { acpSessionIdHeldByAnother, holdAcpSessionId } from "./acpSessionIdHolders";
-import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
+import { acpSessionPool, requiresPrivateAcpProcess, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
 
 /** A turn is bounded by the user, not by a timer. Cancel is the way out. */
 const ACP_PROMPT_NO_TIMEOUT = 0;
@@ -1468,7 +1468,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       // DAEX sends this agent no `session/close`. A shared process must
       // stay alive for its other sessions; only a private process is safe to
       // evict here, after the agent's own close when it has one.
-      const isPrivateProcess = dialect.oneProcessPerSession || args.privateProcess === true;
+      const isPrivateProcess = requiresPrivateAcpProcess(args);
       if (isPrivateProcess && dialect.closeBeforeKill) {
         const call = dialect.closeBeforeKill({ sessionId });
         try {

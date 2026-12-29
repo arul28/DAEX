@@ -257,10 +257,10 @@ private struct WorkSessionRowRenderSignature: Equatable {
   let showsElapsed: Bool
   let model: String?
   let isSubagent: Bool
-  /// Spawned BY the CTO. Held separately from `isSubagent` because it REPLACES
-  /// it on screen rather than adding to it — see `lineageMark`.
-  let isCtoChild: Bool
-  /// The scout that started it; nil for a project CTO from before scouts.
+  /// The real scout that started this row, if any. Held separately from
+  /// `isSubagent` because a Scout badge REPLACES the generic subagent arrow on
+  /// screen rather than sitting beside it — see `lineageMark`. Legacy rows with
+  /// `parentIdentityKey == "cto"` and no `parentBotId` are NOT given a CTO pill.
   let parentBotId: String?
   /// The chat's live goal; drawn as a quiet glyph on line 1.
   let activeGoal: SessionActiveGoal?
@@ -401,12 +401,10 @@ private struct WorkSessionRowRenderSignature: Equatable {
     // so reading only the summary dropped the mark for CLI `--type subagent`
     // rows and any chat whose summary is still empty.
     self.isSubagent = (session.spawnKind ?? chatSummary?.spawnKind) == .subagent
-    // Read off the SESSION, never the chat summary: `parentIdentityKey` is a
-    // host projection carried on the session row, and the CTO parent it names is
-    // filtered out of every roster the phone holds — so there is no parent
-    // summary here to ask, and nothing to derive it from.
-    self.isCtoChild = session.isCtoChild
-    self.parentBotId = session.isCtoChild ? session.parentBotId : nil
+    // Read off the SESSION, never the chat summary: `parentBotId` is a host
+    // projection carried on the session row, and the scout's own chat is
+    // filtered out of every roster the phone holds.
+    self.parentBotId = nonEmptyTrimmed(session.parentBotId)
     self.activeGoal = workSessionActiveGoal(session: session, summary: chatSummary)
     self.hasSideChat = (session.sideChatSessionId ?? chatSummary?.sideChatSessionId)?
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -596,7 +594,9 @@ struct WorkSessionRow: View, Equatable {
     // With no fill, the whole row still has to take the tap.
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(accessibilityLabel)
+    .modifier(WorkSessionRowAccessibilityLabelModifier(botId: renderSignature.parentBotId) { store in
+      accessibilityLabel(botsStore: store)
+    })
     .opacity(shouldRecede ? 0.7 : 1)
   }
 
@@ -667,7 +667,7 @@ struct WorkSessionRow: View, Equatable {
       || renderSignature.pinned
       || renderSignature.isMuted
       || renderSignature.isSubagent
-      || renderSignature.isCtoChild
+      || showsScoutLineage
   }
 
   /// Fixed semantic roles: the lane line (only on a row that has one), the
@@ -773,16 +773,20 @@ struct WorkSessionRow: View, Equatable {
     }
   }
 
-  /// A CTO child REPLACES the subagent glyph rather than sitting beside it.
-  /// Both answer "who spawned this", the CTO answer is strictly more specific,
-  /// and line 1 is the most crowded line on the card — matching how desktop's
-  /// `SessionCard` suppresses the Subagent/Peer pill for a CTO child.
-  private var showsSubagentIdentity: Bool {
-    renderSignature.isSubagent && !renderSignature.isCtoChild
+  /// Lineage state on this row: a real Scout replaces the generic subagent
+  /// arrow; legacy `parentIdentityKey == "cto"` rows without a `parentBotId`
+  /// never show an outdated CTO badge (they keep the subagent arrow only if
+  /// `isSubagent` is true).
+  private var rowLineage: WorkSessionRowLineage {
+    workSessionRowLineage(
+      isSubagent: renderSignature.isSubagent,
+      parentBotId: renderSignature.parentBotId
+    )
   }
 
-  private var showsCtoLineage: Bool {
-    renderSignature.isCtoChild
+  private var showsScoutLineage: Bool {
+    if case .scout = rowLineage { return true }
+    return false
   }
 
   /// The parent's one mark for its nested subagents. The children are listed
@@ -797,18 +801,18 @@ struct WorkSessionRow: View, Equatable {
 
   /// Who spawned this row, as one mark.
   ///
-  /// Informational, unlike desktop's chip, which is also a button to the CTO
+  /// Informational, unlike desktop's chip, which is also a button to the scout's
   /// page. Row-internal navigation targets are not a shape this list has: the
   /// subagent glyph beside it has never been tappable, and the row's own tap
-  /// target opens the session. The CTO is one tab away, so the chip states the
-  /// lineage and leaves navigation to the tab bar.
+  /// target opens the session.
   ///
   /// `font` is a parameter rather than an outer modifier because the leaves set
   /// their own — an outer `.font` would lose to them — and the accessible
   /// layout draws this one size larger than the packed line-1 form does.
   @ViewBuilder
-  private func lineageMark(font: Font) -> some View {
-    if showsSubagentIdentity {
+  private func lineageMark(font: Font, avatarSize: CGFloat = 14) -> some View {
+    switch rowLineage {
+    case .subagent:
       // The "reporting" arrow, the same mark as the chat's "Reporting to" link
       // and desktop's row glyph. Muted: lineage is identity, not status.
       Image(systemName: "arrow.turn.up.left")
@@ -816,21 +820,12 @@ struct WorkSessionRow: View, Equatable {
         .foregroundStyle(ADEColor.textMuted)
         .fixedSize()
         .accessibilityHidden(true)
-    } else if showsCtoLineage {
-      HStack(spacing: 3) {
-        Image(systemName: "brain")
-        if let botId = renderSignature.parentBotId {
-          WorkParentScoutName(botId: botId)
-        } else {
-          Text("CTO")
-        }
-      }
-      .font(font.weight(.semibold))
-      // Muted, not accent: lineage is identity, and identity never spends a
-      // status hue — the same rule the pin glyph follows two lines up.
-      .foregroundStyle(ADEColor.textMuted)
-      .fixedSize()
-      .accessibilityHidden(true)
+    case .scout(let botId):
+      WorkParentScoutBadge(botId: botId, font: font, avatarSize: avatarSize)
+        .fixedSize()
+        .accessibilityHidden(true)
+    case .none:
+      EmptyView()
     }
   }
 
@@ -989,7 +984,7 @@ struct WorkSessionRow: View, Equatable {
         // The accessible layout stacks what line 1 packs across, so it carries
         // the same lineage mark — at the larger size this layout uses
         // throughout, which is what the subagent glyph here already used.
-        lineageMark(font: .caption)
+        lineageMark(font: .caption, avatarSize: 16)
 
         if showsLaneIdentity && !compact {
           laneChip
@@ -1029,7 +1024,9 @@ struct WorkSessionRow: View, Equatable {
       .contentShape(Rectangle())
       .overlay(alignment: .bottom) { launchRailLine }
       .accessibilityElement(children: .combine)
-      .accessibilityLabel(accessibilityLabel)
+      .modifier(WorkSessionRowAccessibilityLabelModifier(botId: renderSignature.parentBotId) { store in
+        accessibilityLabel(botsStore: store)
+      })
       .adeInspectable(
         "Work.Session.Row",
         metadata: [
@@ -1286,7 +1283,13 @@ struct WorkSessionRow: View, Equatable {
   /// Dynamic Type and hides the lane chip and the PR under a section header: a
   /// fact that leaves the VISUAL row must not leave VoiceOver with it. Every
   /// clause below reads a model field, not a view.
+  @MainActor
   var accessibilityLabel: String {
+    accessibilityLabel(botsStore: nil)
+  }
+
+  @MainActor
+  func accessibilityLabel(botsStore: BotsStore?) -> String {
     let effectiveStatus = renderSignature.computerStatus
       ?? renderSignature.statusLabel
       ?? sessionStatusLabel(for: status)
@@ -1298,12 +1301,16 @@ struct WorkSessionRow: View, Equatable {
       parts.append("has a question")
     }
     // The glyphs are `accessibilityHidden`, so the lineage has to be stated
-    // here or it is colour-and-shape-only meaning. "Started by a scout" is the
-    // more specific answer and stands in for "subagent".
-    if renderSignature.isCtoChild {
-      parts.append(renderSignature.parentBotId == nil ? "started by the CTO" : "started by a scout")
-    } else if renderSignature.isSubagent {
+    // here or it is colour-and-shape-only meaning. "Started by <ScoutName>" is
+    // the more specific answer and stands in for "subagent".
+    switch rowLineage {
+    case .scout(let botId):
+      let scout = workResolveParentScoutDisplay(botId: botId, store: botsStore ?? .shared)
+      parts.append(scout.startedByAccessibilityLabel)
+    case .subagent:
       parts.append("reports to another chat")
+    case .none:
+      break
     }
     if let mark = renderSignature.subagentMark {
       parts.append(mark.accessibilityLabel)
@@ -1548,14 +1555,98 @@ struct WorkSessionRowStatusSlot: View {
   }
 }
 
-/// The name of the scout that started a chat, short enough for the row's line.
-/// Its own view, so only these rows follow the scouts list.
-private struct WorkParentScoutName: View {
+/// What lineage badge a Work row displays. A real Scout (`parentBotId != nil`)
+/// replaces the generic subagent arrow; legacy rows without a `parentBotId`
+/// keep the subagent arrow only when `isSubagent` is true and never show a CTO
+/// pill or brain icon.
+enum WorkSessionRowLineage: Equatable {
+  case none
+  case subagent
+  case scout(botId: String)
+}
+
+func workSessionRowLineage(
+  isSubagent: Bool,
+  parentBotId: String?
+) -> WorkSessionRowLineage {
+  if let botId = nonEmptyTrimmed(parentBotId) {
+    return .scout(botId: botId)
+  }
+  return isSubagent ? .subagent : .none
+}
+
+/// Resolved live display details for a real Scout parent (`parentBotId`).
+struct WorkParentScoutDisplay: Equatable {
   let botId: String
+  let look: BotLook?
+  let fullName: String?
+  let displayName: String
+  let startedByAccessibilityLabel: String
+}
+
+@MainActor
+func workResolveParentScoutDisplay(
+  botId: String,
+  store: BotsStore = .shared
+) -> WorkParentScoutDisplay {
+  let bot = store.bot(botId)
+  let fullName = nonEmptyTrimmed(bot?.name)
+  let displayName = fullName ?? Brand.botNoun
+  // Never substitute another Scout's face (e.g. `BotsIconArt.frontLooks(1)`)
+  // while `BotsStore` is still loading or if the Scout was deleted.
+  let look: BotLook? = bot?.look
+  let startedBy = fullName.map { "started by \($0)" } ?? "started by a \(Brand.botNoun.lowercased())"
+  return WorkParentScoutDisplay(
+    botId: botId,
+    look: look,
+    fullName: fullName,
+    displayName: displayName,
+    startedByAccessibilityLabel: startedBy
+  )
+}
+
+/// Live mini Scout mascot icon for a Work row.
+/// Its own leaf view observing `BotsStore.shared`, so only Scout-child rows
+/// follow Scout look changes in real time while non-Scout rows stay behind
+/// `WorkSessionRow`'s equality gate.
+struct WorkParentScoutBadge: View {
+  let botId: String
+  var font: Font = .caption2
+  var avatarSize: CGFloat = 14
   @ObservedObject private var store = BotsStore.shared
 
   var body: some View {
-    let name = store.bot(botId)?.name ?? Brand.botNoun
-    Text(name.count > 16 ? "\(name.prefix(15))…" : name)
+    let scout = workResolveParentScoutDisplay(botId: botId, store: store)
+    if let look = scout.look {
+      BotAvatarView(look: look, size: avatarSize, state: .still)
+    } else {
+      Image(systemName: "arrow.turn.up.left")
+        .font(font.weight(.semibold))
+        .foregroundStyle(ADEColor.textMuted)
+    }
+  }
+}
+
+/// Keeps VoiceOver's "started by <ScoutName>" live on Scout-child rows without
+/// making non-Scout rows subscribe to `BotsStore.shared`.
+private struct WorkSessionRowAccessibilityLabelModifier: ViewModifier {
+  let botId: String?
+  let makeLabel: @MainActor (BotsStore?) -> String
+
+  func body(content: Content) -> some View {
+    if botId != nil {
+      content.modifier(LiveScoutLabel(makeLabel: makeLabel))
+    } else {
+      content.accessibilityLabel(makeLabel(nil))
+    }
+  }
+
+  private struct LiveScoutLabel: ViewModifier {
+    let makeLabel: @MainActor (BotsStore?) -> String
+    @ObservedObject private var store = BotsStore.shared
+
+    func body(content: Content) -> some View {
+      content.accessibilityLabel(makeLabel(store))
+    }
   }
 }
