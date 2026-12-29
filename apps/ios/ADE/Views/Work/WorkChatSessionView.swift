@@ -3875,6 +3875,14 @@ struct WorkChatSessionView: View, Equatable {
     }
   }
 
+  /// What a thread that waits for the person asks, as VoiceOver says it.
+  private var leadSpokenRequest: String? {
+    guard let line = leadFooterLine, let first = line.waiting.first else { return nil }
+    return WorkLeadWorkingFooter.spokenRequest(
+      status: line.status, waitingCount: line.waiting.count, asks: first.childAsk
+    )
+  }
+
   /// What the Lead's status says now; nil while it says nothing.
   private var leadFooterLine: (status: String, waiting: [WorkSubagentSnapshot], working: Bool, failed: Bool)? {
     guard leadConfig != nil, !waitingForClaudeSignIn else { return nil }
@@ -4357,6 +4365,10 @@ struct WorkChatSessionView: View, Equatable {
       if !sharesRow { leadWorkingFooter }
 
       composerControls(collapseEmptyRow: collapseEmptyRow, leadStatusInRow: sharesRow)
+        // Here, not on the status: that moves between two rows, and a move is no new request.
+        .onChange(of: leadSpokenRequest, initial: true) { _, request in
+          if let request { AccessibilityNotification.Announcement(request).post() }
+        }
     }
   }
 

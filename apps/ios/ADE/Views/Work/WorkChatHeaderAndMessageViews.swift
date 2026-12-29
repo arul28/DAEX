@@ -3704,9 +3704,17 @@ struct WorkLeadWorkingFooter: View {
 
   private var line: String { (needsYou || failed) ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you" }
+  private var ask: String { Self.ask(waitingCount) }
+  private static func ask(_ waitingCount: Int) -> String {
+    waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you"
+  }
+  /// The whole request in one line, as VoiceOver says it. The chat announces it
+  /// (`WorkChatSessionView`), since this view moves between two rows.
+  static func spokenRequest(status: String, waitingCount: Int, asks: String?) -> String {
+    "\(status) \(ask(waitingCount))\(asks.map { ": \($0)" } ?? "")"
+  }
   private var spoken: String {
-    if needsYou { return "\(status) \(ask)\(asks.map { ": \($0)" } ?? "")" }
+    if needsYou { return Self.spokenRequest(status: status, waitingCount: waitingCount, asks: asks) }
     if let failureTag, !failed { return "\(line), \(failureTag)" }
     return line
   }
@@ -3792,9 +3800,6 @@ struct WorkLeadWorkingFooter: View {
     }
     .accessibilityLabel(spoken)
     .accessibilityHint(onOpen == nil ? "" : hint)
-    .onChange(of: needsYou ? spoken : nil, initial: true) { _, request in
-      if let request { AccessibilityNotification.Announcement(request).post() }
-    }
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

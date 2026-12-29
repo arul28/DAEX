@@ -456,7 +456,7 @@ final class LeadThreadTests: XCTestCase {
       }
       return workLeadFailuresSettledAt(
         session: lead, summary: nil, state: CanonicalSessionState(phase: .running),
-        latestOwnChildStartedAt: workLatestOwnChildStart(of: "lead-busy", in: [failed] + started)
+        latestOwnChildStartedAt: workLatestOwnChildStart(of: "lead-busy", in: [failed] + started, summaries: [:])
       )
     }
 
@@ -494,6 +494,10 @@ final class LeadThreadTests: XCTestCase {
     XCTAssertTrue(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn, helpers: [("2026-12-24T09:30:00Z", "lead-busy")])))
     XCTAssertFalse(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn, helpers: [("2026-12-24T09:02:00Z", "lead-busy")])))
     XCTAssertFalse(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: longTurn, helpers: [("2026-12-24T09:30:00Z", "c-quota")])))
+    // An archived helper is no longer the Lead's.
+    var archived = try session("c-old", lane: "lane-b", state: "completed", startedAt: "2026-12-24T09:30:00Z", parent: "lead-busy")
+    archived.archivedAt = "2026-12-24T10:00:00Z"
+    XCTAssertNil(workLatestOwnChildStart(of: "lead-busy", in: [archived], summaries: [:]))
   }
 
   private func session(
