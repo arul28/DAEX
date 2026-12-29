@@ -564,7 +564,11 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   current copy. The helper fills missing images cited in its answers and owned
   by that chat. It keeps its transcript and videos local. The server checks
   machine registration and rejects a stale upload if the copy changed.
-  Project startup and sign-in revisit up to 50 recent helpers with proof.
+  Project startup and sign-in recheck the current copy for up to 50 recent
+  helpers with proof, even if their transcripts have not changed. Migration
+  0173 lets new pictures reserve a slot alongside their bytes in one D1
+  update. The first reservation counts existing pictures in R2. A failed
+  write refunds the same copy by prefix, even if the chat moved.
   While the first Cloud copy is pending, the helper checks again after 15
   seconds and then every 45 seconds for up to 80 minutes after the transcript
   changed. Restarting the helper resumes the remaining window.

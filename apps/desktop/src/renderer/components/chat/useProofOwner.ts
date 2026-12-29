@@ -93,11 +93,12 @@ export function useProofOwnerSearch(artifactId: string, options?: ProofOwnerSear
     const nextAway: Array<{ name: string; helper: boolean }> = [];
     for (const copy of copies) {
       const pin = copy.address;
-      const own = Boolean(
-        (pin && sameBindingKey(pin.key, scope.pin?.key))
-        || (scope.pin?.kind === "remote" && scope.pin.targetId === copy.machineId)
-        || (ownMachineKey && sameMachineKey(copy.machineKey, ownMachineKey)),
-      );
+      // A connected computer can have several checkouts. Only fall back to
+      // machine identity when one side has no address for a live checkout.
+      const own = pin && scope.pin && !(scope.pin.kind === "remote" && savedChatsMachineKey(scope.pin.targetId))
+        ? sameBindingKey(pin.key, scope.pin.key)
+        : (scope.pin?.kind === "remote" && scope.pin.targetId === copy.machineId)
+          || (ownMachineKey && sameMachineKey(copy.machineKey, ownMachineKey));
       if (own) continue;
       const helper = helperKeysLower.has(copy.machineId.toLowerCase())
         || (copy.machineKey != null && helperKeysLower.has(copy.machineKey.toLowerCase()));

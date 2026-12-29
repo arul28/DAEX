@@ -205,8 +205,11 @@ struct WorkProofCitationView: View {
           await askSaved()
           if saved?.source != .image { await citations.load(artifact, .preview) }
         }
-        .task(id: "\(artifactId)|\(failed)|\(citations.linkLive)") {
-          if failed || !citations.linkLive { await askSaved(fresh: !citations.linkLive) }
+        .task(id: "\(artifactId)|\(ownerNamespace)|\(failed)|\(content == nil)|\(citations.linkLive)|\(citations.retryGeneration)") {
+          guard failed || (!citations.linkLive && content == nil) else { return }
+          await askSaved(fresh: true)
+          if saved == nil, !Task.isCancelled { await askHelpers() }
+          await retrySavedProof()
         }
         .onChange(of: citations.linkLive) { wasLive, isLive in
           guard !wasLive, isLive, failed, saved?.source != .image else { return }
@@ -345,12 +348,7 @@ struct WorkProofCitationView: View {
         if saved == nil, !Task.isCancelled { await askHelpers() }
         guard !Task.isCancelled else { return }
         resolvedMissingAttempt = true
-        // A personal helper saves to the parent. A Cloud helper saves to its own copy.
-        for wait in [15, 60] where saved == nil {
-          guard (try? await Task.sleep(for: .seconds(wait))) != nil else { return }
-          await askSaved(fresh: true)
-          if saved == nil, !Task.isCancelled { await askHelpers(fresh: true) }
-        }
+        await retrySavedProof()
       }
     }
     }
@@ -360,6 +358,17 @@ struct WorkProofCitationView: View {
       savedImage = nil
       savedByHelper = false
       savedOwnerKey = newOwner
+    }
+  }
+
+  // Metadata can arrive before the picture. Personal helpers save to the
+  // parent and Cloud helpers to their own copy, so recheck both while visible.
+  private func retrySavedProof() async {
+    guard citations?.savedProof != nil || citations?.helperProof != nil else { return }
+    for wait in [15, 60] where saved == nil {
+      guard (try? await Task.sleep(for: .seconds(wait))) != nil, saved == nil else { return }
+      await askSaved(fresh: true)
+      if saved == nil, !Task.isCancelled { await askHelpers(fresh: true) }
     }
   }
 

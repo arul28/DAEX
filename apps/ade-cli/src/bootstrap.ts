@@ -4186,7 +4186,6 @@ export async function createAdeRuntime(args: {
     const helperProof = !isAdeCloudComputer() && resolvedArgs.chatRuntime === "agent"
       ? createHelperProofSaver({
           db, projectId, broker: computerUseArtifactBrokerService, transcripts: paths.chatTranscriptsDir, logger,
-          cacheDir: paths.cacheDir,
           flush: flushAllQueuedTranscriptWrites,
           parentOf: (id) => {
             const row = agentChatService?.readSpawnLineage([id])[0];

@@ -138,6 +138,8 @@ export type CopyRow = {
   aad_machine_key?: string | null;
   /** Migration 0104: epoch ms when the chat was settled (ADE-325), or null. */
   settled_at?: number | null;
+  /** Number of stored pictures and reserved creates, seeded on first write. */
+  proof_count?: number | null;
 };
 
 /** The machine key a row's parts and summary are sealed under: it stays when a move re-keys the row. */
@@ -571,12 +573,11 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   const stored = await bucket.head(key);
   if (helperCopy !== null && stored) return json({ ok: true, bytes: stored.size });
   if (stored?.customMetadata?.digest === digest && stored.customMetadata.source === source) return json({ ok: true, bytes: stored.size });
-  if (!stored) {
+  const slot = stored ? 0 : 1;
+  let initialCount = row.proof_count;
+  if (slot && initialCount == null) {
     const listed = await bucket.list({ prefix: proofPrefix(prefix), limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
-    if (listed.objects.length >= CLOUD_CHAT_PROOF_MAX_PER_CHAT || listed.truncated) {
-      logCloud("cloud.chat_proof_refused", { userId, machineKey, chatId, reason: "chat_full", limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
-      return fail("proof_limit", `A saved chat keeps at most ${CLOUD_CHAT_PROOF_MAX_PER_CHAT} proof pictures.`, 409);
-    }
+    initialCount = listed.truncated ? CLOUD_CHAT_PROOF_MAX_PER_CHAT : listed.objects.length;
   }
   const sealed = await sealBytes(keys.aes, proofAad(userId, sealKeyOf(row), chatId, artifactId), plain);
   const delta = sealed.byteLength - (stored?.size ?? 0);
@@ -589,28 +590,36 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   // replacement frees its bytes only once it is stored, so a failed put never gives back more than it
   // took. Counted on the row it was read against: a copy deleted or made again since takes nothing of it.
   const growth = Math.max(0, delta);
+  // Only the first create uses the R2 count. Concurrent writers see the
+  // already reserved slots in D1. Replacements leave an unseeded count null.
   const reserved = await env.DB.prepare(`
-    update cloud_chat_copies set bytes = bytes + ?
+    update cloud_chat_copies set bytes = bytes + ?, proof_count = coalesce(proof_count, ?) + ?
     where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
+      and (? = 0 or coalesce(proof_count, ?) < ?)
       and (? = 0 or (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?)
-  `).bind(growth, userId, machineKey, chatId, prefix, growth, userId, growth, CLOUD_CHAT_MAX_ACCOUNT_BYTES).run();
+  `).bind(growth, initialCount ?? null, slot, userId, machineKey, chatId, prefix,
+    slot, initialCount ?? null, CLOUD_CHAT_PROOF_MAX_PER_CHAT, growth, userId, growth, CLOUD_CHAT_MAX_ACCOUNT_BYTES).run();
   if ((reserved.meta?.changes ?? 0) !== 1) {
-    // Refused by the cap only while the row read is still there; else the copy changed.
-    if (growth === 0 || (await copyRow(env, userId, machineKey, chatId))?.r2_key !== prefix) return conflict();
+    const latest = await copyRow(env, userId, machineKey, chatId);
+    if (growth === 0 || latest?.r2_key !== prefix) return conflict();
+    if (slot && (latest.proof_count ?? initialCount ?? 0) >= CLOUD_CHAT_PROOF_MAX_PER_CHAT) {
+      logCloud("cloud.chat_proof_refused", { userId, machineKey, chatId, reason: "chat_full", limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
+      return fail("proof_limit", `A saved chat keeps at most ${CLOUD_CHAT_PROOF_MAX_PER_CHAT} proof pictures.`, 409);
+    }
     logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
   }
   const giveBack = (bytes: number) => env.DB.prepare(`
-    update cloud_chat_copies set bytes = max(0, bytes - ?)
-    where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
-  `).bind(bytes, userId, machineKey, chatId, prefix).run();
+    update cloud_chat_copies set bytes = max(0, bytes - ?), proof_count = proof_count - ?
+    where user_id = ? and r2_key = ?
+  `).bind(bytes, slot, userId, prefix).run();
   let lostRace = false;
   try {
     const written = await bucket.put(key, sealed, {
       customMetadata: { digest, kind, source },
-      ...(helperCopy !== null ? { onlyIf: { etagDoesNotMatch: "*" } } : {}),
+      onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
     });
-    lostRace = helperCopy !== null && written === null;
+    lostRace = written === null;
   } catch (error) {
     if (growth > 0) await giveBack(growth).catch((refundError) => warnCloud("cloud.chat_proof_refund_failed", { message: refundError instanceof Error ? refundError.message : "unknown" }));
     throw error;

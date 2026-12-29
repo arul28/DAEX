@@ -1346,7 +1346,7 @@ describe("createCloudRestSave PR wakes", () => {
         const lookup = vi.fn(async () => ({ machineKey: "cloud", copy: null, artifactIds: [] }));
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const saver = createHelperProofSaver({
-          db, projectId: "project-1", transcripts, broker, logger: quiet, cacheDir: dir,
+          db, projectId: "project-1", transcripts, broker, logger: quiet,
           parentOf: () => foreign, account: () => account, flush: async () => {},
           client: () => ({ savedChatProofList: lookup, putHelperProof: async () => { throw new Error("No copy"); } }),
         });

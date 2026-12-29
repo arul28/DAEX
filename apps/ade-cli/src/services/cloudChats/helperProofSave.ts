@@ -1,11 +1,8 @@
-import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { CLOUD_CHAT_PROOF_MAX_PER_CHAT } from "../../../../account-directory/src/cloud/contract";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import type { ComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
-import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import type { ProofFfmpeg } from "./cloudProofSave";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { parseForeignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
@@ -45,11 +42,14 @@ export async function saveHelperProof(deps: Dependencies, id: string, active: ()
   // Keep the media stack off the normal project boot and chat completion paths.
   const { chatCitedProofIds, findProofFfmpeg, proofPictureFor, proofSourceOf } = await import("./cloudProofSave");
   if (!current()) return "retry";
+  // A restore can replace the parent without changing this helper's transcript.
+  // Always read the current inventory, including on startup and sign-in.
   const destination = await api.savedChatProofList(machineKey, chatId);
   // A personal parent has no saved copy. A new Cloud chat may still be saving its first part.
   if (!destination) return "absent";
   if (!destination.copy) return "waiting";
   if (!current()) return "retry";
+  if (destination.artifactIds.length >= CLOUD_CHAT_PROOF_MAX_PER_CHAT) return "done";
   const ids = await chatCitedProofIds(path.join(deps.transcripts, `${id}.jsonl`));
   if (!ids || !current()) return "retry";
   const saved = new Set(destination.artifactIds);
@@ -86,11 +86,8 @@ export async function saveHelperProof(deps: Dependencies, id: string, active: ()
 }
 
 /** Serialize conversions per project. A later turn supersedes any retry for that chat. */
-export function createHelperProofSaver(deps: Dependencies & { cacheDir: string; flush: () => Promise<void> }) {
+export function createHelperProofSaver(deps: Dependencies & { flush: () => Promise<void> }) {
   const queue = new Map<string, { due: number; attempt: number; fresh: boolean }>();
-  // Only short fingerprints of settled scans, never pictures, paths or account ids.
-  const cache = path.join(deps.cacheDir, "helper-proof-scans.json");
-  let scans: string[] | undefined;
   let generation = 0;
   let encoder: ProofFfmpeg | null = null;
   const tools = async () => encoder ??= await (await import("./cloudProofSave")).findProofFfmpeg();
@@ -126,24 +123,11 @@ export function createHelperProofSaver(deps: Dependencies & { cacheDir: string; 
           const { transcriptStamp } = await import("./cloudProofSave");
           if (!active()) continue;
           const stamp = transcriptStamp(path.join(deps.transcripts, `${id}.jsonl`));
-          const mark = stamp?.mark;
-          const key = createHash("sha256").update(JSON.stringify([account, id, parent, mark])).digest("hex");
-          if (!scans) {
-            try {
-              const saved = JSON.parse(fs.readFileSync(cache, "utf8"));
-              scans = Array.isArray(saved) ? saved.slice(-256) : [];
-            } catch { scans = []; }
-          }
-          if (!fresh && mark && scans.includes(key)) continue;
           const outcome = await saveHelperProof(deps, id, active, tools);
           // The transcript timestamp survives restarts. Keep checking a recent
           // Cloud parent inside the clients' 75s window, even on startup.
           waiting = outcome === "waiting" && !!stamp && Date.now() - stamp.modifiedAt < 80 * 60_000;
           retry = outcome === "retry" || waiting || (outcome === "waiting" && !stamp);
-          if (active() && mark && outcome === "done" && !scans.includes(key)) {
-            scans = [...scans.slice(-255), key];
-            writeFileAtomic(cache, JSON.stringify(scans));
-          }
         } catch (error) {
           const code = error instanceof CloudApiError ? error.code : null;
           deps.logger.warn("cloud.helper_proof_save_failed", { sessionId: id, code: code ?? (error instanceof Error ? error.name : "unknown") });

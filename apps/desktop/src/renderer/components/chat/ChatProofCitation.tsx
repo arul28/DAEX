@@ -121,7 +121,6 @@ function useCitedProofArtifact(artifactId: string, enabled = true): CitedArtifac
   // Synthetic citation-only records built from saved transcripts carry no live
   // file address on the chat's computer and must not mask helper/peer lookup.
   const known = rawKnown && !isShowOnlyProofArtifact(rawKnown) && !rawKnown.uri?.startsWith("ade-proof://")
-    && !(scope.isRemote && !scope.online && !paneScope && !externalArtifactUrl(rawKnown.uri))
     ? rawKnown
     : null;
   const [fetched, setFetched] = useState<{ key: string; lookup: CitedArtifactLookup } | null>(null);
