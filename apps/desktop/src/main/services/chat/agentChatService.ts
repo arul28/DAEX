@@ -180,6 +180,7 @@ import {
   nextWakeableDraftFireAt,
   releaseStaleSendingDrafts,
   setDraftStatus,
+  setDraftStatusIfClaimed,
   setDraftStatusIfSending,
   type DraftDb,
 } from "./draftService";
@@ -118380,7 +118381,7 @@ ${schedule.prompt}`
     if (!store) return { ok: false, error: "Chat storage is not available." };
     const claimed = claimDraftForManualSend(store, draftIdOrArgs);
     if (!claimed.ok) return { ok: false, error: claimed.error };
-    const { entry, claimToken, previousStatus } = claimed;
+    const { entry, claimToken, previousStatus, claimedStatus, release } = claimed;
 
     let dispatchAttempted = false;
     let deferredPreDelivery = false;
@@ -118420,12 +118421,12 @@ ${schedule.prompt}`
         manualDeliveryDeps,
       );
       if (outcome.status === "sent") {
-        setDraftStatusIfSending(store, entry.id, {
+        setDraftStatusIfClaimed(store, entry.id, {
           status: "sent",
           firedAt: outcome.firedAt,
           lastError: null,
           moveAwayHeldAt: null,
-        }, claimToken);
+        }, claimToken, claimedStatus);
         return { ok: true };
       }
       if (outcome.status === "skipped") {
@@ -118436,17 +118437,17 @@ ${schedule.prompt}`
           // Dispatch was attempted and threw an ambiguous error: never re-arm
           // automatic background retries; surface as `blocked` so the user can
           // check the chat before retrying.
-          setDraftStatusIfSending(store, entry.id, {
+          setDraftStatusIfClaimed(store, entry.id, {
             status: "blocked",
             firedAt: null,
             lastError: outcome.error,
             moveAwayHeldAt: null,
-          }, claimToken);
+          }, claimToken, claimedStatus);
         } else {
           // Definitive pre-delivery hold (moved away, images missing, or CLI
           // mid-turn deferral): restore the status the row had before claiming.
           const keepScheduleHold = previousStatus === "scheduled";
-          setDraftStatusIfSending(store, entry.id, {
+          setDraftStatusIfClaimed(store, entry.id, {
             status: previousStatus,
             firedAt: null,
             lastError: outcome.error,
@@ -118458,27 +118459,30 @@ ${schedule.prompt}`
                 ? outcome.moveAwayHeldAt ?? null
                 : entry.moveAwayHeldAt ?? null
               : null,
-          }, claimToken);
+          }, claimToken, claimedStatus);
         }
         return { ok: false, error: outcome.error };
       }
-      setDraftStatusIfSending(store, entry.id, {
+      setDraftStatusIfClaimed(store, entry.id, {
         status: outcome.status,
         firedAt: null,
         lastError: outcome.error,
         moveAwayHeldAt: null,
-      }, claimToken);
+      }, claimToken, claimedStatus);
       return { ok: false, error: outcome.error };
     } catch (deliveryError) {
       // deliverDraft reports failures rather than throwing, so reaching here
-      // means something outside it broke. Release under our claim token only,
-      // and never auto-rearm an ambiguous post-dispatch failure.
-      setDraftStatusIfSending(store, entry.id, {
+      // means something outside it broke. Release under our claim token and
+      // expected status only, and never auto-rearm an ambiguous post-dispatch
+      // failure.
+      setDraftStatusIfClaimed(store, entry.id, {
         status: dispatchAttempted && !deferredPreDelivery ? "blocked" : previousStatus,
         lastError: deliveryError instanceof Error ? deliveryError.message : String(deliveryError),
         moveAwayHeldAt: null,
-      }, claimToken);
+      }, claimToken, claimedStatus);
       throw deliveryError;
+    } finally {
+      release();
     }
   };
 

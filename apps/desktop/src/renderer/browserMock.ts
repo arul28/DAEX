@@ -12553,7 +12553,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           if (args.unschedule && currentStatus === "sent") {
             throw new Error("This draft was already sent and cannot be unscheduled.");
           }
-          if (!args.unschedule && args.schedule && currentStatus === "sent" && args.expectedStatus !== "sent") {
+          if (!args.unschedule && args.schedule && currentStatus === "sent" && !(args.expectedStatus === "sent" && args.expectedUpdatedAt)) {
             throw new Error("This draft was already sent. Refresh drafts before scheduling it again.");
           }
           if (args.expectedStatus && currentStatus !== args.expectedStatus) {
@@ -12599,7 +12599,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           if (currentStatus === "sending") {
             return { ok: false, error: "This send is already going out." };
           }
-          if (currentStatus === "sent" && args.expectedStatus !== "sent") {
+          if (currentStatus === "sent" && !(args.expectedStatus === "sent" && args.expectedUpdatedAt)) {
             return { ok: false, error: "This draft was already sent." };
           }
           if (args.expectedStatus && currentStatus !== args.expectedStatus) {

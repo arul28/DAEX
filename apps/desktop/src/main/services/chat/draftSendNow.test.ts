@@ -9,10 +9,14 @@ import {
   path,
 } from "./agentChatService.testHarness";
 import {
+  claimDraft,
+  claimDraftForManualSend,
   claimScheduledDraft,
   createDraft,
+  deleteDraft,
   getDraft,
   listDueScheduledDrafts,
+  releaseStaleSendingDrafts,
   setDraftStatus,
   setDraftStatusIfSending,
   updateDraft,
@@ -76,7 +80,20 @@ describe("agentChatService.sendDraftNow race guards", () => {
       });
       expect(send).not.toHaveBeenCalled();
 
-      // Explicit intentional resend observing the current `sent` status + updatedAt succeeds once,
+      // Hardcoded expectedStatus: "sent" WITHOUT expectedUpdatedAt must be rejected
+      // for both sendDraftNow and updateDraft rescheduling.
+      await expect(service.sendDraftNow({ id: draft.id, expectedStatus: "sent" })).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/already sent/i),
+      });
+      expect(() => updateDraft(db, {
+        id: draft.id,
+        schedule: { scheduledAt: inAnHour(), targetKind: "existing", targetSessionId: session.id },
+        expectedStatus: "sent",
+      })).toThrow(/already sent/i);
+      expect(send).not.toHaveBeenCalled();
+
+      // Explicit intentional resend observing BOTH current `sent` status + updatedAt succeeds once,
       // and a lost-reply retry reusing the same version token is rejected.
       const sentSnapshot = getDraft(db, draft.id)!;
       const resendArgs = {
@@ -152,6 +169,8 @@ describe("agentChatService.sendDraftNow race guards", () => {
       const missedSnapshot = getDraft(db, draft.id)!;
 
       // Two concurrent Send now calls on the same missed row: only the first claims & delivers.
+      // Under Option A, the non-scheduled row preserves `status = "missed"` in SQLite,
+      // bumps `updated_at`, and protects against same-host concurrent sends, edits, claims, and deletes.
       const first = service.sendDraftNow({
         id: draft.id,
         expectedUpdatedAt: missedSnapshot.updatedAt!,
@@ -159,19 +178,24 @@ describe("agentChatService.sendDraftNow race guards", () => {
       });
       await vi.waitFor(() => {
         expect(startLaunch).toHaveBeenCalledTimes(1);
-        expect(getDraft(db, draft.id)?.status).toBe("sending");
       });
+      const inFlightRow = getDraft(db, draft.id)!;
+      expect(inFlightRow.status).toBe("missed");
+      expect(inFlightRow.updatedAt).not.toBe(missedSnapshot.updatedAt);
 
-      const second = await service.sendDraftNow({
+      expect(await service.sendDraftNow({
         id: draft.id,
         expectedUpdatedAt: missedSnapshot.updatedAt!,
         expectedStatus: "missed",
+      })).toMatchObject({ ok: false, error: expect.stringMatching(/already going out/i) });
+      expect(await service.sendDraftNow(draft.id)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/already going out/i),
       });
-      expect(second).toMatchObject({ ok: false, error: expect.stringMatching(/already going out/i) });
-
-      // Unversioned concurrent call while sending is also rejected without touching the claim.
-      const unversioned = await service.sendDraftNow(draft.id);
-      expect(unversioned).toMatchObject({ ok: false, error: expect.stringMatching(/already going out/i) });
+      expect(() => updateDraft(db, { id: draft.id, text: "competing edit" })).toThrow(/currently being sent/i);
+      expect(() => claimDraft(db, draft.id)).toThrow(/currently being sent/i);
+      expect(() => deleteDraft(db, draft.id)).toThrow(/currently being sent/i);
+      expect(releaseStaleSendingDrafts(db, 0, Date.now() + 20 * 60_000)).toBe(0);
 
       releaseFirstSend();
       await expect(first).resolves.toEqual({ ok: true });
@@ -263,6 +287,84 @@ describe("agentChatService.sendDraftNow race guards", () => {
       expect(startLaunch).not.toHaveBeenCalled();
     } finally {
       service.forceDisposeAll();
+    }
+  });
+
+  it("restarts safely after process loss across all states without re-arming non-scheduled rows and isolates locks per DB", async () => {
+    const pastIso = new Date(Date.now() - 15 * 60_000).toISOString();
+    const states = ["draft", "scheduled", "sent", "cancelled", "missed", "blocked"] as const;
+    const rows: Record<string, { id: string; beforeUpdatedAt: string }> = {};
+
+    for (const status of states) {
+      const created = status === "draft"
+        ? createDraft(db, { text: "plain" })
+        : createDraft(db, {
+            text: `row-${status}`,
+            schedule: { scheduledAt: inAnHour(), targetKind: "existing", targetSessionId: "chat-1", deliveryPolicy: "wait" },
+          });
+      if (status !== "draft") {
+        setDraftStatus(db, created.id, {
+          status,
+          scheduledAt: pastIso,
+          ...(status === "sent" ? { firedAt: pastIso } : {}),
+        });
+      }
+      const before = getDraft(db, created.id)!;
+      rows[status] = { id: created.id, beforeUpdatedAt: before.updatedAt! };
+
+      // Simulate manual claim (unversioned for missed/blocked/draft to verify old-client bump too),
+      // then process loss (release in-process lock, never write outcome).
+      const claimArg = status === "sent"
+        ? { id: created.id, expectedStatus: "sent" as const, expectedUpdatedAt: before.updatedAt! }
+        : status === "missed" || status === "blocked" || status === "draft"
+          ? created.id
+          : { id: created.id, expectedStatus: status, expectedUpdatedAt: before.updatedAt! };
+      const claimed = claimDraftForManualSend(db, claimArg);
+      expect(claimed.ok).toBe(true);
+      if (!claimed.ok) continue;
+      // Only genuinely armed `scheduled` rows persist `status = 'sending'`.
+      expect(claimed.claimedStatus).toBe(status === "scheduled" ? "sending" : status);
+      expect(getDraft(db, created.id)?.status).toBe(status === "scheduled" ? "sending" : status);
+      expect(getDraft(db, created.id)?.updatedAt).not.toBe(before.updatedAt);
+      // Simulate process crash releasing in-memory lock without writing outcome.
+      claimed.release();
+    }
+
+    // After restart (>10m stale sweep), ONLY the genuinely scheduled row is released & due.
+    const released = releaseStaleSendingDrafts(db, 10 * 60_000, Date.now() + 15 * 60_000);
+    expect(released).toBe(1);
+    expect(getDraft(db, rows.draft!.id)).toMatchObject({ kind: "draft", status: "draft" });
+    expect(getDraft(db, rows.scheduled!.id)).toMatchObject({ kind: "scheduled", status: "scheduled" });
+    expect(getDraft(db, rows.sent!.id)).toMatchObject({ kind: "scheduled", status: "sent" });
+    expect(getDraft(db, rows.cancelled!.id)).toMatchObject({ kind: "scheduled", status: "cancelled" });
+    expect(getDraft(db, rows.missed!.id)).toMatchObject({ kind: "scheduled", status: "missed" });
+    expect(getDraft(db, rows.blocked!.id)).toMatchObject({ kind: "scheduled", status: "blocked" });
+    expect(listDueScheduledDrafts(db, null, Date.now() + 15 * 60_000).map((e) => e.id))
+      .toEqual([rows.scheduled!.id]);
+
+    // Lock isolation per DB: an in-flight lock on db for id X never blocks a second DB with id X.
+    const secondRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-draft-second-db-"));
+    fs.mkdirSync(path.join(secondRoot, ".ade", "artifacts"), { recursive: true });
+    const db2 = await openFreshKvDb(path.join(secondRoot, ".ade", "ade.db"), quietLogger as never);
+    try {
+      const sharedId = "same-id-across-dbs";
+      const nowIso = new Date().toISOString();
+      for (const targetDb of [db, db2]) {
+        targetDb.run(
+          `insert into prompt_stashes(id, text, attachments_json, created_at, updated_at, kind, status)
+           values (?, 'hello', '[]', ?, ?, 'draft', 'draft')`,
+          [sharedId, nowIso, nowIso],
+        );
+      }
+      const c1 = claimDraftForManualSend(db, sharedId);
+      expect(c1.ok).toBe(true);
+      const c2 = claimDraftForManualSend(db2, sharedId);
+      expect(c2.ok).toBe(true);
+      if (c1.ok) c1.release();
+      if (c2.ok) c2.release();
+    } finally {
+      db2.close();
+      fs.rmSync(secondRoot, { recursive: true, force: true });
     }
   });
 });

@@ -639,17 +639,75 @@ export function createDraft(
   return entry;
 }
 
+/**
+ * Per-DB, per-draft-id same-host serialization for in-flight manual sends.
+ *
+ * Only genuinely armed scheduled rows (`kind = 'scheduled'`, `status = 'scheduled'`)
+ * persist `status = 'sending'` into SQLite (so `releaseStaleSendingDrafts` never
+ * re-arms plain, sent, cancelled, missed, or blocked rows after a crash). Other
+ * manual sends keep their persisted status, atomically bump `updated_at`, and hold
+ * this in-process lock through dispatch so competing same-host sends, edits,
+ * claims, and deletes cannot race them.
+ */
+const inFlightManualSendsByDb = new WeakMap<object, Set<string>>();
+
+function manualSendLockKey(db: DraftDb): object {
+  return db.sync ?? db;
+}
+
+function isDraftManualSendInFlight(db: DraftDb, id: string): boolean {
+  return inFlightManualSendsByDb.get(manualSendLockKey(db))?.has(id) ?? false;
+}
+
+function acquireDraftManualSendLock(db: DraftDb, id: string): (() => void) | null {
+  const key = manualSendLockKey(db);
+  let active = inFlightManualSendsByDb.get(key);
+  if (active?.has(id)) return null;
+  if (!active) {
+    active = new Set();
+    inFlightManualSendsByDb.set(key, active);
+  }
+  active.add(id);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    active.delete(id);
+    if (active.size === 0) {
+      inFlightManualSendsByDb.delete(key);
+    }
+  };
+}
+
 export function deleteDraft(db: DraftDb, id: string): boolean {
   const normalizedId = id.trim();
   if (!normalizedId) {
     throw new Error("A draft id is required.");
   }
-  const existing = db.get<{ id: string }>(
-    "select id from prompt_stashes where id = ? limit 1",
+  if (isDraftManualSendInFlight(db, normalizedId)) {
+    throw new AdeExpectedError("This draft is currently being sent and cannot be deleted right now.", "user");
+  }
+  const existing = db.get<{ id: string; status: string | null }>(
+    "select id, status from prompt_stashes where id = ? limit 1",
     [normalizedId],
   );
   if (!existing) return false;
-  db.run("delete from prompt_stashes where id = ?", [normalizedId]);
+  if (existing.status === "sending") {
+    throw new AdeExpectedError("This draft is currently being sent and cannot be deleted right now.", "user");
+  }
+  const deleteSql = "delete from prompt_stashes where id = ? and coalesce(status, 'draft') != 'sending'";
+  if (db.runChanged) {
+    if (db.runChanged(deleteSql, [normalizedId]) === 1) return true;
+    const latest = db.get<{ status: string | null }>(
+      "select status from prompt_stashes where id = ? limit 1",
+      [normalizedId],
+    );
+    if (latest?.status === "sending") {
+      throw new AdeExpectedError("This draft is currently being sent and cannot be deleted right now.", "user");
+    }
+    return false;
+  }
+  db.run(deleteSql, [normalizedId]);
   return true;
 }
 
@@ -668,6 +726,9 @@ export function claimDraft(db: DraftDb, id: string): DraftEntry | null {
   if (!normalizedId) {
     throw new Error("A draft id is required.");
   }
+  if (isDraftManualSendInFlight(db, normalizedId)) {
+    throw new AdeExpectedError("This draft is currently being sent and cannot be attached right now.", "user");
+  }
   // The runtime's SQLite handle is synchronous and single-connection, so the
   // read and the delete below cannot interleave with another claim here.
   const row = db.get<DraftRow>(
@@ -676,13 +737,30 @@ export function claimDraft(db: DraftDb, id: string): DraftEntry | null {
   );
   if (!row) return null;
   const entry = fromRow(row, currentSiteId(db));
+  if (entry.status === "sending") {
+    throw new AdeExpectedError("This draft is currently being sent and cannot be attached right now.", "user");
+  }
   // An armed send is not an attachable draft. Deleting it here would silently
   // cancel a send the user is still expecting; the scheduler must be the one
   // to consume it.
   if (entry.kind === "scheduled" && entry.status !== "sent" && entry.status !== "cancelled") {
     throw new AdeExpectedError("This is a scheduled send. Cancel its schedule before attaching it.", "user");
   }
-  db.run("delete from prompt_stashes where id = ?", [normalizedId]);
+  const deleteSql = "delete from prompt_stashes where id = ? and coalesce(status, 'draft') != 'sending'";
+  if (db.runChanged) {
+    if (db.runChanged(deleteSql, [normalizedId]) !== 1) {
+      const latest = db.get<{ status: string | null }>(
+        "select status from prompt_stashes where id = ? limit 1",
+        [normalizedId],
+      );
+      if (latest?.status === "sending") {
+        throw new AdeExpectedError("This draft is currently being sent and cannot be attached right now.", "user");
+      }
+      return null;
+    }
+    return entry;
+  }
+  db.run(deleteSql, [normalizedId]);
   return entry;
 }
 
@@ -738,10 +816,15 @@ function draftConflictError(
     );
   }
   // Re-arming an already-sent row requires the caller to explicitly prove it
-  // observed `status: "sent"`. That preserves intentional re-scheduling from a
-  // refreshed view while stopping both stale forms and unversioned old clients
-  // from silently re-arming a delivered message.
-  if (intent.hasSchedule && currentStatus === "sent" && guards.expectedStatus !== "sent") {
+  // observed BOTH `status: "sent"` AND the current `updatedAt`. That preserves
+  // intentional re-scheduling from a refreshed view while stopping stale forms,
+  // hardcoded status overrides, and unversioned old clients from silently
+  // re-arming a delivered message.
+  if (
+    intent.hasSchedule
+    && currentStatus === "sent"
+    && !(guards.expectedStatus === "sent" && guards.expectedUpdatedAt !== null)
+  ) {
     return new AdeExpectedError(
       "This draft was already sent. Refresh drafts before scheduling it again.",
       "user",
@@ -786,6 +869,12 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
   const args = objectRecord(value);
   const id = optionalString(args.id);
   if (!id) throw new Error("A draft id is required.");
+  if (isDraftManualSendInFlight(db, id)) {
+    throw new AdeExpectedError(
+      "This draft is currently being sent and cannot be changed right now.",
+      "user",
+    );
+  }
   let expectedUpdatedAt: string | null = null;
   if (args.expectedUpdatedAt !== undefined && args.expectedUpdatedAt !== null) {
     const parsed = optionalString(args.expectedUpdatedAt);
@@ -894,7 +983,8 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
     "coalesce(status, 'draft') != 'sending'",
   ];
   const whereValues: SqlValue[] = [id];
-  if (unschedule || (hasSchedule && expectedStatus !== "sent")) {
+  const allowRearmingSent = hasSchedule && expectedStatus === "sent" && expectedUpdatedAt !== null;
+  if (unschedule || (hasSchedule && !allowRearmingSent)) {
     whereClauses.push("coalesce(status, 'draft') != 'sent'");
   }
   if (expectedUpdatedAt !== null) {
@@ -946,6 +1036,7 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
  * already in flight.
  */
 export function claimScheduledDraft(db: DraftDb, id: string): string | null {
+  if (isDraftManualSendInFlight(db, id)) return null;
   // Strictly increasing, the way `nextCreatedAt` stamps a new row: the token
   // identifies THIS claim, and two claims inside one millisecond would
   // otherwise be indistinguishable, letting a superseded delivery write its
@@ -978,6 +1069,14 @@ export type ManualDraftClaimResult =
     entry: DraftEntry;
     claimToken: string;
     previousStatus: DraftStatus;
+    /**
+     * Status persisted in SQLite while this send is in flight: `"sending"` for
+     * genuinely armed scheduled rows, and `previousStatus` for all other rows
+     * so `releaseStaleSendingDrafts` never re-arms non-scheduled rows on crash.
+     */
+    claimedStatus: DraftStatus;
+    /** Releases the per-DB, per-draft same-host lock; always call in `finally`. */
+    release: () => void;
   }
   | {
     ok: false;
@@ -994,10 +1093,14 @@ function draftSendNowConflictError(
   if (currentStatus === "sending") {
     return "This send is already going out.";
   }
-  // Prevent stale panels or unversioned calls from re-sending an already-sent
-  // draft. Explicit intentional resend (e.g. CLI `daex drafts now <sent-id>`)
-  // must observe and pass `expectedStatus: "sent"` plus current `updatedAt`.
-  if (currentStatus === "sent" && guards.expectedStatus !== "sent") {
+  // Prevent stale panels, hardcoded status overrides, or unversioned calls from
+  // re-sending an already-sent draft. Explicit intentional resend (e.g. CLI
+  // `daex drafts now <sent-id>`) must supply BOTH `expectedStatus: "sent"` AND
+  // the current `expectedUpdatedAt`.
+  if (
+    currentStatus === "sent"
+    && !(guards.expectedStatus === "sent" && guards.expectedUpdatedAt !== null)
+  ) {
     return "This draft was already sent.";
   }
   if (guards.expectedStatus !== null && currentStatus !== guards.expectedStatus) {
@@ -1012,11 +1115,14 @@ function draftSendNowConflictError(
 }
 
 /**
- * Atomically claim any eligible draft for immediate manual delivery ("Send now").
+ * Atomically claim an eligible draft for immediate manual delivery ("Send now").
  *
- * Every manual send takes a `sending` claim token in `updated_at` so concurrent
- * manual sends, stale panels after scheduler delivery or text edits, and
- * lost-reply retries cannot deliver the same draft twice.
+ * Only genuinely armed scheduled rows (`kind = 'scheduled'`, `status = 'scheduled'`)
+ * transition to persistent `status = 'sending'` (serializing with the automatic
+ * scheduler and preserving existing crash recovery). All other manual sends
+ * preserve their persisted status, atomically bump `updated_at` against the
+ * observed status and version (even for unversioned calls), and hold a per-DB,
+ * per-draft in-process lock through dispatch until `release()` runs in `finally`.
  */
 export function claimDraftForManualSend(db: DraftDb, value: unknown): ManualDraftClaimResult {
   const args = typeof value === "string" ? { id: value } : objectRecord(value);
@@ -1036,63 +1142,126 @@ export function claimDraftForManualSend(db: DraftDb, value: unknown): ManualDraf
     expectedStatus = parsed;
   }
 
-  const existing = db.get<DraftRow>(
-    `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
-    [id],
-  );
-  if (!existing) return { ok: false, error: "That draft is gone." };
+  const release = acquireDraftManualSendLock(db, id);
+  if (!release) return { ok: false, error: "This send is already going out." };
 
-  const preCheckError = draftSendNowConflictError(existing, { expectedUpdatedAt, expectedStatus });
-  if (preCheckError) return { ok: false, error: preCheckError };
-
-  const previousStatus = asEnum(existing.status, DRAFT_STATUSES) ?? "draft";
-  const claimedAt = nextUpdatedAt(existing.updated_at, existing.created_at);
-  const whereClauses = [
-    "id = ?",
-    "coalesce(status, 'draft') != 'sending'",
-  ];
-  const whereValues: SqlValue[] = [id];
-  if (expectedStatus !== "sent") {
-    whereClauses.push("coalesce(status, 'draft') != 'sent'");
-  }
-  if (expectedUpdatedAt !== null) {
-    whereClauses.push("coalesce(updated_at, created_at) = ?");
-    whereValues.push(expectedUpdatedAt);
-  }
-  if (expectedStatus !== null) {
-    whereClauses.push("coalesce(status, 'draft') = ?");
-    whereValues.push(expectedStatus);
-  }
-  const sql = `update prompt_stashes set status = 'sending', updated_at = ? where ${whereClauses.join(" and ")}`;
-  const sqlValues: SqlValue[] = [claimedAt, ...whereValues];
-  const changed = db.runChanged
-    ? db.runChanged(sql, sqlValues)
-    : (() => {
-        db.run(sql, sqlValues);
-        const post = db.get<{ status: string | null; updated_at: string | null }>(
-          "select status, updated_at from prompt_stashes where id = ? limit 1",
-          [id],
-        );
-        return post?.status === "sending" && post?.updated_at === claimedAt ? 1 : 0;
-      })();
-  if (changed !== 1) {
-    const latest = db.get<DraftRow>(
+  let handedOff = false;
+  try {
+    const existing = db.get<DraftRow>(
       `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
       [id],
     );
-    if (!latest) return { ok: false, error: "That draft is gone." };
+    if (!existing) return { ok: false, error: "That draft is gone." };
+
+    const preCheckError = draftSendNowConflictError(existing, { expectedUpdatedAt, expectedStatus });
+    if (preCheckError) return { ok: false, error: preCheckError };
+
+    const existingKind = asEnum(existing.kind, DRAFT_KINDS) ?? "draft";
+    const previousStatus = asEnum(existing.status, DRAFT_STATUSES) ?? "draft";
+    const existingUpdatedAt = existing.updated_at ?? existing.created_at;
+    const isArmedScheduled = existingKind === "scheduled" && previousStatus === "scheduled";
+    const claimedStatus: DraftStatus = isArmedScheduled ? "sending" : previousStatus;
+    const claimedAt = nextUpdatedAt(existing.updated_at, existing.created_at);
+
+    const sql = isArmedScheduled
+      ? `update prompt_stashes set status = 'sending', updated_at = ?
+         where id = ? and kind = 'scheduled' and status = 'scheduled' and coalesce(updated_at, created_at) = ?`
+      : `update prompt_stashes set updated_at = ?
+         where id = ?
+           and coalesce(kind, 'draft') = ?
+           and coalesce(status, 'draft') = ?
+           and coalesce(updated_at, created_at) = ?`;
+    const sqlValues: SqlValue[] = isArmedScheduled
+      ? [claimedAt, id, existingUpdatedAt]
+      : [claimedAt, id, existingKind, previousStatus, existingUpdatedAt];
+
+    const changed = db.runChanged
+      ? db.runChanged(sql, sqlValues)
+      : (() => {
+          db.run(sql, sqlValues);
+          const post = db.get<{ status: string | null; updated_at: string | null }>(
+            "select status, updated_at from prompt_stashes where id = ? limit 1",
+            [id],
+          );
+          const postStatus = asEnum(post?.status, DRAFT_STATUSES) ?? "draft";
+          return postStatus === claimedStatus && post?.updated_at === claimedAt ? 1 : 0;
+        })();
+    if (changed !== 1) {
+      const latest = db.get<DraftRow>(
+        `select ${DRAFT_COLUMNS} from prompt_stashes where id = ? limit 1`,
+        [id],
+      );
+      if (!latest) return { ok: false, error: "That draft is gone." };
+      return {
+        ok: false,
+        error: draftSendNowConflictError(latest, { expectedUpdatedAt, expectedStatus })
+          ?? "This draft changed while you were viewing it. Refresh drafts and try again.",
+      };
+    }
+    handedOff = true;
     return {
-      ok: false,
-      error: draftSendNowConflictError(latest, { expectedUpdatedAt, expectedStatus })
-        ?? "This draft changed while you were viewing it. Refresh drafts and try again.",
+      ok: true,
+      entry: fromRow(existing, currentSiteId(db)),
+      claimToken: claimedAt,
+      previousStatus,
+      claimedStatus,
+      release,
     };
+  } finally {
+    if (!handedOff) release();
   }
-  return {
-    ok: true,
-    entry: fromRow(existing, currentSiteId(db)),
-    claimToken: claimedAt,
-    previousStatus,
-  };
+}
+
+/**
+ * Record an outcome only while THIS claim token and expected status still own
+ * the row. Armed scheduled claims expect `status = 'sending'`; non-scheduled
+ * manual claims expect their preserved `previousStatus`.
+ */
+export function setDraftStatusIfClaimed(
+  db: DraftDb,
+  id: string,
+  patch: {
+    status: DraftStatus;
+    firedAt?: string | null;
+    lastError?: string | null;
+    scheduledAt?: string | null;
+    moveAwayHeldAt?: string | null;
+  },
+  claimedAt: string,
+  expectedStatus: DraftStatus = "sending",
+): boolean {
+  const now = nextUpdatedAt(claimedAt);
+  const updateScheduledAt = patch.scheduledAt !== undefined;
+  const updateMoveAwayHeldAt = patch.moveAwayHeldAt !== undefined;
+  const sql = `update prompt_stashes
+       set status = ?, fired_at = coalesce(?, fired_at), last_error = ?,
+           scheduled_at = case when ? = 1 then ? else scheduled_at end,
+           move_away_held_at = case when ? = 1 then ? else move_away_held_at end,
+           updated_at = ?
+       where id = ? and coalesce(status, 'draft') = ? and updated_at = ?`;
+  const values: SqlValue[] = [
+    patch.status,
+    patch.firedAt ?? null,
+    patch.lastError ?? null,
+    updateScheduledAt ? 1 : 0,
+    patch.scheduledAt ?? null,
+    updateMoveAwayHeldAt ? 1 : 0,
+    patch.moveAwayHeldAt ?? null,
+    now,
+    id,
+    expectedStatus,
+    claimedAt,
+  ];
+  if (db.runChanged) {
+    return db.runChanged(sql, values) === 1;
+  }
+  // Without a change count, re-read: our own write is the only one that leaves
+  // this row's `updated_at` equal to the value just written.
+  db.run(sql, values);
+  return db.get<{ updated_at: string | null }>(
+    "select updated_at from prompt_stashes where id = ? limit 1",
+    [id],
+  )?.updated_at === now;
 }
 
 /**
@@ -1117,37 +1286,7 @@ export function setDraftStatusIfSending(
   },
   claimedAt: string,
 ): boolean {
-  const now = nextUpdatedAt(claimedAt);
-  const updateScheduledAt = patch.scheduledAt !== undefined;
-  const updateMoveAwayHeldAt = patch.moveAwayHeldAt !== undefined;
-  const sql = `update prompt_stashes
-       set status = ?, fired_at = coalesce(?, fired_at), last_error = ?,
-           scheduled_at = case when ? = 1 then ? else scheduled_at end,
-           move_away_held_at = case when ? = 1 then ? else move_away_held_at end,
-           updated_at = ?
-       where id = ? and status = 'sending' and updated_at = ?`;
-  const values: SqlValue[] = [
-    patch.status,
-    patch.firedAt ?? null,
-    patch.lastError ?? null,
-    updateScheduledAt ? 1 : 0,
-    patch.scheduledAt ?? null,
-    updateMoveAwayHeldAt ? 1 : 0,
-    patch.moveAwayHeldAt ?? null,
-    now,
-    id,
-    claimedAt,
-  ];
-  if (db.runChanged) {
-    return db.runChanged(sql, values) === 1;
-  }
-  // Without a change count, re-read: our own write is the only one that leaves
-  // this row's `updated_at` equal to the value just written.
-  db.run(sql, values);
-  return db.get<{ updated_at: string | null }>(
-    "select updated_at from prompt_stashes where id = ? limit 1",
-    [id],
-  )?.updated_at === now;
+  return setDraftStatusIfClaimed(db, id, patch, claimedAt, "sending");
 }
 
 /** Statuses/errors the scheduler writes back onto a row. */

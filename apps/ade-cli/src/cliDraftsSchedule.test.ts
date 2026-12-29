@@ -10,6 +10,7 @@ import {
   createDraft,
   getDraft,
   listDrafts,
+  setDraftStatusIfClaimed,
   setDraftStatusIfSending,
   updateDraft,
 } from "../../desktop/src/main/services/chat/draftService";
@@ -236,8 +237,18 @@ describe("CLI drafts schedule two-step guarded plan", () => {
     const fakeSendNow = (args: Record<string, unknown>) => {
       const claimed = claimDraftForManualSend(db, args);
       if (!claimed.ok) return { ok: false, error: claimed.error };
-      setDraftStatusIfSending(db, claimed.entry.id, { status: "sent", firedAt: new Date().toISOString() }, claimed.claimToken);
-      return { ok: true };
+      try {
+        setDraftStatusIfClaimed(
+          db,
+          claimed.entry.id,
+          { status: "sent", firedAt: new Date().toISOString() },
+          claimed.claimToken,
+          claimed.claimedStatus,
+        );
+        return { ok: true };
+      } finally {
+        claimed.release();
+      }
     };
 
     // Scheduler delivers between step 1 (listDrafts) and step 2 (sendDraftNow) -> rejected!
