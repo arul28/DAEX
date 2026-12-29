@@ -2,12 +2,16 @@ import type { ReactNode } from "react";
 import { cn } from "../ui/cn";
 
 export type CloudPhoneCardAction = {
+  /** Stays the same while the label says it is running, so the button keeps its focus. */
+  id: string;
   label: string;
   onClick: () => void;
   icon?: ReactNode;
   /** The one thing to do next. At most one per card. */
   primary?: boolean;
   disabled?: boolean;
+  /** This action is running. */
+  busy?: boolean;
 };
 
 /** One fact under the title: its number reads first, its words stay quiet. */
@@ -54,8 +58,8 @@ export function CloudPhoneStatusCard({
   note?: string | null;
   /** Takes the note's place, in red. */
   error?: string | null;
-  /** Said once by a screen reader as it changes. The countdown itself is not announced. */
-  announce?: string | null;
+  /** The state in words, said by a screen reader when it changes. Never a number that ticks. */
+  announce: string;
 }) {
   return (
     <div
@@ -65,18 +69,19 @@ export function CloudPhoneStatusCard({
     >
       <div className="flex min-h-[26px] min-w-0 items-center gap-2">
         <span className="kit-dot" data-state={tone === "off" ? undefined : tone} aria-hidden="true" />
-        <p className="flex min-w-0 flex-1 items-baseline gap-1.5" title={titleHint}>
+        <p className="flex min-w-0 flex-1 items-baseline gap-1.5" title={titleHint ? `${title}. ${titleHint}` : title}>
           <span className="min-w-0 truncate text-[13px] font-medium leading-[18px] tabular-nums text-fg">{title}</span>
           {since ? <span className="shrink-0 whitespace-nowrap text-[11.5px] tabular-nums text-[var(--kit-text-3)]">{since}</span> : null}
         </p>
         <span className="flex shrink-0 items-center gap-1.5">
           {actions.map((action) => (
             <button
-              key={action.label}
+              key={action.id}
               type="button"
               className={cn("kit-btn", action.primary && "kit-btn-primary")}
               data-size="sm"
               disabled={action.disabled}
+              aria-busy={action.busy || undefined}
               onClick={action.onClick}
             >
               {action.icon}

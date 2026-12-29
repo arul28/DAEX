@@ -436,6 +436,7 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
         error={control.actionError
           ? `Couldn't stop it: ${control.actionError instanceof Error ? ipcErrorMessage(control.actionError) : String(control.actionError)}`
           : null}
+        announce={`The ${BRAND.CLOUD_NAME} iPhone is still on and uses credits, but its computer isn't answering.`}
       />
     );
   }
@@ -452,13 +453,14 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
         <CloudPhoneStatusCard
           tone="warn"
           title={`${BRAND.CLOUD_NAME} credits used up`}
-          actions={[{ label: "Add credits", primary: true, onClick: openCloudPlanSettings }]}
+          actions={[{ id: "credits", label: "Add credits", primary: true, onClick: openCloudPlanSettings }]}
           facts={facts}
           rate={rate}
           aside={control.periodEnd
             ? <CloudPhoneFact before="Refill on" value={formatCloudDate(control.periodEnd)} />
             : "Refill next billing period"}
           note={sentences(why, priceNote)}
+          announce={`${BRAND.CLOUD_NAME} credits are used up.`}
         />
       );
     }
@@ -467,11 +469,12 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
         tone="off"
         title={`${BRAND.CLOUD_NAME} iPhone`}
         since="off"
-        actions={[{ label: busy === "start" ? "Starting" : "Start", primary: true, disabled: busy != null, onClick: () => void run("start") }]}
+        actions={[{ id: "start", label: busy === "start" ? "Starting" : "Start", primary: true, busy: busy === "start", disabled: busy != null, onClick: () => void run("start") }]}
         facts={facts}
         rate={rate}
         aside="Only while it runs"
         note={sentences(usedUp ? "Included credits are used up, so extra credits pay for it" : null, why, priceNote)}
+        announce={sentences(`The ${BRAND.CLOUD_NAME} iPhone is off`, why) ?? ""}
       />
     );
   }
@@ -488,6 +491,7 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
         facts={minutes ? <CloudPhoneCreditsFact minutesLeft={minutes.left} words={words} /> : null}
         rate={rate}
         note={note}
+        announce={cloudPhoneJobLabel(status.build.tool)}
       />
     );
   }
@@ -496,7 +500,9 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
 
 function stopAction({ busy, run }: CloudPhoneControl): CloudPhoneCardAction {
   return {
+    id: "stop",
     label: busy === "stop" ? "Stopping" : "Stop",
+    busy: busy === "stop",
     icon: <Stop size={10} weight="fill" aria-hidden="true" />,
     disabled: busy != null,
     onClick: () => void run("stop"),
@@ -544,16 +550,21 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
   const build = status?.build ?? null;
   const buildFor = build ? formatPhoneSpan(now - readAt + build.seconds * 1_000, false) : null;
   const stop = stopAction(control);
+  const title = build ? cloudPhoneJobLabel(build.tool) : model.label;
+  const since = build ? buildFor : onFor && `on ${onFor}`;
+  // While the job has the title, the phone moves to the second row.
+  const phoneAside = onFor ? <CloudPhoneFact before={`${model.label} on`} value={onFor} /> : model.label;
   // Its time limit is near: Keep on can't help, so the notice stands with Stop alone.
   if (phone?.stopNotice) {
     return (
       <CloudPhoneStatusCard
         tone="warn"
-        title={build ? cloudPhoneJobLabel(build.tool) : model.label}
-        since={build ? buildFor : onFor && `on ${onFor}`}
+        title={title}
+        since={since}
         actions={[stop]}
         facts={facts}
         rate={rate}
+        aside={build ? phoneAside : null}
         note={sentences(phone.stopNotice, priceNote)}
         announce={phone.stopNotice}
       />
@@ -569,7 +580,7 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
         title={remaining > 0 ? `Stops in ${formatPhoneSpan(remaining, true)} if idle` : "Stopping soon"}
         titleHint={`It stops after ${cloudPhoneIdleMinutesOf(phone)} minutes with no command or input.`}
         actions={[
-          { label: keeping ? "Keeping on" : "Keep on", primary: true, disabled: keeping || busy != null, onClick: keepOn },
+          { id: "keep", label: keeping ? "Keeping on" : "Keep on", primary: true, busy: keeping, disabled: keeping || busy != null, onClick: keepOn },
           stop,
         ]}
         facts={facts}
@@ -577,22 +588,25 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
         aside={build && buildFor ? <CloudPhoneFact before={cloudPhoneJobLabel(build.tool)} value={buildFor} /> : model.label}
         note={sentences(remaining > 0 ? null : `Nothing here used it for ${cloudPhoneIdleMinutesOf(phone)} minutes`, priceNote)}
         error={keepError}
-        announce={`The ${BRAND.CLOUD_NAME} iPhone stops soon if nothing uses it.`}
+        announce={remaining > 0
+          ? `The ${BRAND.CLOUD_NAME} iPhone stops soon with no command or input.`
+          : `The ${BRAND.CLOUD_NAME} iPhone is stopping.`}
       />
     );
   }
   return (
     <CloudPhoneStatusCard
       tone="ok"
-      title={build ? cloudPhoneJobLabel(build.tool) : model.label}
-      since={build ? buildFor : onFor && `on ${onFor}`}
+      title={title}
+      since={since}
       actions={[stop]}
       facts={facts}
       rate={rate}
       aside={build
-        ? onFor ? <CloudPhoneFact before={`${model.label} on`} value={onFor} /> : model.label
+        ? phoneAside
         : stopAt != null ? <CloudPhoneFact before="Idle stop" value={formatPhoneSpan(stopAt - now, false)} /> : null}
       note={priceNote}
+      announce={build ? title : `${title} is on`}
     />
   );
 }

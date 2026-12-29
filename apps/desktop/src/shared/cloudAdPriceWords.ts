@@ -352,6 +352,9 @@ export function cloudPhoneFullPriceReasonLine(
  * The cloud iPhone's price under Pricing v3: while a phone runs, what it costs
  * now (`pricing.phone`) and the full-price reason; otherwise the catalog's two
  * prices a minute. Null without Pricing v3 (today's words stay).
+ *
+ * `short` is only the price paid now ("4 credits/min"); `other` is the second
+ * price ("Price with ads (5/min with no ads)", "4/min with ads"), null with one.
  */
 export function cloudPhonePriceWords(
   account: (Pick<CloudAccountState, "plan"> & { pricing?: CloudPricingState | null; catalog?: CloudAccountState["catalog"] }) | null | undefined,
@@ -366,25 +369,21 @@ export function cloudPhonePriceWords(
   const pair = now ? cloudPriceNowPair(now) : phone ? { fullMilli: phone.milliPerMinute, adMilli: phone.adMilliPerMinute } : null;
   if (!pair) return null;
   const leadAd = now ? now.now === "ad" : view?.on === true;
+  const reason = now ? cloudPhoneFullPriceReasonLine(now, view) : null;
+  // The same prices for a place with no room for the sentence.
+  const { value, withAds } = compactRate(pair, view, leadAd);
+  const second = withAds
+    ? `${cloudRateCompact({ fullMilli: pair.fullMilli, adMilli: null }, null, words, "minute")} with no ads`
+    : view?.available && pair.adMilli != null && Math.max(0, pair.adMilli) !== Math.max(0, pair.fullMilli)
+      ? `${cloudRateCompact({ fullMilli: pair.adMilli, adMilli: null }, null, words, "minute")} with ads`
+      : null;
   return {
     text: cloudRateText(pair, view, words, "minute", leadAd),
-    reason: now ? cloudPhoneFullPriceReasonLine(now, view) : null,
-    ...cloudRateParts(pair, view, words, "minute", leadAd),
+    reason,
+    short: cloudRateCompactCounted({ fullMilli: value, adMilli: null }, null, words, "minute"),
+    // A price with ads and no reason line says so here: `short` is only the number.
+    other: withAds && !reason ? `Price with ads (${second})` : second,
   };
-}
-
-/**
- * The same two prices for a place with no room for the sentence: the one paid
- * now ("4 credits/min"), and what else there is to say about it ("Price with
- * ads · 5/min with no ads", "4/min with ads"), null with one price.
- */
-function cloudRateParts(pair: CloudRatePair, view: CloudAdsView | null, words: CloudUnitWords, unit: CloudRateUnit, leadAd: boolean): { short: string; other: string | null } {
-  const { value, withAds } = compactRate(pair, view, leadAd);
-  const short = value === 0 ? "Free" : `${words.count(value / 1000)}${shortPer(unit)}`;
-  const compact = (milli: number) => (milli <= 0 ? "Free" : `${cloudRateNumber(milli, words)}${shortPer(unit)}`);
-  if (withAds) return { short, other: `Price with ads · ${compact(pair.fullMilli)} with no ads` };
-  const second = view?.available && pair.adMilli != null && Math.max(0, pair.adMilli) !== Math.max(0, pair.fullMilli);
-  return { short, other: second ? `${compact(pair.adMilli!)} with ads` : null };
 }
 
 /* ── A lane computer's menu: the price now and one sentence why ───────────
