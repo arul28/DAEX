@@ -1,0 +1,106 @@
+import type { ReactNode } from "react";
+import { cn } from "../ui/cn";
+
+export type CloudPhoneCardAction = {
+  label: string;
+  onClick: () => void;
+  icon?: ReactNode;
+  /** The one thing to do next. At most one per card. */
+  primary?: boolean;
+  disabled?: boolean;
+};
+
+/** One fact under the title: its number reads first, its words stay quiet. */
+export function CloudPhoneFact({ value, before, after }: { value: string; before?: string; after?: string }) {
+  return (
+    <span className="whitespace-nowrap">
+      {before ? `${before} ` : null}
+      <span className="font-medium tabular-nums text-fg/85">{value}</span>
+      {after ? ` ${after}` : null}
+    </span>
+  );
+}
+
+/**
+ * The cloud iPhone's state above its picture, in two rows: what it is and what
+ * to do about it, then the numbers. A fact never breaks inside itself, so a
+ * narrow pane moves a whole one down. `note` is a third row, only for what is
+ * not a number: why the price is full, why the phone ended, what failed.
+ */
+export function CloudPhoneStatusCard({
+  tone,
+  title,
+  titleHint,
+  since,
+  actions,
+  facts,
+  rate,
+  aside,
+  note,
+  error,
+  announce,
+}: {
+  tone: "ok" | "warn" | "off";
+  title: string;
+  titleHint?: string;
+  /** How long, beside the title: "on 9 min". */
+  since?: string | null;
+  actions: CloudPhoneCardAction[];
+  facts?: ReactNode;
+  /** The price now: "1 credit/min". */
+  rate?: string | null;
+  /** The fact at the right edge, under the buttons. */
+  aside?: ReactNode;
+  note?: string | null;
+  /** Takes the note's place, in red. */
+  error?: string | null;
+  /** Said once by a screen reader as it changes. The countdown itself is not announced. */
+  announce?: string | null;
+}) {
+  return (
+    <div
+      data-apple-status-strip={tone === "warn" ? "warning" : "notice"}
+      data-testid="cloud-iphone-status"
+      className="kit-card mx-2 my-1.5 shrink-0 gap-1 py-2 pl-3 pr-2"
+    >
+      <div className="flex min-h-[26px] min-w-0 items-center gap-2">
+        <span className="kit-dot" data-state={tone === "off" ? undefined : tone} aria-hidden="true" />
+        <p className="flex min-w-0 flex-1 items-baseline gap-1.5" title={titleHint}>
+          <span className="min-w-0 truncate text-[13px] font-medium leading-[18px] tabular-nums text-fg">{title}</span>
+          {since ? <span className="shrink-0 whitespace-nowrap text-[11.5px] tabular-nums text-[var(--kit-text-3)]">{since}</span> : null}
+        </p>
+        <span className="flex shrink-0 items-center gap-1.5">
+          {actions.map((action) => (
+            <button
+              key={action.label}
+              type="button"
+              className={cn("kit-btn", action.primary && "kit-btn-primary")}
+              data-size="sm"
+              disabled={action.disabled}
+              onClick={action.onClick}
+            >
+              {action.icon}
+              {action.label}
+            </button>
+          ))}
+        </span>
+      </div>
+      {facts || rate || aside ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 pl-3.5 pr-1 text-[11.5px] leading-[18px] text-[var(--kit-text-3)]">
+          {facts}
+          {rate ? <span className="kit-tag">{rate}</span> : null}
+          {aside ? <span className="ml-auto">{aside}</span> : null}
+        </div>
+      ) : null}
+      {error || note ? (
+        <p
+          role={error ? "alert" : undefined}
+          className={cn("min-w-0 break-words pl-3.5 pr-1 text-[11.5px] leading-4", error ? "text-[var(--kit-crit)]" : "text-[var(--kit-text-3)]")}
+        >
+          {error ?? note}
+        </p>
+      ) : null}
+      <span role="status" className="sr-only">{announce}</span>
+    </div>
+  );
+}

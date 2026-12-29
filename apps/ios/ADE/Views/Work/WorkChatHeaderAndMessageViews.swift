@@ -3704,9 +3704,14 @@ struct WorkLeadWorkingFooter: View {
 
   private var line: String { (needsYou || failed) ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { Self.ask(waitingCount) }
   private static func ask(_ waitingCount: Int) -> String {
     waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you"
+  }
+  /// `ask` with "needs you" underlined, as on desktop.
+  private static func underlinedAsk(_ waitingCount: Int) -> AttributedString {
+    var text = AttributedString(ask(waitingCount))
+    if let range = text.range(of: "needs you") { text[range].underlineStyle = .single }
+    return text
   }
   /// The whole request in one line, as VoiceOver says it. The chat announces it
   /// (`WorkChatSessionView`), since this view moves between two rows.
@@ -3759,7 +3764,7 @@ struct WorkLeadWorkingFooter: View {
               .multilineTextAlignment(.leading)
             if needsYou {
               // Never clipped: it is what asks the person to act.
-              Text(ask)
+              Text(Self.underlinedAsk(waitingCount))
                 .foregroundStyle(ADEColor.activityText(for: .amber))
                 .fixedSize()
             } else if let failureTag, !failed {

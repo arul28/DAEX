@@ -357,15 +357,34 @@ export function cloudPhonePriceWords(
   account: (Pick<CloudAccountState, "plan"> & { pricing?: CloudPricingState | null; catalog?: CloudAccountState["catalog"] }) | null | undefined,
   words: CloudUnitWords,
   live: boolean,
-): { text: string; reason: string | null } | null {
+): { text: string; reason: string | null; short: string; other: string | null } | null {
   const pricing = cloudPricingOf(account);
   if (!pricing) return null;
   const view = cloudAdsViewOf(account);
   const now = live ? pricing.phone : null;
-  if (now) return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudPhoneFullPriceReasonLine(now, view) };
   const phone = account?.catalog?.phone;
-  if (!phone) return null;
-  return { text: cloudRateText({ fullMilli: phone.milliPerMinute, adMilli: phone.adMilliPerMinute }, view, words, "minute"), reason: null };
+  const pair = now ? cloudPriceNowPair(now) : phone ? { fullMilli: phone.milliPerMinute, adMilli: phone.adMilliPerMinute } : null;
+  if (!pair) return null;
+  const leadAd = now ? now.now === "ad" : view?.on === true;
+  return {
+    text: cloudRateText(pair, view, words, "minute", leadAd),
+    reason: now ? cloudPhoneFullPriceReasonLine(now, view) : null,
+    ...cloudRateParts(pair, view, words, "minute", leadAd),
+  };
+}
+
+/**
+ * The same two prices for a place with no room for the sentence: the one paid
+ * now ("4 credits/min"), and what else there is to say about it ("Price with
+ * ads · 5/min with no ads", "4/min with ads"), null with one price.
+ */
+function cloudRateParts(pair: CloudRatePair, view: CloudAdsView | null, words: CloudUnitWords, unit: CloudRateUnit, leadAd: boolean): { short: string; other: string | null } {
+  const { value, withAds } = compactRate(pair, view, leadAd);
+  const short = value === 0 ? "Free" : `${words.count(value / 1000)}${shortPer(unit)}`;
+  const compact = (milli: number) => (milli <= 0 ? "Free" : `${cloudRateNumber(milli, words)}${shortPer(unit)}`);
+  if (withAds) return { short, other: `Price with ads · ${compact(pair.fullMilli)} with no ads` };
+  const second = view?.available && pair.adMilli != null && Math.max(0, pair.adMilli) !== Math.max(0, pair.fullMilli);
+  return { short, other: second ? `${compact(pair.adMilli!)} with ads` : null };
 }
 
 /* ── A lane computer's menu: the price now and one sentence why ───────────
