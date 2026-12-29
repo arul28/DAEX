@@ -8093,7 +8093,14 @@ function AgentChatPaneContent({
   pickedEffortRef.current = pickedEffort;
   const holdUnconfirmedSummary = useCallback((sessionId: string) => {
     setUnconfirmedSummarySessionId(sessionId);
-    setPickedEffort(null);
+    // A pick saves at once, and then the chat's own effort counts. One made with
+    // a model that waits for Send is held only here.
+    if (!isDeferredComposerModelSelection(
+      composerModelIdRef.current,
+      selectedSessionModelRef.current.modelId,
+      deferredComposerSessionIdRef.current,
+      sessionId,
+    )) setPickedEffort(null);
   }, []);
   const summaryNotRead = (isRemoteChat || computerSlept) && summaryGeneration !== listGeneration;
   const proofNotRead = !renderedStateSnapshot || computerUseSnapshot?.generation !== listGeneration;
@@ -10718,10 +10725,11 @@ function AgentChatPaneContent({
       // A model picked in this chat is local until Send. Session permission
       // fields still describe the previous provider, so hydrating from them
       // would snap the new model's picker back to its default. The chat keeps
-      // its effort over a model switch, so one not known at the pick shows now.
+      // its effort over a model switch, so the box follows it until one is picked
+      // here, unless the new model has no such level.
       if (session.reasoningEffort && pickedEffortRef.current?.sessionId !== session.sessionId) {
-        const ownEffort = session.reasoningEffort;
-        setReasoningEffort((shown) => shown ?? ownEffort);
+        const tiers = resolveScopedModelDescriptor(composerModelIdRef.current, modelCatalogScopeKeyRef.current)?.reasoningTiers;
+        setReasoningEffort(!tiers || tiers.includes(session.reasoningEffort) ? session.reasoningEffort : null);
       }
       return;
     }
