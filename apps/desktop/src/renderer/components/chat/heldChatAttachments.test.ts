@@ -131,7 +131,7 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
       await vi.waitFor(() => expect(fake.stores.bytes.has(theirs)).toBe(true));
       const late = staleTab.holdAttachmentBytes({ data: "TEFURQ==", filename: "late.png", mimeType: "image/png" })!;
       await expect(staleTab.heldAttachmentImageDataUrl(theirs)).rejects.toThrow(/kept on this device/);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      // That read ran after the late file's write had its turn.
       expect(fake.stores.bytes.has(late)).toBe(false);
       expect(fake.stores.bytes.has(theirs)).toBe(true);
     } finally {

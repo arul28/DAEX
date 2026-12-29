@@ -3,7 +3,7 @@ import { HELD_ATTACHMENT_PATH_PREFIX, heldAttachmentGoneMessage } from "../../..
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
-import { accountScope, accountScopeIsBrowsers, onAccountScope, whenAccountScopeKnown } from "../../state/accountScopedStorage";
+import { accountScope, onAccountScope, whenAccountScopeKnown, type AccountScope } from "../../state/accountScopedStorage";
 
 /**
  * Files attached to a chat while its ADE Cloud computer rests, kept on this
@@ -98,6 +98,33 @@ function storedCopyAvailable(): boolean {
 }
 
 /**
+ * The last account any tab of this browser saw sign in ("" after a sign-out).
+ * Every tab shares the stored files, and each learns the account when it
+ * loads, so a tab left open under the last account still names that one after
+ * another tab changed it. DAEX Web only.
+ */
+const BROWSER_ACCOUNT_KEY = "ade.heldChatAttachments.account.v1";
+
+function readBrowserAccount(): string | null {
+  try {
+    return window.localStorage.getItem(BROWSER_ACCOUNT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function noteBrowserAccount(next: AccountScope, previous: AccountScope): void {
+  if (next === undefined) return;
+  // A sign-out this tab learns late must not sign the next account out for the other tabs.
+  if (next === null && previous && readBrowserAccount() !== previous) return;
+  try {
+    window.localStorage.setItem(BROWSER_ACCOUNT_KEY, next ?? "");
+  } catch {
+    // Storage blocked: the stored copy is left alone, and memory holds the only one.
+  }
+}
+
+/**
  * Whose stored files this window may use. The desktop's are this computer's
  * own (`owner` undefined). A browser can be shared, and an account can change
  * while no tab is open to drop the copy, so DAEX Web uses only the files of
@@ -108,7 +135,7 @@ function storedCopyAvailable(): boolean {
 async function storedCopyAccess(): Promise<{ known: boolean; signedOut: boolean; owner: string | undefined }> {
   if (!isWebClientMode()) return { known: true, signedOut: false, owner: undefined };
   const scope = await whenAccountScopeKnown();
-  if (!accountScopeIsBrowsers()) return { known: false, signedOut: false, owner: undefined };
+  if (scope !== undefined && readBrowserAccount() !== (scope ?? "")) return { known: false, signedOut: false, owner: undefined };
   return { known: typeof scope === "string", signedOut: scope === null, owner: scope ?? undefined };
 }
 
@@ -325,8 +352,10 @@ registerAccountOwnedCache("heldChatAttachments", () => {
 // The first account DAEX Web knows. Files held before it are stored now. A
 // browser whose last account signed out with no tab open still has its files:
 // opening the store drops them (`pruneStoredCopy`).
-onAccountScope((_next, previous) => {
+if (isWebClientMode()) noteBrowserAccount(accountScope(), undefined);
+onAccountScope((next, previous) => {
   if (!isWebClientMode()) return;
+  noteBrowserAccount(next, previous);
   if (previous) {
     dropStoredCopiesOf(previous);
     return;
