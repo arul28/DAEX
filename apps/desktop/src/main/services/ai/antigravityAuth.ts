@@ -37,7 +37,7 @@ import {
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey, getApiKeyStoreStatus, peekDefaultApiCredentialPresent } from "./apiKeyStore";
-import { type ApiCredentialSummary, ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
+import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, ANTIGRAVITY_GEMINI_KEY_CREDENTIAL } from "../../../shared/types/apiCredentials";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { windowsPowerShellCommand } from "../shared/processExecution";
 import { writeFileAtomic } from "../state/durableFile";
@@ -141,6 +141,22 @@ export function readAntigravitySettings(_env: NodeJS.ProcessEnv = process.env, h
   }
 }
 
+/**
+ * A machine selector left by an older Cloud image does not authorize billing
+ * a new chat, a resume or a terminal. A bound Gemini chat has its own private
+ * selector, and the sign-in flow supplies its method directly.
+ */
+export function antigravityMachineLaunchMethod(env: NodeJS.ProcessEnv): AntigravityAuthMethod | null {
+  const { method } = readAntigravitySettings(env);
+  if (method === "gemini-api-key" && (isAdeCloudComputer() || isAdeCloudComputer(env))) {
+    throw new AdeExpectedError(
+      "Antigravity on this Cloud computer is set to use a Gemini API key. Sign in with Google here or select a Gemini API key for a chat.",
+      "user",
+    );
+  }
+  return method;
+}
+
 // ── ADE-owned settings (never the agent's file) ─────────────────────────────
 
 /**
@@ -197,21 +213,6 @@ export function storedAntigravityGeminiKey(): string | null {
   return storedKey(ANTIGRAVITY_GEMINI_KEY_CREDENTIAL);
 }
 
-/** The Cloud login pass checks the dedicated row's eligibility before
- * exporting it. Only apply the default's policy when agy will use that key. */
-export function geminiLaunchKeyPolicy(env: NodeJS.ProcessEnv, stored: ApiCredentialSummary | null) {
-  if (isAdeCloudComputer(env)) {
-    const selected = Object.entries(env).find(([name, value]) => name.toUpperCase() === "GEMINI_API_KEY" && value?.trim())?.[1]?.trim();
-    if (selected) {
-      const local = stored?.source === "store" ? storedAntigravityGeminiKey() : null;
-      if (stored?.source !== "store" || (local && selected !== local)) {
-        return { source: "cloud", rejectedAt: null, useWhenSignedOut: true } as const;
-      }
-    }
-  }
-  return stored;
-}
-
 export function storedAntigravityAgentPlatformKey(): string | null {
   return storedKey(ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL);
 }
@@ -223,8 +224,8 @@ export function storedAntigravityAgentPlatformKey(): string | null {
  * variable removed, then only the chosen method's put back. `null` method
  * (nothing recorded yet) passes no credential at all.
  *
- * - Gemini API key: DAEX Cloud injects the selected vault key, which may
- *   differ from the default key. Own computers prefer their stored key.
+ * - Gemini API key: use the selected store credential. A stale machine variable
+ *   must never override the key the person chose for a Cloud chat.
  * - Agent Platform: GOOGLE_API_KEY from ADE's key store, else the machine's
  *   ADC variables, then ADE's saved project/location for whatever is unset.
  * - Google account / Gemini Enterprise: nothing; the agent uses its own token.
@@ -248,7 +249,7 @@ export function antigravityCredentialEnv(
   };
   if (method === "gemini-api-key") {
     const selected = ambient("GEMINI_API_KEY");
-    const key = isAdeCloudComputer(baseEnv) && selected ? selected : storedAntigravityGeminiKey() ?? selected;
+    const key = storedAntigravityGeminiKey() ?? (isAdeCloudComputer(baseEnv) ? null : selected);
     if (key) env.GEMINI_API_KEY = key;
   } else if (method === "agent-platform") {
     const key = storedAntigravityAgentPlatformKey();
@@ -738,7 +739,7 @@ export async function inspectAntigravityCredentials(
   const status = await probeAntigravityKeyringStatus(env, platform);
   if (status === "unreadable") return unknown();
   if (status === "present") return result(true);
-  if (method === null && (!homeDir || homeDir === os.homedir()) && (cachedKeysOnly
+  if (method === null && !isAdeCloudComputer(env) && (!homeDir || homeDir === os.homedir()) && (cachedKeysOnly
     ? peekDefaultApiCredentialPresent(ANTIGRAVITY_GEMINI_KEY_CREDENTIAL) === true
     : storedAntigravityGeminiKey())) {
     return { ...result(true), effectiveMethod: "gemini-api-key" };

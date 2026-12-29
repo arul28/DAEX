@@ -2816,7 +2816,12 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("opens a Claude side chat as a fork that never takes the main chat's own thread", async () => {
+    it("forks a Claude side chat with the main chat's key and unattended restrictions, keeping the threads separate", async () => {
+      const keys = await import("../ai/apiKeyStore");
+      vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
+        provider: "anthropic", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
+      });
+      vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
       const makeWarmHandle = (sdkSessionId: string) => ({
         send: vi.fn().mockResolvedValue(undefined),
         stream: vi.fn(() => (async function* () {
@@ -2832,6 +2837,9 @@ describe("createAgentChatService", () => {
       const { service } = createService();
       const main = await service.createSession({
         laneId: "lane-1",
+        surface: "work",
+        automationId: "issue-triage",
+        credentialId: "default",
         provider: "claude",
         model: "sonnet",
         modelId: "anthropic/claude-sonnet-5",
@@ -2853,6 +2861,8 @@ describe("createAgentChatService", () => {
       expect(created).toBe(true);
       const sidePersisted = readPersistedChatState(side.id);
       expect(sidePersisted.sideChatParentSessionId).toBe(main.id);
+      expect(sidePersisted.credentialId).toBe("default");
+      expect(sidePersisted.inheritedUnattended).toBe(true);
       expect(sidePersisted.forkFromSdkSessionId).toBe(mainSdkSessionId);
       expect(sidePersisted.sdkSessionId).not.toBe(mainSdkSessionId);
       expect(readPersistedChatState(main.id).sdkSessionId).toBe(mainSdkSessionId);
@@ -3772,22 +3782,48 @@ describe("createAgentChatService", () => {
         ] as any);
       };
 
-      it("offers a fast-forward for an existing clean lane strictly behind the source", async () => {
+      it.each([
+        ["claude", "anthropic/claude-sonnet-5", "anthropic"],
+        ["codex", "openai/gpt-6.3-astra", "openai"],
+      ] as const)("checks the %s route before touching a destination lane", async (provider, targetModelId, vendor) => {
+        installCrossMachineDestinationLaneGitFixture({ behindBy: 3 });
+        const keys = await import("../ai/apiKeyStore");
+        const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(null);
+        vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-key");
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+        const { service } = createService();
+        try {
+          const args = { ...preflightArgs, targetModelId, sourceProvider: provider };
+          const key = { ...args, targetCredentialId: "default" };
+          vi.mocked(runGit).mockClear();
+          const plan = await service.preflightCrossMachineDestination({ ...args, targetAccount: true });
+          expect(plan.providerAuthorized).toBe(false);
+          expect(plan.blockingErrors.join(" ")).toMatch(/CLI/);
+          expect((await service.preflightCrossMachineDestination(key)).blockingErrors.join(" ")).toMatch(/API key/);
+          expect(runGit).not.toHaveBeenCalled();
+          const cli = await service.preflightCrossMachineDestination({ ...args, cliToolType: provider });
+          expect(cli).toMatchObject({ blockingErrors: [], laneFastForward: { behindBy: 3 } });
+          vi.mocked(detectAllAuth).mockResolvedValue([]);
+          summary.mockReturnValue({ provider: vendor, credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "" });
+          expect(await service.preflightCrossMachineDestination(key)).toMatchObject({ providerAuthorized: true, blockingErrors: [] });
+        } finally {
+          vi.unstubAllEnvs();
+          service.forceDisposeAll();
+        }
+      });
+
+      it.each([
+        ["move", {}],
+        ["replay without the source login", { mode: "fork", sourceProvider: "cursor" }],
+      ] as const)("offers a fast-forward for a clean lane behind the source on %s", async (kind, route) => {
         installCrossMachineDestinationLaneGitFixture({ behindBy: 3 });
         authorizeClaude();
         const { service } = createService();
-
-        const result = await service.preflightCrossMachineDestination(preflightArgs);
-
+        const result = await service.preflightCrossMachineDestination({ ...preflightArgs, ...route });
+        if (kind !== "move") expect(result.forkHandoffSupport?.supported).toBe(true);
         expect(result.blockingErrors).toEqual([]);
-        expect(result.laneFastForward).toEqual({
-          laneId: "lane-1",
-          laneName: "Primary",
-          behindBy: 3,
-        });
-        expect(result.warnings).toContain(
-          "Destination lane 'Primary' is 3 commits behind — DAEX can fast-forward it.",
-        );
+        expect(result.laneFastForward).toEqual({ laneId: "lane-1", laneName: "Primary", behindBy: 3 });
+        expect(result.warnings.some(w => w.includes("fast-forward"))).toBe(true);
       });
 
       it.each([
@@ -3823,60 +3859,21 @@ describe("createAgentChatService", () => {
         );
       });
 
-      it("refuses to fast-forward a dirty lane", async () => {
-        installCrossMachineDestinationLaneGitFixture({ dirtyPorcelain: " M src/dirty.ts\n" });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("has uncommitted changes and cannot be fast-forwarded");
-        expect(vi.mocked(runGit).mock.calls.some(([args]) => args[0] === "merge")).toBe(false);
-      });
-
-      it("refuses to fast-forward while a rebase is in progress", async () => {
-        installCrossMachineDestinationLaneGitFixture();
+      it.each([
+        ["dirty", { dirtyPorcelain: " M src/dirty.ts\n" }, "uncommitted changes"],
+        ["rebasing", {}, "rebase"],
+        ["moved remote", { remoteHead: HANDOFF_DIVERGED_SHA }, "no longer points"],
+        ["unreachable commit", { expectedReachable: false }, "cannot reach"],
+        ["divergence", { laneHead: HANDOFF_DIVERGED_SHA, ancestorExitCode: 1 }, "not an ancestor"],
+      ] as const)("refuses a fast-forward before any merge for %s", async (reason, git, expected) => {
+        installCrossMachineDestinationLaneGitFixture(git);
         const { service, laneService } = createService();
-        const lane = await laneService.getSummary("lane-1");
-        lane.status.rebaseInProgress = true;
-
+        if (reason === "rebasing") (await laneService.getSummary("lane-1")).status.rebaseInProgress = true;
+        vi.mocked(runGit).mockClear();
         await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("while a rebase is in progress");
-      });
-
-      it("refuses when the fetched branch has moved away from the expected source commit", async () => {
-        installCrossMachineDestinationLaneGitFixture({ remoteHead: HANDOFF_DIVERGED_SHA });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("no longer points at the expected source commit");
-      });
-
-      it("refuses an unreachable expected source commit", async () => {
-        installCrossMachineDestinationLaneGitFixture({ expectedReachable: false });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("cannot reach the expected source commit");
-      });
-
-      it("refuses when the lane head is not an ancestor of the expected source commit", async () => {
-        installCrossMachineDestinationLaneGitFixture({
-          laneHead: HANDOFF_DIVERGED_SHA,
-          ancestorExitCode: 1,
-        });
-        const { service } = createService();
-
-        await expect(service.fastForwardCrossMachineHandoffLane({
-          laneId: "lane-1",
-          expectedHead: HANDOFF_TEST_SHA,
-        })).rejects.toThrow("current commit is not an ancestor");
+          laneId: "lane-1", expectedHead: HANDOFF_TEST_SHA,
+        })).rejects.toThrow(expected);
+        expect(vi.mocked(runGit).mock.calls.some(([args]) => args[0] === "merge")).toBe(false);
       });
 
       it("fast-forwards a clean behind lane with git merge --ff-only", async () => {
@@ -4079,6 +4076,7 @@ describe("createAgentChatService", () => {
       const source = await service.createSession({
         laneId: "lane-1",
         provider: "opencode",
+        automationId: "auto-1",
         model: "",
         modelId: "opencode/openai/gpt-5.4",
       });
@@ -4087,6 +4085,7 @@ describe("createAgentChatService", () => {
         handoffId: "handoff-revalidate-1",
         targetModelId: "opencode/openai/gpt-5.4-mini",
       });
+      expect(prepared.capsule.source.inheritedUnattended).toBe(true);
       installCleanCrossMachineGitFixture("feature/primary", " M src/changed-after-review.ts\n");
 
       await expect(service.validateCrossMachineSource({
@@ -4165,7 +4164,7 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("reconciles a replay to the same destination lane and chat", async () => {
+    it.each(["brief", "fork"] as const)("dispatches a %s on the destination with its context exactly once", async mode => {
       const branchRef = "feature/handoff";
       const destinationToken = ["ghp", "destination-token"].join("_");
       installCleanCrossMachineGitFixture(branchRef);
@@ -4191,7 +4190,7 @@ describe("createAgentChatService", () => {
       const link = { id: "link", role: "worked", source: "chat_attach", includeInPr: true, closeOnMerge: false,
         sessionId: "source-session", laneId: "source-lane", createdAt: "", updatedAt: "" } as const;
       const timestamps = { createdAt: "2026-07-10T12:00:00.000Z", updatedAt: "2026-07-10T12:00:00.000Z" };
-      const capsule: AgentChatCrossMachineHandoffCapsule = {
+      const capsule = makeForkCapsule({
         issueLinks: {
           linear: [{ ...link, issue: makeLaneLinearIssue() }],
           jira: [{ ...link, issue: { ...timestamps, id: "J1", title: "Issue", key: "DEV-1", projectKey: "DEV",
@@ -4200,31 +4199,26 @@ describe("createAgentChatService", () => {
           github: [{ ...link, issue: { ...timestamps, id: "G1", title: "Task", number: 123, owner: "example", repo: "ade",
             url: "https://github.com/example/ade/issues/123", state: "open", labels: [], assignees: [] } }],
         },
-        version: 1,
-        handoffId: "handoff-replay-1",
-        createdAt: "2026-07-10T12:00:00.000Z",
-        source: {
-          machineName: "MacBook",
-          sessionId: "source-session",
-          provider: "codex",
-          model: "openai/gpt-5.5",
-          title: "Cross-machine handoff",
-          laneName: "Feature handoff",
-          branchRef,
-          headSha: HANDOFF_TEST_SHA,
-          originUrl: "https://github.com/example/ade.git",
-        },
+        mode, forkTransport: undefined,
+        source: { ...makeForkCapsule().source, branchRef },
         target: { targetModelId: "openai/gpt-5.5" },
-        brief: "## Current goal\n- Finish the handoff.",
-        artifacts: { fileChanges: ["modify src/handoff.ts"], commands: [], errors: [] },
-        linearIssues: [],
+        brief: "Finish the original brief.",
+        transcriptEnvelopes: mode === "fork" ? { truncated: false, ...gzipForkContent(JSON.stringify({
+          sessionId: "source-session", timestamp: timestamps.createdAt,
+          event: { type: "user_message", messageId: "first", text: "Retain the original transcript." },
+        })) } : undefined,
         continuationPrompt: "Continue from the destination lane.",
-      };
+      });
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
       const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
       const second = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
 
+      const turns = mockState.codexRequestPayloads.filter(p => p.method === "turn/start");
+      expect(turns).toHaveLength(1);
+      const input = JSON.stringify(turns[0]?.params);
+      expect(input).toContain(mode === "fork" ? "Retain the original transcript." : "Finish the original brief.");
+      expect(input).toContain(capsule.continuationPrompt);
       expect(second.laneId).toBe(first.laneId);
       expect(second.session.id).toBe(first.session.id);
       expect(second.reusedLane).toBe(true);
@@ -4539,6 +4533,8 @@ describe("createAgentChatService", () => {
           requestedBy: "user",
         });
         expect(started.state).toBe("sending");
+        await expect(service.sendMessage({ sessionId: source.id, text: "Do not strand this message" }))
+          .rejects.toMatchObject({ code: "chat_move_in_flight" });
         const moveKey = `agent-chat-cross-machine-move:v1:${source.id}`;
         await vi.waitFor(() => {
           const current = values.get(moveKey) as { record?: { state?: string } } | undefined;
@@ -5160,7 +5156,8 @@ describe("createAgentChatService", () => {
     it.each([
       ["dirty", { dirtyPorcelain: " M src/dirty.ts\n" }],
       ["diverged", { laneHead: HANDOFF_DIVERGED_SHA, ancestorExitCode: 1 }],
-    ] as const)("refuses to return into a %s original lane without unlocking it", async (_kind, gitOptions) => {
+      ["changed-key", {}],
+    ] as const)("keeps the original chat locked on a refused return (%s)", async (kind, gitOptions) => {
       installCrossMachineDestinationLaneGitFixture({ ...gitOptions, branchRef: "feature/selected" });
       const { db, values } = handoffDb();
       const { service, sessionService } = createService({ db, getLocalMachineKey: () => "machine-a" });
@@ -5172,17 +5169,18 @@ describe("createAgentChatService", () => {
       });
       seedContinuedCrossMachineMove(values, original.id);
       const capsule = makeReturnBriefCapsule({
-        handoffId: `return-lane-${_kind}`,
+        handoffId: `return-lane-${kind}`,
         originalSessionId: original.id,
         arrivalHandoffId: "original-handoff",
       });
       capsule.source.branchRef = "feature/selected";
       capsule.origin!.laneId = "lane-2";
       capsule.returnTo!.laneId = "lane-2";
+      if (kind === "changed-key") capsule.route = { label: "API key", credentialId: "default" };
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
 
       await expect(service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint }))
-        .rejects.toMatchObject({ code: "cross_machine_return_refused", reason: "lane_blocked" });
+        .rejects.toMatchObject({ code: "cross_machine_return_refused", reason: kind === "changed-key" ? "provider_mismatch" : "lane_blocked" });
 
       const persistedMove = values.get(`agent-chat-cross-machine-move:v1:${original.id}`) as {
         record: NonNullable<Parameters<typeof crossMachineMoveLock>[0]>;

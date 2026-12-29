@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
-import { ArrowsLeftRight, ArrowSquareOut, CaretDown, CircleNotch, Key, Laptop, Question, TerminalWindow, UserSwitch, WarningCircle } from "@phosphor-icons/react";
+import { ArrowsLeftRight, ArrowSquareOut, CaretDown, CircleNotch, Key, Laptop, Question, TerminalWindow, UserSwitch } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isImeComposing } from "../../lib/imeComposition";
 import { openExternalUrl } from "../../lib/openExternal";
@@ -18,7 +18,7 @@ import "./providerSignInSlot.css";
 import "./cloudChatRecovery.css";
 
 export type CloudChatRecoveryProvider = "codex" | "claude";
-export type CloudChatRecoveryReason = "cli-only" | "rejected" | "sign-in" | "limit";
+export type CloudChatRecoveryReason = "cli-only" | "rejected" | "sign-in";
 export type CloudChatRecoveryKeyAction = "add" | "use" | "enable" | "replace" | "review" | "manage";
 export type CloudChatRecoveryAccount = { id: string; label: string; disabledReason?: string };
 
@@ -68,7 +68,7 @@ export type CloudWay = { id: string; label: string; hint: string; icon: ReactNod
 export function CloudWaysStrip({
   provider, title, why, help, ways, accounts, busy = false, error, onDismiss, testId, dataAttributes,
 }: {
-  provider: CloudChatRecoveryProvider;
+  provider: CloudChatRecoveryProvider | "antigravity";
   title: string;
   /** One short sentence. A narrow box hides it. */
   why: string;
@@ -194,7 +194,7 @@ export function CloudWaysStrip({
           ))}
         </div>
         {onDismiss ? <span className="ade-cws-close"><NoticeCloseButton onClick={onDismiss} label="Dismiss" size={24} /></span> : null}
-        {error ? <p role="alert" className="ade-cws-error"><WarningCircle weight="fill" aria-hidden /><span>{error}</span></p> : null}
+        {error ? <p role="alert" className="ade-cws-error">{error}</p> : null}
       </div>
     </section>
   );
@@ -232,8 +232,6 @@ function recoveryWords(
       return onKeyNow
         ? { title: "This chat’s API key isn’t working", why: "Test or replace it, or continue another way." }
         : { title: `${name} isn’t signed in for this chat`, why: "Choose how to continue." };
-    case "limit":
-      return { title: `${name} usage limit reached`, why: "No usage left right now." };
   }
 }
 
@@ -260,7 +258,7 @@ export function CloudChatRecovery({
   const cliWay: CloudWay | null = onCli ? {
     id: "cli",
     label: "Open CLI options",
-    hint: `Choose how ${cli} continues: resume or fork this chat, or hand off recent messages to a new session.${reason === "limit" && !onKeyNow ? " The same account has the same limit there." : ""}`,
+    hint: `Choose how ${cli} continues: resume or fork this chat, or hand off recent messages to a new session.`,
     icon: <TerminalWindow aria-hidden />,
     opensDialog: true,
     run: onCli,
@@ -284,15 +282,13 @@ export function CloudChatRecovery({
   const modelWay: CloudWay = {
     id: "model",
     label: "Switch model",
-    hint: reason === "limit" ? "Other providers have their own limits." : "Stay in this chat with another model.",
+    hint: "Stay in this chat with another model.",
     icon: <ArrowsLeftRight aria-hidden />,
     opensDialog: true,
     run: onSwitchModel,
   };
-  // At a limit the CLI comes last: the same account has the same limit there.
   // A chat on an API key that failed is fixed at the key.
-  const ways = (reason === "limit" ? [modelWay, keyWay, localWay, cliWay]
-    : onKeyNow && reason !== "cli-only" ? [keyWay, cliWay, localWay, modelWay]
+  const ways = (onKeyNow && reason !== "cli-only" ? [keyWay, cliWay, localWay, modelWay]
     : [cliWay, keyWay, localWay, modelWay]).filter((way) => way !== null);
 
   return (
@@ -364,6 +360,38 @@ export function CloudDraftSignInStrip({ provider, paused, keyStatus, onCli, onOf
       ways={[...(rejected ? [keyWay, cliWay] : [cliWay, keyWay]), ...rest].filter((way) => way !== null)}
       testId={`${provider}-cloud-cli`}
       dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
+    />
+  );
+}
+
+/** Payment route visible before Send, including when a provider default is on. */
+export function CloudDraftBilling({
+  provider, usingKey, onChange, blocked, onReview, canUseKey,
+}: {
+  provider: CloudChatRecoveryProvider | "antigravity";
+  usingKey: boolean;
+  onChange?: () => void;
+  blocked?: boolean;
+  canUseKey?: boolean;
+  onReview?: () => void;
+}) {
+  const google = provider === "antigravity";
+  const vendor = google ? "Gemini" : provider === "codex" ? "OpenAI" : "Anthropic";
+  const label = usingKey || blocked ? (google ? "Use Google sign-in" : "Switch to CLI") : "Use Gemini API key";
+  return (
+    <CloudWaysStrip
+      provider={provider}
+      testId="cloud-draft-billing"
+      title={blocked ? "Check the selected Gemini key" : usingKey ? `${vendor} API key · Billed separately` : "Chat uses Google sign-in"}
+      why={blocked ? "Choose how to continue" : usingKey ? "For this Cloud chat" : "API usage is billed separately"}
+      ways={[...(onReview ? [{
+        id: "manage", label: canUseKey ? "Use current key" : "Manage key", icon: <Key aria-hidden />,
+        opensDialog: !canUseKey, hint: canUseKey ? "Use the current Gemini API key, billed separately." : "Test or replace the saved key.", run: onReview,
+      }] : []), ...(onChange ? [{
+        id: "billing", label, icon: !usingKey && !blocked ? <Key aria-hidden /> : google ? <UserSwitch aria-hidden /> : <TerminalWindow aria-hidden />,
+        hint: usingKey || blocked ? "Use your subscription for this draft." : "Use a separately billed Gemini key for this chat only.",
+        run: onChange,
+      }] : [])]}
     />
   );
 }

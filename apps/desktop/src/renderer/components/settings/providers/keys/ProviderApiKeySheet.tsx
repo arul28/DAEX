@@ -3,12 +3,16 @@
  * manage the one that is saved (which computers use it, whether new chats use
  * it by themselves, test, replace, delete).
  *
+ * A key on DAEX Cloud is only available there. From a DAEX Cloud page the
+ * person can turn it on for new Cloud chats; from a computer's page the sheet
+ * says how that is set and leaves it alone.
+ *
  * `ProviderApiKeySheet` is for any screen: it reads the key itself and needs
  * only a provider. `ApiKeySheetView` is the same sheet for a page that already
  * holds the key's state (`useAccountProviderKeys`).
  */
 import { useEffect, useId, useRef, useState } from "react";
-import { ArrowSquareOut } from "@phosphor-icons/react";
+import { ArrowSquareOut, Receipt } from "@phosphor-icons/react";
 import { BRAND } from "../../../../../shared/brand";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import type { AccountProviderKeySummary, NativeKeyProvider } from "../../../../../shared/types/apiCredentials";
@@ -18,6 +22,7 @@ import { isWebClientMode } from "../../../../lib/webClientMode";
 import { useThisMachineKeyRead } from "../../../../state/accountProjectListStore";
 import { isCloudPin } from "../../../../state/cloudSavedChats";
 import { useRemoteTargetMachineKey } from "../../../../state/projectMachines";
+import { CloudLogo } from "../../../remoteTargets/cloudBrand";
 import { confirmDialog, Dialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { WhereScopePicker } from "../../integrations/WhereScopePicker";
@@ -30,7 +35,8 @@ import { signInMachineWords } from "../signInSheetParts";
 import { isCloudPinSleeping } from "../signInTransport";
 import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "./KeyConnectionTest";
 import {
-  CLOUD_COMPUTER_PLACE, NATIVE_KEYS, ONLY_CLOUD, rejectionText, sameWhere, useAccountProviderKeys, useKeyPlace, WHOLE_CLOUD_PLACE, whereWith,
+  CLOUD_COMPUTER_PLACE, CloudChatsUnsupportedError, NATIVE_KEYS, ONLY_CLOUD, rejectionText, sameWhere, useAccountProviderKeys, useKeyPlace,
+  WHOLE_CLOUD_PLACE, whereReachesCloud, whereWith,
   type KeyPlace, type ProviderKeyState,
 } from "./useAccountProviderKeys";
 import "../signInMethods.css";
@@ -81,6 +87,10 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
     : placeKeptSeparate ? { mode: "only", machines: [place.whereKey] } : DEFAULT_WHERE_SCOPE);
   const [replacing, setReplacing] = useState(existing === null || startReplacing);
   const [automatic, setAutomatic] = useState(existing?.useWhenSignedOut ?? true);
+  // Cloud billing consent belongs to the saved key, never its replacement.
+  const [forCloudChats, setForCloudChats] = useState(() =>
+    !startReplacing && existing?.useForCloudChats === true && existing.where !== null && whereReachesCloud(existing.where));
+  const [cloudChatsUnsupported, setCloudChatsUnsupported] = useState(existing?.cloudChatsUnsupported ?? false);
   const [label, setLabel] = useState(existing && existing.label !== spec.name ? existing.label : "");
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState<"save" | "delete" | null>(null);
@@ -96,7 +106,20 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
     : !keys.sharing ? `Sign in to the latest ${BRAND.NAME} on ${placeName} to change this.`
       : existing && existing.where === null && !replacing ? "Replace the key to change this." : null;
   const automaticChanged = !automaticLocked && existing !== null && automatic !== existing.useWhenSignedOut;
-  const canSave = replacing ? trimmed.length > 0 : whereChanged || automaticChanged;
+  const onCloudPage = place.kind !== "computer";
+  const reachesCloud = keys.cloudOnly || (keys.sharing && whereReachesCloud(where));
+  const reachesComputers = where.mode !== "only" || where.machines.some((entry) => entry !== DAEX_CLOUD_WHERE_KEY);
+  const rejectedKey = !replacing && Boolean(saved?.rejectedAt);
+  const cloudChatsLocked = keys.cloudOnly ? `To turn this on, open ${BRAND.NAME} on one of your computers.`
+    : !keys.sharing ? `To turn this on, sign in to the latest ${BRAND.NAME} on one of your computers.`
+      : cloudChatsUnsupported ? `To turn this on, update ${BRAND.NAME} on your computer.`
+        : existing && existing.where === null && !replacing ? "Replace the key to change this."
+          : existing && !replacing && !existing.keyVersion && !forCloudChats ? "Refresh or update the computer to confirm this key before turning this on."
+          : !reachesCloud ? `To turn this on, add ${BRAND.CLOUD_NAME} to the computers above.` : null;
+  // A key that leaves DAEX Cloud takes its setting along: it is off when the key comes back.
+  const useForCloudChats = forCloudChats && keys.sharing && reachesCloud && !cloudChatsUnsupported;
+  const cloudChatsChanged = keys.sharing && existing !== null && existing.where !== null && useForCloudChats !== existing.useForCloudChats;
+  const canSave = replacing ? trimmed.length > 0 : whereChanged || automaticChanged || cloudChatsChanged;
   // Read again after a test, so not from what the sheet opened with.
   const rejected = existing && saved?.rejectedAt && !test.testing && !test.result ? rejectionText(saved.rejectedReason) : null;
   const testBlocked = !existing || (saved ?? existing).testable ? null
@@ -110,6 +133,10 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
     try {
       result = await work();
     } catch (err) {
+      if (err instanceof CloudChatsUnsupportedError) {
+        setForCloudChats(false);
+        setCloudChatsUnsupported(true);
+      }
       setError(providerActionMessage(err, fallback));
       setBusy(null);
       return;
@@ -121,7 +148,11 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
   const save = () => {
     if (!canSave || busy) return;
     if (!replacing) {
-      void run("save", () => keys.setWhere(where, automaticChanged ? automatic : undefined), onSaved, "That change could not be saved.");
+      void run("save", () => keys.setWhere(where, {
+        ...(automaticChanged ? { useWhenSignedOut: automatic } : {}),
+        ...(cloudChatsChanged ? { useForCloudChats } : {}),
+        ...(cloudChatsChanged && useForCloudChats ? { expectedKeyVersion: existing?.keyVersion } : {}),
+      }), onSaved, "That change could not be saved.");
       return;
     }
     const problem = keyProblem(trimmed, label);
@@ -130,7 +161,7 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
       keyRef.current?.focus();
       return;
     }
-    void run("save", () => keys.save({ key: trimmed, label, where, useWhenSignedOut: automatic }), onSaved, "That key could not be saved.");
+    void run("save", () => keys.save({ key: trimmed, label, where, useWhenSignedOut: automatic, useForCloudChats }), onSaved, "That key could not be saved.");
   };
 
   const remove = async () => {
@@ -153,7 +184,9 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
       onOpenChange={(open) => { if (!open) onClose(); }}
       title={existing ? spec.name : `Add ${/^[AO]/.test(spec.name) ? "an" : "a"} ${spec.name}`}
       closeLabel="Close API key"
-      description={provider === "antigravity"
+      description={onCloudPage
+        ? existing?.here ? `This key is saved for ${BRAND.CLOUD_NAME}.` : `Saving a key makes it available on ${BRAND.CLOUD_NAME}. Chats use it only when you choose it.`
+        : provider === "antigravity"
         ? "Antigravity chats with this key are billed to your Gemini API account."
         : provider === "claude"
           ? "Claude chats with this key are billed to your Anthropic API account."
@@ -190,7 +223,11 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
             <TestConnectionButton test={test} disabled={busy !== null} blockedReason={testBlocked} />
             {!replacing ? (
               <button type="button" className="kit-btn" data-size="sm" disabled={busy !== null}
-                onClick={() => { setReplacing(true); window.requestAnimationFrame(() => keyRef.current?.focus()); }}>
+                onClick={() => {
+                  setForCloudChats(false);
+                  setReplacing(true);
+                  window.requestAnimationFrame(() => keyRef.current?.focus());
+                }}>
                 Replace
               </button>
             ) : null}
@@ -203,7 +240,11 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
             <div className="ade-sif-field">
               <label className="ade-sif-label" htmlFor={`${id}-key`}>{existing ? "New key" : "Key"}</label>
               <input ref={keyRef} id={`${id}-key`} type="password" className="ade-sif-input" data-code="true" autoComplete="off" spellCheck={false}
-                placeholder="Paste your key" value={key} onChange={(event) => { setKey(event.target.value); setError(null); }} />
+                placeholder="Paste your key" value={key} onChange={(event) => {
+                  if (trimmed && trimmed !== event.target.value.trim()) setForCloudChats(false);
+                  setKey(event.target.value);
+                  setError(null);
+                }} />
               <button type="button" className="ade-pv-keysheet-link" onClick={() => openExternalUrl(spec.url)}>
                 Get a key <ArrowSquareOut size={11} aria-hidden />
               </button>
@@ -234,14 +275,24 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
                   disabled={busy !== null}
                   inDialog
                   menuAlign="start"
-                  onChange={setPicked}
+                  onChange={(next) => {
+                    if (!whereReachesCloud(next)) setForCloudChats(false);
+                    setPicked(next);
+                  }}
                 />
               </div>
               <span className="ade-sif-hint">
                 {where.mode === "only" && !where.machines.includes(DAEX_CLOUD_WHERE_KEY)
                   ? `${BRAND.CLOUD_NAME} doesn't get it. Add it to the list to use the key there.`
-                  : where.mode === "only" ? "New computers don't get it." : "New computers get it."}
+                  : where.mode === "only" ? "New personal computers won't get this key." : "New personal computers get this key too."}
               </span>
+              {!onCloudPage && reachesCloud ? (
+                <span className="ade-sif-hint">
+                  {forCloudChats
+                    ? `New Cloud chats start on this key. Change that on this provider's ${BRAND.CLOUD_NAME} tab.`
+                    : `${BRAND.CLOUD_NAME} gets it too, but new Cloud chats don't start on it.`}
+                </span>
+              ) : null}
             </div>
           )
         ) : keys.cloudOnly ? (
@@ -250,16 +301,42 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
           <p className="ade-sif-hint">Saved on {placeName} only. To use it on more computers, sign in to {BRAND.NAME} there and install the latest version.</p>
         )}
 
-        <div className="ade-sif-field">
-          <div className="ade-pv-keysheet-auto" data-blocked={automaticLocked ? "true" : undefined}>
-            <label className="ade-sif-label" htmlFor={`${id}-automatic`}>Use this key when no subscription is signed in</label>
-            <SettingsToggle id={`${id}-automatic`} checked={automatic} disabled={automaticLocked !== null || busy !== null} onChange={setAutomatic} />
+        {onCloudPage ? (
+          <section className="ade-pv-keysheet-cloud" data-on={useForCloudChats || undefined}>
+            <div className="ade-pv-keysheet-auto" data-blocked={cloudChatsLocked ? "true" : undefined}>
+              <CloudLogo size={14} />
+              <label className="ade-sif-label" htmlFor={`${id}-cloud-chats`}>Use this key for new Cloud chats</label>
+              <SettingsToggle id={`${id}-cloud-chats`} checked={useForCloudChats} disabled={cloudChatsLocked !== null || busy !== null || (rejectedKey && !useForCloudChats)} onChange={setForCloudChats} />
+            </div>
+            <span className="ade-sif-hint">
+              {rejectedKey ? "Automatic use is paused while this key is rejected."
+                : !reachesCloud ? "This key isn't available on Cloud."
+                : <>
+                  {useForCloudChats
+                    ? `New chats you start on ${BRAND.CLOUD_NAME} use this key, even when a subscription is signed in. `
+                    : "Choose this key for individual chats when you need it. "}
+                  Existing chats, Scouts, Lead chats and automations keep their own choice.
+                </>}
+            </span>
+            {cloudChatsLocked ? <span className="ade-sif-hint">{cloudChatsLocked}</span> : null}
+            <span className="ade-pv-keysheet-bill"><Receipt size={13} aria-hidden /> Chats on this key are billed per use to your {spec.billing}.</span>
+          </section>
+        ) : null}
+
+        {!onCloudPage || (keys.sharing && reachesComputers) ? (
+          <div className="ade-sif-field">
+            <div className="ade-pv-keysheet-auto" data-blocked={automaticLocked ? "true" : undefined}>
+              <label className="ade-sif-label" htmlFor={`${id}-automatic`}>
+                {onCloudPage ? "On your computers, use it when no subscription is signed in" : "Use this key when no subscription is signed in"}
+              </label>
+              <SettingsToggle id={`${id}-automatic`} checked={automatic} disabled={automaticLocked !== null || busy !== null || (rejectedKey && !automatic)} onChange={setAutomatic} />
+            </div>
+            <span className="ade-sif-hint">
+              {rejectedKey ? "Automatic use is paused while this key is rejected." : "Only new chats on your computers are affected. You can always choose the key yourself."}
+            </span>
+            {automaticLocked ? <span className="ade-sif-hint">{automaticLocked}</span> : null}
           </div>
-          <span className="ade-sif-hint">
-            Changes new chats only. When this is off, you can still choose the key yourself.
-          </span>
-          {automaticLocked ? <span className="ade-sif-hint">{automaticLocked}</span> : null}
-        </div>
+        ) : null}
 
         {onCustomEndpoint && !existing ? (
           <button type="button" className="ade-pv-keysheet-link" onClick={onCustomEndpoint}>Use a key with a custom endpoint instead</button>
@@ -293,7 +370,7 @@ export type ProviderApiKeySheetProps = {
    * person may have picked other computers, or turned off automatic use, so
    * check it before you turn a route on:
    * - the target is a computer: `saved.availableHere`; DAEX Cloud: `saved.availableOnCloud`
-   * - `providerKeyEligible(saved)`, or `providerKeyEligible(saved, true)` for a key the person picked
+   * - `keyStartsChats(place, saved)`, or `providerKeyEligible(saved, true)` for a key the person picked
    */
   onSaved?: (saved: AccountProviderKeySummary) => void;
   /** After the key was deleted from the account and every computer. */
@@ -325,6 +402,16 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
   const keys = useAccountProviderKeys({ provider: page, pin: wholeCloud ? null : remote, place, known: existing });
   // The sheet keeps the state it opens with, so it waits for the first answer.
   if (keys.loading || (own && !remote && !thisComputer.settled)) return <ReadingSheet title={NATIVE_KEYS[page].name} onClose={onClose} />;
+  // A chat or sign-in link can open this sheet without the provider page.
+  // Never initialize it as a new Cloud key when the account hasn't answered.
+  if (keys.error && !keys.saved) {
+    return (
+      <Dialog open onOpenChange={(open) => { if (!open) onClose(); }} title={keys.spec.name} closeLabel="Close API key" width={480}
+        actions={[{ label: "Cancel", onClick: onClose, variant: "secondary" }, { label: "Try again", onClick: () => void keys.reload(), variant: "solid" }]}>
+        <p className="ade-sif-hint" role="alert">{keys.error}</p>
+      </Dialog>
+    );
+  }
   const placeName = wholeCloud ? BRAND.CLOUD_NAME
     : samePin && !(scope.isThisMachine && isWebClientMode()) ? signInMachineWords(scope.isThisMachine, scope.machineName)
       : remote ? remote.runtimeName || remote.displayName : isWebClientMode() ? "the connected computer" : "this computer";

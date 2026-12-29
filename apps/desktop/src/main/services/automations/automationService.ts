@@ -1069,6 +1069,15 @@ export function scopeAutomationAdeActionArgs(
       if (isRecord(candidate) && isRecord(candidate.metadata)) {
         stripHostAuthoredMessageProvenance(candidate.metadata);
       }
+      // A message a rule writes into an existing chat is the rule's, not the
+      // person's, wherever the chat is (a local Scout included). Stamp the run
+      // it came from after the strip, so the spend gate reads the host's mark.
+      if (isRecord(candidate) && CHAT_WRITE_ADE_ACTIONS.has(`chat.${action ?? ""}`)) {
+        candidate.metadata = {
+          ...(isRecord(candidate.metadata) ? candidate.metadata : {}),
+          automationRun: { automationId: ruleId, ...(runId ? { runId } : {}) },
+        };
+      }
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
     // ADE Cloud asks who decides. A rule is never the person, whatever its
@@ -6988,6 +6997,13 @@ export function createAutomationService({
         return { problem: error instanceof Error ? error.message : String(error) };
       }
       const resolvedChat = resolveChatProviderForDescriptor(resolved.modelDescriptor);
+      const selection = resolved.route?.selection;
+      if (selection && (!("credentialId" in selection) || selection.credentialId !== "default")) {
+        return { problem: "This setup belongs to one computer. Choose a key available on DAEX Cloud or another model." };
+      }
+      if (!selection && (resolvedChat.provider === "claude" || resolvedChat.provider === "codex")) {
+        return { problem: "Choose Use key for this automation or pick another model. DAEX Cloud automations cannot run on a subscription." };
+      }
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false });
       const held = requiresPublishGate(rule) || rule.verification.mode === "dry-run";
       const permissions = held ? "plan" : resolveProviderPermissionMode(resolved.providerGroup, permissionConfig) ?? "full-auto";
@@ -7016,6 +7032,7 @@ export function createAutomationService({
           chat: {
             provider: resolvedChat.provider,
             modelId: resolved.modelId,
+            ...(selection ? { credentialId: "default" as const } : {}),
             ...(effort ? { effort } : {}),
             permissions,
             ...(rule.execution?.session?.fastMode === true && modelSupportsFastMode(resolved.modelDescriptor) ? { fast: true } : {}),

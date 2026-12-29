@@ -1,3 +1,5 @@
+import { isInvalidProviderKey } from "../../../shared/types/apiCredentials";
+import { cliOnlySubscriptionSentence } from "../../../shared/cloudSignIns";
 import { useEffect, useMemo, useState } from "react";
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../../shared/types/chat";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
@@ -13,10 +15,11 @@ function lastFailure(events: readonly AgentChatEventEnvelope[], sessionId: strin
     const { event, timestamp } = events[i]!;
     if (event.type === "error") {
       const text = [event.message, event.detail].join(" ");
-      if (/\binvalid_api_key\b|\bincorrect api key provided\b|\binvalid x-api-key\b/i.test(text)) {
+      if ((typeof event.errorInfo === "object" && event.errorInfo?.credentialFailure) || isInvalidProviderKey(text)) {
         return { reason: "rejected", timestamp } as const;
       }
-      if (/subscriptions on .+ can only run in a CLI session/i.test(text)) {
+      if (text.includes(cliOnlySubscriptionSentence("claude")) || text.includes(cliOnlySubscriptionSentence("codex"))
+        || /subscriptions on .+ can only run in a CLI session/i.test(text)) {
         return { reason: "cli-only", timestamp } as const;
       }
       break;
@@ -58,9 +61,9 @@ export function useCloudKeyStatus(scope: string | null) {
       window.removeEventListener("focus", refresh);
     };
   }, [readKey]);
-  const status = (id: "codex" | "claude"): CloudKeyStatus => !readKey ? "unknown"
+  const status = (id: "codex" | "claude" | "antigravity"): CloudKeyStatus => !readKey ? "unknown"
     : keys?.scope !== readKey ? "loading" : keys.saved?.[id] ?? "unknown";
-  return { codex: status("codex"), claude: status("claude"), refresh: () => setTick(n => n + 1), readKey };
+  return { versions: keys?.scope === readKey ? keys.saved?.versions : undefined, codex: status("codex"), claude: status("claude"), antigravity: status("antigravity"), refresh: () => setTick(n => n + 1), readKey };
 }
 
 /** Opening a saved chat must never wake its host to look up a key. */
@@ -80,7 +83,6 @@ export function useCloudChatRecovery({
   const current = target && target === session?.provider;
   const sessionId = session?.sessionId;
   const failure = useMemo(() => current && sessionId && !active ? lastFailure(events, sessionId) : null, [current, active, events, sessionId]);
-  const limit = current ? session?.usageLimitResume : null;
   const keys = useCloudKeyStatus(sessionId && visible ? JSON.stringify([sessionId, failure?.timestamp, authFailure]) : null);
   const availability = target ? keys[target] : "unknown";
   const needsKey = target && nativePick && (!current || session?.presetId);
@@ -97,11 +99,13 @@ export function useCloudChatRecovery({
     : rejected ? "rejected"
     : blocked ? availability === "loading" ? null : "cli-only"
     : !current || explicit ? null
-    : failure?.reason ?? (limit && limit.state !== "resuming" ? "limit" : authFailure ? "sign-in" : null);
+    // UsageLimitChip owns account limits, including automatic retry and reset.
+    : session?.usageLimitResume ? null
+    : failure?.reason ?? (authFailure ? "sign-in" : null);
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const identity = JSON.stringify([sessionId, target, reason, failure?.timestamp, authFailure, limit?.updatedAt]);
+  const identity = JSON.stringify([sessionId, target, reason, failure?.timestamp, authFailure]);
   return {
-    ...keys, provider: target, availability, ready, onKey,
+    ...keys, provider: target, availability, ready, onKey, rejectedTurn: failure?.reason === "rejected",
     reason: !blocked && dismissed === identity ? null : reason,
     blocked,
     dismiss: blocked ? undefined : () => setDismissed(identity),

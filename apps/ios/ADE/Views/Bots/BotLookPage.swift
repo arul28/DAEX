@@ -1,8 +1,10 @@
 import SwiftUI
 
-// MARK: - Look
+// MARK: - Name, look and personality
 
-struct BotLookPage: View {
+/// The name, look and personality sections of Settings › General. All of it is
+/// account data, so it stays editable while the scout's home rests or is off.
+struct BotLookSections: View {
   let bot: BotSummary
   @ObservedObject var model: BotPageModel
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -23,8 +25,9 @@ struct BotLookPage: View {
   }
 
   var body: some View {
-    ADESettingsPage(title: BotSettingsRoute.look.title, subtitle: BotSettingsRoute.look.subtitle, backdrop: .ambient) {
-      ADESettingsSection("Appearance", hint: "Name, animal face and tint") {
+    // One stack, so the appear and disappear work below runs once for the page.
+    VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+      ADESettingsSection("Name and look") {
         BotLookEditor(
           look: Binding(get: { look }, set: { next in
             look = next
@@ -32,6 +35,7 @@ struct BotLookPage: View {
           }),
           name: $nameDraft,
           namePlaceholder: bot.name,
+          card: true,
           onNameCommit: { enqueueSave(name: nameDraft) }
         )
       }
@@ -83,7 +87,6 @@ struct BotLookPage: View {
         )
       }
     }
-    .scrollDismissesKeyboard(.interactively)
     .onAppear {
       nameDraft = bot.name
       personality = CtoPersonality(raw: bot.record.personality ?? model.identity?.personality)

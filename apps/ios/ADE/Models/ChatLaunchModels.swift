@@ -634,6 +634,8 @@ struct ChatLaunchChatConfig: Equatable {
   /// its own account-scoped list and machine stores.
   var presetId: String? = nil
   var credentialId: String? = nil
+  var cloudKeyVersion: CloudKeyVersion? = nil
+  var disableAutomaticApiKey: Bool? = nil
   var piProfileId: String? = nil
   var piProviderId: String? = nil
   var piModelId: String? = nil
@@ -706,6 +708,8 @@ extension ChatLaunchRequest {
     codexFastMode: Bool?,
     presetId: String? = nil,
     credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
     piMetadata: WorkPiModelMetadata?,
     wire: WorkRuntimeWireFields,
     projectId: String?,
@@ -739,6 +743,8 @@ extension ChatLaunchRequest {
         codexFastMode: codexFastMode,
         presetId: presetId,
         credentialId: credentialId,
+        cloudKeyVersion: cloudKeyVersion,
+        disableAutomaticApiKey: disableAutomaticApiKey ? true : nil,
         piProfileId: piMetadata?.profileId,
         piProviderId: piMetadata?.providerId,
         piModelId: piMetadata?.modelId,

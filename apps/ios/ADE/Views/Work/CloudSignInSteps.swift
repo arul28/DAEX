@@ -115,7 +115,9 @@ struct CloudSignInStepDetail: View {
     let provider: String
     let modelId: String
     let label: String
+    let expectedCloudKeyVersion: CloudKeyVersion?
   }
+  @State private var billingChoice: Choice?
   @State private var consentChoice: Choice?
   private var entry: AccountCloudLaunchStore.Entry? {
     launches.entries.first { $0.launchId == launchId }
@@ -250,12 +252,21 @@ struct CloudSignInStepDetail: View {
         if let freeModelError { line(freeModelError, tone: ADEColor.danger) }
       }
     }
+    .alert("Switch and send with an API key?", isPresented: Binding(
+      get: { billingChoice != nil }, set: { if !$0 { billingChoice = nil } }
+    ), presenting: billingChoice) { choice in
+      Button("Cancel", role: .cancel) {}
+      Button("Switch and send") { switchModel(choice) }
+    } message: { choice in
+      Text("This sends your waiting message to \(choice.label) using your saved \(choice.provider == "codex" ? "OpenAI" : choice.provider == "antigravity" ? "Gemini" : "Anthropic") API key. API usage is billed separately.")
+    }
     .task(id: launchId) {
       if launchId != nil { await launches.loadCatalogIfNeeded(using: syncService) }
     }
     // A new link, job or code from the computer: the last code's result is over.
     .onChange(of: [launchId, instanceId] + signIn.attemptIdentity) { _, _ in
       attempt = UUID()
+      billingChoice = nil
       codeState = .idle
       error = nil
       value = ""
@@ -304,17 +315,27 @@ struct CloudSignInStepDetail: View {
 
   @ViewBuilder private var switchMenu: some View {
     if launchId != nil, let providers = launches.catalog?.providers {
-      let codexKeySaved = launches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
       Menu("Switch model") {
-        ForEach(providers.filter { isCli || ($0.provider != "claude" && ($0.provider != "codex" || codexKeySaved)) }, id: \.provider) { provider in
+        ForEach(providers, id: \.provider) { provider in
+          let needsKey = !isCli && (provider.provider == "claude" || provider.provider == "codex")
+          let version = launches.launchKeyVersion(provider.provider)
+          let eligible = !isCli && version != nil
           let models = provider.models.filter {
-            $0.id != entry?.shownModelId && (!isCli || !workIsAdeFreeModel($0.id))
+            ($0.id != entry?.shownModelId || needsKey) && (!isCli || !workIsAdeFreeModel($0.id))
+              && (!needsKey || (eligible && ($0.credentialId == nil || $0.credentialId == "default")))
+              // A Gemini model on its API key is offered only while that key is saved and usable.
+              && ($0.credentialId != "default" || eligible)
           }
           if !models.isEmpty {
             Menu(provider.label) {
               ForEach(models, id: \.id) { model in
                 Button(model.displayName) {
-                  switchModel(Choice(provider: provider.provider, modelId: model.id, label: model.displayName))
+                  // Claude and Codex run on the key here; a Gemini model runs on it only when it is the keyed one. Either way it asks first.
+                  let useKey = needsKey || model.credentialId == "default"
+                  guard !useKey || version != nil else { return }
+                  let next = Choice(provider: provider.provider, modelId: model.id, label: model.displayName,
+                                    expectedCloudKeyVersion: useKey ? version : nil)
+                  if useKey { billingChoice = next } else { switchModel(next) }
                 }
               }
             }
@@ -343,7 +364,8 @@ struct CloudSignInStepDetail: View {
       }
       guard token == attempt else { return }
       do {
-        try await launches.switchModel(launchId, provider: choice.provider, modelId: choice.modelId, label: choice.label, using: syncService)
+        try await launches.switchModel(launchId, provider: choice.provider, modelId: choice.modelId, label: choice.label,
+          expectedCloudKeyVersion: choice.expectedCloudKeyVersion, using: syncService)
       } catch CloudServerClient.Failure.refused(let code, _, _) where code == "free_models_consent" && !afterConsent {
         guard token == attempt else { return }
         consentChoice = choice

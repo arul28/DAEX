@@ -25,7 +25,7 @@ import { getModelDescriptorForPermissionMode } from "../../../shared/modelRegist
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import type { SpendCapDecision } from "../usage/budgetCapService";
 
-type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId" | "inheritedUnattended" | "orchestrationParentSessionId" | "launchedBySessionId">;
+type GateSession = Pick<AgentChatSession, "id" | "agentLaunched" | "provider" | "model" | "modelId" | "instanceId" | "presetId" | "credentialId" | "surface" | "identityKey" | "automationRunId" | "automationId" | "inheritedUnattended" | "orchestrationParentSessionId" | "launchedBySessionId" | "sideChatParentSessionId">;
 
 type Lineage = Partial<GateSession>;
 
@@ -38,7 +38,7 @@ export function isUnattendedSession(session: Lineage, lookup?: (id: string) => L
     if (current.inheritedUnattended || current.identityKey === "cto" || current.surface === "automation"
       || current.automationId || current.automationRunId) return true;
     if (!lookup) continue;
-    for (const id of [current.orchestrationParentSessionId?.trim(), current.launchedBySessionId?.trim()]) {
+    for (const id of [current.orchestrationParentSessionId?.trim(), current.launchedBySessionId?.trim(), current.sideChatParentSessionId?.trim()]) {
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const parent = lookup(id);
@@ -61,7 +61,15 @@ export type ChatSpendCapCheck = (args: {
 export function isLocalScoutChat(session: Lineage, local: boolean): boolean {
   return local && session.identityKey === "cto" && session.surface !== "automation"
     && !session.automationRunId && !session.automationId && !session.inheritedUnattended
-    && !session.orchestrationParentSessionId && !session.launchedBySessionId;
+    && !session.orchestrationParentSessionId && !session.launchedBySessionId && !session.agentLaunched;
+}
+
+// The RPC host stamps the caller or the message origin. The automation
+// service stamps its own runs. A display-only sentBy label is not provenance.
+export function isAgentOrAutomationSend(sent: RefusedSend | null): boolean {
+  const metadata = sent?.metadata;
+  return Boolean(sent?.runtimeActor?.kind === "agent" || metadata?.agentRelay
+    || metadata?.spawnDispatch || metadata?.automationRun);
 }
 
 export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
@@ -79,7 +87,7 @@ export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
   env?: NodeJS.ProcessEnv;
 };
 
-export type RefusedSend = Pick<AgentChatSendArgs, "text" | "displayText" | "attachments" | "contextAttachments" | "metadata">;
+export type RefusedSend = Pick<AgentChatSendArgs, "runtimeActor" | "text" | "displayText" | "attachments" | "contextAttachments" | "metadata">;
 
 const MAX_REMEMBERED_SESSIONS = 2_000;
 const MAX_SHOWN_WARNINGS = 256;
@@ -157,7 +165,36 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
     return message;
   }
 
+  // Background sends and steers also need this decision. They must not emit
+  // a second failed turn or end the person's running turn on a refusal.
+  async function unattendedRefusal(managed: M, sent: RefusedSend | null): Promise<string | null> {
+    // This pre-turn check sees the final route, including resumed Scouts
+    // and fallbacks. A wake or rule bound to a normal chat is still that
+    // chat, so scheduledWake and message metadata alone never trigger it.
+    const session = managed.session;
+    const unattendedProvider = session.provider === "claude"
+      ? "claude"
+      : session.provider === "codex"
+        ? "codex"
+        : null;
+    // The Scout exemption covers the person's own sends to their local Scout.
+    // An automation or agent send is not theirs, so it gets no exemption and
+    // falls through to the lineage check below (a Scout is unattended by identity).
+    const personalScoutSend = isLocalScoutChat(session, deps.localScoutChats === true) && !isAgentOrAutomationSend(sent);
+    if (unattendedProvider && !personalScoutSend && isUnattendedSession(session, deps.lookupParent)) {
+      const plan = deps.resolveLaunchPlan(managed);
+      const instance = deps.lookupInstance(unattendedProvider, plan?.instanceId ?? session.instanceId ?? null);
+      return unattendedSubscriptionTurnRefusal(unattendedProvider, {
+        ...env,
+        ...providerInstanceLaunchEnv(unattendedProvider, instance),
+        ...plan?.env,
+      }, managed.laneWorktreePath, { codexConfigToml: plan?.codexConfigToml });
+    }
+    return null;
+  }
+
   return {
+    unattendedRefusal,
     /** A turn settled: how it billed holds for the chat's next turn on the same route. */
     noteSettledTurn(managed: M, account: AgentChatUsageAccount | null | undefined): void {
       const id = managed.session.id;
@@ -175,25 +212,8 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
      * cap blocks (the chat already shows it), else null. Never throws.
      */
     async refuse(managed: M, sent: RefusedSend | null): Promise<string | null> {
-      // This pre-turn check sees the final route, including resumed Scouts
-      // and fallbacks. A wake or rule bound to a normal chat is still that
-      // chat, so scheduledWake and message metadata alone never trigger it.
-      const session = managed.session;
-      const unattendedProvider = session.provider === "claude"
-        ? "claude"
-        : session.provider === "codex"
-          ? "codex"
-          : null;
-      if (unattendedProvider && !isLocalScoutChat(session, deps.localScoutChats === true) && isUnattendedSession(session, deps.lookupParent)) {
-        const plan = deps.resolveLaunchPlan(managed);
-        const instance = deps.lookupInstance(unattendedProvider, plan?.instanceId ?? session.instanceId ?? null);
-        const refusal = await unattendedSubscriptionTurnRefusal(unattendedProvider, {
-          ...env,
-          ...providerInstanceLaunchEnv(unattendedProvider, instance),
-          ...plan?.env,
-        }, managed.laneWorktreePath, { codexConfigToml: plan?.codexConfigToml });
-        if (refusal) return refuseTurn(managed, sent, refusal);
-      }
+      const refusal = await unattendedRefusal(managed, sent);
+      if (refusal) return refuseTurn(managed, sent, refusal);
       if (!deps.check) return null;
       const billing = billingFor(managed);
       // A local model is free and never capped.

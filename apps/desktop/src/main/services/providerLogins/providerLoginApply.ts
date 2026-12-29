@@ -1185,7 +1185,7 @@ export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: num
  * rules manage it from now on (a key removed from the account leaves). Null
  * when the file is not that file.
  */
-export function adoptOldCodexKeyFile(bootKey: string, ctx: CarryContext, now: number): AppliedEntry | null {
+export function adoptOldCodexKeyFile(bootKeyHash: string, ctx: CarryContext, now: number): AppliedEntry | null {
   const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
   const bytes = readBytes(abs);
   if (!bytes) return null;
@@ -1195,11 +1195,12 @@ export function adoptOldCodexKeyFile(bootKey: string, ctx: CarryContext, now: nu
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.auth_mode !== "apikey" || parsed.OPENAI_API_KEY !== bootKey) return null;
+  if (!isRecord(parsed) || parsed.auth_mode !== "apikey" || typeof parsed.OPENAI_API_KEY !== "string"
+    || Object.keys(parsed).length !== 2 || shortHash(parsed.OPENAI_API_KEY) !== bootKeyHash) return null;
   return {
     provider: "codex",
     source: "key:codex",
-    contentHash: shortHash(bootKey),
+    contentHash: bootKeyHash,
     accessOnly: false,
     renewalSafe: true,
     files: [{ abs, hash: shortHash(bytes) }],

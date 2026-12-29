@@ -361,7 +361,7 @@ function BotPageBody({
         ? { kind: "route", route: `/settings${adeCloudSettingsSearch({ provider })}` }
         : { kind: "settings", entryId: providerSettingsEntryId(provider), machineId: home.target?.machineId ?? null });
     },
-    openModelSettings: () => navigate(botPath(botId, "brain")),
+    openModelSettings: () => navigate(botPath(botId, "general")),
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.

@@ -3,30 +3,30 @@ import UIKit
 
 // A scout's settings (desktop `BotSettings` + `CtoSettingsPage`), built on the
 // Main Settings design system (`ADEKitSettings` + `DuoSettingsSplit`):
-//   Identity     Look (name, animal, colour, personality), Instructions (+ full prompt)
-//   Intelligence Brain (model, refresh context), Memory (rules, skills, notes,
-//                about you, open work, archive), Routines (upcoming, run now, cancel, recently ran)
+//   (no heading) General (model first, then name, look and personality, then refresh context),
+//                Instructions (+ full prompt), Memory (rules, skills, notes, about you, open work,
+//                archive), Routines (upcoming, run now, cancel, recently ran)
 //   Workspace    Computer (move), Project (+ main scout), Texting (while offered), Notifications (mute)
 //   Danger zone  Delete
 //
-// - Name, look, personality, brain, project, mute and delete live in account registry rows:
+// - Name, look, personality, model, project, mute and delete live in account registry rows:
 //   saved from anywhere, also while the home rests or is off.
 // - Memory, skills, routines, instructions, context refresh and prompt live on the home
 //   machine and go through `bots.call`.
 //
-// Each page lives in its own file: BotLookPage, BotBrainPage, BotMemoryPage,
-// BotRoutinesPage, BotInstructionsPage, BotWorkspacePages, BotTextingPage.
+// Each page lives in its own file: BotGeneralPage (BotBrainPage.swift, with
+// BotLookSections in BotLookPage.swift), BotMemoryPage, BotRoutinesPage,
+// BotInstructionsPage, BotWorkspacePages, BotTextingPage.
 
 /// The settings sections a scout and the project CTO share, with one title,
 /// symbol and tint each.
 enum ScoutSettingsSection: String, CaseIterable {
-  case look, instructions, brain, memory, routines
+  case general, instructions, memory, routines
 
   var title: String {
     switch self {
-    case .look: return "Look"
+    case .general: return "General"
     case .instructions: return "Instructions"
-    case .brain: return "Brain"
     case .memory: return "Memory"
     case .routines: return "Routines"
     }
@@ -34,9 +34,8 @@ enum ScoutSettingsSection: String, CaseIterable {
 
   var symbol: String {
     switch self {
-    case .look: return "paintpalette"
+    case .general: return "slider.horizontal.3"
     case .instructions: return "text.alignleft"
-    case .brain: return "cpu"
     case .memory: return "bookmark"
     case .routines: return "arrow.triangle.2.circlepath"
     }
@@ -44,9 +43,8 @@ enum ScoutSettingsSection: String, CaseIterable {
 
   var tint: ADESettingsTint {
     switch self {
-    case .look: return .pink
+    case .general: return .blue
     case .instructions: return .violet
-    case .brain: return .blue
     case .memory: return .amber
     case .routines: return .green
     }
@@ -119,16 +117,26 @@ extension ScoutIdentityCard where Badge == EmptyView {
 }
 
 enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
-  case look, instructions, brain, memory, routines, home, project, texting, notifications
+  case general, instructions, memory, routines, home, project, texting, notifications
+  /// From before General: older links and callers still name them, and both open it (`page`).
+  case look, brain
 
   var id: String { rawValue }
 
+  /// The page this route opens.
+  var page: BotSettingsRoute {
+    switch self {
+    case .look, .brain: return .general
+    default: return self
+    }
+  }
+
   /// The section the project CTO's settings share, if any.
-  var section: ScoutSettingsSection? { ScoutSettingsSection(rawValue: rawValue) }
+  var section: ScoutSettingsSection? { ScoutSettingsSection(rawValue: page.rawValue) }
 
   var title: String {
     switch self {
-    case .look, .instructions, .brain, .memory, .routines: return section?.title ?? ""
+    case .general, .look, .brain, .instructions, .memory, .routines: return section?.title ?? ""
     case .home: return "Computer"
     case .project: return "Project"
     case .texting: return "Texting"
@@ -138,9 +146,8 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   var subtitle: String {
     switch self {
-    case .look: return "Name, face, colour and how it talks."
+    case .general, .look, .brain: return "Model, look and how it talks."
     case .instructions: return "Standing guidance read on every turn."
-    case .brain: return "Model, reasoning and context."
     case .memory: return "Rules, skills, notes, open work and archive."
     case .routines: return "Scheduled check-ins and recurring work."
     case .home: return "Where this \(Brand.botNoun) runs its chat, tools and routines."
@@ -152,7 +159,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   var symbol: String {
     switch self {
-    case .look, .instructions, .brain, .memory, .routines: return section?.symbol ?? ""
+    case .general, .look, .brain, .instructions, .memory, .routines: return section?.symbol ?? ""
     case .home: return "desktopcomputer"
     case .project: return "folder"
     case .texting: return "message"
@@ -162,7 +169,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   var tint: ADESettingsTint {
     switch self {
-    case .look, .instructions, .brain, .memory, .routines: return section?.tint ?? .slate
+    case .general, .look, .brain, .instructions, .memory, .routines: return section?.tint ?? .slate
     case .home: return .teal
     case .project: return .blue
     case .texting: return .green
@@ -172,7 +179,7 @@ enum BotSettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   /// A pushed page's key (its `rawValue`, not its display title).
   static func from(key: String) -> BotSettingsRoute {
-    BotSettingsRoute(rawValue: key) ?? .look
+    (BotSettingsRoute(rawValue: key) ?? .general).page
   }
 }
 
@@ -200,7 +207,7 @@ struct BotSettingsScreen: View {
       if let bot {
         DuoSettingsSplit(
           onClose: { dismiss() },
-          landingTitle: (initialRoute ?? .look).rawValue,
+          landingTitle: (initialRoute ?? .general).page.rawValue,
           openPage: $openPageKey
         ) {
           home(bot)
@@ -219,7 +226,7 @@ struct BotSettingsScreen: View {
     }
     .botDeleteConfirmation(bot: $pendingDelete, store: store, error: $deleteError, onDeleted: onDeleted)
     .onAppear {
-      if let initialRoute, openPageKey == nil { openPageKey = initialRoute.rawValue }
+      if let initialRoute, openPageKey == nil { openPageKey = initialRoute.page.rawValue }
     }
     .task(id: bot.map { syncService.botHomeView($0).live } ?? false) {
       guard let bot, fixture == nil else { return }
@@ -266,23 +273,12 @@ struct BotSettingsScreen: View {
         .padding(.top, 2)
       }
 
-      // Identity
-      VStack(alignment: .leading, spacing: 4) {
-        ADESettingsSidebarGroupLabel(text: "Identity")
-        ADESettingsRows {
-          navRow(.look, value: "\(bot.look.animal.label) · \(CtoPersonality(raw: bot.record.personality ?? model.identity?.personality).title)")
-          navRow(.instructions, value: (model.identity?.systemPromptExtension ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "Set")
-        }
-      }
-
-      // Intelligence
-      VStack(alignment: .leading, spacing: 4) {
-        ADESettingsSidebarGroupLabel(text: "Intelligence")
-        ADESettingsRows {
-          navRow(.brain, value: brainValue(bot))
-          navRow(.memory, value: memoryValue)
-          navRow(.routines, value: routinesValue)
-        }
+      // The scout itself
+      ADESettingsRows {
+        navRow(.general, value: modelValue(bot))
+        navRow(.instructions, value: (model.identity?.systemPromptExtension ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "Set")
+        navRow(.memory, value: memoryValue)
+        navRow(.routines, value: routinesValue)
       }
 
       // Workspace
@@ -357,7 +353,7 @@ struct BotSettingsScreen: View {
     .accessibilityIdentifier("Bot.Settings.\(route.title)")
   }
 
-  private func brainValue(_ bot: BotSummary) -> String? {
+  private func modelValue(_ bot: BotSummary) -> String? {
     let id = bot.brain?.modelId ?? model.identity?.modelPreferences?.modelId ?? model.identity?.modelPreferences?.model
     guard let id, !id.isEmpty else { return nil }
     return workKnownModelDisplayName(id) ?? prettyWorkChatModelName(id)
@@ -422,8 +418,7 @@ struct BotSettingsPage: View {
       if let bot {
         let view = fixture?.home ?? syncService.botHomeView(bot)
         switch route {
-        case .look: BotLookPage(bot: bot, model: model)
-        case .brain: BotBrainPage(bot: bot, home: view, model: model)
+        case .general, .look, .brain: BotGeneralPage(bot: bot, home: view, model: model)
         case .memory: BotMemoryPage(bot: bot, home: view, model: model)
         case .routines: BotRoutinesPage(bot: bot, home: view, model: model)
         case .instructions: BotInstructionsPage(bot: bot, home: view, model: model)

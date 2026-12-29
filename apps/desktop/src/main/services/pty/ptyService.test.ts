@@ -238,7 +238,6 @@ const mocks = vi.hoisted(() => {
     randomUUID: vi.fn(() => "uuid-" + Math.random().toString(36).slice(2, 10)),
     randomBytes: vi.fn(() => Buffer.alloc(32, nextRandomByte++ % 256)),
     runGit: vi.fn(async () => ({ exitCode: 0, stdout: "abc123\n", stderr: "" })),
-    stripAnsi: vi.fn((t: string) => t),
     summarizeTerminalSession: vi.fn(() => "test summary"),
     derivePreviewFromChunk: vi.fn(() => ({ nextLine: "", preview: "preview" })),
     defaultResumeCommandForTool: vi.fn(() => null),
@@ -373,10 +372,6 @@ vi.mock("./pinnedProviderCli", async (importOriginal) => {
 
 vi.mock("../git/git", () => ({
   runGit: mocks.runGit,
-}));
-
-vi.mock("../../../shared/ansiStrip", () => ({
-  stripAnsi: mocks.stripAnsi,
 }));
 
 vi.mock("../../utils/sessionSummary", () => ({
@@ -1164,10 +1159,11 @@ describe("ptyService", () => {
       vi.stubEnv("OPENAI_BASE_URL", "");
       const notice = provider === "claude" ? /Claude subscription/ : /Codex subscription/;
       try {
-        await expect(service.create({ ...args, ...origin })).rejects.toThrow(notice);
-        await expect(service.create({ ...args, ...origin, toolType: "shell", startupCommand: provider + " -p task" }))
-          .rejects.toThrow(notice);
-        await expect(service.create({ ...args, runtimeCliLaunch: { ...origin, provider, permissionMode: "edit" } })).rejects.toThrow(notice);
+        for (const launch of [origin, { inheritedUnattended: true as const }]) {
+          await expect(service.create({ ...args, ...launch })).rejects.toThrow(notice);
+          await expect(service.create({ ...args, runtimeCliLaunch: { ...launch, provider, permissionMode: "edit" } })).rejects.toThrow(notice);
+        }
+        await expect(service.create({ ...args, ...origin, toolType: "shell", startupCommand: provider + " -p task" })).rejects.toThrow(notice);
         sessionService.create({ ...args, sessionId: "existing", tracked: true });
         await expect(service.sendToSession({ ...origin, sessionId: "existing", text: "continue" })).rejects.toThrow(notice);
         expect(service.listBusyFacts()).toEqual([]);
@@ -3663,79 +3659,81 @@ describe("ptyService", () => {
       command: "claude", args: [], startupCommand: "claude", initialInput, initialInputReadyTimeoutMs: 20_000,
     });
 
-    // Regression: Claude Code's Windows TUI never renders the `❯` glyph the
-    // readiness check originally required. Captured from claude.exe under
-    // ConPTY, the only non-ASCII characters in a full startup were box drawing,
-    // so readiness never fired, the initial input was skipped, and the CLI sat
-    // there empty — the user's prompt was gone with only a log line. The box is
-    // what the current TUI actually draws once it accepts input.
-    it("delivers Claude initialInput when the TUI draws its input box instead of a ❯ glyph", async () => {
+    it("keeps Claude's Windows first message through native sign-in and menu keys without answering any choice", async () => {
       vi.useFakeTimers();
       try {
         const { service, mockPty } = createHarness();
-
-        await service.create(claudeWithInitialInput("ADE_CLAUDE_BOX_MARKER"));
-
-        // No ❯ anywhere — exactly what the real CLI emits on Windows.
-        mockPty._emitter.emit("data", [
-          "╭────────────────────────────────────────╮\r\n",
-          "│ > try \"how do I add a dark mode?\"      │\r\n",
-          "╰────────────────────────────────────────╯\r\n",
-        ].join(""));
-        await vi.advanceTimersByTimeAsync(20_500);
-
-        const written = vi.mocked(mockPty.write).mock.calls.map(([value]) => String(value)).join("");
-        expect(written).toContain("ADE_CLAUDE_BOX_MARKER");
+        const { ptyId, sessionId } = await service.create(claudeWithInitialInput("Review the diff"));
+        const draw = async (screen: string) => {
+          mockPty._emitter.emit("data", "\x1b[2J\x1b[H" + screen);
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(mockPty.write).not.toHaveBeenCalled();
+        };
+        await draw("Select login method:\r\n❯ 1. Claude account with subscription\r\n  2. Anthropic Console account");
+        expect(service.getSignInNeed(sessionId)?.holdsFirstMessage).toBe(true);
+        await service.releaseSignInHold({ sessionId, action: "open-anyway" });
+        for (const screen of [
+          "❯ 1. Claude account with subscription\r\n  2. Anthropic Console account",
+          "❯ ✔ Auto (match terminal)\r\n  Dark mode\r\n  Light mode",
+          "Do you want to use this API key?\r\n  Yes\r\n❯ No (recommended)",
+          "❯ 1. Yes, I trust this folder\r\n  2. No, exit",
+        ]) {
+          // The heading has scrolled off a short terminal.
+          await draw(screen);
+          expect(service.write({ ptyId, data: "\x1b[B" })).toBe(true);
+          expect(service.write({ ptyId, data: "\r" })).toBe(true);
+          expect(vi.mocked(mockPty.write).mock.calls).toEqual([["\x1b[B"], ["\r"]]);
+          vi.mocked(mockPty.write).mockClear();
+        }
+        mockPty._emitter.emit("data", "\x1b[2J\x1b[H❯ ");
+        await vi.advanceTimersByTimeAsync(21_000);
+        expect(vi.mocked(mockPty.write).mock.calls).toEqual([["\x05"], ["\x15"], ["Review the diff"], ["\r"]]);
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("does not treat a half-drawn Claude banner as an input-ready box", async () => {
+    it("cancels Claude's Windows first message if the person types while navigating setup", async () => {
       vi.useFakeTimers();
       try {
         const { service, mockPty } = createHarness();
-
-        await service.create(claudeWithInitialInput("ADE_CLAUDE_UNREADY_MARKER"));
-
-        // Top border only: the box is still being painted, and the first-run
-        // "do you trust this folder?" gate draws no box at all.
-        mockPty._emitter.emit("data", "╭──────────────────────────╮\r\n│ Welcome to Claude Code\r\n");
-        await vi.advanceTimersByTimeAsync(20_500);
-
-        const written = vi.mocked(mockPty.write).mock.calls.map(([value]) => String(value)).join("");
-        expect(written).not.toContain("ADE_CLAUDE_UNREADY_MARKER");
+        const { ptyId } = await service.create(claudeWithInitialInput("Review the diff"));
+        mockPty._emitter.emit("data", "❯ Dark mode\r\n  Light mode");
+        await vi.advanceTimersByTimeAsync(1_500);
+        for (const data of ["\x1b[B", "my own task", "\r"]) service.write({ ptyId, data });
+        mockPty._emitter.emit("data", "\x1b[2J\x1b[H❯ ");
+        await vi.advanceTimersByTimeAsync(21_000);
+        expect(vi.mocked(mockPty.write).mock.calls).toEqual([["\x1b[B"], ["my own task"], ["\r"]]);
       } finally {
         vi.useRealTimers();
       }
     });
 
-    // Regression: the readiness check used to be `/╭─+.*╮/s && /╰─+.*╯/s`.
-    // Readiness is evaluated against the visible rows, so the two corners do
-    // have to share a screen — but not a *box*. When a finished box is still on
-    // screen above a box that is only half painted, the old pair matched the
-    // new top border against the old bottom one and read as ready. That is the
-    // dangerous direction: a false ready types the user's prompt into whatever
-    // is actually focused, which here is a dialog that has not finished drawing.
-    it("does not pair a closed Claude box above with a half-drawn box below", async () => {
+    // ConPTY can draw the input box without a prompt glyph. Its top and bottom
+    // must belong to one complete box before the deferred message can be sent.
+    it.each([
+      {
+        name: "a complete input box", ready: true,
+        screen: "╭────────────────────────────────────────╮\r\n│ > try \"how do I add a dark mode?\"      │\r\n╰────────────────────────────────────────╯\r\n",
+      },
+      {
+        name: "a half-drawn banner", ready: false,
+        screen: "╭──────────────────────────╮\r\n│ Welcome to Claude Code\r\n",
+      },
+      {
+        name: "a closing border above a half-drawn folder trust prompt", ready: false,
+        screen: "╰────────────────────────────────────────╯\r\n\r\n╭────────────────────────────────────────╮\r\n│ Do you trust the files in this folder?\r\n",
+      },
+    ])("checks Claude initial input readiness for $name", async ({ screen, ready }) => {
       vi.useFakeTimers();
       try {
         const { service, mockPty } = createHarness();
-
-        await service.create(claudeWithInitialInput("ADE_CLAUDE_SPLIT_BORDER_MARKER"));
-
-        // The previous box's closing border, then a new box that stops after
-        // its opening border. No complete box is on screen.
-        mockPty._emitter.emit("data", [
-          "╰────────────────────────────────────────╯\r\n",
-          "\r\n",
-          "╭────────────────────────────────────────╮\r\n",
-          "│ Do you trust the files in this folder?\r\n",
-        ].join(""));
+        const marker = "ADE_CLAUDE_BOX_MARKER";
+        await service.create(claudeWithInitialInput(marker));
+        mockPty._emitter.emit("data", screen);
         await vi.advanceTimersByTimeAsync(20_500);
-
         const written = vi.mocked(mockPty.write).mock.calls.map(([value]) => String(value)).join("");
-        expect(written).not.toContain("ADE_CLAUDE_SPLIT_BORDER_MARKER");
+        expect(written.includes(marker)).toBe(ready);
       } finally {
         vi.useRealTimers();
       }
@@ -4673,7 +4671,7 @@ describe("ptyService", () => {
       })).resolves.toBe("only on disk\n");
     });
 
-    it("runs the merged tail through stripAnsi when raw is not set", async () => {
+    it("returns a plain text transcript tail when raw is not set", async () => {
       const { service, sessionService } = createHarness();
       const created = await service.create({
         laneId: "lane-1",
@@ -4682,19 +4680,11 @@ describe("ptyService", () => {
         rows: 24,
         toolType: "codex",
       });
-      sessionService.readTranscriptTail.mockResolvedValueOnce("disk tail");
-      // Reset before the call so we can detect the new invocation specifically.
-      mocks.stripAnsi.mockClear();
-
-      await service.readTranscriptTail({
+      sessionService.readTranscriptTail.mockResolvedValueOnce("\x1b[31mdisk tail\x1b[0m");
+      await expect(service.readTranscriptTail({
         sessionId: created.sessionId,
         maxBytes: 20_000,
-      });
-
-      // Without raw: true, the service must pass the merged tail through
-      // stripAnsi before returning. The fixture mocks stripAnsi to an identity
-      // function, so we assert by invocation rather than by output content.
-      expect(mocks.stripAnsi).toHaveBeenCalledWith(expect.stringContaining("disk tail"));
+      })).resolves.toBe("disk tail");
     });
 
     it("stores structured resume metadata for Claude launches", async () => {

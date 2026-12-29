@@ -7,11 +7,10 @@ import { CloudChatRecovery, type CloudChatRecoveryAccount } from "./CloudChatRec
 
 /** Only offer accounts on the chat's own computer. Never change the machine
  * default or replay a message after switching a single thread. */
-export function ChatAccountRecovery({ provider, pin, currentId, limit, onPick, onSwitchModel }: {
+export function ChatAccountRecovery({ provider, pin, currentId, onPick, onSwitchModel }: {
   provider: ProviderInstanceProvider;
   pin: OpenProjectBinding;
   currentId: string | null;
-  limit: boolean;
   onPick: (id: string) => Promise<string | null>;
   onSwitchModel: () => void;
 }) {
@@ -35,7 +34,7 @@ export function ChatAccountRecovery({ provider, pin, currentId, limit, onPick, o
       setChoices(rows.filter(row => row.provider === provider && providerAccountCanTakeChats(row)
         && !row.ownLoginRemoved && row.id !== active.id && row.id !== active.sameLoginAs)
         .map(row => ({ id: row.id, label: providerAccountDisplayName(row) })));
-    }).catch(() => { /* Existing sign-in and limit actions stay available. */ });
+    }).catch(() => { /* Existing sign-in actions stay available. */ });
     return () => { disposed = true; };
   }, [account, provider, pin.key, currentId]);
 
@@ -43,7 +42,7 @@ export function ChatAccountRecovery({ provider, pin, currentId, limit, onPick, o
   return (
     <CloudChatRecovery
       provider={provider}
-      reason={limit ? "limit" : "sign-in"}
+      reason="sign-in"
       accounts={choices}
       busy={busy}
       error={error}

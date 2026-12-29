@@ -17,6 +17,16 @@ A saved model name alone cannot establish that the run uses an API key. The
 brain validates drafts and checks again at turn start, including for a
 configured API key helper or non-OpenAI Codex provider route.
 
+On DAEX Cloud, an automation, its child chats and a Scout never pick a saved
+native key on their own. The Cloud-chat key setting (**Use this key for new Cloud
+chats**, off by default) applies only to a fresh interactive Cloud chat. A run
+uses an API key only when its rule or Scout names that route. On DAEX Cloud a
+Claude or ChatGPT/Codex subscription is refused for these runs, a Scout included
+(see [DAEX Cloud](../ade-cloud/README.md)). A personal Scout cannot lend
+its subscription to an automation. Background turns, queued messages and
+steers check the sender before delivery. Automation actions cannot open a
+side chat or arm a deferred message to bypass the run's billing choice.
+
 ## Source file map
 
 - `apps/desktop/src/main/services/automations/automationService.ts`: confidence (`computeConfidence`), queue status (`deriveQueueStatus`, `normalizeQueueStatus`), publish gate (`requiresPublishGate`), dry-run permission modes, cwd checks (`resolveAutomationCwdBase`, `validateAutomationCwd`).

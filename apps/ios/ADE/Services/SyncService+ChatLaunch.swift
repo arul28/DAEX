@@ -155,6 +155,8 @@ extension SyncService {
       presetId: request.chat.presetId,
       instanceId: request.chat.instanceId,
       credentialId: request.chat.credentialId,
+      cloudKeyVersion: request.chat.cloudKeyVersion,
+      disableAutomaticApiKey: request.chat.disableAutomaticApiKey == true,
       lead: request.chat.lead
     )
     chatLaunchStore.updateLocal(launchId: request.launchId) { state in

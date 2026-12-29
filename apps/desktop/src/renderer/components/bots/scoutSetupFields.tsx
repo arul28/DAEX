@@ -80,23 +80,22 @@ export async function createScoutInRegistry(args: {
   };
   const picked = args.where.home();
   const home = picked.kind === "cloud" ? withScoutCloudSize(picked, args.cloudSizeId) : picked;
-  const homeWrite = await api.registryWrite({ part: "home", botId: args.id, value: home });
-  if (!homeWrite.ok) throw new Error(homeWrite.message ?? `Couldn't save where the ${BRAND.BOT_NOUN} lives.`);
-  if (args.projectNote || args.isRetry) {
-    const projectWrite = await api.registryWrite({ part: "project", botId: args.id, value: args.projectNote ?? null });
-    if (!projectWrite.ok) throw new Error(projectWrite.message ?? "Couldn't save its project.");
-  }
-  if (args.brain || args.isRetry) {
-    const brainWrite = await api.registryWrite({
-      part: "brain",
-      botId: args.id,
-      value: args.brain
-        ? { modelId: args.brain.modelId, reasoningEffort: args.brain.reasoningEffort, ...(args.brain.useApiKey ? { useApiKey: true as const } : {}) }
-        : { modelId: null, reasoningEffort: null },
-    });
-    if (!brainWrite.ok) throw new Error(brainWrite.message ?? "Couldn't save its model.");
-  }
-  const wrote = await api.registryWrite({ part: "bot", botId: args.id, value: record });
+  // Validate the entire choice before the first row. An older host refuses
+  // this unknown part without leaving any of the Scout's rows behind.
+  const wrote = await api.registryWrite({
+    part: "create",
+    botId: args.id,
+    value: {
+      record,
+      home,
+      ...(args.projectNote || args.isRetry ? { project: args.projectNote } : {}),
+      ...(args.brain ? { brain: {
+        modelId: args.brain.modelId,
+        reasoningEffort: args.brain.reasoningEffort,
+        ...(args.brain.useApiKey ? { useApiKey: true as const } : {}),
+      } } : args.isRetry ? { brain: { modelId: null, reasoningEffort: null } } : {}),
+    },
+  });
   if (!wrote.ok) throw new Error(wrote.message ?? `Couldn't make the ${BRAND.BOT_NOUN}.`);
   const summary: BotSummary = {
     ...record,
@@ -334,7 +333,7 @@ export function ScoutWhereAndBrainFields({
 
       {where ? (
         <div className="flex flex-col gap-1.5" data-testid={tid("brain")}>
-          <span className="ade-bot-field-label">Brain <span className="ade-bot-field-opt">optional</span></span>
+          <span className="ade-bot-field-label">Model <span className="ade-bot-field-opt">optional</span></span>
           <BotBrainPicker
             modelId={brain?.modelId ?? ""}
             reasoningEffort={brain?.reasoningEffort ?? null}

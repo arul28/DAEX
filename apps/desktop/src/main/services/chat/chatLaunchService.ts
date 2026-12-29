@@ -70,6 +70,7 @@ import {
   CLOUD_SNAPSHOT_ENV,
   cloudAutoSizeSentence,
   cloudAutoSizeStepTo,
+  isCloudKeyVersion,
   type CloudAutoSizeStep,
 } from "../../../../../account-directory/src/cloud/contract";
 import type {
@@ -1508,6 +1509,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const pty = deps.ptyService;
     if (!pty || !isLaunchProfile(provider) || provider === "shell") throw new Error("Choose a CLI provider.");
     assertCliModelAllowed(snapshot.modelId, cli?.model);
+    if (!cli?.presetId && cli?.credentialId === "default" && !isCloudKeyVersion(cli.cloudKeyVersion)
+      && (provider === "claude" || provider === "codex") && snapshot.stages.some(stage => stage.id === "computer")) {
+      throw new Error("Start a new CLI session to confirm the selected Cloud key.");
+    }
     noteCliBranchNamingSkipped(record);
     setStage(record, "agent", "running");
     publish(record);
@@ -1555,6 +1560,14 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
   const runChatAgentStage = async (record: LaunchRecord): Promise<void> => {
     const chat = record.chat;
     if (!chat) throw new Error("Chat launch is missing its chat arguments.");
+    // A host restart can lose the in-memory readiness hook. Never recover
+    // a Cloud opening message against an unversioned default key.
+    const { cloudKeyVersion, credentialId, presetId, provider } = chat.create;
+    if (!record.messageSent && !presetId && credentialId === "default" && !isCloudKeyVersion(cloudKeyVersion)
+      && (provider === "claude" || provider === "codex" || provider === "antigravity")
+      && record.snapshot.stages.some(stage => stage.id === "computer")) {
+      throw new Error("Start a new launch to confirm the selected Cloud key.");
+    }
     setStage(record, "agent", "running");
     publish(record, { persist: false });
     const sessionId = record.snapshot.launchId;
@@ -1591,7 +1604,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     if (!record.messageSent) {
       transcriptCard.arm(record);
-      await deps.agentChatService.sendMessage({ ...withLaneSetupNotice(record, withBranchNamingDirective(record, chat.message)), sessionId });
+      await deps.agentChatService.sendMessage({
+        ...withLaneSetupNotice(record, withBranchNamingDirective(record, chat.message)),
+        sessionId,
+        ...(cloudKeyVersion !== undefined ? { cloudKeyVersion } : {}),
+      });
       record.messageSent = true;
       // A background step that failed while the opening message was on its way.
       const missed = runtimeFor(record.snapshot.launchId).backgroundFailure;
@@ -1683,6 +1700,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
         if (ready.chat && (ready.chat.create.provider !== record.chat?.create.provider
           || ready.chat.create.modelId !== record.chat?.create.modelId
           || ready.chat.create.credentialId !== record.chat?.create.credentialId
+          || ready.chat.create.cloudKeyVersion !== record.chat?.create.cloudKeyVersion
           || ready.chat.create.presetId !== record.chat?.create.presetId
           || ready.chat.create.instanceId !== record.chat?.create.instanceId)) {
           record.chat = ready.chat;

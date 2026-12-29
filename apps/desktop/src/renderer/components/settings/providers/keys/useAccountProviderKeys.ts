@@ -13,6 +13,7 @@
  * account keys. Its key stays on that computer (`sharing` false).
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { isCloudKeyVersion } from "../../../../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../../../../shared/types";
 import type { CloudSignInId } from "../../../../../shared/cloudSignIns";
 import {
@@ -22,15 +23,19 @@ import {
   type ApiCredentialSummary,
   type NativeKeyProvider,
   type ProviderKeyTestResult,
+  cloudProviderKeyEligible,
+  providerKeyEligible,
 } from "../../../../../shared/types/apiCredentials";
 import { isUnsupportedAdeActionError, parseCodedErrorMessage } from "../../../../../shared/codedError";
 import {
   DAEX_CLOUD_WHERE_KEY,
   formatWhereLabel,
+  whereAllowsMachine,
   type WhereMachineOption,
   type WhereScope,
 } from "../../../../../shared/whereScope";
-import { isAdeUnavailableError } from "../../../../lib/adeAvailability";
+import { isAdeAvailable, isAdeUnavailableError } from "../../../../lib/adeAvailability";
+import { readCloudProviderKeys } from "../../../../lib/readCloudKeys";
 import { accountReadStamp, accountScopedKey, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { BRAND } from "../../../../../shared/brand";
 import { captureError } from "../../../../../shared/sentry/capture";
@@ -41,6 +46,8 @@ type NativeKeySpec = {
   store: NativeKeyProvider;
   /** What the key is called where the person makes it. */
   name: string;
+  /** Who bills a chat on the key. */
+  billing: string;
   url: string;
   /** The label the host gives a key that was saved with none. */
   hostLabel: string;
@@ -49,12 +56,14 @@ type NativeKeySpec = {
 };
 
 export const NATIVE_KEYS: Record<MachineFirstSettingsProvider, NativeKeySpec> = {
-  claude: { store: "anthropic", name: "Anthropic API key", url: "https://console.anthropic.com/settings/keys", hostLabel: "Claude Code", cloudId: null },
-  codex: { store: "openai", name: "OpenAI API key", url: "https://platform.openai.com/api-keys", hostLabel: "Codex", cloudId: "codex" },
-  antigravity: { store: "antigravity-gemini", name: "Gemini API key", url: "https://aistudio.google.com/apikey", hostLabel: "Antigravity", cloudId: "antigravity" },
+  claude: { store: "anthropic", name: "Anthropic API key", billing: "Anthropic API account", url: "https://console.anthropic.com/settings/keys", hostLabel: "Claude Code", cloudId: null },
+  codex: { store: "openai", name: "OpenAI API key", billing: "OpenAI API account", url: "https://platform.openai.com/api-keys", hostLabel: "Codex", cloudId: "codex" },
+  antigravity: { store: "antigravity-gemini", name: "Gemini API key", billing: "Gemini API account", url: "https://aistudio.google.com/apikey", hostLabel: "Antigravity", cloudId: "antigravity" },
 };
 
 export const ONLY_CLOUD: WhereScope = { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] };
+
+export const whereReachesCloud = (where: WhereScope): boolean => whereAllowsMachine(where, null, true);
 
 /** `where` with one more computer. An "except" list that ends up empty is every computer. */
 export function whereWith(where: WhereScope, key: string): WhereScope {
@@ -94,6 +103,7 @@ export const KeyPlaceProvider = KeyPlaceContext.Provider;
 export const useKeyPlace = (): KeyPlace => useContext(KeyPlaceContext);
 
 export type SavedProviderKey = {
+  keyVersion?: string;
   label: string;
   maskedTail: string | null;
   /** The computers the key is for; null when only this computer holds it. */
@@ -108,6 +118,10 @@ export type SavedProviderKey = {
   otherKeyWhere: WhereScope | null;
   /** New chats start on it by themselves when no subscription is signed in. Off: only when a person picks it. */
   useWhenSignedOut: boolean;
+  /** New chats on DAEX Cloud start on it, also when a subscription is signed in. Only the person turns this on. */
+  useForCloudChats: boolean;
+  /** The host that answers for the account's key is too old to have that setting. */
+  cloudChatsUnsupported: boolean;
   /** When the provider refused the key. No chat starts on it until a test passes or it is replaced. */
   rejectedAt: string | null;
   rejectedReason: string | null;
@@ -115,7 +129,9 @@ export type SavedProviderKey = {
   testable: boolean;
 };
 
-export type ProviderKeyDraft = { key: string; label: string; where: WhereScope; useWhenSignedOut: boolean };
+export type ProviderKeyDraft = { key: string; label: string; where: WhereScope; useWhenSignedOut: boolean; useForCloudChats: boolean };
+
+export type ProviderKeyUse = { useWhenSignedOut?: boolean; useForCloudChats?: boolean; expectedKeyVersion?: string };
 
 const REJECTED_TEXT = "The provider rejected this API key.";
 
@@ -130,13 +146,39 @@ export function savedKeyIsHere(place: KeyPlace, saved: Pick<AccountProviderKeySu
   return place.kind === "cloud" ? saved.availableOnCloud : saved.availableHere;
 }
 
+/** Whether new chats at the place start on the key with nobody picking it. A key on DAEX Cloud is only available until it is turned on there. */
+export function keyStartsChats(place: KeyPlace, saved: AccountProviderKeySummary): boolean {
+  return place.kind === "computer" ? providerKeyEligible(saved) : cloudProviderKeyEligible(saved);
+}
+
+/** An older host says nothing about it, and that is off. */
+const cloudChatsUse = (row: AccountProviderKeySummary | null): boolean => row?.useForCloudChats === true && whereReachesCloud(row.where);
+
+const cloudChatSettings = (row: AccountProviderKeySummary | null) => ({
+  keyVersion: row && isCloudKeyVersion(row.keyVersion) ? row.keyVersion : undefined,
+  useForCloudChats: cloudChatsUse(row),
+  cloudChatsUnsupported: row !== null && row.useForCloudChats === undefined,
+});
+
 function keySettings(row: Partial<Pick<AccountProviderKeySummary, "useWhenSignedOut" | "rejectedAt" | "rejectedReason">> | null) {
   return { useWhenSignedOut: row?.useWhenSignedOut !== false, rejectedAt: row?.rejectedAt ?? null, rejectedReason: row?.rejectedReason ?? null };
 }
 
-/** An older host accepts the setting, saves nothing and answers without it. */
-function requireAutomaticUse(saved: AccountProviderKeySummary, wanted: boolean | undefined): AccountProviderKeySummary {
-  if (wanted === false && saved.useWhenSignedOut !== false) {
+/** The key is saved, but the host can't turn on its use for new Cloud chats. */
+export class CloudChatsUnsupportedError extends Error {}
+
+/** An older host accepts a setting it doesn't know, saves nothing and answers without it. */
+function requireKeyUse(saved: AccountProviderKeySummary, wanted: ProviderKeyUse): AccountProviderKeySummary {
+  if (wanted.expectedKeyVersion && saved.keyVersion !== wanted.expectedKeyVersion) {
+    throw new Error("The saved key changed. Reopen its settings to check which key starts Cloud chats.");
+  }
+  if (wanted.useForCloudChats === true && !cloudChatsUse(saved)) {
+    throw new CloudChatsUnsupportedError(`The key is saved, but new Cloud chats don't use it. Update ${BRAND.NAME} on the computer that saved it to turn that on.`);
+  }
+  if (wanted.useForCloudChats === false && cloudChatsUse(saved)) {
+    throw new Error("The key is saved, but new Cloud chats still use it. Try to turn that off again.");
+  }
+  if (wanted.useWhenSignedOut === false && saved.useWhenSignedOut !== false) {
     throw new Error(`The key is saved, but new chats can still use it by themselves. Update ${BRAND.NAME} on the computer that saved it, then turn this off again.`);
   }
   return { ...saved, ...keySettings(saved) };
@@ -173,23 +215,13 @@ async function removeKeyOn(args: ApiCredentialRemoveArgs, name: string, pin: Ope
   if (answer?.removed === false) throw new Error(`${name} was not deleted. Try again.`);
 }
 
-/** Whether DAEX Cloud's own store has the key; null when it could not be read here. */
-async function readLegacyCloudKey(id: NativeKeySpec["cloudId"]): Promise<boolean | null> {
-  if (!id) return null;
-  if (window.ade?.cloudLaunches?.signIns) {
-    const answer = await window.ade.cloudLaunches.signIns();
-    return answer.unknown ? null : answer.signIns.some((entry) => entry.id === id && entry.saved);
-  }
-  const answer = await window.ade?.cloud?.cloudSignInStatus?.();
-  return !answer || answer.unknown ? null : answer.saved.some((entry) => entry.id === id && entry.saved);
-}
-
 async function removeLegacyCloudKey(id: NonNullable<NativeKeySpec["cloudId"]>): Promise<void> {
   if (window.ade?.cloudLaunches?.removeSignIn) await window.ade.cloudLaunches.removeSignIn(id);
   else await window.ade?.cloud?.cloudSignInRemove?.(id);
 }
 
 type Read = {
+  issue?: string;
   account: AccountProviderKeySummary | null;
   local: ApiCredentialSummary[];
   legacyCloud: boolean;
@@ -217,8 +249,8 @@ export type ProviderKeyState = {
   reload: () => Promise<void>;
   /** Answers with the key as the host saved it, so a caller can see whether its own computer has it. */
   save: (draft: ProviderKeyDraft) => Promise<AccountProviderKeySummary>;
-  /** Without `useWhenSignedOut` the key keeps that setting. */
-  setWhere: (where: WhereScope, useWhenSignedOut?: boolean) => Promise<AccountProviderKeySummary>;
+  /** A setting that is left out stays as it is. */
+  setWhere: (where: WhereScope, use?: ProviderKeyUse) => Promise<AccountProviderKeySummary>;
   remove: () => Promise<void>;
   /** Asks the provider about the saved key, then reads the key again. A failed call is an answer too. */
   testConnection: () => Promise<ProviderKeyTestResult>;
@@ -250,22 +282,41 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const api = window.ade?.apiCredentials;
     const to = pinRef.current;
     let account: AccountProviderKeySummary | null = null;
-    let sharing = typeof api?.listAccount === "function";
-    let failure: unknown = null;
+    let sharing = isAdeAvailable(api?.listAccount);
     const [accountRows, localRows, legacy] = await Promise.allSettled([
       sharing ? api!.listAccount(to) : Promise.resolve([]),
       !wholeCloud && typeof api?.list === "function" ? api.list({ provider: spec.store }, to) : Promise.resolve([]),
-      wholeCloud ? readLegacyCloudKey(spec.cloudId) : Promise.resolve(null),
+      wholeCloud ? readCloudProviderKeys() : Promise.resolve(null),
     ]);
-    if (accountRows.status === "fulfilled") account = accountRows.value?.find((row) => row.provider === spec.store) ?? null;
-    else if (isUnsupportedAdeActionError(accountRows.reason) || signedOutOfAccount(accountRows.reason)) sharing = false;
-    else failure = accountRows.reason;
-    const legacyRead = legacy.status === "fulfilled" ? legacy.value : null;
-    // With no computer to answer, DAEX Cloud's own store is the one place left.
-    const cloudOnly = wholeCloud && accountRows.status === "rejected" && legacyRead !== null;
-    if (failure && !cloudOnly) {
-      const local = localRows.status === "fulfilled" ? localRows.value ?? [] : [];
-      if (!local.length) throw failure;
+    if (accountRows.status === "fulfilled") {
+      if (!Array.isArray(accountRows.value)) throw new Error(`Could not check your saved ${spec.name}.`);
+      account = accountRows.value.find((row) => row.provider === spec.store) ?? null;
+    } else if (isUnsupportedAdeActionError(accountRows.reason) || (!wholeCloud && signedOutOfAccount(accountRows.reason))) {
+      sharing = false;
+    } else if (wholeCloud || localRows.status !== "fulfilled" || !localRows.value?.length) {
+      throw accountRows.reason;
+    }
+    const cloudRows = legacy.status === "fulfilled" ? legacy.value : null;
+    const matches = cloudRows?.filter(entry => entry.id === provider);
+    const cloud = matches?.[0];
+    const legacyRead = spec.cloudId ? cloud?.saved ?? null : null;
+    const blocked = (issue: string): Read => ({ account: null, local: [], legacyCloud: false, sharing: false, cloudOnly: false, issue });
+    if (account?.settingsIssue === "separate_cloud_key") {
+      return blocked(`Your account has a separate ${BRAND.CLOUD_NAME} key. This computer can't manage it as a shared key.`);
+    }
+    if (account?.settingsIssue || (matches && matches.length > 1)
+      || (wholeCloud && !account && !cloudRows)
+      || (sharing && cloud?.saved && (!account || !isCloudKeyVersion(cloud.keyVersion) || cloud.keyVersion !== account.keyVersion))) {
+      return blocked(`Couldn't confirm which ${spec.name} is saved. Check again before changing it.`);
+    }
+    // Only an older host can use the legacy editor. A failed account read
+    // must never authorize a second key that would shadow the shared key.
+    const cloudOnly = wholeCloud && !sharing && legacyRead !== null;
+    if (wholeCloud && !sharing && !cloudOnly) {
+      throw new Error(`Open a project in the latest ${BRAND.NAME} to check your saved ${spec.name}.`);
+    }
+    if (wholeCloud && spec.cloudId && !account && legacyRead === null) {
+      throw new Error(`Could not check whether ${BRAND.CLOUD_NAME} already has your ${spec.name}. Try again.`);
     }
     return {
       account,
@@ -274,7 +325,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       sharing: sharing && !cloudOnly,
       cloudOnly,
     };
-  }, [spec, wholeCloud]);
+  }, [provider, spec, wholeCloud]);
 
   const reload = useCallback(async () => {
     if (!enabled) return;
@@ -284,14 +335,18 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       const next = await readAll();
       if (request !== requestRef.current || !isAccountReadCurrent(stamp)) return;
       setRead(next);
-      setError(null);
+      setError(next.issue ?? null);
     } catch (err) {
       if (request !== requestRef.current || !isAccountReadCurrent(stamp)) return;
-      setError(providerActionMessage(err, `Could not read the saved ${spec.name}.`));
+      if (wholeCloud) setRead(null);
+      const message = providerActionMessage(err, `Could not read the saved ${spec.name}.`);
+      setError(/account vault is unavailable/i.test(message)
+        ? `${BRAND.NAME} couldn't reach your account to check for a saved ${spec.name}. Try again before adding or replacing a key.`
+        : message);
     } finally {
       if (request === requestRef.current) setLoading(false);
     }
-  }, [enabled, readAll, spec.name]);
+  }, [enabled, readAll, spec.name, wholeCloud]);
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
 
@@ -325,7 +380,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     // Keyed on the computer, not the pin object: a rebuilt pin keeps its key.
   }, [enabled, pinKey, reload, wholeCloud]);
 
-  const stand = !read && error ? known : null;
+  const stand = !read && error && !wholeCloud && !known?.settingsIssue ? known : null;
   const account = read ? read.account : stand;
   const localDefault = read?.local.find((row) => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID) ?? null;
   const legacyCloud = read?.legacyCloud === true;
@@ -340,7 +395,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
         maskedTail: account.localKeyHint ?? localDefault?.maskedTail ?? null,
         where: null, here: true, endpoint: localDefault?.baseUrl ?? null, onAccount: true, otherKeyWhere: account.where,
         // The account's settings are for the account's key.
-        ...keySettings(localDefault), testable: !localDefault?.baseUrl,
+        ...keySettings(localDefault), ...cloudChatSettings(account), testable: !localDefault?.baseUrl,
       };
     }
     if (account && (wholeCloud || account.availableHere || !localDefault)) {
@@ -353,7 +408,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
         endpoint: here ? localDefault?.baseUrl ?? null : null,
         onAccount: true,
         otherKeyWhere: null,
-        ...keySettings(account),
+        ...keySettings(account), ...cloudChatSettings(account),
         // For DAEX Cloud as a whole, the computer that answers may not have the key itself, or use its own different one.
         testable: account.availableHere && !account.localDiffers && !localDefault?.baseUrl,
       };
@@ -362,12 +417,12 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       return {
         label: named(localDefault.label), maskedTail: localDefault.maskedTail ?? null, where: null, here: true,
         endpoint: localDefault.baseUrl ?? null, onAccount: account !== null, otherKeyWhere: account?.where ?? null,
-        ...keySettings(localDefault), testable: !localDefault.baseUrl,
+        ...keySettings(localDefault), ...cloudChatSettings(account), testable: !localDefault.baseUrl,
       };
     }
     return legacyCloud ? {
       label: spec.name, maskedTail: null, where: ONLY_CLOUD, here: true, endpoint: null, onAccount: true, otherKeyWhere: null,
-      ...keySettings(null), testable: false,
+      ...keySettings(null), ...cloudChatSettings(null), testable: false,
     } : null;
   }, [account, legacyCloud, localDefault, localDiffers, spec, wholeCloud]);
 
@@ -381,13 +436,14 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   const sharing = read ? read.sharing : stand !== null;
   const cloudOnly = read?.cloudOnly === true;
 
-  const save = useCallback(async ({ key, label, where, useWhenSignedOut }: ProviderKeyDraft) => {
+  const save = useCallback(async ({ key, label, where, useWhenSignedOut, useForCloudChats }: ProviderKeyDraft) => {
+    if (error) throw new Error(error);
     const api = window.ade?.apiCredentials;
     const name = label.trim() || spec.name;
     // What a key saved outside the account amounts to: this one place has it, and nowhere else.
     const only = (at: Pick<AccountProviderKeySummary, "where" | "availableHere" | "availableOnCloud">, automatic: boolean): AccountProviderKeySummary => ({
       provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, label: name, maskedTail: `••••${key.slice(-4)}`,
-      useWhenSignedOut: automatic, rejectedAt: null, rejectedReason: null, ...at,
+      useWhenSignedOut: automatic, useForCloudChats: false, rejectedAt: null, rejectedReason: null, ...at,
     });
     let saved: AccountProviderKeySummary;
     if (cloudOnly && spec.cloudId) {
@@ -396,7 +452,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       else throw new Error("This window cannot save API keys.");
       saved = only({ where: ONLY_CLOUD, availableHere: false, availableOnCloud: true }, true);
     } else if (sharing && api?.saveAccount) {
-      saved = await api.saveAccount({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name, where, useWhenSignedOut }, pinRef.current);
+      saved = await api.saveAccount({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name, where, useWhenSignedOut, useForCloudChats }, pinRef.current);
       // The new key replaces DAEX Cloud's old copy, or it would come back once this one is deleted.
       if (legacyCloud && !account && spec.cloudId) {
         await removeLegacyCloudKey(spec.cloudId).catch((err: unknown) => reportKeyFailure("legacy_cloud_cleanup", spec.store, err));
@@ -416,19 +472,23 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       return saved;
     }
     await settled();
-    return requireAutomaticUse(saved, cloudOnly ? undefined : useWhenSignedOut);
-  }, [account, cloudOnly, kind, legacyCloud, localDefault, settled, sharing, spec, whereKey, wholeCloud]);
+    // DAEX Cloud's own store keeps the key alone: neither setting goes with it.
+    return requireKeyUse(saved, cloudOnly ? {} : { useWhenSignedOut, useForCloudChats });
+  }, [account, cloudOnly, error, kind, legacyCloud, localDefault, settled, sharing, spec, whereKey, wholeCloud]);
 
-  const setWhere = useCallback(async (where: WhereScope, useWhenSignedOut?: boolean) => {
+  const setWhere = useCallback(async (where: WhereScope, use: ProviderKeyUse = {}) => {
     const api = window.ade?.apiCredentials;
     if (!api?.setWhere) throw new Error("This window cannot change where a key is used.");
+    if (error) throw new Error(error);
+    if (use.useForCloudChats && (!use.expectedKeyVersion || use.expectedKeyVersion !== account?.keyVersion)) {
+      throw new Error("The saved key changed or could not be checked. Reopen its settings and try again.");
+    }
     const saved = await api.setWhere({
-      provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, where,
-      ...(useWhenSignedOut === undefined ? {} : { useWhenSignedOut }),
+      provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, where, ...use,
     }, pinRef.current);
     await settled();
-    return requireAutomaticUse(saved, useWhenSignedOut);
-  }, [settled, spec.store]);
+    return requireKeyUse(saved, use);
+  }, [account, error, settled, spec.store]);
 
   const testConnection = useCallback(async (): Promise<ProviderKeyTestResult> => {
     const failed = (message: string): ProviderKeyTestResult => ({ ok: false, kind: "error", message });

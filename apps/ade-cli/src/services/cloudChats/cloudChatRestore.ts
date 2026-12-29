@@ -30,6 +30,7 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import type { AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
+import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../../desktop/src/shared/modelRegistry";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -42,6 +43,13 @@ const MAX_TRANSCRIPT_CHARS = 64 * 1024 * 1024;
 const MAX_CAPSULE_JSON_BYTES = 96 * 1024 * 1024;
 const PAGE_LIMIT = 50;
 
+export type SavedChatRoute = { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true };
+
+function modelProvider(modelId: string | null | undefined) {
+  const model = modelId && (getModelById(modelId) ?? resolveModelAlias(modelId));
+  return model ? resolveProviderGroupForModel(model) : null;
+}
+
 export type CloudChatRestoreDeps = {
   api: CloudApiClient;
   /** The ADE Cloud computer that restores; null on the person's own machine (a kept lane moved to it). */
@@ -49,9 +57,11 @@ export type CloudChatRestoreDeps = {
   /** This computer's machine key: the saved copy moves here. */
   machineKey: string;
   logger: Logger;
-  preflightChat?: (modelId: string) => Promise<void>;
+  preflightChat?: (modelId: string, route: SavedChatRoute) => Promise<void>;
   restore: (args: {
     credentialId?: string;
+    presetId?: string;
+    inheritedUnattended?: true;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -332,13 +342,13 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
 }
 
 /** The chats being restored now, by id. */
-const restoring = new Map<string, Promise<CloudChatRestoreResult>>();
+const restoring = new Map<string, { intent: string; result: Promise<CloudChatRestoreResult> }>();
 /** The chats this process restored: a lane's list read before that must not restore one again over its new turns. */
 const restoredHere = new Set<string>();
 
 /** Resolves once no restore of the chat runs here, however it ended. */
 export async function chatRestoreSettled(chatId: string): Promise<void> {
-  await restoring.get(chatId)?.catch(() => undefined);
+  await restoring.get(chatId)?.result.catch(() => undefined);
 }
 
 /**
@@ -351,15 +361,19 @@ export async function restoreCloudChat(
   args: CloudChatRestoreArgs,
 ): Promise<CloudChatRestoreResult> {
   if (args.kind === "cli") return await restoreSaved(deps, args);
+  // The address of the saved row changes mid-restore. Only share requests
+  // that agree about the destination, model and billing, irrespective of address.
+  const intent = JSON.stringify([deps.machineKey, args.laneId, args.modelId, args.credentialId]);
   const running = restoring.get(args.chatId);
   if (running) {
-    const shared = await running;
+    if (running.intent !== intent) throw new Error("This chat is already being restored with different settings. Check the model and sign-in before sending again.");
+    const shared = await running.result;
     if (!shared.promptSent) return shared;
   }
   const own = restoreSaved(deps, args).finally(() => {
-    if (restoring.get(args.chatId) === own) restoring.delete(args.chatId);
+    if (restoring.get(args.chatId)?.result === own) restoring.delete(args.chatId);
   });
-  restoring.set(args.chatId, own);
+  restoring.set(args.chatId, { intent, result: own });
   const result = await own;
   restoredHere.add(args.chatId);
   return result;
@@ -406,11 +420,38 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   // A capsule made before the chat's newest turns would resume the agent without them: replay instead.
   const stale = found?.transcriptEnd != null && capsuleOlderThanTranscript(found.transcriptEnd, envelopes);
   if (stale) logger.info("cloud.restore_capsule_stale", { chatId: args.chatId });
-  const capsule = found && !stale ? found.capsule : null;
-  const modelId = capsule?.target.targetModelId || args.modelId || saved.chat.model;
-  if (args.credentialId && args.modelId !== modelId) throw new Error("The saved chat could not switch to the selected key and model.");
+  const current = found && !stale ? found.capsule : null;
+  const { settings } = saved.chat;
+  const source = saved.chat.provider || modelProvider(settings?.modelId || saved.chat.model) || current?.source.provider;
+  // A continue may echo the provider's wire name. Prefer the saved registry id
+  // in that case, but never let a capsule override a newly chosen model.
+  const picked = args.modelId?.trim();
+  const changedModel = !!picked && picked !== saved.chat.model && picked !== settings?.modelId;
+  const original = current?.source.provider === source ? current : null;
+  const modelId = changedModel ? picked : settings?.modelId || original?.target?.targetModelId || saved.chat.model;
+  if (args.credentialId && !picked) throw new Error("Choose a model for the selected key before continuing.");
   if (!modelId) throw new Error(`${BRAND.NAME} can't tell which model this chat used, so it can't continue it here.`);
-  if (from !== machineKey) await deps.preflightChat?.(modelId);
+  const destination = modelProvider(modelId);
+  const changedProvider = source && destination ? source !== destination : changedModel;
+  if (changedProvider && !changedModel) throw new Error("The saved chat's provider changed. Choose a model before continuing.");
+  const capsule = changedProvider ? null : original;
+  // The default slot is provider-specific. Switching providers needs a fresh
+  // route decision, even on replay when the old capsule is missing or stale.
+  const portable = capsule?.route?.dropped ? null : capsule?.route;
+  const savedRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey)
+    ? settings : portable;
+  const route: SavedChatRoute = args.credentialId ? { credentialId: args.credentialId } : changedProvider ? {} : {
+    ...(savedRoute?.presetId ? { presetId: savedRoute.presetId } : {}),
+    ...(savedRoute?.credentialId ? { credentialId: savedRoute.credentialId } : {}),
+    ...(settings?.requiresLocalKey ? { requiresLocalKey: true } : {}),
+  };
+  // A stale transcript is unsafe to resume, but its origin still applies.
+  if (settings?.inheritedUnattended === true || found?.capsule.source.inheritedUnattended === true) route.inheritedUnattended = true;
+  if (route.requiresLocalKey || (route.credentialId && route.credentialId !== "default")) {
+    throw new Error("This chat used a key saved only on its original computer. Choose a key or another model before continuing.");
+  }
+  if (route.credentialId && route.presetId) throw new Error("Select one sign-in for this chat before continuing.");
+  await deps.preflightChat?.(modelId, route);
   // The copy moves to this computer's key BEFORE any part of this chat uploads
   // here (CONTRACTS: moveSavedChat). A failed move stops the continue: a
   // restored chat would otherwise upload as a second copy of the same chat.
@@ -436,7 +477,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
   let restored: Awaited<ReturnType<CloudChatRestoreDeps["restore"]>>;
   try {
     restored = await deps.restore({
-      ...(args.credentialId ? { credentialId: args.credentialId } : {}),
+      ...route,
       sessionId: args.chatId,
       laneId: args.laneId,
       modelId,

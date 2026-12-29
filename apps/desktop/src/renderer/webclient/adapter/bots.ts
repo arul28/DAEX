@@ -39,17 +39,17 @@ import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
 import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
 import type { PersonalChatStreamEventsResult, RemoteRuntimeBufferedEvent } from "../../../shared/types";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
-import type { BotChatPushPayload, BotEvent, BotId, BotMachineTarget, BotRegistryChange, BotRegistryParse, BotsCallRequest } from "../../../shared/types/bots";
+import type { BotChatPushPayload, BotEvent, BotId, BotMachineTarget, BotRegistryRequest, BotRegistryParse, BotsCallRequest } from "../../../shared/types/bots";
 // Pure modules (shared imports only) that the desktop's main process runs too.
 // The coordinator moves both to `shared/` in the quality pass.
 import { createBotCallRouter, readBotsCallRequest, type BotCallRouterDeps, type BotQueueAnswer } from "../../../main/services/bots/botCallRouter";
 import {
-  botRegistryChangeNeedsRegistry,
   botRegistryRowsOf,
-  planBotRegistryChange,
-  readBotRegistryChange,
+  prepareBotRegistryRequest,
 } from "../../../main/services/bots/botRegistryWrites";
 import type { AdeSyncClient } from "../sync";
+import { webAccountCloudApi } from "../account/cloudApi";
+import type { BrowserAccountClient } from "../account/client";
 import { chatEventDedupKey } from "./infra/chatEventDedup";
 
 type AccountSettingsApi = Pick<NonNullable<Window["ade"]["accountSettings"]>, "list" | "set" | "onChanged">;
@@ -57,6 +57,7 @@ type AccountSettingsApi = Pick<NonNullable<Window["ade"]["accountSettings"]>, "l
 export type WebBotsRegistryDeps = {
   /** The account settings store on the relay (`createAccountSettingsNamespace`). */
   settings: AccountSettingsApi;
+  accountClient: BrowserAccountClient;
   /** Whether this browser has an account session. */
   signedIn: () => boolean;
 };
@@ -478,22 +479,18 @@ export function createWebBots(
 
   const namespace: Window["ade"]["bots"] = {
     list,
-    registryWrite: async (raw: BotRegistryChange): Promise<AccountSettingsResult<true>> => {
-      // The desktop's checks (`botRegistryWrites.ts`); a bad write throws a plain sentence there too.
-      const write = readBotRegistryChange(raw);
+    registryWrite: async (raw: BotRegistryRequest): Promise<AccountSettingsResult<true>> => {
       if (!registry.signedIn()) return signedOutAnswer();
-      let current: BotRegistryParse | null = null;
-      if (botRegistryChangeNeedsRegistry(write)) {
-        const read = await list();
-        if (!read.ok) return read;
-        current = read.value;
-      }
-      // In order: a delete's tombstone lands before its record.
-      const rows = planBotRegistryChange(write, current);
+      const expectedAccountUserId = registry.accountClient.getSnapshot().userId ?? undefined;
+      const plan = await prepareBotRegistryRequest(raw,
+        () => registry.settings.list({ scope: BOT_SETTING_SCOPE }),
+        async () => expectedAccountUserId ? await webAccountCloudApi(registry.accountClient)?.accountSignIns() ?? null : null,
+      );
+      if (!plan.ok) return plan;
       writing += 1;
       try {
-        for (const row of rows) {
-          const result = await registry.settings.set({ scope: row.scope, key: row.key, value: row.value });
+        for (const row of plan.value.rows) {
+          const result = await registry.settings.set({ ...row, expectedAccountUserId });
           if (!result.ok) return result;
         }
       } finally {

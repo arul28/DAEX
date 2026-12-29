@@ -29,14 +29,12 @@
 .ade-cws-account { max-width: 24ch; overflow: hidden; line-height: 1.3; text-overflow: ellipsis; }
 .ade-cws-error {
   grid-area: error;
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-indent: 0;
   padding: 2px 6px 3px 0;
   color: color-mix(in srgb, var(--kit-crit) 78%, var(--color-fg));
 }
-.ade-cws-error > svg { flex: none; margin-top: 2px; }
-.ade-cws-error > span { min-width: 0; overflow-wrap: anywhere; }
 
 /* Waiting keeps the keyboard's place, so it is not `disabled`. */
 .ade-cws[aria-busy] .ade-psi-action { opacity: 0.6; cursor: default; }

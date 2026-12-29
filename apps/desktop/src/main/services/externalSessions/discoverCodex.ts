@@ -694,6 +694,50 @@ export async function findCodexRolloutPathBySessionIdAsync(
   return matches[0]?.filePath ?? null;
 }
 
+/**
+ * Codex's id lookup can miss a restored rollout even when the file is intact.
+ * A resume by path takes precedence over threadId, so neither the filename nor
+ * a path returned by another account is sufficient. Check the first record
+ * (forks can contain the parent's metadata later) in this launch's own home.
+ */
+export async function verifiedCodexResumePath(
+  threadId: string,
+  codexHome: string,
+  dayHint?: string | null,
+): Promise<string | null> {
+  try {
+    const file = dayHint ?? await findCodexRolloutPathBySessionIdAsync(threadId, { env: { CODEX_HOME: codexHome } });
+    if (!file || !matchesCodexLookup(path.basename(file), threadId)) return null;
+    const [root, actual, stat] = await Promise.all([
+      fs.promises.realpath(codexHome), fs.promises.realpath(file), fs.promises.lstat(file),
+    ]);
+    // Accept a symlinked config home, never a file or folder redirected out of it.
+    const relative = path.relative(codexHome, file);
+    if (!stat.isFile() || !relative.startsWith(`sessions${path.sep}`) || path.join(root, relative) !== actual) return null;
+    const max = 512 * 1024;
+    let prefix: string;
+    if (actual.endsWith(".zst")) {
+      const decompressed = await readZstdPrefix(actual, stat.size, max, max);
+      if (!decompressed) return null;
+      prefix = decompressed.text;
+    } else {
+      const handle = await fs.promises.open(actual, "r");
+      try {
+        const buffer = Buffer.alloc(Math.min(max, stat.size));
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        prefix = buffer.toString("utf8", 0, bytesRead);
+      } finally {
+        await handle.close();
+      }
+    }
+    const first = safeParseJson(prefix.split("\n", 1)[0] ?? "");
+    return parseCodexSessionMetaFromRecord(first)?.id === threadId ? actual : null;
+  } catch {
+    // An unreadable or concurrently removed rollout is never a resume target.
+    return null;
+  }
+}
+
 function asDbEpochMs(value: unknown): number | null {
   if (typeof value === "bigint") return Number(value);
   return asEpochMs(value);

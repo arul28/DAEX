@@ -1978,25 +1978,20 @@ describe("adeRpcServer", () => {
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
     await initialize(handler, { role: "agent", chatSessionId: "chat-agent", callerId: "agent-1" });
 
-    const allowed = await callTool(handler, "start_cli_session", {
-      laneId: "lane-1",
-      provider: "codex",
-      model: "openai/gpt-5.5",
-      orchestrationParentSessionId: "chat-agent",
-      spawnKind: "subagent",
-    });
+    const launch = { provider: "codex", model: "openai/gpt-5.5" };
+    const child = { ...launch, orchestrationParentSessionId: "chat-agent", spawnKind: "subagent" };
+    const allowed = await callTool(handler, "start_cli_session", { laneId: "lane-1", ...child });
     expect(allowed.isError).toBeUndefined();
+    expect(fixture.runtime.ptyService.create).not.toHaveBeenCalledWith(expect.objectContaining({ inheritedUnattended: true }));
 
-    // An agent CLI may go to another lane, like chat.launchCli and spawn_agent.
-    const otherLane = await callTool(handler, "start_cli_session", {
-      laneId: "lane-2",
-      provider: "codex",
-      model: "openai/gpt-5.5",
-      orchestrationParentSessionId: "chat-agent",
-      spawnKind: "subagent",
-    });
+    // The host's automation provenance survives both a child launch and --no-parent.
+    Object.assign(fixture.runtime.agentChatService, { isUnattendedCaller: (id: string) => id === "chat-agent" });
+    const otherLane = await callTool(handler, "start_cli_session", { laneId: "lane-2", ...child, inheritedUnattended: false });
     expect(otherLane.isError).toBeUndefined();
-    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-2" }));
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-2", inheritedUnattended: true }));
+    const detached = await callTool(handler, "start_cli_session", { laneId: "lane-1", ...launch, noParent: true });
+    expect(detached.isError).toBeUndefined();
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-1", inheritedUnattended: true }));
 
     // The parent it reports to must be the caller, and the denial names the caller.
     const foreignParent = await callTool(handler, "start_cli_session", {

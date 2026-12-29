@@ -9,7 +9,9 @@ enum CtoProfileTab: String, Hashable { case activity, library }
 
 /// Where a push inside the CTO's sheets goes.
 enum CtoSettingsRoute: Hashable {
-  case home, look, brain, memory, routines, instructions
+  case home, general, instructions, memory, routines
+  /// From before General: older callers still name them, and both open it.
+  case look, brain
 }
 
 // MARK: - Small parts

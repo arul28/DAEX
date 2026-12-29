@@ -175,6 +175,7 @@ function ProviderAccountsView({
   routing = true,
 }: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineKeys?: ProviderKeyState | null; onSignInChanged?: () => void }) {
   const machineFirst = machineKeys !== null;
+  const inCloudLane = machineKeys?.place.kind === "cloud-computer";
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;
   // Accounts belong to the machine the Settings page is showing.
   const { pin, isThisMachine, machineName, machineId } = useSettingsMachineScope();
@@ -227,6 +228,7 @@ function ProviderAccountsView({
   const shown = routingSwitchesShown(provider, instances, settings);
   const choice = machineKeys ? keyChoice(provider, instances, settings, machineKeys) : null;
   const keyInUse = choice?.inUse === true;
+  const cloudKeyStartsChats = inCloudLane && keyInUse;
   const outside = machineFirst ? outsideLogins(instances).filter((instance) => !hasAccountCard(instance)) : [];
   // The environment's keys by name; a login the registry found and the key list did not stands for itself.
   const environmentKeys = machineKeys?.environment ?? [];
@@ -567,11 +569,10 @@ function ProviderAccountsView({
     });
   };
 
-  const inCloudLane = machineKeys?.place.kind === "cloud-computer";
   const keyHere = machineKeys?.saved?.here === true;
-  // A login set outside DAEX is what new chats use while its slot is the default and nothing else was chosen.
-  const outsideInUse = (instance: ProviderInstance | undefined) =>
-    Boolean(instance?.isDefault) && !keyInUse && !choice?.stopped && !choice?.smartBalance;
+  // Detection on a Cloud computer says nothing about billing consent.
+  const outsideInUse = (instance: ProviderInstance) =>
+    !(inCloudLane && instance.apiKeyLogin) && instance.isDefault && !keyInUse && !choice?.stopped && !choice?.smartBalance;
   const outsideCount = outside.length + (outside.some((instance) => instance.apiKeyLogin) ? Math.max(0, environmentKeys.length - 1) : environmentKeys.length);
   const keyCount = !machineKeys ? 0
     : outsideCount + machineKeys.extra.length + (keyHere ? 1 : 0);
@@ -615,8 +616,10 @@ function ProviderAccountsView({
           </div>
         ) : null}
 
-        {machineFirst ? <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline
-          apiKey={keyHere && choice?.usable ? { label: machineKeys!.saved!.label, inUse: keyInUse, onSelect: () => void selectKey() } : null} /> : routing && shown.smartBalance ? (
+        {machineFirst ? !cloudKeyStartsChats && (
+          <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline
+            apiKey={!inCloudLane && keyHere && choice?.usable ? { label: machineKeys!.saved!.label, inUse: keyInUse, onSelect: () => void selectKey() } : null} />
+        ) : routing && shown.smartBalance ? (
           <div
             style={{
               display: "flex",
@@ -680,14 +683,15 @@ function ProviderAccountsView({
           }}
         >
           {cards.map((instance) => {
-            const signedOut = signedOutById.get(instance.id) === true && !providerInstanceUsesOutsideLogin(instance);
+            const signedOut = signedOutById.get(instance.id) === true
+              && (!providerInstanceUsesOutsideLogin(instance) || (inCloudLane && instance.apiKeyLogin === true));
             const state: CardState = signedOut
               ? { kind: "signedOut" }
               : instance.sameLoginAs
                 ? { kind: "copy" }
                 : { kind: "ok" };
             const usable = state.kind === "ok";
-            const badge = !usable
+            const badge = !usable || cloudKeyStartsChats
               ? null
               : settings.smartBalance && shown.smartBalance
                 ? (nextPickId === instance.id ? "Next chat" : null)
@@ -733,7 +737,8 @@ function ProviderAccountsView({
                 pin={pin}
                 state={state}
                 badge={badge}
-                selectable={usable && ((provider !== "codex" && settings.smartBalance) || !instance.isDefault || (machineFirst && settings.preferApiKey === true))}
+                selectable={usable && !cloudKeyStartsChats && ((provider !== "codex" && settings.smartBalance)
+                  || !instance.isDefault || (machineFirst && !inCloudLane && settings.preferApiKey === true))}
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}
@@ -775,7 +780,7 @@ function ProviderAccountsView({
               const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
               const inUse = outsideInUse(instance);
               return (
-                <EnvironmentKeyCard key={instance.id} inUse={inUse}
+                <EnvironmentKeyCard key={instance.id} inUse={inUse} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
                   name={instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name}
                   envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
                   tail={row?.maskedTail ?? null}
@@ -784,7 +789,7 @@ function ProviderAccountsView({
               );
             })}
             {environmentKeys.slice(outside.some((instance) => instance.apiKeyLogin) ? 1 : 0).map((row) => (
-              <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} />
+              <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} detectedOnCloud={inCloudLane} />
             ))}
             <ExtraKeyCards keys={machineKeys} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
             {suggestion.shown ? (

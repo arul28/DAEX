@@ -904,6 +904,8 @@ struct WorkNewChatScreen: View {
   /// to the machine's default sign-in.
   @State private var restoredPresetId: String?
   @State var sessionMode: WorkNewSessionMode = .chat
+  @State private var confirmedCloudKey: [String]?
+  @State private var confirmedGoogleSignIn: [String]?
   /// The person picked Lead for this start (`startChoice` says whether it holds).
   @State var picksLead = false
   @State var shellLaunchBusy: Bool = false
@@ -1110,48 +1112,48 @@ struct WorkNewChatScreen: View {
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
   var cloudCredentialId: String? {
-    workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil)
+    let credential = workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil)
+    return WorkCloudChatRoute.credential(
+      onCloud: isCloudTargetForSignIn, provider: provider, cli: sessionMode == .cli, modelCredential: credential,
+      accountId: selectedLaunchAccountId, choseKey: confirmedCloudKey == cloudKeyScope,
+      choseGoogle: confirmedGoogleSignIn == cloudKeyScope
+    )
   }
 
   private var isCloudTargetForSignIn: Bool {
     isCloudSelected || syncService.isCloudFleetKey(selectedMachineKey ?? syncService.workspaceMachineKey)
   }
 
-  private var cloudCodexSignInFailed: Bool {
-    isCloudTargetForSignIn
-      && provider == "codex"
-      && cloudCredentialId == nil
-      && selectedPreset == nil
-      && cloudLaunches.accountSignIns == nil
-      && cloudLaunches.signInsError != nil
+  private var cloudKeyScope: [String] {
+    let version = cloudLaunches.accountSignIns?.launchKeyVersion(provider)?.value ?? ""
+    return [version, AccountService.shared.identity?.userId ?? "", activeProjectId ?? "",
+            selectedMachineKey ?? syncService.workspaceMachineKey ?? "", selectedLaneId,
+            provider, modelId, String(describing: sessionMode), selectedPreset?.id ?? ""]
   }
 
-  private var hasSavedCloudCodexKey: Bool {
-    cloudLaunches.accountSignIns?.signIns.contains(where: { $0.id == "codex" && $0.saved }) == true
+  private func useCloudKeyOnce() {
+    selectedLaunchAccountId = nil
+    keptLaunchAccount = nil
+    confirmedGoogleSignIn = nil
+    confirmedCloudKey = cloudKeyScope
   }
 
-  var cloudClaude: Bool {
-    guard !cloudCodexSignInFailed else { return false }
-    return workCloudClaudeRequiresCli(
-      onCloud: isCloudTargetForSignIn,
-      provider: provider,
-      credentialId: cloudCredentialId,
-      presetId: selectedPreset?.id,
-      hasSavedCloudCodexKey: hasSavedCloudCodexKey
+  var cloudRoute: WorkCloudChatRoute {
+    WorkCloudChatRoute.resolve(
+      onCloud: isCloudTargetForSignIn, provider: provider, credentialId: cloudCredentialId,
+      presetId: selectedPreset?.id, keyState: cloudKeyState,
+      cli: sessionMode == .cli, accountId: selectedLaunchAccountId
     )
   }
 
-  private var cloudCliProvider: String? {
-    // Codex keeps Chat with a saved key: do not switch to CLI while a fresh sign-ins read is in flight.
-    guard cloudClaude, provider != "codex" || cloudLaunches.hasCurrentAccountSignIns else { return nil }
-    return provider == "codex" ? "codex" : "claude"
-  }
+  var cloudCliBlocked: Bool { cloudRoute != .ready }
 
   private var cloudClaudeControls: some View {
     WorkCloudCliNoteView(
       provider: provider == "codex" ? "codex" : "claude",
-      paused: sessionMode != .cli,
+      paused: cloudCliBlocked,
       onSwitchToCli: { sessionMode = .cli },
+      onUseKey: cloudRoute == .chooseKey ? useCloudKeyOnce : nil,
       onRunLocallyAndCloud: {
         let choice = cloudPick.choice
         let target = choice?.onMac != nil
@@ -1162,6 +1164,42 @@ struct WorkNewChatScreen: View {
       onSwitchModel: { modelPickerPresented = true }
     )
     .padding(.horizontal, 22)
+  }
+
+  private var cloudKeyState: CloudSignInKeyState {
+    guard cloudLaunches.hasCurrentAccountSignIns else { return .unknown }
+    return cloudLaunches.accountSignIns?.launchKeyState(provider) ?? .unknown
+  }
+
+  var selectedCloudKeyVersion: CloudKeyVersion? {
+    guard isCloudTargetForSignIn, selectedPreset == nil, sessionMode == .chat, cloudCredentialId == "default" else { return nil }
+    return cloudLaunches.launchKeyVersion(provider)
+  }
+
+  // Capture the chosen sign-in on this request. A later change to the
+  // account default must never bill a draft shown as using Google.
+  var googleSignInForCloudChat: Bool {
+    isCloudTargetForSignIn && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
+      && (confirmedGoogleSignIn == cloudKeyScope || cloudKeyState != .automatic)
+  }
+
+  private var cloudBillingNote: WorkCloudChatBillingNote? {
+    guard isCloudTargetForSignIn, sessionMode == .chat, selectedPreset == nil,
+          ["claude", "codex", "antigravity"].contains(provider) else { return nil }
+    let google = provider == "antigravity"
+    let usingKey = cloudCredentialId == "default"
+      || (selectedLaunchAccountId == nil && cloudKeyState == .automatic && !googleSignInForCloudChat)
+    guard usingKey || (google && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
+    return WorkCloudChatBillingNote(
+      provider: provider,
+      keyPicked: usingKey,
+      onUseKey: useCloudKeyOnce,
+      onUsePlan: {
+        confirmedCloudKey = nil
+        if google { confirmedGoogleSignIn = cloudKeyScope }
+        else { sessionMode = .cli }
+      }
+    )
   }
 
   private var offloadTargets: [WorkOffloadTarget] {
@@ -1512,14 +1550,20 @@ struct WorkNewChatScreen: View {
             .padding(.horizontal, 26)
             .transition(.opacity)
           }
-          if cloudCodexSignInFailed {
-            WorkCloudCodexKeyRetryView {
+          if let issue = cloudRoute.issue {
+            WorkCloudKeyIssue(
+              message: issue, onSwitchModel: { modelPickerPresented = true },
+              onSwitchToCli: provider == "claude" || provider == "codex" ? { sessionMode = .cli } : nil
+            ) {
               cloudLaunches.signInsMayHaveChanged()
               Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
             }
             .padding(.horizontal, 22)
-          } else if cloudClaude {
+          } else if cloudCliBlocked {
             cloudClaudeControls
+          } else if let billingNote = cloudBillingNote {
+            billingNote
+              .padding(.horizontal, 22)
           }
           composerBar
         }
@@ -1626,8 +1670,17 @@ struct WorkNewChatScreen: View {
     }
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { await applyFreeDefaultIfNeeded() }
-    .onChange(of: cloudCliProvider, initial: true) { _, required in
-      if required != nil { sessionMode = .cli }
+    .onChange(of: cloudKeyScope) { _, _ in
+      confirmedCloudKey = nil
+      confirmedGoogleSignIn = nil
+    }
+    .onChange(of: selectedLaunchAccountId) { _, account in
+      if account != nil { confirmedCloudKey = nil }
+    }
+    .task(id: cloudKeyScope) {
+      if isCloudTargetForSignIn, ["claude", "codex", "antigravity"].contains(provider) {
+        await cloudLaunches.loadCatalogIfNeeded(using: syncService)
+      }
     }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
@@ -3389,8 +3442,8 @@ struct WorkNewChatScreen: View {
       preset: selectedPreset,
       busy: isSending,
       // Send stays off while ADE Cloud can't take this start (the web's rule).
-      cloudClaudePaused: cloudClaude && sessionMode != .cli,
-      canStart: (!cloudClaude || sessionMode == .cli) && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
+      cloudClaudePaused: cloudCliBlocked,
+      canStart: !cloudCliBlocked && !isSending && !shellLaunchBusy && startPlaceIsReady && (isAutoCreateLane || !selectedLaneId.isEmpty) && !modelId.isEmpty && cloudPick.sendRefusal == nil,
       attachmentsAvailable: attachmentsAvailable,
       canUploadAttachments: canUploadAttachments,
       runtimeMode: $runtimeMode,
@@ -3428,6 +3481,8 @@ struct WorkNewChatScreen: View {
     Task {
       guard let submission = pendingSubmission.submission(id) else { return }
       if await submit(submission) {
+        confirmedCloudKey = nil
+        confirmedGoogleSignIn = nil
         pendingSubmission.accept(id)
       } else {
         pendingSubmission.fail(id, message: errorMessage)
@@ -3661,7 +3716,7 @@ private struct WorkNewChatComposerBar: View {
       sendEnabled: canSend && !busy,
       sending: busy,
       disabledSendAccessibilityLabel: cloudClaudePaused
-        ? "\(provider == "codex" ? "Codex" : "Claude") can only run as CLI on \(Brand.cloudName). Switch to CLI or pick another model to use Chat."
+        ? "Choose a sign-in or model for this Cloud chat before sending."
         : "Enter a message to send",
       cloudSuggestions: cloudSuggestions,
       dictationTargetId: dictationTargetId,

@@ -276,6 +276,19 @@ describe("kept lane restore", () => {
     expect([computerDeleted(), keptOnServer()]).toEqual([true, false]);
   });
 
+  it("leaves the sleeping computer intact when a chat cannot use its saved route here", async () => {
+    const { store, project, steps, computerDeleted, keptOnServer } = setup({ asleep: { saved: true } });
+    const target = { ...project, preflightChat: async () => { throw new Error("This key is unavailable"); } };
+    await expect(store.start(target, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/key is unavailable/);
+    expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
+  });
+
+  it("refuses to move an asleep computer whose lane has a chat on another computer of the person's, and deletes nothing", async () => {
+    const { steps, store, project, computerDeleted, keptOnServer } = setup({ asleep: { saved: true }, alsoOnAnotherMachine: true });
+    await expect(store.start(project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/on another computer of yours now/);
+    expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
+  });
+
   it.each<[string, Asleep, string[]]>([
     ["the server refuses the delete: computer_awake", { saved: true, refuse: "computer_awake" }, [`release ${kept.formerInstanceId} only if saved`]],
     ["the server refuses the delete: backup_not_current", { saved: true, refuse: "backup_not_current" }, [`release ${kept.formerInstanceId} only if saved`]],

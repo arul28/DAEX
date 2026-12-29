@@ -256,7 +256,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   const ctoIdentityRef = useRef(ctoIdentity);
   ctoIdentityRef.current = ctoIdentity;
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsSection, setSettingsSection] = useState<string>("look");
+  const [settingsSection, setSettingsSection] = useState<string>("general");
   const [switchingModel, setSwitchingModel] = useState(false);
   /** A model was just picked from the welcome: hold it while the avatar wakes. */
   const [welcomeWaking, setWelcomeWaking] = useState(false);
@@ -985,7 +985,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       : null,
     onClick: openHomeChooser,
   }), [ctoHome.home?.isThisMachine, ctoHome.status, homeCrossMachine, homeLabel, openHomeChooser, otherMachineCount]);
-  const openSettings = useCallback((section: CtoSettingsSection = "look") => {
+  const openSettings = useCallback((section: CtoSettingsSection = "general") => {
     setSettingsSection(section);
     setSettingsOpen(true);
   }, []);
@@ -1030,7 +1030,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       onTabChange={setPanelTab}
       onOpenSettings={(section) => {
         setPanelOpen(false);
-        openSettings(section ?? "look");
+        openSettings(section ?? "general");
       }}
       onClose={() => setPanelOpen(false)}
       sheet
@@ -1241,7 +1241,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           }}
           onOpenSettings={() => {
             if (settingsOpen) setSettingsOpen(false);
-            else openSettings("look");
+            else openSettings("general");
           }}
         >
           <StartModeSwitch

@@ -1,4 +1,4 @@
-import { providerKeyEligible, providerKeyErrorName, providerKeyMetadataKey, readProviderKeySettings } from "../../../shared/types/apiCredentials";
+import { legacyCloudCodexKeyHash } from "../adeCloud/cloudSignInBoot";
 /**
  * Apply (P5): bring the files and env keys here in line with what the
  * account picked for ADE Cloud. The capture pass runs first in the same
@@ -341,31 +341,11 @@ export function createApplyPass(s: SyncShared) {
     });
   }
 
-  /** One ADE Cloud key: the one API key store first, then the older `cloud-key-<id>` item (`readCloudKeyToken`). */
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
-    // An explicit native scope supersedes legacy Cloud mirrors, including
-    // when the user has removed Cloud from the scope.
-    const own = id === "codex" ? "openai" : id === "antigravity" ? "antigravity-gemini" : null;
-    if (own) {
-      const rows = vault.list(ACCOUNT_SCOPE_ALL);
-      const row = rows.find(item => item.kind === "provider_api_key" && item.key === own && !item.deleted);
-      if (row?.withheld || (row?.where && !whereAllowsMachine(row.where, null, true))) return null;
-      const dedicated = rows.find(item => item.kind === "provider_api_key" && item.key === own + "#ade-cloud" && !item.deleted);
-      if (dedicated?.withheld || (dedicated?.where && !whereAllowsMachine(dedicated.where, null, true))) return null;
-      const selected = dedicated ?? row;
-      const metadata = (name: string) => rows.find(item => item.kind === "integration" && item.key === providerKeyMetadataKey(name) && !item.deleted);
-      const meta = dedicated ? metadata(dedicated.key) ?? (!row ? metadata(own) : undefined) : metadata(own);
-      if (meta?.withheld) return null;
-      try {
-        const settings = readProviderKeySettings(meta ? vault.get(ACCOUNT_SCOPE_ALL, "integration", meta.key) : null, selected, meta);
-        if (!providerKeyEligible(settings)) return null;
-      } catch (error) {
-        deps.logger.warn("provider_login.key_settings_unreadable", { reason: "invalid_metadata", name: providerKeyErrorName(error) });
-        return null;
-      }
-      // Never fall through to another key after checking this one's metadata.
-      if (selected) return vault.get(ACCOUNT_SCOPE_ALL, "provider_api_key", selected.key);
-    }
+    // A native key belongs to one chosen chat. Never install it in a shared
+    // login file or process environment, even if new chats default to it.
+    // Reconciliation below retires only unchanged copies from older versions.
+    if (id === "codex" || id === "antigravity" || id === "claude") return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -768,13 +748,14 @@ export function createApplyPass(s: SyncShared) {
     // The boot's env and the old Codex key file are a cloud computer's only.
     const takeover = policy.savedKeysAndEnv && !envTaken;
     if (takeover) {
-      envTaken = takeCloudSignInEnv(env);
+      envTaken = takeCloudSignInEnv(env, state);
       deps.logger.info("provider_login.env_taken", { names: Object.keys(envTaken) });
     }
     if (policy.savedKeysAndEnv && !state.applied.codex && !state.env.OPENAI_API_KEY) {
       // The Codex file the old cloud boot wrote from the computer's instance env: managed from now on.
       const bootKey = envTaken?.OPENAI_API_KEY;
-      const adopted = bootKey ? adoptOldCodexKeyFile(bootKey, ctx, now()) : null;
+      const legacyHash = bootKey ? shortHash(bootKey) : legacyCloudCodexKeyHash(env);
+      const adopted = legacyHash ? adoptOldCodexKeyFile(legacyHash, ctx, now()) : null;
       if (adopted) {
         state.applied.codex = adopted;
         deps.logger.info("provider_login.adopted", { provider: "codex", source: "old_cloud_boot" });

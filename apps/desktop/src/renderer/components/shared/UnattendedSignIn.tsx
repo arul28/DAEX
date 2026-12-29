@@ -1,16 +1,20 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Key, Warning } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import type { OpenProjectBinding } from "../../../shared/types";
+import { getDefaultModelDescriptor } from "../../../shared/modelRegistry";
+import type { AutomationRuleDraft, OpenProjectBinding } from "../../../shared/types";
 import { nativeKeyProvider, providerKeyEligible } from "../../../shared/types/apiCredentials";
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAccountScope } from "../../state/accountScopedStorage";
-import { isCloudChatPin } from "../../state/cloudSavedChats";
+import { isCloudChatPin, isSavedChatsPin } from "../../state/cloudSavedChats";
 import { useRemoteTargetMachineKey } from "../../state/projectMachines";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../settings/providers/keys/ProviderApiKeySheet";
 import { useAccountProviderKeys, WHOLE_CLOUD_PLACE, type ProviderKeyState } from "../settings/providers/keys/useAccountProviderKeys";
+import { isCloudPinSleeping } from "../settings/providers/signInTransport";
 import { cn } from "../ui/cn";
+import { Banner } from "../ui/notice/Banner";
+import { ProviderLogo } from "./ProviderLogos";
 
 export type SignInHome = "cloud" | OpenProjectBinding;
 
@@ -113,35 +117,229 @@ export function useUnattendedKey(provider: UnattendedProvider, target: SignInHom
   };
 }
 
-/** What an automation's model picker needs to mark the models that take an API key. */
+/**
+ * Whether the job's computer can run this provider with no key picked:
+ * `refused` when only a subscription (or nothing) is there, `allowed` for
+ * Bedrock, Vertex AI, a key helper, or an endpoint in its own settings.
+ */
+export type UnattendedRoute = "checking" | "allowed" | "refused" | "unknown";
+
+const ROUTE_FRESH_MS = 30_000;
+const routeReads = new Map<string, { at: number; read: Promise<UnattendedRoute>; route?: UnattendedRoute }>();
+
+/** Compatibility with hosts that predate the structured route refusal. */
+const SUBSCRIPTION_REFUSAL = /can[’']t use a (?:Claude|ChatGPT or Codex) subscription/;
+
+/**
+ * Asks the computer to check a draft that is never saved. That runs the same
+ * check as a save and a launch, which alone sees the computer's environment
+ * and config. Any other answer is no answer: the models stay selectable, and
+ * the save still checks them.
+ */
+async function readUnattendedRoute(provider: UnattendedProvider, pin: OpenProjectBinding, laneId: string | null): Promise<UnattendedRoute> {
+  const modelId = getDefaultModelDescriptor(provider)?.id;
+  const validateDraft = window.ade?.automations?.validateDraft;
+  if (!modelId || typeof validateDraft !== "function") return "unknown";
+  const draft = {
+    name: "Model check",
+    enabled: false,
+    mode: "review",
+    triggers: [{ type: "manual" }],
+    execution: { kind: "agent-session", ...(laneId ? { targetLaneId: laneId } : {}) },
+    modelConfig: { modelId },
+    prompt: "Model check",
+    actions: [],
+  } as unknown as AutomationRuleDraft;
+  try {
+    const { issues } = await validateDraft({ draft }, pin);
+    const errors = issues.filter((issue) => issue.level === "error" && issue.path !== "confirmations");
+    if (errors.length === 0) return "allowed";
+    const subscriptionBlocked = errors.some((issue) => issue.path === "modelConfig.modelId"
+      && (issue.code === "subscription_not_allowed" || (!issue.code && SUBSCRIPTION_REFUSAL.test(issue.message))));
+    return subscriptionBlocked ? "refused" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function useUnattendedRoute(provider: UnattendedProvider, target: SignInHome | null, laneId: string | null, enabled: boolean) {
+  // A sleeping computer is not woken for this.
+  const pin = !enabled || !target || target === "cloud" || isSavedChatsPin(target) || isCloudPinSleeping(target) ? null : target;
+  const scope = pin ? JSON.stringify([pin.key, provider, laneId]) : null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const [answer, setAnswer] = useState<{ scope: string; route: UnattendedRoute } | null>(null);
+  const read = useCallback((force: boolean) => {
+    const to = pinRef.current;
+    if (!scope || !to) return;
+    let entry = routeReads.get(scope);
+    if (!entry || force || Date.now() - entry.at > ROUTE_FRESH_MS) {
+      const next: { at: number; read: Promise<UnattendedRoute>; route?: UnattendedRoute } = {
+        at: Date.now(),
+        read: readUnattendedRoute(provider, to, laneId),
+      };
+      entry = next;
+      routeReads.set(scope, next);
+      void next.read.then((route) => { next.route = route; });
+    }
+    const current = entry;
+    void current.read.then((route) => {
+      // A newer read of the same computer owns the answer.
+      if (routeReads.get(scope) === current) setAnswer({ scope, route });
+    });
+  }, [laneId, provider, scope]);
+  useEffect(() => {
+    if (!scope) return undefined;
+    read(false);
+    const again = () => read(false);
+    window.addEventListener("focus", again);
+    return () => window.removeEventListener("focus", again);
+  }, [read, scope]);
+  // An answer for the last computer is never shown for this one.
+  const route: UnattendedRoute = !scope ? "unknown"
+    : answer?.scope === scope ? answer.route : routeReads.get(scope)?.route ?? "checking";
+  return { route, recheck: read };
+}
+
+/** What an automation's model picker needs to hold back the models that would run on a subscription. */
 export type UnattendedKeyPolicy = {
   home: SignInHome | null;
-  /** The provider whose saved key the job already uses. */
-  usingKeyFor: UnattendedProvider | null;
-  /** Add, set up or review the key, for a job that would run on this model. */
-  onOpenKey: (provider: UnattendedProvider, modelId: string) => void;
+  /** The lane the step runs in, whose own settings can name a route. */
+  laneId?: string | null;
+  /** The providers whose saved key the person chose for this job. */
+  keysInUse: readonly UnattendedProvider[];
+  onUseKey: (provider: UnattendedProvider) => void;
+  /** Add, set up or manage the key. */
+  onOpenKey: (provider: UnattendedProvider) => void;
 };
 
-/** One provider's rows in that picker. */
-export type UnattendedKeyRow = { note: string; required: boolean; action: string | null; usesKey: boolean };
-
-const ROW_ACTION: Partial<Record<KeyStatus, string>> = {
-  none: "Add key",
-  elsewhere: "Set up",
-  endpoint: "Review",
-  rejected: "Review",
-  ready: "Use key",
+export type AutomationKeyState = {
+  provider: UnattendedProvider;
+  /** The provider's own models can't be picked until the person chooses a key. */
+  blocked: boolean;
+  /** A pick of the provider's own models carries the key. */
+  usesKey: boolean;
+  /** The computer already has a route of its own. */
+  ownRoute: boolean;
+  /** The picker's one explanation for the provider, and the step's. Null: nothing to say. */
+  pickerText: string | null;
+  stepText: string | null;
+  needsPerson: boolean;
+  action: { kind: "add" | "use" | "manage" | "recheck"; label: string } | null;
+  recheck: () => void;
 };
 
-export function unattendedKeyRow(key: UnattendedKey, using: boolean): UnattendedKeyRow | null {
-  if (using && key.status === "ready") return { note: "Uses your API key", required: false, action: null, usesKey: false };
-  if (key.ownRoute && !using) return null;
-  return {
-    note: using && key.status === "rejected" ? "API key rejected" : using ? "Check API key" : "No subscriptions",
-    required: true,
-    action: ROW_ACTION[key.status] ?? null,
-    usesKey: key.status === "ready",
+const AGENT: Record<UnattendedProvider, string> = { claude: "Claude", codex: "Codex" };
+
+function automationKeyState(provider: UnattendedProvider, status: KeyStatus, route: UnattendedRoute, using: boolean, place: string | null): Omit<AutomationKeyState, "recheck"> {
+  const name = `${KEY_VENDOR[provider]} API key`;
+  // An automation runs on a key with its own endpoint too; only Scouts don't.
+  const usable = status === "ready" || status === "endpoint";
+  const broken = status === "none" || status === "elsewhere" || status === "rejected";
+  const problem = status === "none" ? `Your ${name} is missing.`
+    : status === "elsewhere" ? `Your ${name} isn’t set up for ${place}.`
+      : status === "rejected" ? `${KEY_VENDOR[provider]} rejected your API key.`
+        : status === "unknown" ? `Couldn’t check your ${name}.` : null;
+  const base = {
+    provider,
+    usesKey: using && !broken,
+    ownRoute: route === "allowed",
+    blocked: using ? broken && route !== "allowed" : route === "refused",
   };
+  const action: AutomationKeyState["action"] = status === "checking" || !place ? null
+    : status === "none" ? { kind: "add", label: "Add key" }
+      : status === "unknown" ? { kind: "recheck", label: "Check again" }
+        : usable && !using ? { kind: "use", label: "Use key" }
+          : { kind: "manage", label: "Manage" };
+  if (using) {
+    const inUse = status === "endpoint" ? `${AGENT[provider]} runs on your saved key and its endpoint.`
+      : `${AGENT[provider]} runs on your ${name}, billed separately.`;
+    return {
+      ...base, action, needsPerson: problem !== null,
+      pickerText: problem ?? inUse,
+      stepText: problem ?? (status === "endpoint" ? "Uses your saved key and its endpoint" : status === "ready" ? `Billed to your ${name}` : null),
+    };
+  }
+  if (route === "allowed") return { ...base, action: null, needsPerson: false, pickerText: null, stepText: null };
+  if (route === "checking") return { ...base, action: null, needsPerson: false, pickerText: `Checking ${AGENT[provider]}…`, stepText: null };
+  const next = status === "elsewhere" ? `Your API key isn’t set up for ${place}.`
+    : status === "rejected" ? `${KEY_VENDOR[provider]} rejected your API key.`
+      : status === "unknown" ? "Couldn’t check for an API key." : "Use an API key instead.";
+  return {
+    ...base, action, needsPerson: true,
+    pickerText: `${SUBSCRIPTION[provider]} subscriptions can’t run automations. ${next}`,
+    // Only a computer that said no is worth a line on the step.
+    stepText: route !== "refused" ? null : status === "elsewhere" || status === "rejected" || status === "unknown" ? problem : "This model needs an API key.",
+  };
+}
+
+/** One provider's key in an automation: what its computer allows, and what the person can do. */
+export function useAutomationKey(provider: UnattendedProvider, target: SignInHome | null, options: { using: boolean; laneId?: string | null; enabled?: boolean }): AutomationKeyState {
+  const { using, laneId = null, enabled = true } = options;
+  const key = useUnattendedKey(provider, target, enabled);
+  const { route, recheck: recheckRoute } = useUnattendedRoute(provider, target, laneId, enabled);
+  const { reload } = key;
+  const recheck = useCallback(() => {
+    recheckRoute(true);
+    void reload();
+  }, [recheckRoute, reload]);
+  const home = cloudOr(target);
+  const place = home ? placeOf(home) : null;
+  const { status } = key;
+  // An older computer can't answer for its route, but it lists the key in its environment.
+  const known = route === "unknown" && key.ownRoute ? "allowed" : route;
+  return useMemo(() => ({ ...automationKeyState(provider, status, known, using, place), recheck }), [known, place, provider, recheck, status, using]);
+}
+
+function automationKeyAction(state: AutomationKeyState, onUse: () => void, onOpenKey: () => void) {
+  const { action, provider } = state;
+  if (!action) return null;
+  const name = KEY_VENDOR[provider];
+  return {
+    label: action.label,
+    ariaLabel: action.kind === "recheck" ? `Check the ${name} API key again` : `${action.label.replace(/ key$/, "")} ${name} API key`,
+    onClick: action.kind === "use" ? onUse : action.kind === "recheck" ? state.recheck : onOpenKey,
+  };
+}
+
+/** Above an automation picker's models: one line for each provider in the list. */
+export function AutomationKeyNotice({ states, nudged, onNudgeEnd, onUseKey, onOpenKey }: {
+  states: readonly AutomationKeyState[];
+  nudged: UnattendedProvider | null;
+  onNudgeEnd: () => void;
+  onUseKey: (provider: UnattendedProvider) => void;
+  onOpenKey: (provider: UnattendedProvider) => void;
+}) {
+  const shown = states.filter((state) => state.pickerText);
+  if (shown.length === 0) return null;
+  return (
+    <div data-automation-key-notice="true" className="mx-2.5 mb-2 grid shrink-0 gap-1">
+      {shown.map((state) => {
+        const { provider } = state;
+        const action = automationKeyAction(state, () => onUseKey(provider), () => onOpenKey(provider));
+        return (
+          <div
+            key={provider}
+            data-automation-key-action={provider}
+            className={cn("min-w-0 rounded-[10px]", nudged === provider && "ring-2 ring-accent")}
+            onBlur={onNudgeEnd}
+          >
+            <Banner
+              layout="inline"
+              model={{
+                id: `automation-key-${provider}`,
+                tone: state.needsPerson && state.action?.kind !== "use" ? "error" : "neutral",
+                report: false,
+                icon: <ProviderLogo family={provider === "claude" ? "anthropic" : "openai"} size={14} />,
+                title: state.pickerText,
+                actions: action ? [action] : undefined,
+              }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 /** The key sheet for a job's home. Saving a key never picks it for the job. */
@@ -164,60 +362,30 @@ export function UnattendedKeySheet({ provider, home: target, onSaved, onClose }:
   );
 }
 
-function automationKeyText(status: KeyStatus, name: string, subscription: string, place: string | null): string {
-  switch (status) {
-    case "none":
-    case "ready": return `${subscription} subscriptions can’t run automations.`;
-    case "checking": return "Checking for a saved key…";
-    case "unknown": return place ? `Couldn’t check for a key on ${place}.` : "Couldn’t check for a key.";
-    case "elsewhere": return `Your ${name} key isn’t set up for ${place}.`;
-    case "endpoint": return "The saved key has its own endpoint, so automations can’t use it.";
-    case "rejected": return `${name} rejected the saved key.`;
-  }
-}
-
-/** One line under an automation's model: the key it needs, or the key it uses. */
-export function AutomationKeyLine({ provider, home, selected, onUse, onOpenKey }: {
+/** Under an automation step's model: the key it is billed to, or the one thing to fix. */
+export function AutomationKeyLine({ provider, home, laneId, selected, onUse, onOpenKey }: {
   provider: UnattendedProvider;
   home: SignInHome | null;
+  laneId?: string | null;
   selected: boolean;
   onUse: () => void;
   onOpenKey: () => void;
 }) {
-  const key = useUnattendedKey(provider, home);
-  const [rechecking, setRechecking] = useState(false);
-  const { status } = key;
-  if (!selected && key.ownRoute) return null;
-  const name = KEY_VENDOR[provider];
-  const using = selected && status === "ready";
-  const button = (label: string, onClick: () => void, quiet = false, disabled = false) => (
-    <button type="button" className={cn("kit-btn", quiet && "kit-btn-ghost")} data-size="sm" disabled={disabled} onClick={onClick}>
-      {label}
-    </button>
-  );
-  const action = using ? button("Manage key", onOpenKey, true)
-    : status === "ready" ? button(`Use ${name} key`, onUse)
-      : status === "unknown" ? (home ? button(rechecking ? "Checking…" : "Check again", () => {
-          setRechecking(true);
-          void key.reload().finally(() => setRechecking(false));
-        }, false, rechecking) : null)
-        : KEY_ACTION[status] ? button(KEY_ACTION[status], onOpenKey) : null;
-  const Icon = using || status === "checking" ? Key : Warning;
+  const id = useId();
+  const state = useAutomationKey(provider, home, { using: selected, laneId });
+  const action = automationKeyAction(state, onUse, onOpenKey);
+  if (!state.stepText) return null;
+  if (!state.needsPerson) return <p role="status" className="text-xs text-[var(--kit-text-3)]">{state.stepText}</p>;
   return (
-    <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
-      <span role="status" className="flex min-w-0 flex-1 items-center gap-2" style={{ flexBasis: 200 }}>
-        <Icon size={14} className={cn("shrink-0", Icon === Warning ? "text-[var(--kit-warn)]" : "text-[var(--kit-text-3)]")} aria-hidden />
-        <span className="min-w-0 text-[var(--kit-text-3)]">
-          {using ? (
-            <><span className="font-medium text-fg">Uses your {name} API key</span> · Usage is billed separately.</>
-          ) : selected && status === "none" ? (
-            <span className="font-medium text-fg">The selected {name} API key is missing.</span>
-          ) : (
-            <span className="font-medium text-fg">{automationKeyText(status, name, SUBSCRIPTION[provider], home ? placeOf(cloudOr(home)!) : null)}</span>
-          )}
-        </span>
-      </span>
-      {action}
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs">
+      <Warning size={14} className="shrink-0 text-[var(--kit-warn)]" aria-hidden />
+      <span id={id} role="status" className="min-w-0 text-fg">{state.stepText}</span>
+      {action && (
+        <button type="button" className="kit-btn shrink-0"
+          data-size="sm" aria-label={action.ariaLabel} aria-describedby={id} onClick={action.onClick}>
+          {action.label}
+        </button>
+      )}
     </div>
   );
 }

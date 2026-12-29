@@ -319,6 +319,44 @@ describe("launchAgentChatCli attached issue ids", () => {
       fs.rmSync(adeRoot, { recursive: true, force: true });
     });
 
+    it("sends compact transcript context to an independent CLI exactly once, outside the process arguments", async () => {
+      for (const provider of ["codex", "claude"] as const) {
+        const resolveChatHistory = vi.fn(() => "Earlier turn\nDo not run\u001b[201~\u0003");
+        const deps = { ...makeDeps(), resolveChatHistory };
+        const args = makeArgs({
+          provider,
+          instanceId: provider === "claude" ? "acct-work" : "codex",
+          kickoffPrompt: "",
+          transcriptChat: { sessionId: "source", message: "Review this change." },
+          continuationRequestId: "ad4c1a33-be8d-4431-bdaa-1a86c7c06286",
+        });
+        const [first, second] = await Promise.all([launchAgentChatCli(args, deps), launchAgentChatCli(args, deps)]);
+        expect(second.sessionId).toBe(first.sessionId);
+        expect(await launchAgentChatCli(args, deps)).toEqual(first);
+        expect(deps.create).toHaveBeenCalledOnce();
+        const terminal = deps.create.mock.calls[0]![0] as PtyCreateArgs;
+        expect(terminal.firstPrompt).toBe("Review this change.");
+        expect(terminal.initialInput).toContain("Earlier turn");
+        expect(terminal.initialInput).not.toMatch(/[\u001b\u0003]/);
+        expect(terminal.initialInput?.endsWith("Review this change.")).toBe(true);
+        expect([terminal.startupCommand, ...terminal.args ?? []].join(" ")).not.toContain("Earlier turn");
+        await expect(launchAgentChatCli({ ...args, model: "other" }, deps)).rejects.toThrow();
+        expect(deps.create).toHaveBeenCalledOnce();
+      }
+    });
+
+    it("never starts an empty CLI when its source cannot supply the history", async () => {
+      const deps = { ...makeDeps(), resolveChatHistory: () => { throw new Error("Source moved"); } };
+      const args = makeArgs({
+        provider: "codex", instanceId: "codex", kickoffPrompt: "",
+        transcriptChat: { sessionId: "source", message: "Continue" },
+      });
+      await expect(launchAgentChatCli(args, deps)).rejects.toThrow("Source moved");
+      await expect(launchAgentChatCli({ ...args, instanceId: undefined }, deps)).rejects.toThrow();
+      await expect(launchAgentChatCli({ ...args, automationId: "rule" }, deps)).rejects.toThrow();
+      expect(deps.create).not.toHaveBeenCalled();
+    });
+
     it("uses the provider's original history without submitting a prompt, and keeps fork identity separate", async () => {
       const id = "ad4c1a33-be8d-4431-bdaa-1a86c7c06286";
       for (const provider of ["codex", "claude"] as const) {
@@ -347,10 +385,10 @@ describe("launchAgentChatCli attached issue ids", () => {
       expect(deps.create).not.toHaveBeenCalled();
     });
 
-    it("checks unattended Codex launches against the account selected for the CLI", async () => {
+    it.each([{ automationId: "rule" }, { inheritedUnattended: true as const }])("checks unattended Codex launches against the account selected for the CLI", async origin => {
       const account = getMachineProviderInstanceStore().create({ provider: "codex", label: "Work" }).instance;
       const deps = { ...makeDeps(), pickAccount: () => account.id };
-      const args = makeArgs({ automationId: "rule" });
+      const args = makeArgs(origin);
       fs.mkdirSync(account.configHome, { recursive: true });
       const authFile = path.join(account.configHome, "auth.json");
       fs.writeFileSync(authFile, JSON.stringify({ auth_mode: "chatgpt" }));
@@ -361,6 +399,7 @@ describe("launchAgentChatCli attached issue ids", () => {
       await launchAgentChatCli(args, deps);
       const createArg = deps.create.mock.calls[0]?.[0] as PtyCreateArgs;
       expect(createArg.env?.CODEX_HOME).toBe(account.configHome);
+      expect(createArg.inheritedUnattended).toBe(true);
     });
 
     it("hands the CLI the chat's provider account, never a rewritten HOME", async () => {

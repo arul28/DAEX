@@ -422,11 +422,42 @@ describe("Antigravity chats", () => {
     }
   });
 
-  it.each([false, true])("preserves a private Gemini fork and waits for exit before deleting the parent (dedicated Cloud key %s)", async dedicated => {
+  it("never starts an unbound Cloud chat or resume on a legacy machine Gemini key selection", async () => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    teardown.push(() => vi.unstubAllEnvs());
+    const keys = await import("../ai/apiKeyStore");
+    const key = {
+      provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
+      createdAt: "", updatedAt: "", useForCloudChats: false,
+    };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(key);
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("fixture");
+    const dir = path.join(path.dirname(tmpRoot), ".gemini", "antigravity-cli");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    const { service, agent, turn } = open();
+    const args = { laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon" } as const;
+    const session = await service.createSession(args);
+    expect((await turn(session.id, "first")).status).toBe("failed");
+    summary.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
+    await expect(service.resumeSession({ sessionId: session.id })).rejects.toThrow(/Gemini API key/);
+    summary.mockReturnValue({ ...key, useForCloudChats: true });
+    const google = await service.createSession({ ...args, disableAutomaticApiKey: true });
+    expect((await turn(google.id, "on Google")).status).toBe("failed");
+    expect(agent.received).toEqual([]);
+    summary.mockReturnValue({ ...key, keyVersion: "a".repeat(32) });
+    await expect(service.createSession({ ...args, credentialId: "default", cloudKeyVersion: "b".repeat(32) })).rejects.toThrow(/key changed/);
+    const bound = await service.createSession({ ...args, credentialId: "default", cloudKeyVersion: "a".repeat(32) });
+    expect((await turn(bound.id, "explicit key")).status).toBe("completed");
+    // The harness reuses session ids. Finish closing every row before the next fixture.
+    await service.disposeAll();
+  });
+
+  it.each([false, true])("preserves a private Gemini fork and waits for exit before deleting the parent (stale Cloud environment %s)", async dedicated => {
     const keys = await import("../ai/apiKeyStore");
     const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
       provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store", createdAt: "", updatedAt: "",
-      ...(dedicated ? { rejectedAt: "2026-12-01", useWhenSignedOut: false } : {}),
+      ...(dedicated ? { useForCloudChats: false, useWhenSignedOut: false } : {}),
     });
     if (dedicated) {
       vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");

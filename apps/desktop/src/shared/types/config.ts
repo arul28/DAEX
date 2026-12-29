@@ -1426,6 +1426,8 @@ export type AiProviderConnectionSource = {
 };
 
 export type AiProviderConnectionStatus = {
+  /** Observed authentication on this computer, independent of saved account keys. */
+  authMethod?: "subscription" | "api_key" | "custom" | "google" | "unknown";
   provider: "claude" | "codex" | "cursor" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
   authAvailable: boolean;
   runtimeDetected: boolean;

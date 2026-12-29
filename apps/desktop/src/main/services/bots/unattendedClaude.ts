@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { claudeApiKeyHelperConfigured, claudeApiKeyHelperConfiguredSync } from "../ai/claudeApiKeyHelper";
+import { claudeRouteSettings, claudeRouteSettingsSync, customAnthropicEndpoint } from "../ai/claudeApiKeyHelper";
 import { codexConfigUsesCustomProvider, isNonOpenAiEndpointUrl } from "../ai/codexCustomProviderRoute";
 import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import { parseProviderConfigToml } from "../shared/kimiCodeLogin";
@@ -63,27 +63,37 @@ export function hasClaudeOAuthToken(env: NodeJS.ProcessEnv): boolean {
     || env.ANTHROPIC_AUTH_TOKEN?.trim().startsWith("sk-ant-oat"));
 }
 
-/** Check the launch environment on the computer doing the work. A model name
- * alone cannot distinguish Claude Code on a subscription from an API route. */
-function claudeEnvironmentRefusal(env: NodeJS.ProcessEnv): string | null | undefined {
-  const enabled = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
-  if (enabled(env.CLAUDE_CODE_USE_BEDROCK) || enabled(env.CLAUDE_CODE_USE_VERTEX)) return null;
-  const key = env.ANTHROPIC_API_KEY?.trim();
-  const token = env.ANTHROPIC_AUTH_TOKEN?.trim();
-  if (hasClaudeOAuthToken(env)) {
-    return UNATTENDED_CLAUDE_NOTICE;
-  }
-  if (key || token) return null;
-  if (env.ANTHROPIC_BASE_URL?.trim()) {
-    try {
-      const endpoint = new URL(env.ANTHROPIC_BASE_URL);
-      if (["http:", "https:"].includes(endpoint.protocol) && !/(^|\.)anthropic\.com\.?$/i.test(endpoint.hostname)) return null;
-    } catch {
-      // An invalid URL cannot establish that a custom provider will handle the turn.
-    }
-  }
-  // Only an undecided environment can use a helper. It cannot override OAuth.
-  return undefined;
+const claudeEnabledFlag = (value?: string) => /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
+
+/** Claude Code applies a settings file's `env` over the launch environment, so an
+ * explicit empty value there clears an ambient one. */
+function effectiveClaudeEnv(env: NodeJS.ProcessEnv, settingsEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, ...settingsEnv };
+}
+
+/** The route verdict for one effective Claude environment. OAuth in any source
+ * refuses, because it identifies a subscription. Bedrock, Vertex, an API key,
+ * a custom endpoint or an apiKeyHelper bills the API route. */
+function claudeRouteAllowed(env: NodeJS.ProcessEnv, helper: boolean): boolean {
+  if (claudeEnabledFlag(env.CLAUDE_CODE_USE_BEDROCK) || claudeEnabledFlag(env.CLAUDE_CODE_USE_VERTEX)) return true;
+  if (hasClaudeOAuthToken(env)) return false;
+  if (env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()) return true;
+  return customAnthropicEndpoint(env.ANTHROPIC_BASE_URL) || helper;
+}
+
+/** Sync route predicate for a Claude launch on this computer. True only when the
+ * launch environment and the Claude settings files (managed, project, user) establish
+ * a non-subscription route. An unreadable or invalid settings file supplies no route,
+ * matching Claude Code, which does not apply it. Use this in the native Cloud gate. */
+export function claudeUnattendedRouteAllowedSync(env: NodeJS.ProcessEnv, projectRoot?: string | null): boolean {
+  const settings = claudeRouteSettingsSync(env, projectRoot);
+  return claudeRouteAllowed(effectiveClaudeEnv(env, settings.env), settings.helper === true);
+}
+
+/** Async form of claudeUnattendedRouteAllowedSync, for turn start without blocking on disk. */
+export async function claudeUnattendedRouteAllowed(env: NodeJS.ProcessEnv, projectRoot?: string | null): Promise<boolean> {
+  const settings = await claudeRouteSettings(env, projectRoot);
+  return claudeRouteAllowed(effectiveClaudeEnv(env, settings.env), settings.helper === true);
 }
 
 export type UnattendedSubscriptionCheckOptions = {
@@ -99,9 +109,7 @@ export function unattendedSubscriptionRefusal(
   options?: UnattendedSubscriptionCheckOptions,
 ): string | null {
   if (provider === "claude") {
-    const refusal = claudeEnvironmentRefusal(env);
-    if (refusal !== undefined) return refusal;
-    return claudeApiKeyHelperConfiguredSync(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
+    return claudeUnattendedRouteAllowedSync(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
   }
   if (provider === "codex") {
     const home = codexConfigHome({ env });
@@ -122,9 +130,7 @@ export async function unattendedSubscriptionTurnRefusal(
   options?: UnattendedSubscriptionCheckOptions,
 ): Promise<string | null> {
   if (provider === "claude") {
-    const refusal = claudeEnvironmentRefusal(env);
-    if (refusal !== undefined) return refusal;
-    return await claudeApiKeyHelperConfigured(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
+    return await claudeUnattendedRouteAllowed(env, projectRoot) ? null : UNATTENDED_CLAUDE_NOTICE;
   }
   if (provider === "codex") {
     const home = codexConfigHome({ env });

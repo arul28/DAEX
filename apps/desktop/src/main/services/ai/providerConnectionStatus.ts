@@ -12,6 +12,8 @@ import {
 } from "./providerCredentialSources";
 import { codexCredentialsStore, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
 import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
 import {
   resolveProviderAccounts,
   type ProviderAccountIdentity,
@@ -37,7 +39,7 @@ import {
   type AcpProviderId,
 } from "../../../shared/acpProviderMetadata";
 import { codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
-import { claudeApiKeyHelperConfigured, claudeRouteSettings, claudeRouteSettingsSync } from "./claudeApiKeyHelper";
+import { claudeApiKeyHelperConfigured, claudeRouteSettings, claudeRouteSettingsSync, customAnthropicEndpoint } from "./claudeApiKeyHelper";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isLiveLockTimeout, pinnedToolForProvider, pinnedToolState } from "./pinnedProviderTools";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
@@ -196,6 +198,42 @@ export function claudeAuthEnvPresent(env: NodeJS.ProcessEnv): boolean {
     : Boolean(env[key]?.trim()));
 }
 
+/** An auth file can be an API key or an unusable remnant. Never label mere
+ * file presence as proof of a ChatGPT login. Do not log the file or its values. */
+async function codexFileMethod(home: string): Promise<"subscription" | "api_key" | "unknown"> {
+  try {
+    const file = path.join(home, "auth.json");
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile() || stat.size > 1_048_576) return "unknown";
+    const data = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    if (data?.auth_mode === "apikey" || (data?.auth_mode == null && data?.OPENAI_API_KEY?.trim())) {
+      return data?.OPENAI_API_KEY?.trim() ? "api_key" : "unknown";
+    }
+    const tokens = data?.tokens ?? data;
+    if (tokens?.access_token?.trim() || tokens?.accessToken?.trim() || tokens?.refresh_token?.trim()) return "subscription";
+  } catch { /* A changing or inaccessible file cannot identify the route. */ }
+  return "unknown";
+}
+
+/**
+ * Old Cloud images could install a key in Codex's login file before the
+ * account sync recorded ownership. A restarted host cannot prove the file
+ * belongs to DAEX. Leave it intact and never spend it as a subscription.
+ * Call only for an unbound native launch, outside a key or preset home.
+ */
+export async function cloudCodexKeyFileRefusal(env: NodeJS.ProcessEnv): Promise<string | null> {
+  const home = codexConfigHome({ env });
+  const store = codexCredentialsStore(home);
+  if (store === "keyring" || await codexFileMethod(home) !== "api_key") return null;
+  if (store === "auto" && await probeCodexKeyringLoginStatus(home) === "present") return null;
+  // Only a route that works with the actual launch environment can
+  // supersede a stale login file. An endpoint alone cannot prove this.
+  const launchEnv = { ...env };
+  stripUnboundCloudKeys("codex", launchEnv);
+  if (await codexCustomProviderRouteConfigured(launchEnv)) return null;
+  return "Codex on this Cloud computer has an API key in its login file. Choose an API key for Chat in Providers or sign in with ChatGPT for a CLI session.";
+}
+
 /**
  * File presence is only a hint. The native CLI verifies keyring and file logins.
  */
@@ -211,7 +249,7 @@ async function codexAuthFilePresent(env: NodeJS.ProcessEnv): Promise<boolean> {
 /** A configured keyring can be empty or locked. Keep those outcomes distinct for terminal launches. */
 export async function probeSavedCodexLogin(
   env: NodeJS.ProcessEnv,
-  options: { fresh?: boolean; treatUnavailableAsAbsent?: boolean } = {},
+  options: { fresh?: boolean; treatUnavailableAsAbsent?: boolean; requireSubscriptionFile?: boolean } = {},
 ): Promise<"present" | "absent" | "unreadable"> {
   const home = codexConfigHome({ env });
   const store = codexCredentialsStore(home);
@@ -220,10 +258,15 @@ export async function probeSavedCodexLogin(
     const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
     return keyring === "unavailable" ? "unreadable" : keyring;
   }
+  // Only unbound Cloud launches need positive subscription evidence. Keep
+  // account management conservative about overwriting an unfamiliar file.
+  const filePresent = async () => options.requireSubscriptionFile
+    ? await codexFileMethod(home) === "subscription"
+    : codexAuthFilePresent(env);
   if (store === "auto") {
     const keyring = await probeCodexKeyringLoginStatus(home, { fresh: options.fresh });
     if (keyring === "present") return "present";
-    if (await codexAuthFilePresent(env)) return "present";
+    if (await filePresent()) return "present";
     // Only passive status checks opt in to treating an unavailable keyring
     // tool (e.g. headless Linux without secret-tool) as absent; destructive
     // or verification callers keep `"unreadable"` so they never overwrite or
@@ -232,17 +275,14 @@ export async function probeSavedCodexLogin(
       ? (options.treatUnavailableAsAbsent ? "absent" : "unreadable")
       : keyring;
   }
-  return (await codexAuthFilePresent(env)) ? "present" : "absent";
+  return (await filePresent()) ? "present" : "absent";
 }
 
-function customAnthropicEndpoint(raw: string | undefined): boolean {
-  if (!raw?.trim()) return false;
-  try {
-    const url = new URL(raw.trim());
-    return ["http:", "https:"].includes(url.protocol) && !/(^|\.)anthropic\.com\.?$/i.test(url.hostname);
-  } catch {
-    return false;
-  }
+/** These routes can start Claude Code without a saved login. Only the CLI
+ * may run the helper or decide whether a gateway requires credentials. */
+export async function cloudClaudeCliRouteConfigured(env: NodeJS.ProcessEnv, projectRoot?: string | null): Promise<boolean> {
+  const settings = await claudeRouteSettings(env, projectRoot);
+  return settings.helper === true || customAnthropicEndpoint(settings.env.ANTHROPIC_BASE_URL ?? env.ANTHROPIC_BASE_URL);
 }
 
 /** A configured route must never be replaced by a stored key, even if its login is broken. */
@@ -286,7 +326,7 @@ export async function probeSavedClaudeLogin(env: NodeJS.ProcessEnv = process.env
 
 /** Check local files, OS credential stores and the environment without starting either provider CLI. */
 export async function savedSignInPresent(provider: "claude" | "codex", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  if (provider === "codex") return (await probeSavedCodexLogin(env)) === "present";
+  if (provider === "codex") return (await probeSavedCodexLogin(env, { requireSubscriptionFile: isAdeCloudComputer(env) })) === "present";
   const home = baseClaudeLoginHome(env);
   if (claudeAuthEnvPresent(env) || await readClaudeFileLogin(home)) return true;
   return process.platform === "darwin" && (await probeClaudeKeychainLogin(home)) === "present";
@@ -353,7 +393,8 @@ export async function buildProviderConnections(
     : null;
   // Strict `cli_auth_credentials_store = "keyring"` never falls back to auth.json.
   const codexFileAllowed = !codexStrictKeyring;
-  const codexAuthFileUsable = codexFileAllowed && codexAuthFile;
+  const fileMethod = codexFileAllowed && codexAuthFile ? await codexFileMethod(codexHome) : null;
+  const codexAuthFileUsable = fileMethod === "subscription" || fileMethod === "api_key";
   const codexDefaultCreds = codexAuthFileUsable && !brokenDefaultProviders?.has("codex")
     ? { source: "codex-auth-file" as const }
     : null;
@@ -377,7 +418,7 @@ export async function buildProviderConnections(
   const codexLoginEvidence = ((codexAuthFileUsable || codexKeyring === "present" || !!codexIdentity) && !ignoreBaseLogin("codex"))
     || codexCustomRoute
     || signedInAccounts?.has("codex") === true;
-  const codexKeyringUnknown = codexKeyring === "unreadable"
+  const codexKeyringUnknown = fileMethod === "unknown" || codexKeyring === "unreadable"
     || (codexStrictKeyring && codexKeyring === "unavailable");
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
@@ -553,6 +594,21 @@ export async function buildProviderConnections(
     loginHint: "codex login",
     health: codexRuntimeHealth,
   });
+
+  // A healthy executable and a saved key say nothing about a subscription.
+  // The method is a routing hint for Leads, never evidence of a passed test.
+  if (claude.signInState === "signed-in") {
+    claude.authMethod = claudeApiKeyHelper || customAnthropicEndpoint(process.env.ANTHROPIC_BASE_URL)
+      || /^(1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_USE_BEDROCK?.trim() ?? "")
+      || /^(1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_USE_VERTEX?.trim() ?? "") ? "custom"
+      : process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim() ? "api_key"
+      : claudeLocalSource || claude.accountPlan || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() ? "subscription" : "unknown";
+  }
+  if (codex.signInState === "signed-in") {
+    codex.authMethod = codexCustomRoute ? "custom"
+      : !ignoreBaseLogin("codex") && codexKeyring !== "present" && fileMethod ? fileMethod
+      : codex.accountPlan ? "subscription" : "unknown";
+  }
 
   // Windows on ARM ships no @cursor/sdk runtime, so Cursor is reported as hard
   // unavailable before any key or runtime-health work happens. See
@@ -849,7 +905,10 @@ export async function buildProviderConnections(
         : authAvailable ? "signed-in" : "signed-out",
     };
     if (provider === "antigravity" && authAvailable) {
-      const { accountEmail } = antigravityAccountLabel(true, readAntigravitySettings().method, true);
+      const method = readAntigravitySettings().method;
+      status.authMethod = method === "gemini-api-key" ? "api_key" : method === "agent-platform" ? "custom"
+        : method === "oauth-personal" || method === "oauth-business" ? "google" : "unknown";
+      const { accountEmail } = antigravityAccountLabel(true, method, true);
       if (accountEmail) status.accountEmail = accountEmail;
     }
     applyRuntimeHealth(status, health);

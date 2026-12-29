@@ -2,6 +2,38 @@
 import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
 
+/**
+ * The sentence for a Claude or Codex subscription that Cloud Chat (an SDK
+ * route) cannot run: those run only in a CLI session on Cloud.
+ */
+export function cliOnlySubscriptionSentence(provider: string): string {
+  return provider === "codex"
+    ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
+    : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
+}
+
+/** Carry work restrictions across the Cloud boundary independently of who may approve a computer. */
+export function cloudLaunchIsUnattended(request: {
+  madeBy?: { kind: string; agent?: string };
+  launch?: Record<string, unknown>;
+}): boolean {
+  const { madeBy, launch } = request;
+  if (madeBy?.kind === "automation" || (madeBy?.kind === "agent" && madeBy.agent === "automation")) return true;
+  if ((launch?.createdBy as { kind?: unknown } | undefined)?.kind === "automation") return true;
+  const controls = (launch?.cli ?? (launch?.chat as { create?: unknown } | undefined)?.create) as
+    { inheritedUnattended?: unknown; automationId?: unknown; automationRunId?: unknown; surface?: unknown } | undefined;
+  return controls?.inheritedUnattended === true || controls?.surface === "automation"
+    || Boolean(controls?.automationId || controls?.automationRunId);
+}
+
+/** A new computer cannot use an interactive subscription to run an unattended helper. */
+export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown): string | null {
+  if (provider !== "claude" && provider !== "codex") return null;
+  const route = controls as { presetId?: unknown; credentialId?: unknown } | undefined;
+  if ([route?.presetId, route?.credentialId].some(id => typeof id === "string" && id.trim())) return null;
+  return "Automations can't use a Claude or ChatGPT subscription, even in a CLI session. Choose an API key or another model before starting this worker.";
+}
+
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
   | "claude"
@@ -325,4 +357,15 @@ export type CloudSignInStatus = {
   saved: Array<{ id: CloudSignInId; saved: boolean; savedAt: number | null }>;
   /** The account could not be read, so `saved` is unknown. */
   unknown: boolean;
+};
+
+/** Account server's selected Cloud slot. No credential value or label crosses IPC. */
+export type CloudProviderKeySummary = {
+  id: string;
+  saved: boolean;
+  keyVersion?: string;
+  rejectedAt?: string | null;
+  useForCloudChats?: boolean;
+  eligibleForExplicitUse?: boolean;
+  eligibleForAutomaticUse?: boolean;
 };

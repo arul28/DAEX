@@ -63,13 +63,12 @@ export function isMovedAwayChatError(error: unknown): error is MovedAwayChatErro
 export const CHAT_MOVE_IN_FLIGHT_CODE = "chat_move_in_flight";
 
 /**
- * A delivery DAEX itself makes (a scheduled wake, a watch, a report, another
- * agent's message) refused while the chat's move to another machine is being
+ * A message or scheduled delivery refused while the chat's move is being
  * sent. Written into this copy, it could miss the copy that goes, or make the
  * move read the chat as changed. It is not a moved-away refusal: there is no
  * chat there yet, and the move may still fail. Hold it and try again: once
  * the move lands it gets the moved-away handling, and if it failed it is
- * delivered here. The person's own messages are never refused this way.
+ * delivered here. Before sending begins a person's message cancels the move.
  */
 export class ChatMoveInFlightError extends Error {
   readonly code = CHAT_MOVE_IN_FLIGHT_CODE;

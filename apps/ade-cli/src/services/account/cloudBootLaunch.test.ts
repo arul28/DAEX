@@ -286,7 +286,10 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     expect(started).toHaveLength(1);
     // The word is the pick, except the fallback "default" beside the provider's own fields.
     const word = permissions === "default" && !keepsWord ? {} : { permissionMode: permissions };
-    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create });
+    // A preference edited while this computer was starting cannot opt
+    // the already submitted message into key billing.
+    const billing = ["claude", "codex", "antigravity"].includes(provider) ? { disableAutomaticApiKey: true } : {};
+    expect(started[0]!.chat.create).toEqual({ provider, model: modelId, modelId, ...word, ...create, ...billing });
   });
 
   // The computer can stay the person's own: an agent that starts there works on their plan.
@@ -510,7 +513,10 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toMatchObject(plainLead);
       expect((await runWith({ kind: "person" }, { createdBy: { kind: "automation" } })).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
-      expect((await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create.lead).toBeUndefined();
+      const automated = (await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create;
+      expect(automated.lead).toBeUndefined();
+      expect(automated.inheritedUnattended).toBe(true);
+      expect(automated).toMatchObject({ runtimeActor: { kind: "agent", chatSessionId: null }, noParent: true });
       expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toMatchObject(plainLead);
       const laneOnlyNonPerson = await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" }, { omitRequestChat: true, topLevelLead: true });
@@ -1251,7 +1257,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     let finishSetup!: () => void;
     const setupDone = new Promise<void>((resolve) => { finishSetup = resolve; });
     const routes: unknown[] = [];
-    const createSession = vi.fn(async () => ({}));
+    const createSession = vi.fn(async (_request: unknown) => ({}));
     const sendMessage = vi.fn(async () => { seen.message = settingUp; });
     const createPty = vi.fn(async ({ sessionId }: { sessionId?: string }) => {
       seen.message = settingUp;
@@ -1348,7 +1354,12 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
     expect(sendMessage).toHaveBeenCalledTimes(cli ? 0 : sent);
     expect(createPty).toHaveBeenCalledTimes(cli ? 1 : 0);
-    if (!cli && sent) expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ credentialId: "default" }));
+    if (!cli && sent) {
+      // A sign-in that finishes after the card appeared never switches the
+      // waiting chat to an automatically picked key.
+      expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ provider: "grok" }));
+      expect(createSession.mock.calls[0]?.[0]).not.toHaveProperty("credentialId");
+    }
     if (cli) {
       expect(routes[0]).toMatchObject({ cli: true, instanceId: "claude", presetId: "custom" });
       expect(createPty).toHaveBeenCalledWith(expect.objectContaining({

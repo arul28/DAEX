@@ -1863,6 +1863,7 @@ export function createFederatedWebAdapter({
   };
   const webBots = createWebBots(
     {
+      accountClient,
       settings: createAccountSettingsNamespace(undefined, accountClient),
       signedIn: () => browserAccountIsSignedIn(accountClient.getSnapshot().state),
     },

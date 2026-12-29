@@ -24,7 +24,6 @@ import {
   subProviderLabel,
 } from "./modelFacts";
 import { cn } from "../../ui/cn";
-import type { UnattendedKeyRow } from "../UnattendedSignIn";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { usePrefersReducedMotion } from "../../../hooks/usePrefersReducedMotion";
 
@@ -120,7 +119,6 @@ export type ModelListRowProps = {
   /** The list is scoped to this row's provider, so the detail line need not name it. */
   omitProviderInDetail?: boolean;
   /** A free model's tag (`shared/freeModels.ts`); absent for every other model. */
-  cloudCliOnly?: boolean;
   freeBadge?: FreeModelBadgeKind | null;
   /**
    * The account must unlock this model first (ADE Free Models under the
@@ -139,11 +137,12 @@ export type ModelListRowProps = {
   adeFreeNoBar?: boolean;
   /** Metered DAEX Free Model when the daily bar is 0% (e.g. `"Resets 7:00 PM"`): dimmed and non-selectable. */
   adeFreeExhaustedLine?: string | null;
-  /** An automation's picker: the API key this model needs there, and the row's one key button. */
-  keyRow?: UnattendedKeyRow | null;
-  /** Another row has a key button, so this one keeps its column. */
-  reservesKeySlot?: boolean;
-  onKeyAction?: (model: ModelDescriptor) => void;
+  /**
+   * An automation can't run this model until the person chooses an API key. The
+   * row is dimmed and says so to assistive tech; a press still goes to
+   * `onSelect`, which moves to the list's one key control.
+   */
+  needsKey?: boolean;
 };
 
 export const ModelListRow = memo(function ModelListRow({
@@ -174,15 +173,12 @@ export const ModelListRow = memo(function ModelListRow({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   omitProviderInDetail = false,
-  cloudCliOnly = false,
   freeBadge = null,
   lockedLine = null,
   lockedDimmed = false,
   adeFreeNoBar = false,
   adeFreeExhaustedLine = null,
-  keyRow = null,
-  reservesKeySlot = false,
-  onKeyAction,
+  needsKey = false,
 }: ModelListRowProps) {
   const onSignIn = useMemo(
     () => (onSignInForModel ? () => onSignInForModel(model) : undefined),
@@ -385,10 +381,10 @@ export const ModelListRow = memo(function ModelListRow({
           role="option"
           tabIndex={isFocused ? 0 : -1}
           id={`model-picker-row-${encodeURIComponent(model.id)}`}
-          aria-disabled={!isAvailable || meteredExhausted || (Boolean(lockedLine) && lockedDimmed) || undefined}
+          aria-disabled={!isAvailable || needsKey || meteredExhausted || (Boolean(lockedLine) && lockedDimmed) || undefined}
           aria-selected={isActive}
           aria-current={isFocused ? "true" : undefined}
-          aria-label={`${model.displayName}${cloudCliOnly ? ", CLI only on Cloud" : ""}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${keyRow ? `, ${keyRow.note}` : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
+          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${needsKey ? ", needs an API key" : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
             // This label replaces the descendants' accessible names, so the
             // badge beside the chip is otherwise invisible to a screen reader —
             // and "the server gave you a different tier" is exactly the kind of
@@ -405,8 +401,6 @@ export const ModelListRow = memo(function ModelListRow({
             // Fixed height: the picker's virtual list sizes rows from
             // MODEL_ROW_HEIGHT instead of measuring each one as it opens.
             "group flex h-12 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150",
-            // Leave room for the subscription badge alongside the full model name.
-            cloudCliOnly && "gap-1 px-2",
             // Fixed columns after the name: Sign in (56), capabilities (50),
             // speed (58, or 78 for the service tier), star. Every row has the
             // same width, so a size query drops a column on every row at once
@@ -421,7 +415,8 @@ export const ModelListRow = memo(function ModelListRow({
               : meteredExhausted
                 ? "cursor-not-allowed text-fg/75"
                 : "text-fg/85 hover:bg-fg/[0.04] hover:text-fg",
-            (!isAvailable || meteredExhausted || (lockedLine && lockedDimmed)) && "opacity-55",
+            (!isAvailable || needsKey || meteredExhausted || (lockedLine && lockedDimmed)) && "opacity-55",
+            needsKey && "cursor-default",
           )}
         >
           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
@@ -475,7 +470,6 @@ export const ModelListRow = memo(function ModelListRow({
                 </span>
               ) : null}
               {adeFreeNoBar ? <NoBarFreeModelBadge /> : null}
-              {cloudCliOnly && <span className="inline-flex shrink-0 items-center rounded-full border border-fg/[0.10] bg-fg/[0.04] px-1.5 py-[2px] text-[9px] font-medium leading-none text-muted-fg/80">CLI only on Cloud</span>}
               {freeBadge && !(adeFreeNoBar && freeBadge === "ad-supported") ? <FreeModelBadge badge={freeBadge} /> : null}
               {lockedLine ? (
                 <LockSimple size={11} weight="bold" className="shrink-0 text-muted-fg/70" aria-hidden data-model-picker-locked="true" />
@@ -522,11 +516,6 @@ export const ModelListRow = memo(function ModelListRow({
                   </>
                 ) : null}
               </span>
-            ) : keyRow ? (
-              <span className="block truncate text-[11px] font-normal leading-snug text-muted-fg/60" data-model-picker-key-note="true">
-                <span className={keyRow.required ? "text-amber-200/90 [[data-theme=light]_&]:text-amber-800" : undefined}>{keyRow.note}</span>
-                {details ? ` · ${details}` : null}
-              </span>
             ) : details ? (
               <span
                 className="block truncate text-[11px] font-normal leading-snug text-muted-fg/60"
@@ -558,25 +547,6 @@ export const ModelListRow = memo(function ModelListRow({
             </button>
           ) : reservesSignInSlot ? (
             <span aria-hidden className="w-6 shrink-0 @[236px]/row:w-[56px]" />
-          ) : null}
-
-          {keyRow?.action && isAvailable && onKeyAction ? (
-            <button
-              type="button"
-              tabIndex={isFocused ? 0 : -1}
-              data-model-picker-key-action="true"
-              aria-label={`${keyRow.action} for ${model.displayName}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                onKeyAction(model);
-              }}
-              className="kit-btn w-[68px] shrink-0 justify-center self-center"
-              data-size="sm"
-            >
-              {keyRow.action}
-            </button>
-          ) : reservesKeySlot ? (
-            <span aria-hidden className="w-[68px] shrink-0" />
           ) : null}
 
           {/* A fixed column, so the capabilities line up down the list. A

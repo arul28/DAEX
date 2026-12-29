@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseBotRows } from "../../../shared/botRegistry";
-import { readBotRegistryChange, planBotRegistryChange } from "./botRegistryWrites";
+import type { BotHome, BotRecord } from "../../../shared/types/bots";
+import { readBotRegistryChange, planBotRegistryBatch, planBotRegistryChange, prepareBotRegistryRequest, type ReadScoutCloudKeys } from "./botRegistryWrites";
 
 const BOT_SCANNER = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BOT_RELEASE = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -11,7 +12,7 @@ function row(key: string, value: unknown) {
   return { scope: "all", key, value, updatedAt: "2026-12-15T00:00:00.000Z" };
 }
 
-function scannerRecord(id = BOT_SCANNER, name = "Scanner") {
+function scannerRecord(id = BOT_SCANNER, name = "Scanner"): BotRecord {
   return {
     v: 1,
     id,
@@ -121,5 +122,104 @@ describe("bots.brain API-key route", () => {
       row(`bots.brain.${BOT_SCANNER}`, { modelId: "claude:work:claude-opus-5-6", reasoningEffort: null, useApiKey: true }),
     ]);
     expect(parsed.bots[0]?.brain).toEqual({ modelId: "claude:work:claude-opus-5-6", reasoningEffort: null });
+  });
+});
+
+describe("a batch and the Cloud subscription rule", () => {
+  const SUBSCRIPTION_MODEL = "anthropic/claude-opus-5-6";
+  const cloudHome: BotHome = { kind: "cloud", instanceId: "inst_cloud", deviceId: "dev_cloud", machineKey: "key_cloud", name: "DAEX Cloud", chosenAt: "2026-12-15T00:00:00.000Z" };
+  const machineHome: BotHome = { kind: "machine", deviceId: "dev_mac", name: "Studio", chosenAt: "2026-12-15T00:00:00.000Z" };
+  /** Rows as planned: the next batch reads them as the account would hold them. */
+  const stored = (planned: Awaited<ReturnType<typeof planBotRegistryBatch>>) => planned.map((entry) => ({ ...entry, updatedAt: "2026-12-15T00:00:01.000Z" }));
+
+  it("refuses a model step on a Cloud home, reading the home row a creation's earlier step wrote", async () => {
+    // A new scout's home is written first; its model step then sees that home.
+    const home = await planBotRegistryBatch([{ part: "home", botId: BOT_SCANNER, value: cloudHome }], []);
+    expect(() => planBotRegistryBatch([{ part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null } }], stored(home)))
+      .toThrow(/can't use a Claude subscription/);
+  });
+
+  const key = { id: "claude", method: "key", saved: true, eligibleForExplicitUse: true } as const;
+  const readCloudKeys: ReadScoutCloudKeys = async () => ({ unknown: false, signIns: [key] });
+
+  it("keeps a Cloud key choice off a personal home, even if the Scout moved during the key check", async () => {
+    const rowsFor = (home: BotHome) => [
+      row(`bots.bot.${BOT_SCANNER}`, scannerRecord()),
+      row(`bots.home.${BOT_SCANNER}`, home),
+    ];
+    const read = (home: BotHome) => ({ ok: true as const, value: rowsFor(home) });
+    const brain = { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null, useApiKey: true };
+    const choice = { part: "brain", botId: BOT_SCANNER, value: { ...brain, cloudOnly: true } };
+    const saved = await prepareBotRegistryRequest(choice, async () => read(cloudHome), readCloudKeys);
+    expect(saved.ok && saved.value.rows.map((entry) => entry.value)).toEqual([brain]);
+    const refused = { ok: false, rejected: true };
+    expect(await prepareBotRegistryRequest(choice, async () => read(machineHome), readCloudKeys)).toMatchObject(refused);
+    let current = cloudHome as BotHome;
+    expect(await prepareBotRegistryRequest(choice, async () => read(current), async () => {
+      current = machineHome;
+      return readCloudKeys();
+    })).toMatchObject(refused);
+    const existing = { part: "create", botId: BOT_SCANNER, value: { record: scannerRecord(), home: cloudHome, brain } };
+    expect(await prepareBotRegistryRequest(existing, async () => read(machineHome), readCloudKeys)).toMatchObject(refused);
+  });
+
+  it("checks the explicit route on creation and leaves personal and custom routes independent of Cloud keys", async () => {
+    const create = {
+      part: "create", botId: BOT_SCANNER,
+      value: { record: scannerRecord(), home: cloudHome, brain: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null, useApiKey: true } },
+    };
+    const read = async () => ({ ok: true as const, value: [] });
+    const result = await prepareBotRegistryRequest(create, read, readCloudKeys);
+    expect(result.ok && result.value.rows.map((item) => item.key)).toEqual([
+      `bots.home.${BOT_SCANNER}`, `bots.brain.${BOT_SCANNER}`, `bots.bot.${BOT_SCANNER}`,
+    ]);
+    for (const status of [
+      { unknown: true, signIns: [key] },
+      { unknown: false, signIns: [{ ...key, id: "codex" as const }] },
+      { unknown: false, signIns: [{ ...key, saved: false }] },
+      { unknown: false, signIns: [{ ...key, rejectedAt: "2026-12-15" }] },
+      { unknown: false, signIns: [{ ...key, eligibleForExplicitUse: false }] },
+      { unknown: false, signIns: [{ ...key, eligibleForExplicitUse: undefined }] },
+    ]) {
+      expect(await prepareBotRegistryRequest(create, read, async () => status)).toMatchObject({ ok: false, rejected: true });
+    }
+    const onCloud = stored(await planBotRegistryBatch([{ part: "home", botId: BOT_SCANNER, value: cloudHome }], []));
+    expect(() => planBotRegistryBatch([{ part: "brain", botId: BOT_SCANNER, value: { modelId: "claude:work:claude-opus-5-6", reasoningEffort: null } }], onCloud)).not.toThrow();
+    const onMachine = stored(await planBotRegistryBatch([{ part: "home", botId: BOT_SCANNER, value: machineHome }], []));
+    expect(() => planBotRegistryBatch([{ part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null } }], onMachine)).not.toThrow();
+  });
+
+  it("checks a move onto Cloud, but not a cloud-to-cloud transfer of a legacy scout", () => {
+    const rows = [
+      row(`bots.bot.${BOT_SCANNER}`, scannerRecord()),
+      row(`bots.home.${BOT_SCANNER}`, machineHome),
+      row(`bots.brain.${BOT_SCANNER}`, { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null }),
+    ];
+    const move = [{ part: "home" as const, botId: BOT_SCANNER, value: cloudHome }];
+    expect(() => planBotRegistryBatch(move, rows)).toThrow(/can't use a Claude subscription/);
+    expect(() => planBotRegistryBatch(move, rows, { cloudTransfer: true })).not.toThrow();
+    const existing = [...rows, { ...row(`bots.home.${BOT_SCANNER}`, { ...cloudHome, instanceId: "old" }), updatedAt: "2026-12-20" }];
+    expect(() => planBotRegistryBatch(move, existing)).toThrow();
+    expect(() => planBotRegistryBatch(move, existing, { cloudTransfer: true })).not.toThrow();
+    expect(() => planBotRegistryBatch([...move, { part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null } }], existing, { cloudTransfer: true })).toThrow();
+  });
+
+  it("does not check a write that leaves a Cloud scout's home and model alone", () => {
+    const rows = [
+      row(`bots.bot.${BOT_SCANNER}`, scannerRecord()),
+      row(`bots.home.${BOT_SCANNER}`, cloudHome),
+      row(`bots.brain.${BOT_SCANNER}`, { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null }),
+    ];
+    expect(() => planBotRegistryBatch([{ part: "bot", botId: BOT_SCANNER, value: scannerRecord(BOT_SCANNER, "Renamed") }], rows)).not.toThrow();
+    // A model change on a Cloud scout is checked even though the home is not.
+    expect(() => planBotRegistryBatch([{ part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: "high" } }], rows))
+      .toThrow(/can't use a Claude subscription/);
+  });
+
+  it("refuses the whole batch when one change is refused", () => {
+    expect(() => planBotRegistryBatch([
+      { part: "home", botId: BOT_SCANNER, value: cloudHome },
+      { part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null } },
+    ], [])).toThrow(/can't use a Claude subscription/);
   });
 });

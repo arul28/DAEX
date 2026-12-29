@@ -35,6 +35,27 @@ import * as harnessLaunch from "./harnessPresetLaunch";
 // source of flakes here. The bound below is explicit and generous; a genuine
 // regression still fails the assertion, just later.
 describe("durable chat metadata and transcript continuity", () => {
+  it("continues from the source transcript in another CLI without writing to the chat or another lane", async () => {
+    vi.stubEnv("CURSOR_API_KEY", "cursor-test-key");
+    const { service } = createService();
+    try {
+      const source = await service.createSession({
+        laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+      });
+      await service.sendMessage({ sessionId: source.id, text: "Original user turn 732" }, { awaitDispatch: true });
+      await vi.waitFor(() => { expect(source.status).toBe("idle"); });
+      const query = { sessionId: source.id, modelId: "openai/gpt-5", laneId: "lane-1" };
+      const replay = service.resolveCliChatHistory(query);
+      expect(replay).toContain("Original user turn 732");
+      expect(() => service.resolveCliChatHistory({ ...query, laneId: "other" })).toThrow();
+      expect(source.provider).toBe("cursor");
+      expect(source.status).toBe("idle");
+    } finally {
+      service.forceDisposeAll();
+      vi.unstubAllEnvs();
+    }
+  });
+
   const chatSessionsDir = () => path.join(tmpRoot, ".ade", "cache", "chat-sessions");
   const metadataPath = (sessionId: string) => path.join(chatSessionsDir(), `${sessionId}.json`);
   const ledgerPath = () => path.join(chatSessionsDir(), "thread-pointers.jsonl");
@@ -552,12 +573,15 @@ it("keeps selected accounts off the Cloud key and carries explicit keys only wit
     const source = await service.createSession({
       laneId: "lane-1", provider: "opencode", model: "openai/gpt-5.4-mini", modelId: "opencode/openai/gpt-5.4-mini",
     });
-    const pick = { sessionId: source.id, modelId: "openai/gpt-5.4", presetId: null, cloudApiKey: "codex" as const };
+    const pick = { sessionId: source.id, modelId: "openai/gpt-5.4", presetId: null, cloudApiKey: "codex" as const, cloudKeyVersion: "a".repeat(32) };
     const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
     summarySpy.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
     await expect(service.updateSession(pick)).rejects.toThrow(/rejected API key/);
     expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
-    summarySpy.mockReturnValue(key);
+    summarySpy.mockReturnValue({ ...key, keyVersion: "b".repeat(32) });
+    await expect(service.updateSession(pick)).rejects.toThrow(/API key changed/);
+    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
+    summarySpy.mockReturnValue({ ...key, keyVersion: pick.cloudKeyVersion });
     await expect(service.updateSession(pick)).resolves.toMatchObject({ provider: "codex", credentialId: "default" });
     expect((await service.getSessionSummary(source.id))?.credentialId).toBe("default");
   } finally {
@@ -622,12 +646,32 @@ describe("explicit provider-thread continuity recovery", () => {
     const { service } = createService();
     const source = { sessionId: session.id, laneId: "lane-1", instanceId: "codex", provider: "codex", mode: "fork" } as const;
     try {
-      expect(() => service.resolveNativeCliChat(source)).toThrow(/history/);
+      await expect(service.resolveNativeCliChat(source)).rejects.toThrow(/history/);
       writeCodexRolloutFixture(threadId);
-      expect(() => service.resolveNativeCliChat({ ...source, instanceId: "other" })).toThrow(/original/);
-      expect(() => service.resolveNativeCliChat({ ...source, laneId: "other" })).toThrow(/original/);
-      expect(service.resolveNativeCliChat(source)).toBe(threadId);
-      expect(service.resolveNativeCliChat({ ...source, mode: "resume" })).toBe(threadId);
+      await expect(service.resolveNativeCliChat({ ...source, instanceId: "other" })).rejects.toThrow(/original/);
+      await expect(service.resolveNativeCliChat({ ...source, laneId: "other" })).rejects.toThrow(/original/);
+      await expect(service.resolveNativeCliChat(source)).resolves.toBe(threadId);
+      await expect(service.resolveNativeCliChat({ ...source, mode: "resume" })).resolves.toBe(threadId);
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
+  it("resumes the original verified rollout by path when Codex misses it by id, and sends once", async () => {
+    const session = await createPersistedCodexThread();
+    const file = writeCodexRolloutFixture("thread-1");
+    fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "thread-1" } }) + "\n");
+    mockState.codexResponseOverrides.set("thread/resume", (payload) =>
+      (payload.params as { path?: string }).path === fs.realpathSync(file)
+        ? { thread: { id: "thread-1" } }
+        : { error: { code: -32600, message: "no rollout found for thread id thread-1" } });
+    const { service } = createService();
+    try {
+      await service.sendMessage({ sessionId: session.id, text: "Continue once." }, { awaitDispatch: true });
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "thread/resume")).toHaveLength(2);
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(1);
+      expect(mockState.codexRequestPayloads.some((p) => p.method === "thread/start")).toBe(false);
+      expect(readPersistedChatState(session.id).continuityRecovery).toBeUndefined();
     } finally {
       service.forceDisposeAll();
     }
@@ -793,8 +837,13 @@ describe("explicit provider-thread continuity recovery", () => {
     { entry: "a send", retry: false },
     // An older build called it "unknown" and left the chat blocked.
     { entry: "Try again", retry: true },
-  ])("reconnects a thread whose rollout Codex never wrote via $entry", async ({ retry }) => {
+    { entry: "a mismatched file in the account folder", retry: true, wrongId: true },
+  ])("recovers a missing Codex thread via $entry", async ({ retry, wrongId = false }) => {
     const session = await createPersistedCodexThread();
+    if (wrongId) {
+      const file = writeCodexRolloutFixture("thread-1");
+      fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "another-chat" } }) + "\n");
+    }
     if (retry) {
       writePersistedChatState(session.id, {
         ...readPersistedChatState(session.id),
@@ -810,7 +859,9 @@ describe("explicit provider-thread continuity recovery", () => {
       await expect(service.sendMessage({ sessionId: session.id, text: "Continue." }, { awaitDispatch: true })).rejects.toThrow("no rollout found");
     }
     await vi.waitFor(() => expect(readPersistedChatState(session.id).continuityRecovery).toMatchObject({ state: "reconstructed", originalThreadId: "thread-1" }));
-    expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(1);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/resume")
+      .some((payload) => Boolean((payload.params as { path?: string }).path))).toBe(false);
     service.forceDisposeAll();
   });
 

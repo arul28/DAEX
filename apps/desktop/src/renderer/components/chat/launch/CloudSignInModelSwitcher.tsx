@@ -85,7 +85,13 @@ export function CloudSignInModelSwitcher({
       const freeCall = window.ade?.cloud?.launchFreeModel;
       const provider = providerForModel(trimmed);
       const useKey = !cli && (provider === "claude" || provider === "codex");
+      const expectedCloudKeyVersion = useKey ? keys.versions?.[provider] : undefined;
       if (useKey) {
+        if (!expectedCloudKeyVersion) {
+          keys.refresh();
+          setError("Check the API key again before switching.");
+          return;
+        }
         const stamp = accountReadStamp();
         const vendor = provider === "claude" ? "Anthropic" : "OpenAI";
         if (!await confirmDialog({
@@ -95,7 +101,7 @@ export function CloudSignInModelSwitcher({
         }) || !isAccountReadCurrent(stamp)) return;
       }
       let answer = switchCall
-        ? await switchCall({ launchId, provider, modelId: trimmed, ...(useKey ? { credentialId: "default" as const } : {}) })
+        ? await switchCall({ launchId, provider, modelId: trimmed, ...(useKey ? { credentialId: "default" as const, expectedCloudKeyVersion } : {}) })
         : null;
 
       // Older server fallback: only route to `/free-model` when the user picked
@@ -129,6 +135,7 @@ export function CloudSignInModelSwitcher({
       }
 
       if (!answer.ok) {
+        if (useKey) keys.refresh();
         setError(answer.message);
         return;
       }

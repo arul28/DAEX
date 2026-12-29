@@ -1,8 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   ArrowRight,
+  CaretDown,
+  ChatText,
+  Check,
   CircleNotch,
   GitFork,
+  Minus,
   PencilSimpleLine,
   Terminal,
 } from "@phosphor-icons/react";
@@ -21,7 +25,6 @@ import {
   isParentVisibleTranscriptEnvelope,
   retractedMessageIds,
 } from "../../../shared/chatTranscript";
-import { buildDeeplink } from "../../../shared/deeplinks";
 import { machineIdForBinding, machineNameForBinding, THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import {
   GENERIC_BY_LEVEL,
@@ -39,9 +42,9 @@ import { BRAND } from "../../../shared/brand";
 import { useAccountScope } from "../../state/accountScopedStorage";
 import { useStreamerMode } from "../../lib/streamerMode";
 import { plainErrorText } from "../../lib/plainError";
-import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { openChatInWork } from "../../lib/workSessionRequests";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { uuid } from "../../webclient/sync/ids";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
 import { cn } from "../ui/cn";
@@ -56,15 +59,25 @@ type AssistantTextEvent = Extract<AgentChatEvent, { type: "text" }>;
 type HistoryEntry = { role: "user" | "assistant"; text: string; key: string };
 type HistorySummary = { entries: HistoryEntry[]; truncated: boolean; totalCount: number };
 type AccountsStatus = "loading" | "ready" | "error" | "no-machine";
-/** `resume` and `fork` open the provider's own saved session; `handoff` starts a new one from a prompt. */
-type ContinueMode = "resume" | "fork" | "handoff";
+/**
+ * `fork` and `resume` open the provider's own saved session. `history` starts a
+ * new one: the chat's computer fits the transcript in front of a first message.
+ * `brief` starts a new one from a short prompt the person can edit in full.
+ */
+type ContinueMode = "fork" | "resume" | "history" | "brief";
 
 const PROVIDER_LABELS: Record<CliProvider, string> = {
   claude: "Claude Code",
   codex: "Codex",
 };
 
-/** How much of the chat travels with the kickoff prompt. */
+/** What each provider calls its terminal app. */
+const CLI_NAMES: Record<CliProvider, string> = {
+  claude: "Claude Code",
+  codex: "Codex CLI",
+};
+
+/** How much of the chat travels with a brief handoff. */
 const HISTORY_ENTRY_LIMIT = 12;
 const HISTORY_TOTAL_CHAR_LIMIT = 8_000;
 const HISTORY_ENTRY_CHAR_LIMIT = 1_600;
@@ -270,17 +283,16 @@ function extractRecentHistory(events: readonly AgentChatEventEnvelope[], session
 }
 
 function buildKickoffPrompt(args: {
-  providerLabel: string;
+  cliName: string;
   modelLabel: string | null;
   permissionLabel: string;
-  originalChatLink: string;
   title: string;
   draft: string;
   history: HistorySummary;
 }): string {
   const instructions = normalizeSummaryText(args.draft) || DEFAULT_INSTRUCTIONS;
   const destination = [
-    `${args.providerLabel} CLI`,
+    args.cliName,
     args.modelLabel ? `model ${args.modelLabel}` : "provider default model",
     `same lane`,
     `permissions ${args.permissionLabel.toLowerCase()}`,
@@ -295,10 +307,10 @@ function buildKickoffPrompt(args: {
     : "";
 
   return [
-    `Continue this chat in ${args.providerLabel} CLI.`,
+    `Continue this chat in ${args.cliName}.`,
     "",
     `Destination: ${destination}`,
-    `Original chat: ${args.originalChatLink}${args.title ? `\nChat title: ${args.title}` : ""}`,
+    ...(args.title ? [`Chat title: ${args.title}`] : []),
     "",
     "## Instructions",
     instructions,
@@ -308,7 +320,7 @@ function buildKickoffPrompt(args: {
     "",
     `${historyText}${truncatedNote}`,
     "",
-    "Attachments from the original chat stay in the original chat and were not copied into this CLI session. Use the original chat link above if you need to refer to them.",
+    "Tool output and attached files from the original chat are not included.",
   ].join("\n");
 }
 
@@ -342,12 +354,10 @@ function accountDetail(account: ProviderInstance): string {
 const ROW_CLASS = "flex w-full min-w-0 items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left font-sans";
 
 /** One option of a radio group: one stop in the tab order, then arrow keys (`moveRadioFocus`). */
-function RadioRow({ checked, tabStop, disabled, describedBy, icon, title, detail, trailing, onSelect, onKeyDown }: {
+function RadioRow({ checked, tabStop, disabled, title, detail, trailing, onSelect, onKeyDown }: {
   checked: boolean;
   tabStop: boolean;
   disabled: boolean;
-  describedBy?: string;
-  icon?: ReactNode;
   title: string;
   detail: string;
   trailing?: ReactNode;
@@ -359,7 +369,6 @@ function RadioRow({ checked, tabStop, disabled, describedBy, icon, title, detail
       type="button"
       role="radio"
       aria-checked={checked}
-      aria-describedby={describedBy}
       tabIndex={tabStop ? 0 : -1}
       disabled={disabled}
       onClick={onSelect}
@@ -387,7 +396,6 @@ function RadioRow({ checked, tabStop, disabled, describedBy, icon, title, detail
           {detail}
         </span>
       </span>
-      {icon ? <span aria-hidden className="shrink-0 text-[var(--kit-text-3)]">{icon}</span> : null}
       {trailing}
     </button>
   );
@@ -410,11 +418,11 @@ function moveRadioFocus(event: KeyboardEvent<HTMLButtonElement>) {
 }
 
 /**
- * Confirmation for continuing an idle Work chat in the provider's CLI, in the
- * same lane: open its own saved session (resume or fork), or start a new
- * session from an editable prompt with a bounded text summary (handoff).
- * Mount only while the confirmation is open; nothing launches until the person
- * presses the start action.
+ * Confirmation for continuing an idle Work chat in a CLI, in the same lane. It
+ * shows one recommended way: a fork of the provider's own session when there is
+ * one, else a new session that starts with the chat's history. The other ways
+ * open on request. Mount only while the confirmation is open; nothing launches
+ * until the person presses the start action.
  */
 export function ChatToCliDialog({
   session,
@@ -438,6 +446,7 @@ export function ChatToCliDialog({
   const streamer = useStreamerMode();
   const owner = useAccountScope();
   const providerLabel = PROVIDER_LABELS[provider];
+  const cliName = CLI_NAMES[provider];
   const machineName = machineNameForBinding(pin);
   const runsHere = !isWebClientMode() && machineIdForBinding(pin) === THIS_MACHINE_ID;
   const where = machineIdForBinding(pin) === THIS_MACHINE_ID ? "this computer" : machineName;
@@ -446,8 +455,9 @@ export function ChatToCliDialog({
   const accountScopeKey = `${owner}\u0000${pinKey ?? ""}\u0000${provider}`;
   const idPrefix = useId();
   const accountHeadingId = `${idPrefix}-account`;
-  const modeHeadingId = `${idPrefix}-mode`;
-  const nativeReasonId = `${idPrefix}-native-reason`;
+  const otherWaysId = `${idPrefix}-other-ways`;
+  const messageId = `${idPrefix}-message`;
+  const messageNoteId = `${idPrefix}-message-note`;
   const promptId = `${idPrefix}-prompt`;
   const promptNoteId = `${idPrefix}-prompt-note`;
 
@@ -460,12 +470,14 @@ export function ChatToCliDialog({
   const [pickedMode, setPickedMode] = useState<{ scopeKey: string; mode: ContinueMode } | null>(null);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  /** Null until the person opens or closes the other ways themselves. */
+  const [otherWaysToggled, setOtherWaysToggled] = useState<boolean | null>(null);
   /** The terminal sign-in of another computer; it stays on the computer it was opened for. */
   const [terminalSignIn, setTerminalSignIn] = useState<
     { pin: OpenProjectBinding; machineName: string; provider: CliProvider; account: ProviderInstance | null } | null
   >(null);
   const [promptEdit, setPromptEdit] = useState<{ scopeKey: string; text: string } | null>(null);
+  const [messageEdit, setMessageEdit] = useState<{ scopeKey: string; text: string } | null>(null);
 
   const mountedRef = useRef(true);
   const pinRef = useRef(pin);
@@ -476,7 +488,10 @@ export function ChatToCliDialog({
   const accountsRequestRef = useRef(0);
   const launchingRef = useRef(false);
   const accountsRef = useRef<HTMLDivElement | null>(null);
-  const modesRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<HTMLDivElement | null>(null);
+  const focusViewRef = useRef(false);
+  /** The last start's id, sent again when the same start is retried. */
+  const requestRef = useRef<{ intent: string; id: string } | null>(null);
   /** Set by a sign-in that wrote something: the accounts that worked before it, for the re-read that follows. */
   const signedInOverRef = useRef<{ scopeKey: string; usableIds: ReadonlySet<string> } | null>(null);
 
@@ -494,7 +509,7 @@ export function ChatToCliDialog({
     scopeEpochRef.current += 1;
     setSelectedAccountId(null);
     setLaunchError(null);
-    setCopyState("idle");
+    setOtherWaysToggled(null);
     signedInOverRef.current = null;
   }, [scopeKey]);
 
@@ -597,18 +612,20 @@ export function ChatToCliDialog({
 
   const recovery = session.continuityRecovery;
   const nativeBlockedReason = session.provider !== provider
-    ? `Resume and Fork need a ${providerLabel} chat. Handoff works from any chat.`
+    ? `This isn\u2019t a ${providerLabel} chat, so its messages carry over as text.`
     : session.presetId || session.credentialId
-      ? `This chat runs on ${session.presetId ? "a preset" : "an API key"}, so its history is stored apart from your ${providerLabel} accounts. Use Handoff.`
+      ? `This chat runs on ${session.presetId ? "a preset" : "an API key"}, so its messages carry over as text.`
       : recovery?.state === "required" && recovery.provider === provider
-        ? "The original session can't be opened, so there is no history to resume or fork. Use Handoff and edit the prompt."
+        ? `The original ${providerLabel} session can\u2019t be opened. The messages saved in this chat carry over as text.`
         : currentAccountsStatus === "ready" && !originalAccount
-          ? `The account this chat used is no longer on ${where}, and its history is stored with it. Use Handoff.`
+          ? `The account this chat used is no longer on ${where}, so its messages carry over as text.`
           : null;
-  const mode: ContinueMode = nativeBlockedReason
-    ? "handoff"
-    : pickedMode?.scopeKey === scopeKey ? pickedMode.mode : "resume";
-  const nativeMode = mode === "handoff" ? null : mode;
+  const recommendedMode: ContinueMode = nativeBlockedReason ? "history" : "fork";
+  const picked = pickedMode?.scopeKey === scopeKey ? pickedMode.mode : null;
+  const mode: ContinueMode = picked && !(nativeBlockedReason && (picked === "fork" || picked === "resume"))
+    ? picked
+    : recommendedMode;
+  const nativeMode = mode === "fork" || mode === "resume" ? mode : null;
   const launchAccount = nativeMode ? (originalAccountUsable ? originalAccount : null) : selectedAccount;
 
   // The sign-in sheet opens over this dialog, on the chat's own computer, so an
@@ -641,21 +658,19 @@ export function ChatToCliDialog({
     const list = accountsRef.current;
     (list?.querySelectorAll<HTMLElement>('[role="radio"]')[index]
       ?? list?.querySelector<HTMLElement>("button")
-      ?? modesRef.current?.querySelector<HTMLElement>('[aria-checked="true"]'))?.focus();
+      ?? viewRef.current)?.focus();
   }, [currentAccountsStatus, scopeKey, selectedAccount, usableAccounts]);
+
+  // The button that switched the way is gone afterwards; focus goes to the new one.
+  useEffect(() => {
+    if (!focusViewRef.current) return;
+    focusViewRef.current = false;
+    viewRef.current?.focus();
+  }, [mode]);
 
   const history = useMemo(
     () => extractRecentHistory(events, session.sessionId),
     [events, session.sessionId],
-  );
-
-  const originalChatLink = useMemo(
-    () => buildDeeplink({
-      kind: "session",
-      sessionId: session.sessionId,
-      ...(session.laneId ? { laneId: session.laneId } : {}),
-    }),
-    [session.laneId, session.sessionId],
   );
 
   const trimmedModelId = modelId?.trim() ?? "";
@@ -680,22 +695,23 @@ export function ChatToCliDialog({
   const sourceTitle = session.title?.trim() ?? "";
   const generatedPrompt = useMemo(
     () => buildKickoffPrompt({
-      providerLabel,
+      cliName,
       modelLabel,
       permissionLabel,
-      originalChatLink,
       title: sourceTitle,
       draft,
       history,
     }),
-    [draft, history, modelLabel, originalChatLink, permissionLabel, providerLabel, sourceTitle],
+    [cliName, draft, history, modelLabel, permissionLabel, sourceTitle],
   );
 
   const promptScope = JSON.stringify([owner, session.sessionId, provider]);
   const activePromptEdit = promptEdit && promptEdit.scopeKey === promptScope ? promptEdit : null;
   const prompt = activePromptEdit ? activePromptEdit.text : generatedPrompt;
   const promptEdited = activePromptEdit !== null && activePromptEdit.text !== generatedPrompt;
-  const trimmedPrompt = prompt.trim();
+  const message = messageEdit?.scopeKey === promptScope ? messageEdit.text : draft;
+  /** What a new session is sent. A fork or resume sends nothing. */
+  const outgoingText = nativeMode ? "" : (mode === "history" ? message : prompt).trim();
 
   const hasPin = pin !== null;
   const blockerMessages = useMemo(() => {
@@ -721,34 +737,33 @@ export function ChatToCliDialog({
     || blockerMessages.length > 0
     || currentAccountsStatus !== "ready"
     || !launchAccount
-    || (!nativeMode && trimmedPrompt.length === 0);
+    || (!nativeMode && outgoingText.length === 0);
 
-  const footerHint = nativeMode ? "Opens without sending a message." : "The prompt is sent when you start.";
+  const footerHint = nativeMode ? "Opens without sending a message." : `Sent to ${providerLabel} when you start.`;
   let footerStatus = footerHint;
   if (launching) {
     footerStatus = `Starting on ${where}…`;
   } else if (launchError) {
-    footerStatus = `${providerLabel} CLI didn't start.`;
+    footerStatus = `${cliName} didn't start.`;
   } else if (blockerMessages.length > 0) {
     footerStatus = "Can't start yet.";
-  } else if (!nativeMode && trimmedPrompt.length === 0) {
-    footerStatus = "Add a prompt to start.";
   } else if (currentAccountsStatus === "loading") {
     footerStatus = "Reading accounts…";
   } else if (currentAccountsStatus === "error") {
     footerStatus = "Couldn't read accounts.";
   } else if (currentAccountsStatus === "ready" && !launchAccount) {
-    footerStatus = nativeMode ? "Sign in to this chat's account, or use Handoff." : usableAccounts.length ? "Choose an account to continue." : `Sign in to ${providerLabel} to continue.`;
+    footerStatus = nativeMode ? "Sign in to this chat's account first." : usableAccounts.length ? "Choose an account to continue." : `Sign in to ${providerLabel} to continue.`;
+  } else if (!nativeMode && outgoingText.length === 0) {
+    footerStatus = mode === "history" ? "Write a first message to start." : "Add a prompt to start.";
   }
-
-  const handleCopyLink = () => {
-    void copyTextToClipboard(originalChatLink).then((ok) => {
-      if (mountedRef.current) setCopyState(ok ? "copied" : "failed");
-    });
-  };
 
   const handlePromptChange = (value: string) => {
     setPromptEdit({ scopeKey: promptScope, text: value });
+    if (launchError) setLaunchError(null);
+  };
+
+  const handleMessageChange = (value: string) => {
+    setMessageEdit({ scopeKey: promptScope, text: value });
     if (launchError) setLaunchError(null);
   };
 
@@ -760,7 +775,9 @@ export function ChatToCliDialog({
 
   const handleSelectMode = (next: ContinueMode) => {
     if (launching) return;
+    focusViewRef.current = next !== mode;
     setPickedMode({ scopeKey, mode: next });
+    setOtherWaysToggled(null);
     if (launchError) setLaunchError(null);
   };
 
@@ -768,26 +785,33 @@ export function ChatToCliDialog({
     if (launchingRef.current || launchDisabled) return;
     const launchPin = pinRef.current;
     const account = launchAccount;
-    const kickoffPrompt = nativeMode ? "" : trimmedPrompt;
     if (!launchPin || blockerMessages.length > 0 || currentAccountsStatus !== "ready") return;
-    if (!account || (!nativeMode && !kickoffPrompt)) return;
+    if (!account || (!nativeMode && !outgoingText)) return;
 
     launchingRef.current = true;
     const epoch = scopeEpochRef.current;
     setLaunching(true);
     setLaunchError(null);
 
-    const args: AgentChatLaunchCliArgs = {
+    const intentArgs: AgentChatLaunchCliArgs = {
       laneId: session.laneId,
       provider,
-      kickoffPrompt,
+      kickoffPrompt: mode === "brief" ? outgoingText : "",
       permissionMode: launchPermissionMode,
       instanceId: account.id,
       // The saved session names its own model, so a resume or fork sends none.
       ...(nativeMode
         ? { nativeChat: { sessionId: session.sessionId, mode: nativeMode } }
-        : trimmedModelId ? { model: getModelById(trimmedModelId)?.providerModelId ?? trimmedModelId } : {}),
+        : {
+          ...(mode === "history" ? { transcriptChat: { sessionId: session.sessionId, message: outgoingText } } : {}),
+          ...(trimmedModelId ? { model: getModelById(trimmedModelId)?.providerModelId ?? trimmedModelId } : {}),
+        }),
     };
+    // The same start pressed again (a dropped connection) keeps its id, so the
+    // computer can tell a retry from a second start. Any change makes a new one.
+    const intent = JSON.stringify([owner, launchPin.key, intentArgs]);
+    if (requestRef.current?.intent !== intent) requestRef.current = { intent, id: uuid() };
+    const args: AgentChatLaunchCliArgs = { ...intentArgs, continuationRequestId: requestRef.current.id };
 
     try {
       const agentChat = window.ade?.agentChat;
@@ -807,7 +831,7 @@ export function ChatToCliDialog({
       if (!mountedRef.current || epoch !== scopeEpochRef.current) return;
       setLaunchError(plainErrorText(
         caught,
-        `Couldn't start ${providerLabel} on ${machineName}.`,
+        `Couldn't start ${cliName} on ${machineName}.`,
         launchPin.kind === "remote" ? machineName : null,
       ));
     } finally {
@@ -829,27 +853,64 @@ export function ChatToCliDialog({
 
   const hasNotice = Boolean(launchError) || blockerMessages.length > 0;
   const headingClass = "m-0 font-sans text-[12px] font-semibold text-fg";
-  const modes: { mode: ContinueMode; title: string; detail: string; icon: ReactNode }[] = [
-    {
-      mode: "resume",
-      title: "Resume",
-      detail: "Opens this chat with the same history. Use the chat or the CLI, one at a time.",
-      icon: <ArrowRight size={14} />,
-    },
-    {
-      mode: "fork",
-      title: "Fork",
-      detail: "Opens a separate copy of the history. This chat stays as it is.",
+  const ways: Record<ContinueMode, {
+    title: string;
+    /** The line under the title in the list of other ways. */
+    detail: string;
+    icon: ReactNode;
+    start: string;
+    facts: { text: string; left?: true }[];
+  }> = {
+    fork: {
+      title: `Fork to ${cliName}`,
+      detail: "Copies the full conversation. This chat stays as it is.",
       icon: <GitFork size={14} />,
+      start: `Fork to ${cliName}`,
+      facts: [
+        { text: `${cliName} opens with its own copy of the full conversation.` },
+        { text: "This chat stays as it is, and you can keep using it." },
+      ],
     },
-    {
-      mode: "handoff",
-      title: "Handoff",
-      detail: "Starts a new session from a prompt you can edit, with recent text only.",
+    history: {
+      title: `Start ${cliName} with chat history`,
+      detail: "A new conversation on any signed-in account, with this chat\u2019s messages as text.",
+      icon: <ChatText size={14} />,
+      start: "Start and send",
+      facts: [
+        { text: "Starts a new conversation with a compact copy of this chat\u2019s messages." },
+        { text: "This chat stays as it is." },
+        { text: "Older turns may be left out to fit. Tool output and attached files aren\u2019t included.", left: true },
+      ],
+    },
+    resume: {
+      title: `Resume in ${cliName}`,
+      detail: `Opens this same ${providerLabel} conversation in a terminal, not a copy.`,
+      icon: <ArrowRight size={14} />,
+      start: `Resume in ${cliName}`,
+      facts: [
+        { text: `Opens this same ${providerLabel} conversation in a terminal, not a copy.` },
+        { text: "This chat stays saved here." },
+        { text: "The two don\u2019t sync. What you do in the terminal won\u2019t show in this chat, so use one at a time.", left: true },
+      ],
+    },
+    brief: {
+      title: `Brief handoff to ${cliName}`,
+      detail: "A new conversation from a short prompt with recent messages. You can edit all of it.",
       icon: <PencilSimpleLine size={14} />,
+      start: "Start and send",
+      facts: [
+        { text: "Starts a new conversation from the prompt below, and nothing else." },
+        { text: "This chat stays as it is." },
+      ],
     },
-  ];
-  const startLabel = nativeMode === "resume" ? "Resume in CLI" : nativeMode === "fork" ? "Fork in CLI" : "Start handoff";
+  };
+  const way = ways[mode];
+  // Only ways that work for this chat are listed.
+  const otherModes = (["fork", "history", "resume", "brief"] as const)
+    .filter((option) => option !== mode && !(nativeBlockedReason && (option === "fork" || option === "resume")));
+  // An account that can't start is the one case where the person needs another way at once.
+  const otherWaysOpen = otherWaysToggled
+    ?? (nativeMode !== null && currentAccountsStatus === "ready" && !launchAccount);
   // Resume and fork show the chat's own account alone; there is nothing to choose.
   const shownUsable = nativeMode ? [] : usableAccounts;
   const shownOther = nativeMode ? (originalAccount ? [originalAccount] : []) : otherAccounts;
@@ -861,8 +922,8 @@ export function ChatToCliDialog({
         onOpenChange={(next) => {
           if (!next && !launching) onClose();
         }}
-        title={`Continue in ${providerLabel} CLI`}
-        description={hasNotice ? undefined : `Opens in this lane on ${where}.`}
+        title={way.title}
+        description={hasNotice ? undefined : `Opens in this lane on ${where}, on the same files.`}
         // Above the scrolling body, so a failed start shows wherever the person scrolled to.
         headerExtra={hasNotice ? (
           <div className="flex flex-col gap-2 pb-1.5">
@@ -872,11 +933,11 @@ export function ChatToCliDialog({
                 model={{
                   id: "chat-to-cli-launch-error",
                   tone: "error",
-                  title: `Couldn't start ${providerLabel} CLI`,
+                  title: `Couldn't start ${cliName}`,
                   detail: launchError,
                   report: false,
                   ...(nativeMode
-                    ? { actions: [{ label: "Use Handoff", variant: "secondary" as const, onClick: () => handleSelectMode("handoff") }] }
+                    ? { actions: [{ label: "Start with chat history", variant: "secondary" as const, onClick: () => handleSelectMode("history") }] }
                     : {}),
                   dismiss: { onDismiss: () => setLaunchError(null) },
                 }}
@@ -893,7 +954,7 @@ export function ChatToCliDialog({
         ) : undefined}
         icon={<Terminal size={16} weight="duotone" />}
         width={560}
-        // The prompt makes Handoff taller; the header stays put between choices.
+        // The ways differ in height; the header stays put between them.
         placement="top"
         dismissible={!launching}
         closeOnScrimClick={!launching}
@@ -901,7 +962,7 @@ export function ChatToCliDialog({
         actions={[
           { label: "Cancel", variant: "secondary", disabled: launching, onClick: onClose },
           {
-            label: launching ? "Starting…" : startLabel,
+            label: launching ? "Starting…" : way.start,
             variant: "solid",
             busy: launching,
             disabled: launchDisabled,
@@ -924,41 +985,29 @@ export function ChatToCliDialog({
         }
       >
         <div className="flex flex-col gap-4">
-          <section>
-            <h3 id={modeHeadingId} className="sr-only">How to continue</h3>
-            <div ref={modesRef} role="radiogroup" aria-labelledby={modeHeadingId} className="flex flex-col gap-1.5">
-              {modes.map((option) => {
-                const blocked = option.mode !== "handoff" && nativeBlockedReason !== null;
-                return (
-                  <RadioRow
-                    key={option.mode}
-                    checked={mode === option.mode}
-                    tabStop={mode === option.mode}
-                    disabled={launching || blocked}
-                    describedBy={blocked ? nativeReasonId : undefined}
-                    icon={option.icon}
-                    title={option.title}
-                    detail={option.detail}
-                    onSelect={() => handleSelectMode(option.mode)}
-                    onKeyDown={moveRadioFocus}
-                  />
-                );
-              })}
-            </div>
+          <div ref={viewRef} role="group" aria-label={way.title} tabIndex={-1} className="font-sans outline-none">
             {nativeBlockedReason ? (
-              <p id={nativeReasonId} className="m-0 mt-2 font-sans text-[11.5px] leading-4 text-[var(--kit-text-2)]">
-                {nativeBlockedReason}
-              </p>
+              <p className="m-0 mb-2.5 text-[12.5px] leading-[18px] text-fg">{nativeBlockedReason}</p>
             ) : null}
-          </section>
+            <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+              {way.facts.map((fact) => (
+                <li key={fact.text} className="flex items-start gap-2 text-[12.5px] leading-[18px] text-[var(--kit-text-2)]">
+                  <span aria-hidden className="grid h-[18px] w-3.5 shrink-0 place-items-center text-[var(--kit-text-3)]">
+                    {fact.left ? <Minus size={12} weight="bold" /> : <Check size={12} weight="bold" />}
+                  </span>
+                  <span className="min-w-0">{fact.text}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
 
           <section ref={accountsRef} aria-busy={currentAccountsStatus === "loading"}>
             <h3 id={accountHeadingId} className={headingClass}>{nativeMode ? "This chat\u2019s account" : `Account on ${where}`}</h3>
-            {keySource && !nativeMode ? (
+            {nativeMode ? null : (
               <p className="m-0 mt-0.5 font-sans text-[11.5px] leading-4 text-[var(--kit-text-3)]">
-                This chat&rsquo;s {keySource} doesn&rsquo;t carry over. The CLI runs on the account you choose.
+                Usage counts toward the account you choose{keySource ? `, not this chat\u2019s ${keySource}` : ""}.
               </p>
-            ) : null}
+            )}
             <div className="mt-2 flex flex-col gap-1.5">
               {currentAccountsStatus === "loading" ? (
                 <div role="status" className="flex items-center gap-2 py-1.5 font-sans text-[12px] text-[var(--kit-text-3)]">
@@ -1050,7 +1099,31 @@ export function ChatToCliDialog({
             ) : null}
           </section>
 
-          {nativeMode ? null : <section>
+          {mode === "history" ? <section>
+            <div className="flex min-h-[18px] items-center justify-between gap-3">
+              <label htmlFor={messageId} className={headingClass}>First message</label>
+              <span className="min-w-0 flex-1 truncate font-sans text-[11.5px] text-[var(--kit-text-3)]">
+                {modelLabel ?? "Default model"} · {permissionLabel}
+              </span>
+            </div>
+            <textarea
+              id={messageId}
+              aria-describedby={messageNoteId}
+              value={message}
+              disabled={launching}
+              placeholder={`What should ${providerLabel} do next?`}
+              onChange={(event) => handleMessageChange(event.target.value)}
+              className="kit-input mt-2 block min-h-[84px] w-full font-sans disabled:opacity-60"
+              style={{ resize: "vertical" }}
+            />
+            <p id={messageNoteId} className="m-0 mt-1.5 font-sans text-[11.5px] leading-4 text-[var(--kit-text-3)]">
+              {draft.trim()
+                ? message === draft ? "Filled in from your draft. The draft stays in this chat." : "Your draft stays in this chat."
+                : `${providerLabel} reads the chat history first, then this message.`}
+            </p>
+          </section> : null}
+
+          {mode === "brief" ? <section>
             <div className="flex min-h-[18px] items-center justify-between gap-3">
               <label htmlFor={promptId} className={headingClass}>Prompt</label>
               <span className="min-w-0 flex-1 truncate font-sans text-[11.5px] text-[var(--kit-text-3)]">
@@ -1078,19 +1151,59 @@ export function ChatToCliDialog({
               className="kit-input mt-2 block min-h-[220px] w-full font-sans disabled:opacity-60"
               style={{ resize: "vertical" }}
             />
-            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-sans text-[11.5px] text-[var(--kit-text-3)]">
-              <span id={promptNoteId}>
-                {history.entries.length > 0
-                  ? `Includes ${history.entries.length} recent message${history.entries.length === 1 ? "" : "s"}${history.truncated ? " (shortened)" : ""}. Attachments stay in this chat.`
-                  : "No recent messages to include. Attachments stay in this chat."}
-              </span>
-              <button type="button" onClick={handleCopyLink} className="kit-btn kit-btn-ghost shrink-0" data-size="xs">
-                <span aria-live="polite">
-                  {copyState === "copied" ? "Copied" : copyState === "failed" ? "Couldn't copy" : "Copy chat link"}
-                </span>
-              </button>
+            <p id={promptNoteId} className="m-0 mt-1.5 font-sans text-[11.5px] leading-4 text-[var(--kit-text-3)]">
+              {history.entries.length > 0
+                ? `Includes ${history.entries.length} recent message${history.entries.length === 1 ? "" : "s"}${history.truncated ? " (shortened)" : ""}.`
+                : "No recent messages to include."}
+              {" "}Tool output and attached files aren&rsquo;t included.
+            </p>
+          </section> : null}
+
+          <section>
+            <button
+              type="button"
+              className="kit-btn kit-btn-ghost -ml-[11px]"
+              data-size="sm"
+              aria-expanded={otherWaysOpen}
+              aria-controls={otherWaysId}
+              disabled={launching}
+              onClick={() => setOtherWaysToggled(!otherWaysOpen)}
+            >
+              Other ways to continue
+              <CaretDown
+                size={11}
+                aria-hidden
+                className={cn("transition-transform motion-reduce:transition-none", otherWaysOpen && "rotate-180")}
+              />
+            </button>
+            <div id={otherWaysId} hidden={!otherWaysOpen}>
+              <div className="flex flex-col gap-1.5 pt-1.5">
+                {otherModes.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    disabled={launching}
+                    onClick={() => handleSelectMode(option)}
+                    className={cn(
+                      ROW_CLASS,
+                      "border-[var(--kit-panel-edge)] bg-[var(--kit-panel-bg)] transition-colors enabled:hover:bg-[var(--kit-hover)] disabled:cursor-not-allowed disabled:opacity-50",
+                    )}
+                  >
+                    <span aria-hidden className="shrink-0 text-[var(--kit-text-3)]">{ways[option].icon}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[12.5px] font-medium text-fg">
+                        {ways[option].title}
+                        {option === recommendedMode ? (
+                          <span className="ml-1.5 text-[11.5px] font-normal text-[var(--kit-text-3)]">Recommended</span>
+                        ) : null}
+                      </span>
+                      <span className="block text-[11.5px] leading-4 text-[var(--kit-text-3)]">{ways[option].detail}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
-          </section>}
+          </section>
         </div>
       </Dialog>
       {signInSheet.element}

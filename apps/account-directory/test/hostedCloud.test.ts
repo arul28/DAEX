@@ -202,7 +202,7 @@ it("runs signed hosted webhooks without GitHub credentials and filters rules acr
   const register = (id: string, origin: string, hookId: string) => send("PUT", "/cloud/automations/" + id, {
     ruleVersion: new Date().toISOString(), enabled: true,
     spec: { name: id, project: { origin }, triggers: [{ kind: "webhook", hookId }], sizeId: "small",
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Review changes." } },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Review changes." } },
   });
   expect((await register("unrelated", "github.com/acme/elsewhere", "another-hook")).status).toBe(200);
   const hookId = "hosted-hook";
@@ -360,7 +360,7 @@ it("counts registration and manual runs once and rechecks soft limits on the una
   const rule = {
     ruleVersion: new Date().toISOString(), enabled: true,
     spec: { name: "nightly", project: { origin: project.remote }, triggers: [{ kind: "manual" }, { kind: "webhook", hookId }], sizeId: "medium",
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Review changes." } },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Review changes." } },
   };
   const registered = await send("PUT", "/cloud/automations/nightly", rule);
   expect(registered.status).toBe(200);

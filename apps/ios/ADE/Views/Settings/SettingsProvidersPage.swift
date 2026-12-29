@@ -1469,7 +1469,6 @@ struct SettingsProviderDetailPage: View {
   @State private var modelsExpanded = false
   @State private var modelQuery = ""
   @State private var savingProject = false
-  @State private var cloudAwakeSubscriptions: [String: Bool] = [:]
   /// The account's keys, for the computer menu's one line on each computer.
   @StateObject private var accountKeys = AccountProviderKeysStore()
   /// Goes up when a key changed on this page, so the menu reads it again.
@@ -1541,18 +1540,12 @@ struct SettingsProviderDetailPage: View {
     }
     .adeToast($toast)
     .task(id: provider.id) {
-      cloudAwakeSubscriptions = [:]
       if projectLink != nil && !machineFirst { await loadUsage() }
     }
     .task(id: accountKeysToken) {
       guard machineFirst else { return }
       await accountKeys.load(using: accountApiKeyHost)
     }
-    // A cloud computer that slept or went away says nothing about sign-ins now.
-    .onChange(of: awakeCloudIds) { _, awake in
-      cloudAwakeSubscriptions = cloudAwakeSubscriptions.filter { awake.contains($0.key) }
-    }
-    .onDisappear { cloudAwakeSubscriptions = [:] }
     .sheet(isPresented: $signingIn) {
       makeProviderSignInSheet(
         provider: provider,
@@ -2085,12 +2078,6 @@ struct SettingsProviderDetailPage: View {
     onChanged()
   }
 
-  private var awakeCloudIds: Set<String> {
-    Set(syncService.cloudServerInstances
-      .filter { !$0.isGone && !$0.isBorrowed && $0.botId == nil && isCloudComputerAvailable($0) }
-      .map(\.id))
-  }
-
   private var apiKeyMachineOptions: [IntegrationMachineOption] {
     integrationMachineOptions(account: AccountService.shared, syncService: syncService)
   }
@@ -2122,7 +2109,6 @@ struct SettingsProviderDetailPage: View {
       machineBar
     }
     if let selected, selected.kind == .cloud {
-      let awakeIds = awakeCloudIds
       // Cloud API key section sits ABOVE the cloud computers list for all
       // three upgraded providers (claude, codex, antigravity), independent of catalog load.
       SettingsCloudNativeApiKeySection(
@@ -2131,8 +2117,6 @@ struct SettingsProviderDetailPage: View {
         catalogProvider: provider.catalog,
         accountKeyHost: accountApiKeyHost,
         machineOptions: scopeMachines,
-        awakeCloudCount: awakeIds.count,
-        awakeSubscriptionSignedIn: cloudAwakeSubscriptions.filter { awakeIds.contains($0.key) },
         onChanged: keysChanged
       )
       SettingsProviderCloudComputers(
@@ -2140,9 +2124,6 @@ struct SettingsProviderDetailPage: View {
         provider: account,
         antigravityRoute: $antigravityRoute,
         machineOptions: scopeMachines,
-        onAwakeSubscriptionChange: { instanceId, hasSub in
-          cloudAwakeSubscriptions[instanceId] = hasSub
-        },
         onChanged: onChanged
       )
       modelsSection(models: catalogModels)

@@ -80,8 +80,25 @@ it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPE
     await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
       .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
 
-    // Removing ChatGPT auth.json allows the pure ambient OPENAI_API_KEY route.
+    // A restart can lose the old provisioning fingerprint. Do not adopt
+    // this file as a new chat route or change the original login.
+    const oldLogin = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "fixture-untracked" });
+    fs.writeFileSync(path.join(codexHome, "auth.json"), oldLogin);
+    await expect(service.updateSession(change)).rejects.toThrow(/API key in its login file/);
+    expect(fs.readFileSync(path.join(codexHome, "auth.json"), "utf8")).toBe(oldLogin);
+    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
+
+    // A provisioning variable alone cannot authorize spend, even without a login.
     fs.unlinkSync(path.join(codexHome, "auth.json"));
+    await expect(service.updateSession(change)).rejects.toThrow(/only run in a CLI session/);
+    vi.stubEnv("ANTHROPIC_API_KEY", "fixture-ambient");
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "fixture-token");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", codexHome);
+    vi.stubEnv("ANTHROPIC_BASE_URL", "https://api.anthropic.com");
+    await expect(service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" }))
+      .rejects.toThrow(/only run in a CLI session/);
+    // A configured custom endpoint remains available.
+    vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example.invalid/v1");
     const allowed = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
     expect(allowed.provider).toBe("codex");
     await service.updateSession(change);
@@ -110,6 +127,19 @@ it.each(["claude", "codex"] as const)("pins the %s key only for new chats that s
   const create = () => service.createSession({ laneId: "lane-1", provider, model: provider === "claude" ? "opus" : "gpt-5.4" });
   try {
     const store = accounts.getMachineProviderInstanceStore();
+    const cloudArgs = { laneId: "lane-1", provider, model: provider === "claude" ? "opus" : "gpt-5.4",
+      credentialId: "default", cloudKeyVersion: "a".repeat(32) };
+    const original = keys.getApiCredentialSummary(provider === "codex" ? "openai" : "anthropic", "default")!;
+    summary.mockReturnValue({ ...original, keyVersion: "b".repeat(32) });
+    await expect(service.createSession(cloudArgs)).rejects.toThrow(/key changed/);
+    summary.mockReturnValue({ ...original, keyVersion: cloudArgs.cloudKeyVersion });
+    const opening = await service.createSession(cloudArgs);
+    expect(opening.credentialId).toBe("default");
+    summary.mockReturnValue({ ...original, keyVersion: "b".repeat(32) });
+    await expect(service.sendMessage({ sessionId: opening.id, text: "Continue", cloudKeyVersion: cloudArgs.cloudKeyVersion },
+      { awaitDispatch: true })).rejects.toThrow(/key changed/);
+    expect((await service.getSessionSummary(opening.id))?.status).not.toBe("active");
+    summary.mockReturnValue(original);
     expect((await create()).credentialId).toBeFalsy();
     store.setProviderSettings(provider, { preferApiKey: true });
     if (provider === "claude") vi.stubEnv("ANTHROPIC_BASE_URL", "https://gateway.example");

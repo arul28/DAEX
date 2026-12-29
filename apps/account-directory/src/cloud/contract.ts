@@ -2501,6 +2501,12 @@ type CloudChatRowTextSetting = (typeof CLOUD_CHAT_ROW_TEXT_SETTINGS)[number];
  * (for example `reasoningEffort: null` is the model's default level).
  */
 export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, string | null>> & {
+  /** Account key selection only. Never copy a secret or a device-specific credential id. */
+  credentialId?: "default" | null;
+  /** A device-only key must be reselected on the destination. */
+  requiresLocalKey?: true;
+  /** A restore must not turn automation work into a personal subscription chat. */
+  inheritedUnattended?: true;
   fastMode?: boolean;
   fastTier?: "ultrafast" | null;
 };
@@ -2525,6 +2531,11 @@ export function cloudChatRowSettingsOf(value: unknown): CloudChatRowSettings | n
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const settings: CloudChatRowSettings = {};
+  if (record.inheritedUnattended === true || record.surface === "automation" || record.automationId || record.automationRunId) {
+    settings.inheritedUnattended = true;
+  }
+  if (record.credentialId === "default" || record.credentialId === null) settings.credentialId = record.credentialId;
+  else if (record.requiresLocalKey === true || (typeof record.credentialId === "string" && record.credentialId.trim())) settings.requiresLocalKey = true;
   for (const key of CLOUD_CHAT_ROW_TEXT_SETTINGS) {
     const entry = record[key];
     if (entry === null) settings[key] = null;
@@ -4311,6 +4322,8 @@ export type CloudServerLaunchRequest = {
   /** A tracked CLI on a lane. Kept as kind "lane" for older readers. */
   cli?: {
     provider: string;
+    /** The revision checked by the server for an explicitly chosen native key. */
+    cloudKeyVersion?: string;
     modelId: string;
     prompt: string;
     messageId?: string;
@@ -4321,6 +4334,10 @@ export type CloudServerLaunchRequest = {
     provider: string;
     modelId: string;
     credentialId?: "default";
+    /** Client's one-time selection. A constraint on the current key, never evidence of eligibility. */
+    expectedCloudKeyVersion?: string;
+    /** Server-pinned native key generation, never a credential or a hint. */
+    cloudKeyVersion?: string;
     effort?: string | null;
     /** The chat's permission mode (`AgentChatCreateArgs.permissionMode`). */
     permissions: string;
@@ -5079,10 +5096,17 @@ export type CloudLaunchJoinResult =
   | { url: string; joinExpiresAt?: number }
   | { ok: true; state: CloudLaunchState; joinExpiresAt?: number };
 
+// Only opaque versions issued by the key store, account metadata or the
+// relay (ciphertext revision). Timestamps alone cannot identify a replacement.
+export function isCloudKeyVersion(value: unknown): value is string {
+  return typeof value === "string"
+    && /^(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|vault:[a-f0-9]{64})$/.test(value);
+}
+
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
   /** Confirm the native route before the first chat starts so retries keep it. */
-  selectedKey?: { provider: string; credentialId: "default" };
+  selectedKey?: { provider: string; credentialId: "default"; cloudKeyVersion: string };
   /** Actual checkout id reported by a primary-aware brain. */
   laneId?: string;
   state?: "joined" | "waiting_for_sign_in" | "running" | "done" | "failed";
@@ -5286,6 +5310,7 @@ export type CloudRemoteSignInStatus = {
 /** One sign-in the account vault keeps for ADE Cloud. Never its value. */
 export type CloudAccountSignIn = {
   useWhenSignedOut?: boolean;
+  useForCloudChats?: boolean;
   rejectedAt?: string | null;
   rejectedReason?: string | null;
   keyVersion?: string;
@@ -5417,7 +5442,7 @@ export type CloudAutomationSpec = {
   /** With a `shapeId`, the nearest tier, as in `CloudServerLaunchRequest`. */
   sizeId: CloudTierId;
   shapeId?: string;
-  chat: { provider: string; modelId: string; effort?: string | null; permissions: string; fast?: boolean; prompt: string };
+  chat: { provider: string; modelId: string; credentialId?: "default"; effort?: string | null; permissions: string; fast?: boolean; prompt: string };
   /** A new lane each run, from this branch's pushed copy (the default branch when null). */
   lane?: { from?: string | null } | null;
   /** The storm stop (default 6) and whether a run's computer stays after it (default: freed, the lane kept). */

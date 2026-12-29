@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
 import { defaultUnattendedModelId as defaultModelId } from "../../../../shared/unattendedModel";
 import type { ModelConfig, OpenProjectBinding, ThinkingLevel } from "../../../../shared/types";
@@ -6,7 +6,7 @@ import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentia
 import { useAccountScope } from "../../../state/accountScopedStorage";
 import { useAppStore } from "../../../state/appStore";
 import { AutomationKeyLine, UnattendedKeySheet, unattendedProviderOf, type UnattendedProvider } from "../../shared/UnattendedSignIn";
-import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
+import { ModelPicker, type ModelPickerOpenTarget } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
 import { labelCls } from "../designTokens";
 import { permissionControlsForModel } from "../permissionControls";
@@ -127,14 +127,22 @@ export function AgentStepEditor({
 
   const tabPin = useAppStore(state => state.projectBinding);
   const home = runtimePin ?? tabPin;
+  // A lane named by a trigger variable is known only when the rule runs.
+  const laneId = step.targetLaneId && !step.targetLaneId.includes("{{") ? step.targetLaneId : null;
   const credentialId = step.modelConfig?.credentialId;
   const usesDefaultKey = credentialId === DEFAULT_API_CREDENTIAL_ID;
   // A custom setup or a named key is its own route and needs nothing here.
   const keyProvider = step.modelConfig?.presetId || (credentialId && !usesDefaultKey) ? null : unattendedProviderOf(modelId);
-  const usingKeyFor = usesDefaultKey ? keyProvider : null;
-  const [keySheet, setKeySheet] = useState<{ provider: UnattendedProvider; modelId: string; scope: string } | null>(null);
-  // An open sheet belongs to one account and computer: a key typed for one is never saved for another.
+  const [keySheet, setKeySheet] = useState<{ provider: UnattendedProvider; scope: string; fromPicker: boolean } | null>(null);
+  // An open sheet and a chosen key belong to one account and computer: neither follows the step to another.
   const keyScope = JSON.stringify([useAccountScope(), home?.key ?? null]);
+  const [chosenKeys, setChosenKeys] = useState<{ scope: string; providers: readonly UnattendedProvider[] }>({ scope: keyScope, providers: [] });
+  const keysInUse = [...new Set([
+    ...(chosenKeys.scope === keyScope ? chosenKeys.providers : []),
+    ...(usesDefaultKey && keyProvider ? [keyProvider] : []),
+  ])];
+  const [pickerRequest, setPickerRequest] = useState<{ key: number; target: ModelPickerOpenTarget } | null>(null);
+  const pickerRequestCount = useRef(0);
   const setModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
     // A new selection replaces the previous route, even for the same model.
     const next: ModelConfig = {
@@ -145,11 +153,11 @@ export function AgentStepEditor({
     };
     onChange({ ...step, modelConfig: next });
   };
-  // Another model of the same provider stays on the key the person chose. Nothing else picks a key.
-  const pickModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
-    const keepsKey = !selection?.presetId && !selection?.credentialId
-      && usingKeyFor !== null && unattendedProviderOf(nextId) === usingKeyFor;
-    setModel(nextId, keepsKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : selection);
+  // Only this puts the job on a key: saving one does not. It covers the model
+  // the step already has, and the provider's others until the computer changes.
+  const chooseKey = (provider: UnattendedProvider) => {
+    setChosenKeys({ scope: keyScope, providers: [...new Set([...keysInUse, provider])] });
+    if (provider === keyProvider && !usesDefaultKey) setModel(modelId, { credentialId: DEFAULT_API_CREDENTIAL_ID });
   };
   const setEffort = (effort: string | null) => {
     const next: ModelConfig = {
@@ -190,9 +198,18 @@ export function AgentStepEditor({
           <span className={labelCls}>Model</span>
           <ModelPicker
             value={modelId}
-            onChange={pickModel}
+            onChange={setModel}
             hidePermissionRail
-            unattendedKeys={{ home, usingKeyFor, onOpenKey: (provider, forModel) => setKeySheet({ provider, modelId: forModel, scope: keyScope }) }}
+            {...(runtimePin ? { runtimePin } : {})}
+            unattendedKeys={{
+              home,
+              laneId,
+              keysInUse,
+              onUseKey: chooseKey,
+              onOpenKey: (provider) => setKeySheet({ provider, scope: keyScope, fromPicker: true }),
+            }}
+            {...(pickerRequest ? { openRequestKey: pickerRequest.key, openRequestTarget: pickerRequest.target } : {})}
+            onOpenRequestHandled={() => setPickerRequest(null)}
             className="flex min-w-0"
             triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
@@ -203,7 +220,7 @@ export function AgentStepEditor({
             modelId={modelId}
             reasoningEffort={step.modelConfig?.thinkingLevel ?? null}
             onChange={setEffort}
-            triggerClassName="w-full justify-between"
+            triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
         </div>
         <PermissionPicker step={step} onChange={onChange} />
@@ -214,17 +231,22 @@ export function AgentStepEditor({
           key={`${keyProvider}:${keyScope}`}
           provider={keyProvider}
           home={home}
+          laneId={laneId}
           selected={usesDefaultKey}
-          onUse={() => setModel(modelId, { credentialId: DEFAULT_API_CREDENTIAL_ID })}
-          onOpenKey={() => setKeySheet({ provider: keyProvider, modelId, scope: keyScope })}
+          onUse={() => chooseKey(keyProvider)}
+          onOpenKey={() => setKeySheet({ provider: keyProvider, scope: keyScope, fromPicker: false })}
         />
       ) : null}
       {keySheet && home && keySheet.scope === keyScope ? (
         <UnattendedKeySheet
           provider={keySheet.provider}
           home={home}
-          // The model the key was added for. The line under it then offers the key.
-          onSaved={() => { if (keySheet.modelId !== modelId) pickModel(keySheet.modelId); }}
+          // Back to the list the key was added from, which now offers it.
+          onSaved={() => {
+            if (!keySheet.fromPicker) return;
+            pickerRequestCount.current += 1;
+            setPickerRequest({ key: pickerRequestCount.current, target: { kind: "provider", rail: keySheet.provider === "claude" ? "anthropic" : "openai" } });
+          }}
           onClose={() => setKeySheet(null)}
         />
       ) : null}

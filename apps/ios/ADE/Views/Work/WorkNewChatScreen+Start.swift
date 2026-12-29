@@ -19,7 +19,7 @@ extension WorkNewChatScreen {
     issues: [RemoteJSONValue] = [],
     existingBranch: String? = nil
   ) async -> Bool {
-    guard !cloudClaude || sessionMode == .cli else { return false }
+    guard !cloudCliBlocked else { return false }
     var pick = cloudPick
     // Before anything starts: the time left, a CLI, or a sign-in only the desktop can make.
     if let refusal = pick.refusal(opener: opener, cloudStore: cloudStore) {
@@ -46,7 +46,7 @@ extension WorkNewChatScreen {
     // The first message on a DAEX Free Model asks about its ads first; a no sends nothing.
     guard await askFreeModelsIfNeeded() else { return false }
     // The person signed out meanwhile: nothing starts for the next account.
-    guard pendingSubmission.submission(submission.id) != nil else { return false }
+    guard pendingSubmission.submission(submission.id) != nil, !cloudCliBlocked else { return false }
     // Tracking left off can move the model: the Mac's refusal reads the one that sends.
     pick = cloudPick
     guard let entry = cloudProviderEntry, entry.models.contains(where: { $0.id == modelId }) else {
@@ -86,6 +86,8 @@ extension WorkNewChatScreen {
       modelId: modelId,
       cli: sessionMode == .cli,
       credentialId: cloudCredentialId,
+      expectedCloudKeyVersion: selectedCloudKeyVersion,
+      disableAutomaticApiKey: googleSignInForCloudChat,
       effort: reasoningEffort,
       // Only a model ADE Cloud runs fast; the saved preference stays.
       fast: codexFastMode && cloudModelRunsFast,
@@ -135,7 +137,7 @@ extension WorkNewChatScreen {
     guard !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) else { return false }
     guard !opener.isEmpty && !modelId.isEmpty else { return false }
     guard startPlaceIsReady else { return false }
-    guard settleStartMode() else { return false }
+    guard settleStartMode(), !cloudCliBlocked else { return false }
     // The person signed out meanwhile: nothing starts for the next account.
     guard pendingSubmission.submission(submission.id) != nil else { return false }
     let routedRepo: WorkRemoteMachineRepo?
@@ -162,7 +164,7 @@ extension WorkNewChatScreen {
     }
     // A computer's DAEX Free Models need the same answers as DAEX Cloud's.
     guard await askFreeModelsIfNeeded(),
-          pendingSubmission.submission(submission.id) != nil else { return false }
+          pendingSubmission.submission(submission.id) != nil, !cloudCliBlocked else { return false }
     // Everything the start reads is fixed here: a late tap on the machine
     // pill, the lane or the issue list never moves a step that runs later.
     let request: WorkChatStartRequest
@@ -179,6 +181,8 @@ extension WorkNewChatScreen {
         modelOption: selectedModelOption,
         presetId: selectedPreset?.id,
         credentialId: cloudCredentialId,
+        cloudKeyVersion: selectedCloudKeyVersion,
+        disableAutomaticApiKey: googleSignInForCloudChat,
         // The raw id, not the resolved row: a failed refresh empties the rows,
         // but the pick is still the account the machine should resolve.
         accountId: selectedLaunchAccountId,
@@ -219,6 +223,8 @@ extension WorkNewChatScreen {
       codexFastMode: request.codexFastMode,
       presetId: request.presetId,
       credentialId: request.credentialId,
+      cloudKeyVersion: request.cloudKeyVersion,
+      disableAutomaticApiKey: request.disableAutomaticApiKey,
       piMetadata: request.piMetadata,
       wire: request.wire,
       projectId: activeProjectId,

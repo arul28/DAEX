@@ -29,7 +29,7 @@ import { botNoticeLine } from "./botPush";
 import { cloudSizeFieldsOf } from "./cloudTiers";
 import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "./ctoAccountCopy";
 import type { CtoHomeMachineRecord } from "./ctoHomeMachine";
-import { getModelById, resolveChatProviderForDescriptor } from "./modelRegistry";
+import { getModelById, resolveChatProviderForDescriptor, resolveModelAlias } from "./modelRegistry";
 import { DEFAULT_API_CREDENTIAL_ID } from "./types/apiCredentials";
 import {
   CTO_PERSONALITIES,
@@ -602,7 +602,7 @@ const isNonEmptyString = (value: unknown): value is string => typeof value === "
 const isStringOrNull = (value: unknown): value is string | null => value === null || typeof value === "string";
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-function stampOf(row: BotRegistryRowInput): number {
+export function botRegistryRowStamp(row: BotRegistryRowInput): number {
   const parsed = row.updatedAt ? Date.parse(row.updatedAt) : Number.NaN;
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
@@ -784,7 +784,7 @@ function readHome(value: unknown): BotHome | undefined {
 export function botBrainNativeProvider(modelId: string | null | undefined): "claude" | "codex" | null {
   const id = modelId?.trim();
   if (!id) return null;
-  const descriptor = getModelById(id);
+  const descriptor = getModelById(id) ?? resolveModelAlias(id);
   if (descriptor) {
     const provider = resolveChatProviderForDescriptor(descriptor).provider;
     return provider === "claude" || provider === "codex" ? provider : null;
@@ -904,7 +904,7 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
   for (const row of rows) {
     if (row.scope !== BOT_SETTING_SCOPE || typeof row.key !== "string" || !row.key.startsWith(BOT_SETTING_KEY_PREFIX)) continue;
     const held = newest.get(row.key);
-    if (!held || stampOf(row) >= stampOf(held)) newest.set(row.key, row);
+    if (!held || botRegistryRowStamp(row) >= botRegistryRowStamp(held)) newest.set(row.key, row);
   }
 
   const skipped: BotRowSkip[] = [];

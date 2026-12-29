@@ -480,8 +480,30 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let saved: Bool
   /// When the account saved it (ms); nil when it has none, or the server doesn't know.
   let savedAt: Double?
+  /// A selection expires when the key is replaced, even when its eligibility stays the same.
+  let keyVersion: String?
+  /// Separate opt-in for new interactive Cloud chats. Nil from an older server.
+  let useForCloudChats: Bool?
+  /// When the provider refused the key. Verification or replacement clears it. Nil from an older server.
+  let rejectedAt: String?
+  /// The server's verdict: a chat with no picked key may run on it. Nil from an older server.
+  let eligibleForAutomaticUse: Bool?
+  /// The server's verdict: a chat that picks this key may run on it. Nil from an older server.
+  let eligibleForExplicitUse: Bool?
 
-  private enum CodingKeys: String, CodingKey { case id, label, providers, keyName, keyUrl, saved, savedAt }
+  /// What this key can do for a new chat (see `keyState`).
+  var keyState: CloudSignInKeyState {
+    guard saved else { return .absent }
+    if rejectedAt != nil { return .rejected }
+    if eligibleForExplicitUse == false { return .unknown }
+    // A legacy signed-out preference never grants Cloud billing.
+    if useForCloudChats == true && eligibleForAutomaticUse != false { return .automatic }
+    return .explicit
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse
+  }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -492,6 +514,63 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
     savedAt = c.lenient(Double.self, forKey: .savedAt)
+    keyVersion = c.lenient(String.self, forKey: .keyVersion)
+    useForCloudChats = c.lenient(Bool.self, forKey: .useForCloudChats)
+    rejectedAt = c.lenient(String.self, forKey: .rejectedAt).flatMap { nonEmptyTrimmed($0) }
+    eligibleForAutomaticUse = c.lenient(Bool.self, forKey: .eligibleForAutomaticUse)
+    eligibleForExplicitUse = c.lenient(Bool.self, forKey: .eligibleForExplicitUse)
+  }
+}
+
+/// What a saved DAEX Cloud key can do for a new chat (desktop `readCloudKeys`'s status, the server's `eligibleFor…` verdicts).
+enum CloudSignInKeyState: Equatable {
+  /// Saved, and a chat that picks no key may run on it.
+  case automatic
+  /// Saved, for a chat that picks it only ("manual only").
+  case explicit
+  /// The provider refused it: no chat runs on it.
+  case rejected
+  /// Not saved.
+  case absent
+  /// The account's sign-ins weren't read (or the vault didn't answer): nothing is known.
+  case unknown
+}
+
+/// Opaque vault revision only. Matches the account server's isCloudKeyVersion.
+struct CloudKeyVersion: Equatable, Sendable {
+  let value: String
+  init?(_ raw: String?) {
+    guard let raw, [32, 36, 70].contains(raw.utf8.count),
+          raw.range(of: #"\A(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|vault:[a-f0-9]{64})\z"#,
+                    options: .regularExpression) != nil else { return nil }
+    value = raw
+  }
+}
+
+extension CloudAccountSignIns {
+  /// A fresh explicit choice must name exactly one usable credential revision.
+  func launchKeyVersion(_ id: String) -> CloudKeyVersion? {
+    guard !unknown, ["claude", "codex", "antigravity"].contains(id) else { return nil }
+    let rows = signIns.filter { $0.id == id }
+    guard rows.count == 1, let row = rows.first, row.saved, row.rejectedAt == nil,
+          row.eligibleForExplicitUse == true else { return nil }
+    return CloudKeyVersion(row.keyVersion)
+  }
+
+  func launchKeyState(_ id: String) -> CloudSignInKeyState {
+    let state = keyState(id)
+    guard state == .automatic || state == .explicit else { return state }
+    guard launchKeyVersion(id) != nil else { return .unknown }
+    if state == .automatic, signIns.first(where: { $0.id == id })?.eligibleForAutomaticUse != true {
+      return .explicit
+    }
+    return state
+  }
+
+  /// The key state of the sign-in `id` (`codex`, `claude`, ...). `.unknown` while the vault didn't answer.
+  func keyState(_ id: String) -> CloudSignInKeyState {
+    guard !unknown else { return .unknown }
+    return signIns.first { $0.id == id }?.keyState ?? .absent
   }
 }
 
@@ -694,8 +773,13 @@ extension CloudServerClient {
   /// Zen's), on the same computer (`POST /cloud/launches/:id/free-model`).
   /// An account call, with no pin.
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
-  func switchLaunchModel(_ launchId: String, provider: String, modelId: String) async throws -> CloudLaunchRecord {
-    let body = try JSONEncoder().encode(["provider": provider, "modelId": modelId])
+  func switchLaunchModel(_ launchId: String, provider: String, modelId: String, expectedCloudKeyVersion: CloudKeyVersion? = nil) async throws -> CloudLaunchRecord {
+    var fields = ["provider": provider, "modelId": modelId]
+    if let expectedCloudKeyVersion {
+      fields["credentialId"] = "default"
+      fields["expectedCloudKeyVersion"] = expectedCloudKeyVersion.value
+    }
+    let body = try JSONEncoder().encode(fields)
     return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
   }
 

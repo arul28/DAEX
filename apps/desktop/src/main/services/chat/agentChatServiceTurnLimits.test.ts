@@ -23,7 +23,8 @@ describe("createAgentChatService", () => {
         .filter((payload) => payload.method === "turn/start").length;
 
       it("records only a terminal Codex key refusal against the version that started the runtime", async () => {
-        const { service } = createService();
+        const events: AgentChatEventEnvelope[] = [];
+        const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
         const keys = await import("../ai/apiKeyStore");
         const settings = await import("../ai/accountProviderKeys");
         const key = { provider: "openai", credentialId: "default", label: "Test", source: "store" as const,
@@ -38,12 +39,17 @@ describe("createAgentChatService", () => {
           const turnId = "key-test";
           mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: turnId, status: "inProgress" } } });
           summary.mockReturnValue({ ...key, keyVersion: "after" });
-          const error = { message: "401 Unauthorized", additionalDetails: "invalid_api_key" };
+          const error = { message: "401 Unauthorized: Incorrect API key provided: test-private-suffix", additionalDetails: "invalid_api_key" };
           mockState.emitCodexPayload({ jsonrpc: "2.0", method: "error", params: { turnId, error, willRetry: true } });
           expect(mark).not.toHaveBeenCalled();
           mockState.emitCodexPayload({ jsonrpc: "2.0", method: "error", params: { turnId, error, willRetry: false } });
           mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "failed", error } } });
           await turn;
+          const failures = events.filter(({ event }) => event.type === "error");
+          expect(failures).toHaveLength(1);
+          expect(failures[0]?.event).toMatchObject({ errorInfo: { category: "auth", credentialFailure: "invalid_api_key" } });
+          expect(JSON.stringify(failures)).not.toContain("test-private-suffix");
+          expect(events.some(({ event }) => event.type === "approval_request")).toBe(false);
           expect(mark).toHaveBeenCalledTimes(1);
           expect(mark).toHaveBeenCalledWith({ provider: "openai", credentialId: "default", expectedKeyVersion: "before", reason: "invalid_api_key" });
         } finally {

@@ -26,7 +26,9 @@
  *
  * 0. **Release.** The computer is deleted and its lane kept
  *    (`DELETE /cloud/instances/:id { keepLane: { onlyIfSaved } }`), with no
- *    wake, and only while it rests with every lane's work saved. The server
+ *    wake, and only while it rests with every lane's work saved and no chat of
+ *    the lane sits on another computer of the person's (checked before any
+ *    delete). The server
  *    checks that again right before the delete. A refusal deletes nothing:
  *    the record fails with `wakeInstead`, and the person moves it live. Then
  *    steps 1 to 3 run on the kept lane. This order is safe because the saved
@@ -129,6 +131,7 @@ export type KeptLaneRestoreProject = {
   }>;
   /** Whether a chat or CLI with this id exists on this machine. */
   hasSession: (sessionId: string) => Promise<boolean>;
+  preflightChat?: CloudChatRestoreDeps["preflightChat"];
   restore: CloudChatRestoreDeps["restore"];
   restoreCli: NonNullable<CloudChatRestoreDeps["restoreCli"]>;
   adopt: CloudChatRestoreDeps["adopt"];
@@ -168,6 +171,8 @@ export type KeptLaneRestores = {
  * it can't come here, and the forget would delete it, so it keeps the lane.
  */
 type LaneRow = {
+  model?: string | null;
+  settings?: CloudChatRow["settings"];
   chatId: string;
   title: string | null;
   provider: string | null;
@@ -250,6 +255,7 @@ async function laneRows(
     const own = sameKey(row.machineKey, machineKey);
     rows.push({
       chatId: row.chatId, title: row.title ?? null, provider: row.provider ?? null, kind: "chat",
+      model: row.model, settings: row.settings,
       fromMachineKey: row.machineKey, here: own && await hasSession(row.chatId),
       elsewhere: !own && !fromSource(row.machineKey, row.computer?.state === "deleted"), parentChatId: row.parentChatId ?? null, updatedAt: row.updatedAt,
     });
@@ -500,6 +506,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
             instanceId: null,
             machineKey,
             logger,
+            preflightChat: project.preflightChat,
             restore: project.restore,
             restoreCli: project.restoreCli,
             adopt: project.adopt,
@@ -660,6 +667,33 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         }
         if (!kept.branchRef || !BRANCH.test(branchNameOf(kept.branchRef))) {
           throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't know this lane's branch, so ${BRAND.NAME} can't bring it here.`, "user");
+        }
+        // Before an asleep computer is deleted: a chat whose copy is on another computer of the person's can't come
+        // here, so the move would keep the lane anyway. Reads only; a failed read stops here too, deleting nothing.
+        if (asleep) {
+          const listed = await laneRows(api, machineKey, kept, project.hasSession, logger);
+          const elsewhere = listed.rows.filter((row) => row.elsewhere).length;
+          if (elsewhere > 0) {
+            throw new AdeExpectedError(
+              `${elsewhere === 1 ? "A chat of this lane is" : `${elsewhere} chats of this lane are`} on another computer of yours now. Finish ${elsewhere === 1 ? "its" : "their"} move there, then try again. Nothing was deleted.`,
+              "user",
+            );
+          }
+          // A kept copy is a recovery path, not permission to release a
+          // computer before checking that its chats can run here.
+          if (!listed.complete) throw new AdeExpectedError("Couldn't check every chat in this lane. Nothing was deleted.", "user");
+          if (project.preflightChat) {
+            for (const row of listed.rows) {
+              if (row.here || row.kind !== "chat") continue;
+              if (!row.model) throw new AdeExpectedError("Couldn't check a saved model in this lane. Nothing was deleted.", "user");
+              await project.preflightChat(row.model, {
+                presetId: row.settings?.presetId ?? undefined,
+                credentialId: row.settings?.credentialId ?? undefined,
+                requiresLocalKey: row.settings?.requiresLocalKey,
+                inheritedUnattended: row.settings?.inheritedUnattended,
+              });
+            }
+          }
         }
         const at = now();
         const record: CloudKeptLaneRestoreRecord = {

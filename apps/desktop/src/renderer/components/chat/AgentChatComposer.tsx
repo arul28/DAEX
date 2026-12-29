@@ -2696,6 +2696,7 @@ function AgentChatComposerImpl({
   allowAttachmentOnlySubmit = false,
   pinnedLinearIssue = null,
   pendingInput,
+  rejectedCloudKey,
   timedOutInput,
   timedOutError,
   onRetryTimedOut,
@@ -2802,8 +2803,11 @@ function AgentChatComposerImpl({
   onOpenAiSettings,
   aboveComposerSlot,
   cloudChatMode = false,
+  cloudKeyScope,
   cloudClaudeKeySaved = false,
   cloudCodexKeySaved = false,
+  cloudClaudeKeyDefault = false,
+  cloudCodexKeyDefault = false,
   sendBlockedReason = null,
   onSendBlocked,
   sendBlockExempt,
@@ -3042,6 +3046,7 @@ function AgentChatComposerImpl({
   allowAttachmentOnlySubmit?: boolean;
   pinnedLinearIssue?: LaneLinearIssue | null;
   pendingInput: PendingInputRequest | null;
+  rejectedCloudKey?: boolean;
   /**
    * Every blocking card waiting in this chat, in order. With more than one,
    * the composer lists them (who asks, what) and `onSelectPendingInput` opens
@@ -3267,8 +3272,11 @@ function AgentChatComposerImpl({
    */
   aboveComposerSlot?: React.ReactNode;
   cloudChatMode?: boolean;
+  cloudKeyScope?: string;
   cloudClaudeKeySaved?: boolean;
   cloudCodexKeySaved?: boolean;
+  cloudClaudeKeyDefault?: boolean;
+  cloudCodexKeyDefault?: boolean;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
    * its provider is not signed in). The typed text stays; Enter does nothing
@@ -10188,8 +10196,11 @@ function AgentChatComposerImpl({
         <>
           <ModelPicker
             cloudChatMode={cloudChatMode}
+            cloudKeyScope={cloudKeyScope}
             cloudClaudeKeySaved={cloudClaudeKeySaved}
             cloudCodexKeySaved={cloudCodexKeySaved}
+            cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+            cloudCodexKeyDefault={cloudCodexKeyDefault}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
               onParallelSlotModelChange(parallelConfiguringIndex, next, options)}
@@ -10256,8 +10267,11 @@ function AgentChatComposerImpl({
           >
           <ModelPicker
             cloudChatMode={cloudChatMode}
+            cloudKeyScope={cloudKeyScope}
             cloudClaudeKeySaved={cloudClaudeKeySaved}
             cloudCodexKeySaved={cloudCodexKeySaved}
+            cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+            cloudCodexKeyDefault={cloudCodexKeyDefault}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
             // context chip.
@@ -10376,7 +10390,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudClaudeKeySaved, cloudCodexKeySaved, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeySaved, cloudCodexKeySaved, cloudClaudeKeyDefault, cloudCodexKeyDefault, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -11763,6 +11777,21 @@ function AgentChatComposerImpl({
 
         const login = claudeCloudSignInTarget(askQuestionRequest);
         if (askQuestionRequest && login) {
+          // An older Cloud host may already be waiting on an OAuth answer.
+          // Decline that obsolete request without waking a machine to sign in.
+          if (rejectedCloudKey && !login.launchId) {
+            return (
+              <div className="flex flex-wrap items-center gap-2 text-sm" role="status">
+                <span className="min-w-0 flex-1">The provider rejected the API key. Signing in again won’t fix it.</span>
+                <button type="button" className="rounded-md border border-border px-3 py-1.5 font-medium"
+                  disabled={approvalResponding}
+                  onClick={() => void onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}>
+                  Dismiss sign-in request
+                </button>
+                {pendingInputError && <span role="alert" className="basis-full">{pendingInputError}</span>}
+              </div>
+            );
+          }
           return (
             <CloudClaudeSignIn
               key={pendingCardKey}

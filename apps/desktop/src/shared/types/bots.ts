@@ -300,7 +300,12 @@ export const BOT_REGISTRY_PARTS: readonly BotRegistryPart[] = ["bot", "deleted",
 
 /** One registry write: the part, the bot and that part's value. */
 export type BotRegistryWrite = {
-  [P in BotRegistryPart]: { part: P; botId: BotId; value: BotRegistryPartValues[P] };
+  [P in BotRegistryPart]: {
+    part: P;
+    botId: BotId;
+    /** A Cloud key choice is conditional on the home. The condition is never stored. */
+    value: P extends "brain" ? BotBrain & { cloudOnly?: true } : BotRegistryPartValues[P];
+  };
 }[BotRegistryPart];
 
 /**
@@ -337,6 +342,13 @@ export const BOT_GROUPS_ROW_MAX_CHARS = 16_000;
 export type BotGroupsWrite = { part: "groups"; value: BotGroups };
 /** Everything `bots.registryWrite` takes: one part of one scout, the account's pins or its groups. */
 export type BotRegistryChange = BotRegistryWrite | BotPinsWrite | BotGroupsWrite;
+
+/** Validate a new Scout's home and model together before writing its first row. */
+export type BotRegistryRequest = BotRegistryChange | {
+  part: "create";
+  botId: BotId;
+  value: { record: BotRecord; home: BotHome; project?: BotProjectNote; brain?: BotBrain };
+};
 
 /** A bot as every list shows it: its record joined with its other rows. */
 export type BotSummary = BotRecord & {

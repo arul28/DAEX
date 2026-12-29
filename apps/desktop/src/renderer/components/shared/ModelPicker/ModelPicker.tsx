@@ -201,9 +201,15 @@ export type ModelPickerProps = {
   onServiceTierChange?: (next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
+  /** A DAEX Cloud chat: one line per provider above the models says how Chat can run Claude and Codex there. */
   cloudChatMode?: boolean;
+  /** The saved key can be picked for this chat, also one that is not on by default. */
+  cloudKeyScope?: string;
   cloudClaudeKeySaved?: boolean;
   cloudCodexKeySaved?: boolean;
+  /** A new chat starts on the key without a pick. Never set for a chat that already runs. */
+  cloudClaudeKeyDefault?: boolean;
+  cloudCodexKeyDefault?: boolean;
   allowCliOnlyModels?: boolean;
   /**
    * Whether the Custom rail entry is offered at all. It shows in chat and CLI
@@ -255,7 +261,7 @@ export type ModelPickerProps = {
   modelsFromAccount?: boolean;
   /** Where those models come from, for a resting computer (`useRestingChatModels`). */
   accountModels?: AccountModelsSource | null;
-  /** Automations only: Claude and Codex rows say they need an API key and offer it. A key is used only by its own button. */
+  /** Automations only: holds back models that would run on a subscription, with one key control for each provider. */
   unattendedKeys?: UnattendedKeyPolicy | null;
   className?: string;
   triggerClassName?: string;
@@ -319,8 +325,11 @@ export const ModelPicker = memo(function ModelPicker({
   copilotContextTier = "default",
   onCopilotContextTierChange,
   cloudChatMode = false,
+  cloudKeyScope,
   cloudClaudeKeySaved = false,
   cloudCodexKeySaved = false,
+  cloudClaudeKeyDefault = false,
+  cloudCodexKeyDefault = false,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
@@ -886,8 +895,11 @@ export const ModelPicker = memo(function ModelPicker({
                 refreshErrorProvider={accountOnly ? null : refreshErrorProvider}
                 hidePermissionRail={hidePermissionRail}
                 cloudChatMode={cloudChatMode}
+                cloudKeyScope={cloudKeyScope}
                 cloudClaudeKeySaved={cloudClaudeKeySaved}
                 cloudCodexKeySaved={cloudCodexKeySaved}
+                cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+                cloudCodexKeyDefault={cloudCodexKeyDefault}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
                 harnessLaunchMode={harnessLaunchMode}

@@ -343,6 +343,8 @@ export type TerminalResumeMetadata = {
   credentialId?: string | null;
   /** Chat that spawned this tracked CLI session, independent of terminal ownership. */
   orchestrationParentSessionId?: string;
+  /** Automation ancestry survives a restart or a detached reporting link. */
+  inheritedUnattended?: true;
   /**
    * Agent chat that launched this CLI session when there is no orchestration
    * parent. Passive fact only: it does not nest, wake, or cap permissions.
@@ -611,6 +613,7 @@ export type TerminalSessionSummary = {
    */
   launchedBySessionId?: string;
   spawnKind?: AgentChatSpawnKind;
+  inheritedUnattended?: true;
   /**
    * For a `peer` only: true when a person took it over or moved it out, false
    * when it was started that way. Absent from an older host (`spawnTakeoverMark`).
@@ -864,6 +867,7 @@ export type AuthTerminalFrame = {
 };
 
 type PtyAutomationOrigin = {
+  inheritedUnattended?: true;
   automationId?: string;
   automationRunId?: string;
   surface?: "automation";
@@ -931,6 +935,9 @@ export type PtyCreateArgs = PtyAutomationOrigin & {
    * path-list delimiters native to a pinned remote host.
    */
   runtimeCliLaunch?: {
+    inheritedUnattended?: true;
+    /** Only for the opening launch on an explicitly chosen Cloud API key. */
+    cloudKeyVersion?: string;
     automationId?: string;
     automationRunId?: string;
     surface?: "automation";

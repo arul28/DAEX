@@ -162,11 +162,12 @@ app is renewed by the server (`linearRenewal.ts`); a grant from a person's own
 OAuth app still needs a computer. See
 [linear-integration](./features/linear-integration/README.md#with-no-computer).
 
-**Account sync.** The vault and account settings reach every machine, DAEX
-Cloud included: one API key store (`provider_api_key`), Passwords and secrets,
-eligible provider sign-ins (excluding Claude Code and Codex, which sign in per
-computer), launch defaults and quick slots, and DAEX Cloud always-allow rules
-(`/cloud/limits`). A browser never
+**Account sync.** The vault and account settings sync Passwords and secrets,
+eligible provider sign-ins, launch defaults, quick slots and DAEX Cloud
+always-allow rules (`/cloud/limits`). Claude Code and Codex sign in per computer.
+The provider key store (`provider_api_key`) delivers each key only where the
+person has made it available. Each native key has a separate, default-off
+preference for new interactive Cloud chats. A browser never
 reads a secret value: the push relay answers a request with an `Origin` header
 only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
 them returns a secret. Personal chats stay on their machine.

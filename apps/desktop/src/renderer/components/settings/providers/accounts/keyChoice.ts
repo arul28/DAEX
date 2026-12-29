@@ -27,16 +27,17 @@ export function keyChoice(
   provider: ProviderInstanceProvider,
   instances: readonly ProviderInstance[],
   settings: ProviderInstanceSettings,
-  keys: Pick<ProviderKeyState, "saved" | "environment" | "loading" | "error">,
+  keys: Pick<ProviderKeyState, "saved" | "environment" | "loading" | "error" | "place">,
 ): KeyChoice {
   const smartBalance = provider !== "codex" && settings.smartBalance;
   const held = keys.saved?.here === true && !keys.saved.endpoint ? keys.saved : null;
   const usable = held !== null && providerKeyEligible(held, true);
-  const chosen = !smartBalance && settings.preferApiKey === true;
+  const chosen = keys.place.kind !== "cloud-computer" && !smartBalance && settings.preferApiKey === true;
   const base = instances.find((instance) => instance.isDefault);
   // A key login in Codex's own config is a saved login, so it goes first; one from the environment does not.
   const savedKeyLogin = base?.apiKeyLogin === true && keys.environment.length === 0;
-  const automatic = !smartBalance && !chosen && held !== null && providerKeyEligible(held)
+  // On a cloud computer only the key's own Cloud setting starts new chats on it, also beside a subscription.
+  const automatic = keys.place.kind === "cloud-computer" ? held !== null && held.where !== null && held.useForCloudChats : !smartBalance && !chosen && held !== null && providerKeyEligible(held)
     && !instances.some((instance) => instance.signedIn || instance.environmentLogin || instance.loginBroken)
     && (!base || isBaseProviderInstance(base)) && !savedKeyLogin;
   const missing = chosen && !held && !keys.loading && !keys.error;

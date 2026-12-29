@@ -69,9 +69,10 @@ between steps rather than in a loop. Common requests:
 - **Use another machine's accounts.** Read them with `--machine <name>`, then
   start the chat there: `daex chat create --machine <name> --lane <lane there> --provider claude --instance <account> --model <id> …`.
   For a Claude or ChatGPT/Codex subscription, choose one of the person's own
-  computers signed in to that provider. DAEX Cloud accepts subscriptions in
-  Claude and Codex CLI sessions only (Codex SDK chats require a saved OpenAI
-  API key or custom route). An offline machine can't take chats.
+  computers signed in to that provider. On DAEX Cloud a Claude or ChatGPT/Codex
+  subscription runs only in a CLI session (DAEX's rule, not the provider's);
+  a Codex SDK chat there needs a saved OpenAI API key or custom route. An
+  offline machine can't take chats.
 
 The same login on two machines is one quota; `--all-machines` says so under the
 table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
@@ -92,6 +93,10 @@ daex chat continue-on-account <session>                 # Claude only: an accoun
 daex chat switch-account <session> --account <email>    # a specific Claude or Codex account
 ```
 
+On DAEX Cloud the same CLI-only rule applies: a cloud chat moves onto a
+subscription account only as a CLI session. For an SDK chat there, use an API
+key route or another model.
+
 ## Fallback chain: other models at a limit
 
 A chat can carry a fallback chain: backup models, in order, after its own
@@ -108,6 +113,9 @@ daex chat fallback set --step openai/gpt-6.2-sol --on overloaded,model_unavailab
 daex chat fallback clear --text
 ```
 
+- On DAEX Cloud, a Chat fallback step cannot switch to a Claude or ChatGPT
+  subscription. Use an eligible model on the existing billing route or an
+  explicitly configured API key. A subscription CLI session is separate.
 - `--on <trigger,...>` (comma list or repeated; `all` for every one) picks
   which failures move the chat besides a usage limit (always on):
   `overloaded`, `model_unavailable`, `budget`, `access` (signed out, or the

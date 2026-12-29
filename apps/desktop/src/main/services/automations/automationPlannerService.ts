@@ -1177,7 +1177,7 @@ async function normalizeDraft(args: {
         root,
         { codexConfigToml: route?.codexConfigToml },
       );
-      if (message) issues.push({ level: "error", path, message });
+      if (message) issues.push({ level: "error", path, code: "subscription_not_allowed", message });
     } catch (error) {
       issues.push({ level: "error", path, message: getErrorMessage(error) });
     }

@@ -451,14 +451,79 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertFalse(fleet.isPinned("machine:laptop-id"))
   }
 
-  func testBotUnattendedSubscriptionNoticeDoesNotDefaultUnknownModelsToClaude() {
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "kimi-k2.5"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "kimi-k2.5", provider: "factory"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "gpt-5.3-codex", provider: "droid"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "opencode/anthropic/claude-opus-5-5"))
-    XCTAssertNil(botUnattendedSubscriptionNotice(modelId: "unlisted-model-id"))
-    XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "anthropic/claude-sonnet-4-6")?.contains("Claude subscription") == true)
-    XCTAssertTrue(botUnattendedSubscriptionNotice(modelId: "openai/gpt-5.3-codex")?.contains("ChatGPT or Codex subscription") == true)
+  // MARK: - A scout's API key (billing)
+
+  func testScoutKeyChoiceReadsOnlyNativeModelsAndStaysWithinOneProvider() throws {
+    for id in ["kimi-k2.5", "unlisted-model-id", "opencode/anthropic/claude-opus-5-5", "github-copilot/claude-sonnet-4.6", "claude:work:claude-opus-5-6"] {
+      XCTAssertNil(BotRegistry.nativeProvider(modelId: id), id)
+    }
+    XCTAssertEqual(BotRegistry.nativeProvider(modelId: "anthropic/claude-sonnet-4-6"), .claude)
+    XCTAssertEqual(BotRegistry.nativeProvider(modelId: "openai/gpt-5.3-codex"), .codex)
+    XCTAssertEqual(BotRegistry.nativeProvider(modelId: "claude:default:claude-opus-5-6"), .claude)
+
+    XCTAssertNil(BotBrain(modelId: "anthropic/claude-opus-5-6", reasoningEffort: nil).json["useApiKey"])
+    XCTAssertNil(BotBrain(modelId: "anthropic/claude-opus-5-6", reasoningEffort: nil, useApiKey: false).json["useApiKey"])
+    let onKey = BotBrain(modelId: "anthropic/claude-opus-5-6", reasoningEffort: "high", useApiKey: true)
+    XCTAssertEqual(onKey.json["useApiKey"] as? Bool, true)
+    XCTAssertTrue(BotRegistry.keepsApiKey(onKey, next: "anthropic/claude-opus-5-6"), "a thinking-level change keeps it")
+    XCTAssertFalse(BotRegistry.keepsApiKey(onKey, next: "openai/gpt-5.3-codex"), "another provider's key is never picked for the person")
+
+    let botId = "bot_" + String(repeating: "a", count: 26)
+    let written = try BotRegistry.validate(BotRegistryWrite(part: .brain, botId: botId, value: ["modelId": "opencode/kimi-k2.5", "useApiKey": true] as [String: Any]))
+    XCTAssertNil((written.value as? [String: Any])?["useApiKey"])
+  }
+
+  func testCloudScoutNeedsAChosenWorkingKeyBeforeAnyRowIsPlanned() throws {
+    let botId = "bot_" + String(repeating: "a", count: 26)
+    let stamp = "2026-12-29T00:00:00.000Z"
+    let cloud = BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, chosenAt: stamp)
+    let mac = BotHome.machine(deviceId: "mac", name: "Studio", hostname: nil, chosenAt: stamp)
+    let record: [String: Any] = [
+      "v": 1, "id": botId, "kind": "bot", "name": "Scanner", "look": ["animal": "lion", "color": "indigo"],
+      "createdAt": stamp, "createdBy": ["kind": "person"],
+    ]
+    let claude = BotBrain(modelId: "anthropic/claude-opus-5-6", reasoningEffort: nil)
+    let claudeOnKey = BotBrain(modelId: "anthropic/claude-opus-5-6", reasoningEffort: nil, useApiKey: true)
+    let other = BotBrain(modelId: "opencode/kimi-k2.5", reasoningEffort: nil)
+
+    func write(_ part: BotRegistryPart, _ value: Any) -> BotRegistryWrite { BotRegistryWrite(part: part, botId: botId, value: value) }
+    func rows(_ home: BotHome, _ brain: BotBrain) -> [BotRegistryRowInput] {
+      let parts: [(BotRegistryPart, Any)] = [(.bot, record), (.home, home.json), (.brain, brain.json)]
+      return parts.map { BotRegistryRowInput(scope: BotRegistry.scope, key: BotRegistry.settingKey($0.0, botId), value: $0.1, updatedAt: stamp) }
+    }
+    func plan(_ writes: [BotRegistryWrite], _ rows: [BotRegistryRowInput], key: CloudSignInKeyState = .automatic) throws -> Int {
+      try BotRegistry.planBatch(writes, rows: rows, keyState: { _ in key }).count
+    }
+    func create(_ home: BotHome, _ brain: BotBrain) -> [BotRegistryWrite] {
+      [write(.home, home.json), write(.brain, brain.json), write(.bot, record)]
+    }
+
+    // Making one: a saved key alone is never the choice, and a choice alone is not a working key.
+    XCTAssertThrowsError(try plan(create(cloud, claude), []))
+    XCTAssertEqual(try plan(create(cloud, claudeOnKey), [], key: .explicit), 3)
+    for key in [CloudSignInKeyState.rejected, .absent, .unknown] {
+      XCTAssertThrowsError(try plan(create(cloud, claudeOnKey), [], key: key))
+    }
+    XCTAssertEqual(try plan(create(cloud, other), [], key: .absent), 3)
+    XCTAssertEqual(try plan(create(mac, claude), [], key: .absent), 3, "a person's computer runs the subscription")
+
+    // Moving one, with or without the key chosen in the same batch.
+    XCTAssertThrowsError(try plan([write(.home, cloud.json)], rows(mac, claude)))
+    XCTAssertEqual(try plan([write(.home, cloud.json), write(.brain, claudeOnKey.json)], rows(mac, claude)), 2)
+    XCTAssertEqual(try plan([write(.home, mac.json)], rows(cloud, claude), key: .absent), 1)
+
+    // A Cloud choice from an open settings page cannot select the personal
+    // computer's default key, or restore a key another device turned off.
+    let expected = try XCTUnwrap(BotRegistry.parse(rows(cloud, claudeOnKey)).bots.first)
+    let chooseKey = [write(.brain, claudeOnKey.json)]
+    XCTAssertThrowsError(try BotRegistry.planBatch(chooseKey, rows: rows(mac, claudeOnKey), expecting: expected) { _ in .explicit })
+    XCTAssertThrowsError(try BotRegistry.planBatch(chooseKey, rows: rows(cloud, claude), expecting: expected) { _ in .explicit })
+    XCTAssertEqual(try BotRegistry.planBatch(chooseKey, rows: rows(cloud, claudeOnKey), expecting: expected) { _ in .explicit }.count, 1)
+
+    // Changing its model there; a legacy one can still be renamed and get a new computer.
+    XCTAssertThrowsError(try plan([write(.brain, claude.json)], rows(cloud, other)))
+    XCTAssertEqual(try plan([write(.brain, claude.json)], rows(mac, other), key: .absent), 1)
+    XCTAssertEqual(try plan([write(.bot, record), write(.home, cloud.json)], rows(cloud, claude), key: .absent), 2)
   }
 
   // MARK: - Provider settings parity contracts (Stream P3)
@@ -575,7 +640,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
       signedIn: false, apiKeyLogin: true
     )
     XCTAssertEqual(apiKeyAccount.displayName, "API key")
-    XCTAssertEqual(providerAccountDetailLine(apiKeyAccount), "Signed in with API key")
+    XCTAssertEqual(providerAccountDetailLine(apiKeyAccount), "API key detected")
 
     let envAccount = ProviderAccount(
       id: "claude", provider: "claude", label: "Claude", configHome: "/home/claude",
@@ -725,13 +790,22 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertFalse(smartBlocks.inUse)
     XCTAssertFalse(smartBlocks.missing)
 
-    // Cloud tab badge accuracy: never unconditionally "In use".
-    let noneAwake = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 0, awakeSubscriptionSignedIn: [:], isAntigravity: false)
-    XCTAssertNil(noneAwake.activeBadge)
-    let allHaveSub = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": true], isAntigravity: false)
-    XCTAssertNil(allHaveSub.activeBadge)
-    let missingSub = cloudApiKeyCardState(availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false], isAntigravity: true)
-    XCTAssertEqual(missingSub.activeBadge, "New chats")
+    // Only an explicit Cloud preference permits automatic API use.
+    let cloudManual = providerApiKeyChoice(
+      provider: .claude, accounts: [signedOutSlot],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false, preferApiKey: true),
+      keyAvailableHere: true, keysLoading: false, keysError: nil, isCloudComputer: true
+    )
+    XCTAssertFalse(cloudManual.inUse)
+    let cloudDefault = providerApiKeyChoice(
+      provider: .claude, accounts: [signedInSlot], settings: nil,
+      keyAvailableHere: true, keysLoading: false, keysError: nil, useWhenSignedOut: false,
+      isCloudComputer: true, useForCloudChats: true
+    )
+    XCTAssertTrue(cloudDefault.inUse)
+    XCTAssertNil(cloudApiKeyCardState(availableOnCloud: true, isAntigravity: false).activeBadge)
+    XCTAssertNil(cloudApiKeyCardState(availableOnCloud: false, isAntigravity: false, useForCloudChats: true).activeBadge)
+    XCTAssertNotNil(cloudApiKeyCardState(availableOnCloud: true, isAntigravity: true, useForCloudChats: true).activeBadge)
   }
 
   func testSetPreferApiKeyCatchesLegacyDroppedSetting() async {
@@ -932,18 +1006,17 @@ final class ProviderAccountsMachineTests: XCTestCase {
 
     // Cloud badge: rejected and manual-only keys never show "New chats".
     let cloudRejected = cloudApiKeyCardState(
-      availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false],
-      isAntigravity: false, useWhenSignedOut: true, isRejected: true
+      availableOnCloud: true, isAntigravity: false, useForCloudChats: true, isRejected: true
     )
     XCTAssertNil(cloudRejected.activeBadge)
     let cloudManual = cloudApiKeyCardState(
-      availableOnCloud: true, awakeCount: 1, awakeSubscriptionSignedIn: ["vm-1": false],
-      isAntigravity: false, useWhenSignedOut: false, isRejected: false
+      availableOnCloud: true, isAntigravity: false, useForCloudChats: false, isRejected: false
     )
     XCTAssertNil(cloudManual.activeBadge)
 
     // saveAccountProviderApiKey & setProviderApiKeyWhere forward useWhenSignedOut,
     // and testProviderApiKey decodes result and refreshes persisted rejection live.
+    let revision = String(repeating: "a", count: 32)
     var listResponse: [[String: Any]] = [[
       "provider": "anthropic",
       "credentialId": "default",
@@ -953,7 +1026,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
       "availableHere": true,
       "availableOnCloud": true,
       "useWhenSignedOut": false,
-      "keyVersion": "v-1",
+      "keyVersion": revision,
     ]]
     let host = SignInTestHost { action, args in
       switch action {
@@ -962,7 +1035,10 @@ final class ProviderAccountsMachineTests: XCTestCase {
         return listResponse[0]
       case "ai.setProviderApiKeyWhere":
         XCTAssertEqual(args["useWhenSignedOut"] as? Bool, true)
+        XCTAssertEqual(args["expectedKeyVersion"] as? String, revision)
+        XCTAssertEqual(args["useForCloudChats"] as? Bool, true)
         listResponse[0]["useWhenSignedOut"] = true
+        listResponse[0]["useForCloudChats"] = true
         return listResponse[0]
       case "ai.testProviderApiKey":
         listResponse[0]["rejectedAt"] = "2026-12-29T04:10:00Z"
@@ -971,7 +1047,7 @@ final class ProviderAccountsMachineTests: XCTestCase {
           "ok": false,
           "kind": "invalid",
           "message": "Invalid x-api-key",
-          "keyVersion": "v-1",
+          "keyVersion": revision,
         ]
       case "ai.listAccountProviderApiKeys":
         return listResponse
@@ -987,13 +1063,19 @@ final class ProviderAccountsMachineTests: XCTestCase {
     )
     XCTAssertEqual(saved?.useWhenSignedOut, false)
 
+    let unconfirmed = await store.setWhere(
+      provider: .anthropic, whereScope: .everywhere, useForCloudChats: true, using: host
+    )
+    XCTAssertNil(unconfirmed)
     let updated = await store.setWhere(
-      provider: .anthropic, whereScope: .everywhere, useWhenSignedOut: true, using: host
+      provider: .anthropic, whereScope: .everywhere, useWhenSignedOut: true,
+      useForCloudChats: true, expectedKeyVersion: CloudKeyVersion(saved?.keyVersion), using: host
     )
     XCTAssertEqual(updated?.useWhenSignedOut, true)
+    XCTAssertEqual(updated?.startsCloudChats, true)
 
     let testResult = await store.testProviderApiKey(provider: .anthropic, using: host)
-    XCTAssertEqual(testResult, ProviderKeyTestResult(ok: false, kind: .invalid, message: "Invalid x-api-key", keyVersion: "v-1"))
+    XCTAssertEqual(testResult, ProviderKeyTestResult(ok: false, kind: .invalid, message: "Invalid x-api-key", keyVersion: revision))
     XCTAssertEqual(testResult?.displayTone, .crit)
     XCTAssertTrue(store.summary(for: .anthropic)?.isRejected == true)
     XCTAssertEqual(store.summary(for: .anthropic)?.effectiveRejectedReason, "Invalid x-api-key")
@@ -1104,6 +1186,10 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertTrue(picked.startsNewChats(on: manual, signedIn: true, isCloudComputer: false))
     // A cloud computer records the method by itself: nobody picked it there.
     XCTAssertFalse(picked.startsNewChats(on: manual, signedIn: true, isCloudComputer: true))
+    XCTAssertFalse(picked.startsNewChats(on: automatic, signedIn: true, isCloudComputer: true))
+    let cloud = try decodedKey(keyRow("••••1", provider: "antigravity-gemini",
+      extra: ["useWhenSignedOut": false, "useForCloudChats": true]))
+    XCTAssertTrue(reported.startsNewChats(on: cloud, signedIn: false, isCloudComputer: true))
     XCTAssertFalse(picked.startsNewChats(on: rejected, signedIn: true, isCloudComputer: false))
     XCTAssertFalse(picked.startsNewChats(on: automatic, signedIn: false, isCloudComputer: false))
   }
@@ -1212,6 +1298,28 @@ final class ProviderAccountsMachineTests: XCTestCase {
     let slow = GatedHost()
     let fast = FakeHost(responses: ["ai.listAccountProviderApiKeys": [keyRow("••••fast")]])
 
+    // An outage, including after a previously empty read, never confirms absence.
+    let retry = FakeHost(responses: [:])
+    await store.load(using: retry)
+    XCTAssertFalse(store.canAddKey(.anthropic, using: retry))
+    retry.responses["ai.listAccountProviderApiKeys"] = [[String: Any]]()
+    await store.load(using: retry)
+    XCTAssertTrue(store.canAddKey(.anthropic, using: retry))
+    XCTAssertFalse(store.canAddKey(.anthropic, using: fast))
+    for issue in ["unreadable", "separate_cloud_key"] {
+      retry.responses["ai.listAccountProviderApiKeys"] = [
+        keyRow("••••held", extra: ["settingsIssue": issue]), keyRow("••••ok", provider: "openai"),
+      ]
+      await store.load(using: retry)
+      XCTAssertFalse(store.canAddKey(.anthropic, using: retry))
+      XCTAssertNil(store.summary(for: .anthropic))
+      XCTAssertNotNil(store.keyReadError(for: .anthropic))
+      XCTAssertNotNil(store.summary(for: .openai))
+    }
+    retry.responses.removeAll()
+    await store.load(using: retry)
+    XCTAssertFalse(store.canAddKey(.anthropic, using: retry))
+
     // The person changed the computer while the first one still read.
     let first = Task { await store.load(using: slow) }
     await slow.waitUntilAsked()
@@ -1287,5 +1395,77 @@ final class ProviderAccountsMachineTests: XCTestCase {
     let kept = await store.save(provider: .anthropic, key: "fake-key", label: nil, whereScope: .everywhere, useWhenSignedOut: false, using: current)
     XCTAssertEqual(kept?.useWhenSignedOut, false)
     XCTAssertNil(store.errorMessage)
+  }
+
+  /// A billed Cloud choice must identify the same eligible key through first admission.
+  func testCloudKeyRoutesFollowTheServersVerdictsForNewChats() throws {
+    func signIns(_ rows: String, unknown: Bool = false) throws -> CloudAccountSignIns {
+      try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"{"signIns":[\#(rows)],"unknown":\#(unknown)}"#.utf8))
+    }
+    let codexRejected = #"{"id":"codex","providers":["codex"],"saved":true,"useWhenSignedOut":true,"rejectedAt":"2026-12-29T04:00:00Z","eligibleForAutomaticUse":false,"eligibleForExplicitUse":false}"#
+    let codexManual = #"{"id":"codex","providers":["codex"],"saved":true,"keyVersion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","useWhenSignedOut":false,"eligibleForAutomaticUse":false,"eligibleForExplicitUse":true}"#
+    let codexAutomatic = #"{"id":"codex","providers":["codex"],"saved":true,"keyVersion":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","useWhenSignedOut":true,"useForCloudChats":true,"eligibleForAutomaticUse":true,"eligibleForExplicitUse":true}"#
+    let claudeSaved = #"{"id":"claude","providers":["claude"],"saved":true,"keyVersion":"vault:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","useForCloudChats":true,"eligibleForAutomaticUse":true,"eligibleForExplicitUse":true}"#
+    let codexOlder = #"{"id":"codex","providers":["codex"],"saved":true}"#
+
+    func decision(_ rows: String, provider: String = "codex", explicit: Bool = false, cli: Bool = false) throws -> WorkCloudChatRoute {
+      WorkCloudChatRoute.resolve(onCloud: true, provider: provider, credentialId: explicit ? "default" : nil,
+                                 keyState: try signIns(rows).launchKeyState(provider), cli: cli)
+    }
+    XCTAssertEqual(try decision(codexRejected, explicit: true), .rejected)
+    XCTAssertEqual(try decision(codexRejected), .rejected)
+    // An existing Cloud computer can offer a named CLI account. Switching
+    // to it cancels the previous one-chat key, even on a key-capable model.
+    for provider in ["codex", "claude"] {
+      let pickedAccount = WorkCloudChatRoute.credential(
+        onCloud: true, provider: provider, cli: false, modelCredential: "default",
+        accountId: "work", choseKey: true, choseGoogle: false
+      )
+      XCTAssertNil(pickedAccount)
+      XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: provider, credentialId: pickedAccount,
+        keyState: .automatic, accountId: "work"), .chooseKey)
+      XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: provider, credentialId: pickedAccount,
+        keyState: .automatic, cli: true, accountId: "work"), .ready)
+      XCTAssertEqual(WorkCloudChatRoute.credential(onCloud: true, provider: provider, cli: false,
+        modelCredential: nil, choseKey: true, choseGoogle: false), "default")
+    }
+    XCTAssertNil(WorkCloudChatRoute.credential(onCloud: true, provider: "antigravity", cli: false,
+      modelCredential: "default", choseKey: false, choseGoogle: true))
+    XCTAssertEqual(try decision(codexRejected, explicit: true, cli: true), .rejected)
+    XCTAssertEqual(try decision(codexManual), .chooseKey)
+    XCTAssertEqual(try decision(codexManual, explicit: true), .ready)
+    XCTAssertEqual(try decision(codexAutomatic), .ready)
+    XCTAssertEqual(try decision(codexOlder), .unknown)
+    XCTAssertEqual(try decision(codexOlder, explicit: true), .unknown)
+    let revision = String(repeating: "a", count: 32)
+    let confirmed = try signIns(codexManual).launchKeyVersion("codex")
+    XCTAssertEqual(confirmed?.value, revision)
+    XCTAssertNotEqual(confirmed, try signIns(codexAutomatic).launchKeyVersion("codex"))
+    XCTAssertNil(try signIns(codexAutomatic, unknown: true).launchKeyVersion("codex"))
+    XCTAssertEqual(try decision(codexManual + "," + codexAutomatic, explicit: true), .unknown)
+    XCTAssertEqual(try decision(codexManual.replacingOccurrences(of: revision, with: "invalid"), explicit: true), .unknown)
+    XCTAssertEqual(try decision(claudeSaved, provider: "claude"), .ready)
+    XCTAssertEqual(try decision(""), .cliOnly)
+    XCTAssertEqual(try decision("", explicit: true), .missing)
+    XCTAssertEqual(try signIns(codexAutomatic, unknown: true).keyState("codex"), .unknown)
+    XCTAssertEqual(try decision(claudeSaved + "," + codexRejected, provider: "claude", explicit: true), .ready)
+    XCTAssertEqual(try decision(#"{"id":"claude","providers":["claude"],"saved":true,"eligibleForExplicitUse":false}"#, provider: "claude", explicit: true), .unknown)
+
+    // Subscription CLI only: a plain Claude or Codex Chat on Cloud needs a usable key, while the CLI runs on the subscription whatever the key's state.
+    XCTAssertEqual(try decision("", provider: "claude", cli: true), .ready)
+    XCTAssertEqual(try decision(claudeSaved, provider: "claude", cli: true), .ready)
+    XCTAssertEqual(try decision(codexManual, cli: true), .ready)
+    XCTAssertEqual(try decision(codexRejected, cli: true), .ready)
+    XCTAssertEqual(try decision(codexAutomatic, cli: true), .ready)
+
+    // Gemini on Cloud: plain Chat is Google sign-in with or without a key; only a picked key is checked, and a rejected one never falls back.
+    let geminiSaved = #"{"id":"antigravity","providers":["antigravity"],"saved":true,"keyVersion":"dddddddddddddddddddddddddddddddd","useForCloudChats":false,"eligibleForAutomaticUse":false,"eligibleForExplicitUse":true}"#
+    let geminiRejected = #"{"id":"antigravity","providers":["antigravity"],"saved":true,"rejectedAt":"2026-12-29T04:00:00Z","eligibleForAutomaticUse":false,"eligibleForExplicitUse":false}"#
+    XCTAssertEqual(try decision("", provider: "antigravity"), .ready)
+    XCTAssertEqual(try decision(geminiSaved, provider: "antigravity"), .ready)
+    XCTAssertEqual(try decision(geminiRejected, provider: "antigravity"), .ready)
+    XCTAssertEqual(try decision(geminiSaved, provider: "antigravity", explicit: true), .ready)
+    XCTAssertEqual(try decision(geminiRejected, provider: "antigravity", explicit: true), .rejected)
+    XCTAssertEqual(try decision("", provider: "antigravity", explicit: true), .missing)
   }
 }

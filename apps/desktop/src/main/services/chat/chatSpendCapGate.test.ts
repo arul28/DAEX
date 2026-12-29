@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatSession } from "../../../shared/types";
 import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
 import * as nativeAccounts from "../usage/providerAccountIdentity";
-import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
+import { claudeUnattendedRouteAllowedSync, unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude and Codex turns without a spend cap", () => {
@@ -45,6 +45,33 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       expect(await turn({ ...scout, automationId: "rule" })).toBeTruthy();
       expect(await turn({ ...scout, inheritedUnattended: true })).toBeTruthy();
     }
+  });
+
+  it("keeps the local Scout sign-in for the person's messages, Scout asks and CTO sends, and refuses agent and automation sends", async () => {
+    const { turn } = setup({}, undefined, undefined, undefined, true);
+    const scout = { provider: "claude", identityKey: "cto" } as const;
+    expect(await turn(scout, { text: "Continue" } as RefusedSend)).toBeNull();
+    expect(await turn(scout, { text: "Continue", runtimeActor: null } as unknown as RefusedSend)).toBeNull();
+    expect(await turn(scout, { text: "Continue", runtimeActor: { kind: "cto" } } as unknown as RefusedSend)).toBeNull();
+    expect(await turn(scout, { text: "Ask", metadata: { sentBy: { kind: "bot", botId: "b", name: "Scout", requestId: "r" } } } as RefusedSend)).toBeNull();
+    expect(await turn(scout, { text: "Continue", metadata: { sentBy: { kind: "cto", sessionId: "cto-thread" } } } as RefusedSend)).toBeNull();
+    expect(await turn(scout, { text: "Continue", metadata: { agentRelay: { fromSessionId: "helper" } } })).toBe(UNATTENDED_CLAUDE_NOTICE);
+    expect(await turn(scout, { text: "Continue", metadata: { spawnDispatch: { parentSessionId: "parent", dispatchedAt: new Date().toISOString() } } })).toBe(UNATTENDED_CLAUDE_NOTICE);
+    // An agent's call is never the person's words, even when its chat is not automated.
+    expect(await turn(scout, { text: "Continue", runtimeActor: { kind: "agent", chatSessionId: null } } as unknown as RefusedSend)).toBe(UNATTENDED_CLAUDE_NOTICE);
+    expect(await turn(scout, { text: "Continue", runtimeActor: { kind: "agent", chatSessionId: "work" } } as unknown as RefusedSend)).toBe(UNATTENDED_CLAUDE_NOTICE);
+  });
+
+  it("refuses an automation's message into an existing local Scout on either provider, and a caller cannot forge the mark away", async () => {
+    const { turn, events } = setup({}, undefined, undefined, undefined, true);
+    const stamped = { text: "Run the report", metadata: { automationRun: { automationId: "rule", runId: "run" } } } as RefusedSend;
+    expect(await turn({ provider: "claude", identityKey: "cto" }, stamped)).toBe(UNATTENDED_CLAUDE_NOTICE);
+    expect(await turn({ provider: "codex", identityKey: "cto" }, stamped)).toBe(UNATTENDED_CODEX_NOTICE);
+    expect(events.at(-1)).toMatchObject({ type: "done", status: "failed" });
+    // Any object under `automationRun` marks automation (the gate only denies on it, so no caller gains a bypass).
+    expect(await turn({ provider: "claude", identityKey: "cto" }, { text: "Run", metadata: { automationRun: {} } } as unknown as RefusedSend)).toBe(UNATTENDED_CLAUDE_NOTICE);
+    // A person's message into a plain chat with no automation lineage keeps its own login, as the planner's bound-session rule says.
+    expect(await turn({ provider: "claude", surface: "work" }, stamped)).toBeNull();
   });
 
   it("refuses standalone and Cloud automation runs and Scout retries before the provider starts", async () => {
@@ -182,6 +209,56 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
       expect(await setup({ CLAUDE_CODE_OAUTH_TOKEN: "subscription" }, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
       fs.writeFileSync(path.join(config, "settings.local.json"), JSON.stringify({ apiKeyHelper: " " }));
       expect(await setup({}, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("counts a Claude settings-file API, endpoint, Bedrock or Vertex route and keeps OAuth and bad settings refused", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-settings-route-"));
+    const config = path.join(root, ".claude");
+    const scout = { identityKey: "cto" } as const;
+    // Keep the user's own Claude config out of the check.
+    const isolated = { CLAUDE_CONFIG_DIR: path.join(root, "no-user-config") };
+    const writeSettings = (body: unknown) => fs.writeFileSync(path.join(config, "settings.json"), typeof body === "string" ? body : JSON.stringify(body));
+    try {
+      fs.mkdirSync(config);
+      // Process env alone has no route; the settings file's env supplies it.
+      for (const env of [
+        { ANTHROPIC_API_KEY: "sk-ant-api-settings" },
+        { ANTHROPIC_AUTH_TOKEN: "sk-ant-api-settings" },
+        { ANTHROPIC_BASE_URL: "https://gateway.example.org" },
+        { CLAUDE_CODE_USE_BEDROCK: "1" },
+        { CLAUDE_CODE_USE_VERTEX: "true" },
+      ]) {
+        writeSettings({ env });
+        expect(claudeUnattendedRouteAllowedSync(isolated, root)).toBe(true);
+        expect(unattendedSubscriptionRefusal("claude", isolated, root)).toBeNull();
+        expect(await setup(isolated, undefined, root).turn(scout)).toBeNull();
+      }
+
+      // Explicit OAuth in either source refuses, even beside a settings route.
+      writeSettings({ env: { ANTHROPIC_API_KEY: "sk-ant-api-settings" } });
+      expect(await setup({ CLAUDE_CODE_OAUTH_TOKEN: "subscription" }, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+      writeSettings({ env: { CLAUDE_CODE_OAUTH_TOKEN: "subscription", ANTHROPIC_BASE_URL: "https://gateway.example.org" } });
+      expect(claudeUnattendedRouteAllowedSync(isolated, root)).toBe(false);
+      expect(await setup({}, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+
+      // An explicit empty value in settings clears an ambient key, leaving the login.
+      writeSettings({ env: { ANTHROPIC_API_KEY: "" } });
+      expect(await setup({ ANTHROPIC_API_KEY: "sk-ambient" }, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+
+      // Unsupported, unreadable or non-string settings supply no route.
+      for (const body of [
+        '{ "env": { "ANTHROPIC_API_KEY": "sk-broken"',
+        { env: { CLAUDE_CODE_USE_BEDROCK: "0" } },
+        { env: { ANTHROPIC_API_KEY: true } },
+        { env: { ANTHROPIC_BASE_URL: "file:///tmp/gateway" } },
+      ]) {
+        writeSettings(body);
+        expect(claudeUnattendedRouteAllowedSync(isolated, root)).toBe(false);
+        expect(await setup(isolated, undefined, root).turn(scout)).toBe(UNATTENDED_CLAUDE_NOTICE);
+      }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

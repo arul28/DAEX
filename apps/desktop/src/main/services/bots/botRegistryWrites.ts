@@ -3,14 +3,14 @@
  * settings rows it stands for, checked first.
  *
  * The registry is account data (scope `all`, `shared/botRegistry.ts`), so a
- * write takes no pin and wakes no computer. Two callers share these rules: the
- * desktop window's `IPC.botsRegistryWrite` (main, through the brain's account
- * settings store) and the brain's `bots` action domain (`adeActions/registry.ts`).
- *
- * Pure: no Electron, no store. The caller reads the registry (when the plan
- * needs it) and writes the rows in order.
+ * write takes no pin and wakes no computer. Desktop IPC, hosted web and
+ * the brain's registry and action bus share this planner. Callers provide
+ * account reads (including the non-secret Cloud key summary) and apply
+ * rows in order only after all validation succeeds.
  */
 
+import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
+import type { CloudAccountSignIn } from "../../../../../account-directory/src/cloud/contract";
 import { botBrainRefusal } from "../../../shared/botBrain";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { BRAND } from "../../../shared/brand";
@@ -19,6 +19,7 @@ import {
   BOT_SETTING_SCOPE,
   botBrainNativeProvider,
   botHomeToCtoHomeRecord,
+  botRegistryRowStamp,
   ctoBotIdFor,
   ctoBotScopeFor,
   isSameProject,
@@ -28,6 +29,7 @@ import {
   parseBotGroups,
   parseBotPins,
   parseBotRows,
+  parseBotSettingKey,
   type BotRegistryRowInput,
 } from "../../../shared/botRegistry";
 import { CTO_HOME_SETTING_KEY } from "../../../shared/ctoHomeMachine";
@@ -46,6 +48,7 @@ import {
   type BotRecord,
   type BotRegistryChange,
   type BotRegistryParse,
+  type BotRegistryPart,
   type BotRegistryWrite,
 } from "../../../shared/types/bots";
 
@@ -108,10 +111,13 @@ export function readBotRegistryWrite(raw: unknown): BotRegistryWrite {
   }
   if (part === "brain") {
     const brain = value as Record<string, unknown>;
-    const extra = Object.keys(brain).filter((key) => key !== "modelId" && key !== "reasoningEffort" && key !== "useApiKey");
+    const extra = Object.keys(brain).filter((key) => key !== "modelId" && key !== "reasoningEffort" && key !== "useApiKey" && key !== "cloudOnly");
     if (extra.length) refuse(`That model setting can't be saved for a ${BRAND.BOT_NOUN}: it holds more than a model, effort and API-key choice.`);
     if (brain.useApiKey !== undefined && brain.useApiKey !== true && brain.useApiKey !== false) {
       refuse(`That API-key setting can't be saved for a ${BRAND.BOT_NOUN}.`);
+    }
+    if (brain.cloudOnly !== undefined && (brain.cloudOnly !== true || brain.useApiKey !== true)) {
+      refuse(`Choose a Cloud API key for this ${BRAND.BOT_NOUN}.`);
     }
     if (brain.useApiKey === true && botBrainNativeProvider(brain.modelId as string | null | undefined) === null) {
       refuse(`That API-key setting can't be saved for a ${BRAND.BOT_NOUN}: it is only for a native Claude or Codex model.`);
@@ -123,6 +129,7 @@ export function readBotRegistryWrite(raw: unknown): BotRegistryWrite {
         modelId: (brain.modelId as string | null | undefined) ?? null,
         reasoningEffort: (brain.reasoningEffort as string | null | undefined) ?? null,
         ...(brain.useApiKey === true ? { useApiKey: true as const } : {}),
+        ...(brain.cloudOnly === true ? { cloudOnly: true as const } : {}),
       },
     } as BotRegistryWrite;
   }
@@ -218,6 +225,13 @@ export function planBotRegistryWrite(
   }
 
   let value: unknown = write.value;
+  if (write.part === "brain" && write.value.cloudOnly) {
+    // Older hosts reject the extra field rather than applying Cloud consent
+    // to a Scout that has since moved back to a personal computer.
+    if (live?.home?.kind !== "cloud") refuse(`This ${BRAND.BOT_NOUN} isn't on ${BRAND.CLOUD_NAME}. Check its computer before choosing a key.`);
+    const { cloudOnly: _condition, ...brain } = write.value;
+    value = brain;
+  }
   if (write.part === "project" && live?.kind === "cto" && live.project) {
     // Only project-open migration supplies the folder's device + project
     // scope. An ordinary registry edit cannot move a CTO to another project.
@@ -315,6 +329,19 @@ export function readBotRegistryChange(raw: unknown): BotRegistryChange {
   return { part: "pins", value: { v: 1, ids: readable } } satisfies BotPinsWrite;
 }
 
+/** A creation always publishes the record last. No generic caller can supply unchecked rows. */
+function readBotRegistryRequest(raw: unknown): BotRegistryChange[] {
+  if (!isRecordObject(raw) || raw.part !== "create") return [readBotRegistryChange(raw)];
+  const { botId, value } = raw;
+  if (!isRecordObject(value) || !isRecordObject(value.record) || value.record.kind !== "bot"
+    || value.record.deletedAt || value.record.id !== botId) refuse(`That isn't a new ${BRAND.BOT_NOUN}.`);
+  const writes = [readBotRegistryWrite({ part: "home", botId, value: value.home })];
+  if (value.project !== undefined) writes.push(readBotRegistryWrite({ part: "project", botId, value: value.project }));
+  if (value.brain !== undefined) writes.push(readBotRegistryWrite({ part: "brain", botId, value: value.brain }));
+  writes.push(readBotRegistryWrite({ part: "bot", botId, value: value.record }));
+  return writes;
+}
+
 /** Whether a change is one scout's part (not the account's pins or groups). */
 export function isBotScoutRegistryWrite(change: BotRegistryChange): change is BotRegistryWrite {
   return change.part !== "pins" && change.part !== "groups";
@@ -330,4 +357,194 @@ export function planBotRegistryChange(change: BotRegistryChange, registry: BotRe
   if (change.part === "pins") return [{ scope: BOT_SETTING_SCOPE, key: BOT_PINS_SETTING_KEY, value: change.value }];
   if (change.part === "groups") return [{ scope: BOT_SETTING_SCOPE, key: BOT_GROUPS_SETTING_KEY, value: change.value }];
   return planBotRegistryWrite(change, registry, undefined, linkingLocalScope);
+}
+
+/* ── A batch: every row checked before the first one is written ── */
+
+/**
+ * How a batch is written. `cloudTransfer`: a cloud-to-cloud recovery or
+ * transfer (`cloudScoutHandoff`, a legacy scout of a removed computer) moves a
+ * scout's home onto DAEX Cloud without a choice of its own, so that home move
+ * is not checked (see `planBotRegistryBatch`).
+ */
+export type BotRegistryWriteOptions = { cloudTransfer?: boolean };
+
+/** On a Cloud brain a local device id (including `scouts home this`) still
+ * names a Cloud home. Older records can name the machine key instead. */
+export type ScoutCloudMachine = { deviceId: string | null; machineKey: string | null; instanceId: string | null };
+
+type NativeProvider = NonNullable<ReturnType<typeof botBrainNativeProvider>>;
+type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt">;
+export type ReadScoutCloudKeys = () => Promise<{ unknown: boolean; signIns: CloudKeyStatus[] } | null>;
+
+async function checkCloudKeys(providers: Set<NativeProvider>, read: ReadScoutCloudKeys): Promise<void> {
+  // Account Cloud sign-ins include dedicated slots, scope exclusions and rejection
+  // of this key revision. An explicit Scout choice needs no automatic billing consent.
+  const answer = await read().catch(() => null);
+  if (!answer || answer.unknown !== false || !Array.isArray(answer.signIns)) {
+    throw new AdeExpectedError(`Couldn't confirm the API key on ${BRAND.CLOUD_NAME}. Try again.`, "network");
+  }
+  for (const provider of providers) {
+    const key = answer.signIns.find((entry) => entry?.id === provider);
+    if (key?.method !== "key" || key.saved !== true || key.rejectedAt || key.eligibleForExplicitUse !== true) {
+      const vendor = provider === "claude" ? "Anthropic" : "OpenAI";
+      refuse(`This ${BRAND.BOT_NOUN} needs an available ${vendor} API key on ${BRAND.CLOUD_NAME}. Check the key in Settings or choose another model.`);
+    }
+  }
+}
+
+/** The refusal for a Cloud scout on a native subscription (the CLI-only rule; `unattendedModel.ts` says the same). */
+function cloudSubscriptionRefusal(modelId: string | null, moving = false): string {
+  const subscription = botBrainNativeProvider(modelId) === "codex" ? "ChatGPT or Codex subscription" : "Claude subscription";
+  const reason = `A ${BRAND.BOT_NOUN} on ${BRAND.CLOUD_NAME} can't use a ${subscription}.`;
+  return moving
+    ? `${reason} Choose another provider’s model first. After moving, select this model and its API key in General under Model.`
+    : `${reason} Turn on its API key for this model, or pick another model or a computer of your own.`;
+}
+
+/**
+ * The rows one batch puts on the account, planned as one. Each change is
+ * planned against the registry the earlier ones leave (the store writes them
+ * one after another), so the result is what a sequence of single writes would
+ * leave. Nothing is returned unless the whole batch passes, so a refusal from
+ * any change, or the check below, writes none of it.
+ *
+ * Cloud check (the CLI-only rule): a scout whose final home is DAEX Cloud may
+ * not keep a native Claude or Codex model on the subscription, which is any
+ * native model without both an explicit choice and a usable Cloud key.
+ * The check runs only for a scout the batch
+ * (a) sets a model on, (b) creates, or (c) moves onto Cloud from another home.
+ * A scout already on Cloud whose home a batch leaves alone is not checked, and
+ * neither is a personal or remote personal home, a non-native model, or a home
+ * with no model yet (the app's default is never a native subscription for new
+ * unattended work). The creation order (`home`, then `brain`, then `bot`) is
+ * covered: the model step sees the home row the earlier step wrote.
+ */
+export function planBotRegistryBatch(
+  changes: readonly BotRegistryChange[],
+  rows: readonly BotRegistryRowInput[],
+  options: BotRegistryWriteOptions & {
+    linkingLocalScope?: string | null;
+    readCloudKeys?: ReadScoutCloudKeys;
+    localCloud?: () => ScoutCloudMachine;
+  } = {},
+): BotRegistryRowWrite[] | Promise<BotRegistryRowWrite[]> {
+  if (!changes.some(botRegistryChangeNeedsRegistry)) return changes.flatMap((change) => planBotRegistryChange(change, null));
+  const keyOf = (row: { scope: string; key: string }) => `${row.scope}\u0000${row.key}`;
+  // The newest row of each key, as `parseBotRows` picks it.
+  const current = new Map<string, BotRegistryRowInput>();
+  for (const row of rows) {
+    const held = current.get(keyOf(row));
+    if (!held || botRegistryRowStamp(row) >= botRegistryRowStamp(held)) current.set(keyOf(row), row);
+  }
+  const prior = new Map(current);
+  const liveBefore = parseBotRows([...prior.values()]);
+  const planned: BotRegistryRowWrite[] = [];
+  let local: ScoutCloudMachine | undefined;
+  const matchingLocalCloud = (deviceId: unknown): ScoutCloudMachine | null => {
+    if (!options.localCloud || typeof deviceId !== "string" || !deviceId) return null;
+    local ??= options.localCloud();
+    return deviceId === local.deviceId || deviceId.toLowerCase() === local.machineKey?.toLowerCase() ? local : null;
+  };
+  for (let change of changes) {
+    const registry = planned.length ? parseBotRows([...current.values()]) : liveBefore;
+    if (change.part === "home" && change.value.kind === "machine") {
+      // Persist the Cloud identity so a later edit from another computer sees it too.
+      const { deviceId, name, chosenAt } = change.value;
+      const cloud = matchingLocalCloud(deviceId);
+      if (cloud) change = { ...change, value: { kind: "cloud", ...cloud, name, chosenAt } };
+    }
+    for (const row of planBotRegistryChange(change, registry, options.linkingLocalScope)) {
+      planned.push(row);
+      // Replaces the key's row: this row is the newest one now.
+      current.set(keyOf(row), { scope: row.scope, key: row.key, value: row.value });
+    }
+  }
+
+  const moved = new Set<string>();
+  const brained = new Set<string>();
+  const made = new Set<string>();
+  for (const row of planned) {
+    const named = row.scope === BOT_SETTING_SCOPE ? parseBotSettingKey(row.key) : null;
+    if (!named?.part) continue;
+    if (named.part === "home") moved.add(named.id);
+    else if (named.part === "brain") brained.add(named.id);
+    else if (named.part === "bot" && !(isRecordObject(row.value) && row.value.deletedAt) && !liveBefore.bots.some((bot) => bot.id === named.id)
+      && !liveBefore.deleted.some((gone) => gone.id === named.id)) made.add(named.id);
+  }
+  const valueOf = (values: ReadonlyMap<string, BotRegistryRowInput>, part: BotRegistryPart, id: string): unknown => {
+    const row = values.get(keyOf({ scope: BOT_SETTING_SCOPE, key: botSettingKey(part, id) }));
+    return row?.deleted ? undefined : row?.value;
+  };
+  const required = new Set<NativeProvider>();
+  for (const id of new Set([...moved, ...brained, ...made])) {
+    const home = valueOf(current, "home", id);
+    const priorHome = valueOf(prior, "home", id);
+    const live = liveBefore.bots.find((bot) => bot.id === id);
+    if (!isRecordObject(home) || (home.kind !== "cloud" && !(home.kind === "machine" && matchingLocalCloud(home.deviceId)))) continue;
+    const wasCloud = isRecordObject(priorHome) && priorHome.kind === "cloud";
+    // A size edit or clearing a dead computer's ids leaves it on Cloud.
+    // Choosing a different computer is a move, except during recovery.
+    const replacesCloud = wasCloud && ["instanceId", "machineKey", "deviceId"].some((key) => home[key] && home[key] !== priorHome[key]);
+    const changesCloud = brained.has(id) || made.has(id) || (moved.has(id) && !options.cloudTransfer && (!wasCloud || replacesCloud));
+    if (!changesCloud) continue;
+    const brain = valueOf(current, "brain", id);
+    const modelId = isRecordObject(brain) && typeof brain.modelId === "string" ? brain.modelId : null;
+    const provider = botBrainNativeProvider(modelId);
+    if (!provider) continue;
+    if (!isRecordObject(brain) || brain.useApiKey !== true) refuse(cloudSubscriptionRefusal(modelId, !!live && moved.has(id) && !wasCloud));
+    required.add(provider);
+  }
+  // Personal homes, non-native models and unrelated writes remain synchronous.
+  if (!required.size) return planned;
+  if (!options.readCloudKeys) refuse(`Couldn't confirm the API key on ${BRAND.CLOUD_NAME}. Try again.`);
+  return checkCloudKeys(required, options.readCloudKeys).then(() => planned);
+}
+
+/** Desktop IPC and hosted web share the same preflight and structured refusals.
+ * The renderer rolls an optimistic home/model edit back on a rejected result. */
+export async function prepareBotRegistryRequest(
+  raw: unknown,
+  readRows: () => Promise<AccountSettingsResult<readonly BotRegistryRowInput[]>>,
+  readCloudKeys: ReadScoutCloudKeys,
+): Promise<AccountSettingsResult<{ rows: BotRegistryRowWrite[]; createdId?: string }>> {
+  try {
+    const changes = readBotRegistryRequest(raw);
+    if (!changes.some(botRegistryChangeNeedsRegistry)) {
+      return { ok: true, value: { rows: planBotRegistryChange(changes[0], null) } };
+    }
+    const before = await readRows();
+    if (!before.ok) return before;
+    // Desktop and web persist rows individually. Only an unpublished Scout
+    // can stage a home and a key this way, even when retrying a creation.
+    if (isRecordObject(raw) && raw.part === "create" && parseBotRows(before.value).bots.some((bot) => bot.id === raw.botId)) {
+      refuse(`This ${BRAND.BOT_NOUN} already exists. Change its model and computer separately.`);
+    }
+    const writes = planBotRegistryBatch(changes, before.value, { readCloudKeys });
+    const rows = await writes;
+    if (!Array.isArray(writes)) {
+      // The key lookup crossed the network. Don't apply a stale plan after a
+      // delete, move or model change. Ignore frequent status and read updates.
+      const current = await readRows();
+      if (!current.ok) return current;
+      assertBotRegistryUnchanged(before.value, current.value);
+    }
+    const bot = changes.find((change) => change.part === "bot");
+    const createdId = bot && !bot.value.deletedAt && !parseBotRows(before.value).bots.some((entry) => entry.id === bot.botId)
+      ? bot.botId : undefined;
+    return { ok: true, value: { rows, createdId } };
+  } catch (error) {
+    if (error instanceof AdeExpectedError) return { ok: false, rejected: true, message: error.message };
+    throw error;
+  }
+}
+
+export function assertBotRegistryUnchanged(before: readonly BotRegistryRowInput[], current: readonly BotRegistryRowInput[]): void {
+  const relevant = (rows: readonly BotRegistryRowInput[]) => botRegistryRowsOf(rows)
+    .filter((row) => /^bots\.(bot|project|home|brain|deleted)\./.test(row.key))
+    .map((row) => JSON.stringify([row.key, row.deleted, row.value]))
+    .sort();
+  if (JSON.stringify(relevant(before)) !== JSON.stringify(relevant(current))) {
+    refuse(`Your ${BRAND.BOTS_NOUN} changed while checking the API key. Try again.`);
+  }
 }

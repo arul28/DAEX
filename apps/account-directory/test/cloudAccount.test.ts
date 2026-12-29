@@ -4016,7 +4016,7 @@ describe("ADE Cloud server launcher", () => {
     sizeId: "small",
     project: { origin: "https://github.com/Acme/Widgets.git" },
     lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" },
-    chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
+    chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix the login page." },
   };
 
   beforeEach(() => {
@@ -5487,7 +5487,7 @@ describe("ADE Cloud automations", () => {
     project: { origin: "https://github.com/Acme/Widgets.git" },
     triggers,
     sizeId: "small",
-    chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Review the latest changes." },
+    chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Review the latest changes." },
     limits,
   });
   const register = (ruleId: string, body: Record<string, unknown>) =>
@@ -5508,6 +5508,33 @@ describe("ADE Cloud automations", () => {
           : { ok: true }), { status: 200 }),
       },
     });
+  });
+
+  it("carries only the approved key route from a Cloud rule to the triggered computer", async () => {
+    const rule = spec([{ kind: "manual" }]);
+    const chat = { ...rule.chat, provider: "codex", modelId: "gpt-5" };
+    const put = (useKey: boolean) => register("keyed", {
+      spec: { ...rule, chat: { ...chat, ...(useKey ? { credentialId: "default" } : {}) } },
+    });
+    expect((await put(false)).status).toBe(400);
+    expect((await put(true)).status).toBe(400);
+    expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(0);
+    const relay = (harness.env as CloudEnv & { ACTIVITY_RELAY: { fetch: typeof fetch } }).ACTIVITY_RELAY;
+    const read = relay.fetch.bind(relay);
+    Object.assign(relay, { fetch: async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (!url.searchParams.has("key")) return read(input);
+      const key = url.searchParams.get("key");
+      const kind = url.searchParams.get("kind");
+      return Response.json({ ok: true, item: key === "openai"
+        ? { scope: "all", kind, key, value: "fixture-only-value" } : null });
+    } });
+    expect((await put(true)).status).toBe(200);
+    const run = await harness.send(OWNER, "POST", "/cloud/automations/keyed/run");
+    expect(await run.json()).toMatchObject({ state: "running" });
+    const [launch] = harness.rows("select request_json from cloud_launches") as Array<{ request_json: string }>;
+    expect(JSON.parse(launch!.request_json)).toMatchObject({ chat: { provider: "codex", credentialId: "default" }, madeBy: { kind: "automation" } });
+    expect(launch!.request_json).not.toContain("fixture-only-value");
   });
 
   it("starts one run at a time with one waiting, and pauses a rule past its runs an hour", async () => {
@@ -13784,7 +13811,7 @@ describe("Pricing v3's ad price", () => {
       const answer = await texas("POST", "/cloud/launches", {
         launchId, kind: "chat", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
         lane: { id: `5d1e8a3c-2b4f-4e6a-9c7d-${n}`, name: `Lane ${made}` },
-        chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it." }, madeBy,
+        chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it." }, madeBy,
       });
       expect([answer.status, answer.status === 201 ? null : await answer.text()]).toEqual([201, null]);
       return { id, launchId };
@@ -14754,7 +14781,7 @@ describe("Pricing v3's ad price", () => {
       ? await send("POST", "/cloud/launches", {
         launchId: LAUNCH_ID, kind: c.cli ? "cli" : "chat", sizeId: c.size ?? "small", project: { origin: "https://github.com/Acme/Widgets.git" },
         lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-        [c.cli ? "cli" : "chat"]: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+        [c.cli ? "cli" : "chat"]: { provider: c.cli || c.continueCli ? "codex" : "grok", modelId: c.cli || c.continueCli ? "gpt-5" : "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
         ...(c.continueCli ? { continueChat: { kind: "cli", machineKey: "key-gone", chatId: "c1" } } : {}),
         ...(c.madeBy ? { madeBy: c.madeBy } : {}),
       })
@@ -14805,7 +14832,7 @@ describe("Pricing v3's ad price", () => {
     const body = {
       launchId: LAUNCH_ID, kind: "chat", sizeId: c.size ?? "small", project: { origin: "https://github.com/Acme/Widgets.git" },
       lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
     };
     const live = () => harness.rows("select instance_id, multiplier_milli as rate, ad_full_milli as adFull from cloud_computers where deleted_at is null");
     expect((await fromHome("POST", "/cloud/launches", body)).status).toBe(201);
@@ -14856,7 +14883,7 @@ describe("Pricing v3's ad price", () => {
     const body = {
       launchId: LAUNCH_ID, kind: "chat", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
       lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix" },
-      chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
+      chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: "first-1" },
     };
     expect((await fromHome("POST", "/cloud/launches", body)).status).toBe(201);
     const live = () => harness.rows("select instance_id, multiplier_milli as rate, ad_full_milli as adFull from cloud_computers where deleted_at is null");
@@ -15336,7 +15363,7 @@ describe("Pricing v3's ad price", () => {
           launchId: launch, kind: "chat", os: "mac", sizeId: "small", retry: true,
           project: { origin: "https://github.com/Acme/Widgets.git" },
           lane: { id: launch, name: "Mac lane" },
-          chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
+          chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix the login page." },
         });
         expect(answer.status).toBe(201);
       }, 1],
@@ -16063,7 +16090,7 @@ describe("Pricing v3's ad price", () => {
             await at(minute, async () => expect((await fromHome("POST", "/cloud/launches", {
               launchId, kind: "chat", sizeId: "medium", project: { origin: "https://github.com/Acme/Widgets.git" },
               lane: { id: uuid("5d1e8a3c-2b4f-4e6a-9c7d", n), name: `Fix ${n}` },
-              chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix it.", messageId: `first-${n}` },
+              chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix it.", messageId: `first-${n}` },
             })).status).toBe(201));
             // It runs at the price with ads, and the person uses it.
             await at(minute + 20, async () => {

@@ -1,5 +1,5 @@
 import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   buildCliIdentityResumeMetadata,
   buildClaudeForkLaunchCommand,
@@ -38,7 +38,8 @@ type LoggerForCliLaunch = {
 
 export type AgentChatCliLaunchDeps = {
   laneService: LaneServiceForCliLaunch;
-  resolveNativeChat?: (source: { sessionId: string; provider: string; instanceId: string; laneId: string; mode: "resume" | "fork" }) => string;
+  resolveNativeChat?: (source: { sessionId: string; provider: string; instanceId: string; laneId: string; mode: "resume" | "fork" }) => string | Promise<string>;
+  resolveChatHistory?: (source: { sessionId: string; laneId: string; modelId?: string | null }) => string;
   ptyService: PtyServiceForCliLaunch;
   openingSubmit?: import("../../../shared/sessionInputOrigin").CliOpeningSubmit;
   /** Canonical project root for MCP scoping (falls back to the primary lane's worktree). */
@@ -87,7 +88,51 @@ function resolveLaneWorktreePath(
   throw new Error(`Unable to resolve worktree path for lane '${laneId}'.`);
 }
 
+// The renderer can lose the answer after a successful PTY launch. Coalesce
+// transport retries within this host, retaining neither the prompt nor history.
+type Continuation = { intent: string; result: Promise<AgentChatLaunchCliResult>; completedAt?: number };
+const continuations = new WeakMap<PtyServiceForCliLaunch, Map<string, Continuation>>();
+
 export async function launchAgentChatCli(
+  arg: AgentChatLaunchCliArgs,
+  deps: AgentChatCliLaunchDeps,
+): Promise<AgentChatLaunchCliResult> {
+  const id = arg?.continuationRequestId;
+  if (id == null) return startCli(arg, deps);
+  if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+    || arg.runtimeActor || arg.automationId || arg.automationRunId) {
+    throw new Error("Invalid CLI continuation request.");
+  }
+  const intent = createHash("sha256").update(JSON.stringify(arg)).digest("hex");
+  const recent = continuations.get(deps.ptyService) ?? new Map<string, Continuation>();
+  continuations.set(deps.ptyService, recent);
+  for (const [key, entry] of recent) {
+    if (entry.completedAt && Date.now() - entry.completedAt > 15 * 60_000) recent.delete(key);
+  }
+  const existing = recent.get(id);
+  if (existing) {
+    if (existing.intent !== intent) throw new Error("The CLI options changed. Review them and start again.");
+    return existing.result;
+  }
+  const entry: Continuation = { intent, result: startCli(arg, deps) };
+  recent.set(id, entry);
+  try {
+    const result = await entry.result;
+    entry.completedAt = Date.now();
+    return result;
+  } catch (error) {
+    recent.delete(id);
+    throw error;
+  }
+}
+
+// No terminal controls (including a premature end to bracketed paste) from
+// past turns. Feed history only through the PTY, never process arguments.
+function terminalText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+async function startCli(
   arg: AgentChatLaunchCliArgs,
   deps: AgentChatCliLaunchDeps,
 ): Promise<AgentChatLaunchCliResult> {
@@ -112,7 +157,16 @@ export async function launchAgentChatCli(
   const kickoffPrompt =
     typeof arg?.kickoffPrompt === "string" ? arg.kickoffPrompt : "";
   const native = arg.nativeChat;
-  if (native !== undefined) {
+  const history = arg.transcriptChat;
+  if (history !== undefined) {
+    if (!history || !deps.resolveChatHistory || native !== undefined || arg.runtimeActor || arg.presetId || arg.credentialId
+      || arg.automationId || arg.automationRunId || !arg.instanceId?.trim() || kickoffPrompt
+      || (provider !== "claude" && provider !== "codex") || typeof history.sessionId !== "string" || !history.sessionId.trim()
+      || typeof history.message !== "string" || !terminalText(history.message).trim()) {
+      throw new Error("Choose a chat, an account and a first message to start a CLI with chat history.");
+    }
+    if (Buffer.byteLength(history.message, "utf8") > 32 * 1024) throw new Error("Shorten the first CLI message and try again.");
+  } else if (native !== undefined) {
     if (!native || !deps.resolveNativeChat || arg.runtimeActor || arg.presetId || arg.credentialId
       || arg.automationId || arg.automationRunId || !arg.instanceId?.trim() || kickoffPrompt
       || (provider !== "claude" && provider !== "codex") || typeof native.sessionId !== "string" || !native.sessionId.trim()
@@ -128,7 +182,7 @@ export async function launchAgentChatCli(
   // The terminal session id is the Linear link key. For Claude, reuse it as
   // the CLI `--session-id` so resume stays consistent.
   const sessionId = randomUUID();
-  const permissionMode = arg.permissionMode ?? (native ? "plan" : "full-auto");
+  const permissionMode = arg.permissionMode ?? (native || history ? "plan" : "full-auto");
   // A provider's own mode, when the caller picked one the word cannot carry
   // (Droid AGI, Devin Ask). Raw action args are checked here, not trusted.
   const nativeModes = trackedCliNativeModes(provider, arg);
@@ -191,7 +245,8 @@ export async function launchAgentChatCli(
     // Re-resolve after renewal without counting a second smart balance assignment.
     instance = resolveLaunchAccount();
   }
-  if (arg.automationId && (provider === "claude" || provider === "codex")) {
+  const unattended = arg.inheritedUnattended || arg.automationId || arg.automationRunId || arg.surface === "automation";
+  if (unattended && (provider === "claude" || provider === "codex")) {
     const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
     // The reservation or login renewal may have selected a different home.
     const env = harnessPreflightEnv(provider, presetPlan?.env, instance?.id);
@@ -230,10 +285,15 @@ export async function launchAgentChatCli(
   };
   // Resolve after all asynchronous setup. The owning chat service checks the
   // actual account, lane, idle state and history, never a client-supplied UUID.
-  const nativeId = native ? deps.resolveNativeChat!({
+  const transcript = history ? terminalText(deps.resolveChatHistory!({
+    sessionId: history.sessionId, laneId, modelId: arg.model,
+  })) : null;
+  if (history && !transcript?.trim()) throw new Error("No chat history was found. Start with a message instead.");
+  const message = history ? terminalText(history.message).trim() : kickoffPrompt;
+  const nativeId = native ? await deps.resolveNativeChat!({
     sessionId: native.sessionId, provider, laneId, instanceId: namedInstanceId, mode: native.mode,
   }) : null;
-  if (native && !nativeId) throw new Error("The original session is unavailable. Choose Handoff instead.");
+  if (native && !nativeId) throw new Error("The original session is unavailable. Start with chat history instead.");
   const resumeMetadata = buildCliIdentityResumeMetadata({
     provider,
     targetId: native?.mode === "resume" ? nativeId : provider === "claude" ? sessionId : null,
@@ -282,6 +342,7 @@ export async function launchAgentChatCli(
     : null;
   const result = await deps.ptyService.create({
     sessionId,
+    ...(unattended ? { inheritedUnattended: true } : {}),
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
     allowNewSessionId: true,
     chatSessionId: sessionId,
@@ -292,16 +353,17 @@ export async function launchAgentChatCli(
     tracked: true,
     toolType: LAUNCH_PROFILE_TOOL_TYPE[provider],
     startupCommand: launch.startupCommand,
-    firstPrompt: kickoffPrompt,
+    firstPrompt: message,
     ...(issues.length ? { linearIssues: issues } : {}),
     ...(launch.command !== undefined ? { command: launch.command } : {}),
     ...(launch.args !== undefined ? { args: launch.args } : {}),
-    ...(launch.initialInput !== undefined
-      ? { initialInput: launch.initialInput }
-      : {}),
-    ...(launch.initialInputDelayMs !== undefined
-      ? { initialInputDelayMs: launch.initialInputDelayMs }
-      : {}),
+    ...(transcript ? {
+      initialInput: `${transcript}\n\n--- End of prior conversation ---\n\n${message}`,
+      initialInputDelayMs: 750,
+    } : {
+      ...(launch.initialInput !== undefined ? { initialInput: launch.initialInput } : {}),
+      ...(launch.initialInputDelayMs !== undefined ? { initialInputDelayMs: launch.initialInputDelayMs } : {}),
+    }),
     ...(launch.env ? { env: launch.env } : {}),
     ...(launch.customInstructions ? { customInstructions: launch.customInstructions } : {}),
     ...(launch.droidSettings ? { droidSettings: launch.droidSettings } : {}),
