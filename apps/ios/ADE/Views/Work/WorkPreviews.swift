@@ -2136,6 +2136,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A long reply to select, copy and comment on (long-press a part, then
   /// Select text or Comment on this part). Comments are kept on the phone.
   case chatComments = "chat-comments"
+  /// A sent turn that waits while its machine gets Codex for the first time:
+  /// "Initializing Codex…" with the percentage.
+  case chatAgentSetup = "chat-agent-setup"
   /// A chat whose agent started a swarm: the start card with its board button.
   case chatTeamStart = "chat-team-start"
   /// The team board over a made-up swarm: its Board, Members and Plan tabs.
@@ -2905,6 +2908,17 @@ struct ADEPreviewScreenHost: View {
       }
     case .chatComments:
       WorkThreadCommentsPreviewHost()
+    case .chatAgentSetup:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkFreeModelsPreviewData.agentSetupTranscript,
+          provider: "codex",
+          providerSignInHost: WorkFreeModelsPreviewData.agentSetupMachine,
+          isStreaming: true
+        )
+      }
+      .environmentObject(WorkPreviewData.syncService)
+      .environmentObject(WorkPreviewData.dictationController)
     case .chatTeamStart:
       let _ = { WorkTeamBoardPreviewData.servedInPreview = true }()
       NavigationStack {
@@ -5527,6 +5541,25 @@ final class WorkFreeModelsPreviewMachine: ObservableObject, ProviderAccountsHost
 @MainActor
 enum WorkFreeModelsPreviewData {
   static let defaultFreeModelId = "opencode/opencode/big-pickle"
+
+  /// `chat-agent-setup`: any agent's download reads like OpenCode's here.
+  static let agentSetupMachine = WorkFreeModelsPreviewMachine(opencode: .downloading)
+
+  static let agentSetupTranscript: [WorkChatEnvelope] = {
+    func at(_ secondsAgo: TimeInterval, _ sequence: Int, _ event: WorkChatEvent) -> WorkChatEnvelope {
+      WorkChatEnvelope(
+        sessionId: "preview-chat-session",
+        timestamp: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-secondsAgo)),
+        sequence: sequence,
+        event: event
+      )
+    }
+    return [
+      at(4, 1, .userMessage(text: "Add a test for empty search terms", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      at(3, 2, .status(turnStatus: "started", message: nil, turnId: "turn-1")),
+      at(3, 3, .systemNotice(kind: AgentChatNoticeKind.agentDownload.rawValue, message: "Initializing Codex", detail: nil, turnId: "turn-1", steerId: nil)),
+    ]
+  }()
 
   static var statusBlock: [String: Any] {
     ["nothingSignedIn": true, "everSignedIn": false, "preferredDefaultModelIds": [defaultFreeModelId]]

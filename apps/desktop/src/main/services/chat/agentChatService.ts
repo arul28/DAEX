@@ -1691,6 +1691,7 @@ import {
 import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
+import { requestAgentToolForModels } from "../tools/agentToolSignInFetch";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
 import type {
   AskUserToolInput,
@@ -1935,6 +1936,7 @@ import {
   logSkillDelivery as recordSkillDelivery,
   type SkillDeliveryDetail,
 } from "../skills/skillDelivery";
+import { modelMentionHarnessLabel } from "../../../shared/modelMentions";
 import {
   AGENT_DOWNLOAD_NOTICE_STATUS,
   isDroppedSteerDeliveryState,
@@ -4794,6 +4796,8 @@ type ClaudeRuntime = {
   warmupCancel: (() => void) | null;
   /** Set to true when teardown runs to cancel an in-flight warmup. */
   warmupCancelled: boolean;
+  /** Ends a turn's wait for the Claude Code download (a Stop, a teardown). */
+  downloadWaitCancel: (() => void) | null;
   activeSubagents: Map<string, ClaudeActiveSubagent>;
   emittedSubagentStartIds: Set<string>;
   /**
@@ -27175,7 +27179,7 @@ export function createAgentChatService(args: {
       throw new Error("Pi session interrupted during setup.");
     }
     // ADE's pinned Pi package tree, downloaded first when this machine never used Pi.
-    const piDownload = chatPinnedToolDownload(managed, "pi", "Pi");
+    const piDownload = chatPinnedToolDownload(managed, "pi");
     if (piDownload) await piDownload;
     const installation = resolvePiInstallation(buildAgentRuntimeEnv(managed));
     if (!installation.sdkAvailable || !installation.packageRoot || !installation.packageEntry) {
@@ -27731,6 +27735,7 @@ export function createAgentChatService(args: {
         }
         : null;
       handle = await startOpenCodeChatSession({
+        onDownload: () => noteChatAgentInitializing(managed),
         config: {
           projectConfig: configSnapshot.effective,
           discoveredLocalModels,
@@ -49639,7 +49644,7 @@ export function createAgentChatService(args: {
     timeoutMs = 45_000,
   ): Promise<ClaudeBackgroundCliResult> => {
     const env = buildAgentRuntimeEnv(managed);
-    const claudeDownload = chatPinnedToolDownload(null, "claude-code", "Claude Code");
+    const claudeDownload = chatPinnedToolDownload(null, "claude-code");
     if (claudeDownload) await claudeDownload;
     const resolved = resolveClaudeCodeExecutable({ env });
     if (resolved.source === "fallback-command") throw pinnedToolNotReadyError("claude-code", "Claude Code");
@@ -50650,7 +50655,7 @@ export function createAgentChatService(args: {
     // provider. Never a CLI the user installed.
     const pinnedTool = pinnedToolForProvider(provider);
     if (pinnedTool) {
-      const download = chatPinnedToolDownload(managed, pinnedTool.tool, pinnedTool.label);
+      const download = chatPinnedToolDownload(managed, pinnedTool.tool);
       if (download) await download;
     }
     const executable = resolveAcpExecutable(provider, { env: runtimeEnv });
@@ -53095,6 +53100,7 @@ export function createAgentChatService(args: {
       baseEnv: buildAgentRuntimeEnv(managed),
       credentialId: managed.session.credentialId,
       extraServeArgs: chatServeArgs,
+      onDownload: () => noteChatAgentInitializing(managed),
     });
     const hostKeyFor = (serveArgs: string[]) => JSON.stringify([launch.musePath, managed.laneWorktreePath, serveArgs, managed.session.credentialId ?? null]);
     const hostKey = hostKeyFor(launch.serveArgs);
@@ -62862,23 +62868,29 @@ export function createAgentChatService(args: {
    * start then throws the download state (`pinnedToolNotReadyError`). It
    * never falls back to a CLI the user installed.
    */
-  const chatPinnedToolDownload = (managed: ManagedChatSession | null, tool: string, label: string): Promise<void> | null => {
+  const chatPinnedToolDownload = (managed: ManagedChatSession | null, tool: string): Promise<void> | null => {
     const download = pinnedToolDownload(tool);
     if (!download) return null;
-    if (managed) {
-      // An expected wait, not a failure: the turn starts once the copy is in
-      // place (the caller awaits this before it spawns anything).
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        // The working line reads this notice while the turn waits on it.
-        status: AGENT_DOWNLOAD_NOTICE_STATUS,
-        message: `Getting ${label} ready`,
-        detail: `${BRAND.NAME} downloads each agent the first time this machine uses it. This turn starts when ${label} is ready.`,
-      });
-    }
+    if (managed) noteChatAgentInitializing(managed);
     // onDemand.ts logs the outcome; a failure leaves resolution as it was.
     return download.then(() => undefined);
+  };
+
+  /**
+   * Tell the chat that its turn waits for this machine to get the agent. An
+   * expected wait, not a failure: the turn starts once the copy is in place.
+   * The working line of each client reads this notice while it is the newest
+   * event, and reads the percentage itself (`ai.pinnedToolStatus`).
+   */
+  const noteChatAgentInitializing = (managed: ManagedChatSession): void => {
+    const label = modelMentionHarnessLabel(managed.session.provider);
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "info",
+      status: AGENT_DOWNLOAD_NOTICE_STATUS,
+      message: `Initializing ${label}`,
+      detail: `${BRAND.NAME} sets up each agent the first time this machine uses it. This turn starts when ${label} is ready.`,
+    });
   };
 
   /** The Codex build and spawn env each app-server runs: a refusal names the build refused and probes with the same account. */
@@ -63240,7 +63252,7 @@ export function createAgentChatService(args: {
     const assertChatGoesOn = (): void => {
       if (options.shared && !overBefore && (managed.deleted || serviceDisposed)) throw new Error("The chat ended while Codex started.");
     };
-    const codexDownload = chatPinnedToolDownload(managed, "codex", "Codex");
+    const codexDownload = chatPinnedToolDownload(managed, "codex");
     if (codexDownload) await codexDownload;
     assertChatGoesOn();
     logger.info("agent_chat.codex_runtime_start", {
@@ -63896,6 +63908,10 @@ export function createAgentChatService(args: {
     refreshRuntimeCompactionSettings(managed);
     dropDeadCodexRuntime(managed, options.turnImminent ? "turn_imminent" : "settle");
     if (managed.runtime?.kind === "codex") return managed.runtime;
+    // The draft's warm-up started this runtime and said that it waits for
+    // Codex before the turn began. Say it again for the turn, which shows
+    // only what came after its own start.
+    if (options.turnImminent && codexRuntimeStarts.has(managed)) void chatPinnedToolDownload(managed, "codex");
     return joinRuntimeStart(codexRuntimeStarts, managed, () => attachNewCodexRuntime(managed));
   };
 
@@ -65853,6 +65869,7 @@ export function createAgentChatService(args: {
       runtime.unwrittenWarmSessionId = null;
       persistChatState(managed);
     }
+    runtime.downloadWaitCancel?.();
     if (!runtime.warmupDone) return;
     runtime.warmupCancelled = true;
     runtime.warmupCancel?.();
@@ -66207,6 +66224,16 @@ export function createAgentChatService(args: {
     runtime: ClaudeRuntime,
     turnId: string,
   ): Promise<void> => {
+    // Claude Code itself may still be on its way to this machine. That takes
+    // longer than the limit below, which is for a stuck start: wait for it
+    // first, and say so in the chat. A Stop ends this wait at once, also for a
+    // turn with no warm-up (the one after a Stop).
+    const claudeDownload = runtime.query ? null : chatPinnedToolDownload(managed, "claude-code");
+    if (claudeDownload) {
+      const cancelled = new Promise<void>((resolve) => { runtime.downloadWaitCancel = resolve; });
+      await Promise.race([claudeDownload, cancelled]);
+      runtime.downloadWaitCancel = null;
+    }
     if (!runtime.warmupDone) return;
 
     const warmupWaitStartedAt = Date.now();
@@ -66572,7 +66599,7 @@ export function createAgentChatService(args: {
       if (chatStillRunsThis) claudeSubprocessReaper.reapForSession(managed.session.id, "claude_stale_start");
       throw new Error("Claude query start superseded by reset/interrupt");
     };
-    const claudeDownload = chatPinnedToolDownload(managed, "claude-code", "Claude Code");
+    const claudeDownload = chatPinnedToolDownload(managed, "claude-code");
     if (claudeDownload) {
       await claudeDownload;
       assertCurrentStart();
@@ -67177,7 +67204,7 @@ export function createAgentChatService(args: {
         // prewarm finds the SDK loaded.
         const claudeSdkLoad = loadClaudeSdk();
         claudeSdkLoad.catch(() => {});
-        const claudeDownload = chatPinnedToolDownload(null, "claude-code", "Claude Code");
+        const claudeDownload = chatPinnedToolDownload(null, "claude-code");
         if (claudeDownload) await claudeDownload;
         if (isAdeCloudComputer()) {
           const loginGate = providerLoginGate("claude", {
@@ -67644,6 +67671,7 @@ export function createAgentChatService(args: {
       warmupDone: null,
       warmupCancel: null,
       warmupCancelled: false,
+      downloadWaitCancel: null,
       activeSubagents: new Map(),
       emittedSubagentStartIds: new Set(),
       detachedToolCalls: new Map(),
@@ -87994,7 +88022,7 @@ export function createAgentChatService(args: {
 
   const startCopilotRuntime = async (managed: ManagedChatSession): Promise<CopilotRuntime> => {
     if (managed.runtime) teardownRuntime(managed, managed.runtime.kind === "copilot" ? "restart" : "handle_close");
-    const copilotDownload = chatPinnedToolDownload(managed, "copilot", "the Copilot runtime");
+    const copilotDownload = chatPinnedToolDownload(managed, "copilot");
     if (copilotDownload) await copilotDownload;
     // The pool keys on the env: a changed sign-in gets a new worker.
     const baseEnv: NodeJS.ProcessEnv = { ...buildAgentRuntimeEnv(managed), ADE_PROVIDER_LOGIN_GEN: String(providerLoginGeneration("copilot")) };
@@ -89506,7 +89534,7 @@ export function createAgentChatService(args: {
     let released = false;
     try {
       // ADE's pinned Droid, downloaded first when this machine never used it.
-      const droidDownload = chatPinnedToolDownload(managed, "droid", "Droid");
+      const droidDownload = chatPinnedToolDownload(managed, "droid");
       if (droidDownload) await droidDownload;
       throwIfDroidSetupInterrupted();
       const droidExecutable = resolveDroidExecutable({ env: buildAgentRuntimeEnv(managed) });
@@ -111819,6 +111847,11 @@ export function createAgentChatService(args: {
         );
         reconcileAcpReasoningEffortUpdate(managed, managed.runtime, result);
       }
+
+      // The chat's next turn runs this provider's agent: get its missing tool
+      // now, so it is usually here by Send. This covers a client that asks for
+      // nothing itself (the phone, `daex chat update --model`). Never waits.
+      if (modelChanged) requestAgentToolForModels(nextProvider, { picked: true });
 
       // Pre-warm the Claude query when the user selects an Anthropic model.
       // This gives natural warmup time while the user types their message.

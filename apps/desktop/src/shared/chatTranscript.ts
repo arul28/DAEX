@@ -388,9 +388,10 @@ function steerStayedInLiveTurn(
 }
 
 /**
- * `system_notice.status` of "Getting <agent> ready": the turn waits for ADE to
+ * `system_notice.status` of "Initializing <agent>": the turn waits for ADE to
  * download the agent on this machine. The working line says that while it is
- * the newest thing the turn did (`deriveAgentSetupWait` in the renderer).
+ * the newest thing the turn did (`deriveAgentSetupWait` in the renderer). It is
+ * progress, not history: no client draws a transcript row for it.
  */
 export const AGENT_DOWNLOAD_NOTICE_STATUS = "agent_download";
 

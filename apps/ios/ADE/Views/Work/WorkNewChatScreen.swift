@@ -1704,6 +1704,7 @@ struct WorkNewChatScreen: View {
           if !reasoningEffort.isEmpty { reasoningEffort = "" }
           if codexFastMode { codexFastMode = false }
           machineModelHint = nil
+          prefetchPickedAgent()
         },
         selectedPresetId: selectedPreset?.id,
         currentCopilotContextTier: copilotContextTier,
@@ -1739,12 +1740,23 @@ struct WorkNewChatScreen: View {
           let nextReasoning = pickedReasoning ?? ""
           if nextReasoning != reasoningEffort { reasoningEffort = nextReasoning }
           if pickedFastMode != codexFastMode { codexFastMode = pickedFastMode }
+          prefetchPickedAgent()
         }
       )
     }
     .task(id: syncService.workspaceHostInventoryMachineKey ?? "") {
       await loadHarnessPresets()
     }
+  }
+
+  /// Gets the picked model's agent ready on the chosen machine before the first
+  /// message (desktop `useAgentToolPrefetch`). A new DAEX Cloud computer gets
+  /// its agent when it starts.
+  private func prefetchPickedAgent() {
+    guard !isCloudSelected, let host = selectedMachineHost else { return }
+    let pickedProvider = provider
+    let cli = sessionMode == .cli
+    Task { _ = await workPinnedToolStatus(provider: pickedProvider, host: host, picked: true, cli: cli) }
   }
 
   /// The chosen machine's connection: the workspace owner one, or the roster

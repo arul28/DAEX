@@ -293,7 +293,7 @@ function failedSpawnExecutable(text: string): string | null {
 export function isPinnedToolNotReadyMessage(text: string): boolean {
   // The product name is BRAND.NAME (DAEX); an older brain says ADE. The step
   // after "Couldn't download" is "Try again …" now, "Retry from Settings" before.
-  return /\b(?:DAEX|ADE) is downloading .+ for this machine\b/.test(text)
+  return /\b(?:DAEX|ADE) is (?:initializing|downloading) .+ for this machine\b/.test(text)
     || /\bCouldn't download .+?: .+ (?:Try again in a couple of minutes|Use Retry on this card|Retry from Settings > Providers)\b/.test(text)
     || /\bis not available on this machine \(/.test(text)
     || /\b(?:DAEX|ADE) has not downloaded .+ for this machine\b/.test(text);

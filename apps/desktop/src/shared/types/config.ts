@@ -1519,6 +1519,20 @@ export type AcpProviderDiagnostics = {
   checkedAt: string;
 };
 
+/** `ai.pinnedToolStatus`. A host ignores a field it does not know and answers the plain read. */
+/** How far a provider's first download is. Null sizes: not known yet. */
+export type ProviderInitializingProgress = { receivedBytes: number | null; totalBytes: number | null };
+
+export type PinnedToolStatusArgs = {
+  provider: string;
+  /** A model surface opened this provider's page: that machine starts a missing copy it shows signs of using. */
+  open?: boolean;
+  /** The person picked or @-mentioned one of its models: that machine starts a missing copy now. */
+  picked?: boolean;
+  /** With `picked`: the model is for a terminal, whose CLI can be another tool than the chat's (Cursor, Copilot). */
+  cli?: boolean;
+};
+
 /**
  * ADE's pinned copy of one provider's tool on one machine, as the
  * `ai.pinnedToolStatus` and `ai.pinnedToolDownload` actions report it. ADE
@@ -2271,6 +2285,12 @@ export type AiSettingsStatus = {
   opencodeProviders?: OpenCodeProviderSummary[];
   /** True when opencodeProviders came from the persisted disk cache rather than a live/warm probe. */
   opencodeProvidersStale?: boolean;
+  /**
+   * Providers whose agent is being set up on this machine right now (its first
+   * download runs), by provider id. Read live, never from the status cache.
+   * Absent on older hosts and when none is.
+   */
+  initializingProviders?: Record<string, ProviderInitializingProgress>;
   customProviders?: AiCustomProviderConfig[];
   customModelSlugs?: string[];
   /** Epoch ms of the last successful models.dev fetch (or cache mtime on fallback); null if never fetched. */

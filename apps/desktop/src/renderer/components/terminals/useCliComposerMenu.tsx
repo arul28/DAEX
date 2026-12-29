@@ -28,6 +28,7 @@ import { formatModelMentionToken, type ComposerModelSuggestion } from "../../../
 import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
 import { deriveConfiguredModelIds } from "../../lib/modelOptions";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
+import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 
 type CommandMenuAnchor = { top: number; left: number; bottom: number };
 
@@ -155,6 +156,8 @@ export function useCliComposerMenu({
   }, [atMenuOpen, pinKey]);
   const modelOptions = loadedModels && loadedModels.key === pinKey ? loadedModels.options : NO_MODELS;
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents({ hydrate: false });
+  // A mentioned model runs in a chat this agent starts: get its agent ready.
+  const prefetchAgentTool = useAgentToolPrefetch(pin, sessionId, pin != null);
 
   const placeCaret = useCallback((caret: number) => {
     requestAnimationFrame(() => {
@@ -205,6 +208,7 @@ export function useCliComposerMenu({
       insertion = `${item.pr.url} `;
     } else if (item.type === "model") {
       recordModelRecent(item.model.modelId);
+      prefetchAgentTool(item.model.provider);
       insertion = `${formatModelMentionToken(initialModelMention(item.model))} `;
     }
     if (insertion == null) return;
@@ -212,7 +216,7 @@ export function useCliComposerMenu({
     setDraft(next.text);
     setCommandMenuTrigger(null);
     placeCaret(next.caret);
-  }, [commandMenuTrigger, draft, placeCaret, recordModelRecent, setDraft, slashCommands]);
+  }, [commandMenuTrigger, draft, placeCaret, prefetchAgentTool, recordModelRecent, setDraft, slashCommands]);
 
   const closeMenu = useCallback(() => setCommandMenuTrigger(null), []);
   const handleMenuKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {

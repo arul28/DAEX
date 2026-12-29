@@ -93,6 +93,7 @@ import type {
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
+  PinnedToolStatusArgs,
 } from "../../../shared/types/config";
 import type {
   AgentCliLoginRefArgs,
@@ -102,7 +103,7 @@ import type {
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { saveInstallTimingOnAccount } from "../updates/accountInstallTiming";
-import { requestAgentToolForCatalogRead, requestAgentToolForModels, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
+import { requestAgentToolForCatalogRead, requestAgentToolForStatusRead, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { buildHarnessLaunchEnv, listHarnessRouteCatalog, probeOpenCodeKeyModelsInBackground } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
 import { resolveHarnessPresetForLaunch } from "../chat/harnessPresetLaunch";
@@ -4060,10 +4061,11 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     // once; callers poll `pinnedToolStatus` for progress.
     // `open`: a model surface opened this provider's page (the picker, its
     // Settings page), so a missing agent the machine shows signs of using
-    // starts downloading now and the read already reports it.
-    pinnedToolStatus: async (args?: { provider?: string; open?: boolean }) => {
+    // starts downloading now and the read already reports it. `picked`: the
+    // person chose one of its models, so it starts with no other sign.
+    pinnedToolStatus: async (args?: Partial<PinnedToolStatusArgs>) => {
       const provider = requireNonEmptyString(args?.provider, "provider");
-      if (args?.open === true) requestAgentToolForModels(provider, { kind: provider === "cursor" ? "cli" : "chat" });
+      requestAgentToolForStatusRead({ ...args, provider });
       const { getPinnedProviderToolStatus } = await import("../ai/pinnedProviderTools");
       return getPinnedProviderToolStatus(provider);
     },
@@ -4364,6 +4366,9 @@ async function buildAiSettingsStatus(
     refreshOpenCodeInventory: options?.refreshOpenCodeInventory === true,
   });
   const usageBatch = aiIntegrationService.getDailyUsageBatch(AI_SETTINGS_FEATURE_KEYS);
+  // Read after the status, which can come from a cache: a download moves every second.
+  const { initializingProviderTools } = await import("../ai/pinnedProviderTools");
+  const initializingProviders = initializingProviderTools();
   return {
     mode: status.mode,
     availableProviders: status.availableProviders,
@@ -4378,6 +4383,7 @@ async function buildAiSettingsStatus(
     opencodeProviders: status.opencodeProviders,
     // `ade providers status` tells a list never read from one that has no login.
     opencodeProvidersStale: status.opencodeProvidersStale,
+    ...(initializingProviders ? { initializingProviders } : {}),
     piInstallation: status.piInstallation,
     apiKeyStore: status.apiKeyStore,
     features: AI_SETTINGS_FEATURE_KEYS.map((feature) => ({

@@ -6479,7 +6479,9 @@ func eventCard(
       // marker are state, not conversation (desktop hides both). Their kind is
       // promoted from `status` on the live and replay paths alike.
       guard kind != AgentChatNoticeKind.crossMachineHandoffState.rawValue,
-            kind != AgentChatNoticeKind.crossMachineHandoffArrived.rawValue
+            kind != AgentChatNoticeKind.crossMachineHandoffArrived.rawValue,
+            // The working line shows this wait while it lasts.
+            kind != AgentChatNoticeKind.agentDownload.rawValue
       else { return nil }
       // Automatic provider retries/reconnects are live working state. Older
       // hosts persisted one notice per attempt; keep replay from rebuilding

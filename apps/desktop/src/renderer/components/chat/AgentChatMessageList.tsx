@@ -159,6 +159,7 @@ import {
 } from "./chatTranscriptChrome";
 import { useAppStore } from "../../state/appStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { pinnedToolDownloadPercent, usePinnedToolStatus } from "../../hooks/usePinnedToolStatus";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { useChatLinkOpener } from "./useChatLinkOpener";
 import { readerAnchorOffset, readReaderAnchor, type ReaderAnchor } from "./chatReaderAnchor";
@@ -2401,6 +2402,7 @@ function WorkingIndicator({
   activity,
   activityKind,
   startedAt,
+  setupPercent = null,
   toolEntries,
   replyWritesScene,
   onNavigateSuggestion,
@@ -2411,6 +2413,8 @@ function WorkingIndicator({
   activity: string | null;
   activityKind: DaexActivityKind;
   startedAt: number | null;
+  /** 0-100 while the turn waits for its agent to reach the machine, when that download reports its size. */
+  setupPercent?: number | null;
   toolEntries: ChatWorkLogEntry[];
   /** The reply has started its own scene fence, whose box now stands in for the draft. */
   replyWritesScene?: boolean;
@@ -2458,7 +2462,9 @@ function WorkingIndicator({
     if (replyWritesScene) return null;
     return latestScenePreviewOutput(toolEntries);
   }, [toolEntries, replyWritesScene]);
-  const progress = runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
+  const progress = setupPercent != null
+    ? `${setupPercent}%`
+    : runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
   const status = (
     <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12/14)]">
       <ThinkingIndicator
@@ -2469,7 +2475,7 @@ function WorkingIndicator({
       {progress ? (
         <>
           <span className="shrink-0 text-fg/28" aria-hidden>·</span>
-          <span className="min-w-0 truncate text-fg/55">{progress}</span>
+          <span className="min-w-0 truncate text-fg/55 tabular-nums">{progress}</span>
         </>
       ) : null}
       <span className="shrink-0 text-fg/28" aria-hidden>·</span>
@@ -8199,12 +8205,19 @@ function AgentChatMessageListMain({
     showStreamingIndicator,
     sessionEnded,
   });
-  // "Getting Claude Code ready…" while the turn waits for ADE to download the
-  // agent, read only while a working line shows.
+  // "Initializing Claude Code…" while the turn waits for ADE to download the
+  // agent, read only while a working line shows. The download runs on the
+  // chat's machine, so its percentage is read there, and only for this wait.
   const agentSetupWait = useMemo(
     () => ((showStreamingIndicator || wakingSinceMs != null) && !sessionEnded ? deriveAgentSetupWait(events) : null),
     [events, sessionEnded, showStreamingIndicator, wakingSinceMs],
   );
+  const agentSetupTool = usePinnedToolStatus(agentSetupWait ? sessionProvider : null, chatScope.homePin, {
+    enabled: chatScope.scoutRests === undefined || chatScope.homePin != null,
+  });
+  const agentSetupPercent = agentSetupWait && agentSetupTool.status?.downloading
+    ? pinnedToolDownloadPercent(agentSetupTool.status)
+    : null;
   // True once the active turn's reply has opened a ```scene fence: from then
   // on the reply's own drawing box stands for the scene, and the drafting box
   // under the working indicator goes. Text arrives in fragments, so a short
@@ -12007,7 +12020,7 @@ function AgentChatMessageListMain({
     >
       {ctoSurface ? (
         <CtoWorkingLine
-          activity={scoutStart?.label ?? workingActivity}
+          activity={scoutStart?.label ?? (agentSetupPercent != null && workingActivity === agentSetupWait ? `${agentSetupWait} ${agentSetupPercent}%` : workingActivity)}
           startedAt={scoutStart?.sinceMs ?? (wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs))}
           toolEntries={scoutStart || wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           onNavigateSuggestion={handleNavigateSuggestion}
@@ -12019,6 +12032,7 @@ function AgentChatMessageListMain({
         <WorkingIndicator
           activity={workingActivity}
           activityKind={workingActivityKind}
+          setupPercent={activeProviderRetryActivity ? null : agentSetupPercent}
           startedAt={wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs)}
           toolEntries={wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           replyWritesScene={activeTurnReplyWritesScene}

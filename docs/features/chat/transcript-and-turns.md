@@ -147,7 +147,7 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
 | `todo_update` | Whole task-list snapshot. |
 | `subagent_started` / `_progress` / `_result` | Subagent lifecycle (below). `subagent_result` is the single end event; there is no canonical end twin. |
 | `scheduled_work_update` | Wake-ups, crons, loops, remote triggers, background tasks (`shared/chatScheduledWork.ts`). Claude's backgrounded shells arrive only as `kind: "background_task"`. |
-| `system_notice` | Chrome: auth, rate limits, spawn chips (`status: "subagent_spawned"`), `model_switched`, `agent_download` ("Getting <agent> ready…"), `history_row_omitted`. |
+| `system_notice` | Chrome: auth, rate limits, spawn chips (`status: "subagent_spawned"`), `model_switched`, `agent_download` ("Initializing <agent>…": the working line shows it while the turn waits; no row), `history_row_omitted`. |
 | `model_handoff` | Only on a **provider-group** change; same-provider pairs draw nothing. |
 | `conversation_reset` | New Claude conversation inside one DAEX session. |
 | `interrupt_receipt`, `queue_recovery`, `command_lifecycle` | Claude queue state after Stop; Undo window (8 s); DAEX-owned message lifecycle. |

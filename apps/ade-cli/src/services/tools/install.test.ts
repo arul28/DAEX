@@ -12,7 +12,7 @@ import { ensureTools, resolveTool, tryResolvePreviousTool, tryResolveTool, type 
 import { type ToolsManifest, parseToolsManifest } from "./manifest";
 import { TOOL_INSTALL_SENTINEL, toolSentinelPath, toolVersionDir } from "./paths";
 import { acquireToolLock, isToolLockContention } from "./lock";
-import { enablePinnedToolFetch, pinnedToolDownload, pinnedToolFetchInFlight, pinnedToolInstallGeneration } from "./onDemand";
+import { enablePinnedToolFetch, pinnedToolDownload, pinnedToolFetchInFlight, pinnedToolInstallGeneration, prefetchPinnedTool } from "./onDemand";
 
 const execFileAsync = promisify(execFile);
 
@@ -715,6 +715,17 @@ describe("pinnedToolDownload", () => {
       expect(failure?.kind).toBe("network");
       expect(logger.warn).toHaveBeenCalledWith("tools.on_demand_fetch_failed", { tool: "demo", kind: "network", httpStatus: null });
       expect(pinnedToolDownload("demo", { ...baseContext(manifest), download: offline }), "still backing off").toBeNull();
+
+      // A failed prefetch (a model picked while offline) holds back the next
+      // prefetch, never the message sent after it.
+      vi.setSystemTime(Date.now() + 3 * 60_000);
+      const offlineContext = { ...baseContext(manifest), download: offline };
+      await prefetchPinnedTool("demo", offlineContext);
+      expect(prefetchPinnedTool("demo", offlineContext), "a second prefetch backs off").toBeNull();
+      const firstUse = pinnedToolDownload("demo", offlineContext);
+      expect(firstUse, "the first use after it tries at once").not.toBeNull();
+      await firstUse;
+      expect(pinnedToolDownload("demo", offlineContext), "a failed use backs off").toBeNull();
 
       vi.setSystemTime(Date.now() + 3 * 60_000);
       const recorder: Recorder = { calls: 0 };

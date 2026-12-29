@@ -151,11 +151,17 @@ export function isOpenCodeNotFoundError(error: unknown): boolean {
   return isOpenCodeTaggedError(error, "SessionNotFoundError");
 }
 
-/** Download ADE's pinned OpenCode when this machine never used it, then require a binary. */
-export async function ensureOpenCodeAvailable(): Promise<void> {
+/**
+ * Download ADE's pinned OpenCode when this machine never used it, then require
+ * a binary. `onDownload` runs only when this call waits for that download.
+ */
+export async function ensureOpenCodeAvailable(onDownload?: () => void): Promise<void> {
   const hadBinary = Boolean(resolveOpenCodeBinaryPath());
   const download = pinnedToolDownload("opencode");
-  if (download) await download;
+  if (download) {
+    onDownload?.();
+    await download;
+  }
   if (!resolveOpenCodeBinaryPath()) {
     throw pinnedToolNotReadyError("opencode", "OpenCode");
   }
@@ -260,8 +266,10 @@ export async function startOpenCodeChatSession(args: {
    */
   stopServerOnClose?: boolean;
   logger?: Logger | null;
+  /** Runs when the start waits for OpenCode to reach this machine. */
+  onDownload?: () => void;
 }): Promise<OpenCodeSessionHandle> {
-  await ensureOpenCodeAvailable();
+  await ensureOpenCodeAvailable(args.onDownload);
   await ensureOpenCodeApiConnectionsForLaunch(args.model, args.logger);
   const lease = await acquireOpenCodeServer({
     profile: openCodeProfileFor({
