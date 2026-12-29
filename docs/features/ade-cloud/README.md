@@ -557,6 +557,15 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
+- **A personal computer helping a Cloud chat** (`helperProofSave.ts`).
+  After a turn the helper looks up its recorded remote parent and checks for
+  an existing saved copy on the signed-in account. A single read of
+  `/cloud/chats/:machine/:chat/proof` lists saved IDs and identifies the
+  current copy. The helper fills missing images cited in its answers and owned
+  by that chat. It keeps its transcript and videos local. The server checks
+  machine registration and rejects a stale upload if the copy changed.
+  Project startup and sign-in revisit up to 50 recent helpers with proof.
+  Desktop, web and iPhone read the pictures from the parent without a wake.
 - **A helper's proof in a Lead's answer** (`renderer/state/savedChatHelpers.ts`;
   Swift `AccountCloudStore.helperSavedProof`): when the chat's saved copy and its
   own machine have no such proof, the client finds the chat's helpers in the

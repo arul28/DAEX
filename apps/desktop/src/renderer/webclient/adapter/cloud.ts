@@ -828,8 +828,10 @@ export function createWebCloudNamespace(
       },
       // Straight from the account with the person's token: a picture is no read for a connected machine to relay.
       readProof: async ({ machineKey, chatId, artifactId }) => {
+        const api = webAccountCloudApi(accountClient);
+        if (!api) throw new Error(`Sign in to ${BRAND.NAME} to read saved proof.`);
         // A failed read throws (the caller remembers only "none saved"); a 404 is null.
-        const proof = await webAccountCloudApi(accountClient)?.savedChatProof(machineKey, chatId, artifactId);
+        const proof = await api.savedChatProof(machineKey, chatId, artifactId);
         return proof ? savedChatProofResultOf(proof) : null;
       },
     },

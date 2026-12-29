@@ -345,10 +345,11 @@ struct WorkProofCitationView: View {
         if saved == nil, !Task.isCancelled { await askHelpers() }
         guard !Task.isCancelled else { return }
         resolvedMissingAttempt = true
-        // A Lead can cite a picture moments before its helper's computer saved it.
+        // A personal helper saves to the parent. A Cloud helper saves to its own copy.
         for wait in [15, 60] where saved == nil {
           guard (try? await Task.sleep(for: .seconds(wait))) != nil else { return }
-          await askHelpers(fresh: true)
+          await askSaved(fresh: true)
+          if saved == nil, !Task.isCancelled { await askHelpers(fresh: true) }
         }
       }
     }

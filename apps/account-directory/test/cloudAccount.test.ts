@@ -13,6 +13,7 @@ import { APP_MULTIPART_BYTES, APP_UPLOAD_SESSIONS_PER_APP, APP_UPLOADS_PER_DAY }
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
+import { createCloudApiClient, setCloudApiMachineIdentity } from "../../desktop/src/shared/cloudApiClient";
 import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloudMentionSnapshot";
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { pruneSponsored } from "../src/cloud/sponsoredReport";
@@ -7249,6 +7250,40 @@ describe("ADE Cloud without a computer", () => {
       seedAccount(harness, OWNER);
       seedComputer(harness, { machine_key: "key-a" });
       expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+    });
+
+    it("lets a registered helper fill only missing pictures on the same saved copy", async () => {
+      const list = () => harness.send(OWNER, "GET", "/cloud/chats/key-a/c1/proof");
+      const { copy, artifactIds } = await (await list()).json() as { copy: string; artifactIds: string[] };
+      expect(artifactIds).toEqual([]);
+      const headers = { "x-ade-machine-key": "studio", "x-ade-proof-copy": copy };
+      expect((await rawPut(proofPath(), PNG, headers, OWNER)).status).toBe(404);
+      harness.insert("machines", { user_id: OWNER, machine_key: "studio", last_seen_at: NOW });
+      const client = createCloudApiClient({
+        baseUrl: "https://directory.test",
+        accessToken: () => tokens[OWNER],
+        fetch: (url, init) => handleCloudRequest(new Request(url, init), harness.env),
+      });
+      setCloudApiMachineIdentity({ machineKey: () => "studio" });
+      try {
+        const target = await client.savedChatProofList("key-a", "c1");
+        expect(target).toEqual({ machineKey: "key-a", copy, artifactIds: [] });
+        await client.putHelperProof(target!.machineKey, "c1", "shot-1", target!.copy, PNG, "image/png");
+      } finally {
+        setCloudApiMachineIdentity(null);
+      }
+      const picture = await client.savedChatProof("key-a", "c1", "shot-1");
+      expect(picture?.source).toBe("image");
+      expect(new Uint8Array(picture!.bytes)).toEqual(PNG);
+      expect(await (await list()).json()).toEqual({ machineKey: "key-a", copy, artifactIds: ["shot-1"] });
+      const after = copyBytes();
+      expect((await rawPut(proofPath(), WEBP, headers, OWNER)).status).toBe(200);
+      expect(copyBytes()).toBe(after);
+      expect(new Uint8Array(await (await harness.send(OWNER, "GET", proofPath())).arrayBuffer())).toEqual(PNG);
+      expect((await harness.send(OWNER, "DELETE", "/cloud/chats/key-a/c1")).status).toBe(200);
+      expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+      expect((await rawPut(proofPath(), PNG, headers, OWNER)).status).toBe(404);
+      expect(await proofObjects()).toEqual([]);
     });
 
     it("is sealed, counted against the account, read back with a fixed picture type, written once, and goes with the chat", async () => {

@@ -433,6 +433,7 @@ import { redactedSessionLead } from "../../desktop/src/shared/lead";
 import { leadRestLine, leadWaitsForLine } from "../../desktop/src/shared/leadRestLine";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader, noteCloudChatPublishedProof } from "./services/cloudChats/cloudChatUploader";
+import { createHelperProofSaver } from "./services/cloudChats/helperProofSave";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf } from "../../desktop/src/shared/cloudSavedChats";
 import { noteAccountLanesChanged } from "./services/account/accountLaneIndexPublisher";
@@ -4182,6 +4183,36 @@ export async function createAdeRuntime(args: {
       : null;
     cloudChatUploaderRef.current = cloudChatUploader;
     teardown.push(() => cloudChatUploader?.dispose());
+    const helperProof = !isAdeCloudComputer() && resolvedArgs.chatRuntime === "agent"
+      ? createHelperProofSaver({
+          db, projectId, broker: computerUseArtifactBrokerService, transcripts: paths.chatTranscriptsDir, logger,
+          cacheDir: paths.cacheDir,
+          flush: flushAllQueuedTranscriptWrites,
+          parentOf: (id) => {
+            const row = agentChatService?.readSpawnLineage([id])[0];
+            return row?.spawnKind === "subagent" && !row.isHidden ? row.orchestrationParentSessionId : null;
+          },
+          account: () => accountAuthService.getStatus().userId ?? null,
+          client: (account) => {
+            const baseUrl = getSharedAccountDirectoryBaseUrl();
+            if (!baseUrl) return null;
+            return createCloudApiClient({
+              baseUrl,
+              accessToken: async (options) => {
+                if (accountAuthService.getStatus().userId !== account) return null;
+                const token = await getAccountAccessToken(options);
+                return accountAuthService.getStatus().userId === account ? token ?? null : null;
+              },
+            });
+          },
+        })
+      : null;
+    if (helperProof) {
+      teardown.push(accountAuthService.onSignedIn(helperProof.backfill));
+      const unsubscribe = accountAuthService.onSignedOut?.(helperProof.reset);
+      if (unsubscribe) teardown.push(unsubscribe);
+      teardown.push(() => helperProof.dispose());
+    }
     if (isAdeCloudComputer() && process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
       const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
       const laneNameClient = createCloudServerProvider({
@@ -4493,7 +4524,10 @@ export async function createAdeRuntime(args: {
           pushEvent("runtime", event as unknown as Record<string, unknown>);
           if (event.event.type === "done") copilotForTurns?.noteTurnEnded(event.sessionId);
           else if (event.event.type === "status" && event.event.turnStatus === "started") copilotForTurns?.noteTurnStarted(event.sessionId);
-          if (event.event.type === "done") cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
+          if (event.event.type === "done") {
+            cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
+            helperProof?.noteTurnEnded(event.sessionId);
+          }
           else if (event.event.type === "status" && event.event.turnStatus === "started") cloudChatUploader?.noteTurnStarted(event.sessionId);
           else if (event.event.type === "session_meta_updated") cloudChatUploader?.noteRowChanged(event.sessionId);
           // A routine added, changed or removed between turns is part of the copy too.
@@ -4519,6 +4553,7 @@ export async function createAdeRuntime(args: {
         onChatDeleted: (sessionId, chat, options) => {
           // A CLI's transcript is its terminal, never uploaded as a chat.
           if (options?.surface !== "cli") cloudChatUploader?.noteChatDeleted(sessionId);
+          helperProof?.noteChatDeleted(sessionId);
           noteChatDeletedForMcp(mcpProjectId, sessionId, chat);
         },
         onTranscriptImported: (sessionId) => {

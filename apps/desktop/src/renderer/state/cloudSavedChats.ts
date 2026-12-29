@@ -53,6 +53,7 @@ import {
   writeCloudTranscriptDiskCache,
   type CloudTranscriptDiskCacheEntry,
 } from "./cloudTranscriptDiskCache";
+import { prefetchSavedChatProofs } from "./savedChatProofCache";
 
 /** Whether a store machine id is a saved chat's computer this window has no connection to. */
 export function isSavedChatsMachineId(machineId: string): boolean {
@@ -1386,6 +1387,13 @@ export function withSavedChatReads(
         noteSavedCopyAnswered(resolvedLocation);
         const snapshot = savedChatSnapshot(page, args.sessionId);
         if (snapshot.events.length > 0) {
+          prefetchSavedChatProofs({
+            machineKey: resolvedLocation.readMachineKey,
+            chatId: resolvedLocation.chatId,
+            events: snapshot.events,
+            readProof: bridge.readProof,
+            tag: !resolvedLocation.computerGone && machineOnline(resolvedLocation.machineId) ? "up" : "rest",
+          });
           const model = cachedModelFromSessionSummary(savedChatSummary(resolvedLocation));
           const existingDisk = peekCloudTranscriptDiskCache(args.sessionId);
           if (shouldSeedDiskCacheFromSaved(existingDisk, snapshot, resolvedLocation)) {
@@ -1418,7 +1426,17 @@ export function withSavedChatReads(
         const page = await readCachedSavedChatPage(bridge, location, part);
         if (!page) return unavailable;
         noteSavedCopyAnswered(location);
-        return savedChatHistoryPage(page, args.sessionId);
+        const historyPage = savedChatHistoryPage(page, args.sessionId);
+        if (historyPage.events.length > 0) {
+          prefetchSavedChatProofs({
+            machineKey: location.readMachineKey,
+            chatId: location.chatId,
+            events: historyPage.events,
+            readProof: bridge.readProof,
+            tag: !location.computerGone && machineOnline(location.machineId) ? "up" : "rest",
+          });
+        }
+        return historyPage;
       };
       if (part != null) {
         const location = fallbackSavedLocation(args.sessionId, pin);
