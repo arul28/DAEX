@@ -174,6 +174,12 @@ const CODE_THAT_CLIMBS = /deletingLastPathComponent|\bpath\.split\b|\bpardir\b|\
 const CODE_THAT_LOADS = /\b(?:runpy|importlib|__import__|execfile|instance_eval|class_eval)\b|\b(?:eval|exec|compile)\s*[('"]|\bsys\.path\b|\$LOAD_PATH|\$:(?=\s*[.<])|\buse\s+lib\b/;
 /** A script by its name, for a tool that is given one. */
 const SCRIPT_FILE = /\.(?:sh|bash|zsh|command|py|rb|pl)$/i;
+/** Any file a build could run, for what code may write. JavaScript and Swift given to a tool are mostly only read, so `SCRIPT_FILE` leaves them out. */
+const RUNNABLE_FILE = /\.(?:sh|bash|zsh|command|py|rb|pl|[cm]?[jt]s|swift)$/i;
+/** Text that puts such a name together, or names what would run it. */
+const RUNNABLE_NAME = /\.(?:sh|bash|zsh|command|py|rb|pl|[cm]?[jt]s|swift)\b|["'`](?:sh|bash|zsh|py|rb|pl|[cm]?[jt]s|swift)["'`]|\bchmod/i;
+/** Commands that copy, change or remove the files they are given, and run none. */
+const FILE_TOOL = /^(?:cp|mv|ln|rm|install|ditto|rsync|tee|touch|chmod|chown|cat|sed|awk|e?grep|fgrep|head|tail|diff|cmp|wc|shasum|md5|ls|find|stat|mkdir|unzip|zip|tar|patch|cd|pushd|for|select|case)$/;
 
 /** Code that writes, copies or renames files. */
 const CODE_THAT_WRITES = /\bopen\s*\([^)\n]*,\s*(?:mode\s*=\s*)?["'][waxr]b?\+?t?["']|write|\bcopy|\bshutil\b|\brename|\breplace\s*\(|\bmove|\bcp(?:Sync)?\s*\(|\bsymlink|createFile|\bdump\s*\(|\bFile\.open\b/i;
@@ -226,6 +232,8 @@ class ScopePlanner {
   private readonly headerFolders = new Set<string>();
   /** XcodeGen specs another one includes, and that one's folder: the project is made there. */
   private readonly specs = new Map<string, string>();
+  /** The configs a lint config names (`child_config`), whatever they are called. */
+  private readonly lintConfigs = new Set<string>();
   private readonly ruby = new Set<string>();
   /** The files a Gemfile loads (fastlane's Pluginfile). */
   private readonly gemfiles = new Set<string>();
@@ -500,7 +508,7 @@ class ScopePlanner {
     if (name === "package.json") return this.packageJson(file, dir);
     if (name === "pnpm-workspace.yaml" && this.expo) return this.pnpmWorkspace(file, dir);
     if (/^(?:ts|js)config[^/]*\.json$/.test(name) && this.expo && this.isWhole(dir)) return this.tsconfig(file);
-    if (TOOL_CONFIG.test(name)) return this.toolConfig(file, dir);
+    if (TOOL_CONFIG.test(name) || this.lintConfigs.has(file)) return this.toolConfig(file, dir);
     if (C_SOURCE.test(name)) return this.cSource(file);
     if (/\.swift$/.test(name)) return this.swiftSource(file);
     if (this.expo && (JS_SOURCE.test(name) || /^app(?:\.\w+)?\.json$/.test(name))) {
@@ -909,7 +917,7 @@ class ScopePlanner {
       for (const parts of given) {
         const values_ = parts ? this.shellValue(parts, scope) : [];
         this.refer(values_, scope.cwds, `${what} ($${assigned})`);
-        for (const value of values_) if (SCRIPT_FILE.test(value)) this.handed.add(path.posix.basename(value));
+        for (const value of values_) if (RUNNABLE_FILE.test(value)) this.handed.add(path.posix.basename(value));
       }
     }
     if (/^(?:export|declare|typeset|readonly)$/.test(name)) {
@@ -941,8 +949,12 @@ class ScopePlanner {
     // A tool in a folder of the project that the script put on its `PATH`.
     if (scope.vars.has("PATH") && !values.some((value) => value.includes("/"))) {
       for (const dir of new Set([...(scope.vars.get("PATH") ?? [])].flatMap((value) => value.split(":")))) {
-        if (dir.startsWith(REPO)) await this.runFiles(this.include(`${dir.slice(REPO.length).replace(/^\/+/, "")}/${name}`), scope);
-        else if (dir && !/^[/~]/.test(dir) && !dir.includes(OUTSIDE)) await this.runFiles(this.refer([`${dir}/${name}`], scope.cwds, what, true), scope);
+        const own = dir.startsWith(REPO);
+        if (!own && (!dir || /^[/~]/.test(dir) || dir.includes(OUTSIDE))) continue;
+        const files = own ? this.include(`${dir.slice(REPO.length).replace(/^\/+/, "")}/${name}`) : this.refer([`${dir}/${name}`], scope.cwds, what, true);
+        // Most commands aren't in the folder: only one that is, or that the build may put there, is a script of the project.
+        if (files.length || this.rewrites || this.made.has(name)) this.checkRun([`${dir}/${name}`], files, what);
+        await this.runFiles(files, scope);
       }
     }
     // A script of the project, run by its own path.
@@ -983,7 +995,7 @@ class ScopePlanner {
         ran = true;
         continue;
       }
-      if (languageTool && ran) for (const value of given) if (SCRIPT_FILE.test(value)) this.made.add(path.posix.basename(value));
+      if (languageTool && ran) for (const value of given) if (RUNNABLE_FILE.test(value)) this.made.add(path.posix.basename(value));
       if (languageTool && option === "-m" && args[at + 1]) {
         const names = this.shellValue(args[at + 1]!.parts, scope);
         if (names.some((one) => one.includes(UNKNOWN))) throw new ScopeUnclear("unknown_command", `${what} runs a module not known here`);
@@ -1006,7 +1018,9 @@ class ScopePlanner {
         this.checkRun(given, files, what, sourced);
         await this.runFiles(files, sourced ? scope : { ...scope, vars: new Map(scope.vars) }, sourced);
       } else {
-        await this.runFiles(files.filter((file) => SCRIPT_FILE.test(file)), scope);
+        const scripts = files.filter((file) => SCRIPT_FILE.test(file));
+        if (scripts.length && !shellTool && !languageTool && !sourced && !FILE_TOOL.test(name) && !TEXT_TOOL.test(name)) this.checkRun(given, scripts, what);
+        await this.runFiles(scripts, scope);
         // A tool's settings outside the app name files beside themselves.
         if (!/^(?:cat|cp|mv|rm|diff|cmp|plutil|jq|ditto|rsync)$/.test(name)) for (const file of files) if (TOOL_INPUT.test(file) && !this.isWhole(dirOf(file))) await this.toolInput(file);
       }
@@ -1018,6 +1032,10 @@ class ScopePlanner {
 
   /** Notes the files a command makes: where its output goes, what it copies, what it downloads. */
   private noteMade(command: readonly ShellWord[], name: string, args: readonly ShellWord[], scope: ShellScope): void {
+    // A program it makes runnable that isn't in the project is one the build wrote.
+    if (name === "chmod") {
+      for (const word of args.slice(1)) for (const value of this.shellValue(word.parts, scope)) if (!this.refer([value], scope.cwds, scope.what).length) this.made.add(path.posix.basename(value));
+    }
     const copies = /^(?:cp|mv|ln|install|ditto|rsync|tee|touch|unzip|tar|patch)$/.test(name) || (/^(?:sed|perl)$/.test(name) && args.some((word) => /^-[a-z]*i/.test(plainText(word))));
     for (const word of command) {
       const at = args.indexOf(word);
@@ -1059,11 +1077,11 @@ class ScopePlanner {
     if (file) this.writers.add(file);
     const rest = text.replace(/(["'`])((?:(?!\1)[^\n\\])+)\1/g, (whole, _quote, value: string) => {
       const name = path.posix.basename(value);
-      if (!/^[\w@-][\w@.-]*\.(?:sh|bash|zsh|command|py|rb|pl|[cm]?js|ts|swift)$/i.test(name)) return whole;
+      if (!/^[\w@-][\w@.-]*$/.test(name) || !RUNNABLE_FILE.test(name)) return whole;
       this.made.add(name);
       return " ";
     });
-    if (/\.(?:sh|bash|zsh|command|py|rb|pl)\b|["'`](?:sh|bash|zsh|py|rb|pl)["'`]|\bchmod/i.test(rest)) this.rewrites = true;
+    if (RUNNABLE_NAME.test(rest)) this.rewrites = true;
   }
 
   /** What `echo` and `printf` say: only a message, unless it goes to a file or a command. Paths in it are kept either way. */
@@ -1509,13 +1527,22 @@ class ScopePlanner {
 
   private async toolConfig(file: string, dir: string): Promise<void> {
     // One above the app names files beside itself too (`included`, `child_config`). What it leaves out isn't needed.
-    if (LINT_CONFIG.test(path.posix.basename(file)) && !this.isWhole(dir)) {
+    if (LINT_CONFIG.test(path.posix.basename(file)) || this.lintConfigs.has(file)) {
       let text = await this.text(file);
       if (/\.ya?ml$/i.test(file)) {
         const parsed = parseYaml(text) as Record<string, unknown> | null;
-        text = JSON.stringify(Object.fromEntries(Object.entries(parsed && typeof parsed === "object" ? parsed : {}).filter(([key]) => key !== "excluded")));
+        const settings = Object.entries(parsed && typeof parsed === "object" ? parsed : {}).filter(([key]) => key !== "excluded");
+        for (const [key, value] of settings) {
+          if (!/^(?:child|parent)_config$/.test(key)) continue;
+          for (const one of [value].flat()) {
+            if (typeof one !== "string" || /^[a-z][\w+.-]*:\/\//i.test(one)) continue;
+            // Read again as a lint config: it may have been seen as an ordinary file.
+            for (const config of this.includePattern(join(dir, one))) if (!this.lintConfigs.has(config)) { this.lintConfigs.add(config); this.queue.push(config); }
+          }
+        }
+        text = JSON.stringify(Object.fromEntries(settings));
       } else text = text.replace(/--exclude\s+\S+/g, "");
-      this.namesBeside(text, dir);
+      if (!this.isWhole(dir)) this.namesBeside(text, dir);
     }
     for (const match of (await this.text(file)).matchAll(/(?:^|[\s"'[,:=(])((?:\.\.\/)[^\s"',\])]*|\.\.)(?=$|[\s"',\])])/gm)) this.includePattern(join(dir, match[1]!));
   }
