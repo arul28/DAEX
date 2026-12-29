@@ -6,12 +6,15 @@
 -- (`release`) use none: they have their own monthly allowance.
 --
 -- A row from before this migration keeps `kind` null and `credits` 0, so it
--- never charges and is never in the allowance.
+-- never charges, and is in the allowance only while it holds a release's key.
 --
 -- `reserved_seconds` is the time a start was granted (its time limit).
 -- `metered_seconds` is the run time Revyl confirmed, which the charge uses.
 -- `run_started_at` is when a build was first seen running: a wait for a runner
 -- is free. `seconds` stays what an ended build cost DAEX. They never mix.
+--
+-- `phone_cap_at` is the end the build gave each of the `phone_cap_phones` live
+-- phones under the person's daily cap: the time it leaves unused goes back to them.
 --
 -- Additive only: apply before the Worker that reads it.
 alter table cloud_phone_builds add column kind text;
@@ -28,6 +31,8 @@ alter table cloud_phone_builds add column metered_seconds integer not null defau
 alter table cloud_phone_builds add column run_started_at integer;
 alter table cloud_phone_builds add column slot text;
 alter table cloud_phone_builds add column chat_id text;
+alter table cloud_phone_builds add column phone_cap_at integer;
+alter table cloud_phone_builds add column phone_cap_phones integer;
 
 create index if not exists cloud_phone_builds_kind on cloud_phone_builds (user_id, kind, started_at);
 create index if not exists cloud_phone_builds_active on cloud_phone_builds (ended_at, started_at);

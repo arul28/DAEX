@@ -29,7 +29,7 @@ import { liveUsedMilli, upstreamCreditsOf, type AccountRow, type CloudEnv, type 
 export const PHONE_CREDIT_MILLI_PER_MINUTE = 1000;
 
 /** A credits phone's row, as the balance reads it. */
-type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at" | "max_seconds">;
+type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at" | "max_seconds"> & { is_build: number };
 
 /**
  * The running credits phones and simulator builds, as one kind of row (the
@@ -38,10 +38,10 @@ type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "e
  * time it was granted (`max_seconds`). Callers add their account filter.
  */
 const LIVE_CREDIT_PHONES_SQL = `select * from (
-  select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli, max_end_at, null as max_seconds
+  select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli, max_end_at, null as max_seconds, 0 as is_build
     from cloud_phones where state = 'live' and credits = 1
   union all
-  select user_id, metered_seconds, run_started_at, ended_at, 'revyl', credited_milli, started_at, 'live', rate_milli, ad_saved_milli, ad_rate_milli, null, reserved_seconds
+  select user_id, metered_seconds, run_started_at, ended_at, 'revyl', credited_milli, started_at, 'live', rate_milli, ad_saved_milli, ad_rate_milli, null, reserved_seconds, 1
     from cloud_phone_builds where ended_at is null and credits = 1
 ) where 1 = 1`;
 
@@ -172,7 +172,8 @@ export function phoneCreditMilliOf(row: ChargedPhone, now: number): number {
  * Per account: what its running credits phones used that isn't in
  * `used_milli` yet (their time past `credited_milli`). Only phones of the
  * account's current period: one from before the turn was settled into that
- * period (`startFreshPeriod`). An account with a running credits phone is in
+ * period (`startFreshPeriod`) and stops. A build runs on, and what the turn
+ * didn't charge counts in the new period. An account with a running credits phone is in
  * the map even at 0.
  */
 function unsettledOf(rows: readonly CreditPhone[], accounts: readonly Pick<AccountRow, "user_id" | "period_start">[], now: number): Map<string, number> {
@@ -180,7 +181,7 @@ function unsettledOf(rows: readonly CreditPhone[], accounts: readonly Pick<Accou
   const unsettled = new Map<string, number>();
   for (const row of rows) {
     const start = starts.get(row.user_id);
-    if (start == null || row.created_at < start) continue;
+    if (start == null || (row.created_at < start && !row.is_build)) continue;
     unsettled.set(row.user_id, (unsettled.get(row.user_id) ?? 0) + Math.max(0, phoneCreditMilliOf(row, now) - row.credited_milli));
   }
   return unsettled;

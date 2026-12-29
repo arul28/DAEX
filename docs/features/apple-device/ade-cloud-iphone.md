@@ -169,8 +169,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
     what the credits, the daily cap and the unverified quota allow beside the
     live phones, at most 1,800 s. Under 60 s, the start is refused before Revyl
     is asked. The claim also holds each live phone to its part of the daily cap
-    (`requested_stop_at`); only an extension, checked against the cap, moves
-    that end. `reserved_seconds` is that hold and is never charged;
+    (`requested_stop_at`); an extension, checked against the cap, moves
+    that end, and the time the build leaves unused goes back to the phones
+    (`phone_cap_at`, `releasePhoneCap`). `reserved_seconds` is that hold and is never charged;
     `metered_seconds` is what the build ran.
   - *Settlement:* each status read, a cancel, the end, the minute tick
     (`reconcileBuild`), the period's turn and account deletion settle the

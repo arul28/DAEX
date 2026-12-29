@@ -62,6 +62,9 @@ export type PhoneBuildRow = {
   run_started_at: number | null;
   slot: string | null;
   chat_id: string | null;
+  /** The end it gave each of `phone_cap_phones` live phones under the person's daily cap (`claimBuild`). */
+  phone_cap_at: number | null;
+  phone_cap_phones: number | null;
 };
 
 const secondsSince = (from: number, now: number): number => Math.ceil(Math.max(0, now - from) / 1000);
@@ -133,6 +136,17 @@ export function buildHoldMilli(rows: readonly Pick<PhoneBuildRow, "credits" | "r
 /** The account's open simulator builds (one at a time), for `buildHoldMilli`. */
 export const openBuildsRead = (db: CloudEnv["DB"], userId: string): D1PreparedStatement =>
   db.prepare("select * from cloud_phone_builds where user_id = ? and ended_at is null and credits = 1").bind(userId);
+
+/**
+ * Gives the live phones the part of the daily cap a build held and didn't use
+ * (`phone_cap_at`): all of it when it never ran. `ended` keeps it to the write
+ * that ended the build. A phone whose end moved since (an extension) keeps that end.
+ */
+export const releasePhoneCap = (db: CloudEnv["DB"], id: string, ended: number | null): D1PreparedStatement =>
+  db.prepare(`update cloud_phones set requested_stop_at = requested_stop_at + (
+      select max(0, b.reserved_seconds - b.metered_seconds) * 1000 / max(1, coalesce(b.phone_cap_phones, 1)) from cloud_phone_builds b where b.id = ?1)
+    where state = 'live' and credits = 1 and exists (select 1 from cloud_phone_builds b
+      where b.id = ?1 and b.user_id = cloud_phones.user_id and b.phone_cap_at = cloud_phones.requested_stop_at and b.ended_at is ?2)`).bind(id, ended);
 
 /* ---- Settling ---- */
 
@@ -233,10 +247,10 @@ async function writeMeter(env: CloudEnv, row: PhoneBuildRow, next: { metered: nu
     env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ${added}, updated_at = ? where user_id = ? and coalesce(${added}, 0) > 0`)
       .bind(row.id, now, row.user_id, row.id),
     env.DB.prepare(`update cloud_phone_builds set credited_milli = ${charge} where id = ? and credits = 1 and credited_milli < ${charge}`).bind(row.id),
-    ...(end ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ? and exists (select 1 from cloud_phone_builds where id = ? and ended_at = ?)").bind(row.user_id, row.id, now)] : []),
+    ...(end ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ? and exists (select 1 from cloud_phone_builds where id = ? and ended_at = ?)").bind(row.user_id, row.id, now), releasePhoneCap(env.DB, row.id, now)] : []),
     ...spend,
   ]);
-  if (rest.slice(end ? 1 : 0).some((result) => (result.meta?.changes ?? 0) > 0)) await evaluateUnverifiedSpendBackstop(env, now);
+  if (rest.slice(end ? 2 : 0).some((result) => (result.meta?.changes ?? 0) > 0)) await evaluateUnverifiedSpendBackstop(env, now);
   return end != null && (saved?.meta?.changes ?? 0) === 1;
 }
 
@@ -249,7 +263,7 @@ export async function meterRunningBuild(env: CloudEnv, row: PhoneBuildRow, statu
   const began = runs && row.run_started_at == null;
   if (!began && metered - row.metered_seconds < METER_STEP_SECONDS) return;
   // First seen running: its price is set before any of its seconds are charged, so its ad minutes count from here.
-  await writeMeter(env, row, { metered: began ? row.metered_seconds : metered, runStartedAt: runs ? now - confirmed * 1000 : null, end: null }, now);
+  await writeMeter(env, row, { metered: began ? row.metered_seconds : metered, runStartedAt: runs ? Math.max(row.started_at, now - confirmed * 1000) : null, end: null }, now);
   if (began && row.credits === 1) await syncAccountPhonePrices(env as GravityEnv, row.user_id, now);
 }
 

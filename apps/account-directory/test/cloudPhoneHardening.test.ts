@@ -460,15 +460,35 @@ describe("Credits of phones and builds together", () => {
 
   it("keeps a phone and a build beside it within the daily cap after the credits are counted again", async () => {
     seedCreditSecondsLeft(6 * 3600);
-    revylNetwork((path) => Response.json(path.endsWith("/active") ? { sessions: [] } : path.endsWith("/remote") ? { build_job_id: BUILD_JOB } : { ...phoneDetails(), session_id: "rev_1" }));
+    let refused = false;
+    const createdAt = clock;
+    const paths = revylNetwork((path) => {
+      if (path.endsWith("/active")) return Response.json({ sessions: [] });
+      if (path.endsWith("/remote")) return Response.json(refused ? { detail: "no" } : { build_job_id: BUILD_JOB }, { status: refused ? 400 : 200 });
+      if (path.endsWith(`${BUILD_JOB}/status`)) return Response.json({ status: "success", duration_ms: 120_000 });
+      const stopped = paths.some((made) => made.endsWith("/stop"));
+      return Response.json({ ...phoneDetails(stopped ? "stopped" : "running"), created_at: new Date(createdAt).toISOString(), started_at: new Date(createdAt).toISOString(), session_id: "rev_1" });
+    });
     const capped = { ...revylOnly, dailyCapMinutes: 40 };
     expect((await harness.send(OWNER, "POST", "/cloud/phone", capped)).status).toBe(200);
     const stopAt = () => (harness.row("select stop_at from cloud_phones where state = 'live'") as { stop_at: number }).stop_at;
     expect(stopAt()).toBe(clock + 40 * 60_000);
+    // A start Revyl refuses holds nothing.
+    refused = true;
+    expect((await buildCall("build.start", source, capped)).status).toBe(400);
+    expect(stopAt()).toBe(clock + 40 * 60_000);
+    refused = false;
     expect((await buildCall("build.start", source, capped)).status).toBe(200);
     expect(harness.row("select reserved_seconds from cloud_phone_builds")).toEqual({ reserved_seconds: 20 * 60 });
     await enforcePhoneAllowance(harness.env, OWNER, clock);
     expect(stopAt()).toBe(clock + 20 * 60_000);
+    // The build used 2 of its 20 minutes: the phone gets the other 18 back, and stops there.
+    clock += 2 * 60_000;
+    await buildCall("build.status", { job: BUILD_JOB });
+    expect(stopAt()).toBe(createdAt + 38 * 60_000);
+    clock = createdAt + 38 * 60_000;
+    await stopPhonesDue(harness.env, clock);
+    expect(harness.row("select state from cloud_phones")).toEqual({ state: "ended" });
   });
 
   it("rejects malformed source, path and size before settling a free computer or counting the network", async () => {

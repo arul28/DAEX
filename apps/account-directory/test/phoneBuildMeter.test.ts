@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { liveUsedWithPhones } from "../src/cloud/credits";
 import { loadAccount } from "../src/cloud/store";
 import { deleteAccountPhone } from "../src/cloud/phones";
 import { recordRevylDayCosts } from "../src/cloud/phoneRevyl";
@@ -193,6 +194,8 @@ describe("Simulator builds use credits by the second", () => {
     expect(account().period_end).toBeGreaterThan(periodEnd);
     expect(build()).toMatchObject({ credited_milli: 1500 });
     clock += MINUTE;
+    // Its time since the turn counts in the balance before it is charged.
+    expect(await liveUsedWithPhones(harness.env, await loadAccount(harness.env, OWNER, clock), clock)).toBe(500);
     ended(240);
     await status();
     await harness.tick();
@@ -208,6 +211,26 @@ describe("Simulator builds use credits by the second", () => {
     expect(second!.status).toBe(409);
     expect(harness.rows("select id from cloud_phone_builds")).toHaveLength(1);
     expect(build()).toMatchObject({ reserved_seconds: 120 });
+  });
+
+  it("a run time from before the claim never charges more than the time since the claim", async () => {
+    seed("pro");
+    await start();
+    clock += SECOND_MS;
+    running(120);
+    await status();
+    expect(build()).toMatchObject({ run_started_at: clock - SECOND_MS });
+  });
+
+  it("blocking the account stops its build at the next minute tick", async () => {
+    seed("pro");
+    await start();
+    running(0);
+    await status();
+    harness.insert("cloud_blocks", { user_id: OWNER, reason: "abuse", created_at: clock });
+    clock += MINUTE;
+    await harness.tick();
+    expect(revyl.calls).toContain(`DELETE /apps/remote/${build().job}`);
   });
 
   it("deleting the account settles its open build before it goes", async () => {

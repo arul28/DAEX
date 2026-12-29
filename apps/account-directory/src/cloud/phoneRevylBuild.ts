@@ -12,7 +12,8 @@ import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf,
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 import { buildPhoneId } from "./credits";
-import { meterBuildInTick, meterRunningBuild, settleBuildAtEnd, type PhoneBuildKind, type PhoneBuildRow } from "./phoneBuildMeter";
+import { isCloudBlocked } from "./blocks";
+import { meterBuildInTick, meterRunningBuild, releasePhoneCap, settleBuildAtEnd, type PhoneBuildKind, type PhoneBuildRow } from "./phoneBuildMeter";
 
 /**
  * A build runs at most this long on Revyl's runners (they bill by the
@@ -113,7 +114,8 @@ const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "bui
 /** A build action that runs in the account's workspace, whether or not a phone is up. */
 export const isRevylBuildAction = (action: unknown): boolean => typeof action === "string" && WORKSPACE_BUILD_ACTIONS.has(action);
 /** Revyl's words for a build that finished, whichever way (`build.status`'s `status`). */
-const BUILD_ENDED = new Set(["success", "succeeded", "completed", "failed", "error", "cancelled", "canceled", "timeout"]);
+const BUILD_WORKED = new Set(["success", "succeeded", "completed"]);
+const BUILD_ENDED = new Set([...BUILD_WORKED, "failed", "error", "cancelled", "canceled", "timeout"]);
 
 const SCHEME = /^[A-Za-z0-9 _.+()-]{1,200}$/;
 /**
@@ -559,10 +561,18 @@ export function revylRecipe(app: string, input: RevylBuildInput): Record<string,
 
 /* ---- Builds: the account's, with or without a phone (`cloud_phone_builds`) ---- */
 
-/** What a finished build cost, in seconds: Revyl's own `duration_ms`, else since its claim; never past a build's longest. What it charges is `settleBuildAtEnd`'s. */
-function buildSecondsOf(status: Record<string, unknown> | null, startedAt: number, now: number): number {
-  const ms = Number(status?.duration_ms);
-  return Math.min(REVYL_BUILD_MAX_SECONDS, Math.max(0, Math.ceil((Number.isFinite(ms) && ms > 0 ? ms : now - startedAt) / 1000)));
+/**
+ * What a finished build cost, in seconds, never past a build's longest: Revyl's
+ * own `duration_ms` (a zero is one that never ran), else since it was seen
+ * running. With neither, one that worked, or that Revyl no longer has, counts
+ * since its claim; any other ended while it waited, which costs nothing. What
+ * it charges is `settleBuildAtEnd`'s.
+ */
+function buildSecondsOf(status: Record<string, unknown> | null, row: Pick<PhoneBuildRow, "started_at" | "run_started_at">, now: number): number {
+  const ms = status?.duration_ms;
+  const unseen = status && !BUILD_WORKED.has(String(status.status ?? "").toLowerCase()) ? 0 : now - row.started_at;
+  const ran = typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : row.run_started_at != null ? now - row.run_started_at : unseen;
+  return Math.min(REVYL_BUILD_MAX_SECONDS, Math.max(0, Math.ceil(ran / 1000)));
 }
 
 /** Revyl's answer for a build that ended, whichever way; a job Revyl no longer has (404) may have ended too (`endBuild` decides by its age). */
@@ -608,7 +618,7 @@ async function endBuild(env: CloudEnv, workspace: WorkspaceRow, row: PhoneBuildR
   const gone = answer.status === 404;
   if (gone && now - row.started_at < BUILD_GONE_AFTER_MS) return null;
   const outcome = gone ? "gone" : String(answer.body?.status ?? "ended").toLowerCase().slice(0, 40);
-  const seconds = buildSecondsOf(gone ? null : answer.body, row.started_at, now);
+  const seconds = buildSecondsOf(gone ? null : answer.body, row, now);
   if (!(await settleBuildAtEnd(env, row, gone ? null : answer.body, { outcome, costSeconds: seconds }, now))) return null;
   // A release's App Store Connect key leaves Revyl as its build ends (`dropEndedReleaseSecrets` retries a failure).
   if (row.secret_ref && await deleteReleaseSecret(env, workspace, row.secret_ref)) {
@@ -649,6 +659,19 @@ export async function dropEndedReleaseSecrets(env: CloudEnv, workspace: Workspac
 /** What ends a build's claim is told to (`captureBuildEnd` in `phones.ts`). */
 type OnBuildEnded = (end: RevylBuildEnd, job: string) => Promise<void>;
 
+/** Asks Revyl to stop an open build and settles it when it ended at once. Answers Revyl's status. */
+async function cancelBuild(env: CloudEnv, workspace: WorkspaceRow, row: PhoneBuildRow, now: number, onEnded: OnBuildEnded): Promise<number> {
+  const path = `/apps/remote/${encodeURIComponent(row.job!)}`;
+  const answer = await workspaceJson(env, workspace, "DELETE", path);
+  if (answer.status >= 500 || answer.status === 429) return answer.status;
+  // What it ran until now is charged from its own status; one that still winds down settles in the minute tick.
+  const status = await workspaceJson(env, workspace, "GET", `${path}/status`);
+  const ended = status.status === 200 && buildEnded(status) ? await endBuild(env, workspace, row, status, now) : null;
+  if (ended) await onEnded(ended, row.job!);
+  logCloud("cloud.phone_build_cancelled", { userId: row.user_id, status: answer.status, ended: ended != null });
+  return answer.status;
+}
+
 /**
  * One open build's claim, against what Revyl says of it now: an ended one
  * ends and settles, a running one is metered, and one Revyl can't answer for
@@ -678,6 +701,8 @@ export async function reconcileBuild(env: CloudEnv, row: PhoneBuildRow, now: num
   }
   if (status.status !== 200) return lapse(BUILD_JOB_HOLD_MS);
   await meterBuildInTick(env, row, status.body, now);
+  // A blocked account's build stops, as its phones do.
+  if (row.kind != null && await isCloudBlocked(env, row.user_id)) await cancelBuild(env, workspace, row, now, onEnded);
   return false;
 }
 
@@ -699,7 +724,7 @@ export type BuildClaim = {
   /** The account was on free rules at the start. */
   free: boolean;
   /** A build that uses credits (`simulator`): its full rate a minute (null: one credit), and the account's state its time was counted from. */
-  credits?: { rateMilli: number | null; allowanceGen: number; phoneStopAt?: number; phoneCapAt?: number };
+  credits?: { rateMilli: number | null; allowanceGen: number; phoneStopAt?: number; phoneCap?: { at: number; phones: number } };
   phoneId?: string | null;
   slot?: string | null;
   chatId?: string | null;
@@ -715,7 +740,7 @@ export type BuildClaim = {
  * caller counts again. The same write holds the live phones to what the build
  * leaves them: to their credits (`stop_at`, counted again as credits change),
  * and to their part of the person's daily cap (`requested_stop_at`, which only
- * an extension moves). Answers the claim's id, `running` while another
+ * an extension or the build's own unused time moves). Answers the claim's id, `running` while another
  * build runs, or `stale`.
  */
 export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, claim: BuildClaim, now: number, onEnded: OnBuildEnded): Promise<{ id: string } | "running" | "stale"> {
@@ -727,19 +752,19 @@ export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, claim: 
     const id = crypto.randomUUID();
     const mine = "exists (select 1 from cloud_phone_builds where id = ?)";
     const [made] = await env.DB.batch([
-      env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, phone_id, kind, free, credits, rate_milli, reserved_seconds, slot, chat_id)
-        select ?, ?, 'revyl', 'unknown', ?, ?, ?, ?, ?, ?, ?, ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)
+      env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, phone_id, kind, free, credits, rate_milli, reserved_seconds, slot, chat_id, phone_cap_at, phone_cap_phones)
+        select ?, ?, 'revyl', 'unknown', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)
           and (? = 0 or exists (select 1 from cloud_accounts where user_id = ? and deleted_at is null and coalesce(phone_allowance_gen, 0) = ?))`)
-        .bind(id, userId, now, claim.phoneId ?? null, claim.kind, claim.free ? 1 : 0, credits ? 1 : 0, credits?.rateMilli ?? null, reserved, claim.slot ?? null, claim.chatId ?? null,
+        .bind(id, userId, now, claim.phoneId ?? null, claim.kind, claim.free ? 1 : 0, credits ? 1 : 0, credits?.rateMilli ?? null, reserved, claim.slot ?? null, claim.chatId ?? null, credits?.phoneCap?.at ?? null, credits?.phoneCap?.phones ?? null,
           userId, credits ? 1 : 0, userId, credits?.allowanceGen ?? 0),
       ...(credits ? [env.DB.prepare(`update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ? and ${mine}`).bind(userId, id)] : []),
       ...(credits?.phoneStopAt == null ? [] : [
         env.DB.prepare(`update cloud_phones set stop_at = ? where user_id = ? and state = 'live' and credits = 1 and (stop_at is null or stop_at > ?) and ${mine}`)
           .bind(credits.phoneStopAt, userId, credits.phoneStopAt, id),
       ]),
-      ...(credits?.phoneCapAt == null ? [] : [
+      ...(credits?.phoneCap == null ? [] : [
         env.DB.prepare(`update cloud_phones set requested_stop_at = ? where user_id = ? and state = 'live' and credits = 1 and (requested_stop_at is null or requested_stop_at > ?) and ${mine}`)
-          .bind(credits.phoneCapAt, userId, credits.phoneCapAt, id),
+          .bind(credits.phoneCap.at, userId, credits.phoneCap.at, id),
       ]),
       // The chat it runs for, as a phone's: its ad card and its use count there.
       ...(credits && claim.chatId ? [
@@ -875,6 +900,7 @@ export async function startOnRunner(
 export async function unclaimBuild(env: Pick<CloudEnv, "DB">, claim: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("delete from cloud_phone_chats where phone_id = ?").bind(buildPhoneId(claim)),
+    releasePhoneCap(env.DB, claim, null),
     env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = (select user_id from cloud_phone_builds where id = ? and credits = 1)").bind(claim),
     env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim),
   ]);
@@ -891,7 +917,7 @@ export async function revylBuildWorkspace(env: CloudEnv, userId: string, now: nu
 /** What `build.start` may use: its granted seconds and price, and the account's state they were counted from. */
 export type SimulatorBuildGrant =
   | { refusal: Response }
-  | { refusal: null; maxSeconds: number; rateMilli: number | null; allowanceGen: number; free: boolean; phoneStopAt?: number; phoneCapAt?: number };
+  | { refusal: null; maxSeconds: number; rateMilli: number | null; allowanceGen: number; free: boolean; phoneStopAt?: number; phoneCap?: { at: number; phones: number } };
 
 /** What `build.release` and `build.unsigned_ipa` may use of the monthly allowance. */
 export type DeviceBuildGrant = { refusal: Response } | { refusal: null; maxSeconds: number; free: boolean };
@@ -924,13 +950,15 @@ export async function routeRevylBuild(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { phoneId, slot, mayBuild, mayUploadDeviceBuild, onEnded }: {
+  { phoneId, slot, mayBuild, mayUploadDeviceBuild, onEnded, onUnclaimed }: {
     phoneId: string | null;
     slot: string;
     /** `again`: the account changed since the last answer, so its limits are counted once more. */
     mayBuild: (again?: boolean) => Promise<SimulatorBuildGrant>;
     mayUploadDeviceBuild: (kind: "release" | "unsigned_ipa") => Promise<Response | null>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
+    /** Revyl refused the start: the time its claim held from the phones is free again. */
+    onUnclaimed?: () => Promise<void>;
   },
 ): Promise<Response> {
   const { action, args, query } = callParts(body);
@@ -959,14 +987,9 @@ export async function routeRevylBuild(
     const row = workspace ? await openBuildOf(env, userId, job) : null;
     // A stop ends the simulator build it waits for. A release or an install link's build is never its to end.
     if (!workspace || row?.kind !== "simulator") return json({ cancelled: false });
-    const answer = await workspaceJson(env, workspace, "DELETE", `/apps/remote/${encodeURIComponent(job)}`);
-    if (answer.status >= 500 || answer.status === 429) return fail("phone_unavailable", "The build couldn't be stopped right now. Try again in a moment.", 502);
-    // What it ran until now is charged from its own status; one that still winds down settles in the minute tick.
-    const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(job)}/status`);
-    const ended = status.status === 200 && buildEnded(status) ? await endBuild(env, workspace, row, status, now) : null;
-    if (ended) await onEnded(ended, job);
-    logCloud("cloud.phone_build_cancelled", { userId, status: answer.status, ended: ended != null });
-    return json({ cancelled: answer.status < 300 });
+    const status = await cancelBuild(env, workspace, row, now, onEnded);
+    if (status >= 500 || status === 429) return fail("phone_unavailable", "The build couldn't be stopped right now. Try again in a moment.", 502);
+    return json({ cancelled: status < 300 });
   }
   if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
   const size = Number(args.file_size);
@@ -1003,7 +1026,7 @@ export async function routeRevylBuild(
       kind: "simulator",
       reservedSeconds: maxSeconds,
       free: allowed.free,
-      credits: { rateMilli: allowed.rateMilli, allowanceGen: allowed.allowanceGen, phoneStopAt: allowed.phoneStopAt, phoneCapAt: allowed.phoneCapAt },
+      credits: { rateMilli: allowed.rateMilli, allowanceGen: allowed.allowanceGen, phoneStopAt: allowed.phoneStopAt, phoneCap: allowed.phoneCap },
       phoneId,
       slot,
       chatId: buildChatOf(body),
@@ -1022,7 +1045,10 @@ export async function routeRevylBuild(
     clean: build.clean,
     timeoutSeconds: maxSeconds,
   });
-  if (started.refused) await unclaimBuild(env, claim);
+  if (started.refused) {
+    await unclaimBuild(env, claim);
+    await onUnclaimed?.();
+  }
   const { answer } = started;
   logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
   // `ade_build_id`: the build where a phone's id is asked for (its chat's ad card), while no phone is up.

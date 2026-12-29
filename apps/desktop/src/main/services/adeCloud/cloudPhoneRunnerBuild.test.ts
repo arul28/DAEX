@@ -129,6 +129,20 @@ describe("simulator builds on a build runner", () => {
     }
   }, 30_000);
 
+  it("a Stop before the build starts ends it: nothing goes up", async () => {
+    const server = accountServer();
+    const service = createCloudPhoneService({ provider: async () => server.client, whyNoProvider: async () => null, fetch: uploads });
+    try {
+      const building = service.build({ root });
+      const stopping = service.stop({});
+      await expect(building).rejects.toMatchObject({ code: "phone_stopped" });
+      await stopping;
+      expect(server.actions()).toEqual([]);
+    } finally {
+      service.dispose();
+    }
+  }, 30_000);
+
   it("shows the build in the status before any phone exists, says each change, and Stop cancels it", async () => {
     const seen: unknown[] = [];
     const service: ReturnType<typeof createCloudPhoneService> = createCloudPhoneService({

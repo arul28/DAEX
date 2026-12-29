@@ -2138,15 +2138,18 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   async function buildBeforePhone(
     options: { builds: readonly CloudPhoneBuildNeed[]; startPhone?: { chatSessionId: string | null; needs: readonly CloudPhoneAbility[]; command: PhoneCommand; appPackage?: string }; reuse?: { key: string; fingerprint: string }; slot?: string; chatSessionId?: string | null },
     build: RunnerBuild,
+    /** A build with no phone of its own: its command, from before the source was packed, so a Stop meanwhile ends it. */
+    alone?: PhoneCommand,
   ): Promise<{ built: CloudPhoneBuilt; reused: boolean; spent: string | null; account: string | null } | null> {
     const start = options.startPhone;
     const slot = start?.command.slot ?? options.slot ?? CLOUD_PHONE_DEFAULT_SLOT;
-    start?.command.check();
+    const command = start?.command ?? alone ?? phoneCommand(slot);
+    command.check();
     const driver = runnerDriver();
     if (!driver) return null;
     const account = await currentAccount();
     if (!(await mayBuildBeforePhone(account, options.builds, slot))) return null;
-    start?.command.check();
+    command.check();
     const last = options.reuse ? lastBuilds.get(options.reuse.key) : undefined;
     if (last && options.reuse && last.fingerprint === options.reuse.fingerprint && last.account === account && Date.now() - last.at < LAST_BUILD_KEEP_MS) {
       deps.logger?.info?.("cloud_phone.build_reused", { job: last.job });
@@ -2181,7 +2184,6 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     // A Revyl phone already up is touched while the build runs, so its idle stop doesn't come first.
     const heldNow = heldFor(slot);
     const awake = heldNow?.provider === "revyl" && heldNow.account === account ? heldNow : undefined;
-    const command = start?.command ?? phoneCommand(slot);
     const chatSessionId = start?.chatSessionId ?? options.chatSessionId ?? null;
     // A phone started beside it settles first: a No to it is the answer to the build too, and two cards never show at once.
     const underWay = beginRunnerBuild(command, account, chatSessionId, async () => {
@@ -2192,7 +2194,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     let built: CloudPhoneBuilt | "phone_builds";
     try {
       built = await build(driver, account, nearlyDone, awake, slot, underWay.run);
-      start?.command.check();
+      command.check();
     } catch (error) {
       // A status read failed, or the build outran its wait: a phone started alongside it goes again.
       if (early.phone) await stopPhoneStartedFor(early.phone, origin, slot);
@@ -3067,17 +3069,20 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      */
     async build(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { files: number; bytes: number; job: string | null }> {
       const slot = resolveSlot(args);
+      const command = phoneCommand(slot);
+      try {
       const project = projectBuild(args);
       // Nothing is packed where no build can run before a phone: said at once, spending nothing.
-      const plan = await project.plan();
+      const plan = await project.plan(command.signal);
       const needs: CloudPhoneBuildNeed[] = plan.expo ? ["expo"] : [];
       const route = await buildFirstRoute(await currentAccount(), needs, slot);
       // An Expo app with the account's phone running where it can't build: `launch` can't build it there either.
       if (route !== "runner") return { ...textAnswer(plan.expo && route === "running_lacks" ? EXPO_PHONE_CANT_BUILD : BUILD_NEEDS_PHONE, true), files: 0, bytes: 0, job: null };
-      const preparedBuild = await plan.prepare();
+      command.check();
+      const preparedBuild = await plan.prepare(command.signal);
       const { packedBytes, cleanup, input, reuse } = preparedBuild;
       try {
-        const first = await buildBeforePhone({ builds: input.builds ?? [], slot, chatSessionId: cloudPhoneCallerChat(args), ...(reuse ? { reuse } : {}) }, onRunner(input));
+        const first = await buildBeforePhone({ builds: input.builds ?? [], slot, chatSessionId: cloudPhoneCallerChat(args), ...(reuse ? { reuse } : {}) }, onRunner(input), command);
         const sized = { files: preparedBuild.count, bytes: packedBytes() };
         if (!first) return { ...textAnswer(BUILD_NEEDS_PHONE, true), ...sized, job: null };
         if (!first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), ...sized, job: first.built.job };
@@ -3089,6 +3094,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         return { ...textAnswer(`${words} ${BRAND.CLI} apple launch installs this build on the phone without building again while the source stays the same.`), ...sized, job: first.built.job };
       } finally {
         await cleanup();
+      }
+      } finally {
+        command.release();
       }
     },
 
