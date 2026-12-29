@@ -113,8 +113,10 @@ export function clampSurfaceBounds(
  * that renderer has no window.
  *
  * While the page loads, or a menu covers the screen, the view waits past the
- * window's corner (`PARKED_PIXELS`) instead of being hidden: a page that does
- * not draw would never be ready, and would come back blank.
+ * window's corner (`PARKED_PIXELS`) instead of being hidden, because only a
+ * page that draws can say it is ready, or give the still a menu opens over. A
+ * pane nobody sees does hide it, to stop its work: the page keeps its picture
+ * and draws again as soon as it is shown.
  */
 export function createNativePhoneSurface(args: {
   sender: WebContents;
