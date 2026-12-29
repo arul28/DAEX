@@ -194,6 +194,13 @@ export function useHomeComposerSend(args: {
         if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
         queueHomePromptHandoff({
           ...prompt,
+          // The new project exists now: a prompt that comes back must not make another.
+          ...(target.kind === "new" ? {
+            homeDestination: {
+              target: { kind: "local-folder" as const, id: `folder:${activeRootPath}`, rootPath: activeRootPath, displayName: latest.project?.displayName ?? "" },
+              machine: null,
+            },
+          } : {}),
           target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
         });
         navigate("/work");
@@ -276,6 +283,7 @@ export function useHomeComposerSend(args: {
               cloudSizeId: prompt.launch.cloudSizeId ?? "small",
               cloudOs: prompt.launch.cloudOs ?? "linux",
             },
+            homeDestination: { target: { kind: "project", id: `account:${activeBinding.projectId}` }, machine: null },
             target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
           });
           navigate("/work");

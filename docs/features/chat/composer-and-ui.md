@@ -344,7 +344,9 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 - **A draft's pictures outlive the page and the link (DAEX Web).** A browser
   discards idle tabs, and a deploy reloads them. Home keeps its unsent draft in
   the tab's session storage on `pagehide` (`homeLayout.ts`, 7 days, this
-  account only). A picture this window attached is drawn from the window's own
+  account only), with its project and computer: a destination that is gone is
+  picked again, never replaced. A sent prompt no chat took in 60 s goes back to
+  Home the same way (`homePromptHandoff.ts`). A picture this window attached is drawn from the window's own
   bytes before the machine is asked (`attachmentImage.ts`), and a preview that
   failed on the link reads again (`useImagePreviewRetry.ts`). A machine binding
   that goes away for a moment is a dropped link, not a move: the upload stays,

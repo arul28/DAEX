@@ -135,7 +135,9 @@ function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
       window.sessionStorage.removeItem(key);
       return null;
     }
-    const { owner, ...handoff } = parsed;
+    const { owner: storedOwner, ...handoff } = parsed;
+    // Stored before the account was known, or by an older build: the key names it when it is not "anon".
+    const owner = storedOwner === undefined ? accountProjectListUserId() ?? undefined : storedOwner;
     const account = accountScope();
     if (owner !== account && (handoffExpired(handoff) || (owner !== undefined && account !== undefined))) {
       // Another account's, or nobody's to give back. Before the account is known it waits.
