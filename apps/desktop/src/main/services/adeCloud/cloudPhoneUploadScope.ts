@@ -214,6 +214,9 @@ class ScopePlanner {
   private readonly fileLists = new Set<string>();
   private readonly definitions = new Map<string, Set<string>>();
   private readonly includes: Array<{ file: string; spec: string }> = [];
+  /** `#include NAME`, and what each name is defined as. */
+  private readonly macroIncludes: Array<{ file: string; name: string }> = [];
+  private readonly headerMacros = new Map<string, Set<string>>();
   private readonly headerFolders = new Set<string>();
   /** XcodeGen specs another one includes, and that one's folder: the project is made there. */
   private readonly specs = new Map<string, string>();
@@ -1257,6 +1260,10 @@ class ScopePlanner {
       ...text.matchAll(/^[ \t]*\.(?:incbin|include)[ \t]+"([^"\n]+)"/gm),
       ...(/\.modulemap$/i.test(file) ? text.matchAll(/\b(?:header|umbrella)\s+"([^"\n]+)"/g) : []),
     ];
+    for (const [, name] of text.matchAll(/^[ \t]*#[ \t]*(?:include|import|include_next|embed)[ \t]+([A-Za-z_]\w*)/gm)) this.macroIncludes.push({ file, name: name! });
+    for (const [, name, spec] of text.matchAll(/^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+["<]([^">\n]+)[">]/gm)) {
+      this.headerMacros.set(name!, (this.headerMacros.get(name!) ?? new Set()).add(spec!.trim()));
+    }
     for (const match of specs) {
       const spec = match[1]!.trim();
       if (spec.startsWith("/")) continue;
@@ -1268,7 +1275,12 @@ class ScopePlanner {
 
   /** `#include "../x.h"` that isn't beside its file: it must come from a header folder that goes up, or be nowhere. */
   private checkIncludes(): void {
-    for (const { file, spec } of this.includes) {
+    const named = this.macroIncludes.flatMap(({ file, name }) => {
+      const specs = this.headerMacros.get(name);
+      if (!specs) throw new ScopeUnclear("unknown_path", `${file} includes ${name}, which isn't defined where it can be read`);
+      return [...specs].filter((spec) => !this.filesAt(path.posix.normalize(join(dirOf(file), spec))).some((one) => this.selected.has(one))).map((spec) => ({ file, spec }));
+    });
+    for (const { file, spec } of [...this.includes, ...named]) {
       const found = [...this.headerFolders].some((dir) => {
         const place = path.posix.normalize(join(dir, spec));
         return !place.startsWith("..") && this.filesAt(place).some((one) => this.selected.has(one));
@@ -1610,6 +1622,14 @@ class ScopePlanner {
         if (dirOf(key) === parent && /^(?:\.|@\d)/.test(key.slice(stem.length))) files.push(file);
       }
     }
+    // `logo.png` also brings `logo@2x.png` and `logo.ios.png`.
+    const [, stem, end] = /^(.*[^/])(\.\w+)$/.exec(fold(place)) ?? [];
+    if (stem && end && !JS_SOURCE.test(end)) {
+      for (let at = this.lowerBound(stem); this.index[at]?.key.startsWith(stem); at += 1) {
+        const { key, file } = this.index[at]!;
+        if (key.endsWith(end) && /^(?:@\d+(?:\.\d+)?x)?(?:\.(?:ios|native))?$/.test(key.slice(stem.length, -end.length))) files.push(file);
+      }
+    }
     for (const file of files) {
       this.select(file);
       // A file of another package brings its package: its manifest, its config and what is beside it.
@@ -1641,6 +1661,11 @@ class ScopePlanner {
       const parts = splitList(list);
       const literal = parts.map((part) => /^(["'`])((?:(?!\1)[^$\\])*)\1$/.exec(part)?.[2] ?? null);
       if (!literal.some((part) => part !== null && climbs(part))) {
+        if (literal[0]) {
+          const cut = literal.indexOf(null);
+          const place = (literal.slice(0, cut < 0 ? undefined : cut) as string[]).join("/");
+          for (const base of /^[/~]/.test(place) ? [] : cwds) if (!this.isWhole(base)) this.include(path.posix.normalize(join(base, place)));
+        }
         if (beside || !here.test(parts[0] ?? "")) return whole;
         const cut = literal.indexOf(null, 1);
         const named = literal.slice(1, cut < 0 ? undefined : cut) as string[];
@@ -1653,7 +1678,9 @@ class ScopePlanner {
       const unknown = literal.findIndex((part, index) => index >= start && part === null);
       const known = literal.slice(start, unknown < 0 ? undefined : unknown) as string[];
       if (unknown >= 0 && literal.slice(unknown).some((part) => part !== null && climbs(part))) dynamic("goes up from a folder it works out");
-      this.scriptPath(dirOf(file), known.join("/"));
+      // From its own folder, or, with no folder given, from where it runs (`path.resolve("../x")`).
+      if (start === 1) this.scriptPath(dirOf(file), known.join("/"));
+      else for (const base of new Set([dirOf(file), ...cwds])) if (!path.posix.normalize(join(base, known.join("/"))).startsWith("..")) this.scriptPath(base, known.join("/"));
       return " ";
     });
     text = text.replace(new RegExp(`${own}\\s*\\+\\s*(["'\`])(\\/(?:(?!\\1)[^\\n$\\\\])*)\\1|\`\\$\\{\\s*${own}\\s*\\}(\\/[^\`$]*)\``, "g"), (_, _quote, added: string | undefined, inside: string | undefined) => {

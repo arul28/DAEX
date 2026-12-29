@@ -940,7 +940,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * packing & uploading full project tarballs on repeat `app_run` / `tests_run`.
    * Returns workspace root on success, or null (unsupported, or a file changed meanwhile) so caller falls back.
    */
-  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, scopedSync?: ScopedSync, prefetch?: CloudPhoneNomacPrefetch): Promise<string | null> {
+  async function tryDeltaSync(phone: CloudPhoneHeld, root: string, input: CloudPhoneRunInput): Promise<string | null> {
+    const { scopedSync, nomacPrefetch: prefetch } = input;
     let plan: Awaited<ReturnType<typeof prepareNomacDeltaSync>> | null = null;
     if (prefetch) {
       const prefetched = await prefetch.deltaPlan();
@@ -1057,6 +1058,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (placed.status !== 200) throw failureOf(placed, "Applying synced project files");
       if (placed.body?.state === "done" && typeof placed.body.root === "string") {
         ctx.logger?.info?.("cloud_phone.nomac_sync_delta", { files: plan.entries.length, sent: missing.length });
+        input.synced = { files: plan.entries.length, bytes: plan.entries.reduce((sum, entry) => sum + entry.size, 0) };
         return placed.body.root;
       }
       if (placed.body?.state !== "running") throw new CloudPhoneError(`Syncing the project failed: ${why}.`, "fetch_failed");
@@ -1070,8 +1072,9 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (input.root) {
       const gitRoot = await tryGitSync(phone, input.root, input.nomacPrefetch);
       input.checkedOut = gitRoot !== null;
+      input.synced = undefined;
       if (gitRoot) return gitRoot;
-      const deltaRoot = await tryDeltaSync(phone, input.root, input.scopedSync, input.nomacPrefetch);
+      const deltaRoot = await tryDeltaSync(phone, input.root, input);
       if (deltaRoot) return deltaRoot;
     }
     return (await uploadPacked(phone, await resolvePackedProject(input.project), input.name, "the project")).root;

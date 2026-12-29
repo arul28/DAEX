@@ -2589,10 +2589,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // Where the phone checked out the repository itself, that is what it got, not the narrower list.
       const checkedOut = (): ProjectFiles | undefined => (input.checkedOut ? meta.prepared?.repositoryFiles : undefined);
       return {
-        get count() { return checkedOut()?.files.length ?? meta.count(); },
+        get count() { return checkedOut()?.files.length ?? input.synced?.files ?? meta.count(); },
         prepared: meta.prepared,
         fingerprint: meta.fingerprint,
-        packedBytes: () => (input.checkedOut && meta.prepared ? totalSourceBytes(checkedOut()) : meta.packedBytes()),
+        packedBytes: () => (input.checkedOut && meta.prepared ? totalSourceBytes(checkedOut()) : input.synced?.bytes ?? meta.packedBytes()),
         cleanup: meta.cleanup,
         input,
         buildKey,

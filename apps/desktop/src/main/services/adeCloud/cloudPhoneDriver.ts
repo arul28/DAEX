@@ -335,6 +335,8 @@ export type CloudPhoneRunInput = {
   scopedSync?: ScopedSync;
   /** Set by the driver when the phone checked out the whole repository itself, so nothing narrower went up. */
   checkedOut?: boolean;
+  /** Set when only what changed was sent: the size of the whole list the phone now has, as last read. */
+  synced?: { files: number; bytes: number };
   /** Pre-started NoMac git/delta sync preparation overlapped with phone boot. */
   nomacPrefetch?: CloudPhoneNomacPrefetch;
   /** Local project root when available (enables incremental delta sync and `/sync/git` fast paths). */
