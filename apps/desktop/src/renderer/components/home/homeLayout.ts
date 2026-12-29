@@ -11,7 +11,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
 import type { HomeMachineChoice } from "./homeCloudTarget";
 import type { HomePickerProjectItem, HomePickerSelection } from "./homeProjectPickerModel";
-import { attachmentMachine, rememberAttachmentMachine } from "../chat/draftAttachmentSources";
+import { attachmentMachinesOf, rememberAttachmentMachines } from "../chat/draftAttachmentSources";
 import { heldAttachmentsToCarry, restoreCarriedHeldAttachments, type CarriedHeldAttachment } from "../chat/heldChatAttachments";
 
 /**
@@ -825,7 +825,7 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
       const kept = state.draft || state.attachments.length || state.requestedModelId ? null : takeRedirectDraft(userId);
       if (!kept) return { ownerUserId: userId };
       restoreCarriedHeldAttachments(kept.held);
-      for (const [path, machine] of Object.entries(kept.machines ?? {})) rememberAttachmentMachine(path, machine);
+      rememberAttachmentMachines(kept.machines);
       const destination = kept.destination ?? null;
       return {
         ownerUserId: userId,
@@ -889,7 +889,7 @@ function nothingToKeep(state: Pick<HomeComposerDraftStore, "draft" | "attachment
 function homeDraftToKeep(): RedirectDraft | null {
   const { ownerUserId, draft, attachments, requestedModelId, requestedMachine, destination } = useHomeComposerDraftStore.getState();
   if (!ownerUserId || nothingToKeep({ draft, attachments, requestedModelId })) return null;
-  return { userId: ownerUserId, draft, attachments, held: [], machines: machinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), destination, at: Date.now() };
+  return { userId: ownerUserId, draft, attachments, held: [], machines: attachmentMachinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), destination, at: Date.now() };
 }
 
 /** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
@@ -908,16 +908,6 @@ export function keepHomeComposerDraftForRedirect(): void {
   } catch {
     // No session storage: the draft can't outlive the redirect.
   }
-}
-
-/** Where the files saved on a machine are, without the project icons the bindings carry. */
-function machinesOf(attachments: readonly AgentChatFileRef[]): Record<string, OpenProjectBinding> {
-  const machines: Record<string, OpenProjectBinding> = {};
-  for (const { path } of attachments) {
-    const machine = attachmentMachine(path);
-    if (machine) machines[path] = machine.kind === "remote" ? { ...machine, iconDataUrl: null } : machine;
-  }
-  return machines;
 }
 
 function dropHomeComposerDraftForReload(): void {

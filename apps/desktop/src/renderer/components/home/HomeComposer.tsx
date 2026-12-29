@@ -1381,7 +1381,8 @@ export default function HomeComposer({
               disabled={locked}
               side="bottom"
               menuLabel="Run on"
-              showWhenSingle={isNewProject || isCloudTarget}
+              // No pick: the computer a kept draft named is gone, and this is where another is chosen.
+              showWhenSingle={isNewProject || isCloudTarget || (!personal && !pick)}
             />
           ) : null}
           {selected && isCloudTarget && availableCloudTiers.length > 0 ? (

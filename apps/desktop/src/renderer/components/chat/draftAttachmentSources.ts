@@ -100,6 +100,21 @@ export function attachmentMachine(path: string): OpenProjectBinding | null {
   return savedOn.get(path) ?? null;
 }
 
+/** Where the files saved on a machine are, to keep over a reload: without the project icons the bindings carry. */
+export function attachmentMachinesOf(attachments: readonly { path: string }[]): Record<string, OpenProjectBinding> {
+  const machines: Record<string, OpenProjectBinding> = {};
+  for (const { path } of attachments) {
+    const machine = attachmentMachine(path);
+    if (machine) machines[path] = machine.kind === "remote" ? { ...machine, iconDataUrl: null } : machine;
+  }
+  return machines;
+}
+
+/** Puts back what `attachmentMachinesOf` kept. */
+export function rememberAttachmentMachines(machines: Record<string, OpenProjectBinding> | null | undefined): void {
+  for (const [path, machine] of Object.entries(machines ?? {})) rememberAttachmentMachine(path, machine);
+}
+
 /** An image's MIME type from its file name; PNG when the name says nothing. */
 export function draftAttachmentImageMimeType(filename: string): string {
   const extension = filename.split(".").pop()?.toLowerCase() ?? "";

@@ -1,9 +1,10 @@
 import type { FastTier } from "../../shared/modelRegistry";
 import type { CloudSizeId } from "../../shared/cloudTiers";
-import type { AgentChatFileRef } from "../../shared/types";
+import type { AgentChatFileRef, OpenProjectBinding } from "../../shared/types";
 import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
 import type { NativeControlState } from "./draftLaunchJobs";
+import { attachmentMachinesOf, rememberAttachmentMachines } from "../components/chat/draftAttachmentSources";
 import { askBeforeLeaving } from "./askBeforeLeaving";
 import { arePathsEqual } from "./pathUtils";
 import { isWebClientMode } from "./webClientMode";
@@ -93,6 +94,9 @@ function pendingHandoffKey(): string {
   return `${PENDING_HANDOFF_STORAGE_PREFIX}${accountProjectListUserId() || "anon"}`;
 }
 
+/** `owner`: whose prompt it is. `machines`: where its files were saved, by path. */
+type StoredHandoff = HomePromptHandoff & { owner?: string | null; machines?: Record<string, OpenProjectBinding> };
+
 /** Whether the stored copy holds the handoff that waits now. */
 let pendingHandoffStored = false;
 
@@ -107,7 +111,11 @@ function persistPendingHandoff(entry: HomePromptHandoff | null): void {
     }
     const { onLaunchAccepted: _a, onLaunchRejected: _r, ...serializable } = entry;
     // Whose prompt it is: the key can say "anon" before the project list names the account.
-    window.sessionStorage.setItem(key, JSON.stringify({ ...serializable, owner: accountScope() }));
+    window.sessionStorage.setItem(key, JSON.stringify({
+      ...serializable,
+      owner: accountScope(),
+      machines: attachmentMachinesOf(entry.attachments),
+    }));
     pendingHandoffStored = true;
   } catch (error) {
     // Storage may be unavailable in restricted contexts.
@@ -130,12 +138,12 @@ function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
     const key = pendingHandoffKey();
     const raw = window.sessionStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as (HomePromptHandoff & { owner?: string | null }) | null;
+    const parsed = JSON.parse(raw) as StoredHandoff | null;
     if (!parsed || typeof parsed.id !== "string" || typeof parsed.createdAt !== "number" || !parsed.target) {
       window.sessionStorage.removeItem(key);
       return null;
     }
-    const { owner: storedOwner, ...handoff } = parsed;
+    const { owner: storedOwner, machines, ...handoff } = parsed;
     // Stored before the account was known, or by an older build: the key names it when it is not "anon".
     const owner = storedOwner === undefined ? accountProjectListUserId() ?? undefined : storedOwner;
     const account = accountScope();
@@ -144,6 +152,8 @@ function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
       if (account !== undefined) window.sessionStorage.removeItem(key);
       return null;
     }
+    // A send copies each file from the computer it was saved on.
+    rememberAttachmentMachines(machines);
     return handoff;
   } catch {
     return null;
