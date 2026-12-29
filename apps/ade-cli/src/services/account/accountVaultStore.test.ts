@@ -394,7 +394,7 @@ describe("account vault store", () => {
 
   it("keeps redacted retired rows deletable without turning them off on this computer", async () => {
     const store = makeStore();
-    const keys = ["antigravity/0123456789ab.personal", "codex/0123456789ab.base"];
+    const keys = ["antigravity/0123456789ab.personal", "codex/0123456789ab.base", "proxy/0123456789ab.base"];
     relay.getAccountVault.mockResolvedValueOnce({
       items: keys.map((key) => ({
         scope: "all", kind: "provider_login", key, value: null, updatedAt: "2026-09-18T00:00:00.000Z",
