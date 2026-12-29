@@ -207,26 +207,27 @@ restarts of the same phone; DAEX asks again only when the price goes up.
 
 ## 6b. Borrowed DAEX Cloud compute (the agent stays where it is)
 
-When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a private DAEX Cloud runner owned by this chat.
+When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a DAEX Cloud runner shared by this lane and OS (Lead, subagents, and tracked CLI sessions in the same lane reuse one warm runner; personal and other non-lane chats stay chat-owned).
 
 A chat that already runs on a DAEX Cloud computer borrows only the other system: on Linux, a Mac (`--os mac`, for Xcode, the iOS Simulator or a macOS app); on a Mac, Linux. The same system is refused: run it here. The borrowed computer is a second one: it takes one more of the plan's computers and runs at full price, because the chat's ads cover the chat's own computer.
 
 ```bash
 daex devices use app@cloud --size medium          # or screen@cloud, android@cloud, ios@cloud --os mac
-daex app-control launch --command "npm run dev"   # now runs on this chat's DAEX Cloud runner
-daex shell start --machine cloud --wait -- npm test  # reuses this chat's Linux runner (or pass --size large in a chat with no Linux runner yet)
+daex app-control launch --command "npm run dev"   # runs on this lane's borrowed DAEX Cloud runner
+daex shell start --machine cloud --wait -- npm test  # reuses this lane's Linux runner (or pass --size large when starting one)
 daex app-control launch --machine cloud --os mac --command "npm run dev"
 daex shell start --machine cloud --os mac --wait -- xcodebuild -version  # from a chat on cloud Linux too
-daex cloud runner status --text                   # inspect this chat's runner
+daex cloud runner status --text                   # inspect this lane's (or personal chat's) runner
 daex cloud runner stop --text                     # put it to sleep when done
 daex cloud runner delete --text                   # remove it when no longer needed
 ```
 
 - **When to borrow:** the person asks or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`), or this computer is busy or lacks the system and none of their own computers fits. DAEX's card asks, with the cost: don't ask in chat.
-- **OS & size:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Linux runners reuse warm per-repo snapshots when present.
-- **Isolation & limits:** Each borrowing chat gets its own private runner (counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
-- **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep, and removes it when it holds no work. Push or copy back anything you need from it first.
-- **Visibility & ads:** The runner streams live into this chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
+- **OS, size & resize parity:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Borrowed Linux runners have the same resize and Standard → Full move flow as Cloud lanes (`daex cloud resize --request --size ...` or `--type full --memory <GB>`); requesting a bigger size than an existing runner opens the resize approval flow instead of recreating it.
+- **Warm snapshots, setup & two-way sync:** Code tasks automatically reuse warm per-repo snapshots and run the lane setup template, then keep files synchronized in both directions (including unpushed, dirty, and large files; edits made on the runner sync back). Pure screen and device-only calls skip code checkout and setup.
+- **Isolation & limits:** Each lane shares at most one Linux runner and one Mac runner (personal chats stay per-chat; counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
+- **Lifecycle:** Closing or deleting a single chat leaves a shared lane runner in place; archiving the lane sleeps it, and deleting the lane releases it through the save/delete checks (reopening cancels pending cleanup). Personal/chat-owned runners still follow their chat.
+- **Visibility & ads:** The runner streams live into the chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
 
 ## 7. Recommendations (DAEX Cloud Free)
 

@@ -51,7 +51,7 @@ screen --text` (or `daex devices --json`) or `daex machines list --capabilities
   capability is `unknown`.
 
 A device id is `<kind>@<source>`. Kinds: `ios`, `android`, `screen`, `app`.
-The source is `here`, another machine's name or key, or `cloud` (DAEX Cloud iPhone for `ios@cloud`, or a private per-chat borrowed DAEX Cloud runner for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac`; optional `--os linux|mac` and `--size small|medium|large|xlarge` — never target individual cloud-lane VMs, and never auto-start paid cloud compute without the person's ask or `@DAEX Cloud` tag). Each row says what the
+The source is `here`, another machine's name or key, or `cloud` (DAEX Cloud iPhone for `ios@cloud`, or a borrowed DAEX Cloud runner shared by this lane for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac` — personal/non-lane chats stay chat-owned; optional `--os linux|mac` and `--size small|medium|large|xlarge` — never target individual cloud-lane VMs, and never auto-start paid cloud compute without the person's ask or `@DAEX Cloud` tag). Each row says what the
 device needs first ("SDK missing there", "repository missing there: use
 --clone"). A machine that did not answer (asleep) is listed as such. Listing starts
 and copies nothing. An `ios` row is never the Mac's already-booted simulator:
@@ -67,19 +67,22 @@ emulator, by name; it does not take an id.)
 
 ## Your code there
 
-A device on another machine runs your code from a copy DAEX keeps there,
-made on first use. Unpushed commits travel automatically in a single-head Git
-bundle alongside uncommitted changes (shared 16 MiB raw cap; push first only
-when over 16 MiB, in a shallow clone, with submodules/LFS, or on `--machine cloud`).
-A build (`daex apple launch`, `daex android install --gradle`, `daex app-control launch`)
-brings that copy up to your checkout, uncommitted changes included. Taps,
-screenshots and status reads use it as it is.
+A device on another machine runs your code from a shared workspace DAEX keeps
+there for this lane (shared across Lead, subagents, and CLI sessions in the
+lane). With unified workspace sync, unpushed commits, dirty edits, and large
+files sync automatically to the target (including `--machine cloud`), and edits
+created there sync back to your lane. Non-Git folders are supported for remote
+shells (`daex shell start`) and Apple/Expo folder transfers; Android Gradle
+builds and App Control launches require a Git checkout. A build
+(`daex apple launch`, `daex android install --gradle`, `daex app-control launch`)
+prepares and syncs the workspace first; pure screen actions, taps, screenshots,
+and status reads skip code setup automatically.
 
 | Flag | Means |
 |---|---|
-| (none) | `--code synced`: before a build, the copy matches your checkout |
-| `--code as-is` | send nothing: run on whatever commit the copy is on (often older), not your files; stderr warns when it is not your HEAD |
-| `--code fresh` | throw away changes made there first |
+| (none) | `--code synced`: before a code task or build, syncs the shared workspace in both directions (device-only actions skip code setup) |
+| `--code as-is` | skip preparation on an existing copy (other sessions and live sync may still edit it; on older chat-owned copies, runs on whatever commit is there and warns when it differs from HEAD) |
+| `--code fresh` | older chat-owned copies only: discard remote changes first (shared workspaces refuse destructive resets and record conflicts instead) |
 | `--clone` | the repository is missing there: clone it first |
 | `--no-code` | `daex shell` only: an empty folder for a command that needs no code (`-- <command>`, or `-c "<line>"` for shell syntax) |
 
@@ -135,10 +138,14 @@ deletes unpushed work too.
   a checkout that still uses the repository's old address is listed as
   missing. The `--machine` commands also follow renames the account knows,
   and `--clone` uses a checkout they find; it clones only when none matches.
-- **An install there can block the next sync.** An install that rewrites a
-  tracked lockfile (`npm install`) is a change made there, and the next sync
-  refuses it ("not committed and pushed"). Install from the lockfile as it is
-  (`npm ci`), restore the lockfile, or pass `--code as-is`.
+- **Concurrent edits to the same file record a conflict.** Runner edits (such
+  as an install rewriting a lockfile) sync back to your lane automatically; if
+  both sides modified the same file before syncing, DAEX preserves both
+  versions outside the checkout and prints the conflicts directory (find the
+  JSON record in that directory whose `"path"` matches the conflicted file, set
+  `"resolve"` to `"local"` or `"runner"`, and rerun). Older peers using legacy
+  chat-owned copies still refuse tracked-file edits there until restored or run
+  with `--code as-is`.
 - **From PowerShell, quotes inside the command after `--` are lost.** `daex`
   on PowerShell's PATH is a `.cmd` shim, and PowerShell does not escape embedded
   quotes for one, so `-- sh -c 'echo "a b"'` arrives split. Run it from Git

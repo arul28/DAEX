@@ -90,8 +90,9 @@ daex usage limits --all-machines --text
   list|copy` (and aliases); other commands refuse it. Individual per-lane DAEX
   Cloud VMs are refused as `--machine` targets for remote work borrowing; pass
   `--machine cloud [--os linux|mac] [--size ...]` (or `daex devices use
-  app@cloud|screen@cloud|android@cloud`) to offload tools to a private per-chat
-  DAEX Cloud runner while the agent stays where it is (from a DAEX Cloud
+  app@cloud|screen@cloud|android@cloud`) to offload tools to a borrowed DAEX
+  Cloud runner shared by this lane (personal/non-lane chats stay chat-owned)
+  while the agent stays where it is (from a DAEX Cloud
   computer, only the other OS). `daex doctor --machine
   <name>` reads that machine's health from here (one machine, read-only).
 - `groups … --machine` (and `chat group --machine`): a group named without an
@@ -237,8 +238,9 @@ Sync pauses during Git index changes, merges and rebases.
 - **Screenshots come back.** `daex screen screenshot --out <path> --machine`
   and `daex apple screenshot --out` take the shot there and copy it to
   `<path>` here.
-- **Limits.** No submodules; large untracked files must be committed or ignored;
-  push from the copy with `git push origin HEAD:<branch>`.
+- **Limits.** No submodules; with workspace sync v1, unpushed, dirty, and large
+  files transfer in staged chunks (older peers on the legacy one-way Git path
+  remain bound by the 16 MiB raw bundle/patch cap).
 - **Cleanup.** `daex shell clean --machine <name>`; a week unused; the chat
   deleted or archived; low disk (oldest idle first). The brain sweeps
   `<ADE_HOME>/remote-work/projects.json` hourly (`sweepMachineRemoteWork`) and
