@@ -3047,9 +3047,10 @@ async function saveAgentChatTempAttachment(
   args: SyncRemoteCommandServiceArgs,
   action: "chat.saveTempAttachment" | "chat.savePrivateTempAttachment",
   payload: Record<string, unknown>,
+  uploadKey?: string,
 ): Promise<{ path: string; mimeType: string; byteLength: number; previewDataUrl: string | null }> {
   const projectRoot = requireProjectRoot(args, action);
-  return await saveImageTempAttachment(projectAttachmentsDir(projectRoot), payload);
+  return await saveImageTempAttachment(projectAttachmentsDir(projectRoot), payload, uploadKey);
 }
 
 /**
@@ -6050,8 +6051,11 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.getTurnFileDiff", { viewerAllowed: true }, async (payload) => getRemoteTurnFileDiff(args, payload));
   register("chat.saveTempAttachment", { viewerAllowed: true }, async (payload) =>
     saveAgentChatTempAttachment(args, "chat.saveTempAttachment", payload));
-  register("chat.savePrivateTempAttachment", { viewerAllowed: true }, async (payload) =>
-    saveAgentChatTempAttachment(args, "chat.savePrivateTempAttachment", payload));
+  register("chat.savePrivateTempAttachment", { viewerAllowed: true }, async (payload, context) => {
+    const uploadId = asTrimmedString(payload.uploadId);
+    return saveAgentChatTempAttachment(args, "chat.savePrivateTempAttachment", payload,
+      uploadId ? JSON.stringify([context.attachmentOwner ?? null, uploadId]) : undefined);
+  });
   register("chat.createAttachmentUpload", { viewerAllowed: true }, async (payload) =>
     createAgentChatAttachmentUpload(args, payload));
   register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>

@@ -10,6 +10,7 @@ import {
   createChunkedAttachmentStagingRegistry,
   readAttachmentChunk,
 } from "./fileAttachment";
+import { saveImageTempAttachment } from "./imageAttachment";
 
 function tempProjectRoot(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-attachment-"));
@@ -312,6 +313,24 @@ describe("chunked attachment staging", () => {
       .rejects.toMatchObject({ code: ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE });
     expect(registry.pendingCount()).toBe(0);
     expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
+  });
+});
+
+describe("single image save", () => {
+  it("gives a repeated upload the same file, and never another upload's", async () => {
+    const dir = tempProjectRoot();
+    const png = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    const save = async (key: string | undefined, bytes: Buffer) =>
+      (await saveImageTempAttachment(dir, { base64: bytes.toString("base64"), filename: "a.png" }, key)).path;
+    const first = await save("phone:1", png);
+    expect(await save("phone:1", png)).toBe(first);
+    // Another key, other bytes under the same key, and two saves without a key.
+    await save("tablet:1", png);
+    await save("phone:1", Buffer.concat([png, png]));
+    await save(undefined, png);
+    await save(undefined, png);
+    expect(fs.readdirSync(dir)).toHaveLength(5);
+    expect(fs.readFileSync(first)).toEqual(png);
   });
 });
 

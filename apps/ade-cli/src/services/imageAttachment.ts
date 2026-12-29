@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -8,6 +9,7 @@ import {
 import {
   resolveStagedAttachmentExtension,
   stagedAttachmentDestPath,
+  unlinkStagedAttachmentQuietly,
 } from "../../../desktop/src/shared/chatAttachmentStagingFs";
 import { sniffImageMimeType } from "../../../desktop/src/shared/imageSniff";
 import { pathIsWithinRoot } from "../../../desktop/src/shared/pathContainment";
@@ -123,9 +125,14 @@ function parseTempAttachmentPayload(payload: Record<string, unknown>) {
   return { content, filename, mimeType };
 }
 
+/**
+ * `uploadKey` names one upload by one owner. Saving the same bytes under the same
+ * key again gives the same file, so a retry never leaves a second copy.
+ */
 export async function saveImageTempAttachment(
   baseDir: string,
   payload: Record<string, unknown>,
+  uploadKey?: string,
 ): Promise<{ path: string; mimeType: string; byteLength: number; previewDataUrl: string | null }> {
   const { content, filename, mimeType } = parseTempAttachmentPayload(payload);
   const attachmentsDir = path.resolve(baseDir);
@@ -142,9 +149,18 @@ export async function saveImageTempAttachment(
     ? namedExtension
     : Object.entries(IMAGE_ATTACHMENT_MEDIA_TYPES)
       .find(([, entryMime]) => entryMime === mimeType)?.[0] || ".png";
-  const destPath = stagedAttachmentDestPath(attachmentsDir, ext);
+  // The bytes are part of the name, so a reused key cannot replace another image.
+  const destPath = uploadKey === undefined
+    ? stagedAttachmentDestPath(attachmentsDir, ext)
+    : stagedAttachmentDestPath(attachmentsDir, ext, createHash("sha256").update(JSON.stringify(uploadKey)).update(content).digest("hex").slice(0, 32));
   // Private to this user, as the chunked route stores its files. This mode and
   // `byteLength` are what `chat.savePrivateTempAttachment` promises.
-  await fs.promises.writeFile(destPath, content, { mode: 0o600 });
+  try {
+    await fs.promises.writeFile(destPath, content, { mode: 0o600 });
+  } catch (error) {
+    // A full disk can leave the start of the image under its final name.
+    await unlinkStagedAttachmentQuietly(destPath);
+    throw error;
+  }
   return { path: destPath, mimeType, byteLength: content.byteLength, previewDataUrl: null };
 }

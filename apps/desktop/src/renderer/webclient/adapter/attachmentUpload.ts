@@ -92,11 +92,11 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
     // A small image needs one round trip, not begin + append + finish.
     const image = commands.hasAction(saveImage) ? await smallImagePayload(file, filename) : null;
     if (image) {
-      // The retry repeats this id, so a host that already saved the file
-      // answers with that file instead of saving a second one.
+      // The retry repeats this id. A host that still has the answer replays it.
+      // One that lost it saves to the same file, which `uploadId` names.
       const commandId = uuid();
       return await withAttachmentRetry(async () => {
-        const saved = await write<{ path: string; mimeType: string; byteLength: number }>(saveImage, image, commandId);
+        const saved = await write<{ path: string; mimeType: string; byteLength: number }>(saveImage, { ...image, uploadId: commandId }, commandId);
         check();
         if (!saved.path || saved.mimeType !== image.mimeType || saved.byteLength !== file.size) {
           throw new Error("Incomplete attachment upload.");

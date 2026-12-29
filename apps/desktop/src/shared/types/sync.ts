@@ -3721,7 +3721,8 @@ export type SyncRemoteCommandAction =
   /**
    * `chat.saveTempAttachment` with two promises an older host does not keep
    * under that name: the file is private to the host's user, and the answer
-   * carries the stored `byteLength`. A host that lists it keeps both.
+   * carries the stored `byteLength`. A host that lists it keeps both. With an
+   * `uploadId`, a repeat of the same upload gives the same file.
    */
   | "chat.savePrivateTempAttachment"
   | "chat.createAttachmentUpload"

@@ -291,10 +291,13 @@ const asOldHost = ({ client }: Web) => {
 };
 const stage = (web: Web, bytes: Uint8Array<ArrayBuffer>, filename: string, extra: object = {}, to: object = pin) =>
   web.adapter.ade.agentChat.stageBrowserAttachment!({ file: new File([bytes], filename, { type: "image/png" }), filename, ...extra }, to as typeof pin);
-const matches = (result: { path: string; mimeType: string; byteLength: number }, bytes: Uint8Array) =>
+type Stored = { path: string; mimeType: string; byteLength: number };
+/** The right bytes, size and file mode, whatever the file is called. */
+const intactFile = (result: Stored, bytes: Uint8Array) =>
   sha(fs.readFileSync(result.path)) === sha(bytes) && result.byteLength === bytes.length
-  && result.mimeType === "image/png" && path.extname(result.path) === ".png"
   && (process.platform === "win32" || (fs.statSync(result.path).mode & 0o777) === 0o600);
+const matches = (result: Stored, bytes: Uint8Array) =>
+  intactFile(result, bytes) && result.mimeType === "image/png" && path.extname(result.path) === ".png";
 const closeWeb = ({ adapter, client }: Web) => { adapter.dispose(); client.disconnect(); };
 const HOSTS = (["current host", "old host"] as const).filter((name) => name.startsWith(onlyHost));
 const SAVE = { "current host": SAVE_PRIVATE, "old host": "chat.finishTempFileAttachment" } as const;
@@ -308,6 +311,9 @@ try {
       link.rttMs = rttMs;
       const ms: number[] = [];
       let intact = true;
+      // A current host takes a small image whole, and a larger file two 256 KiB chunks at a time.
+      const requests = hostKind === "old host" ? 2 + Math.ceil(kib / 512) : kib <= 512 ? 1 : 2 + Math.ceil(kib / 256);
+      let requestsAsExpected = true;
       for (let run = 0; run < runs; run += 1) {
         const bytes = png(kib * 1024);
         reset();
@@ -315,10 +321,9 @@ try {
         const result = await stage(web, bytes, "Screenshot.PNG");
         ms.push(performance.now() - started);
         intact &&= matches(result, bytes);
+        requestsAsExpected &&= link.sent.length === requests;
       }
-      // A current host takes a small image whole, and a larger file two 256 KiB chunks at a time.
-      const requests = hostKind === "old host" ? 2 + Math.ceil(kib / 512) : kib <= 512 ? 1 : 2 + Math.ceil(kib / 256);
-      output({ case: "upload", host: hostKind, rttMs, upMBps, KiB: kib, medianMs: Math.round(median(ms)), maxMs: Math.round(Math.max(...ms)), requests: link.sent.length, commands: count(link.sent), wireKiB: Math.round(link.wireBytes / 1024), intact }, intact && link.sent.length === requests);
+      output({ case: "upload", host: hostKind, rttMs, upMBps, KiB: kib, medianMs: Math.round(median(ms)), maxMs: Math.round(Math.max(...ms)), requests: link.sent.length, commands: count(link.sent), wireKiB: Math.round(link.wireBytes / 1024), intact }, intact && requestsAsExpected);
     }
     closeWeb(web);
   }
@@ -395,7 +400,7 @@ try {
         cancelled: () => page.cancelled,
         // As the composer does: no while its computer reads offline.
         ...(canRetry ? { canRetry: () => !page.cancelled && web.client.getStatus().readiness === "ready" } : {}),
-      }, upload.to).then((result) => (matches(result, sent) ? "stored intact" : `stored as ${path.extname(result.path) || "no extension"}, ${result.mimeType}`), (error: Error) => `rejected: ${error.message}`);
+      }, upload.to).then((result) => (!intactFile(result, sent) ? "stored damaged" : matches(result, sent) ? "stored intact" : `stored as ${path.extname(result.path) || "no extension"}, ${result.mimeType}`), (error: Error) => `rejected: ${error.message}`);
       const ms = Math.round(performance.now() - started);
       await sleep(500); // a late or second save would land by now
       const uploads = link.sent.filter(({ action }) => action !== "chat.abortTempFileAttachment");

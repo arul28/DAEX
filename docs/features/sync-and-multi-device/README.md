@@ -1091,16 +1091,17 @@ Both web routes can retry once after a lost connection or reply.
   asks `canRetry` once the link is back. A disconnect or a new `connect` on that
   client ends it, even when the same computer is back in time (`getLinkEpoch`).
 - The single save sends the image again under the same command id. The host
-  answers from its command cache ("Command dedupe" below) and stores no second
-  file.
+  answers from its command cache ("Command dedupe" below). If it no longer has
+  the answer, it saves again to the same file: `uploadId`, the owner and the
+  bytes name it.
 - The chunked route repeats only `finish`, with the same upload id, once every
   chunk was confirmed. Otherwise it starts over. The lost try is
   aborted; when the link is down for that, its `.part` goes when an upload begins
   on that host five minutes or more later.
-- Both answers live in the host process's memory. If the host restarts between
-  the save and the retry, the single save stores a second file, and a repeated
-  `finish` fails with "This attachment upload expired". The save is left out of
-  the persisted journal on purpose.
+- Both answers live in the host process's memory. After a host restart the
+  single save still gives the same file, but a repeated `finish` fails with "This
+  attachment upload expired". The save is left out of the persisted journal on
+  purpose.
 - A cancel, or a retry that never happens, does not take back a file the host
   has already stored: it stays in the attachments folder, on no draft. The
   desktop app clears attachments older than seven days when it opens the

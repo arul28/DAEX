@@ -5,6 +5,8 @@
 // The host is the production createSyncHostService with a real kvDb, a real session service, a real
 // chat service (transcript reads) and the real roster builder. Lane and PR services are inert stubs:
 // nothing here runs git or touches a worktree, so the database may be a copy of a real project's.
+// It listens on this computer only (loopbackSyncHost.ts, which must stay the first import).
+import "./loopbackSyncHost";
 import fs from "node:fs";
 import path from "node:path";
 import WebSocket from "ws";
