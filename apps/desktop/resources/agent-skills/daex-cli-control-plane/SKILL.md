@@ -37,7 +37,8 @@ daex devices --text                                  # simulators, emulators, sc
 ```
 
 Run a normal check on a healthy computer the person owns that has this project
-(`daex shell start --machine "<name>"` syncs up to 16 MiB of unpushed commits).
+(`daex shell start --machine "<name>"` syncs unpushed commits, dirty edits, and
+files created on the runner automatically in both directions).
 Say what ran where. For shell checks, ask first and explain why if it is busy,
 low on memory or battery, has `checks: ask`, needs `--clone`, or the work is
 heavy or opens windows. See `references/machines.md`.

@@ -3481,11 +3481,11 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   After start, use the returned session id with:
     $ daex terminal read --terminal <session-id> --text
 
-  On another machine (in your code there: ${BRAND.NAME} keeps a copy of this chat's code
-  on that machine, at your commit, which must be pushed, with your uncommitted
-  changes applied):
+  On another machine (in your code there: ${BRAND.NAME} keeps a shared workspace
+  for this lane on that machine, syncing unpushed commits, dirty edits, and
+  runner-created files in both directions):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
-    $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
+    $ daex shell start --machine <name> --code as-is -- git status  Skip preparation and run on the existing copy as it is
     $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (legacy work copies; shared workspaces resolve conflicts instead)
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
@@ -3497,15 +3497,16 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
                                                     -c takes one line with shell syntax; that machine's own shell
                                                     runs it (PowerShell on Windows). It works with your code too.
-  --code synced (the default) makes your code there match this checkout before
-  the command runs. Each call opens a new shell there and syncs again, so put
-  all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
-  --code as-is sends nothing: it runs on whatever commit the copy there is on
-  (often an older one), not your local files. It prints the copy's commit and
-  your HEAD, and warns on stderr when they differ.
-  Files made there that git does not track (a generated .xcodeproj, a pushed
-  file) stay through a sync; edits there to the repo's files refuse it.
-  --no-code needs no commit or push, only a project open in ${BRAND.NAME} there.
+  --code synced (the default) syncs this lane's shared workspace in both
+  directions before the command runs (and flushes runner edits back when it
+  finishes). Concurrent commands can share one workspace, though batching
+  steps in one call (--wait -- sh -c "npm ci && npm test") is still faster.
+  --code as-is skips preparation on an existing copy (live sync and other
+  sessions may still edit it; on older legacy copies, it runs on whatever
+  commit is there and warns on stderr when it differs from HEAD).
+  If both sides edit the same file, ${BRAND.NAME} preserves both versions outside the
+  checkout and prints the conflict record path while other files keep syncing.
+  --no-code needs no checkout or push (pure screen/device calls also skip code setup).
   A sleeping ${BRAND.CLOUD_NAME} computer starts for a command that does work
   there and the command waits for it (a Mac takes a few minutes); a read never
   starts one. --no-wake keeps it asleep and fails instead.
@@ -3586,15 +3587,15 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex files quick-open --workspace <lane> -q src --include-directories
                                                     Also offer folders; they print with a trailing slash
 
-  On another machine (your code there, the one daex shell start --machine uses;
-  paths there are relative to its top, / or \\ both work):
-    $ daex files push --machine <name> ./fixture.bin test/fixtures/  Copy a file there (your code is put there at your commit if missing)
+  On another machine (your code there, the shared workspace daex shell start
+  --machine uses; paths there are relative to its top, / or \\ both work):
+    $ daex files push --machine <name> ./fixture.bin test/fixtures/  Copy a file there (prepares your code there if missing)
     $ daex files pull --machine <name> build/out.log ./logs/         Copy a file back here
-  Up to 256 MiB per file, sent in chunks and checked by sha256. Use these, not
-  base64 in shell commands. A pushed file git does not track stays there
-  through the next sync (--code fresh drops it); one that replaces a file of
-  the repo is a change made there, so the next sync needs --code as-is or
-  --code fresh.
+  Up to 256 MiB per file, sent in chunks and checked by sha256. Use these for
+  ignored fixtures or build artifacts, not base64 in shell commands. Ordinary
+  workspace edits sync automatically in both directions (older legacy work
+  copies still require --code as-is or --code fresh after overwriting a
+  tracked file there).
 `,
   session: `${ADE_BANNER}
   Session lifecycle
@@ -4768,10 +4769,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   --out must be inside the lane worktree or the OS temp dir (%TEMP%, $TMPDIR).
 
   Another machine: --machine <name> drives that machine's screen (Mac,
-  Windows or Linux Desktop) with no lane there. The screen belongs to your
-  code there (${BRAND.NAME} puts it there at your commit on the first start or open;
-  the commit must be pushed), and this chat owns it, as for a lane. status,
-  windows and stream status put nothing there. --lane is refused. screen
+  Windows or Linux Desktop) with no lane there. Pure screen actions skip code
+  setup on borrowed runners, and this chat owns the screen session as for a
+  lane. status, windows and stream status put nothing there. --lane is refused. screen
   proof and a captioned recording are filed in this chat's proof drawer.
   lease and start --shared ask in a chat on that machine, so they are
   refused; use the default input instead. daex devices use screen@<name>
@@ -5085,17 +5085,17 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   start a second emulator or cut every lane's emulator off adb.
 
   Another machine: --machine <name> runs the command on that machine, with
-  no new lane. Without --lane, the emulator there runs your code there (${BRAND.NAME}
-  puts it there at your commit on first use; the commit must be pushed).
+  no new lane. Without --lane, builds and tests run in your lane's shared
+  workspace there (synced automatically in both directions, unpushed and dirty
+  edits included; device-only commands skip code setup).
   Every view of this chat then shows it in the Android tool. status and
   devices put nothing there. --lane <id> uses a lane on that machine
   instead. Files are written there; a screenshot, a recording or a proof
   bundle is also filed in this chat's proof drawer. install and launch with
-  --gradle or --apk, test and preview make your code there match this
-  checkout first, uncommitted changes included (--code as-is runs on
-  whatever commit the copy there is on, not your files, and warns when it is
-  not your HEAD; --code fresh throws away changes made there; an APK that git ignores
-  does not travel: use --gradle). A Gradle build or a boot there waits as
+  --gradle or --apk, test and preview sync the shared workspace first
+  (--code as-is skips preparation on an existing copy; --code fresh is for
+  legacy work copies only — shared workspaces preserve conflicts instead; an
+  APK that git ignores does not travel: use --gradle). A Gradle build or a boot there waits as
   long as it would here and prints "still running" lines to stderr
   meanwhile. --clone sets this repo up there first. The emulator's lease is
   let go when this chat's turn ends (it stays on). daex devices use
@@ -5237,12 +5237,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex app-control actions --text              List every callable app_control action
 
   Another machine: --machine <name> runs the app on that machine with no lane
-  there. The app runs from your code there (at your commit; the commit must
-  be pushed), and this chat owns the session, as for a lane. launch makes
-  your code there match this checkout first, uncommitted changes included
-  (--code as-is runs on whatever commit the copy there is on, not your
-  files, and warns when it is not your HEAD; --code fresh throws away
-  changes made there) and runs in a terminal there; --cwd must be inside this checkout and
+  there. The app runs from this lane's shared workspace there, and this chat
+  owns the session, as for a lane. launch syncs the workspace in both
+  directions first, unpushed and dirty edits included (--code as-is skips
+  preparation on an existing copy; --code fresh is for legacy work copies only
+  — shared workspaces preserve conflicts instead) and runs in a terminal there; --cwd must be inside this checkout and
   is the same folder there. status and drivers put nothing there. --lane is
   refused. proof and a captioned recording are filed in this chat's proof
   drawer. daex devices use app@<name> sends every app-control command there
@@ -6202,7 +6201,7 @@ ${ASC_HELP}`,
     $ daex cloud backups [forget <lane id>]       Unpushed work that ${BRAND.NAME} saved for each lane
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
-    $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this chat's borrowed ${BRAND.CLOUD_NAME} runner
+    $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this lane's borrowed ${BRAND.CLOUD_NAME} runner (or this chat's in personal chats)
                                                     (a cloud chat may borrow the other OS only; runs at full price)
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
 
