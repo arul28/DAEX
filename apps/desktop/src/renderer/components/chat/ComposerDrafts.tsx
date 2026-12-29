@@ -86,14 +86,22 @@ type HeldDraftEdit = {
   accountStamp: AccountReadStamp;
 };
 
-function withoutHeldEdit(held: Record<string, HeldDraftEdit>, id: string): Record<string, HeldDraftEdit> {
-  if (!(id in held)) return held;
-  const { [id]: _removed, ...rest } = held;
+/**
+ * Held edits are kept by composer owner AND draft id: two chats can each hold
+ * their own edit of the same draft, and neither replaces the other.
+ */
+function heldEditKey(ownerKey: string, draftId: string): string {
+  return `${ownerKey}\u0001${draftId}`;
+}
+
+function withoutHeldEdit(held: Record<string, HeldDraftEdit>, key: string): Record<string, HeldDraftEdit> {
+  if (!(key in held)) return held;
+  const { [key]: _removed, ...rest } = held;
   return rest;
 }
 
-function withHeldEdit(held: Record<string, HeldDraftEdit>, id: string, value: HeldDraftEdit): Record<string, HeldDraftEdit> {
-  const next = { ...withoutHeldEdit(held, id), [id]: value };
+function withHeldEdit(held: Record<string, HeldDraftEdit>, key: string, value: HeldDraftEdit): Record<string, HeldDraftEdit> {
+  const next = { ...withoutHeldEdit(held, key), [key]: value };
   const ids = Object.keys(next);
   while (ids.length > MAX_HELD_EDITS) {
     const oldest = ids.shift();
@@ -101,6 +109,11 @@ function withHeldEdit(held: Record<string, HeldDraftEdit>, id: string, value: He
   }
   return next;
 }
+/** The same saved version of a row: same text, same last write. */
+function sameDraftVersion(a: DraftEntry, b: DraftEntry): boolean {
+  return a.text === b.text && (a.updatedAt ?? a.createdAt) === (b.updatedAt ?? b.createdAt);
+}
+
 const COMPOSER_NOT_EMPTY_MESSAGE =
   "Your composer already has text or images. Send, save or clear them first, so nothing is replaced.";
 const SAVE_EDIT_FIRST_MESSAGE = "Save your changes to this draft first. That action uses the saved text.";
@@ -423,8 +436,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     accountStamp: AccountReadStamp;
   } | null>(null);
   /**
-   * Unsaved detail edits of rows that are not open now, by draft id, with the
-   * row each edit started from. Opening the row again brings its edit back.
+   * Unsaved detail edits of rows that are not open now, by composer owner and
+   * draft id (`heldEditKey`), with the row each edit started from. Opening the row again brings its edit back.
    * They live only in memory, in this pane, and each shows only for the
    * composer owner that made it (back in the same chat, it is there again).
    * An account change clears them all.
@@ -681,7 +694,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   latestOwnerKeyRef.current = currentOwnerKey;
   /** The held edit of a row, when it belongs to the owner shown now. */
   const readHeldEdit = useCallback((entryId: string): HeldDraftEdit | null => {
-    const held = heldEditsRef.current[entryId];
+    const held = heldEditsRef.current[heldEditKey(latestOwnerKeyRef.current, entryId)];
     return held
       && held.ownerKey === latestOwnerKeyRef.current
       && held.ownerBindingKey === (latestComposerMachineBindingRef.current?.key ?? null)
@@ -713,7 +726,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ownerBindingKey: open.ownerBindingKey,
       accountStamp: open.accountStamp,
     };
-    setHeldEdits((current) => withHeldEdit(current, open.entry.id, held));
+    setHeldEdits((current) => withHeldEdit(current, heldEditKey(open.ownerKey, open.entry.id), held));
   }, []);
 
   const latestEntriesRef = useRef(entries);
@@ -1343,10 +1356,19 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               ownerBinding: operationBinding,
               accountStamp: opOwner.accountStamp,
             }));
-            // The row came back under a new id: keep an opened copy on it.
+          }
+          if (isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+            // The row came back under a new id. Every edit of it on this
+            // machine (the open one and the held ones of any chat) moves to
+            // that id. An edit that started from the claimed version now
+            // starts from the restored row; one that started from an older
+            // version keeps that version, so its conflict still shows.
+            const retargetBase = (base: DraftEntry): DraftEntry => (
+              sameDraftVersion(base, claimed) ? restored : { ...base, id: restored.id }
+            );
             setOpenEntryState((current) => (
               current && current.entry.id === claimed.id && current.ownerBindingKey === operationBindingKey
-                ? { ...current, entry: restored }
+                ? { ...current, entry: retargetBase(current.entry) }
                 : current
             ));
             setEditTextState((current) => (
@@ -1355,10 +1377,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                 : current
             ));
             setHeldEdits((current) => {
-              const held = current[claimed.id];
-              if (!held || held.ownerBindingKey !== operationBindingKey) return current;
-              const { [claimed.id]: _moved, ...rest } = current;
-              return { ...rest, [restored.id]: { ...held, base: restored } };
+              let next = current;
+              for (const [key, held] of Object.entries(current)) {
+                if (held.base.id !== claimed.id || held.ownerBindingKey !== operationBindingKey) continue;
+                next = withHeldEdit(
+                  withoutHeldEdit(next, key),
+                  heldEditKey(held.ownerKey, restored.id),
+                  { ...held, base: retargetBase(held.base) },
+                );
+              }
+              return next;
             });
           }
           if (reasonForUser && isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
@@ -1440,7 +1468,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           : current
       ));
       setEditTextState(null);
-      setHeldEdits((current) => withoutHeldEdit(current, entry.id));
+      setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(draftsOwnerStorageKey(opOwner), entry.id)));
       onDraftChange(claimed.text);
     });
   }, [disabled, entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
@@ -1592,12 +1620,15 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           : current
       ));
       // The person left the row while it saved: its held edit now starts from
-      // the saved copy, and goes when nothing newer was typed.
+      // the saved copy, and goes when nothing newer was typed. Only the edit
+      // of the chat that saved moves: another chat's edit keeps the version it
+      // saw, so its conflict still shows.
+      const savedKey = heldEditKey(draftsOwnerStorageKey(opOwner), entry.id);
       setHeldEdits((current) => {
-        const held = current[entry.id];
+        const held = current[savedKey];
         if (!held || held.ownerBindingKey !== operationBindingKey) return current;
-        if (held.text === updated.text) return withoutHeldEdit(current, entry.id);
-        return { ...current, [entry.id]: { ...held, base: updated } };
+        if (held.text === updated.text) return withoutHeldEdit(current, savedKey);
+        return { ...current, [savedKey]: { ...held, base: updated } };
       });
     });
   }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation, setMutationError]);
@@ -1684,7 +1715,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       // The saved copy now holds that text: the old edit has nothing left to keep.
       if (text !== undefined) {
-        setHeldEdits((current) => withoutHeldEdit(current, entry.id));
+        setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(draftsOwnerStorageKey(opOwner), entry.id)));
         setMissingEntryId((current) => (current === entry.id ? null : current));
       }
       await refresh(operationBinding);
@@ -1719,7 +1750,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const openDetail = useCallback((entry: DraftEntry) => {
     const stamp = accountReadStamp();
     setHighlightedIdForBinding(currentBindingKey, stamp, entry.id);
-    if (latestOpenEntryStateRef.current?.entry.id === entry.id) return;
+    const open = latestOpenEntryStateRef.current;
+    if (open?.entry.id === entry.id && open.ownerKey === currentOwnerKey) return;
     // Focus that was in the menu moves into the detail; focus in the composer stays.
     if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
     holdOpenEdit();
@@ -1728,7 +1760,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     if (held) {
       setOpenEntryState({ entry: held.base, ownerKey: held.ownerKey, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp });
       setEditTextState({ entryId: entry.id, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp, text: held.text });
-      setHeldEdits((current) => withoutHeldEdit(current, entry.id));
+      setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(held.ownerKey, entry.id)));
       return;
     }
     setOpenEntryState({ entry, ownerKey: currentOwnerKey, ownerBindingKey: currentBindingKey, accountStamp: stamp });
@@ -2199,7 +2231,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                         id={held.base.id}
                         text={held.text}
                         onPreview={() => openDetail(held.base)}
-                        onDiscard={() => setHeldEdits((current) => withoutHeldEdit(current, held.base.id))}
+                        onDiscard={() => setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(held.ownerKey, held.base.id)))}
                       />
                     ))}
                   </div>
