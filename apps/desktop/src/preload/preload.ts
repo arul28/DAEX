@@ -6534,6 +6534,9 @@ const cloudPhoneViewFrameFanout = createIpcEventFanout<CloudPhoneViewFrame>(
 const cloudPhoneViewStateFanout = createIpcEventFanout<CloudPhoneViewStateEvent>(
   IPC.cloudPhoneViewState,
 );
+const cloudPhoneStatusChangedFanout = createIpcEventFanout<{ slot?: string }>(
+  IPC.cloudPhoneStatusChanged,
+);
 const appControlEventFanout = createIpcEventFanout<AppControlEventPayload>(
   IPC.appControlEvent,
   () => appControlStatusCache.clear(),
@@ -12718,9 +12721,9 @@ const adeBridge = {
   cloudPhoneView: {
     open: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewOpen, args),
     close: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewClose, args),
-    input: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewInput, args),
-    scroll: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewScroll, args),
-    key: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewKey, args),
+    input: (args) => ipcRenderer.send(IPC.cloudPhoneViewInput, args),
+    scroll: (args) => ipcRenderer.send(IPC.cloudPhoneViewScroll, args),
+    key: (args) => ipcRenderer.send(IPC.cloudPhoneViewKey, args),
     home: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewHome, args),
     setHidden: (args) => ipcRenderer.invoke(IPC.cloudPhoneViewSetHidden, args),
     onFrame: cloudPhoneViewFrameFanout,
@@ -13784,6 +13787,7 @@ const adeBridge = {
     /** Start, then stop: the stop files the MP4 to the proof drawer. */
     record: (args: { action: "start" | "stop"; chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null): Promise<{ failed: boolean; text: string; artifactId: string | null }> =>
       callCloudPhone<{ failed: boolean; text: string; artifactId: string | null }>("record", args, pin),
+    onStatusChanged: (cb: (event: { slot?: string }) => void): (() => void) => cloudPhoneStatusChangedFanout(cb),
   },
   providerLogins: {
     status: (args: { provider?: ProviderLoginProvider | null } = {}, pin?: OpenProjectBinding | null): Promise<ProviderLoginSyncStatus> =>

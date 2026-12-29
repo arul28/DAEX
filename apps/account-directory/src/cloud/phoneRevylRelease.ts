@@ -283,7 +283,7 @@ export async function routeRevylRelease(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { timeoutSeconds, authorization, onEnded }: { timeoutSeconds: number; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
+  { timeoutSeconds, phoneStopAt, authorization, onEnded }: { timeoutSeconds: number; phoneStopAt?: number; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
 ): Promise<Response> {
   const { args } = callParts(body);
   const place = await revylBuildWorkspace(env, userId, now);
@@ -302,7 +302,7 @@ export async function routeRevylRelease(
   if (key instanceof Response) return key;
   const value = releaseSecretValue(key);
   if (!value) return fail("appstore_key_invalid", "The App Store Connect key on this account can't be read as one. Connect it again with daex integrations connect appstore.", 409);
-  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
+  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds, phoneStopAt);
   if (!claim) return buildRunning();
   await sweepReleaseSecrets(env, workspace);
   const secret = releaseSecretName(claim);

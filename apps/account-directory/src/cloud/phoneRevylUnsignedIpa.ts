@@ -107,8 +107,9 @@ export async function routeRevylUnsignedIpa(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { timeoutSeconds, onEnded }: {
+  { timeoutSeconds, phoneStopAt, onEnded }: {
     timeoutSeconds: number;
+    phoneStopAt?: number;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
@@ -128,7 +129,7 @@ export async function routeRevylUnsignedIpa(
   if (new TextEncoder().encode(unsignedIpaCommand(input)).length > REVYL_STEP_COMMAND_MAX) {
     return fail("bad_request", "The folder or scheme path is too long for a cloud unsigned .ipa build.", 400);
   }
-  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
+  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds, phoneStopAt);
   if (!claim) return buildRunning();
   const started = await startOnRunner(env, workspace, claim, revylUnsignedIpaRecipe(app, input), build.sourceKey, {
     clean: build.clean,

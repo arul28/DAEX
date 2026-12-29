@@ -93,20 +93,22 @@ export function registerCloudPhoneViewIpc(args: { logger: Logger }): void {
     if (viewId) viewHost.close({ viewId });
   });
 
-  ipcMain.handle(IPC.cloudPhoneViewInput, (event, raw: unknown) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudPhoneViewInput)) return;
+  // High-frequency input: fire-and-forget (`ipcRenderer.send`), never a
+  // round trip that could stall the 3D surface's pointer stream.
+  ipcMain.on(IPC.cloudPhoneViewInput, (event, raw: unknown) => {
+    if (!isTrustedAdeRendererSenderOrWarn(event as unknown as Electron.IpcMainInvokeEvent, logger, IPC.cloudPhoneViewInput)) return;
     const input = readInputArgs(raw);
     if (input) viewHost.input(input);
   });
 
-  ipcMain.handle(IPC.cloudPhoneViewScroll, (event, raw: unknown) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudPhoneViewScroll)) return;
+  ipcMain.on(IPC.cloudPhoneViewScroll, (event, raw: unknown) => {
+    if (!isTrustedAdeRendererSenderOrWarn(event as unknown as Electron.IpcMainInvokeEvent, logger, IPC.cloudPhoneViewScroll)) return;
     const scroll = readScrollArgs(raw);
     if (scroll) viewHost.scroll(scroll);
   });
 
-  ipcMain.handle(IPC.cloudPhoneViewKey, (event, raw: unknown) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudPhoneViewKey)) return;
+  ipcMain.on(IPC.cloudPhoneViewKey, (event, raw: unknown) => {
+    if (!isTrustedAdeRendererSenderOrWarn(event as unknown as Electron.IpcMainInvokeEvent, logger, IPC.cloudPhoneViewKey)) return;
     if (!isRecord(raw)) return;
     const viewId = readViewId(raw.viewId);
     const key = typeof raw.key === "string" && raw.key.length <= 32 ? raw.key : "";

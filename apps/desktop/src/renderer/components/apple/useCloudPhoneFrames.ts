@@ -58,6 +58,8 @@ export function useCloudPhoneFrames({ url, family, pointSize, hidden }: UseCloud
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [pixelSize, setPixelSize] = useState<{ width: number; height: number } | null>(null);
   const [state, setState] = useState<CloudPhoneViewStateName>("idle");
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const [message, setMessage] = useState<string | null>(null);
   /** The view this hook owns, or null while it opens, after it closes, or in a browser. */
   const viewIdRef = useRef<string | null>(null);
@@ -105,8 +107,10 @@ export function useCloudPhoneFrames({ url, family, pointSize, hidden }: UseCloud
           if (target.width !== bitmap.width || target.height !== bitmap.height) {
             target.width = bitmap.width;
             target.height = bitmap.height;
-            setPixelSize({ width: bitmap.width, height: bitmap.height });
           }
+          setPixelSize((current) => current && current.width === bitmap.width && current.height === bitmap.height
+            ? current
+            : { width: bitmap.width, height: bitmap.height });
           target.getContext("2d")?.drawImage(bitmap, 0, 0);
           for (const listener of [...frameListenersRef.current]) {
             // Isolate subscribers: one throwing listener must not stop the others.
@@ -133,6 +137,9 @@ export function useCloudPhoneFrames({ url, family, pointSize, hidden }: UseCloud
     if (!available) return undefined;
     return window.ade.cloudPhoneView.onState((event) => {
       if (event.viewId !== viewIdRef.current) return;
+      // A link refresh keeps the last good picture live until its replacement
+      // paints its first frame, so the 3D view never flashes the loading card.
+      if (event.state === "loading" && canvasRef.current != null) return;
       setState(event.state);
       setMessage(event.state === "error" ? (event.message ?? "The phone's view stopped.") : null);
     });
@@ -147,6 +154,9 @@ export function useCloudPhoneFrames({ url, family, pointSize, hidden }: UseCloud
   // the url string: a rebuilt prop object must not restart the view.
   useEffect(() => {
     if (!available || !url) {
+      viewIdRef.current = null;
+      canvasRef.current = null;
+      setCanvas(null);
       setState("idle");
       setMessage(null);
       setPixelSize(null);
@@ -156,9 +166,13 @@ export function useCloudPhoneFrames({ url, family, pointSize, hidden }: UseCloud
     let cancelled = false;
     let opened: string | null = null;
     viewIdRef.current = null;
-    setState("loading");
     setMessage(null);
-    setPixelSize(null);
+    // A refreshed link keeps the last good frame on the canvas and the view
+    // live until the replacement view paints frame 1: no loading flash.
+    if (canvasRef.current == null || stateRef.current !== "live") {
+      setState("loading");
+      setPixelSize(null);
+    }
     void api
       .open({ url, deviceFamily: family, ...(pointWidth && pointHeight ? { pointSize: { width: pointWidth, height: pointHeight } } : {}) })
       .then((result) => {
@@ -196,19 +210,19 @@ export function useCloudPhoneFrames({ url, family, pointSize, hidden }: UseCloud
   const input = useCallback((phase: CloudPhoneViewInputPhase, x: number, y: number) => {
     const viewId = viewIdRef.current;
     if (!viewId) return;
-    void window.ade.cloudPhoneView.input({ viewId, phase, x, y }).catch(() => {});
+    window.ade.cloudPhoneView.input({ viewId, phase, x, y });
   }, []);
 
   const scroll = useCallback((x: number, y: number, deltaX: number, deltaY: number) => {
     const viewId = viewIdRef.current;
     if (!viewId) return;
-    void window.ade.cloudPhoneView.scroll({ viewId, x, y, deltaX, deltaY }).catch(() => {});
+    window.ade.cloudPhoneView.scroll({ viewId, x, y, deltaX, deltaY });
   }, []);
 
   const key = useCallback((pressed: string) => {
     const viewId = viewIdRef.current;
     if (!viewId || !pressed) return;
-    void window.ade.cloudPhoneView.key({ viewId, key: pressed }).catch(() => {});
+    window.ade.cloudPhoneView.key({ viewId, key: pressed });
   }, []);
 
   const home = useCallback(() => {

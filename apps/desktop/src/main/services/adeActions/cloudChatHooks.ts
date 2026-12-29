@@ -88,3 +88,33 @@ export function noteCloudPhoneHolderMayHaveMoved(): void {
     }
   }
 }
+
+const cloudPhoneStatusWatchers = new Set<(slot?: string) => void>();
+let cloudPhoneUserFocused = false;
+
+/** Subscribes to Cloud iPhone lifecycle/build status changes on this brain. */
+export function watchCloudPhoneStatus(onChange: (slot?: string) => void): () => void {
+  cloudPhoneStatusWatchers.add(onChange);
+  return () => cloudPhoneStatusWatchers.delete(onChange);
+}
+
+/** Notifies desktop surfaces that Cloud iPhone status or build progress changed. */
+export function noteCloudPhoneStatusChanged(slot?: string): void {
+  for (const onChange of cloudPhoneStatusWatchers) {
+    try {
+      onChange(slot);
+    } catch (error) {
+      captureError(error, { level: "warning", tags: { area: "cloud_phone", step: "status_changed" }, fingerprint: ["cloud_phone", "status_changed"] });
+    }
+  }
+}
+
+/** Updates desktop focus state for adaptive turn-end auto-stop (120 s focused / 30 s unfocused). */
+export function setCloudPhoneUserFocused(focused: boolean): void {
+  cloudPhoneUserFocused = focused;
+  cloudPhone.service?.setUserFocused(focused);
+}
+
+export function isCloudPhoneUserFocused(): boolean {
+  return cloudPhoneUserFocused;
+}

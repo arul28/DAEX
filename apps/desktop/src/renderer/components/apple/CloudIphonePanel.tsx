@@ -3,6 +3,7 @@ import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilit
 import { useEffect, useRef, useState, type ReactNode, useCallback } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
+  CLOUD_PHONE_DEFAULT_SLOT,
   CLOUD_PHONE_DEVICES,
   cloudPhoneIdleMinutesOf,
   CLOUD_PHONE_MODELS,
@@ -72,6 +73,8 @@ const STARTING_READ_MS = 3_000;
 const LIVE_READ_MS = 30_000;
 /** A view link that could not be fetched is asked for again after this. */
 const LINK_RETRY_MS = 10_000;
+/** Coalesces bursts of phone status pushes into one read after a quiet spell. */
+const STATUS_CHANGED_DEBOUNCE_MS = 400;
 
 /**
  * How often the pane reads the phone: again, slowly, when it hasn't been read
@@ -121,8 +124,67 @@ function useCloudPhoneStatus(pin: OpenProjectBinding | null, hidden: boolean) {
       setStranded(account === "unread" ? livePhoneOf(statusRef.current?.phone) : account);
     }
   }, []);
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  const dirtyWhileHiddenRef = useRef(false);
   const pinKey = pin?.key ?? null;
   useEffect(() => { void refresh(); }, [pinKey, refresh]);
+  useEffect(() => {
+    if (!hidden && dirtyWhileHiddenRef.current) {
+      dirtyWhileHiddenRef.current = false;
+      void refresh();
+    }
+  }, [hidden, refresh]);
+  useEffect(() => {
+    let disposed = false;
+    let timer: number | null = null;
+    let inFlight = false;
+    let queued = false;
+    const run = async () => {
+      if (disposed) return;
+      if (hiddenRef.current) {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      if (inFlight) {
+        queued = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        await refresh();
+      } finally {
+        inFlight = false;
+        if (queued && !disposed) {
+          queued = false;
+          void run();
+        }
+      }
+    };
+    const schedule = () => {
+      if (disposed) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void run();
+      }, STATUS_CHANGED_DEBOUNCE_MS);
+    };
+    const off = window.ade?.cloudPhone?.onStatusChanged?.((event) => {
+      const slot = event?.slot?.trim();
+      if (slot && slot !== CLOUD_PHONE_DEFAULT_SLOT) return;
+      if (hiddenRef.current) {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      schedule();
+    });
+    return () => {
+      disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
+      off?.();
+    };
+  }, [refresh]);
   const cadence = readCadence(status, error != null);
   useEffect(() => {
     if (hidden || cadence == null) return undefined;
@@ -164,36 +226,59 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
   pinRef.current = pin;
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
+  /** Wakes a fetch deferred while the pane was hidden when it shows again. */
+  const wakeRef = useRef<(() => void) | null>(null);
   const pinKey = pin?.key ?? null;
   useEffect(() => {
     setLink(null);
     setError(null);
     if (!phoneId) return undefined;
     let cancelled = false;
+    let inFlight = false;
+    let waitingForVisibility = false;
     let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = undefined;
+    };
     const fetchLink = () => {
+      clearTimer();
+      if (cancelled || inFlight) return;
       if (hiddenRef.current) {
+        waitingForVisibility = true;
         timer = window.setTimeout(fetchLink, LINK_RETRY_MS);
         return;
       }
+      waitingForVisibility = false;
+      inFlight = true;
       void window.ade?.cloudPhone?.view({ control: true }, pinRef.current).then((next) => {
+        inFlight = false;
         if (cancelled) return;
         setLink(next);
         setError(null);
         // A minute before it expires, a fresh one (the page reconnects by itself).
         timer = window.setTimeout(fetchLink, Math.max(60_000, next.expiresAt - Date.now() - 60_000));
       }, (caught: unknown) => {
+        inFlight = false;
         if (cancelled) return;
         setError(caught instanceof Error ? ipcErrorMessage(caught) : String(caught));
         timer = window.setTimeout(fetchLink, LINK_RETRY_MS);
       });
     };
+    wakeRef.current = () => {
+      if (waitingForVisibility) fetchLink();
+    };
     fetchLink();
     return () => {
       cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
+      wakeRef.current = null;
+      clearTimer();
     };
   }, [phoneId, pinKey]);
+  // Showing the pane fetches a link that waited on visibility now, not up to 10 s later.
+  useEffect(() => {
+    if (!hidden) wakeRef.current?.();
+  }, [hidden]);
   return { link, error };
 }
 

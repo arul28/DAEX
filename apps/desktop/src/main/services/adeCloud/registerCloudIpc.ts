@@ -89,6 +89,7 @@ import {
 } from "./cloudSleep";
 import { openExternalUrl } from "../shared/externalLinks";
 import { getErrorMessage, isRecord } from "../shared/utils";
+import { setCloudPhoneUserFocused, watchCloudPhoneStatus } from "../adeActions/cloudChatHooks";
 import { normalizeAppPackageChannel } from "../../../shared/packageChannel";
 import { createCloudPendingCreateStore, sweepCloudPendingCreates } from "./cloudPendingCreates";
 import { createLaneFollower } from "./cloudLaneFollow";
@@ -227,6 +228,11 @@ export function registerCloudIpc(args: {
   };
   recheckCloudAccess = () => void readAccess();
   watchCloudAccessForSkills(credentials);
+  watchCloudPhoneStatus((slot) => sendToAllWindows(IPC.cloudPhoneStatusChanged, { slot }));
+  const syncCloudPhoneFocus = () => setCloudPhoneUserFocused(BrowserWindow.getFocusedWindow() !== null);
+  syncCloudPhoneFocus();
+  app.on("browser-window-focus", syncCloudPhoneFocus);
+  app.on("browser-window-blur", syncCloudPhoneFocus);
 
   const pendingCreates = createCloudPendingCreateStore(getMachineStore, logger);
   // Read now, before any create of this session can add to it.
@@ -385,6 +391,7 @@ export function registerCloudIpc(args: {
     const phoneId = typeof arg?.phoneId === "string" && arg.phoneId.length <= 128 ? arg.phoneId : undefined;
     const answer = await accountApi().phoneStop(phoneId);
     logger.info("cloud.phone_account_stop", { stopped: answer.stopped });
+    if (answer.stopped) sendToAllWindows(IPC.cloudPhoneStatusChanged, {});
     return answer;
   });
   // A hidden card, for the formats' A/B test: an account call, no machine pin.

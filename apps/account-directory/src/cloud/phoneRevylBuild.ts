@@ -45,6 +45,15 @@ const REVYL_XCODE_IMAGES: Readonly<Record<string, string>> = {
   "27.1": "ios-macos-26-xcode-27.1",
   "27.2": "ios-macos-26-xcode-27.2",
 };
+/** Exact Xcode + iOS SDK pairs for Revyl's images (Xcode 26.6 ships iOS 26.5 SDK). */
+const REVYL_XCODE_TOOLCHAINS: Readonly<Record<string, { xcode: string; sdk: string }>> = {
+  "ios-macos-26-xcode-26.2": { xcode: "26.2", sdk: "iOS 26.2" },
+  "ios-macos-26-xcode-26.5": { xcode: "26.5", sdk: "iOS 26.5" },
+  "ios-macos-26-xcode-26.6": { xcode: "26.6", sdk: "iOS 26.5" },
+  "ios-macos-26-xcode-27.0": { xcode: "27.0", sdk: "iOS 27.0" },
+  "ios-macos-26-xcode-27.1": { xcode: "27.1", sdk: "iOS 27.1" },
+  "ios-macos-26-xcode-27.2": { xcode: "27.2", sdk: "iOS 27.2" },
+};
 const IMAGE_NAME = /^ios-[a-z0-9.-]{1,60}$/;
 
 /** The image a build runs on unless it names one: the Worker's (`CLOUD_PHONE_REVYL_IMAGE`), else `REVYL_BUILD_IMAGE`. */
@@ -60,8 +69,11 @@ function revylBuildImage(env: Pick<CloudEnv, "CLOUD_PHONE_REVYL_IMAGE">, xcode: 
   return named ?? fail("bad_request", `xcode is one of ${Object.keys(REVYL_XCODE_IMAGES).join(", ")}.`, 400);
 }
 
-/** The Xcode and iOS SDK an image builds with (its name says; each image's SDK matches its Xcode). */
+/** The Xcode and iOS SDK an image builds with (`REVYL_XCODE_TOOLCHAINS`, with fallback for newer env-configured images). */
 export function revylToolchainOf(image: string): { xcode: string; sdk: string } {
+  if (Object.hasOwn(REVYL_XCODE_TOOLCHAINS, image)) {
+    return { ...REVYL_XCODE_TOOLCHAINS[image]! };
+  }
   const version = /xcode-(\d+(?:\.\d+)*)$/.exec(image)?.[1] ?? "?";
   return { xcode: version, sdk: `iOS ${version}` };
 }
@@ -159,13 +171,16 @@ function buildFolderOf(sub: string): { folder: string; named: string | null } {
 /** `file` inside the build folder, as a path from the upload's top. */
 const inFolderPath = (folder: string, file: string): string => (folder === "." ? file : `${folder}/${file}`);
 
-/** CocoaPods, unless its cached `Pods` match the Podfile.lock (`buildCaches`): otherwise (none, or a changed lockfile) they are installed. */
-const PODS = "if [ -f Podfile ] && command -v pod >/dev/null 2>&1 && { [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock; }; then pod install; fi";
+/** Try fast offline CocoaPods install first using cached specs/tarballs, falling back to full `pod install`. */
+const POD_INSTALL = "pod install --no-repo-update || pod install; cp Podfile Pods/.ade-Podfile";
+const PODS_STALE = "! cmp -s Podfile.lock Pods/Manifest.lock || ! cmp -s Podfile Pods/.ade-Podfile";
+/** CocoaPods, unless its cached `Pods` match both Podfile and Podfile.lock (`buildCaches`): otherwise (none, or a changed lockfile) they are installed. */
+const PODS = `if [ -f Podfile ] && command -v pod >/dev/null 2>&1 && { [ ! -d Pods ] || ${PODS_STALE}; }; then ${POD_INSTALL}; fi`;
 /** The workspace and the project at the top of the current folder (a project's own inner workspace is never one). */
 const FIND_WS = "WS=$(find . -maxdepth 1 -name '*.xcworkspace' ! -name 'project.xcworkspace' | head -n 1)";
 const FIND_PJ = "PJ=$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1)";
 /** `PODS` for a folder found with no workspace yet: CocoaPods makes one, which is then the build's. */
-const PODS_THEN_FIND_WS = `if [ -f Podfile ] && command -v pod >/dev/null 2>&1 && { [ ! -d Pods ] || [ -z "$WS" ] || ! cmp -s Podfile.lock Pods/Manifest.lock; }; then pod install; ${FIND_WS}; fi`;
+const PODS_THEN_FIND_WS = `if [ -f Podfile ] && command -v pod >/dev/null 2>&1 && { [ ! -d Pods ] || [ -z "$WS" ] || ${PODS_STALE}; }; then ${POD_INSTALL}; ${FIND_WS}; fi`;
 
 /**
  * How an Xcode build finds what to build: the project or workspace `path`
@@ -229,10 +244,18 @@ function expoInstallSteps(): string[] {
     'ade_install() { case "$PM" in bun) ade_run bun install --frozen-lockfile ;; pnpm) ade_run pnpm install --frozen-lockfile ;; yarn) if [ -f .yarnrc.yml ]; then ade_run corepack yarn install --immutable; else ade_run yarn install --frozen-lockfile; fi ;; npm) npm ci ;; *) npm install ;; esac; }',
     'case "$PM" in npm|npm-install) NPM_MAJOR=$(npm --version 2>/dev/null | cut -d. -f1) ;; *) NPM_MAJOR= ;; esac',
     'case "$NPM_MAJOR" in ""|[0-9]|1[01]) ;; *) if ! grep -qs \'"allowScripts"\' "$APP/package.json" "$LOCKDIR/package.json"; then echo "DAEX: npm $NPM_MAJOR runs no dependency install scripts unless package.json allows them. If a native package fails below, run npm approve-scripts <package> in the project and commit package.json."; fi ;; esac',
-    // Cached packages matching the lockfile still run the install, fast from the cache: it runs the app's own
-    // install scripts (a postinstall that writes source the upload leaves out) and links a workspace's packages.
-    // npm's is `npm install` then: `npm ci` would delete the cached node_modules first.
-    'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then echo "DAEX: packages from the cache match $LOCK; checking them ($PM)."; case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
+    // Even a matching lockfile needs the install lifecycle for workspaces, patches and root scripts.
+    'if [ -n "$LOCK" ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then',
+    `  if [ "$LOCKDIR" = "$APP" ] && [ ! -f pnpm-workspace.yaml ] && [ ! -d patches ] && node -e 'const p = require("./package.json"); process.exit(p.workspaces || ["preinstall","install","postinstall","prepare"].some(k => k in (p.scripts || {})) ? 1 : 0)'; then`,
+    '    echo "DAEX: packages from the cache match $LOCK; skipping install ($PM)."',
+    '  else',
+    '    case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac',
+    '  fi',
+    'else',
+    '  echo "DAEX: installing packages ($PM)."',
+    '  ade_install',
+    '  if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi',
+    'fi',
     'cd "$APP"',
   ];
 }
@@ -263,7 +286,7 @@ function expoNativeSteps(): string[] {
     "cd ios",
     // Expo's Podfile runs node itself: CocoaPods is required here, never skipped.
     // Cached Pods matching the lockfile skip it only where the workspace it writes is here too.
-    "if [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock || [ -z \"$(find . -maxdepth 1 -name '*.xcworkspace' | head -n 1)\" ]; then pod install; fi",
+    `if [ ! -d Pods ] || ${PODS_STALE} || [ -z "$(find . -maxdepth 1 -name '*.xcworkspace' | head -n 1)" ]; then ${POD_INSTALL}; fi`,
     FIND_WS,
     FIND_PJ,
   ];
@@ -357,7 +380,8 @@ function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configura
     // words (`ACTION="clean build"` reached xcodebuild as one unknown action), and drops an empty unquoted one.
     `CLEAN=${input.clean ? "clean" : ""}`,
     // The log is kept to tell why it failed; the exit code goes through a file because a pipe answers tee's.
-    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
+    // Simulator-only speed flags: disable index store and skip dSYM generation (never used on release/device builds).
+    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
     ...xcodebuildWithMetalSteps("building"),
   ].join("\n");
 }
@@ -372,7 +396,7 @@ type BuildCache = { key: string; paths: string[]; hash?: string[] };
  * checkouts in `build/SourcePackages`, so a build doesn't fetch every package
  * again; CocoaPods: the build folder's `Pods`. An Expo app adds its
  * `node_modules` (and the upload top's, for a workspace's app), by its
- * lockfile, and keeps `ios/Pods` by `ios/Podfile.lock`, which `pod install`
+ * lockfile, and keeps `ios/Pods` by `ios/Podfile` and `ios/Podfile.lock`, which `pod install`
  * writes when `ios/` is generated: Revyl then restores the newest archive and
  * saves under the lockfile's contents at the end. Each is saved again only
  * when one of its lockfiles changed (`hash`), so an unchanged build uploads none.
@@ -395,18 +419,21 @@ export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "l
   const caches: BuildCache[] = [
     { key: `spm-${input.cacheKey}`, paths: ["build/SourcePackages"], ...(resolved.length ? { hash: resolved } : {}) },
   ];
+  const cocoapodsCache = "~/Library/Caches/CocoaPods";
   if (input.expo) {
     // The lockfile the build installs by (`expoSteps`): the nearest, from the app's folder up to the upload's top.
     const lock = foldersUp(folder).flatMap((dir) => NODE_LOCKFILES.map((file) => ({ dir, file: inFolderPath(dir, file) }))).find(({ file }) => input.lockfiles.includes(file));
     const modules = [...new Set([inFolderPath(folder, "node_modules"), ...(lock ? [inFolderPath(lock.dir, "node_modules")] : [])])];
     caches.push(
       { key: `node-${input.cacheKey}`, paths: modules, ...(lock ? { hash: [lock.file] } : {}) },
-      { key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "ios/Pods")], hash: [inFolderPath(folder, "ios/Podfile.lock")] },
+      { key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "ios/Pods"), cocoapodsCache], hash: [inFolderPath(folder, "ios/Podfile.lock"), inFolderPath(folder, "ios/Podfile")] },
     );
     return caches;
   }
   const podfileLock = inFolderPath(folder, "Podfile.lock");
-  if (input.lockfiles.includes(podfileLock)) caches.push({ key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "Pods")], hash: [podfileLock] });
+  if (input.lockfiles.includes(podfileLock)) {
+    caches.push({ key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "Pods"), cocoapodsCache], hash: [podfileLock, inFolderPath(folder, "Podfile")] });
+  }
   return caches;
 }
 
@@ -488,7 +515,8 @@ function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "confi
     "LOG=\"$ROOT/build/ade-xcodebuild.log\"",
     "CODE_FILE=\"$ROOT/build/ade-xcodebuild.code\"",
     `CLEAN=${input.clean ? "clean" : ""}`,
-    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
+    // Simulator-only speed flags: disable index store and skip dSYM generation (never used on release/device builds).
+    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
     ...xcodebuildWithMetalSteps("building"),
   ].join("\n");
 }
@@ -682,6 +710,7 @@ export async function claimBuild(
   now: number,
   onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
   reservedSeconds = 0,
+  phoneStopAt?: number,
 ): Promise<string | null> {
   const userId = workspace.user_id;
   const lapse = (where: string, ...binds: unknown[]) => env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
@@ -692,9 +721,20 @@ export async function claimBuild(
   const initialSeconds = Math.max(0, Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(reservedSeconds)));
   const claim = async (): Promise<string | null> => {
     const id = crypto.randomUUID();
-    const made = await env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, seconds, phone_id)
-      select ?, ?, 'revyl', 'unknown', ?, ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)`)
-      .bind(id, userId, now, initialSeconds, phoneId, userId).run();
+    // Publish the runner reservation and trim existing phone deadlines in one transaction.
+    // The generation fence also prevents an older allowance check from widening them again.
+    const [made] = await env.DB.batch([
+      env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, seconds, phone_id)
+        select ?, ?, 'revyl', 'unknown', ?, ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)`)
+        .bind(id, userId, now, initialSeconds, phoneId, userId),
+      env.DB.prepare(`update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1
+        where user_id = ? and exists (select 1 from cloud_phone_builds where id = ?)`).bind(userId, id),
+      ...(phoneStopAt == null ? [] : [
+        env.DB.prepare(`update cloud_phones set stop_at = ?
+          where user_id = ? and provider = 'revyl' and state = 'live' and (stop_at is null or stop_at > ?)
+            and exists (select 1 from cloud_phone_builds where id = ?)`).bind(phoneStopAt, userId, phoneStopAt, id),
+      ]),
+    ]);
     return (made.meta?.changes ?? 0) === 1 ? id : null;
   };
   const claimed = await claim();
@@ -851,7 +891,7 @@ export async function routeRevylBuild(
   now: number,
   { phoneId, mayBuild, mayUploadDeviceBuild, onEnded }: {
     phoneId: string | null;
-    mayBuild: () => Promise<Response | null>;
+    mayBuild: () => Promise<{ refusal: Response; maxSeconds?: undefined } | { refusal: null; maxSeconds?: number; phoneStopAt?: number }>;
     mayUploadDeviceBuild: () => Promise<Response | null>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
@@ -871,33 +911,46 @@ export async function routeRevylBuild(
     return json(answer.body ?? {}, answer.status);
   }
   if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
-  const refused = action === "build.upload_url" && (args.release === true || args.unsigned_ipa === true)
-    ? await mayUploadDeviceBuild()
-    : await mayBuild();
-  if (refused) return refused;
-  const place = await revylBuildWorkspace(env, userId, now);
-  if (place instanceof Response) return place;
-  const { workspace, app } = place;
-  if (APP_ACTIONS.has(action)) return routeAppUpload(env, workspace, app, action, args, now);
-
-  if (action === "build.upload_url") {
-    const size = Number(args.file_size);
-    if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
+  const size = Number(args.file_size);
+  if ((action === "build.upload_url" || (action === "build.start" && args.file_size !== undefined))
+    && (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3)) {
+    return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
+  }
+  if (action !== "build.start") {
+    const deviceUpload = action === "build.upload_url" && (args.release === true || args.unsigned_ipa === true);
+    const refusal = deviceUpload ? await mayUploadDeviceBuild() : (await mayBuild()).refusal;
+    if (refusal) return refusal;
+    const place = await revylBuildWorkspace(env, userId, now);
+    if (place instanceof Response) return place;
+    const { workspace, app } = place;
+    if (APP_ACTIONS.has(action)) return routeAppUpload(env, workspace, app, action, args, now);
     const answer = await workspaceJson(env, workspace, "POST", "/apps/remote/upload-url", { body: { app_id: app, file_size: size, filename: "source.tar.gz" } });
     reportRevylFailure("upload", "source_upload", answer.status);
     return json(answer.body ?? {}, answer.status);
   }
+  // Validate the source against this workspace before free-plan settlement or the network start counter.
+  // A valid source already belongs to an app established by the upload step.
+  const workspace = await knownWorkspace(env, userId);
+  const app = workspace?.app_id;
+  if (!workspace || !app) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
   const build = await parseSourceBuild(env, app, args);
   if (build instanceof Response) return build;
+  const allowed = await mayBuild();
+  if (allowed.refusal) return allowed.refusal;
+  const { maxSeconds } = allowed;
   const recipe = revylRecipe(app, {
     ...build,
     // An Expo app builds Release unless asked: a Debug build loads its JavaScript from a dev server on the person's
     // machine, which a cloud iPhone can't reach, while Release bundles it into the app.
     configuration: build.configuration ?? (build.expo ? "Release" : "Debug"),
   });
-  const claim = await claimBuild(env, workspace, phoneId, now, onEnded);
+  const reservedSeconds = maxSeconds ?? REVYL_BUILD_MAX_SECONDS;
+  const claim = await claimBuild(env, workspace, phoneId, now, onEnded, reservedSeconds, allowed.phoneStopAt);
   if (!claim) return buildRunning();
-  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey, { clean: build.clean });
+  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey, {
+    clean: build.clean,
+    ...(maxSeconds !== undefined ? { timeoutSeconds: maxSeconds } : {}),
+  });
   if (started.refused) await unclaimBuild(env, claim);
   const { answer } = started;
   logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
