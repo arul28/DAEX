@@ -58,7 +58,6 @@ import {
   type CarryContext,
   type ParsedLogin,
 } from "./providerLoginCarry";
-import { isRetiredProxyAuth } from "../../../shared/types/subscriptionProxy";
 import { carriedFileBytes, loginContentHash, shortHash } from "./providerLoginPayload";
 
 export type AppliedFile = { abs: string; hash: string };
@@ -642,11 +641,6 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
       if (!dir) return { ok: false, reason: "refused_path" };
       const abs = path.join(dir, ...file.rel.split("/"));
       let bytes = carriedFileBytes(file);
-      if (want.provider === "proxy") {
-        // Legacy proxy bundles can predate the per-computer login rule.
-        const auth = JSON.parse(bytes.toString("utf8")) as unknown;
-        if (!isRecord(auth) || isRetiredProxyAuth(auth)) continue;
-      }
       if (want.provider === "qwen" && file.rel === "settings.json") {
         // Only the auth part goes in; the rest of the person's settings here stay.
         const source = readJsonObject(abs);

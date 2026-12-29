@@ -59,8 +59,8 @@ import {
 } from "./attentionShared";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
 import {
-  ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED,
-  isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredLoginCopy,
+  ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, CODEX_LOGIN_CARRY_RETIRED, PROXY_LOGIN_CARRY_RETIRED,
+  isRetiredAntigravitySignIn, isRetiredClaudeSignIn, isRetiredCodexSignIn, isRetiredLoginCopy, isRetiredProxySignIn,
 } from "../../desktop/src/shared/cloudSignIns";
 import { reportRelayFailure } from "./sentry";
 import {
@@ -361,6 +361,7 @@ function checkWriteItem(value: unknown): ItemVerdict {
   if (isRetiredClaudeSignIn(kind, key)) return { ok: false, reason: CLAUDE_PASS_RETIRED };
   if (isRetiredAntigravitySignIn(kind, key)) return { ok: false, reason: ANTIGRAVITY_LOGIN_CARRY_RETIRED };
   if (isRetiredCodexSignIn(kind, key)) return { ok: false, reason: CODEX_LOGIN_CARRY_RETIRED };
+  if (isRetiredProxySignIn(kind, key)) return { ok: false, reason: PROXY_LOGIN_CARRY_RETIRED };
   const plaintext = typeof value.value === "string" ? value.value : "";
   if (!plaintext) return { ok: false, reason: "empty value" };
   if (plaintext.length > (MAX_VALUE_CHARS_BY_KIND.get(kind) ?? MAX_VALUE_CHARS)) {
@@ -431,8 +432,10 @@ async function rowToVaultItem(key: CryptoKey, userId: string, row: VaultRowRecor
   };
   if (row.deleted || (withheld && !caller.knowsWhere)) return { ...item, value: null, deleted: true };
   // Released clients treat "withheld" as a request to remove the local login.
-  // Retirement hides the value but must preserve the caller's actual scope.
-  if (isRetiredLoginCopy(item.kind, item.key)) return { ...item, value: null, ...(withheld ? { withheld: true as const } : {}) };
+  // Retirement hides the value without touching ciphertext while preserving the caller's actual scope.
+  if (isRetiredLoginCopy(item.kind, item.key) || isRetiredClaudeSignIn(item.kind, item.key)) {
+    return { ...item, value: null, ...(withheld ? { withheld: true as const } : {}) };
+  }
   const aad = vaultItemAadV2(userId, row.scope_key, row.item_kind, row.item_key);
   if (withheld) {
     const account = row.item_kind === "provider_login" ? accountNamed(await openValue(key, row.ciphertext, aad)) : undefined;

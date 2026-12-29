@@ -426,6 +426,18 @@ export function createCapture(s: SyncShared) {
           s.saveApplied(state);
         }
       }
+      if (state?.applied.proxy && !isSavedKeySource(state.applied.proxy.source)) {
+        try {
+          const { kept } = await removeApplied(state.applied.proxy, ctx.homeDir);
+          if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "proxy", place: "proxy", kept });
+          delete state.applied.proxy;
+          if (state.chosen) delete state.chosen.proxy;
+          s.saveApplied(state);
+        } catch (error) {
+          // Retain the mark for retry if the proxy has the file locked.
+          deps.logger.warn("provider_login.remove_failed", { provider: "proxy", code: (error as NodeJS.ErrnoException).code });
+        }
+      }
     }
     s.lastPassAt = now();
     // Capture off for any reason: no renewal ahead, and no timer for one.

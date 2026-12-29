@@ -5628,7 +5628,7 @@ describe("ADE Cloud account data and event wakes", () => {
   const vaultRows = [
     { scope: "all", kind: "provider_api_key", key: "anthropic", value: "sk-ant-secret-value", updatedAt: "2026-11-01T00:00:00.000Z" },
     { scope: "all", kind: "secret", key: "mcp/github/env/GITHUB_TOKEN", value: "ghp_secret_value", updatedAt: "2026-11-01T00:00:00.000Z" },
-    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab"]
+    ...["antigravity/0123456789ab.default", "grok/0123456789ab.default", "antigravity/b.business", "codex/a.base", "claude/a.base", "claude-pass/0123456789ab", "proxy/a.base"]
       .map((key) => ({ scope: "all", kind: "provider_login", key, value: "login-secret", updatedAt: "2026-11-01T00:00:00.000Z" })),
   ];
 

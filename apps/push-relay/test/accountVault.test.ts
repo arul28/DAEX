@@ -1,8 +1,11 @@
+import fs from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { handleAccountVaultRoute, handleDirectoryLinearLeasePublish, MAX_ITEMS_PER_READ } from "../src/accountVault";
 import { assertDirectoryProvenance } from "../src/attention";
 import { WHERE_AS_BEFORE_KEY } from "../../account-directory/src/whereScope";
 import type { AttentionRelayEnv } from "../src/attentionShared";
+import { d1Over, migratedDb, migrationFiles } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -251,6 +254,7 @@ describe("account vault", () => {
       sealed({ kind: "provider_login", key: "antigravity/0123456789ab.personal" }),
       sealed({ kind: "provider_login", key: "codex/0123456789ab.base" }),
       sealed({ kind: "provider_login", key: "codex/0123456789ab/x.work" }),
+      sealed({ kind: "provider_login", key: "proxy/0123456789ab.base" }),
     ];
     expect((await put(items)).status).toBe(400);
     const response = await call("PUT", "/attention/account/vault", { items, itemResults: true, sentAt: new Date().toISOString() });
@@ -264,6 +268,7 @@ describe("account vault", () => {
         { status: "rejected", reason: expect.stringContaining("Antigravity") },
         { status: "rejected", reason: expect.stringContaining("no longer shared") },
         { status: "rejected", reason: expect.stringContaining("no longer shared") },
+        { status: "rejected", reason: expect.stringContaining("retired") },
       ],
     });
     expect((await call("GET", "/attention/account/vault")).body.items).toEqual([]);
@@ -446,8 +451,8 @@ describe("account vault", () => {
     expect(missing).toEqual({ status: 200, body: { ok: true, item: null } });
   });
 
-  it.each(["antigravity", "codex"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
-    const key = `${provider}/0123456789ab.base`;
+  it.each(["antigravity", "codex", "proxy", "claude-pass"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
+    const key = provider === "claude-pass" ? "claude-pass/0123456789ab" : `${provider}/0123456789ab.base`;
     const ref = { scope: "all", kind: "provider_login", key };
     await put([sealed({ ...ref, key: "grok/a", value: "login-blob" })]);
     // Simulate a legacy row. The relay must never try to open the ciphertext.
@@ -703,6 +708,92 @@ describe("account vault", () => {
       await hasSecret(from("mac-air")),
       await hasSecret(from("cloud-1", { "x-ade-machine-kind": "cloud" })),
     ]).toEqual([true, true]);
+  });
+
+  it("migration 0019 purges retired OAuth ciphertext while keeping active keys/logins and avoiding Codex/Antigravity sign-out tombstones", async () => {
+    const migrationsDir = path.join(__dirname, "../migrations");
+    const allMigrations = migrationFiles(migrationsDir);
+    const purgeSqlPath = allMigrations.find((file) => file.endsWith("0019_purge_retired_provider_logins.sql"));
+    expect(purgeSqlPath).toBeTruthy();
+    const pre0019Db = migratedDb(allMigrations.filter((file) => file !== purgeSqlPath))();
+    const priorStamp = "2026-10-01T00:00:00.000Z";
+    const insertRow = pre0019Db.prepare(`
+      insert into account_vault_items(
+        user_id, scope_key, item_kind, item_key, ciphertext, updated_at,
+        writer_device_id, refresh_owner, deleted, where_scope, where_at
+      ) values (?, 'all', ?, ?, ?, ?, 'dev-1', ?, 0, ?, ?)
+    `);
+    const retiredTombstoned: Array<[string, string]> = [
+      ["provider_login", "claude/0123456789ab.default"],
+      ["provider_login", "claude-pass/0123456789ab"],
+      ["provider_login", "cloud-claude-token"],
+      ["provider_login", "claude"],
+      ["provider_login", "proxy/0123456789ab.base"],
+      ["integration", "claude-pass/0123456789ab"],
+      ["integration", "cloud-claude-token"],
+      ["integration", "claude"],
+    ];
+    const retiredRedactedInPlace: Array<[string, string]> = [
+      ["provider_login", "codex/0123456789ab.base"],
+      ["provider_login", "codex/0123456789ab/x.work"],
+      ["provider_login", "antigravity/0123456789ab.personal"],
+    ];
+    const preserved: Array<[string, string]> = [
+      ["provider_api_key", "openai"],
+      ["provider_api_key", "anthropic"],
+      ["integration", "cloud-key-codex"],
+      ["integration", "api-connection/conn_1"],
+      ["integration", "linear"],
+      ["provider_login", "cursor/0123456789ab.base"],
+      ["provider_login", "grok/0123456789ab.base"],
+    ];
+    for (const [kind, key] of [...retiredTombstoned, ...retiredRedactedInPlace, ...preserved]) {
+      insertRow.run(USER, kind, key, `v2.sealed.${key}`, priorStamp, "dev-1", '{"mode":"only","machines":["mac-1"]}', priorStamp);
+    }
+
+    pre0019Db.exec(fs.readFileSync(purgeSqlPath!, "utf8"));
+
+    const selectRow = pre0019Db.prepare(
+      "select ciphertext, deleted, refresh_owner, where_scope, where_at, updated_at from account_vault_items where user_id = ? and item_kind = ? and item_key = ?",
+    );
+    for (const [kind, key] of retiredTombstoned) {
+      const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
+      expect(row).toMatchObject({ deleted: 1, ciphertext: "", refresh_owner: null, where_scope: null, where_at: null });
+      expect(String(row.updated_at) > priorStamp).toBe(true);
+    }
+    for (const [kind, key] of retiredRedactedInPlace) {
+      const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
+      expect(row).toMatchObject({
+        deleted: 0,
+        ciphertext: "",
+        refresh_owner: null,
+        where_scope: '{"mode":"only","machines":["mac-1"]}',
+        updated_at: priorStamp,
+      });
+    }
+    for (const [kind, key] of preserved) {
+      const row = selectRow.get(USER, kind, key) as Record<string, unknown>;
+      expect(row).toMatchObject({
+        deleted: 0,
+        ciphertext: `v2.sealed.${key}`,
+        refresh_owner: "dev-1",
+        where_scope: '{"mode":"only","machines":["mac-1"]}',
+        updated_at: priorStamp,
+      });
+    }
+
+    // Reading the migrated DB over the vault route must succeed with value: null on wiped rows without trying to decrypt empty ciphertext.
+    const migratedEnv = { DB: d1Over(pre0019Db).DB, VAULT_ENCRYPTION_KEY: TEST_KEY } as never;
+    const itemUrl = new URL(`https://relay.test/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent("codex/0123456789ab.base")}`);
+    const itemRes = await handleAccountVaultRoute(
+      new Request(itemUrl, { headers: { "x-ade-machine-key": "mac-1", "x-ade-vault-where": "1" } }),
+      migratedEnv,
+      itemUrl,
+      USER,
+      ["vault", "item"],
+    );
+    expect(itemRes?.status).toBe(200);
+    expect(await itemRes?.json()).toMatchObject({ ok: true, item: { key: "codex/0123456789ab.base", value: null } });
   });
 
   it("does not answer routes that are not its own", async () => {

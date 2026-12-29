@@ -108,8 +108,7 @@ type ApplyPolicy = {
 
 const CLOUD_COMPUTER_POLICY: ApplyPolicy = { down: false, takes: () => true, savedKeysAndEnv: true, ownCopy: true, renewal: true, copilot: true };
 /**
- * Never down: Claude, Antigravity and Codex (they sign in on each computer), Copilot (a GitHub credential) and the proxy's logins (each
- * computer's proxy has its own; only ADE Cloud computers get copies).
+ * Never down: Claude, Antigravity, Codex and legacy proxy logins (never carried), and Copilot (a GitHub credential).
  */
 const NEVER_DOWN: ReadonlySet<ProviderLoginProvider> = new Set(["claude", "codex", "antigravity", "copilot", "proxy"]);
 const OWN_COMPUTER_POLICY: ApplyPolicy = {
@@ -766,6 +765,7 @@ export function createApplyPass(s: SyncShared) {
     if (policy.down && captureRan) await pruneSupersededApplied(state, providers, changed);
     if (state.chosen?.codex) delete state.chosen.codex;
     if (state.chosen?.antigravity) delete state.chosen.antigravity;
+    if (state.chosen?.proxy) delete state.chosen.proxy;
     const wants = desiredPlaces(vault, setting, origin12, deviceId, state, marks);
     // ADE Cloud's pick changed for a provider (not a renewal, not the first pick here): its open chats say so (step 3d).
     const switches = new Map<string, NonNullable<ProviderLoginRestartOptions["switched"]>>();
@@ -782,7 +782,7 @@ export function createApplyPass(s: SyncShared) {
       let want = wants.get(place) ?? null;
       let have: AppliedEntry | null = state.applied[place] ?? null;
       const source = have ? rows.get(have.source) : undefined;
-      const retired = provider === "codex" || provider === "antigravity";
+      const retired = provider === "codex" || provider === "antigravity" || provider === "proxy";
       if (have && !retired && isOffHere(source)) {
         // Turned off on this computer: the copy leaves, after the account has the newest of it.
         if (have.owned && pending.has(have.source)) continue;
