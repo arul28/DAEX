@@ -1351,11 +1351,13 @@ describe("a new chat's warm start", () => {
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
     try {
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-opus-5-5", modelId: "anthropic/claude-opus-5-5" });
       // The second turn has no warm-up to wait on: the Stop ended it.
       for (const turn of [1, 2]) {
         void service.sendMessage({ sessionId: session.id, text: "hi" }).catch(() => undefined);
         await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "system_notice" && event.status === "agent_download")).toHaveLength(turn));
+        // A setting that resets the warm-up must not end the wait's Stop.
+        if (turn === 1) await service.updateSession({ sessionId: session.id, fastMode: true });
         await service.interrupt({ sessionId: session.id });
         await vi.waitFor(async () => expect((await service.getSessionSummary(session.id))?.status).toBe("idle"));
       }

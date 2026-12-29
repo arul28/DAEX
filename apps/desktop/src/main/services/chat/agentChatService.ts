@@ -47024,7 +47024,7 @@ export function createAgentChatService(args: {
       }
       // ── Stable query() session with background pre-warming ──
       // The pre-warm was kicked off in ensureClaudeSessionRuntime. Wait for it.
-      await waitForClaudeWarmup(managed, runtime, turnId);
+      await waitForClaudeWarmup(managed, runtime, turnId, () => timeoutError != null || turnStopped());
       chatSendTiming.mark(managed.session.id, "warmupWaited");
       if (timeoutError) {
         throw timeoutError;
@@ -66223,16 +66223,24 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
     turnId: string,
+    turnOver: () => boolean,
   ): Promise<void> => {
     // Claude Code itself may still be on its way to this machine. That takes
     // longer than the limit below, which is for a stuck start: wait for it
     // first, and say so in the chat. A Stop ends this wait at once, also for a
-    // turn with no warm-up (the one after a Stop).
+    // turn with no warm-up (the one after a Stop). A reset for a new setting
+    // wakes it as well; the turn then goes on waiting.
     const claudeDownload = runtime.query ? null : chatPinnedToolDownload(managed, "claude-code");
     if (claudeDownload) {
-      const cancelled = new Promise<void>((resolve) => { runtime.downloadWaitCancel = resolve; });
-      await Promise.race([claudeDownload, cancelled]);
-      runtime.downloadWaitCancel = null;
+      let downloadEnded = false;
+      const ended = claudeDownload.then(() => { downloadEnded = true; });
+      while (!downloadEnded && !turnOver() && managed.runtime === runtime) {
+        let cancel: (() => void) | null = null;
+        const cancelled = new Promise<void>((resolve) => { cancel = resolve; });
+        runtime.downloadWaitCancel = cancel;
+        await Promise.race([ended, cancelled]);
+        if (runtime.downloadWaitCancel === cancel) runtime.downloadWaitCancel = null;
+      }
     }
     if (!runtime.warmupDone) return;
 
