@@ -19,6 +19,7 @@ import {
 } from "../../../shared/types";
 import { formatCompact, formatDayShort, formatTokens } from "../../lib/format";
 import { useProjectPageShown } from "../../lib/projectPageShown";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { setBounded } from "../../../shared/boundedMap";
@@ -775,7 +776,11 @@ function RangeControl({
   onPresetChange: (preset: AdeUsageRangePreset) => void;
   variant: "compact" | "full";
 }) {
+  const pageShown = useProjectPageShown();
   if (variant === "compact") {
+    if (isWebClientMode() && !pageShown) {
+      return <span className="usage-range-select" aria-hidden="true" />;
+    }
     return (
       <label className="relative flex items-center">
         <span className="sr-only">Time range</span>

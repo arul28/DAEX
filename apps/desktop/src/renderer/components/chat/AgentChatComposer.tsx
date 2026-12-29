@@ -12600,41 +12600,69 @@ function PlainComposerTextareaField({
   onCopy: React.ClipboardEventHandler<HTMLTextAreaElement>;
   onCut: React.ClipboardEventHandler<HTMLTextAreaElement>;
 }) {
+  const pageShown = useProjectPageShown();
   const storeValue = useSyncExternalStore(
     draftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
     draftStore ? draftStore.get : () => draft,
   );
   const value = draftStore ? storeValue : draft;
+  // Once the textarea has held text, received edits, or started IME
+  // composition, keep it mounted across park/unpark cycles so selection ranges
+  // and native Undo/Redo survive warm project switches (even if cleared or
+  // undone back to empty). Only omit a never-edited empty textarea on parked
+  // web projects so Chromium Autofill does not unlock `content-visibility:
+  // hidden` DisplayLocks during cold project evictions.
+  const [keepMountedWhileParked, setKeepMountedWhileParked] = useState(() => value.length > 0);
+  const hasEdited = keepMountedWhileParked || value.length > 0;
+  useEffect(() => {
+    if (value.length > 0 && !keepMountedWhileParked) {
+      setKeepMountedWhileParked(true);
+    }
+  }, [keepMountedWhileParked, value]);
+  const omitWhileParked = isWebClientMode() && !pageShown && !hasEdited;
+  const markEdited = () => {
+    if (!keepMountedWhileParked) setKeepMountedWhileParked(true);
+  };
   // On web browsers without `field-sizing: content` (Safari, Firefox), size the
   // textarea right inside this leaf component
   // so `LiveDraftComposer` can stay bailed out on plain typing instead of
   // re-rendering the entire 205-hook `AgentChatComposerImpl` tree per keystroke.
   useLayoutEffect(() => {
-    if (TEXTAREA_FIELD_SIZING_SUPPORTED) return;
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked) return;
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "0px";
     const next = Math.min(Math.max(el.scrollHeight, 28), maxHeightPx);
     el.style.height = `${next}px`;
     syncFallbackOverflow(el);
-  }, [maxHeightPx, textareaRef, value]);
+  }, [maxHeightPx, omitWhileParked, textareaRef, value]);
   // The CSS cap also moves with the window, with no key pressed.
   useEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked || typeof ResizeObserver === "undefined") return;
     const el = textareaRef.current;
-    if (TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
     const observer = new ResizeObserver(() => syncFallbackOverflow(el));
     observer.observe(el);
     return () => observer.disconnect();
-  }, [textareaRef]);
+  }, [omitWhileParked, textareaRef]);
+  if (omitWhileParked) {
+    return <div className={className} style={style} aria-hidden="true" />;
+  }
   return (
     <textarea
       ref={textareaRef}
       dir="auto"
       value={value}
-      onChange={onChange}
+      onChange={(event) => {
+        markEdited();
+        onChange(event);
+      }}
       rows={1}
       onScroll={onScroll}
-      onCompositionStart={onCompositionStart}
+      onCompositionStart={(event) => {
+        markEdited();
+        onCompositionStart(event);
+      }}
       onCompositionEnd={onCompositionEnd}
       onSelect={onSelect}
       disabled={disabled}
@@ -12649,9 +12677,16 @@ function PlainComposerTextareaField({
       data-chat-composer-text=""
       placeholder={placeholder}
       onKeyDown={onKeyDown}
-      onPaste={onPaste}
+      onPaste={(event) => {
+        markEdited();
+        onPaste(event);
+      }}
       onCopy={onCopy}
-      onCut={onCut}
+      onCut={(event) => {
+        markEdited();
+        onCut(event);
+      }}
+      onDrop={markEdited}
     />
   );
 }
