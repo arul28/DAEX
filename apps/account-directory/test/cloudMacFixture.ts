@@ -27,6 +27,8 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
     usagePages: [] as Row[][],
     /** Runs while NoMac holds its answer to that call, once: what else happens meanwhile. A read answers with the session from before it. */
     during: {} as Partial<Record<"read" | "stop" | "start", () => Promise<unknown>>>,
+    /** A start is ready just after NoMac answered it as starting. */
+    readyAfterStart: false,
     /** NoMac's status for a stop: anything but 200 leaves the session as it is. */
     stopStatus: 200,
     /** NoMac's status for a session's read. */
@@ -90,7 +92,9 @@ export function stubCloudMac(env: CloudEnv, instanceId: string, now: () => numbe
       provider.starts.push(JSON.parse(String(init?.body)));
       await meanwhile("start");
       Object.assign(session, { state: "starting", ready_at: null, shutdown_at: null });
-      return Response.json({ session }, { status: 201 });
+      const answer = Response.json({ session }, { status: 201 });
+      if (provider.readyAfterStart) Object.assign(session, { state: "ready", ready_at: new Date(now()).toISOString() });
+      return answer;
     }
     if (call.startsWith("GET /usage/labels?")) {
       const offset = Number(new URL(url).searchParams.get("offset"));

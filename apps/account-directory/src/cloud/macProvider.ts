@@ -367,6 +367,10 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
     ? { sql: `exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ? and ${MAC_STOP_NOT_ASKED_SQL})`, binds: [row.instance_id, session!.id] }
     : undefined;
   const lands: StatusGuard = ended ? statusGuard(row) : notStopped ?? { sql: "1", binds: [] };
+  // The status and the meter follow only this session's own write: an older session's end never stops a newer start.
+  const ofSession: StatusGuard = notStopped ?? (ended
+    ? { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_session_id is null and mac_state = 'stopped')", binds: [row.instance_id] }
+    : { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ?)", binds: [row.instance_id, session!.id] });
   // A new session that waits for its drive's last save says so (`macStateForClient`); any other live one clears it.
   const saving = !ended && (state === "queued" || state === "starting") ? macDriveSavingMarkOf(session, now) : null;
   if (row.mac_state !== state || ended) {
@@ -402,15 +406,15 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
   // Ready: a Mac launch's longer join window (it covered NoMac's line) shrinks to a Linux computer's from now,
   // so a Mac that runs and never joins isn't kept awake as "joining" for the hour it no longer needs.
   if (state === "running" && row.mac_state !== "running") {
-    statements.push(env.DB.prepare("update cloud_launches set join_expires_at = min(join_expires_at, ?) where instance_id = ? and state in ('joining', 'needs_approval') and join_expires_at is not null")
-      .bind(now + CLOUD_LAUNCH_JOIN_TTL_MS, macId));
+    statements.push(env.DB.prepare(`update cloud_launches set join_expires_at = min(join_expires_at, ?) where instance_id = ? and state in ('joining', 'needs_approval') and join_expires_at is not null and ${ofSession.sql}`)
+      .bind(now + CLOUD_LAUNCH_JOIN_TTL_MS, macId, ...ofSession.binds));
   }
   // A session NoMac ended itself is billed to its own end, not to when DAEX heard of it (a late webhook or tick).
   const endedAt = ended && session ? isoMs(session.shutdown_at) : null;
   // Never before its stretch began, nor after now: in a free window (`free_wake_started_at`) the meter waits at the
   // window's end, a year ahead for a Mac that owes its delete.
   const at = endedAt != null ? Math.min(now, Math.max(endedAt, row.free_wake_started_at ?? row.awake_since ?? 0)) : now;
-  statements.push(...statusChangeStatements(env, row, macStatusOf(state), at, reason, notStopped));
+  statements.push(...statusChangeStatements(env, row, macStatusOf(state), at, reason, ofSession));
   row.mac_state = state;
   if (ended) row.mac_session_id = null;
   return statements;
@@ -585,15 +589,16 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
 /** A start DAEX holds (`mac_state = 'queued'`, status `starting`, unbilled) and the tick tries again; only while its start still holds the row. */
 async function holdStart(env: CloudEnv, row: ComputerRow, now: number, why: string, reason = "start_held"): Promise<string> {
   const saving = why === "drive_saving" || why === "label_busy" ? MAC_DRIVE_SAVING_MARK : null;
+  // One batch: a stop between the hold and its status would leave the Mac starting with nothing that starts it.
+  const starting = { ...row };
   const [held] = await env.DB.batch([
     env.DB.prepare(`update cloud_computers set mac_state = 'queued', mac_state_at = case when mac_state = 'queued' then mac_state_at else ? end,
       mac_session_id = null, mac_start_failed = ?, mac_start_token = ? where instance_id = ? and mac_start_token is ?`).bind(now, saving, MAC_START_HELD, row.instance_id, row.mac_start_token ?? null),
+    ...statusChangeStatements(env, starting, "starting", now, reason,
+      { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_start_token = ? and mac_state = 'queued')", binds: [row.instance_id, MAC_START_HELD] }),
   ]);
   if ((held?.meta?.changes ?? 0) !== 1) return "stopped";
-  row.mac_start_token = MAC_START_HELD;
-  row.mac_start_failed = saving;
-  await env.DB.batch(statusChangeStatements(env, row, "starting", now, reason));
-  row.mac_state = "queued";
+  Object.assign(row, starting, { mac_start_token: MAC_START_HELD, mac_start_failed: saving, mac_state: "queued", mac_session_id: null });
   logCloud("cloud.mac_start_held", { instanceId: row.instance_id, code: why });
   return "starting";
 }
@@ -621,8 +626,10 @@ export async function stopMac(env: CloudEnv, row: ComputerRow, now: number, reas
     if (row.mac_state === "queued") {
       await env.DB.batch([
         env.DB.prepare(`update cloud_computers set mac_state = 'stopped', mac_state_at = ?, mac_start_failed = ${MAC_START_FAILED_WITHOUT_MARK_SQL}
-          where instance_id = ? and mac_session_id is null`).bind(now, row.instance_id),
-        ...statusChangeStatements(env, row, "stopped", now, reason),
+          where instance_id = ? and mac_session_id is null and mac_state = 'queued' and mac_start_token is null`).bind(now, row.instance_id),
+        // A start asked after this stop has its token on the row by now, and is left alone.
+        ...statusChangeStatements(env, row, "stopped", now, reason,
+          { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_session_id is null and mac_state = 'stopped' and mac_start_token is null)", binds: [row.instance_id] }),
       ]);
       row.mac_state = "stopped";
     }

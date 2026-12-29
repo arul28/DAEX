@@ -138,6 +138,15 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect(computer(harness, MAC)).toMatchObject(closed);
   });
 
+  it("an older session's end, read before a newer start, never stops that start", async () => {
+    seedMac(STARTING);
+    Object.assign(session, { state: "failed", ready_at: null, shutdown_at: new Date(NOW).toISOString() });
+    provider.during.read = async () => harness.exec("update cloud_computers set mac_session_id = 'ses_newer' where instance_id = ?", MAC);
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC)).toMatchObject({ status: "starting", mac_state: "starting", mac_session_id: "ses_newer" });
+    expect(harness.rows("select action from cloud_power_log where instance_id = ?", MAC)).toEqual([]);
+  });
+
   it("a stop NoMac never answered is asked again by the tick, and the Mac never runs meanwhile", async () => {
     seedMac(STARTING);
     Object.assign(provider, { stopStatus: 503, readStatus: 503 });
@@ -270,6 +279,14 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     }
   });
 
+  it("an upkeep session ready before DAEX kept its id is stopped all the same", async () => {
+    seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY });
+    provider.readyAfterStart = true;
+    await runMacDriveUpkeep(harness.env, clock);
+    expect([session.state, upkeepRow().end_reason]).toEqual(["ended", "upkeep"]);
+    expect(computer(harness, MAC).mac_last_session_at).toBe(NOW);
+  });
+
   it.each([["mac_template_drive_beta", []], ["mac_template_drive", []], ["mac_template_drive_stable", ["nomac_mac_template_missing"]]])(
     "the template drive of %s is kept, its session under its name; a missing one is told", async (key, alerts) => {
       setting(key, "adem:template");
@@ -316,6 +333,10 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     ["its next page is the same one", (page) => { provider.usageNext = 0; return [page]; }],
   ])("the daily check is not done when %s", async (_name, pages) => {
     provider.usagePages = pages([{ label: `adem:${MAC}`, macs: { minutes: 90 } }]);
-    expect(await unexplainedMacMinutes(harness.env, null, utcDay(NOW), NOW)).toEqual({ complete: false, unexplained: [] });
+    expect(await unexplainedMacMinutes(harness.env, utcDay(NOW - DAY), utcDay(NOW), NOW)).toEqual({ complete: false, unexplained: [] });
+    // The day's other work is done, so the daily run's own day moved on: the Macs' did not.
+    Object.assign(provider, { usagePages: [[]], usageNext: undefined, calls: [] });
+    expect(await unexplainedMacMinutes(harness.env, utcDay(NOW), utcDay(NOW + DAY), NOW + DAY)).toEqual({ complete: true, unexplained: [] });
+    expect(decodeURIComponent(provider.calls[0]!)).toContain(`from=${utcDay(NOW - DAY)}T00:00:00.000Z&to=${utcDay(NOW + DAY)}`);
   });
 });

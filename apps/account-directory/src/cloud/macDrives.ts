@@ -131,15 +131,16 @@ const upkeepClaim = (env: CloudEnv, marker: string, name: string, userId: string
   env.DB.prepare(`insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, cost_micros, upkeep)
     select ?, ?, ?, ?, 0, 1 where ${where} on conflict (session_id) do nothing`).bind(marker, name, userId, now, ...binds);
 
-/** An upkeep start NoMac took: the claim gets its session. One that is ready already is stopped here, as its `mac.ready` may have come before this write. */
+/** An upkeep start NoMac took: the claim gets its session. Read once more after that, and stopped if it is ready: its `mac.ready` may have come before the write, and found no upkeep. */
 async function upkeepStarted(env: CloudEnv, marker: string, name: string, session: MacSession, now: number): Promise<void> {
   // Its two-minute ceiling stands for its cost until it ends; then NoMac's own number does (`settleUpkeepEntry`).
   // The drive's clock moves only when this session is seen ready.
   await env.DB.prepare("update cloud_mac_sessions set session_id = ?, cost_micros = ? where session_id = ?")
     .bind(session.id, 2 * MAC_COST_MICROS_PER_MINUTE, marker).run();
-  if (session.state !== "ready") return;
+  const current = session.state === "ready" ? session : await readSession(env, session.id);
+  if (current === "unreadable" || current?.state !== "ready") return;
   const entry = { session_id: session.id, instance_id: name };
-  if (await settleUpkeepEntry(env, entry, session, now) === "ready") await stopReadyUpkeep(env, entry, now);
+  if (await settleUpkeepEntry(env, entry, current, now) === "ready") await stopReadyUpkeep(env, entry, now);
 }
 
 /** Stops an upkeep session for a person's start; its row stays open, so its ready time still counts as use (`settleUpkeepEntry`). */

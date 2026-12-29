@@ -2,7 +2,7 @@ import { instanceIdOfMacLabel, readMacLabelUsage } from "./macNomac";
 import { macMode } from "./macSwitch";
 import { DISK_COST_MICROS_PER_GB_DAY, computeCostMicrosFor, hoursMilliFor, utcDay } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { UPSTREAM_INCLUDED_MILLI, freeShareSql, reportCloudFailure, type CloudEnv } from "./store";
+import { UPSTREAM_INCLUDED_MILLI, freeShareSql, readSetting, reportCloudFailure, writeSetting, type CloudEnv } from "./store";
 
 const RECONCILE_DAYS_BEHIND = 3;
 const UNEXPLAINED_MINUTES = 15;
@@ -203,9 +203,14 @@ const MAC_SETTLE_SLACK_MS = 60 * 60_000;
  * and what is left is time NoMac bills that DAEX has no record of (a session
  * that ran on unseen). No NoMac call while the Mac is off. `complete` is false
  * when nothing was checked (off, or a page NoMac didn't give): the caller then
- * keeps its Mac day (`MAC_RECONCILED_DAY`), so the next run reads those days again.
+ * keeps the Macs' own day (`MAC_RECONCILED_DAY`), so the next run reads those
+ * days again. `last` (the whole daily run's) only starts it: that one moves on
+ * after a failed Mac read too.
  */
 export async function unexplainedMacMinutes(env: CloudEnv, last: string | null, today: string, now: number): Promise<{ complete: boolean; unexplained: Array<{ instanceId: string; day: string; minutes: number }> }> {
+  const macDay = await readSetting(env, MAC_RECONCILED_DAY);
+  if (!macDay) await writeSetting(env, MAC_RECONCILED_DAY, last ?? utcDay(0), now);
+  last = macDay ?? last;
   if (await macMode(env) === "off") return { complete: false, unexplained: [] };
   const to = Date.parse(`${today}T00:00:00Z`);
   const oldest = to - RECONCILE_DAYS_BEHIND * 86_400_000;

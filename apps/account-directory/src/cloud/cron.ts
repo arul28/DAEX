@@ -873,7 +873,7 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   await writeSetting(env, "daily_claim_at", String(now), now);
 
   await settleOpenStretches(env, computers, now);
-  const macCheck = unexplainedMacMinutes(env, (await readSetting(env, MAC_RECONCILED_DAY)) ?? last, today, now).catch((error: unknown) => {
+  const macCheck = unexplainedMacMinutes(env, last, today, now).catch((error: unknown) => {
     reportCloudFailure("cloud.mac_reconcile_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
     return { complete: false, unexplained: [] };
   });
