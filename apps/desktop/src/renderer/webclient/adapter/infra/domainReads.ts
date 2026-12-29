@@ -125,6 +125,11 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
     const scope = openDomainScope(infra);
     // Saved rows that the host has not confirmed answer only a caller that takes them.
     const shown = known && (known.verified || allowSaved) ? known.rows : null;
+    // Another read can confirm newer rows while this one waits for the host.
+    const withoutHost = (): T[] | null => {
+      const newest = held.get(key);
+      return newest?.verified && !dirty.has(key) ? newest.rows : shown;
+    };
     let hostAnswered = true;
     let answer: unknown;
     try {
@@ -144,15 +149,16 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
         retainLastRead: false,
       });
     } catch (error) {
-      if (shown && !dirty.has(key) && isTransportFailure(error)) return { rows: shown, changed: false };
+      const rows = dirty.has(key) ? null : withoutHost();
+      if (rows && isTransportFailure(error)) return { rows, changed: false };
       throw error;
     }
-    if (!hostAnswered) return { rows: shown ?? (answer as T[]), changed: false };
+    if (!hostAnswered) return { rows: withoutHost() ?? (answer as T[]), changed: false };
     const bare = Array.isArray(answer);
     const signed = (bare ? {} : answer ?? {}) as Record<string, unknown>;
     const notModified = signed.notModified === true && known !== null;
     const rows = notModified ? known.rows : bare ? answer : signed[options.field];
-    if (!Array.isArray(rows)) return { rows: shown ?? unavailable(), changed: false };
+    if (!Array.isArray(rows)) return { rows: withoutHost() ?? unavailable(), changed: false };
     if (disposed || startedEpoch !== epoch) return { rows: rows as T[], changed: false, outdated: true };
     const signature = typeof signed.signature === "string" && signed.signature.trim() ? signed.signature : null;
     const next: HeldList<T> = { rows: rows as T[], signature: signature ?? (notModified ? known.signature : null), verified: true };

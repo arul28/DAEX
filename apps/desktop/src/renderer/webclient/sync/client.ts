@@ -1663,12 +1663,15 @@ export class AdeSyncClient {
       );
       if (!sameProject) this.retireActiveProjectStreams();
       if (progress) progress.stage = "persist_environment";
+      // Read now: the save can wait behind another client's save, and this
+      // client can be on another computer by then.
+      const activeProjectId = this.activeProjectId;
       await this.persistCurrentEnvironment((environment) => ({
         ...environment,
         port: result.connection?.port ?? environment.port,
         addressCandidates: result.connection?.addressCandidates ?? environment.addressCandidates,
         hostIdentity: result.connection?.hostIdentity ?? environment.hostIdentity,
-        activeProjectId: this.activeProjectId,
+        activeProjectId,
       }));
       if (envId && !this.disposed && this.selectedEnvId === envId) {
         if (progress) progress.stage = "reconnect";
@@ -1907,12 +1910,17 @@ export class AdeSyncClient {
       // Local persistence is useful bookkeeping, not a connectivity barrier.
       // IndexedDB may be slow or unavailable in private/embedded contexts, so
       // do not let it hold an otherwise healthy live connection in restoring.
+      // Read the values now: the save can wait behind another client's save,
+      // and this client can be on another computer by then.
+      const { envId: restoredEnvId, endpoint: lastGoodEndpoint } = this.connection.getStatus();
+      const activeProjectId = this.activeProjectId;
+      const lastConnectedAt = nowIso();
       void this.persistCurrentEnvironment((environment) => ({
         ...environment,
-        activeProjectId: this.activeProjectId,
-        lastConnectedAt: nowIso(),
-        lastGoodEndpoint: this.connection.getStatus().endpoint,
-      }), this.connection.getStatus().envId).catch(() => undefined);
+        activeProjectId,
+        lastConnectedAt,
+        lastGoodEndpoint,
+      }), restoredEnvId).catch(() => undefined);
 
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
         throw connectionLost("Connection changed while restoring.", "disconnected");

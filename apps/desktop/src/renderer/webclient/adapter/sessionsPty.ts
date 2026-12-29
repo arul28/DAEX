@@ -259,7 +259,9 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         terminalRegistry.registerSummaries(rows);
         rememberSessionRows(key, rows);
         currentMirrors.add(key);
-        if (rosterLists.has(key)) scope?.put("sessions", stableCacheKey(args), rows);
+        // A copy from an earlier visit is a roster's too: keep it current.
+        const savedKey = stableCacheKey(args);
+        if (rosterLists.has(key) || scope?.peek("sessions", savedKey)) scope?.put("sessions", savedKey, rows);
       }
       return { rows, answered };
     })();
