@@ -356,6 +356,14 @@ import { countCommentsForNextSend } from "./threadCommentsSend";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import {
+  accountReadStamp,
+  isAccountReadCurrent,
+  useAccountScope,
+  type AccountReadStamp,
+} from "../../state/accountScopedStorage";
 import { VoiceDictationButton } from "./VoiceDictationButton";
 import { DictationDune } from "../ui/dictation-dune";
 import { openChatInWork } from "../../lib/workSessionRequests";
@@ -391,6 +399,7 @@ import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
+  isDraftOperationSupersededError,
   type ComposerDraftsHandle,
 } from "./ComposerDrafts";
 import {
@@ -398,7 +407,12 @@ import {
   type DraftScheduleConfig,
   type DraftScheduleTargets,
 } from "./DraftSchedulePopover";
-import { draftVersionGuard } from "./draftUpdateGuard";
+import {
+  draftVersionGuard,
+  formatDraftActionError,
+  rescheduleDraftWithGuards,
+  type DraftVersionGuard,
+} from "./draftUpdateGuard";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
@@ -1414,9 +1428,10 @@ function ComposerIdleSendButton({
   launchBlockedReason?: string | null;
 }) {
   const { caretRef, menuOpen, setMenuOpen } = useComposerSplitMenu("[data-idle-send-menu]");
+  const idleSendMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!menuOpen) return;
-    const first = document.querySelector<HTMLElement>("[data-idle-send-menu]")
+    const first = idleSendMenuRef.current
       ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
       ?? null;
     (first ?? caretRef.current)?.focus();
@@ -1508,6 +1523,7 @@ function ComposerIdleSendButton({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={idleSendMenuRef}
               data-idle-send-menu
               role="menu"
               aria-label="Send options"
@@ -1611,9 +1627,10 @@ function ComposerOverflowMenu({
   // at the prompt box edge and simply cannot be read. Every other composer
   // popover portals to the body for this reason; this one now does too.
   const { caretRef, menuOpen: open, setMenuOpen: setOpen } = useComposerSplitMenu("[data-composer-overflow-menu]");
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    const menu = document.querySelector<HTMLElement>("[data-composer-overflow-menu]");
+    const menu = overflowMenuRef.current;
     const preferred = menu?.querySelector<HTMLButtonElement>(
       '[role="menuitemcheckbox"][aria-checked="true"]:not(:disabled)',
     );
@@ -1708,6 +1725,7 @@ function ComposerOverflowMenu({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={overflowMenuRef}
               data-composer-overflow-menu
               role="menu"
               aria-label="More composer controls"
@@ -2078,10 +2096,15 @@ function ActiveTurnSendIcon({ mode, size = 14 }: { mode: ActiveTurnSendMode; siz
 }
 
 function useComposerSplitMenu(menuSelector: string) {
+  const pageShown = useProjectPageShown();
   const [menuOpen, setMenuOpen] = useState(false);
   const caretRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!pageShown) setMenuOpen(false);
+  }, [pageShown]);
+  const visibleMenuOpen = pageShown && menuOpen;
+  useEffect(() => {
+    if (!visibleMenuOpen) return;
     const handleDown = (event: MouseEvent) => {
       const target = event.target as Element | null;
       if (caretRef.current?.contains(target as Node)) return;
@@ -2097,8 +2120,8 @@ function useComposerSplitMenu(menuSelector: string) {
       window.removeEventListener("mousedown", handleDown);
       window.removeEventListener("keydown", handleKey);
     };
-  }, [menuOpen, menuSelector]);
-  return { caretRef, menuOpen, setMenuOpen };
+  }, [menuSelector, visibleMenuOpen]);
+  return { caretRef, menuOpen: visibleMenuOpen, setMenuOpen };
 }
 
 /** A composer menu whose top edge would land closer than this to the window's top opens below its anchor instead. */
@@ -2116,8 +2139,21 @@ const COMPOSER_MENU_GAP = 8;
  * `PermissionModePicker` and `AnchoredMenu` do, so a box low in a DAEX window
  * keeps its menus above and a menu flipped below goes back once there is room.
  */
-function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttributes<HTMLDivElement> & { anchor: HTMLElement }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
+function ComposerFixedMenu({
+  anchor,
+  menuRef: externalMenuRef,
+  style,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLDivElement> & {
+  anchor: HTMLElement;
+  menuRef?: React.MutableRefObject<HTMLDivElement | null>;
+}) {
+  const internalMenuRef = useRef<HTMLDivElement | null>(null);
+  const setMenuNode = useCallback((node: HTMLDivElement | null) => {
+    internalMenuRef.current = node;
+    if (externalMenuRef) externalMenuRef.current = node;
+  }, [externalMenuRef]);
   const [below, setBelow] = useState(false);
   const [placement, setPlacement] = useState(0);
   useEffect(() => {
@@ -2128,7 +2164,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   // At each placement (its content drawn again, a resize) the anchor and the
   // menu's height are read where they are now.
   useLayoutEffect(() => {
-    const menu = menuRef.current;
+    const menu = internalMenuRef.current;
     if (!menu) return;
     const rect = anchor.getBoundingClientRect();
     const topIfAbove = rect.top - COMPOSER_MENU_GAP - menu.getBoundingClientRect().height;
@@ -2136,7 +2172,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   }, [anchor, children, placement]);
   return (
     <div
-      ref={menuRef}
+      ref={setMenuNode}
       {...rest}
       style={{
         ...fixedMenuAboveAnchorStyle(anchor.getBoundingClientRect(), { width: COMPOSER_COMPACT_MENU_WIDTH, align: "end", gap: COMPOSER_MENU_GAP, below }),
@@ -2620,6 +2656,7 @@ function AgentChatComposerImpl({
   layoutVariant = "standard",
   composerMaxHeightPx = null,
   isActive = false,
+  isVisible = true,
   shouldAutofocus = isActive,
   caretToEndRequest = 0,
   focusRequest = 0,
@@ -2866,6 +2903,8 @@ function AgentChatComposerImpl({
   layoutVariant?: "standard" | "grid-tile";
   composerMaxHeightPx?: number | null;
   isActive?: boolean;
+  /** False while this composer is parked behind another project or open chat. */
+  isVisible?: boolean;
   shouldAutofocus?: boolean;
   /**
    * Bumped when something outside the composer adds to the draft for the user
@@ -3412,11 +3451,31 @@ function AgentChatComposerImpl({
   const cursorCloudSessionActive = (cloudModeActive || cursorRuntime === "cloud") && cloudLaunch?.provider !== "devin";
   const draftsRef = useRef<ComposerDraftsHandle>(null);
   const draftsButtonEnabled = useRootAppStore((state) => state.draftsButtonEnabled);
-  const [scheduleRequest, setScheduleRequest] = useState<
-    { mode: "composer" } | { mode: "draft"; entry: DraftEntry } | null
-  >(null);
+  type ScheduleOwner = {
+    sessionId: string | null;
+    draftScopeKey: string | null;
+    laneId: string | null;
+    bindingKey: string | null;
+    accountStamp: AccountReadStamp;
+  };
+  type PendingScheduleRequest = (
+    | { mode: "composer" }
+    | { mode: "draft"; entry: DraftEntry; expectedVersion: DraftVersionGuard }
+  ) & {
+    owner: ScheduleOwner;
+    targets: DraftScheduleTargets;
+    config: DraftScheduleConfig;
+    binding: OpenProjectBinding | null;
+  };
+  const [scheduleRequest, setScheduleRequest] = useState<PendingScheduleRequest | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  // Bounded per-owner map so a late schedule failure on Owner A is preserved
+  // even if Owner B later fails, and never leaks across owners or accounts.
+  const [deferredScheduleFailures, setDeferredScheduleFailures] = useState<
+    Record<string, { owner: ScheduleOwner; message: string }>
+  >({});
+  const scheduleRequestIdRef = useRef(0);
   const [attachmentPickerOpen, setAttachmentPickerOpen] = useState(false);
   const [attachmentQuery, setAttachmentQuery] = useState("");
   const [attachmentBusy, setAttachmentBusy] = useState(false);
@@ -3771,7 +3830,65 @@ function AgentChatComposerImpl({
 
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const composerPageShown = useProjectPageShown();
+  const composerVisible = composerPageShown && isVisible;
+  const composerVisibleRef = useRef(composerVisible);
+  composerVisibleRef.current = composerVisible;
+  const currentAccountScope = useAccountScope();
+  // Global account-drop counter (same for local & remote bindings, so
+  // switching local <-> remote on the same account never drops pending state).
+  const globalAccountDropEpoch = useAccountOwnedDropEpoch(true);
+  const currentScheduleOwner = useMemo((): ScheduleOwner => ({
+    sessionId: sessionId ?? null,
+    draftScopeKey: dictationDraftKey ?? null,
+    laneId: scheduledSendContext?.laneId ?? null,
+    bindingKey: composerMachineBinding?.key ?? null,
+    accountStamp: accountReadStamp(),
+    // Re-snapshot `accountReadStamp()` whenever account scope moves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [composerMachineBinding?.key, currentAccountScope, dictationDraftKey, globalAccountDropEpoch, scheduledSendContext?.laneId, sessionId]);
+  const latestScheduleOwnerRef = useRef<ScheduleOwner>(currentScheduleOwner);
+  latestScheduleOwnerRef.current = currentScheduleOwner;
+  const scheduleOwnerKey = (owner: Pick<ScheduleOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">): string => (
+    `${owner.bindingKey ?? ""}\0${owner.sessionId ?? ""}\0${owner.draftScopeKey ?? ""}\0${owner.laneId ?? ""}`
+  );
+  const sameScheduleOwner = (a: ScheduleOwner, b: ScheduleOwner): boolean => (
+    a.sessionId === b.sessionId
+    && a.draftScopeKey === b.draftScopeKey
+    && a.laneId === b.laneId
+    && a.bindingKey === b.bindingKey
+    && isAccountReadCurrent(a.accountStamp)
+    && isAccountReadCurrent(b.accountStamp)
+  );
+  const currentOwnerScheduleKey = scheduleOwnerKey(currentScheduleOwner);
+  const currentDeferredScheduleFailure = (() => {
+    const candidate = deferredScheduleFailures[currentOwnerScheduleKey];
+    if (!candidate) return null;
+    if (!sameScheduleOwner(candidate.owner, currentScheduleOwner)) return null;
+    return candidate;
+  })();
+  const setDeferredScheduleFailureForOwner = useCallback((owner: ScheduleOwner, message: string | null) => {
+    const key = scheduleOwnerKey(owner);
+    setDeferredScheduleFailures((prev) => {
+      if (message === null) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      const next = { ...prev };
+      delete next[key];
+      next[key] = { owner, message };
+      const keys = Object.keys(next);
+      while (keys.length > 16) {
+        const oldest = keys.shift();
+        if (oldest !== undefined) delete next[oldest];
+      }
+      return next;
+    });
+  }, []);
   const attachmentTrayRef = useRef<HTMLDivElement | null>(null);
+  const composerFooterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const richEditorRef = useRef<HTMLDivElement | null>(null);
   // Closes on every draft change; a plain `useState` rendered the composer a
@@ -3780,6 +3897,41 @@ function AgentChatComposerImpl({
   useEffect(() => {
     setMachineChipPopover(null);
   }, [draft, setMachineChipPopover]);
+  // Dismiss body-portaled transient popovers when parked OR when composer
+  // ownership changes (e.g. A -> B in the reused single-session composer, lane,
+  // draft scope, machine binding, or account), preserving the composer draft.
+  useEffect(() => {
+    if (!composerVisible) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+      setAttachmentPickerOpen(false);
+      setMachineChipPopover(null);
+      return;
+    }
+    if (scheduleRequest && !sameScheduleOwner(scheduleRequest.owner, currentScheduleOwner)) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+    }
+  }, [composerVisible, currentScheduleOwner, scheduleRequest, setMachineChipPopover]);
+  // Drop any retained deferred schedule failures whose account ownership ended.
+  useEffect(() => {
+    setDeferredScheduleFailures((prev) => {
+      let changed = false;
+      const next: Record<string, { owner: ScheduleOwner; message: string }> = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isAccountReadCurrent(entry.owner.accountStamp)) {
+          next[key] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentAccountScope, globalAccountDropEpoch]);
   const richSelectionRef = useRef<Range | null>(null);
   const richInitializedRef = useRef(false);
   // Which DOM node the editor was last seeded into. The editor has two homes —
@@ -8552,9 +8704,11 @@ function AgentChatComposerImpl({
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
+    // A held send key repeats: only a fresh press sends. A repeat must not send
+    // what the first press just put here (a draft it opened from the list).
+    if (event.repeat) return;
     // Still transcribing: the send waits for the transcript to land.
     if (dictationPhase === "transcribing") {
-      if (event.repeat) return;
       sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
       return;
     }
@@ -8608,9 +8762,51 @@ function AgentChatComposerImpl({
     draftStore ? draftStore.get() : latestDraftRef.current
   ), [draftStore]);
   const hasDraftText = draft.trim().length > 0;
-  const stableHandleRemoveAttachment = useLatestCallback(handleRemoveAttachment);
-  const stableOnDraftChange = useLatestCallback(onDraftChange);
-  const stableOnAddAttachment = useLatestCallback(onAddAttachment);
+  // Monotonic content edit revision: advances on every draft text edit (even
+  // delete + retype of identical text) and every attachment add/remove/replace.
+  // When `draftStore` is present, text edits are counted ONLY via
+  // `draftStore.subscribe` so a delayed render catching up to `draftStore.get()`
+  // never double-counts the same edit.
+  const composerContentEditRevRef = useRef(0);
+  const prevComposerDraftPropRef = useRef(draftProp);
+  const prevComposerAttachmentsPropRef = useRef(attachments);
+  if (!draftStore) {
+    if (prevComposerDraftPropRef.current !== draftProp) {
+      prevComposerDraftPropRef.current = draftProp;
+      composerContentEditRevRef.current += 1;
+    }
+  } else {
+    prevComposerDraftPropRef.current = draftProp;
+  }
+  const attachmentsChanged = prevComposerAttachmentsPropRef.current !== attachments && (
+    prevComposerAttachmentsPropRef.current.length !== attachments.length
+    || prevComposerAttachmentsPropRef.current.some((item, index) => item !== attachments[index])
+  );
+  if (attachmentsChanged) {
+    prevComposerAttachmentsPropRef.current = attachments;
+    composerContentEditRevRef.current += 1;
+  } else {
+    prevComposerAttachmentsPropRef.current = attachments;
+  }
+  useEffect(() => {
+    if (!draftStore) return undefined;
+    return draftStore.subscribe(() => {
+      composerContentEditRevRef.current += 1;
+    });
+  }, [draftStore]);
+  const getComposerContentEditRev = useCallback(() => composerContentEditRevRef.current, []);
+  const stableHandleRemoveAttachment = useLatestCallback((path: string) => {
+    composerContentEditRevRef.current += 1;
+    return handleRemoveAttachment(path);
+  });
+  const stableOnDraftChange = useLatestCallback((value: string) => {
+    composerContentEditRevRef.current += 1;
+    return onDraftChange(value);
+  });
+  const stableOnAddAttachment = useLatestCallback((attachment: AgentChatFileRef) => {
+    composerContentEditRevRef.current += 1;
+    return onAddAttachment(attachment);
+  });
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
   const questionSeenOpenRef = useRef(false);
@@ -9388,47 +9584,176 @@ function AgentChatComposerImpl({
     permissionMode: schedulePermissionMode,
     thinking: reasoningEffort ?? null,
   }), [modelId, reasoningEffort, schedulePermissionMode, sessionProvider, slot?.sessionProvider]);
+  const latestScheduleConfigRef = useRef(scheduleConfig);
+  latestScheduleConfigRef.current = scheduleConfig;
+  const latestScheduledSendContextRef = useRef(scheduledSendContext);
+  latestScheduledSendContextRef.current = scheduledSendContext;
 
   const openComposerSchedule = useCallback(() => {
+    const owner: ScheduleOwner = { ...latestScheduleOwnerRef.current, accountStamp: accountReadStamp() };
+    scheduleRequestIdRef.current += 1;
     setScheduleError(null);
-    setScheduleRequest({ mode: "composer" });
-  }, []);
+    setScheduleBusy(false);
+    setDeferredScheduleFailureForOwner(owner, null);
+    setScheduleRequest({
+      mode: "composer",
+      owner,
+      targets: scheduleTargets,
+      config: scheduleConfig,
+      binding: composerMachineBinding ?? null,
+    });
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const openDraftSchedule = useCallback((entry: DraftEntry) => {
+    const owner: ScheduleOwner = { ...latestScheduleOwnerRef.current, accountStamp: accountReadStamp() };
+    scheduleRequestIdRef.current += 1;
     setScheduleError(null);
-    setScheduleRequest({ mode: "draft", entry });
-  }, []);
+    setScheduleBusy(false);
+    setDeferredScheduleFailureForOwner(owner, null);
+    setScheduleRequest({
+      mode: "draft",
+      entry,
+      expectedVersion: draftVersionGuard(entry),
+      owner,
+      targets: scheduleTargets,
+      config: scheduleConfig,
+      binding: composerMachineBinding ?? null,
+    });
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const submitSchedule = useCallback(async (input: DraftScheduleInput) => {
     const request = scheduleRequest;
     if (!request) return;
+    const liveOwner = latestScheduleOwnerRef.current;
+    const liveConfig = latestScheduleConfigRef.current;
+    const liveContext = latestScheduledSendContextRef.current;
+    // Hard ownership gate: never submit a stale schedule across chat A -> B,
+    // draft scope, lane, binding, or real account changes (local or remote).
+    if (
+      !sameScheduleOwner(request.owner, liveOwner)
+      || !isAccountReadCurrent(request.owner.accountStamp)
+      || (input.targetKind === "existing" && input.targetSessionId !== request.owner.sessionId)
+    ) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+      return;
+    }
+    // Revalidate selected lane for new-chat schedules against the live lanes list.
+    if (input.targetKind === "new") {
+      const laneValid = Boolean(
+        liveContext
+        && input.targetLaneId
+        && (liveContext.lanes.length === 0 || liveContext.lanes.some((lane) => lane.id === input.targetLaneId)),
+      );
+      if (!laneValid) {
+        setScheduleError("That lane is no longer available.");
+        return;
+      }
+    }
+    // Revalidate effort/model/permission against the live composer config so
+    // an elevated permission change or model/effort switch never submits stale settings.
+    if (
+      (input.provider ?? null) !== (liveConfig.provider ?? null)
+      || (input.modelId ?? null) !== (liveConfig.modelId ?? null)
+      || (input.permissionMode ?? null) !== (liveConfig.permissionMode ?? null)
+      || (input.thinking ?? null) !== (liveConfig.thinking ?? null)
+    ) {
+      setScheduleRequest((prev) => (prev ? { ...prev, config: liveConfig } : prev));
+      setScheduleError("Composer settings changed. Review and schedule again.");
+      return;
+    }
+    const submitSeq = scheduleRequestIdRef.current;
+    const submitOwner = request.owner;
+    const editRevAtSubmit = composerContentEditRevRef.current;
     setScheduleBusy(true);
     setScheduleError(null);
     try {
       if (request.mode === "draft") {
+        const isRescheduleAuthorized = () => (
+          scheduleRequestIdRef.current === submitSeq
+          && isAccountReadCurrent(submitOwner.accountStamp)
+          && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+        );
+        if (!isRescheduleAuthorized()) {
+          return;
+        }
         const draftsApi = agentChatApiRef.current?.drafts;
-        const update = { id: request.entry.id, schedule: input, ...draftVersionGuard(request.entry) };
-        const updated = draftsApi && typeof draftsApi.update === "function"
-          ? await withChatPin(composerMachineBinding, (chatPin) => draftsApi.update(update, chatPin))
-          : await withChatPin(composerMachineBinding, (chatPin) => window.ade.agentChat.drafts.update(
-            update,
-            chatPin,
-          ));
-        if (!updated) throw new Error("That draft was taken on another machine.");
+        const listDraftsForCheck = draftsApi && typeof draftsApi.list === "function"
+          ? () => withChatPin(request.binding, (chatPin) => draftsApi.list(chatPin))
+          : typeof window.ade?.agentChat?.drafts?.list === "function"
+            ? () => withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.list(chatPin))
+            : null;
+        const updateDraftGuarded = (payload: Parameters<typeof window.ade.agentChat.drafts.update>[0]) => (
+          draftsApi && typeof draftsApi.update === "function"
+            ? withChatPin(request.binding, (chatPin) => draftsApi.update(payload, chatPin))
+            : withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.update(payload, chatPin))
+        );
+        const rescheduleResult = await rescheduleDraftWithGuards({
+          entryId: request.entry.id,
+          expected: request.expectedVersion,
+          schedule: input,
+          listDrafts: listDraftsForCheck,
+          updateDraft: updateDraftGuarded,
+          isStillAuthorized: isRescheduleAuthorized,
+        });
+        if (rescheduleResult.status === "superseded") {
+          return;
+        }
       } else {
-        const created = await draftsRef.current?.activateScheduled(input);
+        const created = await draftsRef.current?.activateScheduled(input, {
+          sessionId: submitOwner.sessionId,
+          draftScopeKey: submitOwner.draftScopeKey,
+          laneId: submitOwner.laneId,
+          bindingKey: submitOwner.bindingKey,
+          accountStamp: submitOwner.accountStamp,
+          contentEditRev: editRevAtSubmit,
+        });
         if (!created) throw new Error("There was nothing to schedule.");
       }
-      draftsRef.current?.reload();
-      setScheduleRequest(null);
+      if (
+        isAccountReadCurrent(submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
+      if (scheduleRequestIdRef.current === submitSeq) {
+        setScheduleRequest(null);
+      }
     } catch (scheduleFailure) {
-      setScheduleError(scheduleFailure instanceof Error
-        ? scheduleFailure.message
-        : "Could not schedule this send.");
+      if (isDraftOperationSupersededError(scheduleFailure)) {
+        return;
+      }
+      if (!isAccountReadCurrent(submitOwner.accountStamp)) {
+        return;
+      }
+      const message = formatDraftActionError(scheduleFailure, "Could not schedule this send.");
+      if (
+        request.mode === "draft"
+        && isAccountReadCurrent(submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
+      if (
+        scheduleRequestIdRef.current === submitSeq
+        && composerVisibleRef.current
+        && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+      ) {
+        setScheduleError(message);
+      } else {
+        // The popover was dismissed while the save was in flight (parked or
+        // switched chats): retain a per-owner inline error so the right owner
+        // sees it on return without reopening any portal over another tab.
+        setDeferredScheduleFailureForOwner(submitOwner, message);
+      }
     } finally {
-      setScheduleBusy(false);
+      if (scheduleRequestIdRef.current === submitSeq) {
+        setScheduleBusy(false);
+      }
     }
-  }, [composerMachineBinding, scheduleRequest]);
+  }, [scheduleRequest, setDeferredScheduleFailureForOwner]);
 
   // A model with a context window choice (Copilot's long tier): the hint may
   // suggest the window too. Read from the model, so any provider that lists
@@ -10870,7 +11195,7 @@ function AgentChatComposerImpl({
         </>
       ) : undefined}
       trays={
-        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
+        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || (composerVisible && currentDeferredScheduleFailure) || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
               <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
@@ -11107,6 +11432,21 @@ function AgentChatComposerImpl({
                 />
               );
             })() : null}
+            {composerVisible && currentDeferredScheduleFailure ? (
+              <Banner
+                layout="inline"
+                style={{ margin: "0 12px" }}
+                model={{
+                  id: "chat-composer-schedule-error",
+                  tone: "error",
+                  title: currentDeferredScheduleFailure.message,
+                  dismiss: {
+                    label: "Dismiss error",
+                    onDismiss: () => setDeferredScheduleFailureForOwner(currentDeferredScheduleFailure.owner, null),
+                  },
+                }}
+              />
+            ) : null}
             {attachError ? (
               <Banner
                 layout="inline"
@@ -11301,7 +11641,7 @@ function AgentChatComposerImpl({
           <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">{cardStopButton}</div>
         ) : undefined
       ) : (
-        <div className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
+        <div ref={composerFooterRef} className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
           {parallelLaunchPanel}
           <div className="flex min-w-0 items-center gap-1">
           {/* Left: permission + model controls */}
@@ -11318,38 +11658,58 @@ function AgentChatComposerImpl({
             provider={sessionProvider}
             modelId={modelId}
             active={isActive}
+            isVisible={composerVisible}
+            sessionId={sessionId ?? null}
+            draftScopeKey={dictationDraftKey ?? null}
+            laneId={scheduledSendContext?.laneId ?? null}
+            getContentEditRev={getComposerContentEditRev}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
             disabled={hasPendingAttachments || draftImageSaveBlocked}
+            canAcceptAttachments={canAttach && !draftImageSaveBlocked}
+            attachBlockedReason={attachBlockedReason}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}
             onRequestSchedule={scheduledSendContext ? openDraftSchedule : undefined}
           /> : null}
 
-          {scheduleRequest && scheduledSendContext ? (() => {
-            // Anchored to the send caret, so scheduling reads as a send mode
-            // rather than a separate panel appearing from nowhere.
-            const anchor = document.querySelector<HTMLButtonElement>(
-              '[data-testid="composer-send-mode-button"]',
-            )
-              // The idle send caret does not exist during a running turn, and
-              // the wrapper only exists in the empty-state hero. The dock is
-              // present in the active-chat surface the drafts list is used from.
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-dock]')
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-wrapper]');
+          {composerVisible && scheduleRequest && scheduledSendContext && sameScheduleOwner(scheduleRequest.owner, currentScheduleOwner) ? (() => {
+            // Anchored to this composer's own send caret (never a global query
+            // that could hit an earlier parked project surface).
+            const footer = composerFooterRef.current;
+            const editor = richEditorRef.current;
+            const textarea = textareaRef.current;
+            const composerContainer = footer?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? footer?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? footer;
+            const anchor = footer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer
+              ?? null;
             if (!anchor) return null;
+            const schedulePopoverKey = `${scheduleRequest.owner.bindingKey ?? ""}:${scheduleRequest.owner.sessionId ?? ""}:${scheduleRequest.owner.draftScopeKey ?? ""}:${scheduleRequest.mode}:${scheduleRequest.mode === "draft" ? scheduleRequest.entry.id : ""}`;
             return (
               <ViewportOverlayPortal layer="popover">
                 <ComposerFixedMenu className="pointer-events-auto absolute" anchor={anchor}>
                   <DraftSchedulePopover
-                    targets={scheduleTargets}
+                    key={schedulePopoverKey}
+                    targets={scheduleRequest.targets}
                     config={scheduleConfig}
                     lanes={scheduledSendContext.lanes}
                     busy={scheduleBusy}
                     error={scheduleError}
                     onSubmit={(input) => { void submitSchedule(input); }}
-                    onClose={() => setScheduleRequest(null)}
+                    onClose={() => {
+                      scheduleRequestIdRef.current += 1;
+                      setScheduleRequest(null);
+                      setScheduleBusy(false);
+                      setScheduleError(null);
+                    }}
                   />
                 </ComposerFixedMenu>
               </ViewportOverlayPortal>
@@ -12325,41 +12685,69 @@ function PlainComposerTextareaField({
   onCopy: React.ClipboardEventHandler<HTMLTextAreaElement>;
   onCut: React.ClipboardEventHandler<HTMLTextAreaElement>;
 }) {
+  const pageShown = useProjectPageShown();
   const storeValue = useSyncExternalStore(
     draftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
     draftStore ? draftStore.get : () => draft,
   );
   const value = draftStore ? storeValue : draft;
+  // Once the textarea has held text, received edits, or started IME
+  // composition, keep it mounted across park/unpark cycles so selection ranges
+  // and native Undo/Redo survive warm project switches (even if cleared or
+  // undone back to empty). Only omit a never-edited empty textarea on parked
+  // web projects so Chromium Autofill does not unlock `content-visibility:
+  // hidden` DisplayLocks during cold project evictions.
+  const [keepMountedWhileParked, setKeepMountedWhileParked] = useState(() => value.length > 0);
+  const hasEdited = keepMountedWhileParked || value.length > 0;
+  useEffect(() => {
+    if (value.length > 0 && !keepMountedWhileParked) {
+      setKeepMountedWhileParked(true);
+    }
+  }, [keepMountedWhileParked, value]);
+  const omitWhileParked = isWebClientMode() && !pageShown && !hasEdited;
+  const markEdited = () => {
+    if (!keepMountedWhileParked) setKeepMountedWhileParked(true);
+  };
   // On web browsers without `field-sizing: content` (Safari, Firefox), size the
   // textarea right inside this leaf component
   // so `LiveDraftComposer` can stay bailed out on plain typing instead of
   // re-rendering the entire 205-hook `AgentChatComposerImpl` tree per keystroke.
   useLayoutEffect(() => {
-    if (TEXTAREA_FIELD_SIZING_SUPPORTED) return;
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked) return;
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "0px";
     const next = Math.min(Math.max(el.scrollHeight, 28), maxHeightPx);
     el.style.height = `${next}px`;
     syncFallbackOverflow(el);
-  }, [maxHeightPx, textareaRef, value]);
+  }, [maxHeightPx, omitWhileParked, textareaRef, value]);
   // The CSS cap also moves with the window, with no key pressed.
   useEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked || typeof ResizeObserver === "undefined") return;
     const el = textareaRef.current;
-    if (TEXTAREA_FIELD_SIZING_SUPPORTED || !el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
     const observer = new ResizeObserver(() => syncFallbackOverflow(el));
     observer.observe(el);
     return () => observer.disconnect();
-  }, [textareaRef]);
+  }, [omitWhileParked, textareaRef]);
+  if (omitWhileParked) {
+    return <div className={className} style={style} aria-hidden="true" />;
+  }
   return (
     <textarea
       ref={textareaRef}
       dir="auto"
       value={value}
-      onChange={onChange}
+      onChange={(event) => {
+        markEdited();
+        onChange(event);
+      }}
       rows={1}
       onScroll={onScroll}
-      onCompositionStart={onCompositionStart}
+      onCompositionStart={(event) => {
+        markEdited();
+        onCompositionStart(event);
+      }}
       onCompositionEnd={onCompositionEnd}
       onSelect={onSelect}
       disabled={disabled}
@@ -12374,9 +12762,16 @@ function PlainComposerTextareaField({
       data-chat-composer-text=""
       placeholder={placeholder}
       onKeyDown={onKeyDown}
-      onPaste={onPaste}
+      onPaste={(event) => {
+        markEdited();
+        onPaste(event);
+      }}
       onCopy={onCopy}
-      onCut={onCut}
+      onCut={(event) => {
+        markEdited();
+        onCut(event);
+      }}
+      onDrop={markEdited}
     />
   );
 }

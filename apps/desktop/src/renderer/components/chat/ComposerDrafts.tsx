@@ -1,12 +1,9 @@
 import {
   BookmarkSimple,
-  CalendarBlank,
   Check,
-  File,
-  Image,
+  MagnifyingGlass,
   SpinnerGap,
-  Trash,
-  WarningCircle,
+  X,
 } from "@phosphor-icons/react";
 import React, {
   forwardRef,
@@ -28,45 +25,241 @@ import {
   type OpenProjectBinding,
 } from "../../../shared/types";
 import { cn } from "../ui/cn";
-import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
-import { useStateSkippingSameValue } from "../../lib/stableIdentity";
-import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
-import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
+import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
-import { DraftDetailPanel } from "./DraftDetailPanel";
-import { draftVersionGuard } from "./draftUpdateGuard";
+import { draftVersionGuard, isDraftCreateRefused, sendDraftNowWithGuards } from "./draftUpdateGuard";
+import { DraftDetailPanel, type DraftBusyAction, type DraftLiveState } from "./DraftDetailPanel";
+import { DetachedEditRow, DraftListRow } from "./DraftListRow";
 import {
-  attachmentName,
-  base64FromDataUrl,
-  draftAttachmentCount,
   draftAttachments,
   draftAttachmentsUnavailable,
-  draftEntryLabel,
-  draftMetaLine,
+  draftEntrySignature,
+  draftMatchesQuery,
+  groupDraftEntries,
+  isAttachableEntry,
   isDraftableAttachment,
   isPendingSchedule,
   isScheduledEntry,
   needsAttention,
-  providerLabel,
   sameAttachment,
 } from "./draftsFormat";
-import { withChatPin } from "./chatMachinePin";
+import {
+  NO_CHAT_MACHINE_MESSAGE,
+  noChatMachineError,
+  withChatPin,
+} from "./chatMachinePin";
+import {
+  confirmOrRollbackCreatedDraftAttachments,
+  DraftImageSaveError,
+  prepareSavedDraftAttachmentsForDuplicate,
+  preflightClaimedDraftAttachments,
+  prepareDraftAttachmentsForSave,
+  resolveClaimedDraftAttachmentsForComposer,
+  rememberClaimedDraftAttachmentMachine,
+} from "./draftImageStaging";
 import { BRAND } from "../../../shared/brand";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import {
+  isAccountOwnedCopyKey,
+  isReadStillOwned,
+  useAccountOwnedDropEpoch,
+  useAccountOwnedReadEpoch,
+} from "../../state/accountOwnedCaches";
+import {
+  accountReadStamp,
+  isAccountReadCurrent,
+  type AccountReadStamp,
+} from "../../state/accountScopedStorage";
 
 const DRAFTS_MENU_MAX_WIDTH = 380;
 const DRAFTS_MENU_VIEWPORT_MARGIN = 16;
 const DRAFTS_MENU_GAP = 10;
+const MAX_SCOPED_ERRORS = 16;
+/** Above this many rows the list offers a search field. */
+const DRAFTS_SEARCH_MIN_ENTRIES = 7;
+
+/** Held edits kept in memory at most; the oldest goes first. */
+const MAX_HELD_EDITS = 32;
+
+/** An unsaved detail edit of a row that is not open now. */
+type HeldDraftEdit = {
+  /** The row as it was when the edit started; a conflict compares to it. */
+  base: DraftEntry;
+  text: string;
+  /** The full composer owner (machine, chat, scope, lane) the edit belongs to. */
+  ownerKey: string;
+  ownerBindingKey: string | null;
+  accountStamp: AccountReadStamp;
+};
+
+/**
+ * Held edits are kept by composer owner AND draft id: two chats can each hold
+ * their own edit of the same draft, and neither replaces the other.
+ */
+function heldEditKey(ownerKey: string, draftId: string): string {
+  return `${ownerKey}\u0001${draftId}`;
+}
+
+function withoutHeldEdit(held: Record<string, HeldDraftEdit>, key: string): Record<string, HeldDraftEdit> {
+  if (!(key in held)) return held;
+  const { [key]: _removed, ...rest } = held;
+  return rest;
+}
+
+function withHeldEdit(held: Record<string, HeldDraftEdit>, key: string, value: HeldDraftEdit): Record<string, HeldDraftEdit> {
+  const next = { ...withoutHeldEdit(held, key), [key]: value };
+  const ids = Object.keys(next);
+  while (ids.length > MAX_HELD_EDITS) {
+    const oldest = ids.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  return next;
+}
+/** The same saved version of a row: same text, same last write. */
+function sameDraftVersion(a: DraftEntry, b: DraftEntry): boolean {
+  return a.text === b.text && (a.updatedAt ?? a.createdAt) === (b.updatedAt ?? b.createdAt);
+}
+
+const COMPOSER_NOT_EMPTY_MESSAGE =
+  "Your composer already has text or images. Send, save or clear them first, so nothing is replaced.";
+const SAVE_EDIT_FIRST_MESSAGE = "Save your changes to this draft first. That action uses the saved text.";
+const ARMED_SEND_MESSAGE = "A scheduled send stays armed until it goes out. Use Duplicate for an editable copy.";
+const EDITED_BEFORE_SEND_MESSAGE = "Send now stopped because you edited the draft. Save your changes before sending.";
+const IMAGES_ELSEWHERE_MESSAGE =
+  "These images live on the machine where this draft was made. Connect to that machine to use it.";
+const CHANGED_ELSEWHERE_MESSAGE =
+  "This draft changed while you were editing it. Your text is still here. Review the saved version before saving again.";
 const LOCAL_RUNTIME_PROJECT_UNAVAILABLE_MESSAGE =
   "Local runtime project is not available for this window.";
+
+export class DraftOperationSupersededError extends Error {
+  readonly code = "draft_operation_superseded";
+  constructor() {
+    super("Draft operation was superseded by a newer owner or edit.");
+    this.name = "DraftOperationSupersededError";
+  }
+}
+
+export function isDraftOperationSupersededError(error: unknown): boolean {
+  return error instanceof DraftOperationSupersededError
+    || (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft_operation_superseded");
+}
+
+export type ComposerDraftsExpectedOwner = {
+  sessionId?: string | null;
+  draftScopeKey: string | null;
+  laneId?: string | null;
+  bindingKey: string | null;
+  accountStamp: AccountReadStamp;
+  contentEditRev?: number;
+};
+
+type DraftsFullOwner = {
+  sessionId: string | null;
+  draftScopeKey: string | null;
+  laneId: string | null;
+  bindingKey: string | null;
+  accountStamp: AccountReadStamp;
+};
+
+/**
+ * Whether local display/storage state bound to `bindingKey` under `stamp` is
+ * still owned. Remote and unpinned (`null`) keys require the account stamp to
+ * remain current (`isAccountReadCurrent`); this computer's own (`local:`)
+ * copies stay visible across sign-out and across `local <-> remote` switches.
+ */
+function isDraftBindingStillOwned(bindingKey: string | null, stamp: AccountReadStamp): boolean {
+  if (!bindingKey) return isAccountReadCurrent(stamp);
+  return isReadStillOwned(bindingKey, stamp);
+}
+
+/**
+ * Whether initiating or continuing a NEW draft mutation (staging, create,
+ * claim, delete, update, sendNow) or acknowledging user input (clearing the
+ * composer, showing a save receipt, surfacing a mutation error) is still valid
+ * under the real account stamp — including for `local:` projects.
+ *
+ * Stays true across same-account chat/computer switches (including
+ * `local <-> remote`) and initial account resolution (`undefined -> userId`),
+ * and turns false after any sign-out or account change (including A -> B -> A).
+ */
+function isDraftMutationAccountCurrent(stamp: AccountReadStamp): boolean {
+  return isAccountReadCurrent(stamp);
+}
+
+/**
+ * Whether a narrowly scoped COMPENSATING write on an already-mutated row may
+ * run on `bindingKey`:
+ * - Restoring a draft that `drafts.claim` already destructively deleted from
+ *   this computer's exact original local project (preventing lost claimed drafts).
+ * - Deleting a newly-created local row whose attached images were not preserved
+ *   by the runtime (preventing broken text-only drafts or scheduled sends).
+ *
+ * Remote and unpinned bindings still require `isAccountReadCurrent(stamp)` so
+ * no cross-account remote write can ever occur.
+ */
+function canRunCompensatingDraftWrite(bindingKey: string | null, stamp: AccountReadStamp): boolean {
+  if (!bindingKey || isAccountOwnedCopyKey(bindingKey)) {
+    return isAccountReadCurrent(stamp);
+  }
+  return true;
+}
+
+function sameAttachmentRefs(a: readonly AgentChatFileRef[], b: readonly AgentChatFileRef[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
+function draftsOwnerStorageKey(owner: Pick<DraftsFullOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">): string {
+  return `${owner.bindingKey ?? ""}\0${owner.sessionId ?? ""}\0${owner.draftScopeKey ?? ""}\0${owner.laneId ?? ""}`;
+}
+
+function sameDraftsFullOwner(a: DraftsFullOwner, b: DraftsFullOwner): boolean {
+  return a.sessionId === b.sessionId
+    && a.draftScopeKey === b.draftScopeKey
+    && a.laneId === b.laneId
+    && a.bindingKey === b.bindingKey
+    && isDraftMutationAccountCurrent(a.accountStamp)
+    && isDraftMutationAccountCurrent(b.accountStamp);
+}
+
+function withBoundedErrorEntry<T>(
+  current: Record<string, T>,
+  key: string,
+  value: T | null,
+): Record<string, T> {
+  if (value === null) {
+    if (!(key in current)) return current;
+    const next = { ...current };
+    delete next[key];
+    return next;
+  }
+  const next = { ...current };
+  delete next[key];
+  next[key] = value;
+  const keys = Object.keys(next);
+  while (keys.length > MAX_SCOPED_ERRORS) {
+    const oldest = keys.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  return next;
+}
 
 export type ComposerDraftsHandle = {
   activate: () => void;
   /** Save without clearing the active draft; used by keyboard history recall. */
   activatePreservingDraft: () => Promise<DraftEntry | null>;
   /** Save the composer as a scheduled draft, with its attachments staged. */
-  activateScheduled: (input: DraftScheduleInput) => Promise<DraftEntry | null>;
+  activateScheduled: (
+    input: DraftScheduleInput,
+    expectedOwner?: ComposerDraftsExpectedOwner,
+  ) => Promise<DraftEntry | null>;
   /** Consume the auto-saved entry when keyboard history restores its draft. */
   consume: (entry: DraftEntry) => Promise<boolean>;
   /** Re-read the list from the runtime (after an edit made elsewhere). */
@@ -78,16 +271,7 @@ export type ComposerDraftsHandle = {
   }) => boolean;
 };
 
-export type DraftFilter = "all" | "scheduled" | "needs-you";
-
-type DraftEdit = { base: DraftEntry; text: string; needsRefresh?: boolean };
-
-function sameDraftVersion(a: DraftEntry, b: DraftEntry): boolean {
-  const left = draftVersionGuard(a);
-  const right = draftVersionGuard(b);
-  return left.expectedUpdatedAt === right.expectedUpdatedAt && left.expectedStatus === right.expectedStatus
-    && a.text === b.text;
-}
+export type DraftFilter = "all" | "drafts" | "scheduled" | "needs-you";
 
 function normalizedProjectRoot(rootPath: string): string {
   return rootPath.trim().replace(/[\\/]+$/, "");
@@ -140,50 +324,6 @@ function draftErrorMessage(error: unknown, fallback: string): string {
     .trim() || fallback;
 }
 
-function DraftImageThumbnail({
-  attachment,
-  composerMachineBinding,
-}: {
-  attachment: AgentChatFileRef;
-  composerMachineBinding: OpenProjectBinding | null;
-}) {
-  const directUrl = attachment.type === "image-url" ? attachment.url : null;
-  const [src, setSrc] = useState<string | null>(directUrl);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    const capturedBinding = composerMachineBinding;
-    let cancelled = false;
-    setSrc(directUrl);
-    setFailed(false);
-    if (directUrl || attachment.type !== "image") return () => { cancelled = true; };
-    void readAttachmentImageDataUrl(attachment.path, capturedBinding)
-      .then(({ dataUrl }) => {
-        if (!cancelled) setSrc(dataUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
-    return () => { cancelled = true; };
-  }, [attachment, composerMachineBinding, directUrl]);
-
-  return (
-    <span className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-fg/[0.08] bg-black/25 text-muted-fg/35">
-      {src && !failed ? (
-        <img
-          src={src}
-          alt=""
-          className="h-full w-full object-cover"
-          draggable={false}
-          onError={() => setFailed(true)}
-        />
-      ) : (
-        <Image size={15} aria-hidden />
-      )}
-    </span>
-  );
-}
-
 export type ComposerDraftsProps = {
   /** Raw draft text (used by direct callers/tests when `hasDraftText`/`getDraft` are omitted). */
   draft?: string;
@@ -198,11 +338,25 @@ export type ComposerDraftsProps = {
   provider?: string | null;
   modelId?: string | null;
   active: boolean;
+  /** False while the owning composer is parked behind another project or chat. */
+  isVisible?: boolean;
+  /** Active chat session id (or null for a new-thread draft) for full composer ownership. */
+  sessionId?: string | null;
+  /** Draft scope key for the active composer; guards late save completion from clearing another chat's draft. */
+  draftScopeKey?: string | null;
+  /** Active lane id for full composer ownership. */
+  laneId?: string | null;
+  /** Monotonic content edit revision reader (detects same-text retypes and replaced files). */
+  getContentEditRev?: () => number;
   buttonVisible: boolean;
   shortcutLabel: string;
   disabled?: boolean;
+  /** False while the composer cannot accept new attachments (e.g. machine transfer in flight). */
+  canAcceptAttachments?: boolean;
+  /** Human-readable reason shown when attachments cannot be accepted right now. */
+  attachBlockedReason?: string | null;
   onDraftChange: (value: string) => void;
-  onAddAttachment: (attachment: AgentChatFileRef) => void;
+  onAddAttachment: (attachment: AgentChatFileRef) => boolean | void;
   onRemoveAttachment: (path: string) => void;
   /** Opens the schedule form for a draft the user picked out of the list. */
   onRequestSchedule?: ((entry: DraftEntry) => void) | undefined;
@@ -218,9 +372,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   provider,
   modelId,
   active,
+  isVisible = true,
+  sessionId = null,
+  draftScopeKey = null,
+  laneId = null,
+  getContentEditRev,
   buttonVisible,
   shortcutLabel,
   disabled = false,
+  canAcceptAttachments = true,
+  attachBlockedReason = null,
   onDraftChange,
   onAddAttachment,
   onRemoveAttachment,
@@ -228,7 +389,20 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
 }, ref) {
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  /** Keyboard focus is in the menu, or was lost to the page when a part of it went away. */
+  const focusIsInMenu = useCallback((): boolean => {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    return !active || active === document.body || (menuRef.current?.contains(active) ?? false);
+  }, []);
+  /** The row whose detail just closed, to take focus back once the list shows. */
+  const focusRowAfterDetailRef = useRef<string | null>(null);
+  /** The detail that just opened takes focus (it was in the menu before). */
+  const focusDetailOnOpenRef = useRef(false);
+  /** Where focus was when the menu opened; it goes back there on close. */
+  const focusReturnRef = useRef<HTMLElement | null>(null);
   const operationInFlightRef = useRef(false);
+  const operationSeqRef = useRef(0);
   const refreshSequenceRef = useRef(0);
   const latestDraftRef = useRef(draft ?? "");
   if (draft !== undefined) latestDraftRef.current = draft;
@@ -237,6 +411,43 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const readCurrentDraft = () => (latestGetDraftRef.current ? latestGetDraftRef.current() : latestDraftRef.current);
   const latestAttachmentsRef = useRef(attachments);
   latestAttachmentsRef.current = attachments;
+  const latestGetContentEditRevRef = useRef(getContentEditRev);
+  latestGetContentEditRevRef.current = getContentEditRev;
+  // Local fallback edit counter for callers that don't supply `getContentEditRev`:
+  // bumps on every draft prop change (only when not driven by `subscribeDraftChange`),
+  // attachment entry change, or `subscribeDraftChange` notification.
+  const localContentEditRevRef = useRef(0);
+  const prevLocalDraftRef = useRef(draft);
+  const prevLocalAttachmentsRef = useRef(attachments);
+  if (!subscribeDraftChange) {
+    if (prevLocalDraftRef.current !== draft) {
+      prevLocalDraftRef.current = draft;
+      localContentEditRevRef.current += 1;
+    }
+  } else {
+    prevLocalDraftRef.current = draft;
+  }
+  if (!sameAttachmentRefs(prevLocalAttachmentsRef.current, attachments)) {
+    prevLocalAttachmentsRef.current = attachments;
+    localContentEditRevRef.current += 1;
+  }
+  const readContentEditRev = () => (
+    latestGetContentEditRevRef.current ? latestGetContentEditRevRef.current() : localContentEditRevRef.current
+  );
+  const pageShown = useProjectPageShown();
+  const draftsVisible = pageShown && isVisible;
+  const draftsVisibleRef = useRef(draftsVisible);
+  draftsVisibleRef.current = draftsVisible;
+  const latestSessionIdRef = useRef(sessionId);
+  latestSessionIdRef.current = sessionId;
+  const latestDraftScopeKeyRef = useRef(draftScopeKey);
+  latestDraftScopeKeyRef.current = draftScopeKey;
+  const latestLaneIdRef = useRef(laneId);
+  latestLaneIdRef.current = laneId;
+  const latestCanAcceptAttachmentsRef = useRef(canAcceptAttachments);
+  latestCanAcceptAttachmentsRef.current = canAcceptAttachments;
+  const latestAttachBlockedReasonRef = useRef(attachBlockedReason);
+  latestAttachBlockedReasonRef.current = attachBlockedReason;
   const latestComposerMachineBindingRef = useRef(composerMachineBinding);
   latestComposerMachineBindingRef.current = composerMachineBinding;
   /** The machine each draft saved here went to, for `consume`. */
@@ -244,79 +455,386 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const [draftSnapshot, setDraftSnapshot] = useState<{
     entries: DraftEntry[];
     ownerBinding: OpenProjectBinding | null;
-  }>({
+    accountStamp: AccountReadStamp;
+  }>(() => ({
     entries: [],
     ownerBinding: null,
-  });
+    accountStamp: accountReadStamp(),
+  }));
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuOpenRef = useRef(menuOpen);
+  menuOpenRef.current = menuOpen;
+  const updateMenuOpen = useCallback((next: boolean) => {
+    menuOpenRef.current = next;
+    setMenuOpen(next);
+  }, []);
   const [filter, setFilter] = useState<DraftFilter>("all");
-  // A list refresh can replace a row, but never the base of an unsaved edit.
-  const [edits, setEdits] = useState(() => new Map<string, DraftEdit>());
-  const [selectedEntry, setOpenEntry] = useState<DraftEntry | null>(null);
-  const edit = selectedEntry && edits.get(selectedEntry.id);
-  const savedEntry = selectedEntry && draftSnapshot.entries.find((row) => row.id === selectedEntry.id);
-  const openEntry = edit?.base ?? savedEntry ?? null;
-  useEffect(() => {
-    if (selectedEntry && !openEntry) setOpenEntry(null);
-  }, [openEntry, selectedEntry]);
-  const editText = edit?.text ?? openEntry?.text ?? "";
-  const latestEditTextRef = useRef(editText);
-  latestEditTextRef.current = editText;
-  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [openEntryState, setOpenEntryState] = useState<{
+    entry: DraftEntry;
+    /** The full composer owner that opened the row. */
+    ownerKey: string;
+    ownerBindingKey: string | null;
+    accountStamp: AccountReadStamp;
+  } | null>(null);
+  /**
+   * Unsaved detail edits of rows that are not open now, by composer owner and
+   * draft id (`heldEditKey`), with the row each edit started from. Opening the row again brings its edit back.
+   * They live only in memory, in this pane, and each shows only for the
+   * composer owner that made it (back in the same chat, it is there again).
+   * An account change clears them all.
+   */
+  const [heldEdits, setHeldEdits] = useState<Record<string, HeldDraftEdit>>({});
+  const [editTextState, setEditTextState] = useState<{
+    entryId: string;
+    ownerBindingKey: string | null;
+    accountStamp: AccountReadStamp;
+    text: string;
+  } | null>(null);
+  const [highlightedState, setHighlightedState] = useState<{
+    id: string | null;
+    ownerBindingKey: string | null;
+    accountStamp: AccountReadStamp;
+  }>(() => ({ id: null, ownerBindingKey: null, accountStamp: accountReadStamp() }));
   const [busy, setBusy] = useState(false);
-  // Cleared on every draft change: a plain `useState` rendered this again per
-  // keystroke for the same-value write.
-  const [error, setError] = useStateSkippingSameValue<string | null>(null);
-  const [saveReceiptKey, setSaveReceiptKey] = useState(0);
-  const [saveReceiptVisible, setSaveReceiptVisible] = useState(false);
-  const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 });
+  const [busyAction, setBusyAction] = useState<DraftBusyAction | null>(null);
+  const [query, setQuery] = useState("");
+  /** A row the runtime said is gone while it was open (an update found nothing). */
+  const [missingEntryId, setMissingEntryId] = useState<string | null>(null);
+  const latestEditTextStateRef = useRef(editTextState);
+  latestEditTextStateRef.current = editTextState;
+  const currentBindingKey = composerMachineBinding?.key ?? null;
+  // Global account-drop counter (identical for local & remote bindings, so
+  // switching local <-> remote on the same account never looks like a drop).
+  const globalAccountDropEpoch = useAccountOwnedDropEpoch(true);
+  // Per-copy read epoch used ONLY to trigger re-fetches for remote bindings
+  // after an account drop (stays 0 for local copies).
+  const remoteAccountReadEpoch = useAccountOwnedReadEpoch(currentBindingKey);
+  const readCurrentOwner = useCallback((): DraftsFullOwner => ({
+    sessionId: latestSessionIdRef.current ?? null,
+    draftScopeKey: latestDraftScopeKeyRef.current ?? null,
+    laneId: latestLaneIdRef.current ?? null,
+    bindingKey: latestComposerMachineBindingRef.current?.key ?? null,
+    accountStamp: accountReadStamp(),
+  }), []);
+  const currentOwnerKey = draftsOwnerStorageKey({
+    bindingKey: currentBindingKey,
+    sessionId,
+    draftScopeKey,
+    laneId,
+  });
+  const isBindingOwnerCurrent = useCallback((
+    bindingKey: string | null,
+    stamp: AccountReadStamp,
+  ): boolean => (
+    isDraftBindingStillOwned(bindingKey, stamp)
+    && (latestComposerMachineBindingRef.current?.key ?? null) === bindingKey
+  ), []);
+  // Separate list-load errors (per binding) from mutation errors (per full
+  // composer owner) so a list refresh never wipes a mutation error and errors
+  // on one chat/project never overwrite or leak into another.
+  const [listErrorsByBinding, setListErrorsByBinding] = useState<
+    Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string }>
+  >({});
+  const [mutationErrorsByOwner, setMutationErrorsByOwner] = useState<
+    Record<string, { bindingKey: string | null; accountStamp: AccountReadStamp; message: string; guidance?: boolean; editId?: string; hintRowId?: string }>
+  >({});
+  const setListError = useCallback((
+    bindingKey: string | null,
+    message: string | null,
+    stamp: AccountReadStamp = accountReadStamp(),
+  ) => {
+    const key = bindingKey ?? "";
+    setListErrorsByBinding((prev) => withBoundedErrorEntry(
+      prev,
+      key,
+      message == null ? null : { bindingKey, accountStamp: stamp, message },
+    ));
+  }, []);
+  const setMutationError = useCallback((
+    owner: Pick<DraftsFullOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">,
+    message: string | null,
+    stamp: AccountReadStamp = accountReadStamp(),
+    /** A step the person takes (not a failure): shown as a hint, never reported. */
+    guidance = false,
+    draftId?: string,
+  ) => {
+    const key = draftsOwnerStorageKey(owner);
+    const editId = message === SAVE_EDIT_FIRST_MESSAGE || message === CHANGED_ELSEWHERE_MESSAGE ? draftId : undefined;
+    const hintRowId = message === ARMED_SEND_MESSAGE || message === EDITED_BEFORE_SEND_MESSAGE ? draftId : undefined;
+    setMutationErrorsByOwner((prev) => withBoundedErrorEntry(
+      prev,
+      key,
+      message == null ? null : { bindingKey: owner.bindingKey, accountStamp: stamp, message, guidance, editId, hintRowId },
+    ));
+  }, []);
+  const listErrorEntry = listErrorsByBinding[currentBindingKey ?? ""];
+  const currentListError = listErrorEntry && isDraftBindingStillOwned(listErrorEntry.bindingKey, listErrorEntry.accountStamp)
+    ? listErrorEntry.message
+    : null;
+  const mutationErrorEntry = mutationErrorsByOwner[currentOwnerKey];
+  const currentMutationError = mutationErrorEntry && isDraftMutationAccountCurrent(mutationErrorEntry.accountStamp)
+    ? mutationErrorEntry.message
+    : null;
+  const currentMutationIsGuidance = currentMutationError !== null && mutationErrorEntry?.guidance === true;
+  const error = currentMutationError ?? currentListError;
+  const openEntry = openEntryState
+    && openEntryState.ownerKey === currentOwnerKey
+    && openEntryState.ownerBindingKey === currentBindingKey
+    && isDraftBindingStillOwned(openEntryState.ownerBindingKey, openEntryState.accountStamp)
+    ? openEntryState.entry
+    : null;
+  const editText = openEntry
+    && editTextState
+    && editTextState.entryId === openEntry.id
+    && editTextState.ownerBindingKey === currentBindingKey
+    && isDraftBindingStillOwned(editTextState.ownerBindingKey, editTextState.accountStamp)
+    ? editTextState.text
+    : openEntry?.text ?? "";
+  const setEditText = useCallback((nextText: string) => {
+    if (!openEntry) return;
+    setEditTextState({
+      entryId: openEntry.id,
+      ownerBindingKey: currentBindingKey,
+      accountStamp: accountReadStamp(),
+      text: nextText,
+    });
+  }, [currentBindingKey, openEntry]);
+  const highlightedId = highlightedState.ownerBindingKey === currentBindingKey
+    && isDraftBindingStillOwned(highlightedState.ownerBindingKey, highlightedState.accountStamp)
+    ? highlightedState.id
+    : null;
+  const setHighlightedIdForBinding = useCallback((
+    bindingKey: string | null,
+    stamp: AccountReadStamp,
+    updater: string | null | ((current: string | null) => string | null),
+  ) => {
+    setHighlightedState((prev) => {
+      const current = prev.ownerBindingKey === bindingKey && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
+        ? prev.id
+        : null;
+      const nextId = typeof updater === "function" ? updater(current) : updater;
+      if (
+        prev.ownerBindingKey === bindingKey
+        && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
+        && prev.id === nextId
+      ) {
+        return prev;
+      }
+      return { id: nextId, ownerBindingKey: bindingKey, accountStamp: stamp };
+    });
+  }, []);
+  const effectiveMenuOpen = draftsVisible && menuOpen;
+  const [saveReceiptState, setSaveReceiptState] = useState<{
+    ownerKey: string;
+    ownerBindingKey: string | null;
+    accountStamp: AccountReadStamp;
+    seq: number;
+  } | null>(null);
+  const saveReceiptVisible = saveReceiptState != null
+    && saveReceiptState.ownerKey === currentOwnerKey
+    && isDraftMutationAccountCurrent(saveReceiptState.accountStamp);
+  const saveReceiptKey = saveReceiptState?.seq ?? 0;
+  const [menuPosition, setMenuPosition] = useState<React.CSSProperties>({ left: 0, top: 0 });
   const draftableComposerAttachments = useMemo(
     () => attachments.filter(isDraftableAttachment),
     [attachments],
   );
-  const currentBindingKey = composerMachineBinding?.key ?? null;
-  const accountEpoch = useAccountOwnedReadEpoch(currentBindingKey);
-  const ownerRef = useRef({ accountEpoch, currentBindingKey });
-  const entriesOwnerBinding = draftSnapshot.ownerBinding;
+  const entriesOwnerBinding = draftSnapshot.ownerBinding
+    && isDraftBindingStillOwned(draftSnapshot.ownerBinding.key, draftSnapshot.accountStamp)
+    ? draftSnapshot.ownerBinding
+    : null;
   const entriesOwnerBindingKey = entriesOwnerBinding?.key ?? null;
-  const savedEntries = useMemo(() => entriesOwnerBindingKey === currentBindingKey
-    ? draftSnapshot.entries : [], [currentBindingKey, draftSnapshot.entries, entriesOwnerBindingKey]);
-  const conflict = Boolean(edit && (!savedEntry || !sameDraftVersion(edit.base, savedEntry)));
-  const entries = useMemo(() => {
-    const missing = [...edits.values()].filter(({ base }) => !savedEntries.some((row) => row.id === base.id));
-    return missing.length ? [...missing.map(({ base }) => base), ...savedEntries] : savedEntries;
-  }, [edits, savedEntries]);
-
-  const changeEdit = useCallback((base: DraftEntry, text: string | null) => {
-    setEdits((current) => {
-      const next = new Map(current);
-      if (text === null || (!busy && !next.get(base.id)?.needsRefresh && text === savedEntry?.text)) next.delete(base.id);
-      else next.set(base.id, { ...next.get(base.id), base, text });
-      return next;
-    });
-  }, [busy, savedEntry]);
+  const entries = entriesOwnerBindingKey === currentBindingKey && entriesOwnerBinding != null
+    ? draftSnapshot.entries
+    : [];
   const hasDraft = hasDraftText !== undefined ? hasDraftText : (draft ?? "").trim().length > 0;
   const hasComposerContent = hasDraft || draftableComposerAttachments.length > 0;
   // The slot is always held, so the icons beside it never jump while typing;
   // with nothing to save and nothing saved, the button sits there inactive.
   const renderButton = buttonVisible;
-  const nothingToShow = !hasComposerContent && entries.length === 0;
   const attachmentSignature = attachments.map((attachment) => (
     `${attachment.type}:${attachment.path}`
   )).join("\n");
 
-  const scheduledCount = entries.filter((entry) => isScheduledEntry(entry) && isPendingSchedule(entry)).length;
+  const scheduledCount = entries.filter((entry) => isScheduledEntry(entry) && isPendingSchedule(entry) && !needsAttention(entry)).length;
   const needsYouCount = entries.filter(needsAttention).length;
-  const visibleEntries = useMemo(() => {
-    if (filter === "scheduled") return entries.filter(isScheduledEntry);
-    if (filter === "needs-you") return entries.filter(needsAttention);
-    return entries;
-  }, [entries, filter]);
-
-  const highlightedEntry = useMemo(
-    () => visibleEntries.find((entry) => entry.id === highlightedId) ?? visibleEntries[0] ?? null,
-    [visibleEntries, highlightedId],
+  const plainDraftCount = entries.filter((entry) => !isScheduledEntry(entry)).length;
+  const searchAvailable = entries.length >= DRAFTS_SEARCH_MIN_ENTRIES;
+  const activeQuery = searchAvailable ? query.trim() : "";
+  const visibleSections = useMemo(() => {
+    const byFilter = filter === "drafts"
+      ? entries.filter((entry) => !isScheduledEntry(entry))
+      : filter === "scheduled"
+        ? entries.filter((entry) => isScheduledEntry(entry) && !needsAttention(entry))
+        : filter === "needs-you"
+          ? entries.filter(needsAttention)
+          : entries;
+    return groupDraftEntries(activeQuery ? byFilter.filter((entry) => draftMatchesQuery(entry, activeQuery)) : byFilter);
+  }, [activeQuery, entries, filter]);
+  // Keyboard order follows the order on screen.
+  const visibleEntries = useMemo(
+    () => visibleSections.flatMap((section) => section.entries),
+    [visibleSections],
   );
+  const composerOccupied = hasDraft || attachments.length > 0;
+  // Held edits whose row is not in a list that loaded for this owner: another
+  // device (or a delete here) took the row, and the typed text is still here.
+  const listLoadedForOwner = entriesOwnerBinding != null
+    && entriesOwnerBindingKey === currentBindingKey
+    && currentListError === null;
+  const detachedEdits = useMemo(() => {
+    if (!listLoadedForOwner) return [];
+    const liveIds = new Set(entries.map((entry) => entry.id));
+    return Object.values(heldEdits).filter((held) => (
+      held.ownerKey === currentOwnerKey
+      && held.ownerBindingKey === currentBindingKey
+      && isDraftBindingStillOwned(held.ownerBindingKey, held.accountStamp)
+      && held.text !== held.base.text
+      && !liveIds.has(held.base.id)
+    ));
+  }, [currentBindingKey, currentOwnerKey, entries, heldEdits, listLoadedForOwner]);
+  // Unsaved text without its row still needs the list, so it counts as content.
+  const nothingToShow = !hasComposerContent && entries.length === 0 && detachedEdits.length === 0;
+  // A failed list read with no rows says nothing about what is saved, so the
+  // panel must not claim "No drafts yet".
+  const listUnavailable = entries.length === 0 && currentListError !== null;
+
+  const detachedEditCount = detachedEdits.length;
+
+  // The opened row against the list the runtime last sent: another device may
+  // have edited, sent or taken it while it was open here.
+  const liveOpenEntry = openEntry ? entries.find((entry) => entry.id === openEntry.id) ?? null : null;
+  const openEditDirty = openEntry != null && editText !== openEntry.text;
+  const editMatchesSavedText = liveOpenEntry?.text === editText;
+  const openLiveState: DraftLiveState = !openEntry
+    ? "current"
+    : missingEntryId === openEntry.id || (!liveOpenEntry && !busy)
+      ? "gone"
+      : liveOpenEntry && liveOpenEntry.text !== openEntry.text && !editMatchesSavedText
+        ? "changed"
+        : "current";
+  // Only diverging edits conflict. The saved version can already contain
+  // this edit, for example if a save succeeded but its reply was lost.
+  const liveOpenSignature = liveOpenEntry ? draftEntrySignature(liveOpenEntry) : null;
+  const openEntrySignature = openEntry ? draftEntrySignature(openEntry) : null;
+  useEffect(() => {
+    if (!openEntry || !liveOpenEntry || liveOpenSignature === openEntrySignature) return;
+    if (openEditDirty && liveOpenEntry.text !== openEntry.text && !editMatchesSavedText) return;
+    setOpenEntryState((current) => (
+      current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry } : current
+    ));
+    if (!openEditDirty) {
+      setEditTextState((current) => (
+        current && current.entryId === liveOpenEntry.id ? { ...current, text: liveOpenEntry.text } : current
+      ));
+    }
+    // Signatures stand for the two rows; their objects change on every refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveOpenSignature, openEntry?.id, openEntrySignature, openEditDirty, editMatchesSavedText]);
+
+  const heldEditsRef = useRef(heldEdits);
+  heldEditsRef.current = heldEdits;
+  const latestOpenEntryStateRef = useRef(openEntryState);
+  latestOpenEntryStateRef.current = openEntryState;
+  const latestOwnerKeyRef = useRef(currentOwnerKey);
+  latestOwnerKeyRef.current = currentOwnerKey;
+  /** The held edit of a row, when it belongs to the owner shown now. */
+  const readHeldEdit = useCallback((entryId: string): HeldDraftEdit | null => {
+    const held = heldEditsRef.current[heldEditKey(latestOwnerKeyRef.current, entryId)];
+    return held
+      && held.ownerKey === latestOwnerKeyRef.current
+      && held.ownerBindingKey === (latestComposerMachineBindingRef.current?.key ?? null)
+      && isDraftBindingStillOwned(held.ownerBindingKey, held.accountStamp)
+      ? held
+      : null;
+  }, []);
+  /** Whether the person has typed into this row's copy without saving. */
+  const hasUnsavedEdit = useCallback((entryId: string): boolean => {
+    const current = latestEditTextStateRef.current;
+    const open = latestOpenEntryStateRef.current;
+    if (current && open && current.entryId === entryId && open.entry.id === entryId && open.ownerKey === latestOwnerKeyRef.current) {
+      return current.text !== open.entry.text;
+    }
+    const held = readHeldEdit(entryId);
+    return held != null && held.text !== held.base.text;
+  }, [readHeldEdit]);
+  /** Keep the open row's unsaved edit in memory before the detail closes. */
+  const holdOpenEdit = useCallback(() => {
+    const open = latestOpenEntryStateRef.current;
+    const edit = latestEditTextStateRef.current;
+    if (!open || !edit || edit.entryId !== open.entry.id || edit.text === open.entry.text) return;
+    if (edit.ownerBindingKey !== open.ownerBindingKey) return;
+    if (!isDraftBindingStillOwned(open.ownerBindingKey, open.accountStamp)) return;
+    const held: HeldDraftEdit = {
+      base: open.entry,
+      text: edit.text,
+      ownerKey: open.ownerKey,
+      ownerBindingKey: open.ownerBindingKey,
+      accountStamp: open.accountStamp,
+    };
+    setHeldEdits((current) => withHeldEdit(current, heldEditKey(open.ownerKey, open.entry.id), held));
+  }, []);
+
+  const latestEntriesRef = useRef(entries);
+  latestEntriesRef.current = entries;
+  // A refresh can confirm an edit while its detail is closed. Retire only
+  // matching text in the current chat. Missing rows still need Save as new.
+  useEffect(() => {
+    if (busy || !listLoadedForOwner || !entries.length || !Object.keys(heldEdits).length) return;
+    const matches = Object.entries(heldEdits).filter(([, held]) => (
+      held.ownerKey === currentOwnerKey
+      && entries.some((entry) => entry.id === held.base.id && entry.text === held.text)
+    ));
+    if (!matches.length) return;
+    setHeldEdits((current) => {
+      let next = current;
+      for (const [key, held] of matches) {
+        if (current[key] === held) next = withoutHeldEdit(next, key);
+      }
+      return next;
+    });
+  }, [busy, currentOwnerKey, entries, heldEdits, listLoadedForOwner]);
+
+  useEffect(() => {
+    const editId = mutationErrorEntry?.editId;
+    if (!editId) return;
+    // A missing draft has its own Save as new guidance. A failed list read
+    // cannot tell us that a draft is gone.
+    const gone = !busy && listLoadedForOwner && !entries.some((entry) => entry.id === editId);
+    if (gone || !hasUnsavedEdit(editId)) {
+      setMutationErrorsByOwner((current) => current[currentOwnerKey] === mutationErrorEntry
+        ? withBoundedErrorEntry(current, currentOwnerKey, null)
+        : current);
+    }
+  }, [busy, currentOwnerKey, entries, listLoadedForOwner, mutationErrorEntry, hasUnsavedEdit, heldEdits, openEditDirty, openEntry?.id]);
+  // Keep focus on the same draft when a refresh moves it to Unsaved edits.
+  // The old preview button is removed and a new one mounts in that section.
+  const [focusedPreviewId, setFocusedPreviewId] = useState<string | null>(null);
+  const focusedEdit = focusedPreviewId && detachedEdits.some((held) => held.base.id === focusedPreviewId)
+    ? focusedPreviewId
+    : null;
+  const highlightedEntry = useMemo(() => {
+    if (focusedEdit) return null;
+    return visibleEntries.find((entry) => entry.id === focusedPreviewId)
+      ?? visibleEntries.find((entry) => entry.id === highlightedId)
+      ?? visibleEntries[0] ?? null;
+  }, [focusedEdit, focusedPreviewId, visibleEntries, highlightedId]);
+  const latestVisibleEntriesRef = useRef(visibleEntries);
+  latestVisibleEntriesRef.current = visibleEntries;
+
+  // Keep an action hint with its row. A delivery error belongs to the chat
+  // and must still be there when the person returns.
+  useLayoutEffect(() => {
+    const id = mutationErrorEntry?.hintRowId;
+    if (!id) return;
+    const row = openEntry ?? highlightedEntry;
+    if (effectiveMenuOpen && row?.id === id && (mutationErrorEntry.message === ARMED_SEND_MESSAGE
+      ? !isAttachableEntry(row)
+      : hasUnsavedEdit(id))) return;
+    setMutationErrorsByOwner((current) => current[currentOwnerKey] === mutationErrorEntry
+      ? withBoundedErrorEntry(current, currentOwnerKey, null)
+      : current);
+  }, [currentOwnerKey, effectiveMenuOpen, hasUnsavedEdit, highlightedEntry, mutationErrorEntry, openEntry, openEditDirty, heldEdits]);
 
   const refresh = useCallback(async (
     bindingOverride?: OpenProjectBinding | null,
@@ -324,134 +842,217 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const capturedBinding = bindingOverride === undefined
       ? latestComposerMachineBindingRef.current
       : bindingOverride;
+    const capturedKey = capturedBinding?.key ?? null;
+    const readStamp = accountReadStamp();
     const sequence = ++refreshSequenceRef.current;
-    const account = accountReadStamp();
-    const isCurrent = () => sequence === refreshSequenceRef.current
-      && isReadStillOwned(capturedBinding?.key, account)
-      && capturedBinding?.key === latestComposerMachineBindingRef.current?.key;
     try {
       const next = await withChatPin(capturedBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
-      if (!isCurrent()) return;
+      if (sequence !== refreshSequenceRef.current) return;
+      if (!isBindingOwnerCurrent(capturedKey, readStamp)) return;
       setDraftSnapshot({
         entries: next,
         ownerBinding: capturedBinding,
+        accountStamp: readStamp,
       });
-      setEdits((current) => {
-        if (!current.size) return current;
-        const remaining = new Map(current);
-        for (const [id, held] of current) {
-          if (held.needsRefresh) remaining.set(id, { ...held, needsRefresh: false });
-        }
-        return remaining;
-      });
-      setHighlightedId((current) => (
+      // No pick falls back to the first row on screen (`highlightedEntry`).
+      setHighlightedIdForBinding(capturedKey, readStamp, (current) => (
         current && next.some((entry) => entry.id === current)
           ? current
-          : next[0]?.id ?? null
+          : null
       ));
-      setError(null);
-      return next;
+      setListError(capturedKey, null, readStamp);
     } catch (refreshError) {
-      if (!isCurrent()) return;
+      if (sequence !== refreshSequenceRef.current) return;
+      if (!isDraftBindingStillOwned(capturedKey, readStamp)) return;
       if (await isStaleLocalDraftRequest(refreshError, capturedBinding)) {
         return;
       }
-      if (!isCurrent()) return;
-      setError(draftErrorMessage(refreshError, "Could not load drafts."));
+      if (sequence !== refreshSequenceRef.current || !isDraftBindingStillOwned(capturedKey, readStamp)) return;
+      setListError(capturedKey, draftErrorMessage(refreshError, "Could not load drafts."), readStamp);
     }
-  }, [setError]);
+  }, [isBindingOwnerCurrent, setHighlightedIdForBinding, setListError]);
 
-  // A refresh during a save can still show the old text. Wait for the
-  // mutation to rebase or transfer newer typing before retiring edits.
+  // Dismiss body-portaled Drafts menu when parked or when composer ownership
+  // changes so a hidden project or another chat never sees a stale detail sheet.
   useEffect(() => {
-    if (busy || operationInFlightRef.current || !edits.size) return;
-    const matched = savedEntries.filter((row) => {
-      const held = edits.get(row.id);
-      return held && !held.needsRefresh && row.text === held.text;
-    });
-    if (!matched.length) return;
-    setEdits((current) => {
-      const next = new Map(current);
-      for (const { id } of matched) {
-        if (next.get(id) === edits.get(id)) next.delete(id);
+    if (draftsVisible) return;
+    // The pane keeps its owner while hidden: an open edit waits in memory.
+    holdOpenEdit();
+    updateMenuOpen(false);
+    setOpenEntryState(null);
+    setEditTextState(null);
+    setQuery("");
+  }, [draftsVisible, holdOpenEdit, updateMenuOpen]);
+
+  useEffect(() => {
+    // An open edit stays in memory under the owner that made it, so it comes
+    // back when this composer shows that chat again.
+    holdOpenEdit();
+    updateMenuOpen(false);
+    setOpenEntryState(null);
+    setEditTextState(null);
+    setMissingEntryId(null);
+    setQuery("");
+    setSaveReceiptState((prev) => (prev && prev.ownerKey === currentOwnerKey ? prev : null));
+  }, [currentOwnerKey, holdOpenEdit, updateMenuOpen]);
+
+  // Drop ONLY account-owned (remote/unpinned) drafts state on a real account
+  // switch or sign-out. Switching local <-> remote on the same account never
+  // bumps `globalAccountDropEpoch`, so local claims and errors stay intact.
+  const prevGlobalAccountDropEpochRef = useRef(globalAccountDropEpoch);
+  useEffect(() => {
+    if (prevGlobalAccountDropEpochRef.current === globalAccountDropEpoch) return;
+    prevGlobalAccountDropEpochRef.current = globalAccountDropEpoch;
+    for (const [id, binding] of savedDraftBindingsRef.current) {
+      if (!binding || isAccountOwnedCopyKey(binding.key)) {
+        savedDraftBindingsRef.current.delete(id);
       }
-      return next;
+    }
+    setDraftSnapshot((current) => (
+      isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+        ? current
+        : { entries: [], ownerBinding: null, accountStamp: accountReadStamp() }
+    ));
+    setListErrorsByBinding((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isDraftBindingStillOwned(entry.bindingKey, entry.accountStamp)) next[key] = entry;
+        else changed = true;
+      }
+      return changed ? next : prev;
     });
-  }, [busy, edits, savedEntries]);
-
-  useLayoutEffect(() => {
-    if (ownerRef.current.accountEpoch === accountEpoch && ownerRef.current.currentBindingKey === currentBindingKey) return;
-    ownerRef.current = { accountEpoch, currentBindingKey };
-    refreshSequenceRef.current += 1;
-    setEdits(new Map());
-    setOpenEntry(null);
-    setMenuOpen(false);
-    setError(null);
-    setDraftSnapshot({ entries: [], ownerBinding: null });
-  }, [accountEpoch, currentBindingKey, setError]);
+    setMutationErrorsByOwner((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isDraftMutationAccountCurrent(entry.accountStamp)) next[key] = entry;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setSaveReceiptState((prev) => (
+      prev && isDraftMutationAccountCurrent(prev.accountStamp) ? prev : null
+    ));
+    setOpenEntryState((prev) => (
+      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+    ));
+    setEditTextState((prev) => (
+      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
+    ));
+    // An edit left in the list follows the same ownership rule as an open edit.
+    setHeldEdits((current) => Object.fromEntries(Object.entries(current).filter(([, held]) =>
+      isDraftBindingStillOwned(held.ownerBindingKey, held.accountStamp)
+    )));
+    setHighlightedState((prev) => (
+      isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
+        ? prev
+        : { id: null, ownerBindingKey: null, accountStamp: accountReadStamp() }
+    ));
+    const liveBindingKey = latestComposerMachineBindingRef.current?.key ?? null;
+    if (!liveBindingKey || isAccountOwnedCopyKey(liveBindingKey)) {
+      refreshSequenceRef.current += 1;
+      operationSeqRef.current += 1;
+      updateMenuOpen(false);
+    }
+  }, [globalAccountDropEpoch, updateMenuOpen]);
 
   useEffect(() => {
-    if (active) void refresh();
-  }, [accountEpoch, active, currentBindingKey, refresh]);
+    if (active && draftsVisible) void refresh();
+  }, [active, remoteAccountReadEpoch, currentBindingKey, draftsVisible, refresh]);
 
   useEffect(() => {
     if (!saveReceiptVisible) return;
-    const timer = window.setTimeout(() => setSaveReceiptVisible(false), 900);
+    const timer = window.setTimeout(() => setSaveReceiptState(null), 900);
     return () => window.clearTimeout(timer);
   }, [saveReceiptKey, saveReceiptVisible]);
 
+  // Clear ONLY the current owner's mutation error when that owner edits its
+  // composer text/attachments (never touching another owner's error or list errors).
+  const prevEditClearRef = useRef<{ ownerKey: string; attachmentSig: string; draft: string | undefined; hasDraft: boolean }>({
+    ownerKey: currentOwnerKey,
+    attachmentSig: attachmentSignature,
+    draft,
+    hasDraft,
+  });
   useEffect(() => {
-    setError(null);
-  }, [attachmentSignature, draft, hasDraft, setError]);
+    const prev = prevEditClearRef.current;
+    prevEditClearRef.current = { ownerKey: currentOwnerKey, attachmentSig: attachmentSignature, draft, hasDraft };
+    if (prev.ownerKey !== currentOwnerKey) return;
+    if (prev.attachmentSig === attachmentSignature && prev.draft === draft && prev.hasDraft === hasDraft) return;
+    setMutationError(readCurrentOwner(), null);
+    // Without a change subscription, a text edit closes the list here.
+    if (!subscribeDraftChange && prev.draft !== draft && menuOpenRef.current) updateMenuOpen(false);
+  }, [attachmentSignature, currentOwnerKey, draft, hasDraft, readCurrentOwner, setMutationError, subscribeDraftChange, updateMenuOpen]);
 
   useEffect(() => {
-    if (!error || !subscribeDraftChange) return;
-    return subscribeDraftChange(() => setError(null));
-  }, [error, setError, subscribeDraftChange]);
+    if (!subscribeDraftChange) return undefined;
+    return subscribeDraftChange(() => {
+      localContentEditRevRef.current += 1;
+      setMutationError(readCurrentOwner(), null);
+      // Any edit of the composer text (also one that empties it) gives the keys
+      // back to the composer: a key that edited the text never acts on a row next.
+      if (menuOpenRef.current) updateMenuOpen(false);
+    });
+  }, [readCurrentOwner, setMutationError, subscribeDraftChange, updateMenuOpen]);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!effectiveMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (rootRef.current?.contains(event.target as Node) || menuRef.current?.contains(event.target as Node)) return;
-      setMenuOpen(false);
+      updateMenuOpen(false);
     };
     document.addEventListener("pointerdown", handlePointerDown, true);
     return () => document.removeEventListener("pointerdown", handlePointerDown, true);
-  }, [menuOpen]);
+  }, [effectiveMenuOpen, updateMenuOpen]);
 
+  // Dismiss the drafts menu when the user starts typing (or attaches a file)
+  // even if a `drafts.list` error is shown alongside older cached entries, so
+  // the composer's keys are the composer's again. The list may still be opened
+  // on purpose over a composer that already has content (the count button);
+  // only a change from empty to not empty closes it. Keep it open for an
+  // active mutation error.
+  const prevHasComposerContentRef = useRef(hasComposerContent);
   useEffect(() => {
-    if (menuOpen && hasComposerContent && !error) {
-      setMenuOpen(false);
+    const wasEmpty = !prevHasComposerContentRef.current;
+    prevHasComposerContentRef.current = hasComposerContent;
+    if (menuOpen && hasComposerContent && wasEmpty && !currentMutationError) {
+      updateMenuOpen(false);
     }
-  }, [error, hasComposerContent, menuOpen]);
+  }, [currentMutationError, hasComposerContent, menuOpen, updateMenuOpen]);
 
+  // An empty list closes, unless it still holds unsaved text (an open row or
+  // an edit whose row went away), so that text always stays in reach.
+  const listHoldsUnsavedText = openEntry != null || detachedEdits.length > 0;
   useEffect(() => {
-    if (menuOpen && entries.length === 0 && !busy && !error) {
-      setMenuOpen(false);
+    if (menuOpen && entries.length === 0 && !busy && !error && !listHoldsUnsavedText) {
+      updateMenuOpen(false);
     }
-  }, [busy, entries.length, error, menuOpen]);
+  }, [busy, entries.length, error, listHoldsUnsavedText, menuOpen, updateMenuOpen]);
 
   useLayoutEffect(() => {
-    if (!menuOpen) return;
+    if (!effectiveMenuOpen) return;
     const updatePosition = () => {
-      const anchor = rootRef.current?.getBoundingClientRect();
+      const root = rootRef.current;
       const menu = menuRef.current;
-      if (!anchor || !menu) return;
-      const width = Math.min(DRAFTS_MENU_MAX_WIDTH, window.innerWidth - (DRAFTS_MENU_VIEWPORT_MARGIN * 2));
-      const maxLeft = Math.max(DRAFTS_MENU_VIEWPORT_MARGIN, window.innerWidth - width - DRAFTS_MENU_VIEWPORT_MARGIN);
-      const menuHeight = menu.getBoundingClientRect().height;
-      const above = anchor.top - DRAFTS_MENU_GAP - menuHeight;
-      const below = anchor.bottom + DRAFTS_MENU_GAP;
-      const maxTop = Math.max(DRAFTS_MENU_VIEWPORT_MARGIN, window.innerHeight - menuHeight - DRAFTS_MENU_VIEWPORT_MARGIN);
-      let top = above;
-      if (above < DRAFTS_MENU_VIEWPORT_MARGIN) {
-        top = below + menuHeight <= window.innerHeight - DRAFTS_MENU_VIEWPORT_MARGIN
-          ? below
-          : Math.min(Math.max(DRAFTS_MENU_VIEWPORT_MARGIN, above), maxTop);
-      }
+      if (!root || !menu) return;
+      const frame = fixedFrameOf(null);
+      const viewport = fixedViewport(frame);
+      const anchor = fixedRect(frame, root.getBoundingClientRect());
+      const margin = DRAFTS_MENU_VIEWPORT_MARGIN;
+      const width = Math.min(DRAFTS_MENU_MAX_WIDTH, Math.max(0, viewport.width - 2 * margin));
+      const roomAbove = anchor.top - DRAFTS_MENU_GAP - margin;
+      const roomBelow = viewport.height - anchor.bottom - DRAFTS_MENU_GAP - margin;
+      const height = fixedRect(frame, menu.getBoundingClientRect()).height;
+      const above = height <= roomAbove || roomAbove >= roomBelow;
+      const maxHeight = Math.min(560, Math.max(0, viewport.height - 2 * margin), Math.max(180, roomAbove, roomBelow));
       setMenuPosition({
-        left: Math.min(Math.max(DRAFTS_MENU_VIEWPORT_MARGIN, anchor.right - width), maxLeft),
-        top,
+        width,
+        maxHeight,
+        left: Math.max(margin, Math.min(anchor.right - width, viewport.width - width - margin)),
+        top: above
+          ? Math.max(margin, anchor.top - DRAFTS_MENU_GAP - Math.min(height, maxHeight))
+          : Math.max(margin, Math.min(anchor.bottom + DRAFTS_MENU_GAP, viewport.height - height - margin)),
       });
     };
     updatePosition();
@@ -462,17 +1063,21 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       : new ResizeObserver(updatePosition);
     if (resizeObserver && menuRef.current) {
       resizeObserver.observe(menuRef.current);
+      resizeObserver.observe(document.body);
     }
     return () => {
       resizeObserver?.disconnect();
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [entries.length, error, menuOpen]);
+  }, [effectiveMenuOpen, entries.length, error]);
 
   useEffect(() => {
+    if (!draftsVisible) return undefined;
     const handleFocus = () => {
-      if ((active || menuOpen) && document.visibilityState === "visible") void refresh();
+      if ((active || effectiveMenuOpen) && draftsVisibleRef.current && document.visibilityState === "visible") {
+        void refresh();
+      }
     };
     window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleFocus);
@@ -480,94 +1085,178 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleFocus);
     };
-  }, [active, menuOpen, refresh]);
+  }, [active, draftsVisible, effectiveMenuOpen, refresh]);
 
   /**
    * Persist the composer as a draft. Shared by the plain save and the
    * scheduled save: the only difference is whether a schedule rides along.
+   *
+   * Once an explicit Save or Schedule begins on a pinned runtime, the captured
+   * text/attachments/config are immutable and finish on that original pinned
+   * runtime across same-account chat switches or newer typing — preserving
+   * newer composer input and skipping stale UI — while still enforcing real
+   * account checks between reads, uploads, create, and rollback.
    */
   const persistComposerDraft = useCallback(async (
     schedule: DraftScheduleInput | null,
     preserveDraft: boolean,
+    expectedOwner?: ComposerDraftsExpectedOwner,
   ): Promise<DraftEntry | null> => {
-    if (disabled || operationInFlightRef.current) return null;
-    const operationBinding = composerMachineBinding;
+    if (disabled) {
+      if (schedule !== null) {
+        throw new Error(latestAttachBlockedReasonRef.current ?? "Finish attaching files before scheduling this send.");
+      }
+      return null;
+    }
+    if (operationInFlightRef.current) {
+      if (schedule !== null) {
+        throw new Error("Another draft action is already in progress. Try again in a moment.");
+      }
+      return null;
+    }
+    const operationBinding = latestComposerMachineBindingRef.current;
+    const opOwner = readCurrentOwner();
+    const operationBindingKey = opOwner.bindingKey;
+    const opAccountStamp = opOwner.accountStamp;
+    const savedContentRev = readContentEditRev();
+    if (expectedOwner) {
+      if (
+        expectedOwner.bindingKey !== operationBindingKey
+        || expectedOwner.draftScopeKey !== opOwner.draftScopeKey
+        || (expectedOwner.sessionId !== undefined && expectedOwner.sessionId !== opOwner.sessionId)
+        || (expectedOwner.laneId !== undefined && expectedOwner.laneId !== opOwner.laneId)
+        || (expectedOwner.contentEditRev !== undefined && expectedOwner.contentEditRev !== savedContentRev)
+        || !isDraftMutationAccountCurrent(expectedOwner.accountStamp)
+        || !isDraftMutationAccountCurrent(opAccountStamp)
+      ) {
+        if (schedule !== null) throw new DraftOperationSupersededError();
+        return null;
+      }
+    }
     const savedText = readCurrentDraft();
     const savedComposerAttachments = [...latestAttachmentsRef.current];
     const savedAttachments = savedComposerAttachments.filter(isDraftableAttachment);
+    const savedProvider = provider;
+    const savedModelId = modelId;
     if (savedAttachments.length > MAX_DRAFT_ATTACHMENTS) {
-      setError(`A draft can hold up to ${MAX_DRAFT_ATTACHMENTS} images.`);
-      setMenuOpen(true);
+      const msg = `A draft can hold up to ${MAX_DRAFT_ATTACHMENTS} images.`;
+      if (schedule !== null) throw new Error(msg);
+      setMutationError(opOwner, msg, opAccountStamp);
+      if (draftsVisibleRef.current && sameDraftsFullOwner(opOwner, readCurrentOwner())) updateMenuOpen(true);
       return null;
     }
     if (!savedText.trim() && savedAttachments.length === 0) {
-      if (!entries.length) return null;
-      setMenuOpen(true);
+      if (schedule !== null) return null;
+      if (!entries.length && !detachedEditCount) {
+        if (error && draftsVisibleRef.current) updateMenuOpen(true);
+        return null;
+      }
+      if (draftsVisibleRef.current) {
+        // A fresh open starts at the top row.
+        if (!menuOpenRef.current) setHighlightedIdForBinding(operationBindingKey, opAccountStamp, null);
+        updateMenuOpen(true);
+      }
       await refresh(operationBinding);
       return null;
     }
+    // Fail closed BEFORE any attachment read or upload if no explicit machine
+    // binding is available, so staging can never route through an ambiguous
+    // global `projectBinding`.
+    if (!operationBinding) {
+      const unavailable = noChatMachineError();
+      if (schedule !== null) throw unavailable;
+      setMutationError(opOwner, draftErrorMessage(unavailable, NO_CHAT_MACHINE_MESSAGE), opAccountStamp);
+      if (draftsVisibleRef.current && sameDraftsFullOwner(opOwner, readCurrentOwner())) updateMenuOpen(true);
+      return null;
+    }
+
+    const opSeq = ++operationSeqRef.current;
+    const isOperationStillAccountOwned = (): boolean => (
+      operationSeqRef.current === opSeq
+      && isDraftMutationAccountCurrent(opAccountStamp)
+    );
+    const abortIfAccountDropped = () => {
+      if (isOperationStillAccountOwned()) return false;
+      if (schedule !== null) throw new DraftOperationSupersededError();
+      return true;
+    };
 
     operationInFlightRef.current = true;
     refreshSequenceRef.current += 1;
     setBusy(true);
-    setError(null);
+    setBusyAction("save-composer");
+    setMutationError(opOwner, null, opAccountStamp);
     try {
-      const storedAttachments: AgentChatFileRef[] = [];
-      for (const attachment of savedAttachments) {
-        if (attachment.type === "image-url") {
-          storedAttachments.push(attachment);
-          continue;
-        }
-        const { dataUrl } = await readAttachmentImageDataUrl(attachment.path, operationBinding);
-        const saved = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.saveTempAttachment({
-          data: base64FromDataUrl(dataUrl),
-          filename: attachmentName(attachment.path),
+      const storedAttachments = await prepareDraftAttachmentsForSave({
+        attachments: savedAttachments,
+        operationBinding,
+        shouldContinue: () => !abortIfAccountDropped(),
+      });
+      if (!storedAttachments || abortIfAccountDropped()) return null;
+      let created: DraftEntry;
+      try {
+        created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
+          text: savedText,
+          ...(storedAttachments.length ? { attachments: storedAttachments } : {}),
+          provider: savedProvider,
+          modelId: savedModelId,
+          ...(schedule ? { schedule } : {}),
         }, chatPin));
-        storedAttachments.push({ path: saved.path, type: "image" });
-      }
-      const created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
-        text: savedText,
-        ...(storedAttachments.length ? { attachments: storedAttachments } : {}),
-        provider,
-        modelId,
-        ...(schedule ? { schedule } : {}),
-      }, chatPin));
-      savedDraftBindingsRef.current.set(created.id, operationBinding);
-      if (storedAttachments.length > 0) {
-        const confirmedAttachments = draftAttachments(created);
-        const runtimeConfirmedImages = storedAttachments.every((stored) => (
-          confirmedAttachments.some((confirmed) => sameAttachment(confirmed, stored))
-        ));
-        if (!runtimeConfirmedImages) {
-          try {
-            await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.delete({ id: created.id }, chatPin));
-          } catch {
-            // The composer remains intact even if an older runtime cannot roll
-            // back the text-only compatibility write.
-          }
-          throw new Error(`The connected ${BRAND.NAME} runtime could not preserve the attached images. They are still in your composer.`);
+        if (!created?.id?.trim()) throw new Error("The computer did not confirm the draft.");
+      } catch (error) {
+        if (schedule === null || isDraftOperationSupersededError(error) || isDraftCreateRefused(error)) {
+          throw error;
         }
+        // The host may have armed the send before its reply was lost. Never
+        // repeat the create, even if reloading the list also fails.
+        if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) void refresh(operationBinding);
+        throw new Error("This message may already be scheduled. Check Drafts before scheduling it again.");
       }
-      const operationBindingKey = operationBinding?.key ?? null;
-      if ((latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey) {
+      if (storedAttachments.length > 0) {
+        await confirmOrRollbackCreatedDraftAttachments({
+          expectedAttachments: storedAttachments,
+          created,
+          operationBinding,
+          scheduled: schedule !== null,
+          canRollback: () => canRunCompensatingDraftWrite(operationBindingKey, opAccountStamp),
+          failureMessage: "The draft could not be saved with all its images. Your original text and images were kept.",
+        });
+      }
+      if (isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
+        savedDraftBindingsRef.current.set(created.id, operationBinding);
+      }
+      const stillSameBinding = isBindingOwnerCurrent(operationBindingKey, opAccountStamp);
+      const stillSameFullOwner = stillSameBinding && sameDraftsFullOwner(opOwner, readCurrentOwner());
+      if (stillSameBinding) {
         setDraftSnapshot((current) => ({
           entries: [
             created,
-            ...((current.ownerBinding?.key ?? null) === operationBindingKey
+            ...(isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+              && (current.ownerBinding?.key ?? null) === operationBindingKey
               ? current.entries.filter((entry) => entry.id !== created.id)
               : []),
           ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
           ownerBinding: operationBinding,
+          accountStamp: opAccountStamp,
         }));
+        setHighlightedIdForBinding(operationBindingKey, opAccountStamp, created.id);
       }
-      setHighlightedId(created.id);
-      setSaveReceiptKey((current) => current + 1);
-      setSaveReceiptVisible(true);
-      setMenuOpen(false);
+      if (stillSameFullOwner && draftsVisibleRef.current && operationSeqRef.current === opSeq) {
+        setSaveReceiptState((current) => ({
+          ownerKey: draftsOwnerStorageKey(opOwner),
+          ownerBindingKey: operationBindingKey,
+          accountStamp: opAccountStamp,
+          seq: (current?.seq ?? 0) + 1,
+        }));
+        updateMenuOpen(false);
+      }
       // The runtime has durably accepted the draft. Only now is it safe to
-      // clear the exact text that was saved. Input typed while a remote
-      // runtime acknowledged the write belongs to a newer draft and stays.
-      const composerUnchanged = (latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey
+      // clear the exact text/attachments that were saved — and only if this
+      // composer is still on the exact same full owner (incl. lane & account)
+      // AND zero edits occurred (catching same-text retypes & replaced files).
+      const composerUnchanged = stillSameFullOwner
+        && operationSeqRef.current === opSeq
+        && readContentEditRev() === savedContentRev
         && readCurrentDraft() === savedText
         && latestAttachmentsRef.current.length === savedComposerAttachments.length
         && latestAttachmentsRef.current.every((current, index) => (
@@ -581,14 +1270,40 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       return created;
     } catch (saveError) {
-      setError(draftErrorMessage(saveError, "Could not save this draft."));
-      setMenuOpen(true);
+      // A list request during cleanup may have seen the incomplete row, or
+      // missed one the host could not delete. Show the warning immediately.
+      if (saveError instanceof DraftImageSaveError && isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
+        void refresh(operationBinding);
+      }
+      if (isDraftOperationSupersededError(saveError)) {
+        if (schedule !== null) throw saveError;
+        return null;
+      }
+      if (schedule !== null) {
+        // Scheduled-send failures are owned by AgentChatComposer (inline banner
+        // / popover) so a late failure never opens ComposerDrafts' body portal
+        // over another project.
+        throw saveError;
+      }
+      if (
+        operationSeqRef.current === opSeq
+        && isDraftMutationAccountCurrent(opAccountStamp)
+      ) {
+        setMutationError(opOwner, draftErrorMessage(saveError, "Could not save this draft."), opAccountStamp);
+        if (
+          draftsVisibleRef.current
+          && sameDraftsFullOwner(opOwner, readCurrentOwner())
+        ) {
+          updateMenuOpen(true);
+        }
+      }
       return null;
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
+      setBusyAction(null);
     }
-  }, [composerMachineBinding, disabled, entries.length, modelId, onDraftChange, onRemoveAttachment, provider, refresh, setError]);
+  }, [detachedEditCount, disabled, entries.length, error, isBindingOwnerCurrent, modelId, onDraftChange, onRemoveAttachment, provider, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
   const save = useCallback(
     (preserveDraft = false) => persistComposerDraft(null, preserveDraft),
@@ -597,278 +1312,802 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
 
   /**
    * One shape for every draft mutation: refuse while another is in flight,
-   * mark busy, clear the error, and turn any throw into the row's message.
-   * Five operations had copied this block, which is how one of them ends up
-   * forgetting the `finally`.
+   * mark busy, clear the owner's mutation error, and scope any error back to
+   * the initiating owner without letting a superseded or cross-account attempt
+   * overwrite another owner's state.
    */
   const runDraftOperation = useCallback(async (
     fallback: string,
-    operation: () => Promise<void>,
+    action: DraftBusyAction,
+    operation: (ctx: { opOwner: DraftsFullOwner; opSeq: number }) => Promise<void>,
   ): Promise<void> => {
     if (operationInFlightRef.current) return;
+    const opOwner = readCurrentOwner();
+    const opSeq = ++operationSeqRef.current;
     operationInFlightRef.current = true;
     setBusy(true);
-    setError(null);
+    setBusyAction(action);
+    setMutationError(opOwner, null, opOwner.accountStamp);
     try {
-      await operation();
+      await operation({ opOwner, opSeq });
     } catch (operationError) {
-      setError(draftErrorMessage(operationError, fallback));
+      if (operationError instanceof DraftImageSaveError && isBindingOwnerCurrent(opOwner.bindingKey, opOwner.accountStamp)) {
+        void refresh();
+      }
+      if (
+        operationSeqRef.current === opSeq
+        && isDraftMutationAccountCurrent(opOwner.accountStamp)
+      ) {
+        setMutationError(opOwner, draftErrorMessage(operationError, fallback), opOwner.accountStamp);
+      }
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
+      setBusyAction(null);
     }
-  }, [setError]);
+  }, [isBindingOwnerCurrent, readCurrentOwner, refresh, setMutationError]);
 
   /**
    * Claim a draft and put it in the composer.
    *
    * The claim — a delete on the runtime — happens BEFORE the composer is
-   * filled, so the machine that loses the race never receives the text. The
-   * old order filled first and deleted after, which left the same draft in two
-   * composers and could send it twice.
+   * filled, so the machine that loses the race never receives the text. If the
+   * user switched chats/projects or edited this composer while `claim` was in
+   * flight, never overwrite or leak into the new composer: restore the claimed
+   * draft back onto its originating runtime instead.
    */
   const attach = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
-    if (draftAttachmentsUnavailable(entry)) {
-      setError("These images live on the machine where this draft was made. Connect to that machine to use it.");
+    const operationBindingKey = operationBinding?.key ?? null;
+    const opOwnerAtClick = readCurrentOwner();
+    const entryAttachments = draftAttachments(entry);
+    const refuse = (message: string) => {
+      setMutationError(opOwnerAtClick, message, opOwnerAtClick.accountStamp, true, entry.id);
+    };
+    if (operationInFlightRef.current) return;
+    // The runtime refuses an armed, blocked or missed send (`claimDraft`).
+    if (!isAttachableEntry(entry)) {
+      refuse(ARMED_SEND_MESSAGE);
       return;
     }
-    await runDraftOperation("Could not attach this draft.", async () => {
-      refreshSequenceRef.current += 1;
-      const claimed = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.claim({ id: entry.id }, chatPin));
-      if (!claimed) {
-        if ((latestComposerMachineBindingRef.current?.key ?? null) === (operationBinding?.key ?? null)) {
-          await refresh(operationBinding);
-        }
-        setError("That draft was taken on another machine.");
+    // The open copy has edits the claim would drop: the row holds the old text.
+    if (hasUnsavedEdit(entry.id)) {
+      refuse(SAVE_EDIT_FIRST_MESSAGE);
+      return;
+    }
+    // Never replace what is in the composer, text or any attachment.
+    if (readCurrentDraft().trim().length > 0 || latestAttachmentsRef.current.length > 0) {
+      refuse(COMPOSER_NOT_EMPTY_MESSAGE);
+      return;
+    }
+    if (draftAttachmentsUnavailable(entry)) {
+      refuse(IMAGES_ELSEWHERE_MESSAGE);
+      return;
+    }
+    if (entryAttachments.length > 0 && (disabled || !latestCanAcceptAttachmentsRef.current)) {
+      setMutationError(
+        opOwnerAtClick,
+        latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.",
+        opOwnerAtClick.accountStamp,
+      );
+      return;
+    }
+    const editRevAtStart = readContentEditRev();
+    const textAtStart = readCurrentDraft();
+    const attachmentsAtStart = [...latestAttachmentsRef.current];
+    await runDraftOperation("Could not attach this draft.", "attach", async ({ opOwner, opSeq }) => {
+      if (
+        operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
+        || !draftsVisibleRef.current
+      ) {
         return;
       }
-      const operationBindingKey = operationBinding?.key ?? null;
+      if (entryAttachments.length > 0 && (disabled || !latestCanAcceptAttachmentsRef.current)) {
+        setMutationError(
+          opOwner,
+          latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.",
+          opOwner.accountStamp,
+        );
+        return;
+      }
+      const preflightStillSafe = () => (
+        operationSeqRef.current === opSeq
+        && isAccountReadCurrent(opOwner.accountStamp)
+        && draftsVisibleRef.current
+        && sameDraftsFullOwner(opOwner, readCurrentOwner())
+        && readContentEditRev() === editRevAtStart
+        && readCurrentDraft() === textAtStart
+        && !hasUnsavedEdit(entry.id)
+        && latestAttachmentsRef.current.length === 0
+      );
+      const preflight = await preflightClaimedDraftAttachments({
+        attachments: entryAttachments,
+        operationBinding,
+        shouldContinue: preflightStillSafe,
+      });
+      if (!preflight || !preflightStillSafe()) return;
+      if (entryAttachments.length && !latestCanAcceptAttachmentsRef.current) {
+        setMutationError(opOwner, latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.", opOwner.accountStamp);
+        return;
+      }
+      refreshSequenceRef.current += 1;
+      const claimed = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.claim({ id: entry.id }, chatPin));
+      if (!canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp)) {
+        return;
+      }
+      if (!claimed) {
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+          await refresh(operationBinding);
+        }
+        if (operationSeqRef.current === opSeq && isDraftMutationAccountCurrent(opOwner.accountStamp)) {
+          setMutationError(opOwner, "That draft was taken on another machine.", opOwner.accountStamp);
+        }
+        return;
+      }
       setDraftSnapshot((current) => (
-        (current.ownerBinding?.key ?? null) === operationBindingKey
+        isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+        && (current.ownerBinding?.key ?? null) === operationBindingKey
           ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== claimed.id) }
           : current
       ));
-      setHighlightedId(null);
-      setMenuOpen(false);
-      setOpenEntry(null);
-      onDraftChange(claimed.text);
-      for (const attachment of draftAttachments(claimed)) {
-        onAddAttachment(attachment);
+      const claimedAttachments = draftAttachments(claimed);
+      // Narrow compensating restore: put ONLY plain unscheduled content back
+      // onto the exact original local project (or same-account remote project)
+      // when `drafts.claim` already destructively deleted the row; never re-arm
+      // a schedule, never retry on ambiguous error, and never write cross-account
+      // to a remote runtime.
+      const restorePlainClaimedDraft = async (reasonForUser?: string): Promise<void> => {
+        if (!canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp)) {
+          return;
+        }
+        const restorePayload = {
+          text: claimed.text,
+          ...(claimedAttachments.length ? { attachments: claimedAttachments } : {}),
+          provider: claimed.provider,
+          modelId: claimed.modelId,
+          ...(claimed.model !== undefined ? { model: claimed.model } : {}),
+          originSessionId: claimed.originSessionId ?? null,
+        };
+        try {
+          const restored = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create(
+            restorePayload,
+            chatPin,
+          ));
+          if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+            setDraftSnapshot((current) => ({
+              entries: [
+                restored,
+                ...(isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+                  && (current.ownerBinding?.key ?? null) === operationBindingKey
+                  ? current.entries.filter((candidate) => candidate.id !== restored.id)
+                  : []),
+              ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
+              ownerBinding: operationBinding,
+              accountStamp: opOwner.accountStamp,
+            }));
+          }
+          if (isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
+            // The row came back under a new id. Every edit of it on this
+            // machine (the open one and the held ones of any chat) moves to
+            // that id. An edit that started from the claimed version now
+            // starts from the restored row; one that started from an older
+            // version keeps that version, so its conflict still shows.
+            const retargetBase = (base: DraftEntry): DraftEntry => (
+              sameDraftVersion(base, claimed) ? restored : { ...base, id: restored.id }
+            );
+            setOpenEntryState((current) => (
+              current && current.entry.id === claimed.id && current.ownerBindingKey === operationBindingKey
+                ? { ...current, entry: retargetBase(current.entry) }
+                : current
+            ));
+            setEditTextState((current) => (
+              current && current.entryId === claimed.id && current.ownerBindingKey === operationBindingKey
+                ? { ...current, entryId: restored.id }
+                : current
+            ));
+            setHeldEdits((current) => {
+              let next = current;
+              for (const [key, held] of Object.entries(current)) {
+                if (held.base.id !== claimed.id || held.ownerBindingKey !== operationBindingKey) continue;
+                next = withHeldEdit(
+                  withoutHeldEdit(next, key),
+                  heldEditKey(held.ownerKey, restored.id),
+                  { ...held, base: retargetBase(held.base) },
+                );
+              }
+              return next;
+            });
+          }
+          if (reasonForUser && isDraftMutationAccountCurrent(opOwner.accountStamp)) {
+            setMutationError(opOwner, reasonForUser, opOwner.accountStamp, true, restored.id);
+          }
+        } catch (restoreError) {
+          if (isDraftMutationAccountCurrent(opOwner.accountStamp)) {
+            const detail = draftErrorMessage(restoreError, "Could not put the draft back.");
+            setMutationError(
+              opOwner,
+              `Your draft was opened while the composer changed and could not be restored: ${detail}`,
+              opOwner.accountStamp,
+            );
+          }
+        }
+      };
+      const sameOwnerStillShown = operationSeqRef.current === opSeq
+        && draftsVisibleRef.current
+        && sameDraftsFullOwner(opOwner, readCurrentOwner());
+      const composerUnchanged = readContentEditRev() === editRevAtStart
+        && readCurrentDraft() === textAtStart
+        && latestAttachmentsRef.current.length === attachmentsAtStart.length
+        && latestAttachmentsRef.current.every((current, index) => (
+          Boolean(attachmentsAtStart[index] && sameAttachment(current, attachmentsAtStart[index]!))
+        ));
+      const editStartedMeanwhile = hasUnsavedEdit(entry.id);
+      const safeToApplyToComposer = sameOwnerStillShown
+        && (claimedAttachments.length === 0 || (!disabled && latestCanAcceptAttachmentsRef.current))
+        && composerUnchanged
+        && !editStartedMeanwhile;
+      const resolvedClaim = resolveClaimedDraftAttachmentsForComposer({
+        attachments: claimedAttachments,
+        operationBinding,
+        preflightResolvedPaths: preflight.resolvedPaths,
+      });
+      if (!resolvedClaim.ok) {
+        await restorePlainClaimedDraft(resolvedClaim.reason);
+        return;
       }
+      if (!safeToApplyToComposer) {
+        await restorePlainClaimedDraft(
+          claimedAttachments.length > 0 && !latestCanAcceptAttachmentsRef.current
+            ? (latestAttachBlockedReasonRef.current ?? "Wait for attachments to finish copying before opening this draft.")
+            : sameOwnerStillShown && !composerUnchanged
+              ? "The composer changed while this draft was opening, so the draft went back to Drafts. Nothing was replaced."
+              : sameOwnerStillShown && editStartedMeanwhile
+                ? SAVE_EDIT_FIRST_MESSAGE
+                : undefined,
+        );
+        return;
+      }
+      // Attach images BEFORE replacing text so an `onAddAttachment` refusal
+      // (e.g. machine transfer started mid-claim) rolls back cleanly without
+      // overwriting composer text, removing pre-existing files, or dropping
+      // the claimed draft.
+      const existingAttachmentPaths = new Set(attachmentsAtStart.map((attachment) => attachment.path));
+      const addedAttachmentPaths: string[] = [];
+      const addedAttachmentPathSet = new Set<string>();
+      let attachmentRefused = false;
+      try {
+        for (const attachment of resolvedClaim.attachments) {
+          if (existingAttachmentPaths.has(attachment.path) || addedAttachmentPathSet.has(attachment.path)) continue;
+          if (onAddAttachment(attachment) === false) {
+            attachmentRefused = true;
+            break;
+          }
+          addedAttachmentPathSet.add(attachment.path);
+          addedAttachmentPaths.push(attachment.path);
+        }
+      } catch {
+        attachmentRefused = true;
+      }
+      if (attachmentRefused) {
+        for (const addedPath of addedAttachmentPaths) {
+          onRemoveAttachment(addedPath);
+        }
+        await restorePlainClaimedDraft(
+          latestAttachBlockedReasonRef.current ?? "Could not add the draft's attachments right now; the draft was returned to Drafts.",
+        );
+        return;
+      }
+      for (const attachment of resolvedClaim.attachments) {
+        rememberClaimedDraftAttachmentMachine(attachment, operationBinding);
+      }
+      setHighlightedIdForBinding(operationBindingKey, opOwner.accountStamp, null);
+      updateMenuOpen(false);
+      setOpenEntryState((current) => (
+        current
+        && current.entry.id === entry.id
+        && current.ownerBindingKey === operationBindingKey
+        && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+          ? null
+          : current
+      ));
+      setEditTextState(null);
+      setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(draftsOwnerStorageKey(opOwner), entry.id)));
+      onDraftChange(claimed.text);
     });
-  }, [entriesOwnerBinding, onAddAttachment, onDraftChange, refresh, runDraftOperation, setError]);
+  }, [disabled, entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
   const remove = useCallback(async (
     entry: DraftEntry,
     binding: OpenProjectBinding | null = entriesOwnerBinding,
+    allowDetachedConsume = false,
   ): Promise<boolean> => {
     if (operationInFlightRef.current) return false;
     const operationBinding = binding;
     const operationBindingKey = operationBinding?.key ?? null;
+    const opOwner = readCurrentOwner();
+    const opAccountStamp = opOwner.accountStamp;
+    if (!isDraftMutationAccountCurrent(opAccountStamp) || !isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
+      return false;
+    }
+    if (!allowDetachedConsume && !isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
+      return false;
+    }
+    const opSeq = ++operationSeqRef.current;
     operationInFlightRef.current = true;
     refreshSequenceRef.current += 1;
     setBusy(true);
-    setError(null);
+    setBusyAction("delete");
+    setMutationError(opOwner, null, opAccountStamp);
     try {
       const deleted = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.delete({ id: entry.id }, chatPin));
+      if (!isDraftBindingStillOwned(operationBindingKey, opAccountStamp)) {
+        return false;
+      }
       if (!deleted) {
-        if ((latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey) {
+        if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
           await refresh(operationBinding);
         }
         return false;
       }
-      setDraftSnapshot((current) => (
-        (current.ownerBinding?.key ?? null) === operationBindingKey
-          ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== entry.id) }
-          : current
-      ));
-      setHighlightedId((current) => current === entry.id ? null : current);
-      setOpenEntry((current) => current?.id === entry.id ? null : current);
+      if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) {
+        setDraftSnapshot((current) => (
+          isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+          && (current.ownerBinding?.key ?? null) === operationBindingKey
+            ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== entry.id) }
+            : current
+        ));
+        // Use the visible, filtered order at completion. Keep a different
+        // selection if the person moved while the host was deleting.
+        const rows = latestVisibleEntriesRef.current;
+        const index = rows.findIndex((row) => row.id === entry.id);
+        const neighbor = index < 0 ? null : rows[index + 1]?.id ?? rows[index - 1]?.id ?? null;
+        setHighlightedIdForBinding(operationBindingKey, opAccountStamp, (current) => current === entry.id ? neighbor : current);
+        if (!sameDraftsFullOwner(opOwner, readCurrentOwner())) return true;
+        // An unsaved edit of the removed row stays in memory and shows as
+        // "Unsaved edit" without its draft, so the text is never lost here.
+        if (latestOpenEntryStateRef.current?.entry.id === entry.id) holdOpenEdit();
+        setOpenEntryState((current) => (
+          current
+          && current.entry.id === entry.id
+          && current.ownerBindingKey === operationBindingKey
+          && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+            ? null
+            : current
+        ));
+        setEditTextState((current) => (current?.entryId === entry.id ? null : current));
+      }
       return true;
     } catch (deleteError) {
-      setError(draftErrorMessage(deleteError, "Could not delete this draft."));
+      if (
+        operationSeqRef.current === opSeq
+        && isDraftMutationAccountCurrent(opAccountStamp)
+      ) {
+        setMutationError(opOwner, draftErrorMessage(deleteError, "Could not delete this draft."), opAccountStamp);
+      }
       return false;
     } finally {
       operationInFlightRef.current = false;
       setBusy(false);
+      setBusyAction(null);
     }
-  }, [entriesOwnerBinding, refresh, setError]);
+  }, [entriesOwnerBinding, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError]);
 
+  /**
+   * Save an edit over `entry`: the version of the row the person saw (the
+   * opened copy, or with "Replace with mine" the newer version shown). A write
+   * never replaces a version the person did not see: the list is read first,
+   * and a row that moved on since `entry` stays as it is, with the typed text
+   * kept and the new version shown.
+   */
   const saveEdit = useCallback(async (entry: DraftEntry, text: string) => {
     const operationBinding = entriesOwnerBinding;
-    const account = accountReadStamp();
-    const stillHere = () => isAccountReadCurrent(account)
-      && latestComposerMachineBindingRef.current?.key === operationBinding?.key;
-    await runDraftOperation("Could not save this draft.", async () => {
-      let updated: DraftEntry | null;
-      try {
-        updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text, ...draftVersionGuard(entry) }, chatPin));
-        if (!updated) throw new Error("That draft was taken on another machine.");
-      } catch (failure) {
-        if (!stillHere()) return;
-        setEdits((current) => {
-          const held = current.get(entry.id);
-          return held ? new Map(current).set(entry.id, { ...held, needsRefresh: true }) : current;
-        });
-        const rows = await refresh(operationBinding);
-        const latest = rows?.find((row) => row.id === entry.id);
-        if (stillHere() && latest && sameDraftVersion(entry, latest) && latest.text !== text) throw failure;
+    const operationBindingKey = operationBinding?.key ?? null;
+    await runDraftOperation("Could not save this draft.", "save-edit", async ({ opOwner, opSeq }) => {
+      if (
+        operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
+      ) {
         return;
       }
-      if (!stillHere()) return;
       refreshSequenceRef.current += 1;
+      const latest = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
+      if (operationSeqRef.current !== opSeq || !isDraftMutationAccountCurrent(opOwner.accountStamp)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) return;
+      const latestRow = latest.find((candidate) => candidate.id === entry.id) ?? null;
+      if (!latestRow || draftEntrySignature(latestRow) !== draftEntrySignature(entry)) {
+        refreshSequenceRef.current += 1;
+        setDraftSnapshot({ entries: latest, ownerBinding: operationBinding, accountStamp: opOwner.accountStamp });
+        if (!latestRow) setMissingEntryId(entry.id);
+        else if (latestRow.text !== text) setMutationError(opOwner, CHANGED_ELSEWHERE_MESSAGE, opOwner.accountStamp, true, entry.id);
+        return;
+      }
+      let updated: DraftEntry | null;
+      try {
+        updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({
+          id: entry.id,
+          text,
+          ...draftVersionGuard(entry),
+        }, chatPin));
+      } catch (updateError) {
+        // A refused write (for example a newer version on the runtime) reads
+        // the list once, so the newer version shows with this first failure.
+        // No write is tried again.
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) await refresh(operationBinding);
+        throw updateError;
+      }
+      // A list read that started before this write ended has the old row.
+      refreshSequenceRef.current += 1;
+      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) {
+        return;
+      }
+      if (!updated) {
+        // The row went away elsewhere. Keep the opened copy and its text: the
+        // panel says what happened and offers to copy the text.
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+          setMissingEntryId(entry.id);
+          await refresh(operationBinding);
+        }
+        return;
+      }
+      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) return;
       setDraftSnapshot((current) => (
-        (current.ownerBinding?.key ?? null) === (operationBinding?.key ?? null)
-          ? { ...current, entries: current.entries.map((candidate) => (
-            candidate.id === updated.id ? updated : candidate
-          )) }
+        isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
+        && (current.ownerBinding?.key ?? null) === operationBindingKey
+          ? {
+              ...current,
+              entries: current.entries.map((candidate) => (
+                candidate.id === updated.id ? updated : candidate
+              )),
+            }
           : current
       ));
-      setEdits((current) => {
-        const held = current.get(entry.id);
-        const next = new Map(current);
-        if (held && held.text !== text) next.set(entry.id, { base: updated, text: held.text });
-        else next.delete(entry.id);
-        return next;
+      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
+      // The list is shared, but a different chat may have its own edit of this
+      // row. Only the initiating chat can advance the version its editor saw.
+      const ownerKey = draftsOwnerStorageKey(opOwner);
+      const savedKey = heldEditKey(ownerKey, entry.id);
+      setHeldEdits((current) => {
+        const held = current[savedKey];
+        if (!held || held.ownerBindingKey !== operationBindingKey) return current;
+        if (held.text === updated.text) return withoutHeldEdit(current, savedKey);
+        return { ...current, [savedKey]: { ...held, base: updated } };
       });
+      if (latestOwnerKeyRef.current !== ownerKey) return;
+      setOpenEntryState((current) => (
+        current
+        && current.ownerKey === ownerKey
+        && current.entry.id === entry.id
+        && current.ownerBindingKey === operationBindingKey
+        && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+          ? { ...current, entry: updated, accountStamp: opOwner.accountStamp }
+          : current
+      ));
+      // Typing that went on during a slow save stays: only text that still
+      // matches what was saved takes the runtime's copy.
+      setEditTextState((current) => (
+        current
+        && current.entryId === entry.id
+        && current.ownerBindingKey === operationBindingKey
+        && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+        && current.text === text
+          ? { ...current, text: updated.text }
+          : current
+      ));
     });
-  }, [entriesOwnerBinding, refresh, runDraftOperation]);
+  }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation, setMutationError]);
 
+  /**
+   * Deliver a draft immediately. The row keeps whatever schedule it had, so a
+   * manual send that fails leaves the armed send alone rather than cancelling
+   * it as a side effect.
+   */
   const sendNow = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
-    const account = accountReadStamp();
-    const stillHere = () => isAccountReadCurrent(account)
-      && latestComposerMachineBindingRef.current?.key === operationBinding?.key;
-    await runDraftOperation("Could not send this draft.", async () => {
-      let failure: unknown;
-      try {
-        const result = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow({ id: entry.id, ...draftVersionGuard(entry) }, chatPin));
-        if (!result.ok) throw new Error(result.error?.trim() || "Could not send this draft.");
-      } catch (error) {
-        failure = error ?? new Error("Could not send this draft.");
+    const operationBindingKey = operationBinding?.key ?? null;
+    if (operationInFlightRef.current) return;
+    if (hasUnsavedEdit(entry.id)) {
+      const owner = readCurrentOwner();
+      setMutationError(owner, SAVE_EDIT_FIRST_MESSAGE, owner.accountStamp, true, entry.id);
+      return;
+    }
+    await runDraftOperation("Could not send this draft.", "send", async ({ opOwner, opSeq }) => {
+      const isAuthorized = () => (
+        operationSeqRef.current === opSeq
+        && isAccountReadCurrent(opOwner.accountStamp)
+        && !hasUnsavedEdit(entry.id)
+        && operationBindingKey === opOwner.bindingKey
+        && isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
+      );
+      if (!isAuthorized()) return;
+      const outcome = await sendDraftNowWithGuards({
+        entryId: entry.id,
+        expected: draftVersionGuard(entry),
+        listDrafts: typeof window.ade?.agentChat?.drafts?.list === "function"
+          ? () => withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin))
+          : null,
+        sendNow: (payload) => withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.sendNow(payload, chatPin)),
+        isStillAuthorized: isAuthorized,
+      }).catch((error: unknown) => ({ status: "failed" as const, error }));
+      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
+      if (outcome.status === "superseded") {
+        if (sameDraftsFullOwner(opOwner, readCurrentOwner()) && hasUnsavedEdit(entry.id)) {
+          setMutationError(opOwner, EDITED_BEFORE_SEND_MESSAGE, opOwner.accountStamp, true, entry.id);
+        }
+        return;
       }
-      // Even a deferred claim advances the version. Return to the refreshed
-      // list unless the user typed or opened a different draft while waiting.
-      // An edit must keep the version it started from.
-      if (!stillHere()) return;
-      await refresh(operationBinding);
-      if (!stillHere()) return;
-      if (latestEditTextRef.current === entry.text) {
-        setOpenEntry((current) => current === selectedEntry ? null : current);
+      if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+        await refresh(operationBinding);
       }
-      if (failure !== undefined) throw failure;
+      if (sameDraftsFullOwner(opOwner, readCurrentOwner())) {
+        // Text typed into the open copy while the send was on its way stays
+        // open (nothing more is sent); an untouched copy closes.
+        const open = latestOpenEntryStateRef.current;
+        const edit = latestEditTextStateRef.current;
+        const typedMeanwhile = open != null
+          && edit != null
+          && open.entry.id === entry.id
+          && edit.entryId === entry.id
+          && edit.text !== open.entry.text;
+        if (!typedMeanwhile) {
+          setOpenEntryState((current) => (
+            current
+            && current.ownerKey === draftsOwnerStorageKey(opOwner)
+            && current.entry.id === entry.id
+            && current.ownerBindingKey === operationBindingKey
+            && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
+              ? null
+              : current
+          ));
+        }
+      }
+      // A failed manual send can advance the version too. Report it after
+      // refreshing the list, preserving edits against their original version.
+      if (outcome.status === "failed") throw outcome.error;
     });
-  }, [entriesOwnerBinding, refresh, runDraftOperation, selectedEntry]);
+  }, [entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
 
-  /** Copy a draft to the top of the list; the copy is a plain draft. */
-  const duplicate = useCallback(async (entry: DraftEntry, editedText?: string) => {
+  /**
+   * Copy a draft to the top of the list; the copy is a plain draft. With
+   * `text`, the copy takes that text: an edit whose row went away elsewhere
+   * becomes a new draft.
+   */
+  const duplicate = useCallback(async (entry: DraftEntry, text?: string) => {
     const operationBinding = entriesOwnerBinding;
-    const account = accountReadStamp();
-    const stillHere = () => isAccountReadCurrent(account)
-      && latestComposerMachineBindingRef.current?.key === operationBinding?.key;
-    await runDraftOperation("Could not duplicate this draft.", async () => {
-      const attachments = draftAttachments(entry);
-      if (draftAttachmentsUnavailable(entry) || draftAttachmentCount(entry) !== attachments.length) {
-        throw new Error("Connect to the computer with the images to save a copy.");
+    const operationBindingKey = operationBinding?.key ?? null;
+    if (operationInFlightRef.current) return;
+    if (text === undefined && hasUnsavedEdit(entry.id)) {
+      const owner = readCurrentOwner();
+      setMutationError(owner, SAVE_EDIT_FIRST_MESSAGE, owner.accountStamp, true, entry.id);
+      return;
+    }
+    // The copy would point at image files this computer does not have.
+    if (draftAttachmentsUnavailable(entry)) {
+      const owner = readCurrentOwner();
+      setMutationError(owner, IMAGES_ELSEWHERE_MESSAGE, owner.accountStamp, true);
+      return;
+    }
+    await runDraftOperation("Could not duplicate this draft.", "duplicate", async ({ opOwner, opSeq }) => {
+      if (
+        operationBindingKey !== opOwner.bindingKey
+        || !isDraftMutationAccountCurrent(opOwner.accountStamp)
+        || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
+      ) {
+        return;
       }
+      const entryAttachments = prepareSavedDraftAttachmentsForDuplicate(entry, operationBinding);
       let created: DraftEntry;
       try {
         created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
-          text: editedText ?? entry.text,
-          ...(attachments.length ? { attachments } : {}),
+          text: text ?? entry.text,
+          ...(entryAttachments.length ? { attachments: entryAttachments } : {}),
           provider: entry.provider,
           modelId: entry.modelId,
           originSessionId: entry.originSessionId ?? null,
         }, chatPin));
-      } catch (failure) {
-        // The host may have committed the copy before the reply was lost.
-        if (!stillHere()) return;
-        await refresh(operationBinding);
-        if (stillHere()) {
-          const reason = draftErrorMessage(failure, "Could not confirm the copy.");
-          setError(`${reason} Check Drafts for a copy before trying again.`);
-        }
-        return;
+        if (!created?.id?.trim() || created.id === entry.id) throw new Error("The computer did not confirm the copy.");
+      } catch (error) {
+        if (isDraftOperationSupersededError(error) || isDraftCreateRefused(error)) throw error;
+        // A lost reply doesn't tell us whether the host made a copy.
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) await refresh(operationBinding);
+        throw new Error("The copy may already exist. Check Drafts before trying again.");
       }
-      if (!stillHere()) return;
-      const confirmed = draftAttachments(created);
-      if (draftAttachmentsUnavailable(created) || confirmed.length !== attachments.length
-        || !attachments.every((item, index) => confirmed[index] && sameAttachment(item, confirmed[index]))) {
-        await refresh(operationBinding);
-        if (stillHere()) setError("The copy may be missing images. Check Drafts before trying again.");
-        return;
-      }
-      // Move the edit before showing the new row. A focus refresh could
-      // already have exposed it while create was waiting for its reply.
-      if (editedText !== undefined) {
-        setEdits((current) => {
-          const held = current.get(entry.id);
-          if (!held || (held.text !== editedText && current.has(created.id))) return current;
-          const next = new Map(current);
-          next.delete(entry.id);
-          if (held.text !== editedText) next.set(created.id, { base: created, text: held.text });
-          return next;
+      if (entryAttachments.length > 0) {
+        await confirmOrRollbackCreatedDraftAttachments({
+          expectedAttachments: entryAttachments,
+          created,
+          operationBinding,
+          sourceEntryId: entry.id,
+          canRollback: () => canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp),
+          failureMessage: text === undefined
+            ? "The copy could not be saved with all its images."
+            : "The copy could not be saved with all its images. Your edit is still here.",
         });
       }
-      setDraftSnapshot((current) => ({
-        ...current,
-        entries: [created, ...current.entries.filter((row) => row.id !== created.id)],
-      }));
-      if (editedText !== undefined || latestEditTextRef.current === entry.text) {
-        setOpenEntry((current) => current?.id === entry.id ? created : current);
+      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+        return;
       }
       await refresh(operationBinding);
+      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) return;
+      const ownerKey = draftsOwnerStorageKey(opOwner);
+      const stillShown = operationSeqRef.current === opSeq
+        && draftsVisibleRef.current
+        && menuOpenRef.current
+        && sameDraftsFullOwner(opOwner, readCurrentOwner());
+      if (text !== undefined) {
+        // Save as new: settle the old edit only now, after both waits. The
+        // new draft holds exactly `text`; typing that came after the press
+        // stays, now as an unsaved edit of the new draft. Other rows' edits
+        // and a row the person moved to stay as they are.
+        const oldKey = heldEditKey(ownerKey, entry.id);
+        const newKey = heldEditKey(ownerKey, created.id);
+        // An independent refresh can expose the copy before create answers.
+        // Never move later typing over another edit made on that copy.
+        const open = latestOpenEntryStateRef.current;
+        const edit = latestEditTextStateRef.current;
+        const copyOpen = open?.ownerKey === ownerKey && open.entry.id === created.id;
+        const heldAfter = (base: HeldDraftEdit, typed: string): HeldDraftEdit => ({ ...base, base: created, text: typed });
+        setHeldEdits((current) => {
+          const held = current[oldKey];
+          if (!held) return current;
+          if (held.text !== text && (current[newKey] || copyOpen)) return current;
+          const rest = withoutHeldEdit(current, oldKey);
+          return held.text === text ? rest : withHeldEdit(rest, newKey, heldAfter(held, held.text));
+        });
+        if (!open || open.ownerKey !== ownerKey || open.entry.id !== entry.id) return;
+        const typed = edit && edit.entryId === entry.id ? edit.text : text;
+        if (heldEditsRef.current[newKey] && typed !== text) return;
+        setMissingEntryId((current) => (current === entry.id ? null : current));
+        if (stillShown && !heldEditsRef.current[newKey]) {
+          if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
+          setOpenEntryState({ entry: created, ownerKey, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp });
+          setEditTextState({
+            entryId: created.id,
+            ownerBindingKey: operationBindingKey,
+            accountStamp: opOwner.accountStamp,
+            text: typed === text ? created.text : typed,
+          });
+          return;
+        }
+        if (typed !== text) {
+          setHeldEdits((current) => withHeldEdit(current, newKey, {
+            base: created,
+            text: typed,
+            ownerKey,
+            ownerBindingKey: operationBindingKey,
+            accountStamp: opOwner.accountStamp,
+          }));
+        }
+        setOpenEntryState((current) => (current?.entry.id === entry.id && current.ownerKey === ownerKey ? null : current));
+        setEditTextState((current) => (current?.entryId === entry.id ? null : current));
+        return;
+      }
+      if (stillShown) {
+        const open = latestOpenEntryStateRef.current;
+        if (open?.entry.id !== entry.id || hasUnsavedEdit(entry.id) || readHeldEdit(created.id)) return;
+        // Another row's unsaved edit stays in memory while the copy opens.
+        holdOpenEdit();
+        // The old panel goes away with the button that had focus: the copy takes it.
+        if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
+        setOpenEntryState({
+          entry: created,
+          ownerKey: draftsOwnerStorageKey(opOwner),
+          ownerBindingKey: operationBindingKey,
+          accountStamp: opOwner.accountStamp,
+        });
+        setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
+      }
     });
-  }, [entriesOwnerBinding, refresh, runDraftOperation, setError]);
+  }, [entriesOwnerBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, readHeldEdit, refresh, runDraftOperation, setMutationError]);
 
+  /**
+   * Open a row's detail. Reopening the row whose edit was left unsaved brings
+   * that edit back; any other row starts from its saved text.
+   */
+  const openDetail = useCallback((entry: DraftEntry) => {
+    const stamp = accountReadStamp();
+    setHighlightedIdForBinding(currentBindingKey, stamp, entry.id);
+    const open = latestOpenEntryStateRef.current;
+    if (open?.entry.id === entry.id && open.ownerKey === currentOwnerKey) return;
+    // Focus that was in the menu moves into the detail; focus in the composer stays.
+    if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
+    holdOpenEdit();
+    setMissingEntryId(null);
+    const held = readHeldEdit(entry.id);
+    if (held) {
+      setOpenEntryState({ entry: held.base, ownerKey: held.ownerKey, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp });
+      setEditTextState({ entryId: entry.id, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp, text: held.text });
+      setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(held.ownerKey, entry.id)));
+      return;
+    }
+    setOpenEntryState({ entry, ownerKey: currentOwnerKey, ownerBindingKey: currentBindingKey, accountStamp: stamp });
+    setEditTextState({ entryId: entry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: entry.text });
+  }, [currentBindingKey, currentOwnerKey, focusIsInMenu, holdOpenEdit, readHeldEdit, setHighlightedIdForBinding]);
+
+  /** Leave the detail; an unsaved edit is kept for when the row opens again. */
+  const leaveDetail = useCallback(() => {
+    const current = latestOpenEntryStateRef.current;
+    // Focus that was in the detail goes back to the row it showed.
+    if (current && focusIsInMenu()) focusRowAfterDetailRef.current = current.entry.id;
+    holdOpenEdit();
+    setEditTextState(null);
+    setOpenEntryState(null);
+  }, [focusIsInMenu, holdOpenEdit]);
+
+  /**
+   * Keys from the composer while the menu is open. Escape always dismisses
+   * (the detail first, then the menu). A filled composer keeps its own keys.
+   * The list can still navigate and preview, but cannot open or delete.
+   */
   const handleMenuKeyDown = useCallback((event: {
     key: string;
     metaKey: boolean;
     ctrlKey: boolean;
-  }): boolean => {
-    if (!menuOpen) return false;
+    repeat?: boolean;
+  }, menuTarget?: HTMLElement): boolean => {
+    if (!effectiveMenuOpen || !menuOpenRef.current) return false;
     if (event.key === "Escape") {
       if (openEntry) {
-        setOpenEntry(null);
+        leaveDetail();
         return true;
       }
-      setMenuOpen(false);
+      updateMenuOpen(false);
       return true;
     }
-    if (openEntry) return event.key === "Enter" || (event.key === "Backspace" && (event.metaKey || event.ctrlKey));
+    if (openEntry) return false;
+    const occupied = readCurrentDraft().length > 0 || latestAttachmentsRef.current.length > 0;
+    if (occupied && !menuTarget) return false;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (!visibleEntries.length) return true;
       const currentIndex = visibleEntries.findIndex((entry) => entry.id === highlightedEntry?.id);
       const direction = event.key === "ArrowDown" ? 1 : -1;
       const base = currentIndex >= 0 ? currentIndex : direction > 0 ? -1 : 0;
       const nextIndex = (base + direction + visibleEntries.length) % visibleEntries.length;
-      setHighlightedId(visibleEntries[nextIndex]?.id ?? null);
+      setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), visibleEntries[nextIndex]?.id ?? null);
       return true;
     }
-    if (event.key === "Enter" && highlightedEntry) {
-      setOpenEntry(highlightedEntry);
+    const rowKey = event.key === "Enter" || (event.key === "Backspace" && (event.metaKey || event.ctrlKey));
+    if (!rowKey) return false;
+    if (occupied && (event.metaKey || event.ctrlKey)) return true;
+    // A held key repeats: only the first press acts, so one press never
+    // deletes or opens a second row.
+    if (event.repeat) return true;
+    // Resolve the key's actual target, even if a render is pending.
+    // Never fall back to a different row for a detached edit.
+    const focusedId = menuTarget?.closest<HTMLElement>("[data-draft-row]")?.dataset.draftRow;
+    const row = menuTarget?.hasAttribute("data-draft-preview")
+      ? visibleEntries.find((entry) => entry.id === focusedId)
+      : highlightedEntry;
+    if (!row) return !!menuTarget;
+    const shown = menuRef.current?.querySelector(`[data-draft-row="${CSS.escape(row.id)}"]`);
+    if (!shown || !latestEntriesRef.current.some((entry) => entry.id === row.id)) return true;
+    if (event.key === "Backspace") {
+      void remove(row);
       return true;
     }
-    if (event.key === "Backspace" && (event.metaKey || event.ctrlKey) && highlightedEntry) {
-      if (!edits.has(highlightedEntry.id)) void remove(highlightedEntry);
+    if (event.metaKey || event.ctrlKey) {
+      void attach(row);
       return true;
     }
-    return false;
-  }, [edits, highlightedEntry, menuOpen, openEntry, remove, visibleEntries]);
+    openDetail(row);
+    return true;
+  }, [attach, currentBindingKey, effectiveMenuOpen, highlightedEntry, leaveDetail, openDetail, openEntry, remove, setHighlightedIdForBinding, updateMenuOpen, visibleEntries]);
 
   useImperativeHandle(ref, () => ({
     activate: () => {
       void save();
     },
     activatePreservingDraft: () => save(true),
-    activateScheduled: (input: DraftScheduleInput) => persistComposerDraft(input, false),
+    activateScheduled: (input: DraftScheduleInput, expectedOwner?: ComposerDraftsExpectedOwner) =>
+      persistComposerDraft(input, false, expectedOwner),
     // A history stash is consumed after its save resolves, maybe after the
     // composer moved on or unmounted: delete it on the machine that saved it.
     consume: (entry: DraftEntry) => {
       const savedOn = savedDraftBindingsRef.current.get(entry.id);
       savedDraftBindingsRef.current.delete(entry.id);
-      return remove(entry, savedOn ?? latestComposerMachineBindingRef.current);
+      return remove(entry, savedOn ?? latestComposerMachineBindingRef.current, true);
     },
     reload: () => {
       void refresh();
@@ -876,14 +2115,113 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     handleMenuKeyDown,
   }), [handleMenuKeyDown, persistComposerDraft, refresh, remove, save]);
 
-  const openDetail = useCallback((entry: DraftEntry) => {
-    setHighlightedId(entry.id);
-    setOpenEntry(entry);
-  }, []);
+  const toggleList = useCallback(() => {
+    if (menuOpenRef.current) {
+      updateMenuOpen(false);
+      return;
+    }
+    setQuery("");
+    setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), null);
+    updateMenuOpen(true);
+    void refresh();
+  }, [currentBindingKey, refresh, setHighlightedIdForBinding, updateMenuOpen]);
 
-  // The button reads only facts about the draft (empty or not), so it skips
-  // the keystrokes that do not change them.
+  // Keep the highlighted row on screen as the arrow keys move it.
+  const highlightedRowId = effectiveMenuOpen && !openEntry ? focusedEdit ?? highlightedEntry?.id ?? null : null;
+  useEffect(() => {
+    if (!highlightedRowId) return;
+    const row = menuRef.current?.querySelector<HTMLElement>(`[data-draft-row="${CSS.escape(highlightedRowId)}"]`);
+    row?.scrollIntoView?.({ block: "nearest" });
+  }, [highlightedRowId, focusedEdit]);
+
+  // Focus follows the panel: into the detail it opened, back to the row it
+  // left (else the highlighted row, the first row, the search, the menu).
+  const openEntryId = openEntry?.id ?? null;
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!effectiveMenuOpen || !menu) return;
+    if (openEntryId) {
+      if (!focusDetailOnOpenRef.current) return;
+      focusDetailOnOpenRef.current = false;
+      const field = menu.querySelector<HTMLTextAreaElement>("[data-draft-detail] textarea");
+      field?.focus();
+      field?.setSelectionRange(field.value.length, field.value.length);
+      return;
+    }
+    const rowId = focusRowAfterDetailRef.current;
+    if (!rowId) return;
+    focusRowAfterDetailRef.current = null;
+    const previewOf = (id: string | null | undefined) => (
+      id ? menu.querySelector<HTMLElement>(`[data-draft-row="${CSS.escape(id)}"] [data-draft-preview]`) : null
+    );
+    const target = previewOf(rowId)
+      ?? previewOf(highlightedRowId)
+      ?? menu.querySelector<HTMLElement>("[data-draft-preview]")
+      ?? menu.querySelector<HTMLElement>("input[type=search]")
+      ?? menu;
+    target.focus();
+  }, [effectiveMenuOpen, highlightedRowId, openEntryId]);
+
+  // A button that had focus can go away after its action (a save hides
+  // "Save changes"): focus then falls to the page, where Escape and the
+  // arrows do nothing. It goes back into the menu: the opened draft's text,
+  // else the highlighted row.
+  const focusInMenuRef = useRef(false);
+  const openSaveDirty = openEntry != null && editText !== openEntry.text;
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!effectiveMenuOpen || !menu || !focusInMenuRef.current) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const target = menu.querySelector<HTMLElement>("[data-draft-detail] textarea")
+      ?? (highlightedRowId
+        ? menu.querySelector<HTMLElement>(`[data-draft-row="${CSS.escape(highlightedRowId)}"] [data-draft-preview]`)
+        : null)
+      ?? menu.querySelector<HTMLElement>("[data-draft-preview]")
+      ?? menu;
+    target.focus();
+  }, [busy, effectiveMenuOpen, highlightedRowId, focusedEdit, openEntryId, openLiveState, openSaveDirty, detachedEditCount, entries.length]);
+  useEffect(() => {
+    if (!effectiveMenuOpen) {
+      focusInMenuRef.current = false;
+      setFocusedPreviewId(null);
+    }
+  }, [effectiveMenuOpen]);
+
+  // Closing the menu gives focus back to where it was when the menu opened,
+  // when the close left it nowhere (it was inside the menu).
+  const menuWasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = menuWasOpenRef.current;
+    menuWasOpenRef.current = effectiveMenuOpen;
+    if (effectiveMenuOpen && !wasOpen) {
+      const active = document.activeElement;
+      focusReturnRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+      // The composer forwards list shortcuts itself. Opening from the count
+      // button or the page needs a keyboard target inside the dialog.
+      if (!active || active === document.body || rootRef.current?.contains(active)) {
+        menuRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (effectiveMenuOpen || !wasOpen) return;
+    const target = focusReturnRef.current;
+    focusReturnRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    if (!draftsVisibleRef.current) return;
+    const fallback = rootRef.current?.querySelector<HTMLElement>("[data-drafts-count-button]")
+      ?? rootRef.current?.querySelector<HTMLElement>("button:not(:disabled)")
+      ?? null;
+    (target?.isConnected ? target : fallback)?.focus();
+  }, [effectiveMenuOpen]);
+
+  // The buttons read only facts about the draft (empty or not), so they skip
+  // the keystrokes that do not change them. The bookmark saves (or, with an
+  // empty composer, opens the list); the count beside it always opens the
+  // list, also while the composer holds text.
   const saveButton = useMemo(() => (renderButton ? (
+    <div className="flex items-center">
       <SmartTooltip
         forceEnabled
         content={{
@@ -899,43 +2237,93 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           aria-label={hasComposerContent
             ? "Save draft"
             : `Open ${entries.length} draft${entries.length === 1 ? "" : "s"}`}
-          aria-expanded={menuOpen}
-          disabled={disabled || busy || nothingToShow}
+          aria-expanded={hasComposerContent ? undefined : effectiveMenuOpen}
+          disabled={disabled || busy || (nothingToShow && !error)}
           className={cn(
             "relative inline-flex h-7 w-7 items-center justify-center rounded-lg transition-[color,background-color,transform] duration-150",
             "text-muted-fg/38 hover:bg-violet-500/[0.07] hover:text-violet-200/75",
-            menuOpen && "bg-violet-500/[0.09] text-violet-100/80",
+            effectiveMenuOpen && !hasComposerContent && "bg-violet-500/[0.09] text-violet-100/80",
+            error && !effectiveMenuOpen && "text-red-300/80",
             saveReceiptVisible && "text-emerald-200/80",
             "disabled:cursor-not-allowed disabled:opacity-35",
+            // A save in flight stays easy to see: a second press waits on it.
+            busy && "disabled:cursor-wait disabled:opacity-90",
           )}
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => void save()}
         >
           {busy ? (
             <SpinnerGap size={14} className="animate-spin" aria-hidden />
-          ) : saveReceiptVisible && !menuOpen ? (
+          ) : saveReceiptVisible && !effectiveMenuOpen ? (
             <Check key={saveReceiptKey} size={14} weight="bold" className="animate-in zoom-in-75 fade-in duration-150" aria-hidden />
           ) : (
             <BookmarkSimple size={14} weight={entries.length ? "fill" : "regular"} aria-hidden />
           )}
-          {entries.length > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-3.5 items-center justify-center rounded-full border border-[color:var(--chat-panel-border)] bg-[var(--chat-panel-bg)] px-1 font-mono text-[8px] font-bold leading-3.5 tabular-nums text-fg/68">
-              {entries.length}
-            </span>
-          ) : null}
         </button>
       </SmartTooltip>
-  ) : null), [busy, disabled, entries.length, hasComposerContent, menuOpen, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel]);
+      {entries.length + detachedEditCount > 0 ? (
+        <SmartTooltip
+          forceEnabled
+          content={{
+            label: "Open drafts",
+            description: detachedEditCount > 0
+              ? `${detachedEditCount} unsaved edit${detachedEditCount === 1 ? " waits" : "s wait"} for you.`
+              : needsYouCount > 0
+                ? `${needsYouCount} send${needsYouCount === 1 ? " needs" : "s need"} you.`
+                : "Find, preview and reopen saved drafts and scheduled sends.",
+          }}
+        >
+          <button
+            type="button"
+            aria-label={`Open drafts (${entries.length}${needsYouCount > 0 ? `, ${needsYouCount} need you` : ""}${detachedEditCount > 0 ? `, ${detachedEditCount} unsaved` : ""})`}
+            aria-expanded={effectiveMenuOpen}
+            aria-haspopup="dialog"
+            data-drafts-count-button=""
+            className={cn(
+              "-ml-0.5 inline-flex h-7 min-w-[22px] items-center justify-center rounded-lg px-1 font-mono text-[10px] font-semibold tabular-nums transition-colors",
+              needsYouCount > 0 || detachedEditCount > 0
+                ? "text-amber-200/80 hover:bg-amber-400/[0.10]"
+                : "text-muted-fg/55 hover:bg-violet-500/[0.07] hover:text-violet-100/80",
+              effectiveMenuOpen && "bg-violet-500/[0.09] text-violet-100/85",
+            )}
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={toggleList}
+          >
+            {entries.length + detachedEditCount}
+          </button>
+        </SmartTooltip>
+      ) : null}
+    </div>
+  ) : null), [busy, detachedEditCount, disabled, effectiveMenuOpen, entries.length, error, hasComposerContent, needsYouCount, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel, toggleList]);
+
+  const modLabel = shortcutLabel.replace(/\+?S$/i, "").replace(/\+$/, "") || "Ctrl";
+  const rowOpenBlock = (entry: DraftEntry): string | null => {
+    if (composerOccupied) return COMPOSER_NOT_EMPTY_MESSAGE;
+    if (draftAttachmentsUnavailable(entry)) return IMAGES_ELSEWHERE_MESSAGE;
+    if (hasUnsavedEdit(entry.id)) return SAVE_EDIT_FIRST_MESSAGE;
+    return null;
+  };
+  const filterChips = [
+    ["all", "All", entries.length],
+    ["drafts", "Drafts", plainDraftCount],
+    ["scheduled", "Scheduled", scheduledCount],
+    ["needs-you", "Needs you", needsYouCount],
+  ] as const;
+  const summaryParts = [
+    plainDraftCount ? `${plainDraftCount} unsent` : null,
+    scheduledCount ? `${scheduledCount} scheduled` : null,
+    needsYouCount ? `${needsYouCount} need${needsYouCount === 1 ? "s" : ""} you` : null,
+  ].filter(Boolean);
 
   return (
     <div
       ref={rootRef}
-      className={cn("relative shrink-0", renderButton ? "w-7" : "w-0")}
-      data-composer-drafts-idle={renderButton && nothingToShow && !menuOpen ? "" : undefined}
+      className={cn("relative shrink-0", renderButton ? "min-w-7" : "w-0")}
+      data-composer-drafts-idle={renderButton && nothingToShow && !effectiveMenuOpen && !error ? "" : undefined}
     >
       {saveButton}
 
-      {menuOpen ? (
+      {effectiveMenuOpen ? (
         // The composer's other menus anchor inside the named popover layer
         // rather than carrying their own fixed positioning and stacking
         // number; matching that keeps one idiom for the pane instead of two.
@@ -945,177 +2333,271 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           data-drafts-menu=""
           role="dialog"
           aria-label="Drafts"
-          className="pointer-events-auto absolute flex max-h-[calc(100vh-32px)] w-[min(380px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-fg/[0.09] bg-(color:--work-popover-bg) shadow-[0_24px_72px_-28px_rgba(0,0,0,0.95)] backdrop-blur-2xl"
-          style={{ left: menuPosition.left, top: menuPosition.top }}
+          tabIndex={-1}
+          onFocus={(event) => {
+            focusInMenuRef.current = true;
+            const target = event.target;
+            setFocusedPreviewId(target.hasAttribute("data-draft-preview")
+              ? target.closest<HTMLElement>("[data-draft-row]")?.dataset.draftRow ?? null
+              : null);
+          }}
+          onBlur={(event) => {
+            // Focus that moves out of the menu (not one that just disappears) is gone.
+            const next = event.relatedTarget as Node | null;
+            if (next && !menuRef.current?.contains(next)) {
+              focusInMenuRef.current = false;
+              setFocusedPreviewId(null);
+            }
+          }}
+          onKeyDown={(event) => {
+            // The detail and the search handle their own keys first.
+            if (event.defaultPrevented) return;
+            const target = event.target as HTMLElement;
+            const previewShortcut = target.hasAttribute("data-draft-preview")
+              && (event.ctrlKey || event.metaKey)
+              && (event.key === "Enter" || event.key === "Backspace");
+            if ((target === event.currentTarget || previewShortcut) && handleMenuKeyDown(event, target)) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              updateMenuOpen(false);
+              return;
+            }
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            if (!target.hasAttribute("data-draft-preview")) return;
+            const previews = Array.from(menuRef.current?.querySelectorAll<HTMLElement>("[data-draft-preview]") ?? []);
+            const next = previews[previews.indexOf(target) + (event.key === "ArrowDown" ? 1 : -1)];
+            if (!next) return;
+            event.preventDefault();
+            next.focus();
+          }}
+          className="pointer-events-auto absolute flex max-h-[min(560px,calc(100vh-32px))] w-[min(380px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-fg/[0.09] bg-(color:--work-popover-bg) shadow-[0_24px_72px_-28px_rgba(0,0,0,0.95)] backdrop-blur-2xl"
+          style={menuPosition}
         >
           {openEntry ? (
             <DraftDetailPanel
+              key={openEntry.id}
               entry={openEntry}
               text={editText}
-              onTextChange={(text) => changeEdit(openEntry, text)}
-              conflict={conflict}
-              savedEntry={savedEntry ?? null}
-              onRefresh={edit?.needsRefresh ? () => void refresh() : undefined}
-              onDiscard={() => {
-                changeEdit(openEntry, null);
-                setError(null);
-                if (edit?.needsRefresh) {
-                  setOpenEntry(null);
-                  void refresh();
-                }
-              }}
+              onTextChange={setEditText}
               busy={busy}
+              busyAction={busyAction}
+              liveState={openLiveState}
+              latestEntry={openLiveState === "changed" && liveOpenEntry ? liveOpenEntry : null}
+              openBlockedReason={composerOccupied
+                ? COMPOSER_NOT_EMPTY_MESSAGE
+                : draftAttachmentsUnavailable(openEntry)
+                  ? IMAGES_ELSEWHERE_MESSAGE
+                  : null}
               composerMachineBinding={entriesOwnerBinding}
-              onBack={() => setOpenEntry(null)}
-              onClose={() => { setOpenEntry(null); setMenuOpen(false); }}
-              onSaveEdit={(entry, text) => { void (conflict ? duplicate(entry, text) : saveEdit(entry, text)); }}
+              shortcutLabel={shortcutLabel}
+              onBack={leaveDetail}
+              onClose={() => { leaveDetail(); updateMenuOpen(false); }}
+              onSaveEdit={(entry, text) => { void saveEdit(entry, text); }}
+              onDiscardEdit={() => setEditText(openEntry.text)}
+              onLoadLatest={() => {
+                if (!liveOpenEntry) return;
+                setOpenEntryState((current) => (
+                  current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry } : current
+                ));
+                setEditTextState((current) => (
+                  current && current.entryId === liveOpenEntry.id ? { ...current, text: liveOpenEntry.text } : current
+                ));
+              }}
               onAttach={(entry) => { void attach(entry); }}
               onSendNow={(entry) => { void sendNow(entry); }}
               onDuplicate={(entry) => { void duplicate(entry); }}
+              onSaveAsNew={(entry, text) => { void duplicate(entry, text); }}
               onSchedule={onRequestSchedule ? (entry) => {
+                if (hasUnsavedEdit(entry.id)) return;
+                // A send from here cannot read images that live on another computer.
+                if (draftAttachmentsUnavailable(entry)) {
+                  const owner = readCurrentOwner();
+                  setMutationError(owner, IMAGES_ELSEWHERE_MESSAGE, owner.accountStamp, true);
+                  return;
+                }
                 onRequestSchedule(entry);
-                setOpenEntry(null);
-                setMenuOpen(false);
+                setOpenEntryState(null);
+                setEditTextState(null);
+                updateMenuOpen(false);
               } : undefined}
             />
           ) : (
             <>
-              <div className="border-b border-fg/[0.06] px-3.5 pt-2.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-sans text-[11px] font-semibold text-fg/82">Drafts</div>
-                    <div className="mt-0.5 font-sans text-[9.5px] text-muted-fg/42">Shared through this project’s {BRAND.NAME} runtime</div>
+              <div className="border-b border-fg/[0.06] px-3 pb-2 pt-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-sans text-[11.5px] font-semibold text-fg/85">
+                      Drafts
+                      {busy ? <SpinnerGap size={11} className="animate-spin text-muted-fg/50" aria-label="Working" /> : null}
+                    </div>
+                    <div className="mt-0.5 truncate font-sans text-[9.5px] text-muted-fg/45">
+                      {summaryParts.length ? summaryParts.join(" · ") : `Shared through this project’s ${BRAND.NAME} runtime`}
+                    </div>
                   </div>
                   <button
                     type="button"
-                    className="rounded-md px-1.5 py-1 font-sans text-[10px] text-muted-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/70"
-                    onClick={() => setMenuOpen(false)}
+                    aria-label="Close drafts"
+                    title="Close"
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-fg/50 transition-colors hover:bg-fg/[0.05] hover:text-fg/75"
+                    onClick={() => updateMenuOpen(false)}
                   >
-                    Close
+                    <X size={12} aria-hidden />
                   </button>
                 </div>
-                <div className="mt-2 flex items-center gap-1 pb-2">
-                  {([
-                    ["all", "All", entries.length],
-                    ["scheduled", "Scheduled", scheduledCount],
-                    ["needs-you", "Needs you", needsYouCount],
-                  ] as const).map(([value, label, count]) => (
+                {searchAvailable ? (
+                  <label className="mt-2 flex h-7 items-center gap-1.5 rounded-lg border border-fg/[0.08] bg-black/20 px-2 focus-within:border-violet-400/40">
+                    <MagnifyingGlass size={11} className="shrink-0 text-muted-fg/45" aria-hidden />
+                    <input
+                      type="search"
+                      value={query}
+                      placeholder="Find a draft"
+                      aria-label="Find a draft"
+                      className="min-w-0 flex-1 appearance-none bg-transparent font-sans text-[11px] text-fg/85 outline-none placeholder:text-muted-fg/40"
+                      onChange={(event) => setQuery(event.target.value)}
+                      onKeyDown={(event) => {
+                        // Only list movement and Escape here: Backspace and
+                        // the other keys edit the search text.
+                        if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter") {
+                          if (event.metaKey || event.ctrlKey) return;
+                          event.preventDefault();
+                          if (event.key === "Enter") {
+                            if (highlightedEntry) openDetail(highlightedEntry);
+                            return;
+                          }
+                          if (!visibleEntries.length) return;
+                          const currentIndex = visibleEntries.findIndex((entry) => entry.id === highlightedEntry?.id);
+                          const direction = event.key === "ArrowDown" ? 1 : -1;
+                          const base = currentIndex >= 0 ? currentIndex : direction > 0 ? -1 : 0;
+                          const nextIndex = (base + direction + visibleEntries.length) % visibleEntries.length;
+                          setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), visibleEntries[nextIndex]?.id ?? null);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (query) setQuery("");
+                          else updateMenuOpen(false);
+                        }
+                      }}
+                    />
+                  </label>
+                ) : null}
+                {listUnavailable ? null : <div className="mt-2 flex flex-wrap items-center gap-1" role="group" aria-label="Show">
+                  {filterChips.map(([value, label, count]) => (
                     <button
                       key={value}
                       type="button"
+                      aria-pressed={filter === value}
                       className={cn(
                         "rounded-full px-2 py-1 font-sans text-[10px] transition-colors",
                         filter === value
                           ? "bg-fg/[0.09] text-fg/85"
-                          : "text-muted-fg/48 hover:bg-fg/[0.04] hover:text-fg/70",
-                        value === "needs-you" && count > 0 && filter !== value && "text-amber-200/70",
+                          : "text-muted-fg/55 hover:bg-fg/[0.04] hover:text-fg/75",
+                        value === "needs-you" && count > 0 && filter !== value && "text-amber-200/75",
                       )}
+                      onPointerDown={(event) => event.preventDefault()}
                       onClick={() => setFilter(value)}
                     >
                       {label}
                       {count > 0 ? <span className="ml-1 font-mono text-[9px] tabular-nums opacity-70">{count}</span> : null}
                     </button>
                   ))}
-                </div>
+                </div>}
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-                {visibleEntries.length ? visibleEntries.map((entry) => {
-                  const highlighted = highlightedEntry?.id === entry.id;
-                  const source = providerLabel(entry);
-                  const entryAttachments = draftAttachments(entry);
-                  const attachmentCount = draftAttachmentCount(entry);
-                  const attachmentsUnavailable = draftAttachmentsUnavailable(entry);
-                  const imageAttachment = entryAttachments.find((attachment) => (
-                    attachment.type === "image" || attachment.type === "image-url"
-                  ));
-                  const attention = needsAttention(entry);
-                  const scheduled = isScheduledEntry(entry);
-                  return (
-                    <div
-                      key={entry.id}
-                      className={cn(
-                        "group flex cursor-default items-center gap-2.5 rounded-xl px-2.5 py-2 transition-colors",
-                        highlighted ? "bg-fg/[0.075]" : "hover:bg-fg/[0.04]",
-                      )}
-                      onMouseMove={() => setHighlightedId(entry.id)}
+              <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
+                {detachedEdits.length ? (
+                  <div role="group" aria-label="Unsaved edits">
+                    <div className="sticky top-0 z-[1] bg-(color:--work-popover-bg) px-2 pb-1 pt-2 font-sans text-[9.5px] font-semibold uppercase tracking-wide text-amber-200/60">
+                      Unsaved edits
+                      <span className="ml-1.5 font-mono tabular-nums opacity-70">{detachedEdits.length}</span>
+                    </div>
+                    {detachedEdits.map((held) => (
+                      <DetachedEditRow
+                        key={held.base.id}
+                        id={held.base.id}
+                        text={held.text}
+                        onPreview={() => openDetail(held.base)}
+                        onDiscard={() => setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(held.ownerKey, held.base.id)))}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+                {visibleSections.length ? visibleSections.map((section) => (
+                  <div key={section.key} role="group" aria-label={section.label}>
+                    <div className="sticky top-0 z-[1] bg-(color:--work-popover-bg) px-2 pb-1 pt-2 font-sans text-[9.5px] font-semibold uppercase tracking-wide text-muted-fg/45">
+                      {section.label}
+                      <span className="ml-1.5 font-mono tabular-nums opacity-70">{section.entries.length}</span>
+                    </div>
+                    {section.entries.map((entry) => (
+                      <DraftListRow
+                        key={entry.id}
+                        entry={entry}
+                        highlighted={highlightedEntry?.id === entry.id}
+                        busy={busy}
+                        binding={entriesOwnerBinding}
+                        unsavedEdit={hasUnsavedEdit(entry.id)}
+                        openBlock={{ reason: rowOpenBlock(entry) }}
+                        onHighlight={() => setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), entry.id)}
+                        onPreview={() => openDetail(entry)}
+                        onOpen={() => { void attach(entry); }}
+                        onDelete={() => { void remove(entry); }}
+                      />
+                    ))}
+                  </div>
+                )) : listUnavailable ? (
+                  <div className="px-3 py-7 text-center">
+                    <div className="font-sans text-[11px] text-fg/60">Drafts did not load</div>
+                    <div className="mt-1 font-sans text-[10px] leading-4 text-muted-fg/45">
+                      The list could not be read. Check the connection, then try again.
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="mt-2.5 inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg/[0.07] px-2.5 font-sans text-[11px] font-semibold text-fg/80 transition-colors hover:bg-fg/[0.11] disabled:cursor-default disabled:opacity-50"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => { void refresh(); }}
                     >
-                      {imageAttachment ? (
-                        <DraftImageThumbnail
-                          attachment={imageAttachment}
-                          composerMachineBinding={entriesOwnerBinding}
-                        />
-                      ) : attachmentCount ? (
-                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-fg/[0.08] bg-black/25 text-muted-fg/35">
-                          {attachmentsUnavailable ? <Image size={15} aria-hidden /> : <File size={15} aria-hidden />}
-                        </span>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="min-w-0 flex-1 text-left"
-                        onPointerDown={(event) => event.preventDefault()}
-                        onClick={() => openDetail(entry)}
-                        title={attachmentsUnavailable ? "Images unavailable on this machine" : undefined}
-                      >
-                        <div className="flex items-center gap-1.5">
-                          {attention ? (
-                            <WarningCircle size={12} className="shrink-0 text-amber-300/85" aria-hidden />
-                          ) : scheduled ? (
-                            <CalendarBlank size={12} className="shrink-0 text-violet-300/70" aria-hidden />
-                          ) : null}
-                          <span className="truncate font-sans text-[11.5px] leading-5 text-fg/78">
-                            {edits.has(entry.id) ? "Unsaved edit · " : ""}{draftEntryLabel(entry, entryAttachments)}
-                          </span>
-                        </div>
-                        <div className={cn(
-                          "mt-0.5 flex items-center gap-1.5 font-mono text-[9px]",
-                          attention ? "text-amber-200/60" : "text-muted-fg/38",
-                        )}>
-                          <span className="truncate">{draftMetaLine(entry)}</span>
-                          {attachmentCount ? (
-                            <>
-                              <span aria-hidden>·</span>
-                              <span>
-                                {attachmentCount} image{attachmentCount === 1 ? "" : "s"}
-                                {attachmentsUnavailable ? " elsewhere" : ""}
-                              </span>
-                            </>
-                          ) : null}
-                          {source ? <span aria-hidden>·</span> : null}
-                          {source ? <span>{source}</span> : null}
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="Delete draft"
-                        disabled={busy || edits.has(entry.id)}
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-fg/28 opacity-0 transition-[opacity,color,background-color] hover:bg-red-500/10 hover:text-red-300/75 focus:opacity-100 group-hover:opacity-100 disabled:opacity-30"
-                        onClick={() => void remove(entry)}
-                      >
-                        <Trash size={12} aria-hidden />
-                      </button>
+                      {busy ? <SpinnerGap size={12} className="animate-spin" aria-hidden /> : null}
+                      {busy ? "Loading…" : "Try again"}
+                    </button>
+                  </div>
+                ) : detachedEdits.length ? null : (
+                  <div className="px-3 py-7 text-center">
+                    <BookmarkSimple size={18} className="mx-auto text-muted-fg/28" aria-hidden />
+                    <div className="mt-2 font-sans text-[11px] text-fg/60">
+                      {activeQuery
+                        ? "No draft matches"
+                        : filter === "all"
+                          ? "No drafts yet"
+                          : filter === "drafts"
+                            ? "No unsent drafts"
+                            : filter === "scheduled"
+                              ? "Nothing scheduled"
+                              : "Nothing needs you"}
                     </div>
-                  );
-                }) : (
-                  <div className="px-3 py-6 text-center">
-                    <BookmarkSimple size={18} className="mx-auto text-muted-fg/24" aria-hidden />
-                    <div className="mt-2 font-sans text-[11px] text-fg/55">
-                      {filter === "all"
-                        ? "No drafts yet"
-                        : filter === "scheduled"
-                          ? "Nothing scheduled"
-                          : "Nothing needs you"}
-                    </div>
-                    <div className="mt-1 font-sans text-[10px] leading-4 text-muted-fg/38">
-                      {filter === "all"
-                        ? `Type a prompt and press ${shortcutLabel}.`
-                        : filter === "scheduled"
-                          ? "Use Scheduled send from the send menu to arm one."
-                          : "Blocked and missed sends show up here."}
+                    <div className="mt-1 font-sans text-[10px] leading-4 text-muted-fg/45">
+                      {activeQuery
+                        ? "Try other words, or clear the search."
+                        : filter === "all" || filter === "drafts"
+                          ? `Type a prompt and press ${shortcutLabel} to keep it here.`
+                          : filter === "scheduled"
+                            ? "Use Schedule send in the send menu to set one up."
+                            : "Blocked and missed sends show up here."}
                     </div>
                   </div>
                 )}
               </div>
+              {visibleEntries.length ? (
+                <div className="shrink-0 truncate border-t border-fg/[0.06] px-3 py-1.5 font-sans text-[9.5px] text-muted-fg/45">
+                  {composerOccupied
+                    ? "Your composer has text, so Open waits until you send, save or clear it."
+                    : `↑↓ choose · Enter preview · ${modLabel}+Enter open · ${modLabel}+Backspace delete · Esc close`}
+                </div>
+              ) : null}
             </>
           )}
 
@@ -1123,7 +2605,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             <Banner
               layout="inline"
               style={{ margin: 6 }}
-              model={{ id: "draft-error", tone: "error", title: error }}
+              model={currentMutationIsGuidance
+                ? { id: "draft-guidance", tone: "warning", title: error, report: false }
+                : { id: "draft-error", tone: "error", title: error }}
             />
           ) : null}
         </div>

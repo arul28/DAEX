@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { HELD_ATTACHMENT_PATH_PREFIX } from "../../../shared/cloudLaneLaunch";
+import { DRAFT_VALIDATION } from "../../../shared/draftValidation";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
 import {
@@ -100,34 +101,34 @@ function objectRecord(value: unknown): Record<string, unknown> {
 
 function normalizeAttachmentItem(candidate: unknown): AgentChatFileRef {
   if (!candidate || typeof candidate !== "object") {
-    throw new Error("Draft attachments are invalid.");
+    throw new Error(DRAFT_VALIDATION.invalidAttachments);
   }
   const attachment = candidate as Partial<AgentChatFileRef>;
   const path = typeof attachment.path === "string" ? attachment.path.trim() : "";
   if (!path || path.length > MAX_DRAFT_ATTACHMENT_PATH_CHARS) {
-    throw new Error("Draft attachment path is invalid.");
+    throw new Error(DRAFT_VALIDATION.invalidPath);
   }
   if (attachment.type === "image-url") {
     const url = typeof attachment.url === "string" ? attachment.url.trim() : "";
     if (!url || url !== path || url.length > MAX_DRAFT_ATTACHMENT_PATH_CHARS) {
-      throw new Error("Draft image URL is invalid.");
+      throw new Error(DRAFT_VALIDATION.invalidImageUrl);
     }
     let protocol: string;
     try {
       protocol = new URL(url).protocol;
     } catch {
-      throw new Error("Draft image URL is invalid.");
+      throw new Error(DRAFT_VALIDATION.invalidImageUrl);
     }
     if (protocol !== "https:" && protocol !== "http:") {
-      throw new Error("Draft image URL is invalid.");
+      throw new Error(DRAFT_VALIDATION.invalidImageUrl);
     }
     return { path: url, type: "image-url", url };
   }
   if (attachment.type !== "image") {
-    throw new Error("Draft attachment type is invalid.");
+    throw new Error(DRAFT_VALIDATION.invalidType);
   }
   if (path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
-    throw new Error("Draft image must be uploaded before saving.");
+    throw new Error(DRAFT_VALIDATION.uploadRequired);
   }
   return { path, type: "image" };
 }
@@ -135,7 +136,7 @@ function normalizeAttachmentItem(candidate: unknown): AgentChatFileRef {
 function normalizeAttachments(value: unknown): AgentChatFileRef[] {
   if (!Array.isArray(value)) return [];
   if (value.length > MAX_DRAFT_ATTACHMENTS) {
-    throw new Error(`A draft can include at most ${MAX_DRAFT_ATTACHMENTS} attachments.`);
+    throw new Error(DRAFT_VALIDATION.tooManyAttachments);
   }
   return value.map(normalizeAttachmentItem);
 }
@@ -502,30 +503,30 @@ type NormalizedSchedule = {
 function normalizeSchedule(value: unknown, nowMs = Date.now()): NormalizedSchedule {
   const args = objectRecord(value);
   const scheduledAt = typeof args.scheduledAt === "string" ? args.scheduledAt.trim() : "";
-  if (!scheduledAt) throw new Error("A scheduled send needs a fire time.");
+  if (!scheduledAt) throw new Error(DRAFT_VALIDATION.missingTime);
   const fireAt = Date.parse(scheduledAt);
   if (!Number.isFinite(fireAt)) {
-    throw new Error("A scheduled send needs a valid fire time.");
+    throw new Error(DRAFT_VALIDATION.invalidTime);
   }
   if (fireAt <= nowMs) {
-    throw new Error("A scheduled send must be set in the future.");
+    throw new Error(DRAFT_VALIDATION.pastTime);
   }
   if (fireAt - nowMs > MAX_DRAFT_SCHEDULE_LEAD_MS) {
-    throw new Error("A scheduled send cannot be more than a year away.");
+    throw new Error(DRAFT_VALIDATION.tooFarAhead);
   }
 
   const targetKind = asEnum(args.targetKind, TARGET_KINDS);
   if (!targetKind) {
-    throw new Error("A scheduled send needs a target: an existing chat or a new chat.");
+    throw new Error(DRAFT_VALIDATION.missingTarget);
   }
   const targetSessionId = optionalString(args.targetSessionId);
   const targetLaneId = optionalString(args.targetLaneId);
   // The target is always explicit: a schedule never guesses where to send.
   if (targetKind === "existing" && !targetSessionId) {
-    throw new Error("Choose the chat this send should go to.");
+    throw new Error(DRAFT_VALIDATION.missingChat);
   }
   if (targetKind === "new" && !targetLaneId) {
-    throw new Error("Choose the lane a new chat should start in.");
+    throw new Error(DRAFT_VALIDATION.missingLane);
   }
   // A brand-new chat has to be created with a real model, so require one here
   // rather than discovering the gap at fire time when nobody is watching. A
@@ -536,7 +537,7 @@ function normalizeSchedule(value: unknown, nowMs = Date.now()): NormalizedSchedu
     modelId: typeof args.modelId === "string" ? args.modelId : null,
   });
   if (targetKind === "new" && !newChatModel) {
-    throw new Error("Choose a model for the new chat.");
+    throw new Error(DRAFT_VALIDATION.missingModel);
   }
 
   const deliveryPolicy = asEnum(args.deliveryPolicy, DELIVERY_POLICIES) ?? "wait";
@@ -544,10 +545,10 @@ function normalizeSchedule(value: unknown, nowMs = Date.now()): NormalizedSchedu
   if (deliveryPolicy === "grace") {
     const raw = args.graceSeconds;
     if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1) {
-      throw new Error("A grace window needs a whole number of seconds.");
+      throw new Error(DRAFT_VALIDATION.invalidGrace);
     }
     if (raw > MAX_DRAFT_GRACE_SECONDS) {
-      throw new Error("A grace window cannot be longer than 24 hours.");
+      throw new Error(DRAFT_VALIDATION.longGrace);
     }
     graceSeconds = raw;
   }
@@ -623,19 +624,19 @@ export function createDraft(
     ? currentSiteId(db)
     : null;
   if (hasLocalImages && !attachmentOriginSiteId) {
-    throw new Error("Cannot save draft images without a local database site id.");
+    throw new Error(DRAFT_VALIDATION.missingSite);
   }
   const schedule = args.schedule == null || args.schedule === undefined
     ? null
     : normalizeSchedule(args.schedule);
   if (!text.trim() && attachments.length === 0) {
-    throw new Error("A draft cannot be empty.");
+    throw new Error(DRAFT_VALIDATION.empty);
   }
   if (text.length > MAX_DRAFT_TEXT_CHARS) {
-    throw new Error("This prompt is too large to save.");
+    throw new Error(DRAFT_VALIDATION.tooLarge);
   }
   if (schedule && countPendingScheduledDrafts(db) >= MAX_SCHEDULED_DRAFTS) {
-    throw new Error(`You can have at most ${MAX_SCHEDULED_DRAFTS} scheduled sends. Cancel one first.`);
+    throw new Error(DRAFT_VALIDATION.scheduleLimit);
   }
   if (!schedule && countPlainDrafts(db) >= MAX_DRAFTS) {
     pruneDraftRetention(db);
@@ -952,11 +953,11 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
   const patch: Partial<Record<DraftPatchColumn, SqlValue>> = {};
   if (typeof args.text === "string") {
     if (args.text.length > MAX_DRAFT_TEXT_CHARS) {
-      throw new Error("This prompt is too large to save.");
+      throw new Error(DRAFT_VALIDATION.tooLarge);
     }
     if (!args.text.trim() && parseAttachments(existing.attachments_json).items.length === 0) {
       // `createDraft` refuses an empty draft; an edit must not be the way in.
-      throw new Error("A draft cannot be empty.");
+      throw new Error(DRAFT_VALIDATION.empty);
     }
     patch.text = args.text;
   }
@@ -986,7 +987,7 @@ export function updateDraft(db: DraftDb, value: unknown, options: { byPerson?: b
     const existingStatus = asEnum(existing.status, DRAFT_STATUSES) ?? "draft";
     const wasPending = (PENDING_DRAFT_STATUSES as readonly string[]).includes(existingStatus);
     if (!wasPending && countPendingScheduledDrafts(db) >= MAX_SCHEDULED_DRAFTS) {
-      throw new Error(`You can have at most ${MAX_SCHEDULED_DRAFTS} scheduled sends. Cancel one first.`);
+      throw new Error(DRAFT_VALIDATION.scheduleLimit);
     }
     const schedule = normalizeSchedule(args.schedule);
     patch.kind = "scheduled";
@@ -1628,4 +1629,3 @@ export function nextWakeableDraftFireAt(
       && (minAt == null || fireAt >= minAt),
   );
 }
-

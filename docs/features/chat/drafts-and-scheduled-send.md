@@ -24,6 +24,8 @@ Both live in one synced table, `prompt_stashes`.
 | `apps/desktop/src/main/services/adeActions/registry.ts` | `chat.listDrafts` / `getDraft` / `createDraft` / `updateDraft` / `deleteDraft` / `claimDraft` / `sendDraftNow`. Writes call `refreshDraftScheduler`. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | Agent access (below). |
 | `apps/desktop/src/renderer/components/chat/ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Desktop Drafts control and schedule form. |
+| `apps/desktop/src/renderer/components/chat/DraftListRow.tsx`, `DraftDetailPanel.tsx`, `DraftImage.tsx`, `draftsFormat.ts` | List row, detail panel, lazy image thumbnail, grouping and search helpers. |
+| `apps/desktop/src/renderer/browserMockDrafts.ts` | Made-up drafts for the web preview: `?mockDrafts` (`=empty`, `=many`, `=one`), `mockDraftsSlow`, `mockDraftsListError`, `mockDraftsSaveError`, `mockDraftsEditError`, `mockDraftsEditConflict` (the first save of an edit finds a newer version), `mockDraftsRemote=<seconds>`, `mockDraftsAccountSwitch=<seconds>`. |
 | `apps/desktop/src/preload/preload.ts` (`agentChat.drafts.*`) | Renderer IPC, pinned to the runtime that owns the draft. |
 | `apps/ios/ADE/Views/Work/WorkDrafts.swift`, `WorkDraftScheduleSheet.swift` | iOS list and schedule sheet. |
 | `apps/ade-cli/src/cli.ts` | `daex drafts` (also `ade drafts`). |
@@ -115,13 +117,6 @@ before trying again.
 Even a temporary hold advances the draft version. After **Send now** the
 panel reloads the list so reopening the draft uses the current version.
 If you edited the text, the panel keeps your edit and its original version.
-If the saved draft changes or disappears, reopening it in the same composer
-keeps your text. **Save as new draft** makes an unscheduled copy. If the
-original is still scheduled, it will use the saved text without your edits.
-If a copy cannot be confirmed, check the refreshed list before trying again.
-**Discard edit** drops only your local edit. Edits stay in memory until the
-composer closes or you switch projects. Switching accounts clears remote
-edits and keeps edits for a local project on this computer.
 
 ## Scheduler
 
@@ -169,6 +164,56 @@ actions; there is no `daex sends`. A schedule needs `--target <session>` or
 Each `daex drafts now <id>` invocation reads the current version first.
 Running it again after a lost reply can resend an already delivered message.
 Check the target chat before repeating the command.
+
+## Desktop and web
+
+- The bookmark saves the composer (or opens the list when the composer is
+  empty). The count beside it always opens the list.
+- If the host might have scheduled the message but its reply was lost, the
+  composer keeps the text and images and warns you to check Drafts before
+  scheduling again. DAEX refreshes the list on the same computer and never
+  retries the save automatically.
+- The list groups rows as Needs you, Scheduled sends, Unsent drafts, and Sent
+  and cancelled. Filters and (from 7 rows) a search narrow it.
+- **Open** puts a draft into the composer with one click. It never replaces
+  composer text or images, and it never sends. An armed scheduled send has no
+  Open; Duplicate gives an editable copy.
+- A thumbnail reads an image only when the row is on screen and the image is
+  on this machine. Images on another machine show a plain tile.
+- An edit in the detail panel stays until Save. Duplicate, Schedule, Send now
+  and Open wait for Save, and they say why. Duplicate and Schedule also refuse
+  a draft whose images are on another computer.
+- An unsaved edit stays in memory when the person opens another draft, goes
+  back, hides the pane or goes to another chat. Each chat or scope holds its
+  own edit per machine, project and draft. Switching accounts clears remote
+  edits. Local Work edits stay with this computer's project, whether open
+  or in the list. These edits never go to disk.
+- A save from one chat changes only that chat's edit. The edit of another
+  chat keeps the version it started from, so it shows the conflict later.
+- If a draft comes back under a new id (an Open that the composer refused),
+  every edit of it on that machine moves to the new id. An edit of an older
+  version keeps its conflict.
+- Save reads the list first. If the row changed on another device, nothing is
+  saved. The panel shows **Their version**. **Save as new draft** keeps both
+  versions as separate drafts and leaves any original schedule alone.
+  **Replace with mine** saves over exactly the version shown. Pressing the
+  save shortcut again focuses the comparison. A refused save reads the list once, so the
+  conflict shows on the first failure. If the row is gone, its edit stays
+  under **Unsaved edits** with **Save as new draft** and **Copy text**. The
+  list stays open while it holds unsaved text.
+- **Save as new draft** clears the old edit only if its text is still the
+  text it saved. Text typed during the save follows the copy unless the copy
+  already has a separate edit. In that case both edits stay on their own rows.
+  If the reply is lost, the list refreshes and asks the person to check for a
+  copy before trying again.
+- **Send now** closes the panel, except when the person typed during the
+  send. Then the panel stays open with that text, and nothing sends again.
+- Arrows and Enter navigate and preview when the list has focus. Mod+Enter
+  and Mod+Backspace open or delete only with the composer empty and no
+  detail open. Any edit of the composer text closes
+  the list, and a held key acts once. A held send key in the composer
+  sends nothing after its first press, so it cannot send a draft it opened. Escape goes back to the row (focus
+  follows), then closes and gives focus back.
 
 ## iOS
 
