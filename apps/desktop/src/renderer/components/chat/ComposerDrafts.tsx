@@ -1672,6 +1672,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         await refresh(operationBinding);
+        // Text typed into the open copy while the send was on its way stays
+        // open (nothing more is sent); an untouched copy closes.
+        const open = latestOpenEntryStateRef.current;
+        const edit = latestEditTextStateRef.current;
+        const typedMeanwhile = open != null
+          && edit != null
+          && open.entry.id === entry.id
+          && edit.entryId === entry.id
+          && edit.text !== open.entry.text;
+        if (typedMeanwhile) return;
         setOpenEntryState((current) => (
           current
           && current.entry.id === entry.id
@@ -1722,20 +1732,59 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
-      // The saved copy now holds that text: the old edit has nothing left to keep.
-      if (text !== undefined) {
-        setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(draftsOwnerStorageKey(opOwner), entry.id)));
-        setMissingEntryId((current) => (current === entry.id ? null : current));
-      }
       await refresh(operationBinding);
-      if (
-        operationSeqRef.current === opSeq
+      if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) return;
+      const ownerKey = draftsOwnerStorageKey(opOwner);
+      const stillShown = operationSeqRef.current === opSeq
         && draftsVisibleRef.current
         && menuOpenRef.current
-        && sameDraftsFullOwner(opOwner, readCurrentOwner())
-      ) {
+        && sameDraftsFullOwner(opOwner, readCurrentOwner());
+      if (text !== undefined) {
+        // Save as new: settle the old edit only now, after both waits. The
+        // new draft holds exactly `text`; typing that came after the press
+        // stays, now as an unsaved edit of the new draft. Other rows' edits
+        // and a row the person moved to stay as they are.
+        const oldKey = heldEditKey(ownerKey, entry.id);
+        const newKey = heldEditKey(ownerKey, created.id);
+        const heldAfter = (base: HeldDraftEdit, typed: string): HeldDraftEdit => ({ ...base, base: created, text: typed });
+        setHeldEdits((current) => {
+          const held = current[oldKey];
+          if (!held) return current;
+          const rest = withoutHeldEdit(current, oldKey);
+          return held.text === text ? rest : withHeldEdit(rest, newKey, heldAfter(held, held.text));
+        });
+        const open = latestOpenEntryStateRef.current;
+        const edit = latestEditTextStateRef.current;
+        if (!open || open.ownerKey !== ownerKey || open.entry.id !== entry.id) return;
+        const typed = edit && edit.entryId === entry.id ? edit.text : text;
+        setMissingEntryId((current) => (current === entry.id ? null : current));
+        if (stillShown) {
+          if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
+          setOpenEntryState({ entry: created, ownerKey, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp });
+          setEditTextState({
+            entryId: created.id,
+            ownerBindingKey: operationBindingKey,
+            accountStamp: opOwner.accountStamp,
+            text: typed === text ? created.text : typed,
+          });
+          return;
+        }
+        if (typed !== text) {
+          setHeldEdits((current) => withHeldEdit(current, newKey, {
+            base: created,
+            text: typed,
+            ownerKey,
+            ownerBindingKey: operationBindingKey,
+            accountStamp: opOwner.accountStamp,
+          }));
+        }
+        setOpenEntryState((current) => (current?.entry.id === entry.id && current.ownerKey === ownerKey ? null : current));
+        setEditTextState((current) => (current?.entryId === entry.id ? null : current));
+        return;
+      }
+      if (stillShown) {
         // Another row's unsaved edit stays in memory while the copy opens.
-        if (text === undefined) holdOpenEdit();
+        holdOpenEdit();
         // The old panel goes away with the button that had focus: the copy takes it.
         if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
         setOpenEntryState({
@@ -1745,9 +1794,6 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           accountStamp: opOwner.accountStamp,
         });
         setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
-      } else if (text !== undefined) {
-        setOpenEntryState((current) => (current?.entry.id === entry.id ? null : current));
-        setEditTextState((current) => (current?.entryId === entry.id ? null : current));
       }
     });
   }, [entriesOwnerBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
