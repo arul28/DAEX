@@ -262,6 +262,7 @@ export async function waitForOpenCodeCatalog(
 const serverEntries = new Map<string, OpenCodeServerEntry>();
 const inFlightEntries = new Map<string, Promise<OpenCodeServerEntry>>();
 const protectedLaunchPorts = new Set<number>();
+const activeManagedPids = new Set<number>();
 
 async function findAvailablePort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
@@ -427,12 +428,24 @@ function activeManagedOpenCodePorts(): Set<number> {
   return ports;
 }
 
+function activeManagedOpenCodePids(): Set<number> {
+  const pids = new Set<number>(activeManagedPids);
+  for (const entry of serverEntries.values()) {
+    if (!entry.closed && entry.server.pid != null) pids.add(entry.server.pid);
+  }
+  return pids;
+}
+
 /** Reap servers a dead ADE left behind, never this process's live ones. */
 export async function recoverManagedOpenCodeOrphans(args: {
   force?: boolean;
   logger?: Logger | null;
 } = {}): Promise<OpenCodeOrphanRecoveryResult> {
-  return await recoverOrphans({ ...args, activePorts: activeManagedOpenCodePorts });
+  return await recoverOrphans({
+    ...args,
+    activePorts: activeManagedOpenCodePorts,
+    activePids: activeManagedOpenCodePids,
+  });
 }
 
 function unprotectLaunchPortForUrl(url: string): void {
@@ -618,6 +631,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
   // A long-lived server outlives any record of use: its copy stays while it runs.
   holdToolInstallsWhileRunning([launchSpec.executable], proc);
   if (proc.pid) {
+    activeManagedPids.add(proc.pid);
     const configFile = launchSpec.env.OPENCODE_CONFIG;
     writeManagedServerRecord({
       pid: proc.pid,
@@ -631,6 +645,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
   let output = "";
   let resolved = false;
   let handedOver = false;
+  let trackedListenerPid: number | null = null;
   const exited = new Promise<void>((resolve) => {
     if (proc.exitCode !== null || proc.signalCode !== null) resolve();
     else proc.once("exit", () => resolve());
@@ -665,6 +680,10 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       if (startupEnded) return;
       cleanupStartup();
       handedOver = true;
+      if (listenerPid != null) {
+        trackedListenerPid = listenerPid;
+        activeManagedPids.add(listenerPid);
+      }
       resolve({
         url,
         pid: listenerPid,
@@ -756,7 +775,11 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     };
 
     proc.on("exit", (code, signal) => {
-      if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
+      if (proc.pid) {
+        activeManagedPids.delete(proc.pid);
+        removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
+      }
+      if (trackedListenerPid != null) activeManagedPids.delete(trackedListenerPid);
       if (!handedOver) {
         cleanupStartup();
         let message = `Server exited with code ${code}`;
@@ -770,6 +793,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     });
 
     const onError = (error: Error): void => {
+      if (proc.pid) activeManagedPids.delete(proc.pid);
       cleanupStartup();
       reject(error);
     };
@@ -934,6 +958,7 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
         entry.streamAbort = abort;
         let lastActivityAt = Date.now();
         let sawActivity = false;
+        let sawConnected = false;
         let stalled = false;
         const watchdog = setInterval(() => {
           if (entry.closed || abort.signal.aborted || entry.listeners.size === 0) {
@@ -962,15 +987,22 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
           abort.abort();
         }, EVENT_STREAM_WATCHDOG_TICK_MS);
         watchdog.unref?.();
-        const onActivity = () => {
+        const touchActivity = () => {
           sawActivity = true;
           lastActivityAt = Date.now();
-          consecutiveStalls = 0;
+        };
+        const onActivity = () => {
+          touchActivity();
+          // Only post-connect traffic (keepalive comments or later frames) proves
+          // the stream stayed healthy after reconnect; initial `server.connected`
+          // must not reset a silence-stall loop.
+          if (sawConnected) consecutiveStalls = 0;
         };
         try {
           for await (const event of entry.client.event.subscribe({ signal: abort.signal, onActivity })) {
-            onActivity();
+            touchActivity();
             if (event.type === "server.connected") {
+              sawConnected = true;
               backoffMs = EVENT_STREAM_RETRY_MIN_MS;
               if (hadGap) {
                 hadGap = false;
@@ -984,6 +1016,7 @@ function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): 
               }
               continue;
             }
+            consecutiveStalls = 0;
             for (const listener of [...entry.listeners]) {
               try {
                 listener.onEvent(event);

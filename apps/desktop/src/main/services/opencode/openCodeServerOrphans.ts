@@ -14,6 +14,7 @@ import {
   parseProcessRows,
   processIsAlive,
   terminateOrphanProcess as terminateProcessOrphan,
+  type OrphanTerminationOutcome,
 } from "../shared/processOrphans";
 import { signalProcessGroup, terminateChildProcessTree } from "../shared/utils";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
@@ -691,27 +692,32 @@ function parseManagedOwnerPid(command: string): number | null {
  * grace period. Windows has no POSIX signals, so it uses a `taskkill /T /F`
  * tree kill on both passes; Unix escalates SIGTERM → SIGKILL.
  */
-async function terminateOrphanProcess(pid: number): Promise<boolean> {
-  const outcome = await terminateProcessOrphan(pid, {
+async function terminateOrphanProcess(
+  pid: number,
+  confirm?: (pid: number) => boolean,
+): Promise<OrphanTerminationOutcome> {
+  return await terminateProcessOrphan(pid, {
     platform: process.platform,
     graceMs: ORPHAN_RECOVERY_TERM_GRACE_MS,
     isAlive: (target) => openCodeProcesses.isProcessAlive(target),
     waitMs: (ms) => openCodeProcesses.waitForMs(ms),
     kill: (target, signal) => openCodeProcesses.killProcess(target, signal),
     killTree: (target) => openCodeProcesses.killProcessTree(target),
+    ...(confirm ? { confirm } : {}),
   });
-  return outcome === "exited";
 }
 
 /**
  * Reap managed servers whose owner is gone: by process listing first, then by
- * the on-disk registry. `activePorts` names the ports of this process's live
- * servers, which recovery must never touch.
+ * the on-disk registry. `activePorts` and `activePids` name this process's live
+ * or launching servers, which recovery must never touch (including if Windows
+ * recycles a recently-exited orphan PID into a concurrent launch).
  */
 export async function recoverManagedOpenCodeOrphans(args: {
   force?: boolean;
   logger?: Logger | null;
   activePorts: () => ReadonlySet<number>;
+  activePids?: () => ReadonlySet<number>;
 }): Promise<OpenCodeOrphanRecoveryResult> {
   if (orphanRecoveryPromise) {
     const inFlightResult = await orphanRecoveryPromise;
@@ -735,9 +741,15 @@ export async function recoverManagedOpenCodeOrphans(args: {
     const activePorts = args.activePorts();
     const commandByPid = new Map(snapshot.map((proc) => [proc.pid, proc.command]));
 
+    const isNotActivePid = (pid: number): boolean => !(args.activePids?.().has(pid) ?? false);
+
     for (const proc of snapshot) {
       if (proc.pid === process.pid) continue;
       if (!isManagedOpenCodeServeCommand(proc.command, configMarkers)) continue;
+      if (!isNotActivePid(proc.pid)) {
+        skippedPids.push(proc.pid);
+        continue;
+      }
 
       const ownerPid = parseManagedOwnerPid(proc.command);
       if (ownerPid === process.pid) {
@@ -758,13 +770,16 @@ export async function recoverManagedOpenCodeOrphans(args: {
         continue;
       }
 
-      if (!await terminateOrphanProcess(proc.pid)) {
+      const outcome = await terminateOrphanProcess(proc.pid, isNotActivePid);
+      if (outcome !== "exited") {
         skippedPids.push(proc.pid);
-        args.logger?.warn("opencode.server_orphan_recovery_failed", {
-          pid: proc.pid,
-          ownerPid,
-          ppid: proc.ppid,
-        });
+        if (outcome === "survived") {
+          args.logger?.warn("opencode.server_orphan_recovery_failed", {
+            pid: proc.pid,
+            ownerPid,
+            ppid: proc.ppid,
+          });
+        }
         continue;
       }
       handledPids.add(proc.pid);
@@ -785,6 +800,10 @@ export async function recoverManagedOpenCodeOrphans(args: {
     for (const { file, record } of readManagedServerRecords()) {
       if (record.pid === process.pid) continue;
       if (handledPids.has(record.pid)) continue;
+      if (!isNotActivePid(record.pid)) {
+        skippedPids.push(record.pid);
+        continue;
+      }
       if (!openCodeProcesses.isProcessAlive(record.pid)) {
         removeManagedServerRecord(record.pid);
         continue;
@@ -823,13 +842,16 @@ export async function recoverManagedOpenCodeOrphans(args: {
         skippedPids.push(record.pid);
         continue;
       }
-      if (!await terminateOrphanProcess(record.pid)) {
+      const outcome = await terminateOrphanProcess(record.pid, isNotActivePid);
+      if (outcome !== "exited") {
         skippedPids.push(record.pid);
-        args.logger?.warn("opencode.server_orphan_recovery_failed", {
-          pid: record.pid,
-          ownerPid: record.ownerPid,
-          source: "registry",
-        });
+        if (outcome === "survived") {
+          args.logger?.warn("opencode.server_orphan_recovery_failed", {
+            pid: record.pid,
+            ownerPid: record.ownerPid,
+            source: "registry",
+          });
+        }
         continue;
       }
       handledPids.add(record.pid);
