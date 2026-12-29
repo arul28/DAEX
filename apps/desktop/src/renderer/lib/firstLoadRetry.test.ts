@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureProblem } from "../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
+import { markExpected } from "../../shared/expectedError";
 import { runtimeActionReplyError } from "../../shared/runtimeActionReplyError";
 import {
   classifyFirstLoadError,
@@ -57,6 +58,35 @@ describe("firstLoadRetry", () => {
     expect(classifyFirstLoadError(new Error("SQLITE_CORRUPT: database disk image is malformed"))).toBe("database_io");
     expect(classifyFirstLoadError(new Error("Request timed out after 10000ms"))).toBe("timeout");
     expect(classifyFirstLoadError(new Error("Unexpected internal failure"))).toBe("other");
+    expect(classifyFirstLoadError(markExpected(new Error("The machine is not connected."), "network"))).toBe("network");
+    expect(classifyFirstLoadError(new Error("This machine didn't send this project's lanes. Reconnect, or open the project again."))).toBe("network");
+  });
+
+  it.each([
+    ["a marked network error", markExpected(new Error("The machine is not connected."), "network")],
+    ["a marked lanes fallback", markExpected(new Error("This machine didn't send this project's lanes. Reconnect, or open the project again."), "network")],
+    ["a legacy unmarked lanes fallback", new Error("This machine didn't send this project's lanes. Reconnect, or open the project again.")],
+  ])("keeps %s waiting without filing an issue", async (_name, failure) => {
+    const statuses: Array<FirstLoadFailureStatus | null> = [];
+    const stop = runFirstLoadWithRetry({
+      surface: "lanes",
+      targetId: null,
+      load: async () => { throw failure; },
+      onStatusChange: (status) => statuses.push(status),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(statuses[0]).toMatchObject({ kind: "waiting", errorClass: "network" });
+      expect(captureProblem).not.toHaveBeenCalled();
+      expect(forwardSignalToSentry).toHaveBeenCalledTimes(1);
+      expect(forwardSignalToSentry).toHaveBeenCalledWith(
+        "work.first_load_waiting",
+        expect.objectContaining({ errorClass: "network" }),
+        "lanes",
+      );
+    } finally {
+      stop();
+    }
   });
 
   it("surfaces deterministic backend errors as error (not waiting) and reports to Sentry on retry 2", async () => {
