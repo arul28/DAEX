@@ -136,6 +136,11 @@ type RuntimeCatalogScopeState = {
   // carry stale pre-refresh Cursor rows from an older host without `cursor:latest`.
   cursorWriteFenceSeq: number;
   cursorAppliedReadSeq: number;
+  // Cursor sources authoritatively proved empty since the last invalidation or
+  // non-empty write for that source. Used when an overlapping unrelated catalog
+  // arrives after a scoped empty probe so emptied capabilities are stripped
+  // while surviving opposite-source rows remain intact.
+  cursorEmptiedSources: Set<"sdk" | "cli">;
 };
 
 // Scopes are bounded by the project bindings a window has open, so this cap is
@@ -216,6 +221,7 @@ export function invalidateRuntimeCatalogScope(scopeKey: string): void {
   scope.invalidationGeneration += 1;
   scope.cursorWriteFenceSeq = 0;
   scope.cursorAppliedReadSeq = 0;
+  scope.cursorEmptiedSources.clear();
   scope.providerRefreshedAt.clear();
   scope.cursorSourceRefreshedAt.clear();
   notifyRuntimeCatalogChanged(scopeKey);
@@ -291,6 +297,7 @@ function runtimeCatalogScope(scopeKey: string): RuntimeCatalogScopeState {
     appliedFullForceReadSeq: 0,
     cursorWriteFenceSeq: 0,
     cursorAppliedReadSeq: 0,
+    cursorEmptiedSources: new Set(),
   };
   runtimeCatalogScopes.set(scopeKey, created);
   return created;
@@ -504,19 +511,105 @@ export function runtimeCatalogProviderIsFresh(
   return Boolean(refreshedAt && Date.now() - refreshedAt <= runtimeCatalogRefreshTtlMs(provider));
 }
 
+type CatalogCursorGroup = NonNullable<AgentChatModelCatalog["groups"]>[number];
+
+/**
+ * Strip capabilities for `emptiedSources` from a Cursor catalog group while
+ * retaining verified rows backed by an unaffected source.
+ */
+function stripCursorGroupSources(
+  cursorGroup: CatalogCursorGroup,
+  emptiedSources: ReadonlySet<"sdk" | "cli">,
+): CatalogCursorGroup | undefined {
+  if (emptiedSources.has("sdk") && emptiedSources.has("cli")) return undefined;
+  if (emptiedSources.size === 0) return cursorGroup;
+  const removedSource: "sdk" | "cli" = emptiedSources.has("sdk") ? "sdk" : "cli";
+  const survivingSource: "sdk" | "cli" = removedSource === "sdk" ? "cli" : "sdk";
+  const survivingLabel = survivingSource === "cli" ? " (Cursor CLI)" : " (Cursor chat)";
+  let changed = false;
+  const nextProviders: CatalogCursorGroup["providers"] = [];
+  for (const provider of cursorGroup.providers ?? []) {
+    const nextSubsections: typeof provider.subsections = [];
+    let modelCount = 0;
+    for (const subsection of provider.subsections ?? []) {
+      const nextModels: typeof subsection.models = [];
+      for (const model of subsection.models ?? []) {
+        if (model.cursorAvailability?.[survivingSource] !== true) {
+          changed = true;
+          continue;
+        }
+        const hadRemovedFlag = model.cursorAvailability?.[removedSource] === true;
+        if (!hadRemovedFlag) {
+          nextModels.push(model);
+        } else {
+          changed = true;
+          const description =
+            typeof model.description === "string" && model.description.endsWith(" (Cursor CLI + chat)")
+              ? `${model.description.slice(0, -" (Cursor CLI + chat)".length)}${survivingLabel}`
+              : model.description;
+          nextModels.push({
+            ...model,
+            ...(description !== undefined ? { description } : {}),
+            cursorAvailability: {
+              sdk: survivingSource === "sdk",
+              cli: survivingSource === "cli",
+            },
+          });
+        }
+      }
+      if (nextModels.length > 0) {
+        modelCount += nextModels.length;
+        nextSubsections.push(
+          nextModels.length === (subsection.models?.length ?? 0) && !changed
+            ? subsection
+            : { ...subsection, models: nextModels },
+        );
+      } else if ((subsection.models?.length ?? 0) > 0) {
+        changed = true;
+      }
+    }
+    if (nextSubsections.length > 0) {
+      nextProviders.push(
+        !changed && modelCount === provider.modelCount
+          ? provider
+          : { ...provider, modelCount, subsections: nextSubsections },
+      );
+    } else if ((provider.subsections?.length ?? 0) > 0) {
+      changed = true;
+    }
+  }
+  if (nextProviders.length === 0) return undefined;
+  if (!changed) return cursorGroup;
+  return { ...cursorGroup, providers: nextProviders };
+}
+
 function syncCatalogCursorGroup(
   catalog: AgentChatModelCatalog,
-  cursorGroup: NonNullable<AgentChatModelCatalog["groups"]>[number] | undefined,
+  existingCursorGroup: CatalogCursorGroup | undefined,
+  emptiedSources: ReadonlySet<"sdk" | "cli">,
 ): AgentChatModelCatalog {
   const groups = catalog.groups ?? [];
   const idx = groups.findIndex((group) => group.key === "cursor");
-  // Never re-add Cursor into a catalog that omitted it (e.g. provider disabled).
+  if (existingCursorGroup) {
+    if (idx >= 0 && groups[idx] === existingCursorGroup) return catalog;
+    const nextGroups = idx >= 0
+      ? [...groups.slice(0, idx), existingCursorGroup, ...groups.slice(idx + 1)]
+      : [...groups, existingCursorGroup];
+    return { ...catalog, groups: nextGroups };
+  }
   if (idx < 0) return catalog;
-  if (!cursorGroup) {
+  // The newer Cursor write omitted the group (e.g. scoped empty SDK probe).
+  // Remove only the emptied source(s) so verified opposite-source rows returned
+  // by an updated host (or still valid on an older host) survive without
+  // resurrecting emptied capabilities.
+  const survivingGroup = emptiedSources.size > 0
+    ? stripCursorGroupSources(groups[idx]!, emptiedSources)
+    : undefined;
+  if (!survivingGroup) {
     return { ...catalog, groups: [...groups.slice(0, idx), ...groups.slice(idx + 1)] };
   }
-  if (groups[idx] === cursorGroup) return catalog;
-  return { ...catalog, groups: [...groups.slice(0, idx), cursorGroup, ...groups.slice(idx + 1)] };
+  if (survivingGroup === groups[idx]) return catalog;
+  return { ...catalog, groups: [...groups.slice(0, idx), survivingGroup, ...groups.slice(idx + 1)] };
 }
 
 export function rememberRuntimeCatalog(
@@ -582,6 +675,7 @@ export function rememberRuntimeCatalog(
   // `cursor:all` snapshot it read before a newer Cursor refresh finished. Keep
   // the newer Cursor group intact without discarding the unrelated provider's
   // own updated rows.
+  const incomingHasCursor = (catalog.groups ?? []).some((group) => group.key === "cursor");
   let nextCatalog = catalog;
   const preserveNewerCursor =
     !isCursorRefresh
@@ -590,9 +684,11 @@ export function rememberRuntimeCatalog(
     && (isFullForce
       ? args.readSeq < scope.cursorAppliedReadSeq
       : args.readSeq <= scope.cursorWriteFenceSeq);
+  let restoredMissingCursor = false;
   if (preserveNewerCursor && scope.catalog) {
     const existingCursorGroup = (scope.catalog.groups ?? []).find((group) => group.key === "cursor");
-    nextCatalog = syncCatalogCursorGroup(catalog, existingCursorGroup);
+    restoredMissingCursor = Boolean(existingCursorGroup) && !incomingHasCursor;
+    nextCatalog = syncCatalogCursorGroup(catalog, existingCursorGroup, scope.cursorEmptiedSources);
   }
 
   scope.catalog = nextCatalog;
@@ -611,20 +707,35 @@ export function rememberRuntimeCatalog(
       scope.appliedFullForceReadSeq = args.readSeq;
     }
   }
+  const cursorFlavor = args.refreshProvider === "cursor" ? args.cursorSource : undefined;
+  const hasSdkRows = catalogContainsRefreshProvider(nextCatalog, "cursor", "sdk");
+  const hasCliRows = catalogContainsRefreshProvider(nextCatalog, "cursor", "cli");
   if ((isCursorRefresh || isFullForce) && nextCatalog.stale !== true) {
     scope.cursorWriteFenceSeq = Math.max(scope.cursorWriteFenceSeq, scope.nextReadSeq);
     if (args.readSeq !== undefined && args.readSeq > scope.cursorAppliedReadSeq) {
       scope.cursorAppliedReadSeq = args.readSeq;
     }
+    if (hasSdkRows) scope.cursorEmptiedSources.delete("sdk");
+    if (hasCliRows) scope.cursorEmptiedSources.delete("cli");
+    if (isCursorRefresh && cursorFlavor === "sdk") {
+      if (!hasSdkRows) scope.cursorEmptiedSources.add("sdk");
+    } else if (isCursorRefresh && cursorFlavor === "cli") {
+      if (!hasCliRows) scope.cursorEmptiedSources.add("cli");
+    } else if (!hasSdkRows && !hasCliRows) {
+      scope.cursorEmptiedSources.add("sdk");
+      scope.cursorEmptiedSources.add("cli");
+    }
   }
   // A cached read, or a host answer it flags stale, can be the very list the
   // invalidation was about, so only a fresh answer clears the mark.
   if (args.mode !== "cached" && nextCatalog.stale !== true) scope.invalidated = false;
-  const cursorFlavor = args.refreshProvider === "cursor" ? args.cursorSource : undefined;
   // A single-source Cursor catalog drops rows exclusive to the other source,
   // an unscoped Cursor refresh cannot prove both sources were probed without
   // wire provenance (dual-capable rows match both), and any catalog missing a
   // source's rows (empty probe or disabled provider) drops that source's TTL.
+  // When an overlapping unrelated response omitted Cursor without invalidation,
+  // retain the newer Cursor group on screen but drop its freshness TTL so the
+  // next picker open revalidates cheaply in case another window disabled it.
   if (isCursorRefresh) {
     if (cursorFlavor === "sdk") {
       scope.cursorSourceRefreshedAt.delete("cli");
@@ -633,11 +744,13 @@ export function rememberRuntimeCatalog(
     } else {
       scope.cursorSourceRefreshedAt.clear();
     }
+  } else if (restoredMissingCursor) {
+    scope.cursorSourceRefreshedAt.clear();
   }
-  if (!catalogContainsRefreshProvider(nextCatalog, "cursor", "sdk")) {
+  if (!hasSdkRows) {
     scope.cursorSourceRefreshedAt.delete("sdk");
   }
-  if (!catalogContainsRefreshProvider(nextCatalog, "cursor", "cli")) {
+  if (!hasCliRows) {
     scope.cursorSourceRefreshedAt.delete("cli");
   }
   if (nextCatalog.stale === true) {

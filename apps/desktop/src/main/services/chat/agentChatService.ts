@@ -107699,6 +107699,8 @@ export function createAgentChatService(args: {
     models: new Map<string, AgentChatModelInfo[]>(),
     latestCursor: null as CursorModelReadRecord | null,
     activeCursorKeys: new Set<string>(),
+    cursorOpSeq: 0,
+    emptyCursorSourceSeq: new Map<"sdk" | "cli", number>(),
   };
   let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
@@ -107710,11 +107712,17 @@ export function createAgentChatService(args: {
     removedSource: "sdk" | "cli",
   ): AgentChatModelInfo[] => {
     const otherSource: "sdk" | "cli" = removedSource === "sdk" ? "cli" : "sdk";
+    const otherLabel = otherSource === "cli" ? " (Cursor CLI)" : " (Cursor chat)";
     const retained: AgentChatModelInfo[] = [];
     for (const model of models) {
       if (model.cursorAvailability?.[otherSource] !== true) continue;
+      const description =
+        typeof model.description === "string" && model.description.endsWith(" (Cursor CLI + chat)")
+          ? `${model.description.slice(0, -" (Cursor CLI + chat)".length)}${otherLabel}`
+          : model.description;
       retained.push({
         ...model,
+        ...(description !== undefined ? { description } : {}),
         cursorAvailability: {
           sdk: otherSource === "sdk",
           cli: otherSource === "cli",
@@ -108525,10 +108533,13 @@ export function createAgentChatService(args: {
         models: new Map(),
         latestCursor: null,
         activeCursorKeys: new Set(),
+        cursorOpSeq: 0,
+        emptyCursorSourceSeq: new Map(),
       };
     }
     const currentReads = providerModelReads;
     const latestProviderModelReads = currentReads.models;
+    const cursorBuildStartSeq = currentReads.cursorOpSeq;
 
     const activateAllDynamic = mode === "force" && !refreshProvider;
     // A rebuild of every provider follows a stale catalog, not a person asking
@@ -108601,19 +108612,80 @@ export function createAgentChatService(args: {
         // working source's cached models.
         if (provider === "cursor") {
           const cursorKey = providerModelReadKey("cursor", requestedCursorSource);
-          if (shouldRefreshProvider("cursor")) {
-            latestProviderModelReads.set(cursorKey, read.models);
-            currentReads.activeCursorKeys.add(cursorKey);
+          if (providerIsDisabled("cursor")) {
+            // Provider was disabled mid-flight: line 108600 omits the group and
+            // clears freshness, so do not poison `emptyCursorSourceSeq` with a
+            // skipped probe before a later re-enable.
+          } else if (shouldRefreshProvider("cursor")) {
             const source: AgentChatCursorModelSource = requestedCursorSource ?? "all";
-            if (read.models.length > 0) {
-              currentReads.latestCursor = { models: read.models, source };
-            } else if (source === "all") {
-              currentReads.latestCursor = { models: [], source: "all" };
-              latestProviderModelReads.set("cursor:sdk", []);
-              latestProviderModelReads.set("cursor:cli", []);
-              currentReads.activeCursorKeys.add("cursor:sdk");
-              currentReads.activeCursorKeys.add("cursor:cli");
+            // Single-source probes read the other Cursor source passively from
+            // `cached-or-fallback`, so if an authoritative empty probe for the
+            // other source has landed (before or during this probe), strip that
+            // passive availability before storing or publishing. An `"all"`
+            // probe actively reads both sources, so strip a source only when an
+            // authoritative empty probe landed AFTER this build started.
+            let effectiveModels = read.models;
+            if (source === "cli") {
+              if (currentReads.emptyCursorSourceSeq.has("sdk")) {
+                effectiveModels = stripCursorSourceFromModels(effectiveModels, "sdk");
+              }
+            } else if (source === "sdk") {
+              if (currentReads.emptyCursorSourceSeq.has("cli")) {
+                effectiveModels = stripCursorSourceFromModels(effectiveModels, "cli");
+              }
             } else {
+              for (const s of ["sdk", "cli"] as const) {
+                if ((currentReads.emptyCursorSourceSeq.get(s) ?? 0) > cursorBuildStartSeq) {
+                  effectiveModels = stripCursorSourceFromModels(effectiveModels, s);
+                }
+              }
+            }
+            latestProviderModelReads.set(cursorKey, effectiveModels);
+            currentReads.activeCursorKeys.add(cursorKey);
+            if (source === "all") {
+              const hasSdk = effectiveModels.some((model) => model.cursorAvailability?.sdk === true);
+              const hasCli = effectiveModels.some((model) => model.cursorAvailability?.cli === true);
+              if (hasSdk) {
+                currentReads.emptyCursorSourceSeq.delete("sdk");
+              } else {
+                if (!currentReads.emptyCursorSourceSeq.has("sdk")) {
+                  currentReads.cursorOpSeq += 1;
+                  currentReads.emptyCursorSourceSeq.set("sdk", currentReads.cursorOpSeq);
+                }
+                latestProviderModelReads.set("cursor:sdk", []);
+                currentReads.activeCursorKeys.add("cursor:sdk");
+                const existingCli = latestProviderModelReads.get("cursor:cli");
+                if (existingCli) {
+                  latestProviderModelReads.set("cursor:cli", stripCursorSourceFromModels(existingCli, "sdk"));
+                }
+              }
+              if (hasCli) {
+                currentReads.emptyCursorSourceSeq.delete("cli");
+              } else {
+                if (!currentReads.emptyCursorSourceSeq.has("cli")) {
+                  currentReads.cursorOpSeq += 1;
+                  currentReads.emptyCursorSourceSeq.set("cli", currentReads.cursorOpSeq);
+                }
+                latestProviderModelReads.set("cursor:cli", []);
+                currentReads.activeCursorKeys.add("cursor:cli");
+                const existingSdk = latestProviderModelReads.get("cursor:sdk");
+                if (existingSdk) {
+                  latestProviderModelReads.set("cursor:sdk", stripCursorSourceFromModels(existingSdk, "cli"));
+                }
+              }
+              currentReads.latestCursor = hasSdk && hasCli
+                ? { models: effectiveModels, source: "all" }
+                : hasSdk
+                  ? { models: effectiveModels, source: "sdk" }
+                  : hasCli
+                    ? { models: effectiveModels, source: "cli" }
+                    : { models: [], source: "all" };
+            } else if (effectiveModels.length > 0) {
+              currentReads.emptyCursorSourceSeq.delete(source);
+              currentReads.latestCursor = { models: effectiveModels, source };
+            } else {
+              currentReads.cursorOpSeq += 1;
+              currentReads.emptyCursorSourceSeq.set(source, currentReads.cursorOpSeq);
               const otherSource: "sdk" | "cli" = source === "sdk" ? "cli" : "sdk";
               if (!currentReads.latestCursor || currentReads.latestCursor.source === source) {
                 currentReads.latestCursor = { models: [], source };
@@ -108635,7 +108707,11 @@ export function createAgentChatService(args: {
               }
             }
           } else if (!currentReads.activeCursorKeys.has(cursorKey)) {
-            latestProviderModelReads.set(cursorKey, read.models);
+            let passiveModels = read.models;
+            for (const emptiedSource of currentReads.emptyCursorSourceSeq.keys()) {
+              passiveModels = stripCursorSourceFromModels(passiveModels, emptiedSource);
+            }
+            latestProviderModelReads.set(cursorKey, passiveModels);
           }
         } else {
           latestProviderModelReads.set(providerModelReadKey(provider, requestedCursorSource), read.models);
@@ -108662,7 +108738,8 @@ export function createAgentChatService(args: {
 
     // Read after the inventory step, so this build's own probe of OpenCode or
     // Copilot does not mark the catalog it is building stale.
-    const inputsKeyAtBuild = modelCatalogInputsKey(modelsGenerationAtStart, effectiveConfig);
+    const openCodeInvGenAtBuild = openCodeInventoryGeneration(projectRoot);
+    const openCodeInstalledAtBuild = openCodeInstalledForCatalog();
     const copilotGenAtBuild = copilotModelCatalogGeneration();
 
     const descriptorInfo = new Map<string, { provider: ModelProviderGroup; info: AgentChatModelInfo }>();
@@ -108683,6 +108760,13 @@ export function createAgentChatService(args: {
     if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
     }
+    const effectiveConfigAtPublish = projectConfigService.get().effective;
+    const inputsKeyAtBuild = [
+      modelsGenerationAtStart,
+      openCodeInvGenAtBuild,
+      openCodeInstalledAtBuild ? "oc" : "-",
+      [...(effectiveConfigAtPublish.ai?.disabledProviders ?? [])].sort().join(","),
+    ].join("|");
     // Builds run side by side, and a Refresh waiting on a provider's discovery
     // can finish after another build already read some provider again. Source-
     // specific Cursor requests (`"sdk"` / `"cli"`) stay scoped to their own
@@ -108712,6 +108796,16 @@ export function createAgentChatService(args: {
         return { provider, models };
       }
     });
+    // If Cursor was disabled when this build started and re-enabled before
+    // publication (with an active Cursor probe already recorded), include the
+    // current Cursor rows so this build does not publish a stale missing group.
+    if (
+      !providerIsDisabled("cursor")
+      && publishedCursorRead.models.length > 0
+      && !modelsByProvider.some((entry) => entry.provider === "cursor")
+    ) {
+      modelsByProvider.push({ provider: "cursor", models: publishedCursorRead.models });
+    }
     for (const { provider, models } of modelsByProvider) {
       for (const info of models) {
         const descriptor =

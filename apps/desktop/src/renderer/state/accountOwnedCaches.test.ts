@@ -715,57 +715,139 @@ describe("persisted lane cache of another machine's copy", () => {
         await pOldFull;
         expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
 
-        // Old-host empty Cursor SDK omitting the Cursor group completely: overlapping slower unrelated
-        // refresh carrying stale Cursor rows must NOT resurrect them or leave SDK/CLI marked fresh.
-        const pSlowUnrelatedEmpty = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        // Older-host empty Cursor SDK omitting the Cursor group completely:
+        // - If overlapping slower unrelated refresh carries ONLY SDK-exclusive stale rows, nothing resurrects.
+        // - If it carries mixed dual + SDK-exclusive stale rows, SDK-exclusive rows drop and dual loses sdk:true
+        //   while verified CLI-capable rows survive without marking SDK fresh.
+        // - If an updated host returns surviving opposite-source (CLI) rows, the renderer retains them intact.
+        const sdkOnlyModels = [
+          { id: "cursor/sdk-new", cursorAvailability: { sdk: true, cli: false } },
+        ];
+        const survivingCliModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: false, cli: true } },
+          { id: "cursor/cli-only", cursorAvailability: { sdk: false, cli: true } },
+        ];
+        const pSlowUnrelatedSdkOnly = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
         const pEmptySdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
         cursorReads[10]!.resolve(makeCatalog("empty-sdk-no-cursor-group", ["claude"]));
         await pEmptySdk;
         expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
-        cursorReads[9]!.resolve(makeCursorCatalog("stale-copilot-with-cursor", sdkModels, ["copilot"]));
-        await pSlowUnrelatedEmpty;
+        cursorReads[9]!.resolve(makeCursorCatalog("stale-copilot-sdk-only", sdkOnlyModels, ["copilot"]));
+        await pSlowUnrelatedSdkOnly;
         expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
         expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
 
+        // Updated host returning surviving CLI rows on a stalled unrelated refresh across empty SDK probe
+        // (and older host returning mixed stale all rows): surviving CLI rows retained, zero sdk:true rows.
+        const pSlowSurvivingCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptySdk2 = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[12]!.resolve(makeCatalog("empty-sdk-2", ["claude"]));
+        await pEmptySdk2;
+        cursorReads[11]!.resolve(makeCursorCatalog("updated-host-surviving-cli", survivingCliModels, ["copilot"]));
+        await pSlowSurvivingCli;
+        const survivingAfterSdk = (catalogCache.getSharedRuntimeCatalog(cursorScope)?.groups ?? [])
+          .find((g) => g.key === "cursor")
+          ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models)) ?? [];
+        expect(survivingAfterSdk.map((m) => m.id)).toEqual(["cursor/shared", "cursor/cli-only"]);
+        expect(survivingAfterSdk.every((m) => m.cursorAvailability?.cli === true && m.cursorAvailability?.sdk === false)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+
+        // Older host mixed stale dual + sdk-only after empty SDK probe: sdk-only dropped, dual stripped to cli-only.
+        const pSlowMixedOldHost = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptySdk3 = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[14]!.resolve(makeCatalog("empty-sdk-3", ["claude"]));
+        await pEmptySdk3;
+        cursorReads[13]!.resolve(makeCursorCatalog("old-host-mixed", sdkModels, ["copilot"]));
+        await pSlowMixedOldHost;
+        const strippedMixed = (catalogCache.getSharedRuntimeCatalog(cursorScope)?.groups ?? [])
+          .find((g) => g.key === "cursor")
+          ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models)) ?? [];
+        expect(strippedMixed.map((m) => m.id)).toEqual(["cursor/shared"]);
+        expect(strippedMixed[0]?.cursorAvailability).toEqual({ sdk: false, cli: true });
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+
+        // Empty unscoped Cursor refresh (`all`) empties BOTH sources: stale unrelated rows dropped completely.
+        const pSlowAfterEmptyAll = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptyAll = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor" });
+        cursorReads[16]!.resolve(makeCatalog("empty-all", ["claude"]));
+        await pEmptyAll;
+        cursorReads[15]!.resolve(makeCursorCatalog("stale-after-empty-all", staleAllModels, ["copilot"]));
+        await pSlowAfterEmptyAll;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+
         // Settings unscoped Cursor refresh overlapping single-source refresh (both orders) must
         // conservatively avoid certifying the unprobed Cursor source from a dual-capable row.
         const pUnscopedFirst = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor" });
         const pSdkOverlap = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
-        cursorReads[12]!.resolve(makeCursorCatalog("sdk-overlap", sdkModels));
+        cursorReads[18]!.resolve(makeCursorCatalog("sdk-overlap", sdkModels));
         await pSdkOverlap;
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
-        cursorReads[11]!.resolve(makeCursorCatalog("unscoped-from-sdk", sdkModels));
+        cursorReads[17]!.resolve(makeCursorCatalog("unscoped-from-sdk", sdkModels));
         await pUnscopedFirst;
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
 
         const pCliOverlap = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
         const pUnscopedSecond = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor" });
-        cursorReads[14]!.resolve(makeCursorCatalog("unscoped-from-cli", cliModels));
+        cursorReads[20]!.resolve(makeCursorCatalog("unscoped-from-cli", cliModels));
         await pUnscopedSecond;
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
-        cursorReads[13]!.resolve(makeCursorCatalog("cli-overlap", cliModels));
+        cursorReads[19]!.resolve(makeCursorCatalog("cli-overlap", cliModels));
         await pCliOverlap;
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(true);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
 
-        // Disabling Cursor while an unrelated refresh is in flight: catalog omitting Cursor
-        // must NOT have Cursor re-added or left marked fresh by syncCatalogCursorGroup.
-        const pDisabledUnrelated = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
-        const pSdkBeforeDisable = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
-        cursorReads[16]!.resolve(makeCursorCatalog("sdk-before-disable", sdkModels));
-        await pSdkBeforeDisable;
-        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
-        cursorReads[15]!.resolve(makeCatalog("copilot-after-cursor-disabled", ["copilot"]));
-        await pDisabledUnrelated;
+        // Older unrelated response omitting Cursor (e.g. cold boot / older host / re-enable) finishing
+        // AFTER a newer successful SDK or CLI publication must NOT erase it (both start orders), while
+        // clearing Cursor freshness conservatively so a silent other-window disable revalidates next open.
+        const pOlderOmitSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pNewerSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[22]!.resolve(makeCursorCatalog("newer-sdk-before-omit", sdkModels));
+        await pNewerSdk;
+        cursorReads[21]!.resolve(makeCatalog("older-copilot-no-cursor", ["copilot"]));
+        await pOlderOmitSdk;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+
+        const pNewerCliFirst = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+        const pOverlappingOmitCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        cursorReads[23]!.resolve(makeCursorCatalog("newer-cli-before-omit", cliModels));
+        await pNewerCliFirst;
+        cursorReads[24]!.resolve(makeCatalog("overlapping-copilot-no-cursor", ["copilot"]));
+        await pOverlappingOmitCli;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/cli-only"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        // Authoritative disablement in Settings invalidates the scope: pre-disable in-flight reads are
+        // dropped and the post-disable catalog cleanly removes Cursor with zero speculative restoration.
+        const pPreDisableUnrelated = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        catalogCache.invalidateRuntimeCatalogScope(cursorScope);
+        const pPostDisableRefresh = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force" });
+        cursorReads[26]!.resolve(makeCatalog("post-disable-catalog", ["claude", "copilot"]));
+        await pPostDisableRefresh;
+        cursorReads[25]!.resolve(makeCursorCatalog("pre-disable-copilot-stale", sdkModels, ["copilot"]));
+        await pPreDisableUnrelated;
         expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
         expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        // Non-overlapping other-window disablement (started after Cursor write finished) also drops Cursor immediately.
+        const pReenabledSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[27]!.resolve(makeCursorCatalog("reenabled-sdk", sdkModels));
+        await pReenabledSdk;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+        const pAfterOtherWindowDisable = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        cursorReads[28]!.resolve(makeCatalog("other-window-disabled", ["copilot"]));
+        await pAfterOtherWindowDisable;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
         expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
       } finally {
         unregisterCursor();

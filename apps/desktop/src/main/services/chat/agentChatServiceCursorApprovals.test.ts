@@ -803,6 +803,197 @@ describe("Cursor approval cards", () => {
           }
         }
       }
+
+      // 6) Unrelated refresh stalled across an empty scoped Cursor probe (both SDK and CLI):
+      //    updated host returns the surviving opposite source, and the renderer MUST retain it
+      //    while stripping emptied capabilities and keeping the emptied source stale.
+      for (const emptied of ["sdk", "cli"] as const) {
+        const surviving: "sdk" | "cli" = emptied === "sdk" ? "cli" : "sdk";
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        const { service } = createService();
+        const scopeKey = `stalled-unrelated-empty|${emptied}`;
+        const scopeSerial = reserveRuntimeCatalogScope(scopeKey);
+        let ocStarted!: () => void;
+        let ocRelease!: () => void;
+        const ocProbing = new Promise<void>((r) => { ocStarted = r; });
+        const ocBlocked = new Promise<void>((r) => { ocRelease = r; });
+        vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+          ocStarted();
+          await ocBlocked;
+          return { modelIds: [], providers: [], descriptors: [], error: null };
+        });
+        try {
+          const allCat = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+          rememberRuntimeCatalog(allCat, { mode: "force", refreshProvider: "cursor", scopeKey, scopeSerial, readSeq: beginRuntimeCatalogRead(scopeKey) });
+
+          const seqUnrelated = beginRuntimeCatalogRead(scopeKey);
+          const pUnrelated = service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          await ocProbing;
+
+          if (emptied === "sdk") sdkState = [];
+          else cliState = [];
+          const seqEmpty = beginRuntimeCatalogRead(scopeKey);
+          const emptyCat = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: emptied });
+          rememberRuntimeCatalog(emptyCat, { mode: "force", refreshProvider: "cursor", cursorSource: emptied, scopeKey, scopeSerial, readSeq: seqEmpty });
+          expect(cursorModelsOf(emptyCat)).toEqual([]);
+
+          ocRelease();
+          const unrelatedCat = await pUnrelated;
+          const visible = rememberRuntimeCatalog(unrelatedCat, {
+            mode: "force",
+            refreshProvider: "opencode",
+            scopeKey,
+            scopeSerial,
+            readSeq: seqUnrelated,
+          });
+          const expectedIds = [`cursor/${surviving}-only`, "cursor/dual"].sort();
+          for (const cat of [unrelatedCat, visible, getSharedRuntimeCatalog(scopeKey)!]) {
+            const models = cursorModelsOf(cat);
+            expect(models.map((m) => m.id).sort()).toEqual(expectedIds);
+            expect(models.every((m) => m.cursorAvailability?.[surviving] === true && m.cursorAvailability?.[emptied] === false)).toBe(true);
+          }
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: emptied })).stale).toBe(true);
+          expect(runtimeCatalogProviderIsFresh("cursor", emptied, scopeKey)).toBe(false);
+        } finally {
+          ocRelease?.();
+          vi.mocked(probeOpenCodeProviderInventory).mockResolvedValue({ modelIds: [], providers: [], descriptors: [], error: null });
+          service.forceDisposeAll();
+        }
+      }
+
+      // 7) Slow single-source Cursor probe started with cached opposite-source availability,
+      //    intervening authoritative empty opposite-source probe completes, then slow probe
+      //    releases (both CLI+empty SDK and SDK+empty CLI): dual row must NOT regain the
+      //    emptied source's availability on host or after a subsequent unrelated refresh,
+      //    and must recover cleanly once a later non-empty probe succeeds.
+      for (const slowSource of ["cli", "sdk"] as const) {
+        const emptiedSource: "sdk" | "cli" = slowSource === "cli" ? "sdk" : "cli";
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        const { service } = createService();
+        let slowStarted!: () => void;
+        let slowRelease!: () => void;
+        const slowProbing = new Promise<void>((r) => { slowStarted = r; });
+        const slowBlocked = new Promise<void>((r) => { slowRelease = r; });
+        let gatedSlow = false;
+        const gateSlowProbe = async (mode?: string) => {
+          if (!gatedSlow && mode === "probe") {
+            gatedSlow = true;
+            slowStarted();
+            await slowBlocked;
+          }
+          return slowSource === "cli" ? [...cliState] : [...sdkState];
+        };
+        try {
+          // Warm both sources first.
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+
+          // Start slow single-source probe (its passive opposite read resolves immediately with cached dual).
+          if (slowSource === "cli") {
+            cliSpy.mockImplementation(async (_arg, opts) => gateSlowProbe(opts?.mode));
+          } else {
+            sdkSpy.mockImplementation(async (_arg, opts) => gateSlowProbe(opts?.mode));
+          }
+          const pSlow = service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: slowSource });
+          await slowProbing;
+
+          // Authoritative empty probe for the opposite source completes while slow probe is in flight.
+          if (emptiedSource === "sdk") sdkState = [];
+          else cliState = [];
+          const emptyCat = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: emptiedSource });
+          expect(cursorModelsOf(emptyCat)).toEqual([]);
+
+          // Release slow probe: dual must retain only `slowSource: true` and `emptiedSource: false`.
+          slowRelease();
+          const slowCat = await pSlow;
+          const afterSlow = cursorModelsOf(slowCat);
+          expect(afterSlow.map((m) => m.id).sort()).toEqual([`cursor/${slowSource}-only`, "cursor/dual"].sort());
+          expect(afterSlow.every((m) => m.cursorAvailability?.[slowSource] === true && m.cursorAvailability?.[emptiedSource] === false)).toBe(true);
+
+          // Subsequent unrelated refresh must still keep `emptiedSource: false` on dual and mark it stale.
+          const afterUnrelated = await service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          const unrelatedModels = cursorModelsOf(afterUnrelated);
+          expect(unrelatedModels.map((m) => m.id).sort()).toEqual([`cursor/${slowSource}-only`, "cursor/dual"].sort());
+          expect(unrelatedModels.every((m) => m.cursorAvailability?.[slowSource] === true && m.cursorAvailability?.[emptiedSource] === false)).toBe(true);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: emptiedSource })).stale).toBe(true);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: slowSource })).stale).toBe(false);
+
+          // Recovery: once a fresh non-empty probe for `emptiedSource` succeeds, dual regains both flags.
+          if (emptiedSource === "sdk") {
+            sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+          } else {
+            cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+          }
+          const recovered = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: emptiedSource });
+          const recoveredDual = cursorModelsOf(recovered).find((m) => m.id === "cursor/dual");
+          expect(recoveredDual?.cursorAvailability).toEqual({ sdk: true, cli: true });
+        } finally {
+          slowRelease?.();
+          sdkSpy.mockImplementation(async () => [...sdkState]);
+          cliSpy.mockImplementation(async () => [...cliState]);
+          service.forceDisposeAll();
+        }
+      }
+
+      // 8) Disabled <-> re-enabled Cursor mid-flight during an unrelated refresh on real host:
+      //    re-enabled Cursor is included at publish time; newly disabled Cursor is omitted and cleared.
+      {
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        let disabledProviders: string[] = ["cursor"];
+        const { service, projectConfigService } = createService();
+        projectConfigService.get.mockImplementation(() => ({
+          effective: {
+            ai: {
+              disabledProviders,
+              permissions: { cli: { mode: "edit" }, inProcess: { mode: "edit" } },
+            },
+          },
+        }));
+        let ocStarted!: () => void;
+        let ocRelease!: () => void;
+        const ocProbing = new Promise<void>((r) => { ocStarted = r; });
+        const ocBlocked = new Promise<void>((r) => { ocRelease = r; });
+        vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+          ocStarted();
+          await ocBlocked;
+          return { modelIds: [], providers: [], descriptors: [], error: null };
+        });
+        try {
+          // Start unrelated refresh while Cursor is disabled, then re-enable and probe Cursor SDK.
+          const pReenableUnrelated = service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          await ocProbing;
+          disabledProviders = [];
+          const sdkCat = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+          expect(cursorModelsOf(sdkCat).map((m) => m.id).sort()).toEqual(["cursor/dual", "cursor/sdk-only"]);
+          ocRelease();
+          const reenableUnrelated = await pReenableUnrelated;
+          expect(cursorModelsOf(reenableUnrelated).map((m) => m.id).sort()).toEqual(["cursor/dual", "cursor/sdk-only"]);
+
+          // Now start unrelated refresh while Cursor is enabled, then disable Cursor before publish.
+          let ocStarted2!: () => void;
+          let ocRelease2!: () => void;
+          const ocProbing2 = new Promise<void>((r) => { ocStarted2 = r; });
+          const ocBlocked2 = new Promise<void>((r) => { ocRelease2 = r; });
+          vi.mocked(probeOpenCodeProviderInventory).mockImplementationOnce(async () => {
+            ocStarted2();
+            await ocBlocked2;
+            return { modelIds: [], providers: [], descriptors: [], error: null };
+          });
+          const pDisableUnrelated = service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          await ocProbing2;
+          disabledProviders = ["cursor"];
+          ocRelease2();
+          const disableUnrelated = await pDisableUnrelated;
+          expect(cursorModelsOf(disableUnrelated)).toEqual([]);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(true);
+        } finally {
+          ocRelease?.();
+          vi.mocked(probeOpenCodeProviderInventory).mockResolvedValue({ modelIds: [], providers: [], descriptors: [], error: null });
+          service.forceDisposeAll();
+        }
+      }
     } finally {
       pinnedSpy.mockRestore();
       sdkSpy.mockRestore();
