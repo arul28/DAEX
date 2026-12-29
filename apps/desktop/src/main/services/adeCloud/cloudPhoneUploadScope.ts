@@ -766,7 +766,11 @@ class ScopePlanner {
       throw new ScopeUnclear("unknown_variable", `${what} uses a path with a value not known here (${readable(text)})`);
     }
     if (text.includes(REPO)) {
-      return text.split(REPO).slice(1).flatMap((part) => this.includePattern(part.replace(/[:;,)"'\]]+$/, "").replace(/^\/+/, "")));
+      // Alone, or in a list (`a:b`) or a small program's text.
+      return text.split(REPO).slice(1).flatMap((part) => {
+        const whole = part.replace(/[:;,)"'\]]+$/, "");
+        return [...new Set([whole, whole.split(/[:;,"'`<>]/)[0]!])].flatMap((one) => this.includePattern(one.replace(/^\/+/, "")));
+      });
     }
     if (text.includes(OUTSIDE)) {
       // Swift packages' checkouts sit beside the build products; anything else up from there could be the project.
@@ -825,7 +829,7 @@ class ScopePlanner {
     for (const { name, values } of assignmentsOf(command)) {
       const known = scope.vars.get(name) ?? new Set<string>();
       scope.vars.set(name, known);
-      for (const parts of values) for (const value of parts === null ? [UNKNOWN] : this.shellValue(parts, scope)) known.add(value);
+      for (const parts of values) for (const value of parts === null ? [UNKNOWN] : this.shellValue(withoutSelf(name, parts), scope)) known.add(value);
       if (known.size > MAX_VALUES) throw new ScopeUnclear("too_many_values", `${scope.what} gives $${name} too many values`);
     }
     const { name, args } = this.commandOf(command, scope);
@@ -903,6 +907,13 @@ class ScopePlanner {
     if (name === "echo" || name === "printf") return this.printed(args, command[0]!.output, scope);
     if (name === "swift" && /^(?:run|test|package)$/.test(plainText(args[0]))) throw new ScopeUnclear("wide_tool", `${what} runs a Swift package's own program`);
 
+    // A tool in a folder of the project that the script put on its `PATH`.
+    if (scope.assigned.has("PATH") && !values.some((value) => value.includes("/"))) {
+      for (const dir of new Set([...(scope.vars.get("PATH") ?? [])].flatMap((value) => value.split(":")))) {
+        if (dir.startsWith(REPO)) await this.runFiles(this.include(`${dir.slice(REPO.length).replace(/^\/+/, "")}/${name}`), scope);
+        else if (dir && !/^[/~]/.test(dir) && !dir.includes(OUTSIDE)) await this.runFiles(this.refer([`${dir}/${name}`], scope.cwds, what, true), scope);
+      }
+    }
     // A script of the project, run by its own path.
     for (const value of values) {
       if (!value.includes(REPO) && !climbs(value) && (!value.includes("/") || value.startsWith("/"))) continue;
@@ -1699,6 +1710,12 @@ function assignmentsOf(command: readonly ShellWord[]): Array<{ name: string; val
     for (const word of words) if (/^[A-Za-z_]\w*$/.test(plainText(word))) out.push({ name: plainText(word), values: [null] });
   }
   return out;
+}
+
+/** `"/opt/bin:$PATH"` adds to a list: its other values are known already. (`"$DIR/x"` is another path, and keeps itself.) */
+function withoutSelf(name: string, parts: readonly ShellPart[]): readonly ShellPart[] {
+  const listed = (part: ShellPart | undefined, end: RegExp): boolean => !part || (part.kind === "text" && (part.text === "" || end.test(part.text)));
+  return parts.filter((part, at) => !(part.kind === "var" && part.name === name && listed(parts[at - 1], /[:\s]$/) && listed(parts[at + 1], /^[:\s]/)));
 }
 
 /** A word without its option's name: `--config=x` is `x`. */

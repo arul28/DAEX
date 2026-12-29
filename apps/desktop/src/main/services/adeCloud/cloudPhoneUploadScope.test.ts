@@ -266,10 +266,12 @@ describe("resolveUploadScope: what an app uses goes up at its own path", () => {
     {
       name: "scripts by a glob, code by where it runs, and a JavaScript file's own folder",
       files: {
-        [PROJECT]: pbxproj({ script: 'for f in ../../steps/*.sh; do . "$f"; done\nnode ../../js/gen.js\npython3 -m tools.make\npython3 -c "import helper"' }),
+        [PROJECT]: pbxproj({ script: 'export PATH="/opt/homebrew/bin:$SRCROOT/../../bin:$PATH"\nmytool\nfor f in ../../steps/*.sh; do . "$f"; done\nnode ../../js/gen.js\npython3 -m tools.make\npython3 -c "import helper"' }),
         "apps/ios/tools/make.py": "from tools import more\n",
         "apps/ios/tools/more.py": "",
         "apps/ios/helper.py": "",
+        "bin/mytool": "#!/bin/sh\ncat ../../data/tool.json\n",
+        "data/tool.json": "",
         "steps/a.sh": "cat ../../data/a.json\n",
         "steps/b.txt": "",
         "js/gen.js": 'const fs = require("fs");\nfs.readFileSync(require("path").join(__dirname, "seed.json"));\nfs.readFileSync("../shared/b.json");\n',
@@ -279,7 +281,7 @@ describe("resolveUploadScope: what an app uses goes up at its own path", () => {
         "data/a.json": "",
         "data/unused.json": "",
       },
-      expected: ["apps/shared/b.json", "data/a.json", "js/gen.js", "js/seed.json", "steps/a.sh", "steps/b.txt"],
+      expected: ["apps/shared/b.json", "bin/mytool", "data/a.json", "data/tool.json", "js/gen.js", "js/seed.json", "steps/a.sh", "steps/b.txt"],
     },
     {
       name: "a podspec's word list, and a scheme script's own project",
