@@ -8091,6 +8091,10 @@ function AgentChatPaneContent({
   const [pickedEffort, setPickedEffort] = useState<{ sessionId: string; effort: string | null } | null>(null);
   const pickedEffortRef = useRef(pickedEffort);
   pickedEffortRef.current = pickedEffort;
+  /** `saved` reached the chat's computer: from here the chat's own effort counts, also when it changes elsewhere. */
+  const retirePickedEffort = useCallback((saved: typeof pickedEffort) => {
+    setPickedEffort((picked) => (picked === saved ? null : picked));
+  }, []);
   const holdUnconfirmedSummary = useCallback((sessionId: string) => {
     setUnconfirmedSummarySessionId(sessionId);
     // A pick saves at once, and then the chat's own effort counts. One made with
@@ -22232,6 +22236,7 @@ function AgentChatPaneContent({
     // replaces that switch even when it goes back to the stored model.
     const afterUnfinishedSwitch = newest.has(sessionId);
     const { modelChanged, update } = buildDeferredSessionUpdate(sessionId, nativeControlsRef.current, afterUnfinishedSwitch, undefined, afterUnfinishedSwitch);
+    const effortPick = pickedEffortRef.current;
     if (!modelChanged) return;
     const routePick = sessionRoutePickRef.current;
     // The chat's machine as the pick rendered, kept for the queued write.
@@ -22266,6 +22271,7 @@ function AgentChatPaneContent({
         if (latestComposerPick.current === pick && renderSelectedSessionIdRef.current === sessionId) {
           if (deferredComposerSessionIdRef.current === sessionId) deferredComposerSessionIdRef.current = null;
           setSessionRoutePick((current) => current === routePick ? null : current);
+          retirePickedEffort(effortPick);
         }
       })
       .catch((switchError: unknown) => {
@@ -23710,6 +23716,7 @@ function AgentChatPaneContent({
       ? sessionRoutePickRef.current
       : routePickAtSendInitial;
     const deferredUpdate = selectedSessionId ? buildDeferredSessionUpdate(selectedSessionId, nativeControlsAtSend, false, routePickAtSend) : null;
+    const effortPickAtSend = pickedEffortRef.current;
     try {
       // Behind the chat's earlier messages, before anything of this one
       // changes the chat: its model pick is not theirs. They may have started a turn.
@@ -23831,6 +23838,7 @@ function AgentChatPaneContent({
         // Only this chat's picks: the pane may show another chat by now.
         if (deferredComposerSessionIdRef.current === updateSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick((current) => (current?.sessionId === updateSessionId ? null : current));
+        retirePickedEffort(effortPickAtSend);
         void refreshSessions().catch(() => {});
       } else if (!sessionId) {
         // No session yet — create one. The empty-state composer holds the
@@ -24537,6 +24545,8 @@ function AgentChatPaneContent({
     return steerResult;
   }, [
     confirmExistingChatFreeModelConsent,
+    effortPicked,
+    retirePickedEffort,
     setChatSending,
     buildDeferredSessionUpdate,
     countSentMessages,
@@ -24958,6 +24968,7 @@ function AgentChatPaneContent({
       if (modelId !== composerModelIdRef.current) return "The selected model changed. Retry with the new model.";
       const retryPin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       const deferred = buildDeferredSessionUpdate(selectedSessionId, nativeControlsRef.current);
+      const effortPick = pickedEffortRef.current;
       // A preset is written by id alone. A routine skips resendLastUserMessage,
       // and a model switch can itself release work, so check before either.
       const retryModelId = deferred.modelChanged ? modelId : selectedSessionModelRef.current.modelId || modelId;
@@ -24985,6 +24996,7 @@ function AgentChatPaneContent({
           || modelId !== composerModelIdRef.current) return "The chat changed. Review it and retry.";
         if (deferredComposerSessionIdRef.current === selectedSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick(null);
+        retirePickedEffort(effortPick);
       }
       if (scheduleId) {
         if (selectedSessionId !== renderSelectedSessionIdRef.current) return "This chat is no longer selected.";
@@ -24995,7 +25007,7 @@ function AgentChatPaneContent({
       }
       return resendLastUserMessage(selectedSessionId, failedTurnId, { reviewConsent, retryModelId });
     },
-    [buildDeferredSessionUpdate, confirmExistingChatFreeModelConsent, cursorCloudServiceTier, modelId, resendLastUserMessage, selectedSessionId, sessionProvider, turnActive],
+    [buildDeferredSessionUpdate, confirmExistingChatFreeModelConsent, cursorCloudServiceTier, modelId, resendLastUserMessage, retirePickedEffort, selectedSessionId, sessionProvider, turnActive],
   );
   const chooseScopeModel = chatScope?.openModelSettings;
   const handleListChooseProviderFailureModel = useCallback(() => {
@@ -25285,7 +25297,8 @@ function AgentChatPaneContent({
     rememberPersonalPick(composerModelIdRef.current ?? modelId, nextReasoningEffort);
     setReasoningEffort(nextReasoningEffort);
     if (!selectedSessionId) return;
-    setPickedEffort({ sessionId: selectedSessionId, effort: nextReasoningEffort });
+    const picked = { sessionId: selectedSessionId, effort: nextReasoningEffort };
+    setPickedEffort(picked);
     if (isPersistentIdentitySurface && sessionMutationKind) return;
     // A preset switch with the same model is still a pending route change: the
     // picker is showing the NEW preset's ladder, so updating the old preset's
@@ -25314,10 +25327,7 @@ function AgentChatPaneContent({
     }, chatPin)).then((updatedSession) => {
       if (seq !== reasoningEffortUpdateCounterRef.current) return;
       const reconciled = updatedSession.reasoningEffort ?? null;
-      // Saved: from here the chat's own effort counts, also when it changes elsewhere.
-      setPickedEffort((picked) => (
-        picked?.sessionId === targetSessionId && picked.effort === nextReasoningEffort ? null : picked
-      ));
+      retirePickedEffort(picked);
       patchSessionSummary(targetSessionId, { reasoningEffort: reconciled });
       if (selectedSessionIdRef.current === targetSessionId) {
         setReasoningEffort(reconciled);
@@ -25340,6 +25350,7 @@ function AgentChatPaneContent({
     rememberPersonalPick,
     patchSessionSummary,
     reasoningEffort,
+    retirePickedEffort,
     takeSummaryRead,
     selectedSession?.presetId,
     selectedSessionId,
