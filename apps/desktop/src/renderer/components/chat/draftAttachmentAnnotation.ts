@@ -50,6 +50,7 @@ export type DraftAttachmentAnnotationArgs = {
   setAttachmentsWithIds: (next: AgentChatFileRef[], ids: readonly string[]) => void;
   /** The attachment at `oldPath` now lives at `newPath`: selections that point at it follow. */
   onAttachmentPathMoved: (oldPath: string, newPath: string) => void;
+  canStage: (binding: OpenProjectBinding | null) => boolean;
   stagingTarget: () => DraftAnnotationStagingTarget;
   /** A personal chat's own image reader (`useChatImageReader`), else null. */
   reader: ((path: string) => Promise<{ dataUrl: string }>) | null;
@@ -116,9 +117,16 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
       return attachment?.type === "image" && id ? { attachment, id } : null;
     };
 
+    const checkOwner = (binding: OpenProjectBinding | null, stagedPath?: string) => {
+      if (argsRef.current.canStage(binding)) return;
+      if (stagedPath) dropStaged(stagedPath);
+      throw new Error("Finish moving the draft’s attachments before saving this edit.");
+    };
     const captureOrigin = (): AnnotationOrigin => {
       const { stagingTarget, scopeKey, reader } = argsRef.current;
-      return { ...stagingTarget(), scopeKey, reader, account: accountReadStamp() };
+      const target = stagingTarget();
+      checkOwner(target.binding);
+      return { ...target, scopeKey, reader, account: accountReadStamp() };
     };
     /** A picture staged for a draft that is no longer shown: its held bytes go. */
     const dropStaged = (path: string) => {
@@ -140,6 +148,7 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
         if (stagedPath) dropStaged(stagedPath);
         throw new Error("The chat's machine changed while saving; annotate again.");
       }
+      checkOwner(origin.binding, stagedPath);
       return true;
     };
 
@@ -193,9 +202,15 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
         pin,
         api,
         holdOnDevice,
+        canRetry: () => stillOnOrigin(origin),
         cancelled: () => !stillOnOrigin(origin),
+      }).catch((error) => {
+        // Staging rejects if the pane went away while reading the file.
+        // Only the original draft should receive a save error.
+        if (!stillOnOrigin(origin)) return null;
+        throw error;
       });
-      if (!stillOnOrigin(origin, staged.path)) return null;
+      if (!staged || !stillOnOrigin(origin, staged.path)) return null;
       // The bytes go with the draft on a machine switch, and draw its preview.
       rememberDraftAttachmentSource(staged.path, { kind: "bytes", data: bytesToStage.data, filename: bytesToStage.filename });
       rememberAttachmentMachine(staged.path, binding);
