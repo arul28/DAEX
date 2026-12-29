@@ -120,6 +120,7 @@ describe("Simulator builds use credits by the second", () => {
     { name: "a failed build charges what it ran", end: "failed", ran: 90, charged: 750 },
     { name: "a cancelled build charges what it ran", end: "cancelled", ran: 90, charged: 750 },
     { name: "a build cancelled in the queue charges nothing", end: "cancelled", ran: 0, charged: 0 },
+    { name: "a build that failed with no run time, and was never seen running, charges nothing", end: "failed", ran: null, charged: 0 },
   ])("$name", async ({ end, ran, charged }) => {
     seed("pro");
     await start();

@@ -139,6 +139,9 @@ export const openBuildsRead = (db: CloudEnv["DB"], userId: string): D1PreparedSt
 /** Revyl's words for a build still waiting for a runner. Any other word, before its end, is one that runs. */
 const NOT_RUNNING_YET = new Set(["", "queued", "pending", "waiting", "created", "scheduled", "unknown"]);
 
+/** Revyl's words for a build that worked. */
+const BUILD_WORKED = new Set(["success", "succeeded", "completed"]);
+
 /** Revyl's own count of a build's run time in seconds, or null when it gave none. A null or a missing one is never a zero. */
 function confirmedSeconds(status: Record<string, unknown> | null): number | null {
   const ms = status?.duration_ms;
@@ -155,8 +158,9 @@ function chargedSecondsAtEnd(row: PhoneBuildRow, status: Record<string, unknown>
   if (confirmed != null) return Math.min(most, Math.max(row.metered_seconds, confirmed));
   if (outcome === "gone" || outcome === "lapsed" || outcome === "refused" || outcome === "reused") return row.metered_seconds;
   if (row.run_started_at != null) return Math.min(most, Math.max(row.metered_seconds, secondsSince(row.run_started_at, now)));
-  // Cancelled before anyone saw it run: it was still waiting for a runner.
-  return outcome === "cancelled" || outcome === "canceled" ? row.metered_seconds : most;
+  // Never seen running, and Revyl names no time. One that worked did run. Any other may have ended while it still waited
+  // for a runner, which is free.
+  return BUILD_WORKED.has(outcome) ? most : row.metered_seconds;
 }
 
 type SpendRow = Pick<PhoneBuildRow, "started_at" | "ended_at" | "seconds" | "metered_seconds" | "run_started_at" | "reserved_seconds">;
