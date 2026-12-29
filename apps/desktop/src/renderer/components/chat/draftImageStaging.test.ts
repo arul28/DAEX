@@ -17,13 +17,18 @@ import type { AdapterInfra } from "../../webclient/adapter/types";
 import { NO_CHAT_MACHINE_MESSAGE } from "./chatMachinePin";
 import {
   attachmentMachine,
+  draftAttachmentSource,
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
 import {
+  hasClaimedAttachmentPathConflict,
   isAlreadyStagedProjectImagePath,
+  preflightClaimedDraftAttachments,
   prepareDraftAttachmentsForSave,
   rememberClaimedDraftAttachmentMachine,
+  resolveClaimedDraftAttachmentsForComposer,
+  type DraftImageClaimPreflightApi,
   type DraftImageStagingApi,
 } from "./draftImageStaging";
 import {
@@ -702,5 +707,155 @@ describe("draftImageStaging", () => {
     expect(attachmentMachine(urlRef.path)).toBeNull();
     expect(attachmentMachine(heldRef.path)).toBeNull();
     expect(attachmentMachine("relative/img.png")).toBeNull();
+  });
+
+  it("preflights colliding claimed paths strictly from B without touching A or issuing RPCs on ordinary reopens", async () => {
+    const projectRoot = makeTempProjectDir("draft-claim-conflict");
+    tempDirs.push(projectRoot);
+    const attachmentsDir = path.join(projectRoot, ".daex", "attachments");
+    fs.mkdirSync(attachmentsDir, { recursive: true });
+
+    const bindingA: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:env-a:proj-shared",
+      targetId: "env-a",
+      runtimeName: "Mac A",
+      projectId: "proj-shared",
+      rootPath: projectRoot,
+      displayName: "Shared Repo",
+    };
+    const bindingLocalB: OpenProjectBinding = {
+      kind: "local",
+      key: `local:${projectRoot}`,
+      rootPath: projectRoot,
+      displayName: "Shared Repo",
+    };
+    const bindingRemoteB: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:env-b:proj-shared",
+      targetId: "env-b",
+      runtimeName: "Mac B",
+      projectId: "proj-shared",
+      rootPath: projectRoot,
+      displayName: "Shared Repo",
+    };
+
+    const pngA = Buffer.concat([PNG_HEADER, Buffer.from("machine-A-bytes")]);
+    const pngB = Buffer.concat([PNG_HEADER, Buffer.from("machine-B-bytes")]);
+    const elevenMiBB = makeSyntheticPng(11 * 1024 * 1024, 0x2c);
+
+    // 1. Ordinary non-conflicting reopen issues ZERO preflight RPCs.
+    const ordinaryPath = path.join(attachmentsDir, `${crypto.randomUUID()}.png`);
+    const zeroRpcApi: DraftImageClaimPreflightApi = {
+      getAttachmentStagingMode: vi.fn(async () => ({ mode: "copy" as const, maxBytes: MAX_CHAT_ATTACHMENT_BYTES })),
+      stageFileAttachment: vi.fn(async () => ({ path: "" })),
+      saveTempAttachment: vi.fn(async () => ({ path: "" })),
+      getImageDataUrl: vi.fn(async () => ({ dataUrl: "" })),
+    };
+    const ordinary = await preflightClaimedDraftAttachments({
+      attachments: [{ path: ordinaryPath, type: "image" }],
+      operationBinding: bindingRemoteB,
+      api: zeroRpcApi,
+    });
+    expect(ordinary?.resolvedPaths.size).toBe(0);
+    expect(zeroRpcApi.getAttachmentStagingMode).not.toHaveBeenCalled();
+    expect(zeroRpcApi.getImageDataUrl).not.toHaveBeenCalled();
+    expect(zeroRpcApi.stageFileAttachment).not.toHaveBeenCalled();
+    expect(zeroRpcApi.saveTempAttachment).not.toHaveBeenCalled();
+
+    // 2. Local B (copy mode) with 11 MiB colliding path: stages distinct copy on B while preserving A's owner & bytes.
+    const collidingLargePath = path.join(attachmentsDir, `${crypto.randomUUID()}.png`);
+    fs.writeFileSync(collidingLargePath, elevenMiBB);
+    rememberAttachmentMachine(collidingLargePath, bindingA);
+    rememberDraftAttachmentSource(collidingLargePath, { kind: "bytes", data: pngA.toString("base64"), filename: "a.png" });
+
+    const localCopyApi: DraftImageClaimPreflightApi = {
+      getAttachmentStagingMode: vi.fn(async () => ({ mode: "copy" as const, maxBytes: MAX_CHAT_ATTACHMENT_BYTES })),
+      stageFileAttachment: vi.fn(async ({ sourcePath, filename }) => (
+        stageAttachmentCopy({ sourcePath, filename, attachmentsDir })
+      )),
+      saveTempAttachment: vi.fn(async () => {
+        throw new Error("saveTempAttachment must not be used for copy-mode conflict");
+      }),
+      getImageDataUrl: vi.fn(async () => {
+        throw new Error("getImageDataUrl must not be used for copy-mode conflict");
+      }),
+    };
+    const localPreflight = await preflightClaimedDraftAttachments({
+      attachments: [{ path: collidingLargePath, type: "image" }, { path: collidingLargePath, type: "image" }],
+      operationBinding: bindingLocalB,
+      api: localCopyApi,
+    });
+    expect(localCopyApi.stageFileAttachment).toHaveBeenCalledTimes(1);
+    const localResolved = resolveClaimedDraftAttachmentsForComposer({
+      attachments: [{ path: collidingLargePath, type: "image" }],
+      operationBinding: bindingLocalB,
+      preflightResolvedPaths: localPreflight!.resolvedPaths,
+    });
+    expect(localResolved.ok).toBe(true);
+    if (localResolved.ok) {
+      const distinctPath = localResolved.attachments[0]!.path;
+      expect(distinctPath).not.toBe(collidingLargePath);
+      expect(sha256(fs.readFileSync(distinctPath))).toBe(sha256(elevenMiBB));
+    }
+    // Machine A's owner & source bytes are completely untouched!
+    expect(attachmentMachine(collidingLargePath)?.key).toBe(bindingA.key);
+    expect(draftAttachmentSource(collidingLargePath)).toMatchObject({ kind: "bytes", data: pngA.toString("base64") });
+
+    // 3. Remote B <=10 MiB colliding path AND unowned stale source: reads strictly from pinned B, never A or cached source!
+    const collidingSmallPath = path.join(attachmentsDir, `${crypto.randomUUID()}.png`);
+    const staleSourcePath = path.join(attachmentsDir, `${crypto.randomUUID()}.png`);
+    fs.writeFileSync(collidingSmallPath, pngB);
+    fs.writeFileSync(staleSourcePath, pngB);
+    rememberAttachmentMachine(collidingSmallPath, bindingA);
+    rememberDraftAttachmentSource(collidingSmallPath, { kind: "bytes", data: pngA.toString("base64"), filename: "a.png" });
+    // Unowned stale source (no attachmentMachine entry, e.g. evicted non-image filename):
+    rememberDraftAttachmentSource(staleSourcePath, { kind: "bytes", data: pngA.toString("base64"), filename: "stale-blob" });
+    expect(hasClaimedAttachmentPathConflict(staleSourcePath, bindingRemoteB)).toBe(true);
+    // rememberClaimedDraftAttachmentMachine must refuse to bind an unowned stale source.
+    rememberClaimedDraftAttachmentMachine({ path: staleSourcePath, type: "image" }, bindingRemoteB);
+    expect(attachmentMachine(staleSourcePath)).toBeNull();
+
+    const remoteApi: DraftImageClaimPreflightApi = {
+      getAttachmentStagingMode: vi.fn(async () => ({ mode: "base64" as const, maxBytes: 10 * 1024 * 1024 })),
+      stageFileAttachment: vi.fn(async () => ({ path: "" })),
+      getImageDataUrl: vi.fn(async (filePath: string, pin?: OpenProjectBinding | null) => {
+        expect(pin?.key).toBe(bindingRemoteB.key);
+        const { data, mimeType } = await readImageFile(filePath);
+        return { dataUrl: `data:${mimeType};base64,${data.toString("base64")}` };
+      }),
+      saveTempAttachment: vi.fn(async ({ data, filename }: { data: string; filename?: string }) => (
+        stageAttachmentBytes({ content: Buffer.from(data, "base64"), filename, attachmentsDir })
+      )),
+    };
+    const remotePreflight = await preflightClaimedDraftAttachments({
+      attachments: [{ path: collidingSmallPath, type: "image" }, { path: staleSourcePath, type: "image" }],
+      operationBinding: bindingRemoteB,
+      api: remoteApi,
+    });
+    const resolvedSmall = remotePreflight!.resolvedPaths.get(collidingSmallPath)!;
+    const resolvedStale = remotePreflight!.resolvedPaths.get(staleSourcePath)!;
+    expect(resolvedSmall).not.toBe(collidingSmallPath);
+    expect(resolvedStale).not.toBe(staleSourcePath);
+    expect(sha256(fs.readFileSync(resolvedSmall))).toBe(sha256(pngB));
+    expect(sha256(fs.readFileSync(resolvedStale))).toBe(sha256(pngB));
+    // A's cached bytes & owner remain intact.
+    expect(attachmentMachine(collidingSmallPath)?.key).toBe(bindingA.key);
+    expect(draftAttachmentSource(collidingSmallPath)).toMatchObject({ kind: "bytes", data: pngA.toString("base64") });
+
+    // 4. Remote B >10 MiB colliding path fails visibly BEFORE claim (never reuses colliding path).
+    await expect(preflightClaimedDraftAttachments({
+      attachments: [{ path: collidingLargePath, type: "image" }],
+      operationBinding: bindingRemoteB,
+      api: remoteApi,
+    })).rejects.toThrow(/conflicts with another machine and cannot be copied on this host/i);
+
+    // 5. Post-claim recheck catches a NEW conflict that appeared after preflight (or different claimed path).
+    const newConflictAfterClaim = resolveClaimedDraftAttachmentsForComposer({
+      attachments: [{ path: collidingSmallPath, type: "image" }],
+      operationBinding: bindingRemoteB,
+      preflightResolvedPaths: new Map(),
+    });
+    expect(newConflictAfterClaim.ok).toBe(false);
   });
 });

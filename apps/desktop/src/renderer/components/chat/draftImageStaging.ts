@@ -26,6 +26,31 @@ export type DraftImageStagingApi = Pick<
   "getAttachmentStagingMode" | "stageFileAttachment" | "stageBrowserAttachment" | "saveTempAttachment"
 >;
 
+export type DraftImageClaimPreflightApi = DraftImageStagingApi & Pick<
+  Window["ade"]["agentChat"],
+  "getImageDataUrl"
+>;
+
+export type PreflightClaimedDraftAttachmentsOptions = {
+  attachments: readonly AgentChatFileRef[];
+  operationBinding: OpenProjectBinding | null;
+  api?: DraftImageClaimPreflightApi;
+  readStagingMode?: (
+    pin: OpenProjectBinding | null | undefined,
+    api?: Pick<Window["ade"]["agentChat"], "getAttachmentStagingMode"> | null,
+  ) => Promise<ChatAttachmentStagingMode>;
+  shouldContinue?: () => boolean;
+};
+
+export type PreflightClaimedDraftAttachmentsResult = {
+  /** Original colliding path -> newly staged distinct immutable path on `operationBinding`. */
+  resolvedPaths: ReadonlyMap<string, string>;
+};
+
+export type ResolvedClaimedDraftAttachments =
+  | { ok: true; attachments: AgentChatFileRef[] }
+  | { ok: false; reason: string };
+
 export type PrepareDraftAttachmentsOptions = {
   attachments: readonly AgentChatFileRef[];
   operationBinding: OpenProjectBinding | null;
@@ -52,6 +77,12 @@ const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
 const UNC_PATH_RE = /^(?:\\\\|\/\/)/;
 const FILE_GONE_DOM_ERRORS: ReadonlySet<string> = new Set(["NotFoundError", "NotReadableError"]);
 const IMAGE_CAP_MESSAGE = legacyAttachmentCapMessage("Image");
+const CONFLICT_LARGE_REMOTE_MESSAGE =
+  "This draft contains a large image whose path conflicts with another machine and cannot be copied on this host. Close or send the other machine's draft first.";
+const CONFLICT_UNRESOLVABLE_MESSAGE =
+  "This draft shares an image path with another machine and could not be safely copied. Close or send the other machine's draft first.";
+const CONFLICT_AFTER_CLAIM_MESSAGE =
+  "This draft shares an image path with another machine and was returned to Drafts. Close or send the other machine's draft, then open it again.";
 
 function isAbsoluteLocalPath(filePath: string): boolean {
   const trimmed = filePath.trim();
@@ -134,14 +165,186 @@ function requireStagedPath(result: { path?: unknown } | null | undefined): strin
 }
 
 /**
- * Record the machine that owns a newly claimed draft image so later transfers,
- * moves, and ownership checks do not treat it as ownerless.
+ * True when opening `filePath` on `operationBinding` would collide with
+ * another machine's remembered ownership or an unowned cached source in this
+ * window (e.g. a stale staged source or an entry whose machine record was
+ * evicted). Never returns true for ordinary uncached paths or paths already
+ * owned by `operationBinding`.
+ */
+export function hasClaimedAttachmentPathConflict(
+  filePath: string,
+  operationBinding: OpenProjectBinding | null,
+): boolean {
+  if (!operationBinding || isHeldAttachmentPath(filePath)) return false;
+  const knownOwner = attachmentMachine(filePath);
+  if (knownOwner) return knownOwner.key !== operationBinding.key;
+  return draftAttachmentSource(filePath) !== null;
+}
+
+/**
+ * Preflight before destructive `drafts.claim`: ONLY when one or more local
+ * image paths collide with another machine or an unowned cached source, stage a
+ * distinct immutable copy using ONLY `operationBinding`'s explicitly pinned
+ * file (never another machine or a cached renderer source). Ordinary non-
+ * colliding reopens issue zero RPCs. Fails visibly before `claim` if a conflict
+ * cannot be resolved (including >10 MiB remote copies unsupported on the host).
+ */
+export async function preflightClaimedDraftAttachments(
+  options: PreflightClaimedDraftAttachmentsOptions,
+): Promise<PreflightClaimedDraftAttachmentsResult | null> {
+  const {
+    attachments,
+    operationBinding,
+    api = window.ade.agentChat,
+    readStagingMode = readAttachmentStagingMode,
+    shouldContinue,
+  } = options;
+  const checkContinue = (): boolean => (shouldContinue ? shouldContinue() : true);
+  const isStillCurrent = (): boolean => {
+    try {
+      return checkContinue();
+    } catch {
+      return false;
+    }
+  };
+
+  if (!checkContinue()) return null;
+  const conflictingPaths: string[] = [];
+  const seen = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.type !== "image" || isPortableDraftAttachment(attachment)) continue;
+    if (seen.has(attachment.path)) continue;
+    if (hasClaimedAttachmentPathConflict(attachment.path, operationBinding)) {
+      seen.add(attachment.path);
+      conflictingPaths.push(attachment.path);
+    }
+  }
+  if (conflictingPaths.length === 0) {
+    return { resolvedPaths: new Map() };
+  }
+  if (!operationBinding) {
+    throw noChatMachineError();
+  }
+
+  const stagingMode = await readStagingMode(operationBinding, api);
+  if (!checkContinue()) return null;
+
+  const resolvedPaths = new Map<string, string>();
+  for (const originalPath of conflictingPaths) {
+    if (!checkContinue()) return null;
+    let distinctPath: string | null = null;
+
+    // 1. Local copy-mode host: copy directly from this machine's disk up to 50 MiB.
+    if (
+      stagingMode.mode === "copy"
+      && isAbsoluteLocalPath(originalPath)
+      && typeof api.stageFileAttachment === "function"
+    ) {
+      try {
+        const copied = await withChatPin(operationBinding, (chatPin) => api.stageFileAttachment({
+          sourcePath: originalPath,
+          filename: attachmentName(originalPath),
+        }, chatPin));
+        if (!checkContinue()) return null;
+        distinctPath = requireStagedPath(copied);
+      } catch (copyError) {
+        if (!checkContinue()) return null;
+        if (!isCopyActionUnavailableError(copyError)) throw copyError;
+      }
+    }
+
+    // 2. Remote/web or old local daemon: read strictly from `operationBinding`'s
+    //    pinned runtime (never `readAttachmentImageDataUrl` / cached sources / A),
+    //    then stage a distinct immutable copy on `operationBinding`.
+    if (!distinctPath) {
+      if (typeof api.getImageDataUrl !== "function") {
+        throw new Error(CONFLICT_UNRESOLVABLE_MESSAGE);
+      }
+      let dataUrl: string;
+      try {
+        ({ dataUrl } = await withChatPin(operationBinding, (chatPin) => api.getImageDataUrl(originalPath, chatPin)));
+      } catch (readError) {
+        if (!checkContinue()) return null;
+        if (isImageSizeCapError(readError)) {
+          throw new Error(CONFLICT_LARGE_REMOTE_MESSAGE);
+        }
+        throw readError;
+      }
+      if (!checkContinue()) return null;
+
+      const base64 = base64FromDataUrl(dataUrl);
+      const mimeType = dataUrlMimeType(dataUrl) || "image/png";
+      const filename = normalizeImageAttachmentFilename(attachmentName(originalPath), mimeType);
+
+      if (stagingMode.mode === "chunked" && typeof api.stageBrowserAttachment === "function") {
+        const file = new File([base64ToBytes(base64)], filename, { type: mimeType });
+        const uploaded = await withChatPin(operationBinding, (chatPin) => api.stageBrowserAttachment!({
+          file,
+          filename,
+          cancelled: () => !isStillCurrent(),
+          canRetry: isStillCurrent,
+        }, chatPin));
+        if (!checkContinue()) return null;
+        distinctPath = requireStagedPath(uploaded);
+      } else {
+        const saved = await withChatPin(operationBinding, (chatPin) => api.saveTempAttachment({
+          data: base64,
+          filename,
+        }, chatPin));
+        if (!checkContinue()) return null;
+        distinctPath = requireStagedPath(saved);
+      }
+    }
+
+    if (distinctPath === originalPath || hasClaimedAttachmentPathConflict(distinctPath, operationBinding)) {
+      throw new Error(CONFLICT_UNRESOLVABLE_MESSAGE);
+    }
+    resolvedPaths.set(originalPath, distinctPath);
+  }
+
+  return { resolvedPaths };
+}
+
+/**
+ * Recheck actual claimed attachments after `drafts.claim` against preflighted
+ * copies and current window ownership/source state. Returns `{ ok: false }` if
+ * any claimed path still conflicts (e.g. draft changed before claim or a new
+ * conflict appeared while `claim` was in flight) so the caller can restore the
+ * plain claimed draft without mutating composer or global machine state.
+ */
+export function resolveClaimedDraftAttachmentsForComposer(args: {
+  attachments: readonly AgentChatFileRef[];
+  operationBinding: OpenProjectBinding | null;
+  preflightResolvedPaths: ReadonlyMap<string, string>;
+}): ResolvedClaimedDraftAttachments {
+  const { attachments, operationBinding, preflightResolvedPaths } = args;
+  const resolved: AgentChatFileRef[] = [];
+  for (const attachment of attachments) {
+    if (attachment.type !== "image" || isPortableDraftAttachment(attachment)) {
+      resolved.push(attachment);
+      continue;
+    }
+    const targetPath = preflightResolvedPaths.get(attachment.path) ?? attachment.path;
+    if (hasClaimedAttachmentPathConflict(targetPath, operationBinding)) {
+      return { ok: false, reason: CONFLICT_AFTER_CLAIM_MESSAGE };
+    }
+    resolved.push(targetPath === attachment.path ? attachment : { ...attachment, path: targetPath });
+  }
+  return { ok: true, attachments: resolved };
+}
+
+/**
+ * Record the machine that owns a newly accepted claimed draft image so later
+ * transfers, moves, and ownership checks do not treat it as ownerless. Call
+ * only after the entire attachment batch is accepted; never overwrites another
+ * machine's owner or binds an unowned stale cached source.
  */
 export function rememberClaimedDraftAttachmentMachine(
   attachment: AgentChatFileRef,
   operationBinding: OpenProjectBinding | null,
 ): void {
   if (!operationBinding || attachment.type !== "image" || isPortableDraftAttachment(attachment)) return;
+  if (hasClaimedAttachmentPathConflict(attachment.path, operationBinding)) return;
   if (!attachmentMachine(attachment.path)) {
     rememberAttachmentMachine(attachment.path, operationBinding);
   }

@@ -49,8 +49,10 @@ import {
   sameAttachment,
 } from "./draftsFormat";
 import {
+  preflightClaimedDraftAttachments,
   prepareDraftAttachmentsForSave,
   rememberClaimedDraftAttachmentMachine,
+  resolveClaimedDraftAttachmentsForComposer,
 } from "./draftImageStaging";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
@@ -193,7 +195,7 @@ export type ComposerDraftsProps = {
   shortcutLabel: string;
   disabled?: boolean;
   onDraftChange: (value: string) => void;
-  onAddAttachment: (attachment: AgentChatFileRef) => void;
+  onAddAttachment: (attachment: AgentChatFileRef) => boolean | void;
   onRemoveAttachment: (path: string) => void;
   /** Opens the schedule form for a draft the user picked out of the list. */
   onRequestSchedule?: ((entry: DraftEntry) => void) | undefined;
@@ -543,36 +545,107 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
    */
   const attach = useCallback(async (entry: DraftEntry) => {
     const operationBinding = entriesOwnerBinding;
+    const operationBindingKey = operationBinding?.key ?? null;
     if (draftAttachmentsUnavailable(entry)) {
       setError("These images live on the machine where this draft was made. Connect to that machine to use it.");
       return;
     }
+    const attachmentsAtStart = [...latestAttachmentsRef.current];
     await runDraftOperation("Could not attach this draft.", async () => {
+      const preflight = await preflightClaimedDraftAttachments({
+        attachments: draftAttachments(entry),
+        operationBinding,
+        shouldContinue: () => (latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey,
+      });
+      if (!preflight) return;
       refreshSequenceRef.current += 1;
       const claimed = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.claim({ id: entry.id }, chatPin));
       if (!claimed) {
-        if ((latestComposerMachineBindingRef.current?.key ?? null) === (operationBinding?.key ?? null)) {
+        if ((latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey) {
           await refresh(operationBinding);
         }
         setError("That draft was taken on another machine.");
         return;
       }
-      const operationBindingKey = operationBinding?.key ?? null;
       setDraftSnapshot((current) => (
         (current.ownerBinding?.key ?? null) === operationBindingKey
           ? { ...current, entries: current.entries.filter((candidate) => candidate.id !== claimed.id) }
           : current
       ));
+      const claimedAttachments = draftAttachments(claimed);
+      const restoreClaimedDraft = async (reasonForUser?: string): Promise<void> => {
+        try {
+          const restored = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
+            text: claimed.text,
+            ...(claimedAttachments.length ? { attachments: claimedAttachments } : {}),
+            provider: claimed.provider,
+            modelId: claimed.modelId,
+            ...(claimed.model !== undefined ? { model: claimed.model } : {}),
+            originSessionId: claimed.originSessionId ?? null,
+          }, chatPin));
+          if ((latestComposerMachineBindingRef.current?.key ?? null) === operationBindingKey) {
+            setDraftSnapshot((current) => ({
+              entries: [
+                restored,
+                ...((current.ownerBinding?.key ?? null) === operationBindingKey
+                  ? current.entries.filter((candidate) => candidate.id !== restored.id)
+                  : []),
+              ].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
+              ownerBinding: operationBinding,
+            }));
+          }
+          if (reasonForUser) setError(reasonForUser);
+        } catch (restoreError) {
+          setError(`Your draft could not be restored: ${draftErrorMessage(restoreError, "Could not put the draft back.")}`);
+        }
+      };
+      const resolvedClaim = resolveClaimedDraftAttachmentsForComposer({
+        attachments: claimedAttachments,
+        operationBinding,
+        preflightResolvedPaths: preflight.resolvedPaths,
+      });
+      if (
+        (latestComposerMachineBindingRef.current?.key ?? null) !== operationBindingKey
+        || !resolvedClaim.ok
+      ) {
+        await restoreClaimedDraft(resolvedClaim.ok ? undefined : resolvedClaim.reason);
+        return;
+      }
+      const existingAttachmentPaths = new Set(attachmentsAtStart.map((attachment) => attachment.path));
+      const addedAttachmentPaths: string[] = [];
+      const addedAttachmentPathSet = new Set<string>();
+      let attachmentRefused = false;
+      try {
+        for (const attachment of resolvedClaim.attachments) {
+          if (existingAttachmentPaths.has(attachment.path) || addedAttachmentPathSet.has(attachment.path)) {
+            continue;
+          }
+          if (onAddAttachment(attachment) === false) {
+            attachmentRefused = true;
+            break;
+          }
+          addedAttachmentPathSet.add(attachment.path);
+          addedAttachmentPaths.push(attachment.path);
+        }
+      } catch {
+        attachmentRefused = true;
+      }
+      if (attachmentRefused) {
+        for (const addedPath of addedAttachmentPaths) {
+          onRemoveAttachment(addedPath);
+        }
+        await restoreClaimedDraft("Could not add the draft's attachments right now; the draft was returned to Drafts.");
+        return;
+      }
+      for (const attachment of resolvedClaim.attachments) {
+        rememberClaimedDraftAttachmentMachine(attachment, operationBinding);
+      }
       setHighlightedId(null);
       setMenuOpen(false);
       setOpenEntry(null);
       onDraftChange(claimed.text);
-      for (const attachment of draftAttachments(claimed)) {
-        rememberClaimedDraftAttachmentMachine(attachment, operationBinding);
-        onAddAttachment(attachment);
-      }
     });
-  }, [entriesOwnerBinding, onAddAttachment, onDraftChange, refresh, runDraftOperation, setError]);
+  }, [entriesOwnerBinding, onAddAttachment, onDraftChange, onRemoveAttachment, refresh, runDraftOperation, setError]);
 
   const remove = useCallback(async (
     entry: DraftEntry,
