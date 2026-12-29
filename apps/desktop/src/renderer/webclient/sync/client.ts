@@ -442,6 +442,8 @@ export class AdeSyncClient {
   private streamSubscriptionsPaused = false;
   private disposed = false;
   private projectSwitchTail: Promise<void> = Promise.resolve();
+  /** An in-place switch whose project is not in the saved environment yet. */
+  private unsavedProject: { envId: string; projectId: string } | null = null;
   /** Switches sent over the live socket whose new project is not applied here yet. */
   private inPlaceProjectSwitchesInProgress = 0;
   private readonly inPlaceProjectSwitchWaiters = new Map<string, {
@@ -999,7 +1001,10 @@ export class AdeSyncClient {
     const previousEnvId = this.selectedEnvId;
     this.relayAccess = relayAccess;
     this.selectedEnvId = envId;
-    this.activeProjectId = environment.activeProjectId ?? null;
+    // The saved environment can still name the project left a moment ago.
+    this.activeProjectId = (this.unsavedProject?.envId === envId ? this.unsavedProject.projectId : null)
+      ?? environment.activeProjectId
+      ?? null;
     this.currentCatalog = null;
     if (previousEnvId !== envId) {
       this.setHostUpdating(null);
@@ -1588,13 +1593,17 @@ export class AdeSyncClient {
         }
         // Not awaited: the switch is announced below in this same turn, before
         // a newer catalog or a lost connection can make it out of date.
+        const unsaved = startEnvId ? { envId: startEnvId, projectId: targetProjectId } : null;
+        this.unsavedProject = unsaved;
         void this.persistCurrentEnvironment((environment) => ({
           ...environment,
           port: result.connection?.port ?? environment.port,
           addressCandidates: result.connection?.addressCandidates ?? environment.addressCandidates,
           hostIdentity: result.connection?.hostIdentity ?? environment.hostIdentity,
           activeProjectId: targetProjectId,
-        })).catch(() => undefined);
+        })).catch(() => undefined).finally(() => {
+          if (this.unsavedProject === unsaved) this.unsavedProject = null;
+        });
         if (updatedCatalog) {
           this.emit("projectCatalog", updatedCatalog);
           const nextProject = updatedCatalog.projects.find((entry) => entry.id === targetProjectId) ?? result.project ?? null;

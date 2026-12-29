@@ -20,11 +20,8 @@
  * - Graceful degradation when IndexedDB is unavailable, blocked, or full.
  */
 
-export type WebDomainCacheDomain =
-  | "sessions"
-  | "lanes"
-  | "prs"
-  | "chatSummary";
+const DOMAINS = ["sessions", "lanes", "prs", "chatSummary"] as const;
+export type WebDomainCacheDomain = (typeof DOMAINS)[number];
 
 export type WebDomainCacheRecord<T = unknown> = {
   key: string;
@@ -298,6 +295,8 @@ export class WebDomainCache {
   private readonly limits: Required<WebDomainCacheLimits>;
   private activeOwnerUserId: string | null = null;
   private accountEpoch = 0;
+  /** Accounts another tab signed out: off in this page until it loads again. */
+  private readonly revokedOwners = new Set<string>();
   private hydratedForOwner: string | null = null;
   private hydratePromise: Promise<void> | null = null;
   /** Insertion-ordered LRU map (oldest first, most recently used last). */
@@ -377,6 +376,7 @@ export class WebDomainCache {
    */
   async hydrate(ownerUserId: string | null): Promise<void> {
     const normalized = normalizeOwnerUserId(ownerUserId);
+    if (normalized && this.revokedOwners.has(normalized)) return;
     if (normalized !== this.activeOwnerUserId) {
       this.setActiveAccount(normalized);
     }
@@ -401,6 +401,8 @@ export class WebDomainCache {
             !record
             || typeof record.key !== "string"
             || record.ownerUserId !== normalized
+            // A kind of row this build does not keep.
+            || !DOMAINS.includes(record.domain)
             || typeof record.savedAt !== "number"
             || now - record.savedAt > this.limits.maxAgeMs
           ) {
@@ -504,6 +506,15 @@ export class WebDomainCache {
         // Best-effort clear if storage is unavailable.
       }
     });
+  }
+
+  /**
+   * Another tab signed `ownerUserId` out. This page can still hold that
+   * account's token for a while, so a later `hydrate` must not open it again.
+   */
+  revokeAccount(ownerUserId: string): void {
+    this.revokedOwners.add(ownerUserId);
+    if (this.activeOwnerUserId === ownerUserId) void this.clearAll({ announce: false });
   }
 
   /**
@@ -727,9 +738,7 @@ export function sharedWebDomainCache(): WebDomainCache {
       cache.onAccountCleared = (ownerUserId) => channel.postMessage({ ownerUserId });
       channel.onmessage = (event: MessageEvent<{ ownerUserId?: unknown } | null>) => {
         const cleared = event.data?.ownerUserId;
-        if (typeof cleared === "string" && cleared === cache.getActiveOwnerUserId()) {
-          void cache.clearAll({ announce: false });
-        }
+        if (typeof cleared === "string") cache.revokeAccount(cleared);
       };
     }
     if (typeof window !== "undefined") {

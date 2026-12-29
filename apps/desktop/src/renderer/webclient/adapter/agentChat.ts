@@ -113,6 +113,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     if (!disposed && summary?.sessionId) scope?.put("chatSummary", summary.sessionId, summary);
   }
 
+  /** The host says that the chat is gone: its saved title must not come back after a load. */
+  function dropMissingChat(scope: DomainScope | null, args: Record<string, unknown>, history: unknown): void {
+    const answer = asRecord(history);
+    const sessionId = stringField(args, "sessionId");
+    if (sessionId && answer.sessionFound === false && answer.unavailable !== true) scope?.drop("chatSummary", sessionId);
+  }
+
   function emitChatEvent(payload: SyncChatEventPayload): void {
     const key = chatEventDedupKey(payload);
     if (deliveredEventSet.has(key)) return;
@@ -1091,9 +1098,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         },
         { fallback: null, retainLastRead: false },
       ), (result) => result?.history).finally(noteChatHistorySettled);
-      if (bundle?.history?.sessionFound === false && !bundle.history.unavailable) {
-        scope?.drop("chatSummary", stringField(record, "sessionId"));
-      } else saveChatSummary(scope, bundle?.summary);
+      saveChatSummary(scope, bundle?.summary);
+      dropMissingChat(scope, record, bundle?.history);
       return bundle;
     },
     getEventHistory: async (args: unknown, pin?: RuntimePinArg) => {
@@ -1104,8 +1110,9 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       // is the adapter's authoritative selected-session signal.
       // The heavy startup reads wait for this read, and go once its answer
       // has painted (bootPriority.ts).
+      const scope = openDomainScope(infra);
       noteChatHistoryStarted();
-      return await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
+      const answer = await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
         "chat.getChatEventHistory",
         {
           ...record,
@@ -1131,6 +1138,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           unavailable: true,
         }
       ), (history) => history).finally(noteChatHistorySettled);
+      dropMissingChat(scope, record, answer);
+      return answer;
     },
     getEventHistoryPage: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistoryPage", pin);

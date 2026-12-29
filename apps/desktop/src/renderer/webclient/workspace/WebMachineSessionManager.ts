@@ -281,7 +281,7 @@ export class WebMachineSessionManager {
   private readonly environmentConnects = new Map<string, ConnectFlight>();
   private readonly accountMachineConnects = new Map<string, ConnectFlight>();
   /** The project last asked for on each machine, while that switch is on its way. */
-  private readonly projectSwitchTargets = new Map<string, string>();
+  private readonly projectSwitchTargets = new Map<string, { projectId: string }>();
   private admissionTail: Promise<void> = Promise.resolve();
   private readonly catalogs = new Map<string, WebClientMachineCatalogRecord>();
   private catalogStore: WebMachineCatalogStore | null = null;
@@ -816,16 +816,17 @@ export class WebMachineSessionManager {
     let session = await this.connectEnvironment(targetId);
     let project = session.projects.find((entry) => entry.id === projectId) ?? null;
     if (!project) throw new Error("That project is no longer available on this machine.");
-    const pendingSwitch = this.projectSwitchTargets.get(targetId);
+    const pendingSwitch = this.projectSwitchTargets.get(targetId)?.projectId;
     // Back to the open project while a switch away is on its way: ask for it
     // again, or that switch would win over the later choice.
     if (session.activeProjectId !== projectId || (pendingSwitch != null && pendingSwitch !== projectId)) {
       const record = this.sessions.get(targetId);
       const recordClient = record?.client;
       if (!record || !recordClient) throw new Error("The machine session was closed.");
-      this.projectSwitchTargets.set(targetId, projectId);
+      const asked = { projectId };
+      this.projectSwitchTargets.set(targetId, asked);
       const result = await recordClient.switchProject(projectId).finally(() => {
-        if (this.projectSwitchTargets.get(targetId) === projectId) this.projectSwitchTargets.delete(targetId);
+        if (this.projectSwitchTargets.get(targetId) === asked) this.projectSwitchTargets.delete(targetId);
       });
       if (!result.ok) {
         throw new Error(result.message?.trim() || `Could not open ${project.displayName}.`);

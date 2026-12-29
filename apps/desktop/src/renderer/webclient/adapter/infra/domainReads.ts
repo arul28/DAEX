@@ -52,7 +52,7 @@ type HeldList<T> = { rows: T[]; signature: string | null };
 export type ConditionalListRead<T> = {
   /** The answer when the host cannot serve the read. It may throw; it is never saved. */
   unavailable: () => T[];
-  /** False: wait for the host, and do not answer from the saved copy first. */
+  /** The caller reads again when the rows change, so the saved copy may answer first. */
   allowSaved?: boolean;
 };
 
@@ -115,7 +115,7 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
     subKey: string,
     known: HeldList<T> | null,
     unavailable: () => T[],
-  ): Promise<{ rows: T[]; changed: boolean }> {
+  ): Promise<{ rows: T[]; changed: boolean; outdated?: true }> {
     const startedEpoch = epoch;
     const scope = openDomainScope(infra);
     let hostAnswered = true;
@@ -132,6 +132,9 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
         },
         idempotent: true,
         cacheTtlMs: CONDITIONAL_READ_TTL_MS,
+        // The held rows are this list's answer for a lost connection. The
+        // caller's own copy would come back here as if the host had answered.
+        retainLastRead: false,
       });
     } catch (error) {
       if (known && !dirty.has(key) && isTransportFailure(error)) return { rows: known.rows, changed: false };
@@ -143,7 +146,7 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
     const notModified = signed.notModified === true && known !== null;
     const rows = notModified ? known.rows : bare ? answer : signed[options.field];
     if (!Array.isArray(rows)) return { rows: known?.rows ?? unavailable(), changed: false };
-    if (disposed || startedEpoch !== epoch) return { rows: rows as T[], changed: false };
+    if (disposed || startedEpoch !== epoch) return { rows: rows as T[], changed: false, outdated: true };
     const signature = typeof signed.signature === "string" && signed.signature.trim() ? signed.signature : null;
     const next: HeldList<T> = { rows: rows as T[], signature: signature ?? (notModified ? known.signature : null) };
     dirty.delete(key);
@@ -158,9 +161,10 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
   }
 
   return {
-    async read(args, { unavailable, allowSaved = true }) {
+    async read(args, { unavailable, allowSaved = false }) {
       const subKey = stableCacheKey(args);
-      const key = `${state.getProjectId() ?? ""}\u0000${subKey}`;
+      const projectId = state.getProjectId() ?? "";
+      const key = `${projectId}\u0000${subKey}`;
       const known = held.get(key) ?? null;
       if (!known && allowSaved && showSaved) {
         const saved = openDomainScope(infra)?.peek<T[]>(options.domain, subKey);
@@ -180,7 +184,14 @@ export function createConditionalList<T>(infra: AdapterInfra, options: {
           return seed.rows;
         }
       }
-      return (await ask(args, key, subKey, known, unavailable)).rows;
+      const answer = await ask(args, key, subKey, known, unavailable);
+      // The rows changed while the host answered: ask once more, so an older
+      // reply never replaces a newer one on screen. Once only, or steady
+      // changes would keep the caller waiting.
+      if (answer.outdated && !disposed && (state.getProjectId() ?? "") === projectId) {
+        return (await ask(args, key, subKey, held.get(key) ?? null, unavailable)).rows;
+      }
+      return answer.rows;
     },
     invalidate({ dropSaved = false } = {}) {
       epoch += 1;

@@ -375,7 +375,7 @@ show first, but the machine is always asked behind it.
   signed out. Rows expire after seven days; 200 rows or 12 MB at most, per tab
   until the next load. Only the machine's own answer is saved, never an
   "unavailable" fallback. A dialog that reads a list once waits for the machine
-  (`adapter/infra/domainReads.ts`, `isRosterQuery`).
+  (`adapter/infra/domainReads.ts`, `SavedListOptions`).
 - **No other saved lane lists.** The desktop's lane copies stay off here: no
   tab's lane list (`state/persistedLaneCache.ts`) and no copy of other
   machines' lanes (`state/crossMachineLaneMemory.ts`); any an older build left

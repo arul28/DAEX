@@ -12,6 +12,7 @@ import {
   type RenameLaneBranchResult,
   type ResolveLaneBranchDriftResult,
   type RestoreLaneResult,
+  type SavedListOptions,
 } from "../../../shared/types";
 import type { NewLaneDefaults } from "../../../shared/laneStart";
 import type { AdapterInfra, AdeNamespace } from "./types";
@@ -83,7 +84,7 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
   };
 
   const lanes: Record<string, unknown> = {
-    list: (args?: unknown, pin?: RuntimePinArg) => {
+    list: (args?: unknown, pin?: RuntimePinArg, options?: SavedListOptions) => {
       try {
         guardPin("list", pin);
       } catch (error) {
@@ -93,12 +94,9 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
         if (isWebRuntimePinUnroutableError(error)) void refused.catch(() => {});
         return refused;
       }
-      const query = asRecord(args);
-      return laneList.read(query, {
+      return laneList.read(asRecord(args), {
         unavailable: lanesUnavailable,
-        // The lane rosters name `includeArchived: false` and read again when
-        // the rows change. A dialog reads once, so it waits for the host.
-        allowSaved: query.includeArchived === false,
+        allowSaved: options?.allowSaved,
       });
     },
     listSnapshots: async (args?: unknown) => {

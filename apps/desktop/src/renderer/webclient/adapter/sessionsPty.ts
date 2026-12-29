@@ -24,6 +24,7 @@ import type {
 } from "../../../shared/types/sync";
 import { sessionLifecycleApplied } from "../../../shared/sessionLifecycleResult";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { isTransportFailure } from "./infra/commandCaller";
 import { openDomainScope, sameJson } from "./infra/domainReads";
 import { chatTerminalFromSummary } from "./infra/registries";
 import { stableCacheKey } from "./infra/cacheKey";
@@ -57,15 +58,6 @@ const PREVIEW_MAX_ROWS = 400;
  */
 const SESSION_MIRROR_MAX_KEYS = 8;
 
-/**
- * The Work roster's list of a whole project. It reads again when the rows
- * change, so it may show the saved copy first. A dialog that checks one lane
- * for running work reads once, so it waits for the host.
- */
-function isRosterQuery(args: Record<string, unknown>): boolean {
-  return args.includeArchived === false && !args.laneId && !args.chatSessionId && !args.status;
-}
-
 /** `answered` false: the host could not serve the read, so `rows` is only an empty stand-in. */
 type SessionListRead = { rows: TerminalSessionSummary[]; answered: boolean };
 
@@ -89,6 +81,8 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
    * can be painted onto without first paying a full sync round-trip.
    */
   const sessionMirror = new Map<string, TerminalSessionSummary[]>();
+  /** Mirrored lists with no change announced since the host sent them. */
+  const currentMirrors = new Set<string>();
   const sessionRefreshInFlight = new Map<string, Promise<SessionListRead>>();
   // Bumped on invalidation: a listing that started before it does not
   // overwrite the mirror with rows from before the change.
@@ -189,6 +183,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     terminalSubscriptions.clear();
     // Rows and pending patches belong to the project that was left behind.
     sessionMirror.clear();
+    currentMirrors.clear();
     sessionRefreshInFlight.clear();
     savedListsTried.clear();
     lifecycle.clear();
@@ -199,6 +194,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     // reads the host, not a request that started before the change.
     commands.invalidateCache(["work.listSessions", "session.listWorkGroups"]);
     sessionRefreshInFlight.clear();
+    currentMirrors.clear();
     sessionListGeneration += 1;
   }
 
@@ -243,11 +239,20 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         },
         idempotent: true,
         authoritative,
+        // The mirror is this list's answer for a lost connection. The caller's
+        // own copy would come back here as if the host had answered.
+        retainLastRead: false,
+      }).catch((error: unknown): TerminalSessionSummary[] => {
+        const mirrored = sessionMirror.get(key);
+        if (authoritative || !mirrored || !currentMirrors.has(key) || !isTransportFailure(error)) throw error;
+        answered = false;
+        return mirrored;
       });
       if (answered && !disposed && generation === sessionListGeneration) {
         terminalRegistry.registerSummaries(rows);
         rememberSessionRows(key, rows);
-        if (isRosterQuery(args)) scope?.put("sessions", stableCacheKey(args), rows);
+        currentMirrors.add(key);
+        scope?.put("sessions", stableCacheKey(args), rows);
       }
       return { rows, answered };
     })();
@@ -308,7 +313,7 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     const key = `${state.getProjectId() ?? ""}\u0000${stableCacheKey(record)}`;
     const authoritative = options?.authoritative === true;
     const mirrored = sessionMirror.get(key);
-    if (!authoritative && !mirrored && isRosterQuery(record)) {
+    if (!authoritative && !mirrored && options?.allowSaved) {
       const saved = readSavedSessions(key, record);
       if (saved) return lifecycle.decorateAll(saved);
     }

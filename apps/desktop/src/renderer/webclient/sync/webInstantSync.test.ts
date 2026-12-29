@@ -34,7 +34,6 @@ const TEST_PIN: OpenProjectBinding = {
   displayName: "Demo",
 };
 
-/** The lane roster's own query: the only shape answered from the saved copy. */
 const ROSTER_LANES = { includeArchived: false };
 const ROSTER_LANES_KEY = stableCacheKey(ROSTER_LANES);
 
@@ -543,7 +542,7 @@ describe("Web instant sync architecture contracts", () => {
     const callsBeforeReload = commandCalls.length;
     const adapter2 = createAdeWebAdapter(fakeClient, [], undefined, reloadedCache);
     adapter2.bindProject(TEST_PROJECT, "project-1");
-    expect(await adapter2.ade.lanes.list({ includeArchived: false }, TEST_PIN)).toEqual([
+    expect(await adapter2.ade.lanes.list({ includeArchived: false }, TEST_PIN, { allowSaved: true })).toEqual([
       { id: "lane-1", name: "main" },
       { id: "lane-2", name: "feat" },
     ]);
@@ -593,7 +592,18 @@ describe("Web instant sync architecture contracts", () => {
   });
 
   it("rejects late writes with stale account tokens and serializes clearAll/hydrate without cross-account leakage", async () => {
-    const storage = new MemoryDomainCacheStorage();
+    let writeStarted!: () => void;
+    const writing = new Promise<void>((resolve) => { writeStarted = resolve; });
+    let letWriteEnd!: () => void;
+    const writeMayEnd = new Promise<void>((resolve) => { letWriteEnd = resolve; });
+    class SlowStorage extends MemoryDomainCacheStorage {
+      override async putMany(records: Parameters<MemoryDomainCacheStorage["putMany"]>[0]): Promise<void> {
+        writeStarted();
+        await writeMayEnd;
+        await super.putMany(records);
+      }
+    }
+    const storage = new SlowStorage();
     const cache = new WebDomainCache(storage, { writeCoalesceMs: 0 });
     await cache.hydrate("user-a");
     const userAToken = cache.captureWriteToken();
@@ -610,9 +620,12 @@ describe("Web instant sync architecture contracts", () => {
     });
     // The write is already on its way to the disk when the account is cleared.
     void cache.flush();
+    await writing;
     const clearPromise = cache.clearAll();
     const hydrateB = cache.hydrate("user-b");
+    letWriteEnd();
     await Promise.all([clearPromise, hydrateB]);
+    expect(storage.size()).toBe(0);
 
     // A late in-flight read from user-a must NEVER write into user-b's cache.
     expect(cache.put({
@@ -641,6 +654,14 @@ describe("Web instant sync architecture contracts", () => {
     expect(reloaded.peek({ machineKey: "m1", projectId: "p1", domain: "lanes", subKey: "k1" })?.value).toEqual([
       { id: "b-clean" },
     ]);
+
+    // Another tab signs user-b out. This page still holds that account's
+    // token, and its next account check must not open the saved rows again.
+    reloaded.revokeAccount("user-b");
+    await reloaded.hydrate("user-b");
+    expect(reloaded.captureWriteToken()).toBeNull();
+    await reloaded.flush();
+    expect(storage.size()).toBe(0);
   });
 
   it("aborts in-place project switch on disconnect without falling back to re-dial, and serializes concurrent switches", async () => {
@@ -948,7 +969,7 @@ describe("Web instant sync architecture contracts", () => {
     adapter.ade.lanes.onLifecycleEvent((event) => lifecycleEvents.push(event), TEST_PIN);
 
     // SWR paints cached lane immediately and kicks off call #1 in background.
-    expect(await adapter.ade.lanes.list(ROSTER_LANES, TEST_PIN)).toEqual([{ id: "lane-1", name: "old-name" }]);
+    expect(await adapter.ade.lanes.list(ROSTER_LANES, TEST_PIN, { allowSaved: true })).toEqual([{ id: "lane-1", name: "old-name" }]);
     expect(resolveFirstFetch).not.toBeNull();
 
     // Invalidation lands BEFORE call #1 resolves.
@@ -969,7 +990,7 @@ describe("Web instant sync architecture contracts", () => {
       .toEqual([{ id: "lane-1", name: "old-name" }]);
 
     // Fresh fetch returns same-length array with a renamed lane (legacy bare array host).
-    const fresh = await adapter.ade.lanes.list(ROSTER_LANES, TEST_PIN);
+    const fresh = await adapter.ade.lanes.list(ROSTER_LANES, TEST_PIN, { allowSaved: true });
     expect(fresh).toEqual([{ id: "lane-1", name: "renamed-same-length" }]);
     expect(cache.peek({ machineKey: "env-1", projectId: "project-1", domain: "lanes", subKey: ROSTER_LANES_KEY })?.value)
       .toEqual([{ id: "lane-1", name: "renamed-same-length" }]);

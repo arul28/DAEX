@@ -3932,7 +3932,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         : await listLanesCoalesced({
             includeArchived: false,
             includeStatus: currentRequest.includeStatus,
-          }, { projectRoot: requestedProjectKey, pin: requestedPin });
+          }, { projectRoot: requestedProjectKey, pin: requestedPin, allowSaved: true });
       const lanes = laneSnapshots != null || currentRequest.includeStatus
         ? rawLanes
         : rawLanes.map((lane) => withPreservedLaneStatus(lane, previousLanesById, previousSnapshotsById));

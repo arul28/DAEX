@@ -9,6 +9,7 @@ import type {
   PrWithConflicts,
   StackLinkOffer,
   PrRepoReference,
+  SavedListOptions,
   SearchPrMentionablesResult,
 } from "../../../shared/types";
 import { EMPTY_PR_DETAIL_BUNDLE, settlePrDetailBundle } from "../../../shared/prDetailBundle";
@@ -91,6 +92,7 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
   // A read carries a fallback; a mutation has none — its fallback could never
   // be resolved — so the two shapes stay disjoint at the wrapper too.
   const mutation = { idempotent: false } as const;
+  let prsRefreshes = 0;
   const prList = createConditionalList<PrSummary>(infra, {
     action: "prs.list",
     domain: "prs",
@@ -119,13 +121,13 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
    * `scanRebaseNeeds()` git sweep, which head-of-line-blocks every other call on
    * the peer. Older hosts without `prs.list` still fall back to the aggregate.
    */
-  async function listPrs(options: { surfaceErrors?: boolean } = {}): Promise<PrSummary[]> {
+  async function listPrs(options: { surfaceErrors?: boolean } & SavedListOptions = {}): Promise<PrSummary[]> {
     if (commands.hasAction("prs.list")) {
       return await prList.read({}, {
         unavailable: options.surfaceErrors
           ? unavailableOnHost("The PR list is temporarily unavailable.")
           : () => [],
-        allowSaved: !options.surfaceErrors,
+        allowSaved: options.allowSaved,
       });
     }
     const snapshot = await commands.call<PrMobileSnapshot>("prs.getMobileSnapshot", {}, {
@@ -266,7 +268,10 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
       // `prs-updated` is authoritative in PrsContext; never represent a stale
       // cache marker as an empty PR list. Hydrate one coalesced list read and
       // emit only when the host actually answered.
+      const refresh = ++prsRefreshes;
       void listPrs({ surfaceErrors: true }).then((prs) => {
+        // A later change has its own read on the way.
+        if (refresh !== prsRefreshes) return;
         events.emit("prsEvent", {
           type: "prs-updated",
           polledAt: event.at,
@@ -314,12 +319,12 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
       await call("prs.reconcileOnFocus", {}, undefined, false);
       invalidatePrsReads();
     },
-    listAll: async (pin?: RuntimePinArg) => {
+    listAll: async (pin?: RuntimePinArg, options?: SavedListOptions) => {
       assertWebRuntimePinRoutable("prs.listAll", pin, infra);
       // The account holds no PR rows. An empty list would read as "this lane has none"; a
       // refusal, as on desktop, lets the chat header show the saved ones.
       if (isAccountAnsweredPin(pin)) throw markExpected(new Error(ADE_CLOUD_NEEDS_LANE_SENTENCE), "user");
-      return await listPrs();
+      return await listPrs({ allowSaved: options?.allowSaved });
     },
     listOpenForRepo: () => read("prs.listOpenForRepo", {}, []),
     refresh: async (args?: unknown, pin?: RuntimePinArg) => {
