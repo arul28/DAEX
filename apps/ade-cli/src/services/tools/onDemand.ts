@@ -75,7 +75,7 @@ export type PinnedToolFailure = {
 };
 
 /**
- * Tools whose running or last failed download nobody was waiting for
+ * Tools whose running or last failed download a prefetch started
  * (`prefetchPinnedTool`). The backoff after such a failure holds back the next
  * prefetch only: the first real use tries again at once, so a prefetch that
  * failed offline never turns the message sent after it into an error.
@@ -215,10 +215,11 @@ export function pinnedToolDownload(name: string, context: ToolsContext = {}): Pr
   if (fetchEnabled) {
     noteToolUse(name, toolUsageRootFor(context));
   }
-  const prefetched = unusedPrefetches.delete(name);
+  // A join keeps the mark: a warm-up joins too, and the use after a failure
+  // must still try again at once.
   const running = inFlight.get(name);
   if (running) return running;
-  if (prefetched) lastFailureAt.delete(name);
+  if (unusedPrefetches.delete(name)) lastFailureAt.delete(name);
   if (!pinnedToolNeedsFetch(name, context)) return null;
   return startTrackedDownload(name, context);
 }

@@ -95,20 +95,22 @@ struct WorkActivityIndicator: View {
   }
 
   /// Reads the agent's download about once a second, only while the turn waits
-  /// for it. A machine that cannot answer, or a download that ended, leaves the
-  /// line without a percentage. `downloading` is also true while an older copy
-  /// is still on disk (`state` is then "ready").
+  /// for it. A read with no answer keeps the last percentage and is asked again;
+  /// a download that ended leaves the line without one. `downloading` is also
+  /// true while an older copy is still on disk (`state` is then "ready").
   private func followAgentSetup(_ initializing: Bool) async {
     agentSetupPercent = nil
     guard initializing, let agentSetupHost, let agentSetupProvider else { return }
     while !Task.isCancelled {
       let status = await workPinnedToolStatus(provider: agentSetupProvider, host: agentSetupHost)
       guard !Task.isCancelled else { return }
-      guard let status, status.downloading == true || status.state == "downloading" else {
-        agentSetupPercent = nil
-        return
+      if let status {
+        guard status.downloading == true || status.state == "downloading" else {
+          agentSetupPercent = nil
+          return
+        }
+        agentSetupPercent = status.percent
       }
-      agentSetupPercent = status.percent
       try? await Task.sleep(nanoseconds: 1_000_000_000)
     }
   }

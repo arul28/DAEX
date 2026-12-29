@@ -717,10 +717,12 @@ describe("pinnedToolDownload", () => {
       expect(pinnedToolDownload("demo", { ...baseContext(manifest), download: offline }), "still backing off").toBeNull();
 
       // A failed prefetch (a model picked while offline) holds back the next
-      // prefetch, never the message sent after it.
+      // prefetch, never the message sent after it, also when a warm-up joined it.
       vi.setSystemTime(Date.now() + 3 * 60_000);
       const offlineContext = { ...baseContext(manifest), download: offline };
-      await prefetchPinnedTool("demo", offlineContext);
+      const prefetch = prefetchPinnedTool("demo", offlineContext);
+      expect(pinnedToolDownload("demo", offlineContext), "a warm-up joins it").not.toBeNull();
+      await prefetch;
       expect(prefetchPinnedTool("demo", offlineContext), "a second prefetch backs off").toBeNull();
       const firstUse = pinnedToolDownload("demo", offlineContext);
       expect(firstUse, "the first use after it tries at once").not.toBeNull();
