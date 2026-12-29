@@ -655,6 +655,14 @@ describe("Web instant sync architecture contracts", () => {
       { id: "b-clean" },
     ]);
 
+    // This page forgets a computer whose rows another tab saved later.
+    cache.put({ machineKey: "m2", projectId: "p1", domain: "lanes", subKey: "k1", value: [{ id: "b-other" }], token: userBToken });
+    await cache.flush();
+    expect(storage.size()).toBe(2);
+    reloaded.deleteMatching({ machineKey: "m2" });
+    await reloaded.flush();
+    expect(storage.size()).toBe(1);
+
     // Another tab signs user-b out. This page still holds that account's
     // token, and its next account check must not open the saved rows again.
     reloaded.revokeAccount("user-b");

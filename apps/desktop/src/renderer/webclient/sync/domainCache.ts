@@ -625,12 +625,37 @@ export class WebDomainCache {
       this.dropRecord(key);
       removed += 1;
     }
+    // Another tab can have saved matching rows after this page loaded.
     const { projectId, domain, subKey } = filter;
-    if (removed === 0 && this.activeOwnerUserId && projectId !== undefined && domain && subKey !== undefined) {
-      // One exact row: another tab can have saved it after this page loaded.
-      this.enqueueDelete(buildWebDomainCacheKey(this.activeOwnerUserId, filter.machineKey, projectId, domain, subKey));
+    if (!this.activeOwnerUserId) return removed;
+    if (projectId !== undefined && domain && subKey !== undefined) {
+      if (removed === 0) {
+        this.enqueueDelete(buildWebDomainCacheKey(this.activeOwnerUserId, filter.machineKey, projectId, domain, subKey));
+      }
+    } else {
+      this.deleteStoredMatching(filter);
     }
     return removed;
+  }
+
+  /** The rows of a wider filter that only the store holds. A row this page saves after the call stays. */
+  private deleteStoredMatching(filter: { machineKey: string; projectId?: string; domain?: WebDomainCacheDomain; subKey?: string }): void {
+    const epoch = this.accountEpoch;
+    void this.enqueueStorageOp(async () => {
+      if (epoch !== this.accountEpoch) return;
+      try {
+        const keys = (await this.storage.listAll())
+          .filter((record) => record?.machineKey === filter.machineKey
+            && (filter.projectId === undefined || record.projectId === filter.projectId)
+            && (filter.domain === undefined || record.domain === filter.domain)
+            && (filter.subKey === undefined || record.subKey === filter.subKey)
+            && !this.hot.has(record.key))
+          .map((record) => record.key);
+        if (keys.length > 0 && epoch === this.accountEpoch) await this.storage.deleteKeys(keys);
+      } catch {
+        // Best effort: the rows expire, and a sign-out clears them.
+      }
+    });
   }
 
   /** Flush any queued coalesced writes immediately (useful in tests and pagehide). */

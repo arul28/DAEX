@@ -2393,14 +2393,22 @@ export class SyncConnection {
     this.handleReturn(0, { online: true, skipCoalesce: true });
   };
 
-  /** Window focus probes quiet connected sockets without treating blur as a hidden tab. */
+  /**
+   * Window focus probes quiet connected sockets without treating blur as a
+   * hidden tab. A laptop can sleep with the page visible, so a longer silence
+   * also reads the open chats again once the link answers.
+   */
   private readonly handleWindowFocus = () => {
     if (!visible(this.documentRef)) return;
     if (this.isConnected()) {
+      if (this.closeIfInboundStale(true)) return;
       const quietDurationMs = this.lastInboundAtMs !== null
         ? Date.now() - this.lastInboundAtMs
         : Number.POSITIVE_INFINITY;
       if (quietDurationMs >= RETURN_CONNECTED_PROBE_QUIET_MS) {
+        if (quietDurationMs >= RETURN_QUIET_MS) {
+          this.pendingForegroundResync ??= { hiddenMs: quietDurationMs, online: false };
+        }
         this.testQuietLink(RETURN_CONNECTED_PROBE_QUIET_MS);
       }
     }
