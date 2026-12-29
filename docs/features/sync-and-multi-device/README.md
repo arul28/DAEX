@@ -1072,10 +1072,16 @@ hosts and files named with only an extension (`.png`) keep the chunked route.
 
 Hosts that advertise `maxInFlightChunks: 2` in the begin response check each
 chunk's byte offset before writing. The host admits at most two outstanding
-appends per upload and decodes one at a time. The browser can send two chunks
-before waiting for an acknowledgement. The two share the uplink, so each waits
-twice the usual reply time (130 s). A mismatch discards the partial file and the
-browser restarts once in order. Older hosts receive one chunk at a time.
+appends per upload and decodes one at a time. For a file over 512 KiB the browser
+sends two 256 KiB chunks before waiting for an acknowledgement. A mismatch
+discards the partial file and the browser restarts once in order. That restart,
+and every upload to an older host, sends one 512 KiB chunk at a time.
+
+An upload never has more than 512 KiB (before base64) in flight. Every command
+shares one socket and its reply timer starts when it is sent, so a diff save or
+`chat.interrupt` waits behind those bytes. With two 512 KiB chunks queued at
+12 KiB/s, a save reported a timeout and the host applied it afterwards. Raise the
+window or the chunk size only together with that bound.
 
 Both web routes can retry once after a lost connection or reply.
 
@@ -1101,7 +1107,8 @@ Both web routes can retry once after a lost connection or reply.
   project; a headless host has no such sweep.
 
 Measure with `scripts/perf/web/web-attachment-upload.bench.mts`; `--faults`
-checks these cases.
+checks these cases, and `--compete` checks saves and interrupts sent behind an
+upload on a slow or stalled uplink.
 
 ### Transport readiness and path truth
 

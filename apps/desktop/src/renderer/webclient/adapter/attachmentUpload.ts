@@ -66,9 +66,9 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
       throw new Error("Unable to upload this file. Choose a nonempty file up to 50 MiB.");
     }
     // A timeout may mean the host already appended the bytes. Only a new begin is safe.
-    const write = <T>(action: string, args: Record<string, unknown>, opts: { commandId?: string; timeoutMs?: number } = {}) => {
+    const write = <T>(action: string, args: Record<string, unknown>, commandId?: string) => {
       check();
-      return commands.call<T>(action, args, { idempotent: false, ...opts });
+      return commands.call<T>(action, args, { idempotent: false, commandId });
     };
 
     /**
@@ -96,7 +96,7 @@ export function browserAttachmentUploader(infra: AdapterInfra): StageFile {
       // answers with that file instead of saving a second one.
       const commandId = uuid();
       return await withAttachmentRetry(async () => {
-        const saved = await write<{ path: string; mimeType: string; byteLength: number }>(saveImage, image, { commandId });
+        const saved = await write<{ path: string; mimeType: string; byteLength: number }>(saveImage, image, commandId);
         check();
         if (!saved.path || saved.mimeType !== image.mimeType || saved.byteLength !== file.size) {
           throw new Error("Incomplete attachment upload.");

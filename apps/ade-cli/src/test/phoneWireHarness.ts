@@ -46,6 +46,8 @@ export async function startMeasurementSyncHost(args: {
   dbPath?: string;
   pollIntervalMs?: number;
   pin?: string;
+  /** Stands in for the project's files when a measurement sends file commands. */
+  fileService?: object;
 }): Promise<MeasurementSyncHost> {
   const projectRoot = args.projectRoot;
   const layout = resolveAdeLayout(projectRoot);
@@ -89,7 +91,7 @@ export async function startMeasurementSyncHost(args: {
     heartbeatIntervalMs: 600_000,
     discoveryEnabled: false,
     pinStore,
-    fileService: {},
+    fileService: args.fileService ?? {},
     laneService: { list: async () => [], create: noop, archive: noop },
     prService: { listAll: async () => [] },
     sessionService,

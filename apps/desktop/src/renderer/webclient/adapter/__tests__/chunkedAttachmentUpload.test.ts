@@ -56,12 +56,14 @@ function threeChunkFile(): File {
 }
 
 describe("chunked web attachment pipelining", () => {
-  it("bounds pipelining to two offset-checked appends on capable hosts and stays serial without offset on old hosts", async () => {
+  it("keeps two offset-checked appends within one serial chunk of bytes on capable hosts and stays serial without offset on old hosts", async () => {
     const file = threeChunkFile();
 
     // Capable host advertising window > 2 is clamped to 2 and receives explicit offsets.
     let inFlight = 0;
     let maxInFlight = 0;
+    let bytesInFlight = 0;
+    let maxBytesInFlight = 0;
     const offsets: Array<unknown> = [];
     const held: Array<() => void> = [];
     const capable = makeUploader((action, args) => {
@@ -74,9 +76,12 @@ describe("chunked web attachment pipelining", () => {
         offsets.push(args.offset);
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
+        bytesInFlight += size;
+        maxBytesInFlight = Math.max(maxBytesInFlight, bytesInFlight);
         return new Promise((resolve) => {
           held.push(() => {
             inFlight -= 1;
+            bytesInFlight -= size;
             resolve({ uploadId: args.uploadId, receivedBytes: offset + size });
           });
           if (held.length >= 2 || offset === CHUNK * 2) {
@@ -90,7 +95,9 @@ describe("chunked web attachment pipelining", () => {
 
     await expect(capable.stage({ file, filename: file.name }, PIN)).resolves.toMatchObject({ byteLength: file.size });
     expect(maxInFlight).toBe(2);
-    expect(offsets).toEqual([0, CHUNK, CHUNK * 2]);
+    // Saves and interrupts on the same socket wait behind these bytes.
+    expect(maxBytesInFlight).toBe(CHUNK);
+    expect(offsets).toEqual([0, CHUNK / 2, CHUNK, CHUNK * 1.5, CHUNK * 2]);
 
     // Old host omits maxInFlightChunks: stays strictly serial and omits offset.
     let oldInFlight = 0;

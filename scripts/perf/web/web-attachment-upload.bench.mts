@@ -1,4 +1,4 @@
-// cd apps/ade-cli && ./node_modules/.bin/vite-node ../../scripts/perf/web/web-attachment-upload.bench.mts -- [--rtt 40,80,150] [--up 2.5] [--runs 5] [--sizes 16,120,512,513,4096] [--faults] [--json <file>]
+// cd apps/ade-cli && ./node_modules/.bin/vite-node ../../scripts/perf/web/web-attachment-upload.bench.mts -- [--rtt 40,80,150] [--up 2.5] [--runs 5] [--sizes 16,120,512,513,4096] [--faults] [--compete] [--host current|old] [--json <file>]
 //
 // What attaching a file costs in DAEX Web, through the REAL stack on both ends:
 // createAdeWebAdapter -> stageBrowserAttachment -> CommandCaller -> AdeSyncClient
@@ -16,7 +16,12 @@
 // sent, the distinct command ids and the files left on the host. An abort is
 // best effort, so it is counted apart; so is a `.part`, the start of an
 // unfinished chunked upload that the host removes at a later upload.
-// Exits 1 when any upload or fault is not what it should be.
+// --compete: what an upload does to the other commands on its socket. A diff save
+// and a chat interrupt go out right behind every chunk, on a slow uplink and on
+// one that also stalls. Speed, stall and reply timers all run 10 times faster
+// than the case names say. Fails when a save times out: the host still applies
+// it later, after the page has said it failed.
+// Exits 1 when any upload, fault or competing command is not what it should be.
 // Every size runs twice: "current host", and "old host", which lists the chunk
 // actions and chat.saveTempAttachment but lacks private save and offset support.
 //
@@ -37,6 +42,7 @@ const upMBps = Number(flag("--up", "2.5")); // 0 = unlimited
 const runs = Math.max(1, Number(flag("--runs", "5")));
 const sizesKiB = flag("--sizes", "16,120,512,513,4096").split(",").map(Number);
 const jsonFile = flag("--json", "");
+const onlyHost = flag("--host", "");
 
 for (const key of Object.keys(process.env)) if (/^(ADE|DAEX)_/.test(key)) delete process.env[key];
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "web-attachment-upload-"));
@@ -52,6 +58,8 @@ const PROJECT_ID = "bench-project";
 const projectRoot = path.join(scratch, "project");
 fs.mkdirSync(path.join(projectRoot, ".ade"), { recursive: true });
 const SAVE_PRIVATE = "chat.savePrivateTempAttachment";
+/** `DEFAULT_REQUEST_TIMEOUT_MS` in webclient/sync/client.ts. */
+const CLIENT_REPLY_TIMEOUT_MS = 65_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A one-pixel PNG padded to exactly `bytes` with an incompressible private ancillary chunk. */
@@ -83,6 +91,9 @@ function png(bytes: number): Uint8Array<ArrayBuffer> {
 type Sent = { action: string; commandId: string };
 const link = {
   rttMs: 0,
+  upMBps,
+  /** Divides every reply timer, so a slow link can be measured in less time. */
+  timeScale: 1,
   upFreeAt: 0,
   wireBytes: 0,
   sockets: 0,
@@ -154,7 +165,7 @@ class ShapedSocket {
       }
     }
     const now = performance.now();
-    link.upFreeAt = Math.max(now, link.upFreeAt) + (upMBps > 0 ? data.length / (upMBps * 1024 * 1024) * 1000 : 0);
+    link.upFreeAt = Math.max(now, link.upFreeAt) + (link.upMBps > 0 ? data.length / (link.upMBps * 1024 * 1024) * 1000 : 0);
     setTimeout(() => { if (this.inner.readyState === 1) this.inner.send(data); }, link.upFreeAt - now + link.rttMs / 2);
   }
 
@@ -183,7 +194,12 @@ async function pair(url: string, pin: string): Promise<{ secret: string; deviceI
   return { secret: result.secret, deviceId: result.deviceId ?? peer.deviceId };
 }
 
-const host = await startMeasurementSyncHost({ projectRoot, projectId: PROJECT_ID, secretsDir: path.join(scratch, "secrets") });
+/** What the host has written for `files.writeTextAtomic`, by path. */
+const savedText = new Set<string>();
+const host = await startMeasurementSyncHost({
+  projectRoot, projectId: PROJECT_ID, secretsDir: path.join(scratch, "secrets"),
+  fileService: { writeTextAtomic: ({ relPath }: { relPath: string }) => { savedText.add(relPath); } },
+});
 const url = `ws://127.0.0.1:${host.port}`;
 const identity = await pair(url, host.pin);
 const hostDeviceId = await new Promise<string>((resolve, reject) => {
@@ -220,7 +236,7 @@ async function openWeb() {
   client.sendCommand = ((action, args, opts) => {
     const commandId = opts?.commandId ?? randomUUID();
     if (/Temp(File)?Attachment/.test(action)) link.actions.set(commandId, action);
-    return send(action, args, { ...opts, commandId, ...(link.timeoutMs ? { timeoutMs: link.timeoutMs } : {}) });
+    return send(action, args, { ...opts, commandId, ...(link.timeoutMs ? { timeoutMs: link.timeoutMs } : {}), ...(link.timeScale > 1 ? { timeoutMs: (opts?.timeoutMs ?? CLIENT_REPLY_TIMEOUT_MS) / link.timeScale } : {}) });
   }) as typeof client.sendCommand;
   await client.connect("env-1");
   const adapter = createAdeWebAdapter(client);
@@ -280,7 +296,7 @@ const matches = (result: { path: string; mimeType: string; byteLength: number },
   && result.mimeType === "image/png" && path.extname(result.path) === ".png"
   && (process.platform === "win32" || (fs.statSync(result.path).mode & 0o777) === 0o600);
 const closeWeb = ({ adapter, client }: Web) => { adapter.dispose(); client.disconnect(); };
-const HOSTS = ["current host", "old host"] as const;
+const HOSTS = (["current host", "old host"] as const).filter((name) => name.startsWith(onlyHost));
 const SAVE = { "current host": SAVE_PRIVATE, "old host": "chat.finishTempFileAttachment" } as const;
 
 try {
@@ -300,10 +316,63 @@ try {
         ms.push(performance.now() - started);
         intact &&= matches(result, bytes);
       }
-      const requests = hostKind === "current host" && kib <= 512 ? 1 : 2 + Math.ceil(kib / 512);
+      // A current host takes a small image whole, and a larger file two 256 KiB chunks at a time.
+      const requests = hostKind === "old host" ? 2 + Math.ceil(kib / 512) : kib <= 512 ? 1 : 2 + Math.ceil(kib / 256);
       output({ case: "upload", host: hostKind, rttMs, upMBps, KiB: kib, medianMs: Math.round(median(ms)), maxMs: Math.round(Math.max(...ms)), requests: link.sent.length, commands: count(link.sent), wireKiB: Math.round(link.wireBytes / 1024), intact }, intact && link.sent.length === requests);
     }
     closeWeb(web);
+  }
+
+  if (argv.includes("--compete")) {
+    const timeScale = 10;
+    const cases = [
+      { name: "12 KiB/s uplink", KiBps: 12, stallMs: 0 },
+      { name: "24 KiB/s uplink, 30 s stall", KiBps: 24, stallMs: 30_000 },
+    ];
+    for (const hostKind of HOSTS) for (const { name, KiBps, stallMs } of cases) {
+      reset();
+      link.rttMs = 80;
+      const web = await openWeb();
+      if (hostKind === "old host") asOldHost(web);
+      reset();
+      link.upMBps = KiBps * timeScale / 1024;
+      link.timeScale = timeScale;
+      const saves: Array<{ path: string; ms: number; failed: boolean }> = [];
+      const interrupts: number[] = [];
+      const pending: Promise<unknown>[] = [];
+      let appends = 0;
+      link.onSent = (action) => {
+        if (action !== "chat.appendTempFileAttachmentChunk") return;
+        appends += 1;
+        if (appends === 1) link.upFreeAt = Math.max(performance.now(), link.upFreeAt) + stallMs / timeScale;
+        const file = `${hostKind}-${KiBps}-${appends}.txt`;
+        setTimeout(() => {
+          const started = performance.now();
+          const took = () => performance.now() - started;
+          pending.push(
+            web.client.sendCommand("files.writeTextAtomic", { laneId: "bench", path: file, text: "x" }, { projectId: PROJECT_ID })
+              .then(() => saves.push({ path: file, ms: took(), failed: false }), () => saves.push({ path: file, ms: took(), failed: true })),
+            // No such chat here: the answer is an error, and only its delay counts.
+            web.client.sendCommand("chat.interrupt", { sessionId: "none" }, { projectId: PROJECT_ID })
+              .then(() => undefined, () => undefined).then(() => interrupts.push(took())),
+          );
+        }, 0);
+      };
+      const bytes = png(1536 * 1024);
+      const outcome = await stage(web, bytes, "compete.png").then((result) => (matches(result, bytes) ? "stored intact" : "stored wrong"), (error: Error) => `rejected: ${error.message}`);
+      await Promise.all(pending);
+      await sleep(Math.max(0, link.upFreeAt - performance.now()) + 500); // what still waits in the pipe reaches the host
+      const failed = saves.filter((save) => save.failed);
+      const seconds = (values: number[]) => Math.round(Math.max(...values) * timeScale / 100) / 10;
+      output({
+        case: `compete: ${name}`, host: hostKind, outcome, commands: count(link.sent), saves: saves.length,
+        savesTimedOut: failed.length, savesTimedOutThenApplied: failed.filter((save) => savedText.has(save.path)).length,
+        slowestSaveSec: seconds(saves.map(({ ms }) => ms)), slowestInterruptSec: seconds(interrupts),
+      }, outcome === "stored intact" && failed.length === 0 && saves.length === appends);
+      closeWeb(web);
+      link.upMBps = upMBps;
+      link.timeScale = 1;
+    }
   }
 
   if (argv.includes("--faults")) {
@@ -311,7 +380,7 @@ try {
     const bytes = png(120 * 1024);
     type Page = { cancelled: boolean; web: Web };
     type Expected = { outcome: RegExp; commands: string; ids: number; files: number };
-    const fault = async (host: typeof HOSTS[number], name: string, arm: (page: Page) => void, expected: Expected, canRetry = true, upload: { filename?: string; bytes?: Uint8Array<ArrayBuffer>; to?: object } = {}) => {
+    const fault = async (host: keyof typeof SAVE, name: string, arm: (page: Page) => void, expected: Expected, canRetry = true, upload: { filename?: string; bytes?: Uint8Array<ArrayBuffer>; to?: object } = {}) => {
       reset();
       const web = await openWeb();
       if (host === "old host") asOldHost(web);
