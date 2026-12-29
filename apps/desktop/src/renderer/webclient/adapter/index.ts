@@ -162,10 +162,9 @@ export function createAdeWebAdapter(
         // and non-ready states preserve prior behavior verbatim.
         const boundProjectId = state.getBoundProjectId();
         if (boundProjectId !== null && client.getStatus().readiness === "ready") {
-          if (boundProjectId !== meta.projectId) {
-            invalidationScheduler?.clearPending();
-            return;
-          }
+          // Another project's switch says nothing about this one. Real changes
+          // already queued here still flush: pinned views can be reading it.
+          if (boundProjectId !== meta.projectId) return;
           // Target adapter for this confirmed in-place switch: reset command
           // caches (including short-TTL shared reads like `ai.getStatus` and
           // retained fallback reads) and flush full invalidation synchronously

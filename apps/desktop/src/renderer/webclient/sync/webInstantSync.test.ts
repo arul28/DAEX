@@ -1380,6 +1380,14 @@ describe("Web instant sync architecture contracts", () => {
       await vi.advanceTimersByTimeAsync(300);
       expect(outgoingP2Lanes).toBe(1);
 
+      // A real change still queued when the switch leaves its project is not dropped with the synthetic one.
+      await federated.openProject(env.envId, "project-2");
+      outgoingP2Lanes = 0;
+      sock!.serverSend({ type: "invalidation_batch", payload: { fromDbVersion: 5, toDbVersion: 6, tables: ["lane_state_snapshots"], fullRefresh: false } });
+      await federated.openProject(env.envId, "project-1");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(outgoingP2Lanes).toBe(1);
+
       // 3. Reconnect never emits while readiness === "restoring" and refreshes once on "ready".
       const readinessOnInvalidation: string[] = [];
       const stopCheck = federated.ade.lanes.onLifecycleEvent(() => { readinessOnInvalidation.push(client.getStatus().readiness); }, pin1);
