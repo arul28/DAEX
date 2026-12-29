@@ -990,7 +990,9 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   the owner. Make the webhook at NoMac with `phone.ready`, `phone.ended`,
   `mac.ready`, `mac.ended`, `mac.ending_soon`, `drive.saved`, `drive.deleted`,
   `credit.low` and `credit.auto_top_up`. An event it isn't subscribed to is
-  missed, not refused: the minute tick covers the Mac's own, not the credit's.
+  missed, not refused. The minute tick still starts, extends and ends Macs
+  without them, only later. Nothing else brings the spend-cap and credit
+  warnings, why a Mac's session ended, or what a drive's save cost.
 - Secrets: `NOMAC_API_KEY` (`nmk_…`), `NOMAC_WEBHOOK_SECRET`, and optional
   `NOMAC_EMBED_SECRET` (`nme_…`) for NoMac; `REVYL_PARTNER_API_KEY` for Revyl,
   which makes one workspace per account (`ade-<userId>`, a synthetic
