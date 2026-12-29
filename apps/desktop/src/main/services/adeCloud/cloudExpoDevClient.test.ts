@@ -38,9 +38,9 @@ http.createServer((request, response) => {
 }).listen(Number(argv[argv.indexOf("--port") + 1]), "127.0.0.1");
 `;
 /** The native code is native.txt here. */
-const FINGERPRINT_CLI = `
+const FINGERPRINT = `
 const { createHash } = require("node:crypto"), fs = require("node:fs");
-console.log(JSON.stringify({ sources: [], hash: createHash("sha1").update(fs.readFileSync("node_modules/native.txt")).digest("hex") }));
+exports.createFingerprintAsync = async (app) => ({ sources: [], hash: createHash("sha1").update(fs.readFileSync(app + "/node_modules/native.txt")).digest("hex") });
 `;
 
 /** The phone's end of the tunnel: its own port, carried to this computer over a web socket. */
@@ -105,7 +105,8 @@ describe("an Expo app with native code on the cloud iPhone", () => {
     write("node_modules/native.txt", "camera 5.0.0");
     write("node_modules/expo/package.json", JSON.stringify({ name: "expo", version: "58.0.0", bin: { expo: "bin/cli.js" } }));
     write("node_modules/expo/bin/cli.js", EXPO_CLI);
-    write("node_modules/@expo/fingerprint/bin/cli.js", FINGERPRINT_CLI);
+    write("node_modules/@expo/fingerprint/package.json", JSON.stringify({ name: "@expo/fingerprint", main: "index.js" }));
+    write("node_modules/@expo/fingerprint/index.js", FINGERPRINT);
     relay = await phoneRelay();
   });
   afterEach(async () => {

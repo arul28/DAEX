@@ -23,7 +23,7 @@ let clock = NOW;
 let tokens: Record<string, string>;
 let harness: Harness;
 /** The builds Revyl has, the recipe of each start, the runner's status, and how each NoMac install goes. */
-let revyl: { builds: Record<string, Build>; recipes: Array<{ build_steps: Array<{ name: string; command: string }>; setup_steps?: Array<{ command: string }>; caches?: Array<{ key: string }> }>; status: Row; down: boolean };
+let revyl: { builds: Record<string, Build>; recipes: Array<{ build_steps: Array<{ name: string; command: string }>; setup_steps?: Array<{ command: string }>; caches?: Array<{ key: string }> }>; status: Row; down: boolean; oldInstall: Row | null };
 let nomac: { starts: Row[]; installs: Array<Row & { key: string | null }>; app: Row | null; refuse: string | null; failWith: string | null };
 let logged: string[];
 
@@ -72,7 +72,7 @@ beforeEach(async () => {
       [FOREIGN]: { app_id: OTHER_APP, metadata: { bundle_id: "com.other.app" }, download_url: SECRET_LINK },
       [IPA]: { app_id: APP, download_url: "https://builds.example.com/App.ipa?sig=1" },
     },
-    recipes: [], status: { status: "queued" }, down: false,
+    recipes: [], status: { status: "queued" }, down: false, oldInstall: null,
   };
   nomac = { starts: [], installs: [], app: null, refuse: null, failWith: null };
   const network = harness.net.fetchStub;
@@ -109,6 +109,8 @@ beforeEach(async () => {
       return Response.json({ build_job_id: crypto.randomUUID() });
     }
     if (path.startsWith("/apps/remote/")) return Response.json(revyl.status);
+    // A worker from before `install_async`: that call answers 404 below.
+    if (path.endsWith("/install")) return Response.json(revyl.oldInstall, { status: revyl.oldInstall ? 200 : 404 });
     const build = /^\/apps\/builds\/([^/]+)$/.exec(path)?.[1];
     if (build) {
       if (revyl.down) return Response.json({ detail: "busy" }, { status: 503 });
@@ -146,6 +148,15 @@ describe("Apps go on a phone by their identity", () => {
     }
     const beside = await json(await call("app.install_artifact", { artifact: { kind: "simulator", versionId: MINE }, app_url: "https://evil.example/a.zip" }));
     expect(beside.body.error?.code).toBe("bad_request");
+  });
+
+  it("installs on a phone whose worker has no install_async, and says when that phone is gone", async () => {
+    livePhone("revyl");
+    const artifact = { kind: "simulator", versionId: MINE };
+    revyl.oldInstall = { success: true, bundle_id: "com.example.app" };
+    expect((await json(await call("app.install_artifact", { artifact }))).body).toMatchObject({ status: "installed", bundle_id: "com.example.app" });
+    revyl.oldInstall = null;
+    expect((await json(await call("app.install_artifact", { artifact }))).body.error?.code).toBe("phone_not_running");
   });
 
   it("starts a phone with the app on it, and never shows the link", async () => {

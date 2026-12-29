@@ -401,8 +401,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
   packed (`volatile-…`) is never recorded. `--clean` uses no earlier build. A
   build that Revyl no longer has leaves the record. Rows go after 28 days, past
   40 an account, and with the account. The native code's name comes from the
-  project's own `@expo/fingerprint` (`expoNativeFingerprint.ts`); without it only
-  the exact source matches.
+  project's own `@expo/fingerprint` (`expoNativeFingerprint.ts`), with the native
+  code of each package read file by file, plus lockfiles and patches; without it
+  only the exact source matches.
 - **Signing.** Every Revyl build is signed ad hoc for the Simulator
   (`CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES`), never unsigned: an
   unsigned `.app` installs but has no entitlements, so Keychain calls fail

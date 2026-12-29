@@ -3245,7 +3245,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           if (finalHeld) assertPhoneMatchesNeeds(finalHeld, extraNeeds, bundleId ? { appPackage: bundleId } : undefined);
         }
         return result;
-      });
+      }).finally(() => command.release());
     },
 
     async expoStatus(args?: { laneId?: string | null; root?: string; slot?: unknown; allSlots?: boolean }) {

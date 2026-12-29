@@ -1211,15 +1211,28 @@ export const REVYL_PHONE: PhoneProviderServer = {
   async installApp(env, { phone, app }) {
     if (!phone.workspace) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
     if (!phone.ref) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
-    const started = await startRevylInstall(env, phone.workspace, phone.ref, {
+    const payload = {
       app_url: app.url,
       ...(app.buildId ? { build_id: app.buildId } : {}),
       ...(app.bundleId ? { bundle_id: app.bundleId } : {}),
-    }, { timeoutMs: 45_000 });
+    };
+    const started = await startRevylInstall(env, phone.workspace, phone.ref, payload, { timeoutMs: 45_000 });
     const failed = (error: string): ProviderInstall => ({ id: "refused", status: "failed", bundleId: null, error, linkFailed: saysLinkFailed(error) });
     if (started.kind === "accepted") return { id: started.installId, status: "pending", bundleId: null };
     if (started.kind === "installed") return { id: "installed", status: "installed", bundleId: installedBundleOf(started.body) };
     if (started.kind === "failed") return failed(installErrorOf(started.body));
+    if (started.kind === "unsupported") {
+      // An older worker installs while the call waits, as `build.install` does it.
+      const done = await workspaceJson(env, phone.workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install`, {
+        body: payload, substituteGatewayStatus: true, timeoutMs: SLOW_REQUEST_TIMEOUT_MS - 45_000,
+      });
+      const verdict = done.status < 300 ? classifyRevylInstallPayload(done.body) : "invalid";
+      if (verdict === "succeeded") return { id: "installed", status: "installed", bundleId: installedBundleOf(done.body) };
+      if (verdict === "failed" || [400, 422].includes(done.status)) return failed(installErrorOf(done.body));
+      if (done.status === 404 || done.status === 410) return fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
+      reportRevylFailure("install", "install_sync_fallback", done.status < 300 ? "invalid_response" : done.status);
+      return fail("phone_unavailable", "The cloud iPhone couldn't take the app right now. Try again in a moment.", done.status === 429 ? 429 : 502);
+    }
     if (started.kind === "refused" && started.status < 500 && started.status !== 408 && started.status !== 409 && started.status !== 429) {
       return failed(installErrorOf(started.raw));
     }

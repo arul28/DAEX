@@ -15,6 +15,7 @@ import { CloudPhoneError, CloudPhoneGoneError, sleep, type CloudPhoneDriverConte
 import { SLOW_CALL_MS, createAccountCalls, parseJson, refusalOf, simulatorBuildArgs, type Raw } from "./cloudPhoneRevylBuilds";
 
 const INSTALL_WAIT_MS = 5 * 60_000;
+const INSTALL_BUSY_WAIT_MS = 2_000;
 const INSTALL_POLL_STEPS_MS = [500, 1_000, 2_000] as const;
 /** Status reads that may fail one after the other (a phone that is busy, a short network loss). */
 const INSTALL_READ_TRIES = 6;
@@ -94,8 +95,14 @@ export function createPhoneArtifacts(ctx: Pick<CloudPhoneDriverContext, "client"
     let now = started && sameArtifact(started.artifact, artifact) ? started.install : null;
     // One that failed with the phone's start is asked for once more.
     if (!now || now.status === "failed") {
-      check();
-      const raw = await accountCall(phone.account, "app.install_artifact", { artifact }, target);
+      let raw: Raw;
+      for (;;) {
+        check();
+        raw = await accountCall(phone.account, "app.install_artifact", { artifact }, target);
+        // An install that began with the phone's start, whose answer was lost, still runs: this one waits for it.
+        if (raw.status !== 409 || refusalOf(raw).code !== "app_install_running" || Date.now() >= by) break;
+        await sleep(INSTALL_BUSY_WAIT_MS);
+      }
       now = installOf(raw);
       // It ended before this call: the service starts a fresh one and asks once more.
       if (!now) throw refusalOf(raw).code === "phone_not_running" ? new CloudPhoneGoneError() : refused(raw);
@@ -118,6 +125,7 @@ export function createPhoneArtifacts(ctx: Pick<CloudPhoneDriverContext, "client"
       }
       misses += 1;
       const code = raw ? refusalOf(raw).code : null;
+      // Not `CloudPhoneGoneError`: the install was taken, so a phone that ended now (a person's Stop too) starts no new paid one.
       if (raw && (code === "phone_not_running" || code === "build_not_found" || misses >= INSTALL_READ_TRIES)) throw refused(raw);
       if (misses >= INSTALL_READ_TRIES) throw new CloudPhoneError("The cloud iPhone did not say whether it installed the app. Run the command again.", "network");
     }
