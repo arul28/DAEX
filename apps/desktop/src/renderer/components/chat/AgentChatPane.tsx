@@ -16555,13 +16555,13 @@ function AgentChatPaneContent({
     return true;
   }, [claimDraftAttachmentOwner, notePersonalDraftEdit, setAttachments]);
 
-  // The caller resumes in a separate microtask. Recheck the same owner there
-  // before treating the selection as a new edit, even on a text-only fallback.
+  // Stage the image here, but attach it in the same turn as the selection.
+  // The account, chat or machine can change before the caller resumes.
   const saveContextScreenshot = useCallback(async (args: {
     dataUrl: string;
     filename: string;
     surfaceLabel: string;
-  }): Promise<{ path: string | null; stillHere: () => boolean } | null> => {
+  }): Promise<{ path: string | null; attach: () => boolean } | null> => {
     if (!claimDraftAttachmentOwner({ checkOnly: true })) return null;
     const account = accountReadStamp();
     const draftKey = composerDraftStorageKeyRef.current;
@@ -16602,19 +16602,26 @@ function AgentChatPaneContent({
             data: rawBase64,
             filename: args.filename,
           }, chatPin));
-      if (!stillHere()) {
-        if (heldPath) releaseHeldAttachments([heldPath]);
-        return null;
-      }
-      if (!heldPath) rememberAttachmentMachine(saved.path, chatScopeRef.current?.attachmentBinding);
-      if (!addAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") })) {
-        return null;
-      }
-      return { path: saved.path, stillHere };
+      return {
+        path: saved.path,
+        attach: () => {
+          if (stillHere()) {
+            if (!heldPath) rememberAttachmentMachine(saved.path, chatScopeRef.current?.attachmentBinding);
+            if (addAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") })) return true;
+          }
+          if (heldPath) releaseHeldAttachments([heldPath]);
+          return false;
+        },
+      };
     } catch (error) {
-      if (!stillHere()) return null;
-      setError(plainErrorText(error, `${BRAND.NAME} couldn't save the screenshot.`));
-      return { path: null, stillHere };
+      return {
+        path: null,
+        attach: () => {
+          if (!stillHere()) return false;
+          setError(plainErrorText(error, `${BRAND.NAME} couldn't save the screenshot.`));
+          return true;
+        },
+      };
     }
   }, [addAttachment, claimDraftAttachmentOwner]);
 
@@ -16632,7 +16639,7 @@ function AgentChatPaneContent({
         filename: android ? "android-element.png" : "ios-element.png",
         surfaceLabel: android ? "Android" : "iOS",
       });
-      if (!saved?.stillHere()) return;
+      if (!saved?.attach()) return;
       attachmentPath = saved.path;
     }
     if (!claimDraftAttachmentOwner()) return;
@@ -16671,7 +16678,7 @@ function AgentChatPaneContent({
         filename: "app-control-selection.png",
         surfaceLabel: "App Control",
       });
-      if (!saved?.stillHere()) return;
+      if (!saved?.attach()) return;
       attachmentPath = saved.path;
     }
     if (!claimDraftAttachmentOwner()) return;
@@ -16705,7 +16712,7 @@ function AgentChatPaneContent({
         filename: "built-in-browser-selection.png",
         surfaceLabel: "Browser",
       });
-      if (!saved?.stillHere()) return;
+      if (!saved?.attach()) return;
       attachmentPath = saved.path;
     }
 
