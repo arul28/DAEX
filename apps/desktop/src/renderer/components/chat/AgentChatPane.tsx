@@ -367,7 +367,7 @@ import { ChatBackgroundSetupChip } from "./ChatBackgroundSetupChip";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
 import { settingsCardSelector, showSpotlight } from "../onboarding/spotlight/spotlight";
 import { noteFastModeAllowedFromHost, useFastModeEnabled } from "../../lib/fastModePolicy";
-import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type MachineBoundAgentChatApi, type RefusedSend } from "./agentChatApi";
+import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type RefusedSend } from "./agentChatApi";
 import { subscribeWhenChatApiReady } from "./chatEventSubscription";
 import {
   chatReadsSavedCopy,
@@ -5907,10 +5907,14 @@ function AgentChatPaneContent({
   // The chat API this pane talks to. A ref so every callback below reads the
   // current one without joining its dependency list; the scope a pane is given
   // does not change over its life.
-  const agentChatApiRef = useRef<AgentChatApi & Pick<MachineBoundAgentChatApi, "consumeSavedAsDraft" | "consumeQueuedByAccount" | "holdsSend" | "cancelHeldSend">>(
+  const agentChatApiRef = useRef<AgentChatApi>(
     chatScope?.agentChat ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
   );
   agentChatApiRef.current = chatScope?.agentChat ?? savedChatAwareAgentChatApi(window.ade?.agentChat);
+  // What only a scope's API can answer (a scout's queue, a shared lane's drafts). Never asked of a
+  // project's API: DAEX Web answers a method it lacks with a rejected promise, which reads as "yes".
+  const boundChatApiRef = useRef(chatScope?.agentChat);
+  boundChatApiRef.current = chatScope?.agentChat;
   // A personal chat or a shared lane's chat (`chatScope`): its API is bound
   // to one place, and the pane hides what only a project chat can do (files,
   // PRs, lanes). The boolean the pane's hooks gate on: stable for the pane's
@@ -8506,7 +8510,7 @@ function AgentChatPaneContent({
   };
   const cancelAccountQueued = cloudQueue.cancel;
   const cancelQueuedBubble = useCallback(
-    (messageId: string) => agentChatApiRef.current.cancelHeldSend?.(messageId) ?? cancelAccountQueued(messageId),
+    (messageId: string) => boundChatApiRef.current?.cancelHeldSend?.(messageId) ?? cancelAccountQueued(messageId),
     [cancelAccountQueued],
   );
   // A queued row goes when its message arrives in the transcript. The user
@@ -23967,7 +23971,7 @@ function AgentChatPaneContent({
       // A message the chat's API holds for a resting computer (a scout's
       // DAEX Cloud home): no turn starts from here, so the chat never reads
       // as running for it ("Thinking", Stop), not even while the call is out.
-      const sendHeld = !chatBusy && agentChatApiRef.current.holdsSend?.({
+      const sendHeld = !chatBusy && boundChatApiRef.current?.holdsSend?.({
         attachments: selectedAttachments,
         contextAttachments: selectedContextAttachments,
       }) === true;
@@ -24088,9 +24092,9 @@ function AgentChatPaneContent({
           // queued bubble takes this one's place, and goes with a Cancel. A
           // shared lane may keep the message as a draft for the owner instead:
           // no turn starts and no `user_message` event arrives.
-          const toldQueued = Boolean(agentChatApiRef.current.consumeQueuedByAccount?.(sessionId));
+          const toldQueued = Boolean(boundChatApiRef.current?.consumeQueuedByAccount?.(sessionId));
           const queuedByAccount = toldQueued || adeCloudQueueHoldsMessage(sendAttemptId);
-          const keptAsDraft = !queuedByAccount && Boolean(agentChatApiRef.current.consumeSavedAsDraft?.(sessionId));
+          const keptAsDraft = !queuedByAccount && Boolean(boundChatApiRef.current?.consumeSavedAsDraft?.(sessionId));
           if (queuedByAccount || keptAsDraft) {
             heldElsewhere = true;
             showOutgoing(null);
@@ -24154,13 +24158,13 @@ function AgentChatPaneContent({
       // Consume any draft-saved mark left by a steer (direct or stale-turn
       // fallback) so an optimistic bubble is cleared and a later send never
       // sees a stale mark.
-      if (agentChatApiRef.current.consumeSavedAsDraft?.(sessionId)) {
+      if (boundChatApiRef.current?.consumeSavedAsDraft?.(sessionId)) {
         heldElsewhere = true;
         showOutgoing(null);
         undoListPatchForDraft();
       }
       // The account's queue took the words meant for a running turn (its computer is moving): the queue's own row shows them.
-      if (steerResult && agentChatApiRef.current.consumeQueuedByAccount?.(sessionId)) heldElsewhere = true;
+      if (steerResult && boundChatApiRef.current?.consumeQueuedByAccount?.(sessionId)) heldElsewhere = true;
       listPatch.flush();
       if (steerResult) forgetUnconfirmedSend(identityKey, sendId);
       const takenBack = takenBackBy();
