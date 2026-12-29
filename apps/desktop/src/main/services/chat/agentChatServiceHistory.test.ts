@@ -2593,14 +2593,20 @@ describe("createAgentChatService", () => {
       }));
     });
 
+    it("rejects malformed subagent transcript requests as caller errors before reading history", async () => {
+      const { service } = createService();
+      for (const input of [undefined, { agentId: "a" }, { sessionId: "s" }, { sessionId: "s", agentId: 42 }]) {
+        const args = input as unknown as Parameters<typeof service.getSubagentTranscript>[0];
+        await expect(service.getSubagentTranscript(args)).rejects.toMatchObject({ adeExpected: "user" });
+      }
+      expect(getSubagentMessages).not.toHaveBeenCalled();
+    });
+
     it("uses the parent SDK session captured when an older Claude subagent started", async () => {
       installClaudeResponseFixture({ sdkSessionId: "sdk-current", responseText: "unused" });
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      writePersistedChatState(session.id, {
-        ...readPersistedChatState(session.id),
-        sdkSessionId: "sdk-current",
-      });
+      writePersistedChatState(session.id, { ...readPersistedChatState(session.id), sdkSessionId: "sdk-current" });
       const transcriptPath = path.join(tmpRoot, ".ade", "transcripts", "chat", `${session.id}.jsonl`);
       fs.writeFileSync(transcriptPath, `${JSON.stringify({
         sessionId: session.id,
@@ -2630,17 +2636,11 @@ describe("createAgentChatService", () => {
         },
       }] as any);
 
-      const result = await service.getSubagentTranscript({
-        sessionId: session.id,
-        agentId: "agent-old",
-        taskId: "task-old",
-      });
+      const result = await service.getSubagentTranscript({ sessionId: session.id, agentId: "agent-old", taskId: "task-old" });
 
-      expect(getSubagentMessages).toHaveBeenCalledWith(
-        "sdk-old",
-        "agent-old",
-        expect.objectContaining({ dir: fs.realpathSync(tmpRoot) }),
-      );
+      expect(getSubagentMessages).toHaveBeenCalledWith("sdk-old", "agent-old", expect.objectContaining({
+        dir: fs.realpathSync(tmpRoot),
+      }));
       expect(result).toEqual([
         expect.objectContaining({
           uuid: "child-old-answer",
