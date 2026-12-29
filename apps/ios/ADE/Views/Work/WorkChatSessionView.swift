@@ -1626,6 +1626,8 @@ struct WorkChatSessionView: View, Equatable {
   var providerSignInInstanceId: String? = nil
   /// Kept for existing callers. Sign-in uses the chat's own host on every computer.
   var providerSignInIsAdeCloud: Bool = false
+  /// The chat's DAEX Cloud computer, which the sign-in card wakes on a tap.
+  var providerSignInCloudInstanceId: String? = nil
   var adeCloudSignInReadHosts: [ProviderAccountsHost] = []
   /// The chat's pending thread comments. Empty on a host that predates them.
   var threadComments: [ChatThreadComment] = []
@@ -2162,6 +2164,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.providerSignInMachineName == rhs.providerSignInMachineName,
           lhs.providerSignInInstanceId == rhs.providerSignInInstanceId,
           lhs.providerSignInIsAdeCloud == rhs.providerSignInIsAdeCloud,
+          lhs.providerSignInCloudInstanceId == rhs.providerSignInCloudInstanceId,
           lhs.adeCloudSignInReadHosts.elementsEqual(rhs.adeCloudSignInReadHosts) { $0 === $1 },
           lhs.duoPane === rhs.duoPane,
           lhs.duoPaneOpen == rhs.duoPaneOpen,
@@ -4398,6 +4401,7 @@ struct WorkChatSessionView: View, Equatable {
             machineName: providerSignInMachineName,
             host: providerSignInHost,
             instanceId: providerSignInInstanceId,
+            cloudInstanceId: providerSignInCloudInstanceId,
             reason: signIn.reason,
             onSignedIn: {
               dismissedSignInFailureId = signIn.key

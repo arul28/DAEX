@@ -4,6 +4,7 @@ import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
 import { isSettingsProviderId } from "./providers/providerLabels";
+import { isMachineFirstSettingsProvider } from "./providers/providerPageModel";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
@@ -224,7 +225,7 @@ function AgentsTabContent({ machine }: { machine: SettingsMachinePage | null }) 
     return <ModernPage><AccountApiConnections /></ModernPage>;
   }
 
-  if (providerId === "claude" || providerId === "codex") {
+  if (isMachineFirstSettingsProvider(providerId)) {
     return onMachine(<ProvidersSection providerParam={providerId} onProviderChange={handleProviderChange} />);
   }
 

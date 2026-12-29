@@ -749,7 +749,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     },
     antigravitySignInStart: async (args: AntigravitySignInStartArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.antigravitySignInStart", pin, infra);
-      return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", args, null, false);
+      return await call<AntigravitySignInState | null>("ai.antigravitySignInStart", { ...args, transport: "paste" }, null, false);
     },
     antigravitySignInComplete: async (args: AntigravitySignInCompleteArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.antigravitySignInComplete", pin, infra);
@@ -835,7 +835,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     listApiKeys: async () => [],
     verifyApiKey: async () => ({ ok: false, error: "unsupported" }),
     verifyProviderSignIn: async (args: { provider: string }, pin?: RuntimePinArg) => {
-      if (args.provider === "claude" || args.provider === "codex") {
+      if (args.provider === "claude" || args.provider === "codex" || args.provider === "antigravity") {
         assertWebMachinePinRoutable("ai.verifyProviderSignIn", pin, client);
         return commands.call("ai.verifyProviderSignIn", args, mutation);
       }

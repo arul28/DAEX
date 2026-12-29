@@ -83,12 +83,14 @@ export async function saveCloudSignIn(
     logger?.warn?.("cloud.cloud_sign_in_save_threw", { id, reason: "vault_write_threw" });
     return false;
   });
-  if (!ok) logger?.warn?.("cloud.cloud_sign_in_save_failed", { id });
-  // Best effort: the `cloud-key-<id>` item stays the copy older cloud computers read, so a failed mirror loses nothing.
-  else if (!(await mirrorCloudKeyToApiStore(apiStoreOf(vaults, id, logger), id, token))) {
-    logger?.warn?.("cloud.cloud_key_mirror_failed", { id });
+  if (!ok) {
+    logger?.warn?.("cloud.cloud_sign_in_save_failed", { id });
+    return false;
   }
-  return ok;
+  // Cloud computers read this mirror first. A stale value would shadow the new key.
+  const mirrored = await mirrorCloudKeyToApiStore(apiStoreOf(vaults, id, logger), id, token).catch(() => false);
+  if (!mirrored) logger?.warn?.("cloud.cloud_key_mirror_failed", { id });
+  return mirrored;
 }
 
 /** Forgets one sign-in. False when the account refused. */

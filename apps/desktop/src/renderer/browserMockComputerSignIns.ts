@@ -145,8 +145,11 @@ const WHERES = new Map<string, WhereScope>();
 function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): ProviderLoginProviderStatus[] {
   const locals = LOCALS[machineKey] ?? {};
   return base.map((row) => {
-    // As the brain answers: a provider it never copies (Muse) is not looked at.
-    const saved: Local | undefined = row.carry === "carried" ? locals[row.provider] : { state: "not_checked", key: null };
+    // As the brain answers: a provider it never copies (Muse) is not looked at,
+    // except per-computer Antigravity which reports its own local status.
+    const saved: Local | undefined = row.carry === "carried" || row.provider === "antigravity"
+      ? locals[row.provider]
+      : { state: "not_checked", key: null };
     const local: Local | undefined = ONE && saved?.state === "from_account" ? { state: "not_signed_in", key: null } : saved;
     const next: ProviderLoginProviderStatus = local ? { ...row, local: { ...local } } : row;
     // `mockAgy=named`: agy names its OS-store sign-in (`agy login --status`), as a current DAEX does.
@@ -206,6 +209,7 @@ function accountOf(provider: "claude" | "codex", email: string, plan: string): P
 const SAMPLE_MODELS: Record<string, Array<{ id: string; label: string }>> = {
   claude: [["claude-opus-5-5", "Claude Opus 5.5"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"], ["claude-haiku-5-5", "Claude Haiku 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
   codex: [["gpt-6.3-astra", "GPT-6.3 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6-luna", "GPT-6 Luna"]].map(([id, label]) => ({ id: id!, label: label! })),
+  antigravity: [["gemini-3.1-pro", "Gemini 3.1 Pro"], ["gemini-3.1-flash", "Gemini 3.1 Flash"]].map(([id, label]) => ({ id: id!, label: label! })),
   cursor: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["composer-3", "Composer 3"]].map(([id, label]) => ({ id: id!, label: label! })),
   copilot: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
 };

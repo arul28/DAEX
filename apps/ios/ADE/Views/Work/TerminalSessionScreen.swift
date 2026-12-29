@@ -1060,6 +1060,10 @@ private struct TerminalSignInHold: View {
         Text("Continue on \(machine) to open this session.").font(.caption)
       } else {
         if let problem { Text(problem).font(.caption).foregroundStyle(ADEColor.warningText) }
+        if !isTerminalProvider, kind != .settings, sleepingCloudId != nil, problem == nil {
+          Text("\(machine) is asleep. \(CloudBalanceWords(AccountCloudStore.shared.account).wakingUses)")
+            .font(.caption).foregroundStyle(ADEColor.textSecondary)
+        }
         if savedClaudeKey { Text("API key saved. This terminal still needs its \(label) login.").font(.caption) }
         HStack {
           if isTerminalProvider {
@@ -1089,9 +1093,32 @@ private struct TerminalSignInHold: View {
               .disabled(wakingCloud || (!hostConnected && sleepingCloudId == nil))
             }
           } else {
-            if native {
-              Button("Sign in") { showingSignIn = true }
-                .buttonStyle(ADEKitButtonStyle(prominent: true))
+            if kind != .settings, let sleepingCloudId {
+              Button(wakingCloud ? "Waking \(Brand.cloudName)…" : "Wake and sign in") {
+                wakingCloud = true
+                problem = nil
+                Task {
+                  let liveHost = await target.sync.claudeAuthHost(instanceId: sleepingCloudId, wake: true)
+                  wakingCloud = false
+                  if let liveHost, liveHost.supportsProviderAccountsAction(settingsProviderSignInAction(kind)) {
+                    activeTerminalHost = liveHost
+                    showingSignIn = true
+                  } else {
+                    problem = liveHost == nil
+                      ? "Couldn’t wake \(Brand.cloudName). Try again."
+                      : SettingsPageCopy.updateADE(on: machine)
+                  }
+                }
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(wakingCloud)
+            } else if native {
+              Button("Sign in") {
+                // Held for the sheet: a reconnect must not take its computer away.
+                activeTerminalHost = host
+                showingSignIn = true
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
             } else {
               Button("Settings") {
                 if let url = URL(string: "daex://settings/agents.providers") { DeepLinkRouter.shared.handle(url) }

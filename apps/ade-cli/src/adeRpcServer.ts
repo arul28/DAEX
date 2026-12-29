@@ -438,6 +438,8 @@ type SessionIdentity = {
 
 type SessionState = {
   readonly localProjectSocket?: boolean;
+  /** Local listener, including Settings calls pinned to this machine. */
+  readonly localDesktopSocket?: boolean;
   initialized: boolean;
   protocolVersion: string;
   clientName: string;
@@ -9517,6 +9519,15 @@ async function runTool(args: {
         externalSessionsAccessDenied(`run_ade_action:${domain}.${action}`);
       }
     }
+    if (domain === "ai" && action === "antigravitySignInStart") {
+      // Only this computer's desktop can finish an OS-browser callback here.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "ai.antigravitySignInStart takes one object argument.");
+      }
+      const local = session.localDesktopSocket && mayUseThisDesktopOnlyActions(session)
+        && !session.identity.remoteMcpConnectionId && !isAdeCloudComputer();
+      scopedObjectArgs = { ...scopedObjectArgs, transport: local && scopedObjectArgs.transport !== "paste" ? "browser-loopback" : "paste" };
+    }
     if (domain === "lane_share") {
       // Only the runtime says who calls (`laneShareCallerOf` in the action
       // registry): a person at the desktop, by the same test as user-only
@@ -12586,6 +12597,7 @@ const APP_NAVIGATE_SUPPORTED_KINDS = new Set([
 export function createAdeRpcRequestHandler(args: {
   /** Set by the listener only. Never inferred from ade/initialize. */
   localProjectSocket?: boolean;
+  localDesktopSocket?: boolean;
   runtime: AdeRuntime;
   serverVersion: string;
 }): JsonRpcHandler & { dispose: () => void } {
@@ -12593,6 +12605,7 @@ export function createAdeRpcRequestHandler(args: {
 
   const session: SessionState = {
     localProjectSocket: args.localProjectSocket,
+    localDesktopSocket: args.localDesktopSocket ?? args.localProjectSocket,
     initialized: false,
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
     clientName: "unknown",

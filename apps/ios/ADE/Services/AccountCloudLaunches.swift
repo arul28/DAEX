@@ -345,7 +345,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       }
     }
     guard needsSignIns else { return }
-    // Whether a desktop-only sign-in (Antigravity) already reached ADE Cloud.
+    // The saved keys, and whether a desktop-only sign-in already reached DAEX Cloud.
     guard generation == accountGeneration else { return }
     let stamp = signInsStamp()
     signInsError = nil

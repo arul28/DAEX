@@ -54,7 +54,7 @@ func cloudDesktopSignInSentence(label: String) -> String {
 func cloudSignInLead(_ signIn: CloudLaunchSignIn) -> String? {
   switch signIn.kind {
   case "url_paste":
-    return "Open sign-in, then paste the code it shows here."
+    return signIn.needsPastedCode ? "Open sign-in, then paste the code it shows here." : nil
   case "device":
     return signIn.userCode == nil ? nil : "Open the page and type this code:"
   default:
@@ -152,8 +152,11 @@ struct CloudSignInStepDetail: View {
   private static let accessUnread = "Couldn't check Free Models access. Check your account and try again."
 
   private var isKey: Bool { signIn.kind == "api_key" }
-  private var needsInput: Bool { isKey || signIn.kind == "url_paste" || signIn.needsPastedCode }
   private var busy: Bool { codeState == .checking }
+  /// The code field goes while a code is checked and once it is taken. A refused
+  /// code, or a call that failed, brings it back with the text still in it.
+  private var takesCode: Bool { signIn.needsPastedCode && !busy && codeState != .accepted }
+  private var needsInput: Bool { isKey || takesCode }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -170,7 +173,7 @@ struct CloudSignInStepDetail: View {
       } else if signIn.kind == "desktop" {
         line(cloudDesktopSignInSentence(label: signIn.label))
       } else {
-        if let lead = cloudSignInLead(signIn) {
+        if let lead = cloudSignInLead(signIn), signIn.kind != "url_paste" || takesCode {
           line(lead)
           if signIn.kind == "device", let code = signIn.userCode {
             HStack(spacing: 8) {
@@ -226,7 +229,16 @@ struct CloudSignInStepDetail: View {
           }
           // A code or a key is short: the open pose keeps the field near it.
           .frame(maxWidth: 480, alignment: .leading)
-          codeLine
+        }
+        codeLine
+        // Opened again after a code went in: this view has no answer of its own.
+        if signIn.kind == "url_paste", !signIn.needsPastedCode, signIn.jobId != nil, signIn.reason == nil, codeState == .idle {
+          line("Waiting for the sign-in to finish…")
+        }
+        if signIn.signInId == "antigravity", !isKey {
+          // Its own state: a new link or code must not clear a key being typed.
+          CloudGeminiKeyOption(syncService: syncService, onSaved: onDone)
+            .id([launchId, instanceId])
         }
         if let error {
           line(streamerMode ? "Sign-in failed. Check your details and try again." : error, tone: ADEColor.danger)
@@ -255,6 +267,10 @@ struct CloudSignInStepDetail: View {
       showTerminal = false
       terminalHost = nil
       connecting = false
+    }
+    // The same sign-in asks for a code again: the last one's answer is over.
+    .onChange(of: signIn.needsPastedCode) { _, needsCode in
+      if needsCode, codeState == .accepted || codeState == .sent { codeState = .idle }
     }
     .sheet(isPresented: $consentOpen) {
       let token = attempt
@@ -404,7 +420,7 @@ struct CloudSignInStepDetail: View {
     }
   }
 
-  /// What came of the code (or key) sent; the field stays for another try.
+  /// What came of the code (or key) sent. It stays when the code field goes.
   @ViewBuilder private var codeLine: some View {
     switch codeState {
     case .idle:
@@ -443,7 +459,8 @@ struct CloudSignInStepDetail: View {
       }
       .padding(.top, 2)
     }
-    if !isTerminal && signIn.ownComputer {
+    // Antigravity's Google sign-in stays on each computer: sharing can't pass this step.
+    if !isTerminal && signIn.ownComputer && signIn.provider != "antigravity" {
       line("Signed in on your own computer? Turn on Share my sign-ins in Settings › \(Brand.cloudName), and this step goes away.", muted: true)
     }
     if let sentence = signIn.charge?.sentence {
@@ -549,3 +566,102 @@ struct CloudSignInStepDetail: View {
     }
   }
 }
+
+/// Antigravity's other way past its Cloud sign-in step: a Gemini API key saved
+/// to the account (`PUT /cloud/sign-ins/antigravity`), which the waiting
+/// computer reads. Google sign-in stays first, so this starts closed.
+private struct CloudGeminiKeyOption: View {
+  let syncService: SyncService
+  let onSaved: @MainActor () async -> Void
+
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @Environment(\.openURL) private var openURL
+  @State private var open = false
+  @State private var key = ""
+  @State private var saving = false
+  @State private var saved = false
+  @State private var problem: String?
+  @FocusState private var focused: Bool
+
+  private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if saved {
+        note("Key saved. The chat starts when the computer reads it.")
+      } else if open {
+        HStack(spacing: 8) {
+          SecureField("Gemini API key", text: $key)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .font(.system(size: 14))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .focused($focused)
+            .onSubmit(save)
+          Button(saving ? "Saving…" : "Save", action: save)
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .disabled(saving || trimmedKey.isEmpty)
+        }
+        .frame(maxWidth: 480, alignment: .leading)
+        HStack(spacing: 8) {
+          Button("Cancel") {
+            open = false
+            key = ""
+            problem = nil
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          Button("Get a key") { openURL(geminiApiKeyPage) }
+            .buttonStyle(ADEKitButtonStyle())
+        }
+        .disabled(saving)
+        note("\(Brand.cloudName) keeps it for your cloud computers. Google bills your Gemini API account.")
+      } else {
+        Button("Or save a Gemini API key") { open = true }
+          .font(.footnote)
+      }
+      if let problem {
+        Text(streamerMode ? "The key wasn't saved. Try again." : problem)
+          .font(.system(size: 12.5))
+          .foregroundStyle(ADEColor.danger)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
+  private func note(_ text: String) -> some View {
+    Text(text)
+      .font(.system(size: 12.5))
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func save() {
+    let text = trimmedKey
+    guard !text.isEmpty, !saving else { return }
+    saving = true
+    problem = nil
+    focused = false
+    let launches = AccountCloudLaunchStore.shared
+    let stamp = launches.signInsStamp()
+    Task {
+      defer { saving = false }
+      guard let client = await syncService.cloudServerClient() else {
+        problem = "Sign in to \(Brand.name) again, then try again."
+        return
+      }
+      do {
+        launches.noteAccountSignIns(try await client.saveAccountSignIn("antigravity", key: text), savedAt: stamp)
+        key = ""
+        saved = true
+        await onSaved()
+      } catch {
+        problem = cloudServerFailureMessage(error)
+      }
+    }
+  }
+}
+
+/// Where a person gets a Gemini API key.
+let geminiApiKeyPage = URL(string: "https://aistudio.google.com/apikey")!

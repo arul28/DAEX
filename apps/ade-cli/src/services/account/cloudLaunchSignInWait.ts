@@ -5,6 +5,7 @@
  * chat starts.
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,7 +73,12 @@ export type LaunchRoute = {
   onResolvedInstance?: (id: string) => void;
   useStoredKey?: (credentialId: string) => void;
 };
-export type ProviderReady = (provider: string, options?: LaunchRoute & { fresh?: boolean; model?: string | null }) => Promise<ProviderReadiness>;
+export type ProviderReady = (provider: string, options?: LaunchRoute & {
+  fresh?: boolean;
+  model?: string | null;
+  /** Distinguish an independently selected key from the token left by a failed Google login. */
+  onAntigravityKeyReady?: () => void;
+}) => Promise<ProviderReadiness>;
 type DetectAuth = (options: { force: boolean; skipCliAuthProbe: true }) => Promise<DetectedAuth[]>;
 /**
  * Each agent CLI's sign-in as read from disk and the environment, whether
@@ -86,7 +92,7 @@ export type ReadCliSignIns = (options: { force: boolean }) => Promise<Array<{ cl
  * cloud computer downloads them at the first turn, so before that their
  * signed-out state reads `missing` here, not `unknown`.
  */
-const CLI_SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(["copilot", "grok", "kimi", "muse", "droid", "devin", "qwen", "antigravity"]);
+const CLI_SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(["copilot", "grok", "kimi", "muse", "droid", "devin", "qwen"]);
 
 type WarnLogger = { warn: (event: string, meta?: Record<string, unknown>) => void };
 
@@ -187,6 +193,15 @@ export function createProviderReady(
         return await openCodeApiConnectionReadiness(options?.model);
       }
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
+    // agy strips ambient Gemini keys unless its own settings select that method.
+    if (provider === "antigravity") {
+      const { inspectAntigravityCredentials } = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
+      const auth = await inspectAntigravityCredentials(env);
+      if (auth.authenticated && (auth.method === "gemini-api-key" || auth.method === "agent-platform")) {
+        options?.onAntigravityKeyReady?.();
+      }
+      return auth.authenticated ? "ready" : auth.authUnknown ? "unknown" : "missing";
+    }
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
     let codexTarget: { configHome: string; isBase: boolean } | null = null;
@@ -441,15 +456,28 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // Some CLIs can detect a saved login without verifying it. Claude and Codex
-  // must explicitly confirm their login on the first probe and every poll.
+  // An initial unknown lets the chat try authentication itself. Only the
+  // native terminal providers require positive evidence before showing a card.
   const terminalProvider = provider === "claude" || provider === "codex";
   const ready = (state: ProviderReadiness) => terminalProvider ? state === "ready" : state !== "missing";
   let accountId = hooks.route?.instanceId?.trim();
-  const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { ...hooks.route, fresh, model, onResolvedInstance: id => { accountId = id; } }).catch((error: unknown) => {
-    logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
-    return fresh ? "unknown" : "missing";
-  });
+  // A failed ACP probe can leave a token on disk across multiple replacement
+  // links. Only a successful job or an independent credential clears that wait.
+  let googleFailed = false;
+  const readiness = async (fresh: boolean): Promise<ProviderReadiness> => {
+    let independentKey = false;
+    try {
+      const result = await providerReady(provider, {
+        ...hooks.route, fresh, model,
+        onResolvedInstance: id => { accountId = id; },
+        ...(googleFailed ? { onAntigravityKeyReady: () => { independentKey = true; } } : {}),
+      });
+      return googleFailed && result === "ready" && !independentKey ? "missing" : result;
+    } catch (error) {
+      logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
+      return fresh ? "unknown" : "missing";
+    }
+  };
   let state = await readiness(true);
   if (typeof state !== "string") return state;
   if (ready(state)) return { kind: "ready", waited: false };
@@ -506,6 +534,8 @@ export async function waitForSignIn(
   // A start that threw (the runner wasn't ready): tried again at each refresh, a few times.
   let startFailed = false;
   let startRetries = 0;
+  // Stable across start retries, distinct for each launch or queued message.
+  const waiterId = provider === "antigravity" ? randomUUID() : undefined;
   const start = async (): Promise<CloudLaunchSignIn> => {
     startFailed = false;
     if (!remoteSignIn) {
@@ -517,7 +547,12 @@ export async function waitForSignIn(
     }
     try {
       // One link for the whole wait: the runner lives until the wait's own end.
-      const started = signInOf(provider, await remoteSignIn.start(provider, { timeoutMs: Math.max(60_000, deadline - Date.now()) }), null, deadline);
+      const job = await remoteSignIn.start(provider, {
+        timeoutMs: Math.max(60_000, deadline - Date.now()),
+        ...(waiterId ? { waiterId } : {}),
+      });
+      if (provider === "antigravity" && job.state === "failed") googleFailed = true;
+      const started = signInOf(provider, job, null, deadline);
       return carried && !started.reason ? { ...started, reason: carried } : started;
     } catch (error) {
       startFailed = true;
@@ -539,7 +574,7 @@ export async function waitForSignIn(
   // The provider's sign-in this wait started ends with it, whatever ended the wait.
   const stopSignIn = async () => {
     if (!signIn.jobId || !remoteSignIn?.cancel) return;
-    await remoteSignIn.cancel(signIn.jobId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
+    await remoteSignIn.cancel(signIn.jobId, waiterId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
   let restarts = 0;
   // Claude and Codex check their local login every two seconds. Only the
@@ -553,11 +588,22 @@ export async function waitForSignIn(
       await stopSignIn();
       return { kind: "cancelled" };
     }
+    let checkingGoogle = false;
+    let verifiedGoogle = false;
     if (signIn.jobId && remoteSignIn) {
-      const status = await remoteSignIn.status(signIn.jobId).catch((error: unknown) => {
+      let status: CloudRemoteSignInStatus | null = null;
+      try {
+        status = await remoteSignIn.status(signIn.jobId);
+      } catch (error) {
         logger.warn("cloud_boot_launch.sign_in_status_failed", { ...meta, provider, error: errorText(error) });
-        return null;
-      });
+      }
+      // agy writes the token before its verification session finishes. Do not
+      // cancel that session just because the disk check can already see it.
+      if (provider === "antigravity") {
+        verifiedGoogle = status?.state === "done";
+        checkingGoogle = !status || status.state === "verifying" || (status.state === "running" && status.codeSent === true);
+        if (status?.state === "failed") googleFailed = true;
+      }
       if (status?.state === "failed" && restarts < SIGN_IN_RESTARTS) {
         restarts += 1;
         // The new link comes with why: the person never pastes into a page that changed without a word.
@@ -599,12 +645,16 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
-    state = await readiness(false);
+    if (checkingGoogle) continue;
+    // The agy session probe succeeded even if the keyring cannot be read.
+    state = verifiedGoogle ? "ready" : await readiness(false);
     if (typeof state !== "string") {
       await stopSignIn();
       return state;
     }
-    if (ready(state)) {
+    // Once a Google sign-in is underway, an unreadable keyring cannot
+    // release the wait or cancel the job before verification finishes.
+    if (provider === "antigravity" ? state === "ready" : ready(state)) {
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

@@ -33,9 +33,14 @@ import type { KimiLoginRegion, OpenProjectBinding } from "../../../shared/types"
 import { isAntigravitySignInRunning } from "../../../shared/types/config";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { settingsEntryById } from "../../../shared/settingsManifest";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { openExternalUrl } from "../../lib/openExternal";
+import { adeCloudLaneMachineKey } from "../../state/adeCloudLaneWake";
+import { watchedCloudMachines } from "../remoteTargets/useCloudMachines";
+import { confirmDialog } from "../ui/dialog/confirm";
+import { wakeUsesCredits } from "../settings/providers/cloud/CloudProviderSignInSheet";
 import { ProviderTerminalSignInSheet } from "../settings/providers/ClaudeTerminalSignInSheet";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -180,6 +185,8 @@ type Flow = {
   deviceCode: string | null;
   /** The machine's sign-in waits for a code (or address) pasted from the browser. */
   awaitingCode: boolean;
+  /** Local Desktop Antigravity Google sign-in via browser loopback (CLI opens the browser). */
+  loopback: boolean;
   email: string | null;
   message: string | null;
 };
@@ -204,7 +211,8 @@ function signInPageUrl(url: string | null | undefined): string | null {
   }
 }
 
-const IDLE: Flow = { phase: "idle", url: null, deviceCode: null, awaitingCode: false, email: null, message: null };
+const IDLE: Flow = { phase: "idle", url: null, deviceCode: null, awaitingCode: false, loopback: false, email: null, message: null };
+const ANTIGRAVITY_SIGN_IN_TIMEOUT_MS = 300_000;
 
 function startFailure(err: unknown, machineName: string): string {
   if (isUnsupportedAdeActionError(err)) {
@@ -251,6 +259,7 @@ function useProviderSignInFlow(args: {
   /** The running login on the machine, to read, answer and stop. */
   const loginRef = useRef<{ id: string; live: boolean } | null>(null);
   const openedRef = useRef<string | null>(null);
+  const antigravityTransportRef = useRef<"browser-loopback" | "paste">(browserOnHost(runsHere) ? "browser-loopback" : "paste");
   /** An attempt started and not yet counted as ended (analytics). */
   const attemptOpenRef = useRef(false);
   const failureReasonRef = useRef<string | null>(null);
@@ -297,6 +306,7 @@ function useProviderSignInFlow(args: {
       url: signInPageUrl(next.url),
       deviceCode: next.deviceCode ?? null,
       awaitingCode: next.awaitingCode,
+      loopback: false,
       email: next.email ?? null,
       message: next.state === "cancelled" ? null : next.message ?? (live ? null : "The sign-in did not finish. Try again."),
     });
@@ -331,40 +341,60 @@ function useProviderSignInFlow(args: {
   const applyAntigravity = useCallback((seq: number, next: Awaited<ReturnType<NonNullable<typeof window.ade.ai.antigravitySignInStatus>>> | null) => {
     if (!next || seq !== seqRef.current || !aliveRef.current) return;
     const live = isAntigravitySignInRunning(next);
+    const resolvedTransport = next.transport
+      ?? (next.authorizationUrl || next.acceptsCallbackUrl ? "paste" : antigravityTransportRef.current);
+    antigravityTransportRef.current = resolvedTransport;
+    const loopback = resolvedTransport === "browser-loopback";
     if (next.flowId) loginRef.current = { id: next.flowId, live };
-    if (next.phase === "waiting" && next.flowId) openOnce(next.flowId, next.authorizationUrl, false);
+    if (!loopback && next.phase === "waiting" && next.flowId && next.authorizationUrl) {
+      openOnce(next.flowId, next.authorizationUrl, false);
+    }
+    const pasteCodeDelivered = !loopback
+      && next.phase === "waiting"
+      && !next.acceptsCallbackUrl
+      && Boolean(next.authorizationUrl);
     setFlow({
       phase: next.phase === "succeeded" ? "done"
-        : next.phase === "verifying" ? "verifying"
+        : next.phase === "verifying" || pasteCodeDelivered ? "verifying"
         : live ? "waiting"
         : next.phase === "idle" ? "idle"
         : "failed",
-      url: signInPageUrl(next.authorizationUrl),
+      url: loopback ? null : signInPageUrl(next.authorizationUrl),
       deviceCode: null,
-      // A Google-account sign-in ends on Google's page that shows a code, on
-      // every machine, and the code is pasted back.
-      awaitingCode: next.acceptsCallbackUrl,
+      awaitingCode: !loopback && next.acceptsCallbackUrl,
+      loopback,
       email: null,
-      message: next.phase === "failed" ? next.message ?? "The sign-in did not finish. Try again." : null,
+      message: next.phase === "failed"
+        ? next.message ?? "The sign-in did not finish. Try again."
+        : loopback && next.phase === "waiting"
+          ? next.message
+          : null,
     });
   }, [openOnce]);
 
-  const start = useCallback((options?: { kimiRegion?: KimiLoginRegion }) => {
+  const start = useCallback((options?: { kimiRegion?: KimiLoginRegion; antigravityTransport?: "browser-loopback" | "paste" }) => {
     stopOnHost();
     const seq = ++seqRef.current;
     openedRef.current = null;
     attemptOpenRef.current = true;
+    const antigravityTransport = options?.antigravityTransport ?? (browserOnHost(runsHere) ? "browser-loopback" : "paste");
+    antigravityTransportRef.current = antigravityTransport;
     setSubmitError(null);
     setReconnecting(false);
     setWaking(false);
-    setFlow({ ...IDLE, phase: "starting" });
+    setFlow({ ...IDLE, phase: "starting", loopback: kind === "antigravity" && antigravityTransport === "browser-loopback" });
     let activePin = pinRef.current;
     const fail = (err: unknown) => {
       if (seq !== seqRef.current || !aliveRef.current) return;
       loginRef.current = null;
       setWaking(false);
       failureReasonRef.current = isUnsupportedAdeActionError(err) ? "unsupported" : "start_failed";
-      setFlow({ ...IDLE, phase: "failed", message: startFailure(err, machineName) });
+      setFlow({
+        ...IDLE,
+        phase: "failed",
+        loopback: kind === "antigravity" && antigravityTransport === "browser-loopback",
+        message: startFailure(err, machineName),
+      });
     };
     const runStart = async (p: OpenProjectBinding | null) => {
       if (kind === "account") {
@@ -400,7 +430,11 @@ function useProviderSignInFlow(args: {
       if (kind === "antigravity") {
         const begin = window.ade?.ai?.antigravitySignInStart;
         if (!begin) throw new Error(`${BRAND.NAME} on ${machineName} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there.`);
-        const next = await begin({ method: "oauth-personal" }, p);
+        const next = await begin({
+          method: "oauth-personal",
+          transport: antigravityTransport,
+          timeoutMs: ANTIGRAVITY_SIGN_IN_TIMEOUT_MS,
+        }, p);
         applyAntigravity(seq, next);
         return;
       }
@@ -424,9 +458,34 @@ function useProviderSignInFlow(args: {
           : { ...IDLE, phase: "done", email: result.email ?? null });
       }
     };
+    const confirmCloudWake = async (p: OpenProjectBinding | null): Promise<boolean> => {
+      const machineKey = adeCloudLaneMachineKey(p);
+      if (!machineKey) return true;
+      const snapshot = watchedCloudMachines();
+      const cloudMachine = snapshot?.state === "ok"
+        ? snapshot.machines.find((candidate) => sameMachineKey(machineKey, candidate.machineKey)) ?? null
+        : null;
+      const needsConsent = cloudMachine == null || snapshot?.state !== "ok" || wakeUsesCredits(cloudMachine, snapshot.account);
+      if (!needsConsent) return true;
+      const computerName = cloudMachine?.name ?? machineName;
+      return confirmDialog({
+        title: `Wake ${computerName}?`,
+        message: cloudMachine
+          ? `${computerName} is asleep and uses credits while it's awake. It goes back to sleep by itself.`
+          : `${computerName} is asleep and may use credits while it's awake. It goes back to sleep by itself.`,
+        confirmLabel: "Wake it and sign in",
+      });
+    };
     void (async () => {
       let woke = false;
       if (isCloudPinSleeping(activePin)) {
+        const confirmed = await confirmCloudWake(activePin);
+        if (seq !== seqRef.current || !aliveRef.current) return;
+        if (!confirmed) {
+          endAttempt("cancelled");
+          setFlow(IDLE);
+          return;
+        }
         woke = true;
         setWaking(true);
         activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
@@ -438,6 +497,13 @@ function useProviderSignInFlow(args: {
         await runStart(activePin);
       } catch (err) {
         if (!woke && isCloudComputerAsleepOrBackoffError(err)) {
+          const confirmed = await confirmCloudWake(activePin);
+          if (seq !== seqRef.current || !aliveRef.current) return;
+          if (!confirmed) {
+            endAttempt("cancelled");
+            setFlow(IDLE);
+            return;
+          }
           setWaking(true);
           activePin = await ensureCloudSignInComputerAwake(activePin, { forceWake: true });
           if (seq !== seqRef.current || !aliveRef.current) return;
@@ -449,7 +515,7 @@ function useProviderSignInFlow(args: {
         throw err;
       }
     })().catch(fail);
-  }, [applyAntigravity, applyHost, instanceId, kind, machineName, provider, stopOnHost]);
+  }, [applyAntigravity, applyHost, endAttempt, instanceId, kind, machineName, provider, runsHere, stopOnHost]);
 
 
   // Cursor reports its sign-in page through its status: show it, and open it
@@ -679,6 +745,12 @@ export function ProviderSignInComposer({
     start(need.provider === "kimi" ? { kimiRegion: region } : undefined);
   }, [need.provider, onOpenSettings, region, spec.kind, start, useRemoteTerminalSheet]);
 
+  const beginAntigravityPaste = useCallback(() => {
+    setReadBack(null);
+    setCode("");
+    start({ antigravityTransport: "paste" });
+  }, [start]);
+
   const submit = useCallback(() => {
     const value = code;
     void submitCode(value).then((ok) => {
@@ -719,7 +791,7 @@ export function ProviderSignInComposer({
     ? "form"
     : flow.phase === "done"
       ? readBackRefused ? "failed" : wrongAccount ? "mismatch" : "done"
-      : flow.phase === "starting" || (flow.phase === "waiting" && !flow.url && !flow.deviceCode && !flow.awaitingCode)
+      : flow.phase === "starting" || (flow.phase === "waiting" && !flow.loopback && !flow.url && !flow.deviceCode && !flow.awaitingCode)
         ? "starting"
         : flow.phase;
   const failureTitle = flow.message || readBackRefused ? "Sign-in did not complete." : "The sign-in was stopped.";
@@ -782,28 +854,45 @@ export function ProviderSignInComposer({
 
         {signingIn || stage === "done" ? (
           <SignInSteps stage={stage}>
-            <SignInCodePanel
-              url={flow.url}
-              deviceCode={flow.deviceCode}
-              open={openExternalUrl}
-              hint={codeHint}
-              focusOpen={!flow.awaitingCode}
-              codeTestId="provider-sign-in-device-code"
-            />
-            {flow.awaitingCode ? (
-              <SignInPasteBox
-                label={pasteLabel}
-                placeholder={spec.kind === "antigravity" ? "Paste the code or address" : "Paste the code here"}
-                value={code}
-                onChange={setCode}
-                onSubmit={submit}
-                submitting={submitting}
-                submitLabel={spec.kind === "antigravity" ? "Continue" : "Submit"}
-                autoFocus
-                testId="provider-sign-in-code"
-                submitTestId="provider-sign-in-submit-code"
-              />
-            ) : null}
+            {spec.kind === "antigravity" && flow.loopback && stage === "waiting" ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
+                <span className="ade-sis-hint">
+                  {flow.message || "Waiting for Google sign-in in your browser…"}
+                </span>
+                <button
+                  type="button"
+                  className="text-[12px] text-muted-fg underline-offset-2 hover:text-fg hover:underline"
+                  onClick={beginAntigravityPaste}
+                >
+                  Use a sign-in code instead
+                </button>
+              </div>
+            ) : (
+              <>
+                <SignInCodePanel
+                  url={flow.url}
+                  deviceCode={flow.deviceCode}
+                  open={openExternalUrl}
+                  hint={codeHint}
+                  focusOpen={!flow.awaitingCode}
+                  codeTestId="provider-sign-in-device-code"
+                />
+                {flow.awaitingCode ? (
+                  <SignInPasteBox
+                    label={pasteLabel}
+                    placeholder={spec.kind === "antigravity" ? "Paste the code or address" : "Paste the code here"}
+                    value={code}
+                    onChange={setCode}
+                    onSubmit={submit}
+                    submitting={submitting}
+                    submitLabel={spec.kind === "antigravity" ? "Continue" : "Submit"}
+                    autoFocus
+                    testId="provider-sign-in-code"
+                    submitTestId="provider-sign-in-submit-code"
+                  />
+                ) : null}
+              </>
+            )}
           </SignInSteps>
         ) : null}
 
@@ -849,6 +938,16 @@ export function ProviderSignInComposer({
                 <ArrowSquareOut size={12} aria-hidden />
               </button>
             ) : null}
+            {stage === "failed" && spec.kind === "antigravity" && flow.loopback ? (
+              <button
+                type="button"
+                className="ade-psc-ghost"
+                data-testid="provider-sign-in-paste-fallback"
+                onClick={beginAntigravityPaste}
+              >
+                Use a sign-in code instead
+              </button>
+            ) : null}
             <button
               type="button"
               className="ade-icc-primary ade-icc-primary-brand ade-psc-primary"
@@ -891,7 +990,9 @@ export function ProviderSignInComposer({
                     ? "Starting the sign-in\u2026"
                     : stage === "verifying"
                       ? "Checking the sign-in\u2026"
-                      : host ? `Waiting for ${host}\u2026` : "Waiting for the browser\u2026"}
+                      : flow.loopback
+                        ? "Waiting for Google sign-in in your browser\u2026"
+                        : host ? `Waiting for ${host}\u2026` : "Waiting for the browser\u2026"}
             </span>
             <button type="button" className="ade-psc-ghost" data-edge="end" onClick={cancel}>Cancel</button>
           </div>

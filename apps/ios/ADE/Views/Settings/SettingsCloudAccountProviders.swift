@@ -9,7 +9,11 @@ struct SettingsProviderCloudComputers: View {
   }
 
   let syncService: SyncService
-  let provider: ProviderAccountProvider
+  /// Nil for Antigravity, which keeps one sign-in on each computer.
+  let provider: ProviderAccountProvider?
+  /// Antigravity's sheet, held by the page.
+  var antigravityRoute: Binding<AntigravitySheetRoute?> = .constant(nil)
+  var onChanged: () -> Void = {}
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var directory = ProviderAccountsMachineDirectory()
@@ -19,6 +23,24 @@ struct SettingsProviderCloudComputers: View {
   @State private var refresh = 0
   @State private var attempt = 0
   @State private var connecting = false
+  /// Antigravity's explicit wake of a sleeping computer.
+  @State private var askingToWake: CloudServerInstance?
+  @State private var waking: String?
+  @State private var wakeFailed: String?
+  @State private var wakeTask: Task<Void, Never>?
+
+  private func canWake(_ computer: CloudServerInstance) -> Bool {
+    provider == nil && computer.isResting && computer.machineKey != nil && computer.unavailable == nil
+      && !computer.signedOut && !computer.pastDue && !computer.isUpdating && !computer.macStopping && !computer.isStopping
+  }
+
+  private func supported(_ host: ProviderAccountsHost) -> Bool {
+    provider == nil ? host.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) : host.supportsProviderAccounts
+  }
+
+  private static func name(_ computer: CloudServerInstance) -> String {
+    computer.laneName ?? computer.name ?? Brand.cloudName
+  }
 
   private var computers: [CloudServerInstance] {
     #if DEBUG
@@ -55,7 +77,7 @@ struct SettingsProviderCloudComputers: View {
     let picked = rows.first { $0.id == selected?.instance && $0.machineKey == selected?.machine && available($0) }
     ADESettingsSection(
       "Cloud computers",
-      hint: "Sign in to \(provider.title) separately on each computer.",
+      hint: "Sign in to \(provider?.title ?? "Antigravity") separately on each computer.",
       trailing: {
         Button { refresh += 1 } label: { Image(systemName: "arrow.clockwise") }
           .buttonStyle(ADEKitButtonStyle())
@@ -73,7 +95,7 @@ struct SettingsProviderCloudComputers: View {
           ADESettingsRow("Your cloud computers will appear here when you start a Cloud chat.")
         }
         ForEach(rows, id: \.id) { computer in
-          let name = computer.laneName ?? computer.name ?? Brand.cloudName
+          let name = Self.name(computer)
           if available(computer), let key = computer.machineKey, !failed {
             let expanded = picked?.id == computer.id
             Button { selected = expanded ? nil : Selection(instance: computer.id, machine: key) } label: {
@@ -83,6 +105,13 @@ struct SettingsProviderCloudComputers: View {
               }
             }
             .buttonStyle(ADEKitRowButtonStyle())
+          } else if waking == computer.id || canWake(computer) {
+            ADESettingsRow(title: name, hint: wakeFailed == computer.id ? "Couldn't wake it. Try again." : status(computer), symbol: "moon.fill") {
+              Button(waking == computer.id ? "Waking…" : "Wake and sign in") { askingToWake = computer }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(waking != nil || failed)
+                .accessibilityLabel("Wake \(name) and sign in to Antigravity")
+            }
           } else {
             ADESettingsRow(title: name, hint: status(computer), symbol: computer.isResting ? "moon.fill" : "cloud.fill") {
               EmptyView()
@@ -92,13 +121,18 @@ struct SettingsProviderCloudComputers: View {
       }
       if let computer = picked, let selected {
         let host = failed ? nil : liveHost(computer)
-        let name = computer.laneName ?? computer.name ?? Brand.cloudName
+        let name = Self.name(computer)
         let machine = host.map { directory.machine(id: selected.machine, name: name, host: $0) }
           ?? retainedMachine(selected)
-        if !failed && (host == nil || host?.supportsProviderAccounts == false) {
+        if !failed && (host == nil || host.map(supported) == false) {
           accountControls(computer)
         }
-        if let machine, host?.supportsProviderAccounts != false {
+        if provider == nil {
+          if machine != nil, host.map(supported) != false {
+            AntigravityComputerSection(machineName: name, host: host, route: antigravityRoute, onChanged: onChanged)
+              .id(selected.machine)
+          }
+        } else if let provider, let machine, host?.supportsProviderAccounts != false {
           // Keep the sign-in sheet in place across a short socket reconnect.
           // A cached section is read-only and scoped to the exact selection.
           ProviderAccountsInlineSection(
@@ -113,6 +147,18 @@ struct SettingsProviderCloudComputers: View {
     .onChange(of: picked?.id) { _, current in
       if current == nil && !failed { selected = nil }
     }
+    .alert(
+      "Wake \(askingToWake.map(Self.name) ?? "this computer")?",
+      isPresented: Binding(get: { askingToWake != nil }, set: { if !$0 { askingToWake = nil } }),
+      presenting: askingToWake
+    ) { computer in
+      Button("Wake and sign in") { wake(computer) }
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in
+      Text("Antigravity signs in on that computer, so it has to be on. \(CloudBalanceWords(AccountCloudStore.shared.account).wakingUses)")
+    }
+    // The page closed during the wake: no sign-in opens on another screen.
+    .onDisappear { wakeTask?.cancel() }
     .task(id: refresh) {
       #if DEBUG
       if ApiConnectionsStore.shared.previewing { reading = false; return }
@@ -131,6 +177,25 @@ struct SettingsProviderCloudComputers: View {
         instanceId: computer.id, chatId: nil, origin: nil, wake: false
       )
       if !Task.isCancelled { connecting = false }
+    }
+  }
+
+  private func wake(_ computer: CloudServerInstance) {
+    guard waking == nil, let key = computer.machineKey else { return }
+    waking = computer.id
+    wakeFailed = nil
+    wakeTask = Task {
+      let host = await syncService.claudeAuthHost(instanceId: computer.id, wake: true)
+      waking = nil
+      guard !Task.isCancelled else { return }
+      guard let host, host.providerAccountsConnected else {
+        wakeFailed = computer.id
+        return
+      }
+      selected = Selection(instance: computer.id, machine: key)
+      // An older computer shows its own "update" line in the opened row.
+      guard supported(host), antigravityRoute.wrappedValue == nil else { return }
+      antigravityRoute.wrappedValue = AntigravitySheetRoute(step: .google, host: host, machineName: Self.name(computer))
     }
   }
 
@@ -153,9 +218,8 @@ struct SettingsProviderCloudComputers: View {
   }
 
   @ViewBuilder private func accountControls(_ computer: CloudServerInstance) -> some View {
-    if let host = liveHost(computer), !host.supportsProviderAccounts {
-      let name = computer.laneName ?? computer.name ?? Brand.cloudName
-      ADESettingsNotice(message: SettingsPageCopy.updateADE(on: name), tone: .neutral)
+    if let host = liveHost(computer), !supported(host) {
+      ADESettingsNotice(message: SettingsPageCopy.updateADE(on: Self.name(computer)), tone: .neutral)
     } else if connecting {
       ADESettingsLoadingRow(title: "Connecting…")
     } else {
@@ -301,15 +365,20 @@ private struct SettingsCloudProviderRow: View {
 
   // Older catalogs still describe Claude as a pasted pass. Subscription
   // sign-in belongs to the computer even if the account reports a saved item.
-  private var perComputer: Bool { provider.provider == "claude" || provider.remoteSignIn == "terminal" }
+  private var perComputer: Bool {
+    provider.provider == "claude" || provider.provider == "antigravity" || provider.remoteSignIn == "terminal"
+  }
   private var isCodex: Bool { provider.provider == "codex" }
+  private var isAntigravity: Bool { provider.provider == "antigravity" }
+  /// The account sign-in stays on each computer, and a saved key is a second way.
+  private var takesOptionalKey: Bool { isCodex || isAntigravity }
   private var saved: Bool { signIn?.saved == true }
   private var hasConnection: Bool {
     provider.provider == "opencode" && (hasSharedConnection ?? provider.models.contains { $0.id.hasPrefix("opencode/daex-") })
   }
 
   private var status: (text: String, tone: ADEKitTone) {
-    if isCodex {
+    if takesOptionalKey {
       return saved ? ("Key saved", .ok) : ("Per computer", .neutral)
     }
     if perComputer { return ("Per computer", .neutral) }
@@ -329,6 +398,11 @@ private struct SettingsCloudProviderRow: View {
       return saved
         ? "\(signIn?.keyName ?? "OpenAI API key") saved to your account. ChatGPT sign-ins stay on each cloud computer."
         : "ChatGPT sign-ins stay on each cloud computer. Or save an OpenAI API key for API usage."
+    }
+    if isAntigravity {
+      return saved
+        ? "\(signIn?.keyName ?? "Gemini API key") saved to your account and billed there. Google sign-ins stay on each cloud computer and take priority."
+        : "Google sign-ins stay on each cloud computer. Or save a Gemini API key, billed to your Gemini API account."
     }
     if perComputer { return "Not shared. Sign in on each cloud computer" }
     if hasConnection { return "Uses the API connections you share with \(Brand.cloudName). OpenRouter is optional." }
@@ -358,7 +432,7 @@ private struct SettingsCloudProviderRow: View {
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-      if (!perComputer && provider.remoteSignIn == "api_key") || isCodex, let signIn {
+      if (!perComputer && provider.remoteSignIn == "api_key") || takesOptionalKey, let signIn {
         if editing {
           HStack(spacing: 8) {
             SecureField(signIn.keyName, text: $value)

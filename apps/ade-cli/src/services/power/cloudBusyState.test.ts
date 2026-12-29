@@ -11,6 +11,18 @@ import { createSyncRemoteUse } from "./syncRemoteUse";
 const { cloudKeepAwakePaths, createCloudKeepAwake } = rules;
 
 describe("cloud busy-state freshness & live RPC", () => {
+  it("keeps paired Settings sign-in writes awake and exempt from ending the free launch wait", () => {
+    const call = (action: string, domain = "ai") => ({ name: "run_ade_action", arguments: { domain, action, args: {} } });
+    for (const action of ["antigravitySignInStart", "antigravitySignInComplete"]) {
+      expect(rules.cloudRemoteUseKind("ai", action)).toBe("work");
+      expect(rules.isRemoteSignInWrite("ade/actions/call", call(action))).toBe(true);
+    }
+    expect(rules.isRemoteSignInWrite("ade/actions/call", call("antigravitySignInStatus"))).toBe(false);
+    expect(rules.isRemoteSignInWrite("ade/actions/call", call("writeTextAtomic", "files"))).toBe(false);
+    expect(rules.isRemoteSignInWrite("ade/actions/call", call("antigravitySignInStart", "chat"))).toBe(false);
+    expect(rules.isRemoteSignInWrite("ade/actions/call", { ...call("antigravitySignInStart"), name: "work_copy_file" })).toBe(false);
+  });
+
   it.each(["createAuthTerminal", "authTerminal"])("keeps pty.%s outside paid use and the sync freeze", (action) => {
     const args = { verify: true, data: "code" };
     expect(rules.cloudRemoteUseKind("pty", action, args)).toBeNull();

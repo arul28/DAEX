@@ -342,8 +342,9 @@ enum CloudAtRestPreviews {
 
     static let signIns: CloudAccountSignIns = CloudNoComputerFixtureData.decode(#"""
     {"signIns":[
-      {"id":"qwen","label":"Qwen Code","providers":["qwen"],"method":"key","keyName":"DashScope API key","keyUrl":"https://bailian.console.alibabacloud.com/?apiKey=1","saved":false,"savedAt":null}
-    ],"unknown":false,"carried":{"antigravity":true}}
+      {"id":"qwen","label":"Qwen Code","providers":["qwen"],"method":"key","keyName":"DashScope API key","keyUrl":"https://bailian.console.alibabacloud.com/?apiKey=1","saved":false,"savedAt":null},
+      {"id":"antigravity","label":"Antigravity","providers":["antigravity"],"method":"key","keyName":"Gemini API key","keyUrl":"https://aistudio.google.com/apikey","saved":true,"savedAt":1700000000000}
+    ],"unknown":false,"carried":{"antigravity":false}}
     """#)
 
     /// Two open chats, one with a subagent under it (it moves with its parent).
@@ -860,7 +861,7 @@ private struct CloudAccountTabsFixture: View {
 }
 
 /// Settings › ADE Cloud's sign-ins read straight from the account: a Qwen
-/// key to add, and an Antigravity sign-in carried from ADE desktop.
+/// key to add, and Antigravity's optional Gemini key, saved.
 private struct CloudSettingsDirectFixture: View {
   var body: some View {
     NavigationStack {

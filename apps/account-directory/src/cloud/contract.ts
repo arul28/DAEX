@@ -4951,6 +4951,7 @@ export type CloudLaunchSignIn = {
 };
 
 /** The sentences a waiting launch's `reason` carries when something changed (the apps show them as they are). */
+export const CLOUD_SIGN_IN_CODE_RETRY = "That code didn’t work. Check the code on the sign-in page and paste it again.";
 export const CLOUD_SIGN_IN_CODE_REFUSED = "That code didn't work. Open sign-in again and paste the new code.";
 export const CLOUD_SIGN_IN_LINK_CHANGED = "The sign-in page changed. Open it again.";
 export const CLOUD_SIGN_IN_CODE_EXPIRED = "The code expired. Open the page again and type the new code.";
@@ -5087,7 +5088,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -5137,6 +5138,8 @@ export const CLOUD_LAUNCH_ZEN_QUERY = "zenFreeModel";
  * for Codex so they never show a hardcoded Claude sign-in sheet.
  */
 export const CLOUD_LAUNCH_CODEX_TERMINAL_QUERY = "codexTerminal";
+/** Clients that can finish Antigravity's Google sign-in with a pasted code. */
+export const CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY = "antigravityRemote";
 /**
  * The reason a launch's own cleanup sends with its computer delete (every
  * desktop and CLI brain since server launches). The server refuses that delete
@@ -5214,7 +5217,7 @@ export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
-  { provider: "antigravity", label: "Antigravity", remoteSignIn: "desktop", reason: "Antigravity signs in with Google in a browser on the same computer.", accountSignIn: null },
+  { provider: "antigravity", label: "Antigravity", remoteSignIn: "url_paste", reason: null, accountSignIn: "antigravity" },
   // Qwen's own OAuth sign-in ended on 2026-04-15; Qwen Code runs on a DashScope API key.
   { provider: "qwen", label: "Qwen Code", remoteSignIn: "api_key", reason: "Qwen Code on DAEX Cloud uses your Alibaba Cloud Model Studio (DashScope) API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "qwen" },
 ];
@@ -5237,7 +5240,7 @@ export function cloudRemoteSignInOf(provider: unknown): CloudRemoteSignInRow | n
 
 /** `POST /cloud/instances/:id/sign-ins`: the provider's own flow started on the computer. */
 export type CloudRemoteSignInStart = { jobId: string; url: string | null; userCode: string | null; needsPastedCode: boolean };
-export type CloudRemoteSignInState = "pending" | "done" | "failed";
+export type CloudRemoteSignInState = "pending" | "running" | "verifying" | "done" | "failed";
 /** `GET .../sign-ins/:job`, and the answer to a pasted code. `reason` is the provider's own, when it failed. */
 export type CloudRemoteSignInStatus = {
   jobId: string;
@@ -5248,7 +5251,7 @@ export type CloudRemoteSignInStatus = {
   reason: string | null;
   /**
    * The answer to a pasted code, read for a few seconds after it: `refused`
-   * (with `state: "failed"` and `CLOUD_SIGN_IN_CODE_REFUSED`), `accepted` (the
+   * (retry inline while running and still accepting a code), `accepted` (the
    * provider took it; DAEX is finishing). Null or absent: no verdict yet (and
    * from a computer whose DAEX predates it).
    */

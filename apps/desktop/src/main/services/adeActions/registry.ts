@@ -4088,10 +4088,8 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       const { startPinnedProviderToolDownload } = await import("../ai/pinnedProviderTools");
       return startPinnedProviderToolDownload(provider);
     },
-    // Antigravity sign-in on THIS machine: the ACP `authenticate` request run
-    // by ADE's pinned agent here. A browser elsewhere pastes the 127.0.0.1
-    // address Google ended on (`antigravitySignInComplete`), which is forwarded
-    // to the agent's listener on this machine only.
+    // The RPC server selects loopback only for the local desktop. Other
+    // callers, including older clients, can finish by pasting a code.
     antigravitySignInStatus: async () => {
       const { getAntigravitySignInState } = await import("../ai/antigravitySignIn");
       return getAntigravitySignInState();
@@ -4099,7 +4097,7 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     antigravitySignInStart: async (args?: AntigravitySignInStartArgs) => {
       const { startAntigravitySignIn, setAntigravitySignInLogger } = await import("../ai/antigravitySignIn");
       setAntigravitySignInLogger(runtime.logger);
-      return startAntigravitySignIn(args as AntigravitySignInStartArgs);
+      return startAntigravitySignIn({ ...args, transport: args?.transport ?? "paste" } as AntigravitySignInStartArgs);
     },
     antigravitySignInComplete: async (args?: AntigravitySignInCompleteArgs) => {
       const { completeAntigravitySignIn } = await import("../ai/antigravitySignIn");

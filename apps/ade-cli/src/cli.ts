@@ -37676,7 +37676,7 @@ async function runServe(
           },
         };
         const sources = { projectRegistry, scopeRegistry: readyScopes };
-        const [facts, nextWakeAt, phoneAwake] = await Promise.all([
+        const [facts, nextWakeAt, phoneAwake, antigravity] = await Promise.all([
           readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers, logger: headlessProjectLogger }),
           readMachineNextScheduledWakeAt({
             ...sources,
@@ -37691,6 +37691,7 @@ async function runServe(
               headlessProjectLogger.warn("cloud.keep_awake_phone_read_failed", { error: error instanceof Error ? error.message : String(error) });
               return false;
             }),
+          import("../../desktop/src/main/services/ai/antigravitySignIn"),
         ]);
         const { busy, reasons, waitingOnPerson } = cloudKeepAwakeModule.decideCloudBusy({
           ...facts,
@@ -37698,6 +37699,7 @@ async function runServe(
           holds: [
             ...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir),
             ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : []),
+            ...(antigravity.isAntigravitySignInActive() ? ["provider_sign_in"] : []),
             ...(crossScopeChatsForPower?.hasActiveDeliveries() ? [cloudKeepAwakeModule.CLOUD_OUTBOX_DELIVERY_BUSY_REASON] : []),
           ],
         }, Date.now());
@@ -40509,6 +40511,7 @@ async function runServe(
   // sign-in --remote`): the agent-CLI login runner lives here, in the brain,
   // so it outlives the short command ADE's server runs over exec.
   const remoteProviderSignIn = embedded ? null : createRemoteProviderSignIn({
+    antigravity: () => import("../../desktop/src/main/services/ai/antigravitySignIn"),
     agentClis: async () => {
       const runner = (await import("../../desktop/src/main/services/ai/machineAgentCliLoginRunner")).getMachineAgentCliLoginRunner();
       return {
@@ -40557,13 +40560,7 @@ async function runServe(
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
   const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger);
-  const cloudRemoteSignIn = remoteProviderSignIn
-    ? {
-      start: (provider: string, options?: { timeoutMs?: number }) => remoteProviderSignIn.start(provider, options),
-      status: (jobId: string) => remoteProviderSignIn.status(jobId),
-      cancel: (jobId: string) => remoteProviderSignIn.cancel(jobId),
-    }
-    : undefined;
+  const cloudRemoteSignIn = remoteProviderSignIn ?? undefined;
   // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
   // or key saved on another screen is applied here now.
   const cloudRefreshVault = async () => {
@@ -41254,8 +41251,8 @@ async function runServe(
   // and status polls do not: an idle window polling one must not bill it all month.
   // A launch's sign-in wait is free until someone uses the computer (`signInWait.ts` on the server):
   // a person who only has Files, Git or a terminal's output open (the desktop's once-a-minute
-  // "still watching") hasn't used it; a screen, a preview, a device or any write has. Outside the
-  // wait every "still watching" counts as before. An older desktop names no tool: it counts.
+  // "still watching") hasn't used it. A screen, a preview, a device or a write outside sign-in counts.
+  // Outside the wait every "still watching" counts as before. An older desktop names no tool: it counts.
   const READ_ONLY_WATCH_TOOLS = new Set(["files", "git", "terminal", "side-chat"]);
   const isWatchingReadOnlyTool = (params: unknown): boolean => {
     if (!isRecord(params) || params.name !== "run_ade_action" || !isRecord(params.arguments)) return false;
@@ -41291,9 +41288,16 @@ async function runServe(
     return null;
   };
   const withRemoteUseNoted = <H extends JsonRpcHandler>(peerDeviceId: string | null, handler: H): H => {
-    if (!peerDeviceId) return handler;
+    if (!peerDeviceId && !cloudKeepAwake) return handler;
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
-      const directUseKind = classifyRemoteRpcUse(request);
+      // The server runs remote sign-in over exec. Its local socket has no peer
+      // id, but the write must still meet the idle-sleep freeze before dispatch.
+      // Paired Settings wraps its sign-in writes in run_ade_action.
+      const signInWrite = cloudKeepAwakeModule?.isRemoteSignInWrite(
+        request.method, peerDeviceId ? request.params : undefined,
+      ) === true;
+      if (!peerDeviceId && !signInWrite) return handler(request);
+      const directUseKind = signInWrite ? "work" : classifyRemoteRpcUse(request);
       if (!cloudKeepAwake) {
         const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
         const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
@@ -41366,7 +41370,7 @@ async function runServe(
         // A tool called by its name never ends a sign-in wait. A chat's completion wake is work, but no person sent it.
         const refusal = await cloudRest?.noteRemoteWork({
           report: useKind === "work" || toolWork,
-          signInUse: remoteWork && !isWatchingReadOnlyTool(request.params),
+          signInUse: remoteWork && !signInWrite && !isWatchingReadOnlyTool(request.params),
           person: !deliverWakeWakesParent,
         });
         if (refusal) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal);

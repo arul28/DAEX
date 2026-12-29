@@ -113,7 +113,7 @@ export const ACP_PROVIDER_SPECS: readonly AcpProviderSpec[] = [
     tagline: `${BRAND.NAME}'s pinned Antigravity CLI (agy), with your Google sign-in.`,
     logoFamily: "antigravity",
     credentialSource: "The agy CLI's own sign-in (Google account or Gemini Enterprise), kept in the OS keyring (Credential Manager, Keychain, Secret Service) or, where none works, ~/.gemini/antigravity-cli; or a Gemini API key / Agent Platform credentials. The same login as agy in your terminal.",
-    setup: `${BRAND.NAME} downloads the Antigravity CLI for this machine and signs it in here: pick a method and choose Sign in. For a Google account, approve in a browser on any computer and paste the code Google shows. ${BRAND.NAME} does not write ~/.gemini; the CLI saves its own login.`,
+    setup: `${BRAND.NAME} downloads the Antigravity CLI for this machine and signs it in here: pick a method and choose Sign in. For a Google account, sign in in your browser on this computer, or use a pasted sign-in code on remote computers and the web. Switching methods updates auth.type in ~/.gemini/antigravity-cli/settings.json; the CLI saves its own login.`,
     degradation: "No rewind or edit of earlier turns.",
   },
 ];

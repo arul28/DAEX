@@ -1125,6 +1125,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
+  "ai.antigravitySignInStart",
+  "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
   "ai.cliLoginCancel",
   "ai.opencodeOAuthCancel",

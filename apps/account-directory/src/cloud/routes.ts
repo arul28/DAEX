@@ -133,6 +133,7 @@ import {
   CLOUD_NO_FREE_PLAN_WAY_OUT,
   CLOUD_COMPUTER_KEPT_CODE,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
+  CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY,
   CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_FAILED_COMPUTER_KEPT,
   CLOUD_LAUNCH_CLEANUP_DELETE_REASON,
@@ -4210,6 +4211,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return providerCall(() => routeChatMessages(request, env, caller.userId, chatMessages.machineKey, chatMessages.chatId, chatMessages.rest, {
       now,
       waitUntil,
+      antigravityRemote: url.searchParams.get(CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY) === "1",
       codexTerminal: url.searchParams.get(CLOUD_LAUNCH_CODEX_TERMINAL_QUERY) === "1",
       wake: chatWakeFor(request, env, caller.userId, provider, ctx, launchDepsFor(request, env, caller.userId, provider, ctx)),
     }));

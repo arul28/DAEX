@@ -433,9 +433,6 @@ export type AdeCloudSend = {
   resetTier: () => void;
 };
 
-export const ANTIGRAVITY_NOT_CARRIED_SENTENCE =
-  `Antigravity signs in on each computer. ${BRAND.NAME} no longer copies its login.`;
-
 /**
  * DAEX Web reads the account's sign-ins once per fresh draft to choose
  * its free default. Codex also checks for a saved key when the person
@@ -443,8 +440,8 @@ export const ANTIGRAVITY_NOT_CARRIED_SENTENCE =
  */
 function useCloudDraftSignIns(
   freeDefaultDraftKey: string | null,
-  codexKeyWanted = false,
-  visible = true,
+  codexKeyWanted: boolean,
+  visible: boolean,
 ): {
   nothingSignedIn: boolean | null;
   codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown";
@@ -457,12 +454,12 @@ function useCloudDraftSignIns(
   const scope = useAccountScope();
   const readSeqRef = useRef(0);
   const base = freeDefaultDraftKey != null ? `draft:${freeDefaultDraftKey}` : codexKeyWanted ? "codex-key" : null;
-  const readKey = base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
+  const readKey = isWebClientMode() && base && scope !== undefined ? `${base}@${scope ?? "signed-out"}` : null;
   const read = useCallback((key: string) => {
     const seq = ++readSeqRef.current;
     const stamp = accountReadStamp();
-    const webRead = isWebClientMode() ? window.ade?.cloudLaunches?.signIns : undefined;
-    const reply = webRead
+    const webRead = window.ade?.cloudLaunches?.signIns;
+    const reply: Promise<{ nothingSignedIn: boolean | null; codexSavedKey: boolean | null }> = webRead
       // With no account client the web's read throws at once: a failed read like any other, never a throw here.
       ? Promise.resolve().then(webRead).then((signIns) => ({
         nothingSignedIn: cloudNothingSignedIn(cloudSignInFactsOfSignIns(signIns)),
@@ -487,7 +484,7 @@ function useCloudDraftSignIns(
         if (seq === readSeqRef.current) {
           setAnswer((last) => last?.key === key ? last : { key, nothingSignedIn: null, codexSavedKey: null });
         }
-        captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
+        captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "web-sign-ins-read"] });
       },
     );
   }, []);
@@ -701,14 +698,6 @@ export function useAdeCloudComposer(input: {
     if (macRefusal) return { tone: "notice", message: macRefusal, short: "This one can't run on a Mac.", actions: [] };
     // Existing lanes check the sign-in on their own computer.
     if (!newLane) return null;
-    if (!input.isCliDraft && input.provider === "antigravity") {
-      return {
-        tone: "notice",
-        message: ANTIGRAVITY_NOT_CARRIED_SENTENCE,
-        short: "Antigravity signs in on each computer.",
-        actions: [],
-      };
-    }
     // The account server can't finish a desktop-only sign-in on a fresh computer.
     const remoteSignIn = isWebClientMode() && !input.isCliDraft ? cloudRemoteSignInOf(input.provider) : null;
     if (remoteSignIn?.remoteSignIn === "desktop") {

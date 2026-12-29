@@ -71,6 +71,10 @@ struct ProviderSignInStepList: View {
     .onChange(of: controller.awaitingCode) { _, awaiting in
       if awaiting { codeFocused = true }
     }
+    // A code works once: none stays in the field after its sign-in moved on.
+    .onChange(of: controller.phase) { _, phase in
+      if phase != .waiting { code = "" }
+    }
   }
 
   private func step(_ index: Int, _ title: String, detail: String?) -> some View {
@@ -211,6 +215,10 @@ struct ProviderSignInStepList: View {
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.submitting)
         }
+      } else if controller.kind == .antigravity {
+        Text("Getting Google's sign-in page…")
+          .font(.system(size: 12))
+          .foregroundStyle(ADEColor.textMuted)
       } else {
         Text(controller.deviceCode == nil
           ? "Approve on \(linkHost ?? "\(label)'s page"). This finishes by itself."

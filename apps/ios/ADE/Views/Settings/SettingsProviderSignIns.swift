@@ -118,6 +118,11 @@ func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) ->
       ? tile(.signedIn, nil, "Saved key")
       : tile(.perComputer, nil, "Sign in on each cloud computer · optional OpenAI API key")
   }
+  if provider == "antigravity" {
+    return status.cloud.inUse[provider] == "key"
+      ? tile(.signedIn, nil, "Saved key")
+      : tile(.perComputer, nil, "Sign in on each cloud computer · optional Gemini API key")
+  }
   if !status.cloud.enabled {
     return tile(.off, nil, "Your sign-ins aren't shared with \(Brand.cloudName)")
   }
@@ -290,7 +295,7 @@ struct ProviderCloudProviderPage: View {
               ADESettingsValueRow(title: "Account", value: account)
             }
             ADESettingsValueRow(title: "Sign-in", value: tile.source)
-            if provider != "claude" && provider != "codex" {
+            if provider != "claude" && provider != "codex" && provider != "antigravity" {
               ADESettingsValueRow(
                 title: "Sharing",
                 value: status.cloud.enabled ? "On" : "Off",
@@ -304,6 +309,8 @@ struct ProviderCloudProviderPage: View {
           ADESettingsNotice(message: "Sign in to Claude on each cloud computer when you start a session. The login stays on that computer.", tone: .neutral)
         } else if provider == "codex" {
           ADESettingsNotice(message: "Sign in to Codex on each cloud computer or save an OpenAI API key. Your ChatGPT login stays on the computer where you signed in.", tone: .neutral)
+        } else if provider == "antigravity" {
+          ADESettingsNotice(message: "Sign in to Antigravity on each cloud computer or save a Gemini API key. Your Google login stays on the computer where you signed in.", tone: .neutral)
         } else if cards.isEmpty {
           ADESettingsNotice(message: status.provider(provider)?.carry == "fallback"
             ? "\(tile.label) can't be carried to \(Brand.cloudName). Sign in on the cloud computer, or use a key."

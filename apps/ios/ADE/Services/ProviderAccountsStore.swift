@@ -224,6 +224,16 @@ extension ProviderAccountsHost {
     return frame
   }
 
+  /// Saves a key Antigravity runs on (`ai.addProviderApiKey`) over the one saved
+  /// there. Antigravity reads only the credential named "default". False: the
+  /// computer didn't name that one, so its older app may have kept the old key and
+  /// saved this one beside it, unused. Never delete first: `ai.deleteApiKey` also
+  /// removes the key from the account, for every computer that shares it.
+  func replaceAntigravityKey(_ args: [String: Any]) async throws -> Bool {
+    let reply = try await runProviderAccountsCommand("ai.addProviderApiKey", args: args) as? [String: Any]
+    guard reply?["saved"] as? Bool == true else { throw URLError(.badServerResponse) }
+    return reply?["credentialId"] as? String == "default"
+  }
 
   /// A host that cannot say tries the command and reports its failure.
   func supportsProviderAccountsAction(_ action: String) -> Bool { true }

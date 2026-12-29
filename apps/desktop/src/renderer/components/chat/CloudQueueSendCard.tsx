@@ -162,7 +162,7 @@ export function CloudQueueSendCard({
           ? streamerMode
             ? <CopyHiddenCloudCode code={signIn.userCode} />
             : <span className="select-all font-mono text-[18px] tabular-nums tracking-[0.12em]" aria-label="Sign-in code">{signIn.userCode}</span>
-          : signIn?.jobId && (signIn.needsPastedCode || signIn.kind === "url_paste")
+          : signIn?.jobId && (signIn.needsPastedCode ?? signIn.kind === "url_paste")
             ? <CloudSignInCodeField key={`${signIn.jobId}:${signIn.url ?? ""}`} jobId={signIn.jobId} instanceId={record?.instanceId ?? null} className="text-[12px]" onSent={read} />
             : undefined,
         dismiss: failed || started ? { onDismiss: onDone } : undefined,

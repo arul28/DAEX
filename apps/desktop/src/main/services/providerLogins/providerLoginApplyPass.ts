@@ -31,6 +31,7 @@ import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
+  applyAntigravityKey,
   applyCodexKey,
   applyQwenKey,
   appliedEntryState,
@@ -847,8 +848,11 @@ export function createApplyPass(s: SyncShared) {
         if (policy.copilot && applyCopilot(vault, state, place, want, have, pickedBefore, noteSwitch)) changed.add(provider);
         continue;
       }
-      // Codex's and Qwen's saved keys go in their own files; every other saved key is an env variable only.
-      const fileLess = want?.kind === "key" && want.provider !== "codex" && want.provider !== "qwen";
+      // Finish retiring an old token before considering a key for this place.
+      // A native token (including a changed copy) wins on the next pass.
+      if (provider === "antigravity" && have && !isSavedKeySource(have.source)) want = null;
+      // Codex, Qwen and Antigravity each require a file or a method selector.
+      const fileLess = want?.kind === "key" && want.provider !== "codex" && want.provider !== "qwen" && want.provider !== "antigravity";
       if (!want || fileLess) {
         applyStates.set(place, { state: want ? "key" : "none", key: want ? "key" : null });
         if (!have) continue;
@@ -883,6 +887,7 @@ export function createApplyPass(s: SyncShared) {
       const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
       if (
         have
+        && provider !== "antigravity" // An OAuth login can appear without changing settings.json.
         && have.source === wantSource
         && have.contentHash === want.contentHash
         && Boolean(have.owned) === owned
@@ -927,9 +932,34 @@ export function createApplyPass(s: SyncShared) {
       }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
-        result = want.provider === "qwen"
-          ? applyQwenKey(wantSource, want.token, ctx, have, now())
-          : applyCodexKey(wantSource, want.token, ctx, have, now());
+        if (want.provider === "antigravity") {
+          const applied = await applyAntigravityKey(wantSource, want.token, ctx, have, now());
+          if (!applied) {
+            // A native login takes precedence. An unreadable keyring alone
+            // never displaces an existing key selection.
+            // Withdraw only our selector, never the CLI's own sign-in.
+            applyStates.set(place, { state: "kept_local", key: "key" });
+            if (have) {
+              try {
+                await removeCopy(have, place, "local_sign_in");
+                delete state.applied[place];
+                changed.add(provider);
+              } catch (error) {
+                deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException).code });
+              }
+            }
+            continue;
+          }
+          if (applied.ok && applied.entry === have) {
+            applyStates.set(place, { state: "key", key: "key" });
+            continue;
+          }
+          result = applied;
+        } else {
+          result = want.provider === "qwen"
+            ? applyQwenKey(wantSource, want.token, ctx, have, now())
+            : applyCodexKey(wantSource, want.token, ctx, have, now());
+        }
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
         result = payload && payload.provider === provider
@@ -950,7 +980,7 @@ export function createApplyPass(s: SyncShared) {
       }
       if (result.ok && signedOutSince()) {
         // Written while the sign-out ran: the old account's copy leaves again.
-        await removeApplied(result.entry).catch((error: unknown) => {
+        await removeApplied(result.entry, ctx.homeDir).catch((error: unknown) => {
           deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException)?.code ?? null });
         });
         return;
@@ -998,7 +1028,8 @@ export function createApplyPass(s: SyncShared) {
         // Copilot's key never goes into the brain's env: the launch helper gives it to Copilot processes only (G1 Q3).
         // An old value apply set here leaves.
         // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
-        const token = spec.id === "copilot" || spec.id === "qwen" ? null
+        const token = spec.id === "copilot" || spec.id === "qwen"
+          || (spec.id === "antigravity" && applyStates.get("antigravity")?.state !== "key") ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);

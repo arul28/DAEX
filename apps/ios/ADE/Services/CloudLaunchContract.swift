@@ -66,6 +66,8 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   let jobId: String?
   let url: String?
   let userCode: String?
+  /// The sign-in takes a pasted code now. False while the page is not ready, and
+  /// once a code is in. A server that doesn't say: true for `url_paste`.
   let needsPastedCode: Bool
   let signInId: String?
   /// One sentence from the computer: also why the link or the code changed.
@@ -80,7 +82,8 @@ struct CloudLaunchSignIn: Decodable, Equatable {
   /// The server's line about what the wait costs. Nil, or a nil sentence, shows nothing.
   let charge: Charge?
 
-  // Charge and explanatory copy can change during the same sign-in.
+  // Charge and explanatory copy can change during the same sign-in, and so can
+  // `needsPastedCode`: a code that goes in must not clear its own answer.
   var attemptIdentity: [String?] {
     [provider, providerInstanceId, kind, signInId, jobId, url, userCode, expiresAt.map { String($0) }]
   }
@@ -116,7 +119,7 @@ struct CloudLaunchSignIn: Decodable, Equatable {
     jobId = c.lenient(String.self, forKey: .jobId)
     url = c.lenient(String.self, forKey: .url)
     userCode = c.lenient(String.self, forKey: .userCode)
-    needsPastedCode = c.lenient(Bool.self, forKey: .needsPastedCode) ?? false
+    needsPastedCode = c.lenient(Bool.self, forKey: .needsPastedCode) ?? (kind == "url_paste")
     signInId = c.lenient(String.self, forKey: .signInId)
     reason = c.lenient(String.self, forKey: .reason).flatMap { nonEmptyTrimmed($0) }
     expiresAt = c.lenient(Double.self, forKey: .expiresAt)
@@ -558,8 +561,16 @@ extension CloudServerClient {
   static let cloudLaunchZenQuery = "zenFreeModel"
   /// The query field `CLOUD_LAUNCH_CODEX_TERMINAL_QUERY` in the server's contract.
   static let cloudLaunchCodexTerminalQuery = "codexTerminal"
-  /// Chat message calls send it too: a queued message can wait on a launch's sign-in step.
-  static let codexTerminalQuery = [URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1")]
+  /// The query field `CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY` in the server's contract.
+  static let cloudLaunchAntigravityRemoteQuery = "antigravityRemote"
+  /// The sign-in steps this app can show: Codex's private terminal and
+  /// Antigravity's Google page with a pasted code. Without a field, the server
+  /// sends that step as one for the desktop. Chat message calls send them too:
+  /// a queued message can wait on a launch's sign-in step.
+  static let signInStepQuery = [
+    URLQueryItem(name: cloudLaunchCodexTerminalQuery, value: "1"),
+    URLQueryItem(name: cloudLaunchAntigravityRemoteQuery, value: "1"),
+  ]
 
   /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
   /// the DAEX Free Models this app knows. The server leaves any other out.
@@ -568,14 +579,13 @@ extension CloudServerClient {
   }
 
   /// A launch call's query: every launch call says this app knows OpenCode
-  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows
-  /// Codex's private terminal sign-in sheet (`cloudLaunchCodexTerminalQuery`),
-  /// and names the DAEX Free Models it knows.
+  /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), knows the
+  /// sign-in steps in `signInStepQuery`, and names the DAEX Free Models it knows.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
     extra + [
       URLQueryItem(name: cloudLaunchZenQuery, value: "1"),
       knownFreeModels,
-    ] + codexTerminalQuery
+    ] + signInStepQuery
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {
