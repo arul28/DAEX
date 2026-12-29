@@ -375,6 +375,37 @@ describe("single image save", () => {
       write.mockRestore();
     }
   });
+
+  it("sniffs image bytes when mime is omitted for converted, mismatched, or extensionless filenames", async () => {
+    const dir = tempProjectRoot();
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]);
+    const png = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    const fromTiff = await saveImageTempAttachment(dir, { data: jpeg.toString("base64"), filename: "converted.tiff" });
+    const fromHeic = await saveImageTempAttachment(dir, { data: jpeg.toString("base64"), filename: "photo.heic" });
+    const pngAsJpg = await saveImageTempAttachment(dir, { data: png.toString("base64"), filename: "wrong.jpg" });
+    const noExt = await saveImageTempAttachment(dir, { data: png.toString("base64"), filename: "clipboard" });
+
+    expect(fromTiff.mimeType).toBe("image/jpeg");
+    expect(path.extname(fromTiff.path)).toBe(".jpg");
+    expect(fromHeic.mimeType).toBe("image/jpeg");
+    expect(path.extname(fromHeic.path)).toBe(".jpg");
+    expect(pngAsJpg.mimeType).toBe("image/png");
+    expect(path.extname(pngAsJpg.path)).toBe(".png");
+    expect(noExt.mimeType).toBe("image/png");
+    expect(path.extname(noExt.path)).toBe(".png");
+
+    // Explicit mime mismatch and non-image payloads remain rejected.
+    await expect(saveImageTempAttachment(dir, {
+      data: png.toString("base64"),
+      mime: "image/jpeg",
+      filename: "wrong.jpg",
+    })).rejects.toThrow(/MIME type does not match/);
+    await expect(saveImageTempAttachment(dir, {
+      data: Buffer.from("plain text").toString("base64"),
+      filename: "fake.png",
+    })).rejects.toThrow(/supported image type/i);
+  });
 });
 
 describe("readAttachmentChunk", () => {

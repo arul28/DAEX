@@ -195,6 +195,32 @@ describe("stageAttachmentBytes", () => {
       expect(path.basename(result.path)).not.toBe(filename);
     }
   });
+
+  it("rejects empty payloads instead of writing a 0-byte attachment file", async () => {
+    await expect(stageAttachmentBytes({
+      content: Buffer.alloc(0),
+      filename: "empty.png",
+      attachmentsDir,
+    })).rejects.toThrow(/empty/i);
+    expect(fs.existsSync(attachmentsDir)).toBe(false);
+  });
+
+  it("aligns staged image extensions to sniffed bytes for converted, mismatched, or extensionless names", async () => {
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]);
+    const png = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    const fromTiff = await stageAttachmentBytes({ content: jpeg, filename: "converted.tiff", attachmentsDir });
+    const fromHeic = await stageAttachmentBytes({ content: jpeg, filename: "photo.heic", attachmentsDir });
+    const fromNoExt = await stageAttachmentBytes({ content: jpeg, filename: "clipboard", attachmentsDir });
+    const keepJpeg = await stageAttachmentBytes({ content: jpeg, filename: "photo.jpeg", attachmentsDir });
+    const pngAsJpg = await stageAttachmentBytes({ content: png, filename: "wrong.jpg", attachmentsDir });
+
+    expect(path.extname(fromTiff.path)).toBe(".jpg");
+    expect(path.extname(fromHeic.path)).toBe(".jpg");
+    expect(path.extname(fromNoExt.path)).toBe(".jpg");
+    expect(path.extname(keepJpeg.path)).toBe(".jpeg");
+    expect(path.extname(pngAsJpg.path)).toBe(".png");
+  });
 });
 
 describe("stageAttachmentCopy", () => {

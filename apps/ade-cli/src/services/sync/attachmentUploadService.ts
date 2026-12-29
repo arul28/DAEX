@@ -7,11 +7,13 @@ import {
   commitStagedAttachmentPart,
   pastedTextStagedName,
   projectAttachmentsDir,
+  resolveSniffedImageExtension,
   resolveStagedAttachmentExtension,
   stagedAttachmentDestPath,
   stagedPastedAttachmentPath,
   unlinkStagedAttachmentQuietly,
 } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
+import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../../desktop/src/shared/types/chat";
 import { pathComparisonKey } from "../../../../desktop/src/main/services/shared/pathCompare";
 
 /**
@@ -114,7 +116,7 @@ function parseContentLength(request: http.IncomingMessage): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
-type BodyResult = { ok: true } | { ok: false; reason: "too_large" | "io"; message: string };
+type BodyResult = { ok: true } | { ok: false; reason: "too_large" | "empty" | "io"; message: string };
 
 /**
  * Stream the request body into `partPath`, aborting the moment the running
@@ -125,6 +127,7 @@ function streamBodyToFile(
   request: http.IncomingMessage,
   partPath: string,
   maxBytes: number,
+  declaredLength: number | null,
 ): Promise<BodyResult> {
   return new Promise<BodyResult>((resolve) => {
     const out = fs.createWriteStream(partPath);
@@ -160,6 +163,18 @@ function streamBodyToFile(
       }
     };
     const onEnd = () => {
+      if (!request.complete) {
+        settle({ ok: false, reason: "io", message: "Upload truncated." });
+        return;
+      }
+      if (declaredLength != null && total !== declaredLength) {
+        settle({ ok: false, reason: "io", message: "Attachment size does not match Content-Length." });
+        return;
+      }
+      if (total === 0) {
+        settle({ ok: false, reason: "empty", message: "Attachment is empty." });
+        return;
+      }
       out.end();
     };
     const onRequestError = (error: Error) => {
@@ -167,6 +182,11 @@ function streamBodyToFile(
     };
     const onAborted = () => {
       settle({ ok: false, reason: "io", message: "Upload aborted." });
+    };
+    const onClose = () => {
+      if (!request.complete) {
+        settle({ ok: false, reason: "io", message: "Upload aborted." });
+      }
     };
     out.on("error", (error: Error) => {
       settle({ ok: false, reason: "io", message: error.message });
@@ -178,13 +198,36 @@ function streamBodyToFile(
       request.off("end", onEnd);
       request.off("error", onRequestError);
       request.off("aborted", onAborted);
+      request.off("close", onClose);
       resolve(outcome ?? { ok: true });
     });
     request.on("data", onData);
     request.on("end", onEnd);
     request.on("error", onRequestError);
     request.on("aborted", onAborted);
+    request.on("close", onClose);
   });
+}
+
+async function resolveUploadedImageDestPath(
+  partPath: string,
+  destPath: string,
+  attachmentsDir: string,
+  ext: string,
+): Promise<string> {
+  if (ext && !IMAGE_ATTACHMENT_MEDIA_TYPES[ext]) return destPath;
+  const handle = await fs.promises.open(partPath, "r");
+  try {
+    const head = Buffer.alloc(1024);
+    const { bytesRead } = await handle.read(head, 0, head.length, 0);
+    const sniffedExt = resolveSniffedImageExtension(head.subarray(0, bytesRead), ext);
+    if (sniffedExt && sniffedExt !== ext) {
+      return stagedAttachmentDestPath(attachmentsDir, sniffedExt);
+    }
+    return destPath;
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -344,11 +387,15 @@ export function createAttachmentUploadRegistry(options?: {
         return;
       }
 
-      const result = await streamBodyToFile(request, partPath, maxBytes);
+      const result = await streamBodyToFile(request, partPath, maxBytes, declaredLength);
       if (!result.ok) {
         await unlinkStagedAttachmentQuietly(partPath);
         if (result.reason === "too_large") {
           respondAndDrop(request, response, 413, "Attachment exceeds the maximum upload size.");
+          return;
+        }
+        if (result.reason === "empty") {
+          respondAndDrop(request, response, 400, result.message);
           return;
         }
         logger?.debug?.("attachment_upload.body_failed", { error: result.message });
@@ -366,6 +413,7 @@ export function createAttachmentUploadRegistry(options?: {
         if (isPastedDest) {
           destPath = await commitPastedAttachmentPart(partPath, destPath, attachmentsDir, entry.ext);
         } else {
+          destPath = await resolveUploadedImageDestPath(partPath, destPath, attachmentsDir, entry.ext);
           await commitStagedAttachmentPart(partPath, destPath);
         }
       } catch (error) {
