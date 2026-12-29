@@ -22061,7 +22061,9 @@ function AgentChatPaneContent({
     const summaryLoaded = selectedSession?.sessionId === sessionId && sessionEffortConfirmed;
     const sessionEffort = summaryLoaded ? selectedSession?.reasoningEffort ?? null : null;
     const sendEffort = effortPicked || sessionEffortConfirmed || unfinishedSwitch
-      ? reasoningEffort ?? (summaryLoaded && sessionEffort === null ? effectiveReasoningEffort : null)
+      // An unfinished switch can have dropped the level the control still shows.
+      ? reasoningEffort ?? (unfinishedSwitch ? shownReasoningEffort : null)
+        ?? (summaryLoaded && sessionEffort === null ? effectiveReasoningEffort : null)
       : null;
     const reasoningChanged = sendEffort !== null && (
       whole
@@ -22093,7 +22095,7 @@ function AgentChatPaneContent({
           : {}),
       },
     };
-  }, [effectiveReasoningEffort, fastMode, fastTier, modelId, reasoningEffort, reasoningTiers, selectedSession, selectedSessionModelId, effortPicked, sessionEffortConfirmed, sessionProvider]);
+  }, [effectiveReasoningEffort, fastMode, fastTier, modelId, reasoningEffort, reasoningTiers, selectedSession, selectedSessionModelId, effortPicked, sessionEffortConfirmed, sessionProvider, shownReasoningEffort]);
 
   /**
    * Sends the composer's text to an ADE Cloud chat whose computer is gone,
@@ -25312,6 +25314,10 @@ function AgentChatPaneContent({
     }, chatPin)).then((updatedSession) => {
       if (seq !== reasoningEffortUpdateCounterRef.current) return;
       const reconciled = updatedSession.reasoningEffort ?? null;
+      // Saved: from here the chat's own effort counts, also when it changes elsewhere.
+      setPickedEffort((picked) => (
+        picked?.sessionId === targetSessionId && picked.effort === nextReasoningEffort ? null : picked
+      ));
       patchSessionSummary(targetSessionId, { reasoningEffort: reconciled });
       if (selectedSessionIdRef.current === targetSessionId) {
         setReasoningEffort(reconciled);
@@ -30249,7 +30255,6 @@ function AgentChatPaneContent({
             accountModels={restingModelsSource}
             reasoningEffort={subagentComposerModel ? subagentComposerModel.effort : shownReasoningEffort}
             // Shown, but not this chat's for sure: a scheduled send must not carry it.
-            reasoningEffortUnconfirmed={composerHasChat && !sessionEffortConfirmed && !effortPicked}
             effectiveReasoningEffort={subagentComposerModel ? subagentComposerModel.effort : reasoningEffortLoading ? null : effectiveReasoningEffort}
             reasoningEffortLoading={!subagentComposerModel && reasoningEffortLoading}
             fastMode={subagentComposerModel ? false : fastMode}

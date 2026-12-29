@@ -2646,7 +2646,6 @@ function AgentChatComposerImpl({
   onOpenHarnessSettings,
   reasoningEffort,
   effectiveReasoningEffort,
-  reasoningEffortUnconfirmed = false,
   reasoningEffortLoading = false,
   fastMode = false,
   fastTier = null,
@@ -2935,8 +2934,6 @@ function AgentChatComposerImpl({
    * `reasoningEffort`.
    */
   effectiveReasoningEffort?: string | null;
-  /** The chat's computer did not confirm `reasoningEffort` yet: it shows, and a scheduled send leaves it out. */
-  reasoningEffortUnconfirmed?: boolean;
   /** The open chat's own effort is not known yet, so the control names no level. */
   reasoningEffortLoading?: boolean;
   fastMode?: boolean;
@@ -9283,8 +9280,8 @@ function AgentChatComposerImpl({
     // the popover falls back to the model id, which the host accepts.
     model: null,
     permissionMode: schedulePermissionMode,
-    thinking: reasoningEffortUnconfirmed ? null : reasoningEffort ?? null,
-  }), [modelId, reasoningEffort, reasoningEffortUnconfirmed, schedulePermissionMode, sessionProvider, slot?.sessionProvider]);
+    thinking: reasoningEffort ?? null,
+  }), [modelId, reasoningEffort, schedulePermissionMode, sessionProvider, slot?.sessionProvider]);
 
   const openComposerSchedule = useCallback(() => {
     setScheduleError(null);
