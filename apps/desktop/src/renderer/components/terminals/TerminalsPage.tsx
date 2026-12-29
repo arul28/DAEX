@@ -22,6 +22,7 @@ import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { noteLeftWorkSurface } from "../../webclient/adapter/infra/bootPriority";
 import { resolveLaneMenuForRow, SessionListPane } from "./SessionListPane";
 import { WorkGroupEditDialog } from "./WorkGroupUi";
 import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
@@ -246,6 +247,19 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
 }) {
   const work = useWorkSessions({ active, scoutOpen });
   const workContentActive = active && !scoutOpen;
+  // Notify the web boot gate when leaving Work content (inactive, Scout open,
+  // or unmount), regardless of whether Work renders list, board, or focus-grid
+  // mode (board and focus-grid omit WorkViewArea). `noteLeftWorkSurface()`
+  // checks `!opensOnChat()`, so Work->Work, Work->?sessionId=, Work->/open?type=
+  // chat|session, and project-tab switches onto Work never open the gate early.
+  useEffect(() => {
+    if (!workContentActive && isWebClientMode()) {
+      noteLeftWorkSurface();
+    }
+    return () => {
+      if (isWebClientMode()) noteLeftWorkSurface();
+    };
+  }, [workContentActive]);
   const regularViewRef = useRef<HTMLDivElement>(null);
   const scoutViewRef = useRef<HTMLDivElement>(null);
   useParkedSurfaceFocus(regularViewRef, scoutOpen);

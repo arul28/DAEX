@@ -39,7 +39,7 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 import { isWebClientMode } from "../../lib/webClientMode";
-import { noteLeftWorkSurface, noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
+import { noteWorkDraftVisible } from "../../webclient/adapter/infra/bootPriority";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
@@ -1700,10 +1700,7 @@ function WorkViewAreaUnmemoized({
   // and lazy saved terminal copies signal when loaded; a launch restored onto a
   // live terminal session or grid reveals immediately here.
   useEffect(() => {
-    if (!pageActive) {
-      if (isWebClientMode()) noteLeftWorkSurface();
-      return;
-    }
+    if (!pageActive) return;
     if (projectKey && showingDraft && workAreaMode === "empty" && !hasRememberedSelection && !hasPendingSessionLink && isWebClientMode()) {
       noteWorkDraftVisible();
     }
@@ -1718,9 +1715,6 @@ function WorkViewAreaUnmemoized({
     ) {
       notifyDesktopWindowReady();
     }
-    return () => {
-      if (isWebClientMode()) noteLeftWorkSurface();
-    };
   }, [activeSession, hasPendingSessionLink, hasRememberedSelection, pageActive, projectKey, showingDraft, workAreaMode]);
 
   // Drop focus synchronously from whichever persistent layer just parked before

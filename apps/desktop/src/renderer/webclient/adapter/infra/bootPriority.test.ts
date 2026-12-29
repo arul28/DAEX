@@ -166,27 +166,42 @@ describe("webclient bootPriority gate", () => {
     expect(resolved.has("prs.list")).toBe(true);
     expect(resolved.has("whenBootPriorityOpen")).toBe(true);
 
-    // Leaving Work after partial release opens heavy waiters via noteLeftWorkSurface()
-    // even when the destination route makes zero deferred or ai.getStatus calls.
+    // Leaving Work (with or without partial draft release, e.g. from Board/Focus Grid)
+    // opens already-queued waiters via noteLeftWorkSurface() even when the destination
+    // route makes zero deferred calls — while Work->Work / chat / tab transitions keep
+    // the gate closed.
     resetBootPriorityForTests();
     setWindowLocation("/work", "");
+    const ai3 = waitForBootPriority("ai.getStatus");
     const prs3 = waitForBootPriority("prs.list");
+    const github3 = waitForBootPriority("github.getStatus");
     const bg3 = whenBootPriorityOpen();
     const resolved3 = new Set<string>();
+    void ai3!.then(() => resolved3.add("ai.getStatus"));
     void prs3!.then(() => resolved3.add("prs.list"));
+    void github3!.then(() => resolved3.add("github.getStatus"));
     void bg3.then(() => resolved3.add("whenBootPriorityOpen"));
 
-    noteWorkDraftVisible();
-    await Promise.resolve();
-    // Still on /work: noteLeftWorkSurface() is a no-op while opensOnChat() is true.
-    noteLeftWorkSurface();
-    await Promise.resolve();
-    expect(resolved3.size).toBe(0);
+    for (const [pathname, search] of [
+      ["/work", ""],
+      ["/work", "?sessionId=chat-existing-1"],
+      ["/work/sub", ""],
+      ["/open", "?type=chat"],
+      ["/open", "?type=session"],
+    ] as const) {
+      setWindowLocation(pathname, search);
+      noteLeftWorkSurface();
+      await Promise.resolve();
+      expect(resolved3.size).toBe(0);
+    }
 
+    // Leaving to /files with ZERO new waitForBootPriority() calls unblocks every queued waiter.
     setWindowLocation("/files", "");
     noteLeftWorkSurface();
     await Promise.resolve();
+    expect(resolved3.has("ai.getStatus")).toBe(true);
     expect(resolved3.has("prs.list")).toBe(true);
+    expect(resolved3.has("github.getStatus")).toBe(true);
     expect(resolved3.has("whenBootPriorityOpen")).toBe(true);
   });
 
