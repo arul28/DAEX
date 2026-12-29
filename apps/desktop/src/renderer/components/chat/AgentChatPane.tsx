@@ -14821,12 +14821,13 @@ function AgentChatPaneContent({
   // transcript is current on return instead of stale by a whole tab visit.
   // Deps are deliberately minimal — anything else would retain/release on
   // unrelated re-renders.
-  useEffect(() => {
+  //
+  // The handoff must stay a layout effect above the one that opens this pane's
+  // own feed. Cleanups run in that order in one commit, so the module follows
+  // the chat before the pane's feed goes: no event falls between the two, and
+  // `liveFeedKeyRef` still says whether that feed was attached.
+  useLayoutEffect(() => {
     if (!isTileVisible || !selectedSessionId) return undefined;
-    // A routing dependency can change while the pane stays visible. Its prior
-    // cleanup briefly hands the old binding to retention; adopt it immediately
-    // so the visible pane never leaves a second, stale subscription behind.
-    adoptRetainedSession(selectedSessionId, chatRuntimePin?.key ?? null);
     // Capture the concrete outgoing machine, so retention stays on it after
     // the window switches elsewhere. No known machine: nothing to follow.
     const retainedBinding = chatRuntimePin;
@@ -14874,6 +14875,13 @@ function AgentChatPaneContent({
         },
       });
     };
+  }, [chatRuntimePin, isTileVisible, projectBinding, selectedSessionId]);
+  useEffect(() => {
+    if (!isTileVisible || !selectedSessionId) return;
+    // A routing dependency can change while the pane stays visible. The cleanup
+    // above then hands the old binding to retention; adopt it immediately so
+    // the visible pane never leaves a second, stale subscription behind.
+    adoptRetainedSession(selectedSessionId, chatRuntimePin?.key ?? null);
   }, [chatRuntimePin, isTileVisible, projectBinding, selectedSessionId]);
 
   useEffect(() => {
