@@ -2142,7 +2142,7 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   // A card asked for a DAEX Free Models chat follows that answer, any other card the sponsored one, whatever model
   // the chat runs by now. A US browser's Global Privacy Control is saved as that answer's no, as on every other ads route.
   if (askedForFreeModels(kept.reason)) {
-    if (!(await freeYesNow(env, userId, who, now))) return answer(false);
+    if (outsideCountryList(env, who.country) || !(await freeYesNow(env, userId, who, now))) return answer(false);
   } else {
     const account = await loadAccount(env, userId, now);
     if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
