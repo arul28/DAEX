@@ -110234,7 +110234,8 @@ export function createAgentChatService(args: {
         && chatAutoAdoptable(sessionId, readPersistedStateReadOnly(sessionId), { quiet: true });
       return true;
     };
-    const cold = () => !serviceDisposed && !managedSessions.has(sessionId);
+    const orphan = typeof reason === "object";
+    const originalStart = orphan ? sessionService.get(sessionId)?.startedAt : undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       signal?.throwIfAborted();
       if (serviceDisposed) break;
@@ -110246,10 +110247,16 @@ export function createAgentChatService(args: {
       }
       if (!eligible(row)) return null;
       const { toolType, startedAt, endedAt, ownerPid, ownerProcessStartedAt, status, archivedAt, transcriptPath } = row;
-      const hint = transcriptPath || path.join(transcriptsDir, `${sessionId}.chat.jsonl`);
+      if (orphan && startedAt !== originalStart) return null;
+      const owner = orphan ? managedSessions.get(sessionId) : undefined;
+      const ownerPath = owner?.transcriptPath;
+      const generation = owner?.historyGeneration;
+      const stillCurrent = () => !serviceDisposed && managedSessions.get(sessionId) === owner
+        && owner?.transcriptPath === ownerPath && owner?.historyGeneration === generation;
+      const hint = ownerPath || transcriptPath || path.join(transcriptsDir, `${sessionId}.chat.jsonl`);
       const existing = !signal && foregroundReads.get(sessionId);
       const pending = existing && existing.path === hint
-        ? existing.read : readForHydration(sessionId, hint, signal, cold);
+        ? existing.read : readForHydration(sessionId, hint, signal, stillCurrent);
       if (!signal) foregroundReads.set(sessionId, { path: hint, read: pending });
       let result: HydrationRead | null;
       try {
@@ -110260,7 +110267,13 @@ export function createAgentChatService(args: {
       signal?.throwIfAborted();
       if (serviceDisposed) break;
       const loaded = managedSessions.get(sessionId);
-      if (loaded) return typeof reason === "object" ? null : loaded;
+      if (loaded && !orphan) return loaded;
+      // A foreground open won. Read again against that instance rather than
+      // attaching the cold snapshot to a different owner.
+      if (!stillCurrent()) {
+        if (orphan && !owner && loaded) continue;
+        return null;
+      }
       const current = sessionService.get(sessionId);
       if (typeof reason === "object" && current?.startedAt !== startedAt) return null;
       if (!current || current.toolType !== toolType || current.startedAt !== startedAt || current.endedAt !== endedAt
@@ -110274,7 +110287,9 @@ export function createAgentChatService(args: {
         continue;
       }
       const { preloaded } = result;
-      const managed = ensureManagedSession(sessionId, { preloaded });
+      // A failed read cannot establish whether the parent received a report.
+      if (orphan && "error" in preloaded) return null;
+      const managed = owner ?? ensureManagedSession(sessionId, { preloaded });
       // Only the caller that committed this snapshot can use it for repair.
       // Never apply it to a chat opened independently while the read yielded.
       if (typeof reason === "object" && !serviceDisposed && !signal?.aborted
