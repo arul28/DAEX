@@ -187,11 +187,16 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
 ### Retained chat subscriptions
 
 `chatSessionRetention.ts` keeps a hidden chat's `agentChat.onEvent`
-subscription for 5 min (`CHAT_SESSION_RETENTION_TTL_MS`, at most 2), so a
+subscription for 5 min (`CHAT_SESSION_RETENTION_TTL_MS`, at most 4), so a
 returning tab is current. It lives in the renderer on purpose: preload's remote
 event pump polls only while a renderer callback exists. The visible pane owns
 the only subscription and hands it over on hide (`retainChatSession`) and back
-on return (`adoptRetainedSession`). Events batch every 16 ms.
+on return (`adoptRetainedSession`). Events batch every 250 ms.
+
+A remote chat opened again within 5 s on the same connection reuses the summary
+and thread comments of its last `chat.openBundle` (`remoteChatOpenBundle.ts`).
+A reconnect, a write, a change event or a newer bundle drops them, and so does
+the cap above: a chat nothing follows any more is read again.
 
 ### New-lane launches
 

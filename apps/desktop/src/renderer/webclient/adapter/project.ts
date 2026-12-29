@@ -1,15 +1,14 @@
 import type { ProjectInfo } from "../../../shared/types";
 import type { SyncMobileProjectSummary } from "../../../shared/types/sync";
 import type { AdapterInfra, AdeNamespace } from "./types";
-import { ALL_INVALIDATION_DOMAINS } from "./infra/invalidation";
 import { projectInfoFromCatalog } from "./infra/projectState";
 import { captureError } from "../../../shared/sentry/capture";
 
 export function createProjectNamespace(
   infra: AdapterInfra,
-  replaceProject?: (project: ProjectInfo, projectId: string) => void,
+  replaceProject: (project: ProjectInfo, projectId: string) => void,
 ): AdeNamespace<"project"> {
-  const { client, commands, events, localState, state, terminalRegistry } = infra;
+  const { client, events, localState, state } = infra;
 
   async function refreshCatalog(): Promise<SyncMobileProjectSummary[]> {
     const catalog = await client.getProjectCatalog().catch(() => ({ projects: state.getCatalogProjects() }));
@@ -75,21 +74,7 @@ export function createProjectNamespace(
     // first bind from unbound) through the full boundary reset so pending
     // debounces, terminals, namespace state, and command caches reset cleanly.
     if (wasUnbound || previousProjectId !== nextProjectId) {
-      if (replaceProject) {
-        replaceProject(nextProject, nextProjectId);
-      } else {
-        events.emit("projectBoundary", { projectId: nextProjectId });
-        terminalRegistry.clear();
-        state.bindProject(nextProject, nextProjectId);
-        commands.invalidateCache();
-        events.emit("projectChanged", nextProject);
-        events.emit("projectBindingChanged", null);
-        events.emit("invalidation", {
-          tables: [],
-          domains: [...ALL_INVALIDATION_DOMAINS],
-          at: new Date().toISOString(),
-        });
-      }
+      replaceProject(nextProject, nextProjectId);
     } else {
       state.bindProject(nextProject, nextProjectId);
       events.emit("projectChanged", nextProject);

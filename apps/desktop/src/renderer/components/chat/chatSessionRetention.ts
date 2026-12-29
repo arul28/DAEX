@@ -90,6 +90,8 @@ export type ChatSessionRetentionHost = {
 
 type RetainedChatSession = {
   unsubscribe: () => void;
+  /** Told when the cap drops this session, so its caller stops trusting short-lived copies the feed kept current. */
+  onEvicted?: () => void;
   /** `window.setTimeout` handle for the TTL, or null once it has fired. */
   ttlHandle: number | null;
   /** Envelopes received since the last flush, in arrival order. */
@@ -205,6 +207,7 @@ export function retainChatSession(
   options?: {
     ttlMs?: number;
     subscribe?: ChatSessionRetentionHost["subscribe"];
+    onEvicted?: () => void;
   },
 ): boolean {
   const host = retentionHost;
@@ -215,13 +218,16 @@ export function retainChatSession(
   while (retainedChatSessions.size >= MAX_RETAINED_CHAT_SESSIONS) {
     const oldest = retainedChatSessions.keys().next().value;
     if (typeof oldest !== "string") break;
+    const onEvicted = retainedChatSessions.get(oldest)?.onEvicted;
     releaseRetainedChatSession(oldest);
+    onEvicted?.();
   }
 
   // Declared up front so the subscribe handler can buffer into it. The handler
   // closes over `sessionId` and this entry only — no pane state.
   const entry: RetainedChatSession = {
     unsubscribe: () => undefined,
+    onEvicted: options?.onEvicted,
     ttlHandle: null,
     pending: [],
     flushHandle: null,

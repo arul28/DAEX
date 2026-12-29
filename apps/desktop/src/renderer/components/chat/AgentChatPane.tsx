@@ -14823,7 +14823,10 @@ function AgentChatPaneContent({
     // the window switches elsewhere. No known machine: nothing to follow.
     const retainedBinding = chatRuntimePin;
     return () => {
+      const forgetOpenReads = () => invalidateRecentChatHistoryEvents(retainedBinding?.key, selectedSessionId);
       retainChatSession(selectedSessionId, {
+        // Nothing follows the chat any more: a quick return reads it again.
+        onEvicted: forgetOpenReads,
         subscribe: (listener) => (retainedBinding
           ? subscribeWhenChatApiReady(
               () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
@@ -14845,7 +14848,7 @@ function AgentChatPaneContent({
                 forcePinned: true,
                 sessionIds: [selectedSessionId],
                 // The view kept meanwhile may miss rows: the return reads the chat, whatever its age.
-                onResync: () => invalidateRecentChatHistoryEvents(retainedBinding.key, selectedSessionId),
+                onResync: forgetOpenReads,
               }),
             )
           : () => undefined),

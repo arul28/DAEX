@@ -352,7 +352,10 @@ show first, but the machine is always asked behind it.
   changed rows, or the full list; an older one sends the full list. While the
   link is down the held list answers, until a write or an invalidation.
 - **Invalidation**: `infra/invalidation.ts` maps tables to domains; the debounce
-  starts at the first hint, so steady activity cannot postpone a refresh.
+  starts at the first hint, so steady activity cannot postpone a refresh. A
+  project switch on the same socket refreshes only the project it opens, once
+  and before the switch resolves; the other projects' adapters stay quiet. Real
+  hints and reconnects still reach every adapter.
 - **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most
   eight chat streams. The host holds live events while it captures a
   `chat_subscribe` snapshot, so none arrive early or get lost.
