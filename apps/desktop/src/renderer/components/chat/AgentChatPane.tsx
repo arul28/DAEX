@@ -9869,7 +9869,7 @@ function AgentChatPaneContent({
     if (chatActionsOpen) return;
     const shownAtMs = Date.now() - (performance.now() - chatShownAtRef.current);
     const decision = chatActionsAutoOpenDecision([
-      ...selectedSubagentSnapshots.map((item) => item.startUnseen ? null : item.startedAt),
+      ...selectedSubagentSnapshots.map((item) => item.startedAt),
       // The chat's own list names the real start of a schedule set up long ago.
       ...selectedScheduledWorkSnapshots.map((item) => (
         effectiveSelectedSession?.scheduledWork?.find((work) => work.id === item.id)?.createdAt ?? item.createdAt

@@ -41,8 +41,6 @@ export type ChatSubagentSnapshot = {
   childMachineName?: string;
   turnId?: string;
   startedAt: string;
-  /** No start event is in the loaded history: `startedAt` is only the first sign of it. */
-  startUnseen?: true;
   /** Current run's clock for elapsed labels; null when a legacy row resumed without a start event. */
   elapsedStartAt?: string | null;
   updatedAt: string;
@@ -266,7 +264,6 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         status: "running",
         turnId: event.turnId ?? existing?.turnId,
         startedAt: resumed ? envelope.timestamp : existing?.startedAt ?? envelope.timestamp,
-        ...(resumed && (!existing || existing.startUnseen) ? { startUnseen: true as const } : {}),
         elapsedStartAt: resumed
           ? envelope.timestamp
           : existing?.elapsedStartAt ?? existing?.startedAt ?? envelope.timestamp,
@@ -318,7 +315,6 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         ...(isStandby ? { standby: true } : {}),
         turnId: event.turnId ?? existing?.turnId,
         startedAt: existing?.startedAt ?? envelope.timestamp,
-        ...(!existing || existing.startUnseen ? { startUnseen: true as const } : {}),
         elapsedStartAt: existing?.elapsedStartAt ?? existing?.startedAt ?? envelope.timestamp,
         updatedAt: envelope.timestamp,
         summary: event.summary?.trim() || existing?.summary || null,
@@ -357,7 +353,6 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         status: event.status,
         turnId: event.turnId ?? existing?.turnId,
         startedAt: existing?.startedAt ?? envelope.timestamp,
-        ...(!existing || existing.startUnseen ? { startUnseen: true as const } : {}),
         elapsedStartAt: existing?.elapsedStartAt ?? existing?.startedAt ?? envelope.timestamp,
         updatedAt: envelope.timestamp,
         summary: event.summary?.trim() || existing?.summary || null,

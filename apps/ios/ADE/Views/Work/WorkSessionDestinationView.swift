@@ -3576,7 +3576,7 @@ struct WorkSessionDestinationContent: View {
       sessionId: sessionId,
       connection: chatConnectionToken,
       read: { try await syncService.listEventWaits(sessionId: sessionId) },
-      cancel: syncService.canInvokeChatRemoteAction("chat.cancelEventWait", sessionId: sessionId)
+      cancel: !isReadOnlyQuickLook && syncService.canInvokeChatRemoteAction("chat.cancelEventWait", sessionId: sessionId)
         ? { wait in try await syncService.cancelEventWait(sessionId: sessionId, id: wait.id) }
         : nil
     )
