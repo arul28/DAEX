@@ -355,12 +355,13 @@ export function cloudPhoneFullPriceReasonLine(
  *
  * `short` is only the price paid now ("4 credits/min"); `other` is the second
  * price ("Price with ads (5/min with no ads)", "4/min with ads"), null with one.
+ * `withAds`: `short` is the price with ads.
  */
 export function cloudPhonePriceWords(
   account: (Pick<CloudAccountState, "plan"> & { pricing?: CloudPricingState | null; catalog?: CloudAccountState["catalog"] }) | null | undefined,
   words: CloudUnitWords,
   live: boolean,
-): { text: string; reason: string | null; short: string; other: string | null } | null {
+): { text: string; reason: string | null; short: string; other: string | null; withAds: boolean } | null {
   const pricing = cloudPricingOf(account);
   if (!pricing) return null;
   const view = cloudAdsViewOf(account);
@@ -383,6 +384,7 @@ export function cloudPhonePriceWords(
     short: cloudRateCompactCounted({ fullMilli: value, adMilli: null }, null, words, "minute"),
     // A price with ads and no reason line says so here: `short` is only the number.
     other: withAds && !reason ? `Price with ads (${second})` : second,
+    withAds,
   };
 }
 

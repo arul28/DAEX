@@ -25,6 +25,8 @@ export function CloudPhoneFact({ value, before, after }: { value: string; before
   );
 }
 
+const URGENT_CLASS = "font-medium text-[var(--kit-warn)]";
+
 const SayContext = createContext<(words: string) => void>(() => {});
 
 /**
@@ -43,16 +45,19 @@ export function CloudPhoneStatusRegion({ children }: { children: ReactNode }) {
 }
 
 /**
- * The cloud iPhone's state above its picture, in two rows: what it is and what
- * to do about it, then the numbers. A fact never breaks inside itself, so a
- * narrow pane moves a whole one down. `note` is a third row, only for what is
- * not a number: why the price is full, why the phone ended, what failed.
+ * The cloud iPhone's state, on a card that floats over the pane's backdrop with
+ * the picture below it: two rows, what it is and what to do about it, then the
+ * numbers. Each part keeps its place from one state to the next. A fact never
+ * breaks inside itself, so a narrow pane moves a whole one down. `note` is a
+ * third row, only for what is not a number: why the price is full, why the
+ * phone ended.
  */
 export function CloudPhoneStatusCard({
   tone,
   title,
   titleHint,
   since,
+  urgent = false,
   actions,
   facts,
   rate,
@@ -64,8 +69,13 @@ export function CloudPhoneStatusCard({
   tone: "ok" | "warn" | "off";
   title: string;
   titleHint?: string;
-  /** How long, beside the title: "on 9 min". */
+  /** What it does now, beside the title: "on for 9 min". */
   since?: string | null;
+  /**
+   * `since` is a countdown to act on: amber, and never cut. With no room for
+   * it between a long name and two buttons, it takes `aside`'s place.
+   */
+  urgent?: boolean;
   actions: CloudPhoneCardAction[];
   facts?: ReactNode;
   /** The price now: "1 credit/min". */
@@ -73,7 +83,7 @@ export function CloudPhoneStatusCard({
   /** The fact at the right edge, under the buttons. */
   aside?: ReactNode;
   note?: string | null;
-  /** Takes the note's place, in red. */
+  /** Takes the place of `facts` and `rate`, in red. */
   error?: string | null;
   /** The state in words, said by `CloudPhoneStatusRegion` when it changes. Never a number that ticks. */
   announce: string;
@@ -83,17 +93,26 @@ export function CloudPhoneStatusCard({
     say(announce);
     return () => say("");
   }, [announce, say]);
+  const hasFacts = Boolean(error || facts || rate);
   return (
     <div
       data-apple-status-strip={tone === "warn" ? "warning" : "notice"}
       data-testid="cloud-iphone-status"
-      className="kit-panel @container mx-2 my-1.5 flex shrink-0 flex-col gap-1 py-2 pl-3 pr-2"
+      data-float="true"
+      // The stage below it starts under its lower edge in 3D: the card stays on top.
+      className="kit-card @container z-10 mb-2.5 mt-3 w-[calc(100%-24px)] max-w-[520px] shrink-0 gap-1 self-center py-2 pl-3 pr-2"
+      style={{ background: "color-mix(in srgb, var(--color-card, var(--color-bg)) 72%, transparent)" }}
     >
       <div className="flex min-h-[26px] min-w-0 items-center gap-2">
         <span className="kit-dot" data-state={tone === "off" ? undefined : tone} aria-hidden="true" />
         <p className="flex min-w-0 flex-1 items-baseline gap-1.5" title={titleHint ? `${title}. ${titleHint}` : title}>
           <span className="min-w-0 truncate text-[13px] font-medium leading-[18px] tabular-nums text-fg">{title}</span>
-          {since ? <span className="shrink-0 whitespace-nowrap text-[11.5px] tabular-nums text-[var(--kit-text-3)]">{since}</span> : null}
+          {since ? (
+            <span className={cn("shrink-0 whitespace-nowrap text-[11.5px] tabular-nums text-[var(--kit-text-3)]", urgent && "@max-[364px]:hidden")}>
+              <span aria-hidden="true" className="mr-1.5">·</span>
+              <span className={urgent ? URGENT_CLASS : undefined}>{since}</span>
+            </span>
+          ) : null}
         </p>
         <span className="flex shrink-0 items-center gap-1.5">
           {actions.map((action) => (
@@ -112,21 +131,19 @@ export function CloudPhoneStatusCard({
           ))}
         </span>
       </div>
-      {facts || rate || aside ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 pl-3.5 pr-1 text-[11.5px] leading-[18px] text-[var(--kit-text-3)]">
-          {facts}
-          {rate ? <span className="kit-tag">{rate}</span> : null}
-          {aside ? <span className="ml-auto @max-[315px]:ml-0">{aside}</span> : null}
+      {hasFacts || aside || urgent ? (
+        <div className="flex min-h-[18px] min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 pl-3.5 pr-1 text-[11.5px] leading-[18px] text-[var(--kit-text-3)]">
+          {error ? <span role="alert" className="min-w-0 break-words text-[var(--kit-crit)]">{error}</span> : (
+            <>
+              {facts}
+              {rate ? <span className="kit-tag">{rate}</span> : null}
+            </>
+          )}
+          {aside ? <span className={cn("ml-auto", urgent && "@max-[364px]:hidden")}>{aside}</span> : null}
+          {urgent && since ? <span className={cn("ml-auto hidden whitespace-nowrap tabular-nums @max-[364px]:inline", URGENT_CLASS)}>{since}</span> : null}
         </div>
       ) : null}
-      {error || note ? (
-        <p
-          role={error ? "alert" : undefined}
-          className={cn("min-w-0 break-words pl-3.5 pr-1 text-[11.5px] leading-4", error ? "text-[var(--kit-crit)]" : "text-[var(--kit-text-3)]")}
-        >
-          {error ?? note}
-        </p>
-      ) : null}
+      {note ? <p className="min-w-0 break-words pl-3.5 pr-1 text-[11.5px] leading-4 text-[var(--kit-text-3)]">{note}</p> : null}
     </div>
   );
 }

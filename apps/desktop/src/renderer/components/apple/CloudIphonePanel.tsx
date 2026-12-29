@@ -37,13 +37,13 @@ import { readAppleViewMode, writeAppleViewMode, type AppleViewMode } from "./app
 import { useCloudPhoneFrames } from "./useCloudPhoneFrames";
 import {
   cloudPhoneEndedWords,
-  cloudPhoneMinutesLeft,
   formatPhoneSpan,
   noteCloudPhoneInput,
   keepCloudPhoneOn,
   readCloudPhoneStatus,
   useCloudPhoneLive,
   useCloudPhoneIdleCountdown,
+  usePhoneClock,
   stopCloudPhone,
 } from "../../state/cloudPhoneLive";
 import { BRAND } from "../../../shared/brand";
@@ -410,10 +410,16 @@ function cloudPhoneLeftText(minutesLeft: number, words: CloudUnitWords, priceTex
 const sentences = (...parts: (string | null | undefined)[]): string | null =>
   parts.filter(Boolean).map((part) => (/[.!?]$/.test(part!) ? part : `${part}.`)).join(" ") || null;
 
-/** The price's facts for the card: "1 credit/min", and the second price or why it is full. */
+/** The price's facts for the card with no phone on: "1 credit/min", and the second price or why it is full. */
 function cloudPhoneCardPrice({ price, words }: CloudPhoneControl): { rate: string; note: string | null } {
   if (!price) return { rate: `${words.count(words.phoneMilliPerMinute / 1000)}/min`, note: null };
   return { rate: price.short, note: price.reason ? sentences(price.reason, price.other) : price.other };
+}
+
+/** What the phone uses now: "Using 4 credits/min (with ads)". */
+function CloudPhoneUsingFact({ price, words }: CloudPhoneControl) {
+  const rate = price?.short ?? `${words.count(words.phoneMilliPerMinute / 1000)}/min`;
+  return <CloudPhoneFact before={rate === "Free" ? undefined : "Using"} value={rate} after={price?.withAds ? "(with ads)" : undefined} />;
 }
 
 /** "418 credits left". */
@@ -491,15 +497,13 @@ function CloudPhoneStateCard({ control, failure = control.failure }: { control: 
   // A build with no phone yet uses credits: never without Stop. Its clock and
   // its newest line are on the boot card below.
   if (status?.build && (!phone || phone.state === "ended")) {
-    const { rate, note } = cloudPhoneCardPrice(control);
     return (
       <CloudPhoneStatusCard
         tone="ok"
         title={cloudPhoneJobLabel(status.build.tool)}
         actions={[stopAction(control)]}
-        facts={minutes ? <CloudPhoneCreditsFact minutesLeft={minutes.left} words={words} /> : null}
-        rate={rate}
-        note={note}
+        facts={<CloudPhoneUsingFact {...control} />}
+        note={sentences(control.price?.reason)}
         announce={cloudPhoneJobLabel(status.build.tool)}
       />
     );
@@ -519,16 +523,21 @@ function stopAction({ busy, run }: CloudPhoneControl): CloudPhoneCardAction {
 }
 
 /**
- * The running phone: its model (or the job it runs) and how long, then the
- * credits left, the price and when it stops with nothing to do. In the idle
- * countdown's last 90 s the countdown is the title, in seconds, beside Keep on
- * (one cheap call to the phone, which its provider counts as use).
+ * The running phone: its model and how long it is on (or the job it runs), then
+ * what it uses and when it stops with nothing to do. In the idle countdown's
+ * last 90 s the countdown stands where "on for" was, beside Keep on (one cheap
+ * call to the phone, which its provider counts as use); nothing else moves.
  */
 function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
   const live = useCloudPhoneLive();
-  const { status, readAt, phone, model, busy, refresh, pinRef, hidden, words } = control;
+  const { status, readAt, phone, model, busy, refresh, pinRef, hidden } = control;
   // A parked pane neither ticks nor reads.
-  const { now, stopAt, warn } = useCloudPhoneIdleCountdown(live, !hidden, true);
+  const { now: idleNow, stopAt, warn } = useCloudPhoneIdleCountdown(live, !hidden, true);
+  const build = status?.build ?? null;
+  const buildStartedAt = build ? readAt - build.seconds * 1_000 : null;
+  // A time still under a minute is shown in seconds, so it counts them.
+  const youngestAt = Math.max(phone?.readyAt ?? 0, buildStartedAt ?? 0);
+  const now = Math.max(idleNow, usePhoneClock(!hidden && idleNow - youngestAt < 60_000, true));
   const [keeping, setKeeping] = useState(false);
   // Entering the last stretch, and at the stop itself: read again, since an
   // agent's calls (on any machine) keep the phone on without this pane knowing.
@@ -551,18 +560,18 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
       .finally(() => setKeeping(false));
   };
 
-  const left = cloudPhoneMinutesLeft(live, now);
-  const { rate, note: priceNote } = cloudPhoneCardPrice(control);
-  const facts = left != null ? <CloudPhoneCreditsFact minutesLeft={left} words={words} /> : null;
-  const onFor = phone?.readyAt ? formatPhoneSpan(now - phone.readyAt, false) : null;
-  // The boot screen is gone once the picture is up: a job still running is said here.
-  const build = status?.build ?? null;
-  const buildFor = build ? formatPhoneSpan(now - readAt + build.seconds * 1_000, false) : null;
+  const facts = <CloudPhoneUsingFact {...control} />;
+  const priceNote = control.price?.reason ?? null;
   const stop = stopAction(control);
-  const title = build ? cloudPhoneJobLabel(build.tool) : model.label;
-  const since = build ? buildFor : onFor && `on ${onFor}`;
-  // While the job has the title, the phone moves to the second row.
-  const phoneAside = onFor ? <CloudPhoneFact before={`${model.label} on`} value={onFor} /> : model.label;
+  const title = model.label;
+  // The boot screen is gone once the picture is up: a job still running is said here.
+  const job = build ? cloudPhoneJobLabel(build.tool) : null;
+  const since = job
+    ? job.charAt(0).toLowerCase() + job.slice(1)
+    : phone?.readyAt ? `on for ${formatPhoneSpan(now - phone.readyAt, false)}` : null;
+  const buildAside = buildStartedAt != null
+    ? <CloudPhoneFact before="Started" value={formatPhoneSpan(now - buildStartedAt, false)} after="ago" />
+    : null;
   // Its time limit is near: Keep on can't help, so the notice stands with Stop alone.
   if (phone?.stopNotice) {
     return (
@@ -572,8 +581,7 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
         since={since}
         actions={[stop]}
         facts={facts}
-        rate={rate}
-        aside={build ? phoneAside : null}
+        aside={buildAside}
         note={sentences(phone.stopNotice, priceNote)}
         announce={phone.stopNotice}
       />
@@ -586,16 +594,17 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
     return (
       <CloudPhoneStatusCard
         tone="warn"
-        title={remaining > 0 ? `Stops in ${formatPhoneSpan(remaining, true)} if idle` : "Stopping soon"}
+        title={title}
         titleHint={`It stops after ${cloudPhoneIdleMinutesOf(phone)} minutes with no command or input.`}
+        since={remaining > 0 ? `will stop in ${formatPhoneSpan(remaining, true)}` : "stopping soon"}
+        urgent
         actions={[
           { id: "keep", label: keeping ? "Keeping on" : "Keep on", primary: true, busy: keeping, disabled: keeping || busy != null, onClick: keepOn },
           stop,
         ]}
         facts={facts}
-        rate={rate}
-        aside={build && buildFor ? <CloudPhoneFact before={cloudPhoneJobLabel(build.tool)} value={buildFor} /> : model.label}
-        note={sentences(remaining > 0 ? null : `Nothing here used it for ${cloudPhoneIdleMinutesOf(phone)} minutes`, priceNote)}
+        aside={job}
+        note={sentences(priceNote)}
         error={keepError}
         announce={remaining > 0
           ? `The ${BRAND.CLOUD_NAME} iPhone stops soon with no command or input.`
@@ -610,12 +619,10 @@ function CloudPhoneRunningCard({ control }: { control: CloudPhoneControl }) {
       since={since}
       actions={[stop]}
       facts={facts}
-      rate={rate}
-      aside={build
-        ? phoneAside
-        : stopAt != null ? <CloudPhoneFact before="Idle stop" value={formatPhoneSpan(stopAt - now, false)} /> : null}
-      note={priceNote}
-      announce={build ? title : `${title} is on`}
+      aside={buildAside
+        ?? (stopAt != null ? <CloudPhoneFact before="Idle stop in" value={formatPhoneSpan(stopAt - now, false)} /> : null)}
+      note={sentences(priceNote)}
+      announce={job ?? `${title} is on`}
     />
   );
 }
@@ -852,7 +859,10 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       onThreeUnavailable={setBodyFailure}
       railInset={DEVICE_RAIL_WIDTH}
       // A page's view lies over the pane: the recording pill needs a place beside it.
-      className={cn("bg-transparent", frames.source.kind === "native" && recordingSince != null && "pb-12")}
+      // In 3D its top edge is under the card, so a phone zoomed past it goes
+      // behind the card and is not cut in the open. Flat starts below the card:
+      // a page's view lies over everything the pane draws.
+      className={cn("bg-transparent", effectiveMode === "3d" ? "-mt-6" : "mb-2.5", frames.source.kind === "native" && recordingSince != null && "pb-12")}
     />
   );
 
@@ -861,11 +871,11 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       data-apple-pane=""
       data-testid="cloud-iphone-panel"
       data-apple-device-state={live ? "live" : off ? "off" : "starting"}
-      className="relative flex h-full min-h-0 min-w-0 flex-col bg-surface"
+      className="ade-tool-picker-static relative flex h-full min-h-0 min-w-0 flex-col"
     >
       <CloudPhoneStrip control={control} failure={failure} />
       <div ref={bodyRef} className="@container relative flex min-h-0 min-w-0 flex-1">
-        <div className="ade-tool-picker-static relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           {/* The device views take keys, not text: a paste is typed on the phone. */}
           <div
             className="contents"
@@ -1007,11 +1017,11 @@ function CloudIphoneFlat({ pin, sessionId, laneId, hidden: hiddenProp = false }:
       data-apple-pane=""
       data-testid="cloud-iphone-panel"
       data-apple-device-state={live ? "live" : off ? "off" : "starting"}
-      className="relative flex h-full min-h-0 min-w-0 flex-col bg-surface"
+      className="ade-tool-picker-static relative flex h-full min-h-0 min-w-0 flex-col"
     >
       <CloudPhoneStrip control={control} />
       <div className="relative flex min-h-0 min-w-0 flex-1">
-        <div className="ade-tool-picker-static relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           {viewport}
           {live && canRecord && (recordingSince == null || pending ? (
             <div className="absolute right-3 top-3">
