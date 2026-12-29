@@ -12,6 +12,9 @@ import type { AgentChatFileRef, DraftEntry } from "../shared/types";
  * - `?mockDrafts=one`: only the one-image draft, so a remote take empties the list.
  * - `?mockDraftsSaveError`: saving a new draft fails, to see a failed save.
  * - `?mockDraftsEditError`: saving an edit of a draft fails.
+ * - `?mockDraftsEditConflict`: the first edit save finds that "another
+ *   device" wrote the row just before it, and fails the way a version guard
+ *   would.
  * - `?mockDraftsRemote=<seconds>`: that long after load, "another device"
  *   rewrites the plain draft about the price formatter and takes the
  *   one-image draft, then the window gets focus (which re-reads the list).
@@ -54,6 +57,14 @@ export function browserMockDraftsSaveFails(): boolean {
 
 export function browserMockDraftsEditFails(): boolean {
   return flag("mockDraftsEditError");
+}
+
+let editConflictUsed = false;
+/** True once: the save should meet a write from another device. */
+export function browserMockDraftsTakeEditConflict(): boolean {
+  if (editConflictUsed || !flag("mockDraftsEditConflict")) return false;
+  editConflictUsed = true;
+  return true;
 }
 
 export function browserMockDraftsListFails(): boolean {

@@ -251,7 +251,7 @@ import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserM
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
-import { browserMockDraftsDelayMs, browserMockDraftsEditFails, browserMockDraftsListFails, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockAccountSwitch, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
+import { browserMockDraftsDelayMs, browserMockDraftsEditFails, browserMockDraftsListFails, browserMockDraftsTakeEditConflict, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockAccountSwitch, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -12555,6 +12555,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           if (browserMockDraftsEditFails()) throw new Error("The runtime did not answer. Your edit is still here.");
           const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return null;
+          if (browserMockDraftsTakeEditConflict()) {
+            const raced = browserMockDrafts[index]!;
+            browserMockDrafts[index] = {
+              ...raced,
+              text: `${raced.text} (edited on the iPad)`,
+              updatedAt: new Date().toISOString(),
+            };
+            throw new Error("This draft changed on another device. Nothing was saved.");
+          }
           const current = browserMockDrafts[index]!;
           const next: DraftEntry = {
             ...current,

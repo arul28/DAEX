@@ -1573,7 +1573,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       // draftVersionGuard: `entry` is the version this write may replace
       // (compare `entry.updatedAt`, or the full row, on the runtime).
-      const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text }, chatPin));
+      let updated: DraftEntry | null;
+      try {
+        updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text }, chatPin));
+      } catch (updateError) {
+        // A refused write (for example a newer version on the runtime) reads
+        // the list once, so the newer version shows with this first failure.
+        // No write is tried again.
+        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) await refresh(operationBinding);
+        throw updateError;
+      }
       // A list read that started before this write ended has the old row.
       refreshSequenceRef.current += 1;
       if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
