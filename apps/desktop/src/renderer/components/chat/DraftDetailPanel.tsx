@@ -35,8 +35,10 @@ export type DraftLiveState = "current" | "changed" | "gone";
 
 export type DraftDetailPanelProps = {
   entry: DraftEntry;
+  imageRefreshKey: readonly DraftEntry[];
   /** The edited prompt, owned by the parent so a re-render keeps the caret. */
   text: string;
+  dirty: boolean;
   onTextChange: (value: string) => void;
   busy: boolean;
   busyAction: DraftBusyAction | null;
@@ -81,7 +83,9 @@ function isModKey(event: React.KeyboardEvent): boolean {
  */
 export function DraftDetailPanel({
   entry,
+  imageRefreshKey,
   text,
+  dirty,
   onTextChange,
   busy,
   busyAction,
@@ -107,7 +111,6 @@ export function DraftDetailPanel({
   const scheduled = !gone && isScheduledEntry(saved);
   const armed = scheduled && isPendingSchedule(saved);
   const attachable = isAttachableEntry(saved);
-  const dirty = text !== entry.text;
   const attachments = draftAttachments(entry);
   const attachmentCount = draftAttachmentCount(entry);
   const imagesElsewhere = draftAttachmentsUnavailable(entry);
@@ -327,6 +330,7 @@ export function DraftDetailPanel({
               <div className="relative mb-2 overflow-hidden rounded-xl border border-fg/[0.08] bg-black/40">
                 <DraftImage
                   attachment={previewImage}
+                  imageRefreshKey={imageRefreshKey}
                   binding={composerMachineBinding}
                   available={!imagesElsewhere}
                   fit="contain"
@@ -363,6 +367,7 @@ export function DraftDetailPanel({
                 >
                   <DraftImage
                     attachment={image}
+                    imageRefreshKey={imageRefreshKey}
                     binding={composerMachineBinding}
                     available={!imagesElsewhere}
                     className="h-12 w-12"

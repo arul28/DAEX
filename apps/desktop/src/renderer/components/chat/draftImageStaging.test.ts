@@ -59,7 +59,7 @@ function sha256(bytes: Uint8Array): string {
 }
 
 function makeTempProjectDir(prefix: string): string {
-  const tmpRoot = path.resolve(process.cwd(), "../../.ade/tmp");
+  const tmpRoot = path.resolve(process.cwd(), ".cache", "draft-image-staging");
   fs.mkdirSync(tmpRoot, { recursive: true });
   return fs.mkdtempSync(path.join(tmpRoot, `${prefix}-`));
 }
@@ -477,8 +477,12 @@ describe("draftImageStaging", () => {
     expect(prepared).toHaveLength(1);
     expect(fallbackSave).toHaveBeenCalledTimes(1);
     expect(sha256(fs.readFileSync(prepared![0]!.path))).toBe(sha256(SMALL_PNG));
+  });
 
-    // Desktop remote direct HTTP (mode: "upload"): streams 11 MiB local source; if local source is gone, falls back to remote readImage.
+  it("saves the attached remote image even if the original local file changes or disappears", async () => {
+    const projectRoot = makeTempProjectDir("draft-remote-save");
+    tempDirs.push(projectRoot);
+    const attachmentsDir = path.join(projectRoot, ".daex", "attachments");
     const remoteBinding: OpenProjectBinding = {
       kind: "remote",
       key: `remote:env-upload:${projectRoot}`,
@@ -488,55 +492,46 @@ describe("draftImageStaging", () => {
       rootPath: projectRoot,
       displayName: "Remote Upload Project",
     };
-    const localLargeSource = path.join(projectRoot, "desktop-remote-11mib.png");
-    const elevenMiB = makeSyntheticPng(11 * 1024 * 1024, 0x42);
-    fs.writeFileSync(localLargeSource, elevenMiB);
-    const remoteStagedPath = path.join(attachmentsDir, `${crypto.randomUUID()}.png`);
-    rememberDraftAttachmentSource(remoteStagedPath, {
-      kind: "local",
-      sourcePath: localLargeSource,
-      filename: "desktop-remote-11mib.png",
-    });
-    const uploadedViaHttp = await prepareDraftAttachmentsForSave({
-      attachments: [{ path: remoteStagedPath, type: "image" }],
-      operationBinding: remoteBinding,
-      api: {
-        getAttachmentStagingMode: vi.fn(async () => ({ mode: "upload" as const, maxBytes: MAX_CHAT_ATTACHMENT_BYTES })),
-        stageFileAttachment: vi.fn(async ({ sourcePath, filename }) => (
-          stageAttachmentCopy({ sourcePath, filename, attachmentsDir })
-        )),
-        saveTempAttachment: vi.fn(async () => {
-          throw new Error("saveTempAttachment must not be used when HTTP upload succeeds");
-        }),
-      },
-    });
-    expect(uploadedViaHttp).toHaveLength(1);
-    expect(sha256(fs.readFileSync(uploadedViaHttp![0]!.path))).toBe(sha256(elevenMiB));
+    const api: DraftImageStagingApi = {
+      getAttachmentStagingMode: async () => ({ mode: "upload" as const, maxBytes: MAX_CHAT_ATTACHMENT_BYTES }),
+      stageFileAttachment: vi.fn(async ({ sourcePath, filename }) => (
+        stageAttachmentCopy({ sourcePath, filename, attachmentsDir })
+      )),
+      saveTempAttachment: async ({ data, filename }) => (
+        stageAttachmentBytes({ content: Buffer.from(data, "base64"), filename, attachmentsDir })
+      ),
+    };
+    const filename = "screenshot.png";
+    const sourcePath = path.join(projectRoot, filename);
+    for (const original of [SMALL_PNG, makeSyntheticPng(11 * 1024 * 1024, 0x42)]) {
+      fs.writeFileSync(sourcePath, original);
+      const staged = await stageAttachmentCopy({ sourcePath, filename, attachmentsDir });
+      rememberAttachmentMachine(staged.path, remoteBinding);
+      rememberDraftAttachmentSource(staged.path, { kind: "local", sourcePath, filename });
+      const save = () => prepareDraftAttachmentsForSave({
+        attachments: [{ path: staged.path, type: "image" }],
+        operationBinding: remoteBinding,
+        api,
+        readImage: async (filePath, pin) => {
+          expect(pin?.key).toBe(remoteBinding.key);
+          const { data, mimeType } = await readImageFile(filePath);
+          return { dataUrl: `data:${mimeType};base64,${data.toString("base64")}` };
+        },
+      });
+      const replacement = makeSyntheticPng(original.length, 0x77);
+      fs.writeFileSync(sourcePath, replacement);
+      const saved = await save();
+      expect(sha256(fs.readFileSync(saved![0]!.path))).toBe(sha256(original));
+      fs.unlinkSync(sourcePath);
+      const afterDelete = await save();
+      expect(sha256(fs.readFileSync(afterDelete![0]!.path))).toBe(sha256(original));
 
-    // When the original local file is deleted, mode: "upload" falls back to remote readImage (preserving existing remote copy).
-    const missingSourceRemotePath = path.join(attachmentsDir, `${crypto.randomUUID()}.png`);
-    rememberDraftAttachmentSource(missingSourceRemotePath, {
-      kind: "local",
-      sourcePath: path.join(projectRoot, "deleted-original.png"),
-      filename: "deleted-original.png",
-    });
-    const remoteFallbackSave = vi.fn(async ({ data, filename }: { data: string; filename?: string }) => (
-      stageAttachmentBytes({ content: Buffer.from(data, "base64"), filename, attachmentsDir })
-    ));
-    const fellBack = await prepareDraftAttachmentsForSave({
-      attachments: [{ path: missingSourceRemotePath, type: "image" }],
-      operationBinding: remoteBinding,
-      api: {
-        getAttachmentStagingMode: vi.fn(async () => ({ mode: "upload" as const, maxBytes: MAX_CHAT_ATTACHMENT_BYTES })),
-        stageFileAttachment: vi.fn(async () => {
-          throw new Error("Attachment path is not allowed.");
-        }),
-        saveTempAttachment: remoteFallbackSave,
-      },
-      readImage: async () => ({ dataUrl: `data:image/png;base64,${SMALL_PNG.toString("base64")}` }),
-    });
-    expect(fellBack).toHaveLength(1);
-    expect(remoteFallbackSave).toHaveBeenCalledTimes(1);
+      // Missing staged bytes must never be replaced by the local file either.
+      fs.writeFileSync(sourcePath, replacement);
+      fs.unlinkSync(staged.path);
+      await expect(save()).rejects.toThrow(/ENOENT/);
+    }
+    expect(api.stageFileAttachment).not.toHaveBeenCalled();
   });
 
   it("handles mixed images, duplicate paths, missing binding, foreign machine owner, and concurrent switches safely", async () => {

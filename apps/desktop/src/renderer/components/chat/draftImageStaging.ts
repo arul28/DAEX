@@ -170,11 +170,6 @@ function isCopyActionUnavailableError(error: unknown): boolean {
   return /unknown action|unsupported action|copyTempAttachment.*unavailable|method not found/i.test(message);
 }
 
-function isMissingLocalSourceError(error: unknown): boolean {
-  const message = errorMessage(error);
-  return /ENOENT|no such file|does not exist|Attachment path is not allowed/i.test(message);
-}
-
 function isUnreadableBrowserFileError(error: unknown): boolean {
   const name = error && typeof error === "object" && "name" in error
     ? String((error as { name?: unknown }).name ?? "")
@@ -486,13 +481,13 @@ export function rememberClaimedDraftAttachmentMachine(
  * browser chunked APIs:
  * - Desktop local (`mode: "copy"`): host-side `stageFileAttachment` (`copyTempAttachment`)
  *   up to 50 MiB for already-staged and local files without base64 round-trips.
- * - Desktop remote (`mode: "upload"`): streams 10–50 MiB local files via HTTP
- *   `stageFileAttachment`, falling back to `saveTempAttachment` for byte sources.
+ * - Desktop remote (`mode: "upload"`): read the attached image on its host.
+ *   The local file originally picked for upload may have changed since then.
  * - Web (`mode: "chunked"`): stages browser `File`s and read/held bytes through
  *   `stageBrowserAttachment` (retry-safe `savePrivateTempAttachment` with
  *   `uploadId` for <=512 KiB and chunked `finish`-idempotent upload up to 50 MiB).
- * - Already-staged 10–50 MiB UUID attachments reopened on remote/web without a
- *   local source are verified by the host's `stat()` size-cap error before reuse;
+ * - Already-staged 10–50 MiB UUID attachments on remote/web are verified by
+ *   the host's `stat()` size-cap error before reuse;
  *   missing files and arbitrary mutable >10 MiB paths always fail visibly.
  */
 export async function prepareDraftAttachmentsForSave(
@@ -540,62 +535,33 @@ export async function prepareDraftAttachmentsForSave(
     if (knownOwner && operationBinding && knownOwner.key !== operationBinding.key) {
       throw new Error("Finish moving the draft's images to the selected machine before saving.");
     }
-    const source = isHeld ? null : draftAttachmentSource(attachment.path);
-
-    // 1. Desktop local: prefer host-side copy up to 50 MiB for already-staged
-    //    or local files so images never round-trip through the 10 MiB base64 cap.
-    if (stagingMode.mode === "copy" && !isHeld && typeof api.stageFileAttachment === "function") {
-      const localSourcePath = isAbsoluteLocalPath(attachment.path)
-        ? attachment.path
-        : source?.kind === "local" && isAbsoluteLocalPath(source.sourcePath)
-          ? source.sourcePath
-          : null;
-      if (localSourcePath) {
-        try {
-          const copied = await withChatPin(operationBinding, (chatPin) => api.stageFileAttachment({
-            sourcePath: localSourcePath,
-            filename: attachmentName(localSourcePath),
-          }, chatPin));
-          if (!checkContinue()) return null;
-          storedAttachments.push({ path: requireStagedPath(copied), type: "image" });
-          continue;
-        } catch (copyError) {
-          if (!checkContinue()) return null;
-          if (!isCopyActionUnavailableError(copyError)) throw copyError;
-        }
-      }
-    }
-
-    // 2. Desktop remote direct HTTP: stream local disk files up to 50 MiB.
+    // Only a local host can copy the attachment path directly. In upload
+    // mode stageFileAttachment would reopen the user's original file here.
+    // Never substitute that mutable path for the staged image on either host.
     if (
-      stagingMode.mode === "upload"
+      stagingMode.mode === "copy"
       && !isHeld
-      && source?.kind === "local"
-      && isAbsoluteLocalPath(source.sourcePath)
+      && isAbsoluteLocalPath(attachment.path)
       && typeof api.stageFileAttachment === "function"
     ) {
       try {
-        const uploaded = await withChatPin(operationBinding, (chatPin) => api.stageFileAttachment({
-          sourcePath: source.sourcePath,
-          filename: source.filename,
+        const copied = await withChatPin(operationBinding, (chatPin) => api.stageFileAttachment({
+          sourcePath: attachment.path,
+          filename: attachmentName(attachment.path),
         }, chatPin));
         if (!checkContinue()) return null;
-        storedAttachments.push({ path: requireStagedPath(uploaded), type: "image" });
+        storedAttachments.push({ path: requireStagedPath(copied), type: "image" });
         continue;
-      } catch (uploadError) {
+      } catch (copyError) {
         if (!checkContinue()) return null;
-        if (!isMissingLocalSourceError(uploadError)) throw uploadError;
+        if (!isCopyActionUnavailableError(copyError)) throw copyError;
       }
     }
 
-    // 3. Web chunked/retry-safe path: stage retained browser Files up to 50 MiB
-    //    directly without base64 inflation or duplicated writes on lost replies.
-    if (
-      stagingMode.mode === "chunked"
-      && !isHeld
-      && source?.kind === "browser"
-      && typeof api.stageBrowserAttachment === "function"
-    ) {
+    // Stage retained browser Files up to 50 MiB directly without base64
+    // inflation or duplicated writes on lost replies.
+    const source = stagingMode.mode === "chunked" && !isHeld ? draftAttachmentSource(attachment.path) : null;
+    if (source?.kind === "browser" && typeof api.stageBrowserAttachment === "function") {
       try {
         const filename = normalizeImageAttachmentFilename(source.filename, source.file.type);
         const uploaded = await withChatPin(operationBinding, (chatPin) => api.stageBrowserAttachment!({
@@ -613,9 +579,8 @@ export async function prepareDraftAttachmentsForSave(
       }
     }
 
-    // 4. Bytes fallback: read image bytes (or verify an already-staged >10 MiB
-    //    immutable UUID attachment on remote/web where readImageFile stat() proved
-    //    it exists on the target host).
+    // Read the attached bytes. For images over 10 MiB, readImageFile checks
+    // the file on the target host before reporting its size limit.
     let dataUrl: string;
     try {
       ({ dataUrl } = await readImage(attachment.path, operationBinding));

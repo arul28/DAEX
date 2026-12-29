@@ -80,14 +80,13 @@ const MAX_SCOPED_ERRORS = 16;
 /** Above this many rows the list offers a search field. */
 const DRAFTS_SEARCH_MIN_ENTRIES = 7;
 
-/** Held edits kept in memory at most; the oldest goes first. */
-const MAX_HELD_EDITS = 32;
-
 /** An unsaved detail edit of a row that is not open now. */
 type HeldDraftEdit = {
   /** The row as it was when the edit started; a conflict compares to it. */
   base: DraftEntry;
   text: string;
+  /** A failed restore or a pending write can leave even the original text unsaved. */
+  keepIfUnchanged?: boolean;
   /** The full composer owner (machine, chat, scope, lane) the edit belongs to. */
   ownerKey: string;
   ownerBindingKey: string | null;
@@ -109,13 +108,11 @@ function withoutHeldEdit(held: Record<string, HeldDraftEdit>, key: string): Reco
 }
 
 function withHeldEdit(held: Record<string, HeldDraftEdit>, key: string, value: HeldDraftEdit): Record<string, HeldDraftEdit> {
-  const next = { ...withoutHeldEdit(held, key), [key]: value };
-  const ids = Object.keys(next);
-  while (ids.length > MAX_HELD_EDITS) {
-    const oldest = ids.shift();
-    if (oldest !== undefined) delete next[oldest];
-  }
-  return next;
+  return { ...held, [key]: value };
+}
+
+function inScheduledFilter(entry: DraftEntry): boolean {
+  return isScheduledEntry(entry) && isPendingSchedule(entry) && !needsAttention(entry);
 }
 /** The same saved version of a row: same text, same last write. */
 function sameDraftVersion(a: DraftEntry, b: DraftEntry): boolean {
@@ -471,6 +468,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const [filter, setFilter] = useState<DraftFilter>("all");
   const [openEntryState, setOpenEntryState] = useState<{
     entry: DraftEntry;
+    keepIfUnchanged?: boolean;
     /** The full composer owner that opened the row. */
     ownerKey: string;
     ownerBindingKey: string | null;
@@ -481,9 +479,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
    * draft id (`heldEditKey`), with the row each edit started from. Opening the row again brings its edit back.
    * They live only in memory, in this pane, and each shows only for the
    * composer owner that made it (back in the same chat, it is there again).
-   * An account change clears them all.
+   * An account change clears the remote edits. Local edits stay with the project.
    */
   const [heldEdits, setHeldEdits] = useState<Record<string, HeldDraftEdit>>({});
+  const pendingEditRef = useRef<{ key: string; text: string } | null>(null);
   const [editTextState, setEditTextState] = useState<{
     entryId: string;
     ownerBindingKey: string | null;
@@ -592,13 +591,21 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     : openEntry?.text ?? "";
   const setEditText = useCallback((nextText: string) => {
     if (!openEntry) return;
+    // Reverting to the original while Save is waiting is itself a new
+    // edit. The write can land even if its reply never reaches this pane.
+    const pending = pendingEditRef.current;
+    if (pending?.key === heldEditKey(currentOwnerKey, openEntry.id) && nextText !== pending.text) {
+      setOpenEntryState((current) => current && !current.keepIfUnchanged
+        ? { ...current, keepIfUnchanged: true }
+        : current);
+    }
     setEditTextState({
       entryId: openEntry.id,
       ownerBindingKey: currentBindingKey,
       accountStamp: accountReadStamp(),
       text: nextText,
     });
-  }, [currentBindingKey, openEntry]);
+  }, [currentBindingKey, currentOwnerKey, openEntry]);
   const highlightedId = highlightedState.ownerBindingKey === currentBindingKey
     && isDraftBindingStillOwned(highlightedState.ownerBindingKey, highlightedState.accountStamp)
     ? highlightedState.id
@@ -656,7 +663,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     `${attachment.type}:${attachment.path}`
   )).join("\n");
 
-  const scheduledCount = entries.filter((entry) => isScheduledEntry(entry) && isPendingSchedule(entry) && !needsAttention(entry)).length;
+  const scheduledCount = entries.filter(inScheduledFilter).length;
   const needsYouCount = entries.filter(needsAttention).length;
   const plainDraftCount = entries.filter((entry) => !isScheduledEntry(entry)).length;
   const searchAvailable = entries.length >= DRAFTS_SEARCH_MIN_ENTRIES;
@@ -665,7 +672,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const byFilter = filter === "drafts"
       ? entries.filter((entry) => !isScheduledEntry(entry))
       : filter === "scheduled"
-        ? entries.filter((entry) => isScheduledEntry(entry) && !needsAttention(entry))
+        ? entries.filter(inScheduledFilter)
         : filter === "needs-you"
           ? entries.filter(needsAttention)
           : entries;
@@ -683,16 +690,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     && entriesOwnerBindingKey === currentBindingKey
     && currentListError === null;
   const detachedEdits = useMemo(() => {
-    if (!listLoadedForOwner) return [];
+    if (!entriesOwnerBinding || entriesOwnerBindingKey !== currentBindingKey) return [];
     const liveIds = new Set(entries.map((entry) => entry.id));
     return Object.values(heldEdits).filter((held) => (
       held.ownerKey === currentOwnerKey
       && held.ownerBindingKey === currentBindingKey
       && isDraftBindingStillOwned(held.ownerBindingKey, held.accountStamp)
-      && held.text !== held.base.text
+      && (listLoadedForOwner || held.keepIfUnchanged)
       && !liveIds.has(held.base.id)
     ));
-  }, [currentBindingKey, currentOwnerKey, entries, heldEdits, listLoadedForOwner]);
+  }, [currentBindingKey, currentOwnerKey, entries, entriesOwnerBinding, entriesOwnerBindingKey, heldEdits, listLoadedForOwner]);
   // Unsaved text without its row still needs the list, so it counts as content.
   const nothingToShow = !hasComposerContent && entries.length === 0 && detachedEdits.length === 0;
   // A failed list read with no rows says nothing about what is saved, so the
@@ -704,7 +711,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // The opened row against the list the runtime last sent: another device may
   // have edited, sent or taken it while it was open here.
   const liveOpenEntry = openEntry ? entries.find((entry) => entry.id === openEntry.id) ?? null : null;
-  const openEditDirty = openEntry != null && editText !== openEntry.text;
+  const openEditDirty = openEntry != null && (editText !== openEntry.text || openEntryState?.keepIfUnchanged === true);
   const editMatchesSavedText = liveOpenEntry?.text === editText;
   const openLiveState: DraftLiveState = !openEntry
     ? "current"
@@ -718,10 +725,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const liveOpenSignature = liveOpenEntry ? draftEntrySignature(liveOpenEntry) : null;
   const openEntrySignature = openEntry ? draftEntrySignature(openEntry) : null;
   useEffect(() => {
-    if (!openEntry || !liveOpenEntry || liveOpenSignature === openEntrySignature) return;
+    if (!openEntry || !liveOpenEntry) return;
+    if (openEntryState?.keepIfUnchanged && (busy || !listLoadedForOwner)) return;
+    if (liveOpenSignature === openEntrySignature && !openEntryState?.keepIfUnchanged) return;
     if (openEditDirty && liveOpenEntry.text !== openEntry.text && !editMatchesSavedText) return;
     setOpenEntryState((current) => (
-      current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry } : current
+      current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry, keepIfUnchanged: false } : current
     ));
     if (!openEditDirty) {
       setEditTextState((current) => (
@@ -730,7 +739,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     }
     // Signatures stand for the two rows; their objects change on every refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveOpenSignature, openEntry?.id, openEntrySignature, openEditDirty, editMatchesSavedText]);
+  }, [busy, listLoadedForOwner, liveOpenSignature, openEntry?.id, openEntrySignature, openEntryState?.keepIfUnchanged, openEditDirty, editMatchesSavedText]);
 
   const heldEditsRef = useRef(heldEdits);
   heldEditsRef.current = heldEdits;
@@ -753,27 +762,40 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     const current = latestEditTextStateRef.current;
     const open = latestOpenEntryStateRef.current;
     if (current && open && current.entryId === entryId && open.entry.id === entryId && open.ownerKey === latestOwnerKeyRef.current) {
-      return current.text !== open.entry.text;
+      return current.text !== open.entry.text || open.keepIfUnchanged === true;
     }
     const held = readHeldEdit(entryId);
-    return held != null && held.text !== held.base.text;
+    return held != null;
   }, [readHeldEdit]);
   /** Keep the open row's unsaved edit in memory before the detail closes. */
   const holdOpenEdit = useCallback(() => {
     const open = latestOpenEntryStateRef.current;
     const edit = latestEditTextStateRef.current;
-    if (!open || !edit || edit.entryId !== open.entry.id || edit.text === open.entry.text) return;
+    if (!open || !edit || edit.entryId !== open.entry.id) return;
     if (edit.ownerBindingKey !== open.ownerBindingKey) return;
     if (!isDraftBindingStillOwned(open.ownerBindingKey, open.accountStamp)) return;
+    const key = heldEditKey(open.ownerKey, open.entry.id);
+    const keepIfUnchanged = open.keepIfUnchanged === true;
+    if (!keepIfUnchanged && edit.text === open.entry.text) return;
     const held: HeldDraftEdit = {
       base: open.entry,
       text: edit.text,
+      keepIfUnchanged,
       ownerKey: open.ownerKey,
       ownerBindingKey: open.ownerBindingKey,
       accountStamp: open.accountStamp,
     };
-    setHeldEdits((current) => withHeldEdit(current, heldEditKey(open.ownerKey, open.entry.id), held));
+    setHeldEdits((current) => withHeldEdit(current, key, held));
   }, []);
+
+  // Outside clicks, the toolbar toggle and composer typing can all dismiss
+  // the menu without going through the detail's Back button.
+  useLayoutEffect(() => {
+    if (menuOpen || !openEntryState) return;
+    holdOpenEdit();
+    setOpenEntryState(null);
+    setEditTextState(null);
+  }, [menuOpen, openEntryState, holdOpenEdit]);
 
   const latestEntriesRef = useRef(entries);
   latestEntriesRef.current = entries;
@@ -844,6 +866,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       : bindingOverride;
     const capturedKey = capturedBinding?.key ?? null;
     const readStamp = accountReadStamp();
+    if (!isBindingOwnerCurrent(capturedKey, readStamp)) return;
     const sequence = ++refreshSequenceRef.current;
     try {
       const next = await withChatPin(capturedBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
@@ -1341,6 +1364,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         setMutationError(opOwner, draftErrorMessage(operationError, fallback), opOwner.accountStamp);
       }
     } finally {
+      pendingEditRef.current = null;
       operationInFlightRef.current = false;
       setBusy(false);
       setBusyAction(null);
@@ -1446,6 +1470,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         }
         return;
       }
+      if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) refreshSequenceRef.current += 1;
       setDraftSnapshot((current) => (
         isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
         && (current.ownerBinding?.key ?? null) === operationBindingKey
@@ -1462,6 +1487,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         if (!canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp)) {
           return;
         }
+        // Keep the claimed version in memory until the host confirms the
+        // replacement, including every image. Never retry an ambiguous create.
+        const recovery: HeldDraftEdit = {
+          base: claimed,
+          text: claimed.text,
+          ownerKey: draftsOwnerStorageKey(opOwner),
+          ownerBindingKey: operationBindingKey,
+          accountStamp: opOwner.accountStamp,
+          keepIfUnchanged: true,
+        };
         const restorePayload = {
           text: claimed.text,
           ...(claimedAttachments.length ? { attachments: claimedAttachments } : {}),
@@ -1475,7 +1510,21 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             restorePayload,
             chatPin,
           ));
+          if (!restored?.id?.trim() || restored.text !== claimed.text) {
+            throw new Error("The computer did not confirm the restored draft.");
+          }
+          if (claimedAttachments.length > 0) {
+            await confirmOrRollbackCreatedDraftAttachments({
+              expectedAttachments: claimedAttachments,
+              created: restored,
+              operationBinding,
+              sourceEntryId: claimed.id,
+              canRollback: () => canRunCompensatingDraftWrite(operationBindingKey, opOwner.accountStamp),
+              failureMessage: "The computer could not restore all the images.",
+            });
+          }
           if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+            refreshSequenceRef.current += 1;
             setDraftSnapshot((current) => ({
               entries: [
                 restored,
@@ -1524,11 +1573,20 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             setMutationError(opOwner, reasonForUser, opOwner.accountStamp, true, restored.id);
           }
         } catch (restoreError) {
+          if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) return;
+          const open = latestOpenEntryStateRef.current;
+          if (open?.ownerKey === recovery.ownerKey && open.entry.id === claimed.id) {
+            // Keep any typing in the still-open detail, including on Back.
+            setOpenEntryState((current) => current === open ? { ...current, keepIfUnchanged: true } : current);
+          } else {
+            const key = heldEditKey(recovery.ownerKey, claimed.id);
+            setHeldEdits((current) => current[key] ? current : withHeldEdit(current, key, recovery));
+          }
           if (isDraftMutationAccountCurrent(opOwner.accountStamp)) {
             const detail = draftErrorMessage(restoreError, "Could not put the draft back.");
             setMutationError(
               opOwner,
-              `Your draft was opened while the composer changed and could not be restored: ${detail}`,
+              `DAEX could not confirm the restore. Check Drafts before saving the unsaved edit as a new draft. ${detail}`,
               opOwner.accountStamp,
             );
           }
@@ -1612,7 +1670,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ? null
           : current
       ));
-      setEditTextState(null);
+      setEditTextState((current) => current?.entryId === entry.id && current.ownerBindingKey === operationBindingKey ? null : current);
       setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(draftsOwnerStorageKey(opOwner), entry.id)));
       onDraftChange(claimed.text);
     });
@@ -1636,7 +1694,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     }
     const opSeq = ++operationSeqRef.current;
     operationInFlightRef.current = true;
-    refreshSequenceRef.current += 1;
+    if (isBindingOwnerCurrent(operationBindingKey, opAccountStamp)) refreshSequenceRef.current += 1;
     setBusy(true);
     setBusyAction("delete");
     setMutationError(opOwner, null, opAccountStamp);
@@ -1712,6 +1770,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       ) {
         return;
       }
+      const ownerKey = draftsOwnerStorageKey(opOwner);
+      const savedKey = heldEditKey(ownerKey, entry.id);
+      pendingEditRef.current = { key: savedKey, text };
       refreshSequenceRef.current += 1;
       const latest = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
       if (operationSeqRef.current !== opSeq || !isDraftMutationAccountCurrent(opOwner.accountStamp)
@@ -1738,22 +1799,20 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) await refresh(operationBinding);
         throw updateError;
       }
-      // A list read that started before this write ended has the old row.
-      refreshSequenceRef.current += 1;
-      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) {
-        return;
-      }
+      if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
+      // Only this machine's list can contain the stale version.
+      const sameBinding = isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp);
+      if (sameBinding) refreshSequenceRef.current += 1;
       if (!updated) {
         // The row went away elsewhere. Keep the opened copy and its text: the
         // panel says what happened and offers to copy the text.
-        if (isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
+        if (sameBinding) {
           setMissingEntryId(entry.id);
           await refresh(operationBinding);
         }
         return;
       }
-      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) return;
-      setDraftSnapshot((current) => (
+      if (sameBinding) setDraftSnapshot((current) => (
         isDraftBindingStillOwned(current.ownerBinding?.key ?? null, current.accountStamp)
         && (current.ownerBinding?.key ?? null) === operationBindingKey
           ? {
@@ -1767,13 +1826,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       if (!isDraftMutationAccountCurrent(opOwner.accountStamp)) return;
       // The list is shared, but a different chat may have its own edit of this
       // row. Only the initiating chat can advance the version its editor saw.
-      const ownerKey = draftsOwnerStorageKey(opOwner);
-      const savedKey = heldEditKey(ownerKey, entry.id);
       setHeldEdits((current) => {
         const held = current[savedKey];
         if (!held || held.ownerBindingKey !== operationBindingKey) return current;
         if (held.text === updated.text) return withoutHeldEdit(current, savedKey);
-        return { ...current, [savedKey]: { ...held, base: updated } };
+        return { ...current, [savedKey]: { ...held, base: updated, keepIfUnchanged: false } };
       });
       if (latestOwnerKeyRef.current !== ownerKey) return;
       setOpenEntryState((current) => (
@@ -1782,7 +1839,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         && current.entry.id === entry.id
         && current.ownerBindingKey === operationBindingKey
         && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
-          ? { ...current, entry: updated, accountStamp: opOwner.accountStamp }
+          ? { ...current, entry: updated, accountStamp: opOwner.accountStamp, keepIfUnchanged: false }
           : current
       ));
       // Typing that went on during a slow save stays: only text that still
@@ -2017,7 +2074,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     setMissingEntryId(null);
     const held = readHeldEdit(entry.id);
     if (held) {
-      setOpenEntryState({ entry: held.base, ownerKey: held.ownerKey, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp });
+      setOpenEntryState({ entry: held.base, ownerKey: held.ownerKey, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp, keepIfUnchanged: held.keepIfUnchanged === true });
       setEditTextState({ entryId: entry.id, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp, text: held.text });
       setHeldEdits((current) => withoutHeldEdit(current, heldEditKey(held.ownerKey, entry.id)));
       return;
@@ -2167,7 +2224,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // arrows do nothing. It goes back into the menu: the opened draft's text,
   // else the highlighted row.
   const focusInMenuRef = useRef(false);
-  const openSaveDirty = openEntry != null && editText !== openEntry.text;
+  const openSaveDirty = openEditDirty;
   useEffect(() => {
     const menu = menuRef.current;
     if (!effectiveMenuOpen || !menu || !focusInMenuRef.current) return;
@@ -2381,8 +2438,10 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           {openEntry ? (
             <DraftDetailPanel
               key={openEntry.id}
+              imageRefreshKey={draftSnapshot.entries}
               entry={openEntry}
               text={editText}
+              dirty={openEditDirty}
               onTextChange={setEditText}
               busy={busy}
               busyAction={busyAction}
@@ -2398,11 +2457,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               onBack={leaveDetail}
               onClose={() => { leaveDetail(); updateMenuOpen(false); }}
               onSaveEdit={(entry, text) => { void saveEdit(entry, text); }}
-              onDiscardEdit={() => setEditText(openEntry.text)}
+              onDiscardEdit={() => {
+                setOpenEntryState((current) => current && { ...current, keepIfUnchanged: false });
+                setEditText(openEntry.text);
+              }}
               onLoadLatest={() => {
                 if (!liveOpenEntry) return;
                 setOpenEntryState((current) => (
-                  current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry } : current
+                  current && current.entry.id === liveOpenEntry.id ? { ...current, entry: liveOpenEntry, keepIfUnchanged: false } : current
                 ));
                 setEditTextState((current) => (
                   current && current.entryId === liveOpenEntry.id ? { ...current, text: liveOpenEntry.text } : current
@@ -2535,6 +2597,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                     {section.entries.map((entry) => (
                       <DraftListRow
                         key={entry.id}
+                        imageRefreshKey={draftSnapshot.entries}
                         entry={entry}
                         highlighted={highlightedEntry?.id === entry.id}
                         busy={busy}

@@ -1,6 +1,6 @@
 import { Image } from "@phosphor-icons/react";
 import React, { useEffect, useRef, useState } from "react";
-import type { AgentChatFileRef, OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatFileRef, DraftEntry, OpenProjectBinding } from "../../../shared/types";
 import { peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { cn } from "../ui/cn";
 
@@ -17,6 +17,7 @@ import { cn } from "../ui/cn";
  */
 export function DraftImage({
   attachment,
+  imageRefreshKey,
   binding,
   available,
   className,
@@ -24,6 +25,8 @@ export function DraftImage({
   alt = "",
 }: {
   attachment: AgentChatFileRef;
+  /** The last accepted list, including while a detail keeps its original entry. */
+  imageRefreshKey: readonly DraftEntry[];
   binding: OpenProjectBinding | null;
   available: boolean;
   className?: string;
@@ -35,12 +38,11 @@ export function DraftImage({
   const imageKey = `${binding?.key ?? ""}\u0000${attachment.type}\u0000${attachment.path}\u0000${directUrl ?? ""}`;
   const holderRef = useRef<HTMLSpanElement>(null);
   const [inView, setInView] = useState(() => typeof IntersectionObserver !== "function");
-  const [loaded, setLoaded] = useState<{ key: string; src: string | null; failed: boolean }>(() => ({
+  const [loaded, setLoaded] = useState<{ key: string; src: string | null; failedAt?: readonly DraftEntry[] }>(() => ({
     key: imageKey,
     src: readable
       ? directUrl ?? (attachment.type === "image" ? peekAttachmentImageDataUrl(attachment.path, binding) : null)
       : null,
-    failed: false,
   }));
 
   useEffect(() => {
@@ -60,32 +62,35 @@ export function DraftImage({
     return () => observer.disconnect();
   }, [inView, readable]);
 
+  // Retry a failed read once on a fresh list. A refresh during a read leaves
+  // it running; if it fails, its older list lets the new one try immediately.
+  const needsRead = loaded.key !== imageKey || (loaded.src === null && loaded.failedAt !== imageRefreshKey);
   useEffect(() => {
-    if (!readable || !inView) return undefined;
+    if (!readable || !inView || !needsRead) return undefined;
     if (directUrl !== null) {
-      setLoaded({ key: imageKey, src: directUrl, failed: false });
+      setLoaded({ key: imageKey, src: directUrl });
       return undefined;
     }
     const cached = peekAttachmentImageDataUrl(attachment.path, binding);
     if (cached) {
-      setLoaded({ key: imageKey, src: cached, failed: false });
+      setLoaded({ key: imageKey, src: cached });
       return undefined;
     }
     let cancelled = false;
     void readAttachmentImageDataUrl(attachment.path, binding)
       .then(({ dataUrl }) => {
-        if (!cancelled) setLoaded({ key: imageKey, src: dataUrl, failed: false });
+        if (!cancelled) setLoaded({ key: imageKey, src: dataUrl });
       })
       .catch(() => {
-        if (!cancelled) setLoaded({ key: imageKey, src: null, failed: true });
+        if (!cancelled) setLoaded({ key: imageKey, src: null, failedAt: imageRefreshKey });
       });
     return () => { cancelled = true; };
     // `imageKey` covers the attachment's identity and machine; the objects
     // themselves are new on every list refresh and must not re-read.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageKey, inView, readable]);
+  }, [imageKey, inView, readable, needsRead, loaded.failedAt]);
 
-  const src = readable && loaded.key === imageKey && !loaded.failed ? loaded.src : null;
+  const src = readable && loaded.key === imageKey ? loaded.src : null;
 
   return (
     <span
@@ -101,7 +106,7 @@ export function DraftImage({
           alt={alt}
           className={cn("h-full w-full", fit === "cover" ? "object-cover" : "object-contain")}
           draggable={false}
-          onError={() => setLoaded({ key: imageKey, src: null, failed: true })}
+          onError={() => setLoaded({ key: imageKey, src: null, failedAt: imageRefreshKey })}
         />
       ) : (
         <Image size={14} aria-hidden />

@@ -36,6 +36,7 @@ export type DraftOpenBlock = {
  */
 export function DraftListRow({
   entry,
+  imageRefreshKey,
   highlighted,
   busy,
   binding,
@@ -47,6 +48,7 @@ export function DraftListRow({
   onDelete,
 }: {
   entry: DraftEntry;
+  imageRefreshKey: readonly DraftEntry[];
   highlighted: boolean;
   busy: boolean;
   binding: OpenProjectBinding | null;
@@ -75,6 +77,7 @@ export function DraftListRow({
       <span className={cn(tileBase, "border-fg/[0.08] bg-black/25")}>
         <DraftImage
           attachment={firstImage}
+          imageRefreshKey={imageRefreshKey}
           binding={binding}
           available={!imagesElsewhere}
           className="h-full w-full rounded-[7px]"
