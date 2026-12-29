@@ -25,6 +25,7 @@ import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../s
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
 import { stampedAdeVersion } from "../../../../../ade-cli/src/services/remoteMcp/remoteMcpAccount";
+import { DRAFT_VALIDATION } from "../../../shared/draftValidation";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import fs from "node:fs";
 import os from "node:os";
@@ -1411,10 +1412,7 @@ function assertDraftTargetHasAnAgent(runtime: AdeRuntime, schedule: unknown): vo
   const row = runtime.sessionService?.get(targetSessionId.trim());
   if (!row || isChatToolType(row.toolType)) return;
   if (row.tracked && isTrackedAgentCliToolType(row.toolType)) return;
-  throw new AdeExpectedError(
-    "A scheduled send can go only to a chat or an agent CLI session; this one is a plain terminal.",
-    "user",
-  );
+  throw new AdeExpectedError(DRAFT_VALIDATION.plainTerminal, "user");
 }
 
 function buildChatDomainService(
