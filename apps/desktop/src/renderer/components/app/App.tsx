@@ -142,6 +142,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { withOptionalChunkImport } from "../../lib/staleChunkReload";
 import { captureError } from "../../../shared/sentry/capture";
 import { whenBootPriorityOpen } from "../../webclient/adapter/infra/bootPriority";
+import { getProjectHostRecoveryState, subscribeProjectHostRecovery } from "../../webclient/sync/projectHostRecoveryStore";
 import { createRouteChunkLoader, preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
 import { hydrateFastModeEnabled } from "../../lib/fastModePolicy";
 import { cn } from "../ui/cn";
@@ -1226,6 +1227,15 @@ function LinkOpenModeFollowsCopy(): null {
   return null;
 }
 
+function ProjectHostRecoveryOverlay() {
+  const { phase, snapshot } = React.useSyncExternalStore(subscribeProjectHostRecovery, getProjectHostRecoveryState);
+  const onAdeCloud = useAppStore((state) => isAdeCloudBinding(state.projectBinding));
+  // Only a real takeover needs foreground chunk recovery. Otherwise this
+  // import would bypass the silent boundary around the banner in the same file.
+  if (phase === "ready" || phase === "retrying" || !snapshot || onAdeCloud) return null;
+  return <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense>;
+}
+
 function ProjectTabHost() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -1630,7 +1640,7 @@ function ProjectTabHost() {
             <ProjectWelcomePage />
           </React.Suspense>
         </PageErrorBoundary>
-        {webMode ? <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense> : null}
+        {webMode ? <ProjectHostRecoveryOverlay /> : null}
       </div>
     );
   }
@@ -1749,7 +1759,7 @@ function ProjectTabHost() {
       {transitionLabel ? (
         <ProjectTransitionVeil label={transitionLabel} onCancel={remoteOpenStillConnecting ? cancelRemoteOpen : undefined} />
       ) : null}
-      {webMode && !isAccountRoute && !isMachineRoute ? <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense> : null}
+      {webMode && !isAccountRoute && !isMachineRoute ? <ProjectHostRecoveryOverlay /> : null}
     </div>
   );
 }
@@ -3133,7 +3143,7 @@ function BrowserHashRouteBridge() {
   return null;
 }
 
-function OnboardingGuidedHelpHosts() {
+function OnboardingGuidedHelpHosts({ replayRequested }: { replayRequested: boolean }) {
   // Keep account-wide onboarding/tips/budget sync mounted even while the lazy
   // tour and hint overlays are unloaded or after the tour finishes.
   useOnboardingSync();
@@ -3150,13 +3160,16 @@ function OnboardingGuidedHelpHosts() {
   React.useEffect(() => {
     if (hintOpen) setHintMounted(true);
   }, [hintOpen]);
+  const tour = tourMounted || tourOpen ? (
+    <React.Suspense fallback={null}>
+      <OnboardingTourHost />
+    </React.Suspense>
+  ) : null;
   return (
     <>
-      {tourMounted || tourOpen ? (
-        <React.Suspense fallback={null}>
-          <OnboardingTourHost />
-        </React.Suspense>
-      ) : null}
+      {replayRequested || !isWebClientMode() ? tour : (
+        <SilentErrorBoundary name="onboarding_tour_host">{tour}</SilentErrorBoundary>
+      )}
       {hintMounted || hintOpen ? (
         <SilentErrorBoundary name="onboarding_hint_host">
           <React.Suspense fallback={null}>
@@ -3168,6 +3181,8 @@ function OnboardingGuidedHelpHosts() {
   );
 }
 
+type OnboardingReplay = "before-mount" | "after-mount" | null;
+
 /**
  * Defers non-urgent boot overlay hosts (onboarding, clipboard deeplink,
  * tips/toasts, trust prompts) until after the initial composer paint & opening
@@ -3178,20 +3193,18 @@ function OnboardingGuidedHelpHosts() {
 function PostBootIdleOverlays({
   children,
 }: {
-  children: (autoReplayOnboarding: boolean, idleOnboardingReady: boolean, onOnboardingMounted: () => void) => React.ReactNode;
+  children: (replay: OnboardingReplay, idleOnboardingReady: boolean, onOnboardingMounted: () => void) => React.ReactNode;
 }) {
   const idleReady = useAfterIdleAndTyping(POST_BOOT_IDLE_OPTIONS);
-  const [replayRequested, setReplayRequested] = React.useState(false);
+  const [replay, setReplay] = React.useState<OnboardingReplay>(null);
   const [idleOnboardingReady, setIdleOnboardingReady] = React.useState(false);
-  const [onboardingMounted, setOnboardingMounted] = React.useState(false);
   const onboardingMountedRef = React.useRef(false);
   const handleOnboardingMounted = React.useCallback(() => {
     onboardingMountedRef.current = true;
-    setOnboardingMounted(true);
   }, []);
-  const ready = idleReady || replayRequested;
+  const ready = idleReady || replay !== null;
   React.useEffect(() => {
-    if (!idleReady || replayRequested || idleOnboardingReady) return undefined;
+    if (!idleReady || replay || idleOnboardingReady) return undefined;
     let cancelled = false;
     // Mirror AnnouncementsHostLoader: a failed idle download on hosted web
     // stays unmounted with zero reset, while an explicit "Show me around again"
@@ -3206,20 +3219,18 @@ function PostBootIdleOverlays({
     return () => {
       cancelled = true;
     };
-  }, [idleOnboardingReady, idleReady, replayRequested]);
+  }, [idleOnboardingReady, idleReady, replay]);
   React.useEffect(() => {
-    // Stay subscribed through the lazy chunk's Suspense load until
-    // OnboardingBootstrap installs its own replay listener.
-    if (onboardingMounted) return undefined;
+    // A manual replay makes the tour a foreground request, even if its idle
+    // load failed. A mounted bootstrap already handles the event itself.
     const onReplay = () => {
-      if (onboardingMountedRef.current) return;
-      setReplayRequested(true);
+      setReplay(onboardingMountedRef.current ? "after-mount" : "before-mount");
     };
-    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
+    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay, { once: true });
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
-  }, [onboardingMounted]);
+  }, []);
   if (!ready) return null;
-  return <>{children(replayRequested, idleOnboardingReady, handleOnboardingMounted)}</>;
+  return <>{children(replay, idleOnboardingReady, handleOnboardingMounted)}</>;
 }
 
 // A returning desktop window already has the gate decision from main.
@@ -3339,10 +3350,10 @@ export function App() {
           </React.Suspense>
           {/* Secondary background overlays & onboarding hosts: mount after first paint settles. */}
           <PostBootIdleOverlays>
-            {(autoReplayOnboarding, idleOnboardingReady, onOnboardingMounted) => (
+            {(replay, idleOnboardingReady, onOnboardingMounted) => (
               <>
-                {autoReplayOnboarding || idleOnboardingReady ? (
-                  autoReplayOnboarding ? (
+                {replay === "before-mount" || idleOnboardingReady ? (
+                  replay === "before-mount" ? (
                     <React.Suspense fallback={null}>
                       <OnboardingBootstrap
                         autoReplay
@@ -3374,7 +3385,7 @@ export function App() {
                     </React.Suspense>
                   </SilentErrorBoundary>
                 ) : null}
-                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
+                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts replayRequested={replay !== null} /> : null}
                 {!isWebClientMode() ? (
                   <React.Suspense fallback={null}>
                     <GitFolderTrustPromptHost />
