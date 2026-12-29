@@ -147,6 +147,7 @@ const NOT_A_SOURCE_SETTING = /RUNPATH|^INFOPLIST_KEY_|INSTALL_(?:PATH|NAME)|_FOL
 const C_SOURCE = /\.(?:h|hh|hpp|hxx|inc|inl|ipp|tpp|def|pch|c|cc|cpp|cxx|m|mm|metal|s|modulemap|plist|ci\.metal)$/i;
 const JS_SOURCE = /\.(?:[cm]?[jt]sx?|css|scss)$/;
 const JS_CONFIG = /^(?:(?:metro|babel|app|react-native|tailwind|postcss|svgr|withNativeWind)\.config\.[cm]?[jt]s|\.?pnpmfile\.[cm]?js|\.babelrc\.[cm]?js)$/;
+const LINT_CONFIG = /^\.?(?:swiftlint|swiftformat|swift-format|swiftgen|sourcery|periphery|mockolo)\b/i;
 const TOOL_CONFIG = /^(?:[^/]+\.(?:ya?ml|toml|ini|cfg)|\.?(?:swiftlint|swiftgen|sourcery|periphery|mockolo|sentry|swiftformat|swift-format)[\w.-]*|apollo-codegen[\w.-]*\.json|[\w.-]*openapi[\w.-]*\.ya?ml)$/i;
 
 /** Commands that read far more than their arguments name. */
@@ -158,6 +159,8 @@ const PLAIN_TOOL = /^(?:echo|printf|true|false|exit|return|test|\[|\[\[|:|set|un
 const TEXT_TOOL = /^(?:echo|printf|\[|\[\[|test|exit|return|shift|set|unset|expr|let|sleep|kill|wait|date|basename|dirname|true|false|:|export|local|declare|typeset|readonly|read|agvtool|logger|say|trap)$/;
 /** An environment variable whose name says it holds a path. */
 const PATH_VAR = /(?:^|_)(?:DIR|DIRS|DIRECTORY|PATHS?|ROOT|FILES?|FOLDER|HOME|SRC|SOURCE|CONFIG|MANIFEST)$/i;
+/** Compiled tools apps keep in their repository, which read what their arguments and config name. */
+const KNOWN_BINARY = /^(?:swiftlint|swiftformat|swift-format|swiftgen|sourcery|mockolo|sentry-cli|upload-symbols|xcbeautify|license-plist|protoc[\w-]*)$/i;
 const TOOL_INPUT = /\.(?:ya?ml|toml|json|cfg|conf|ini|properties)$/i;
 const SHELL_TOOL = /^(?:ba|z|da|k)?sh$/;
 const LANGUAGE_TOOL = /^(?:node(?:js)?|python[\d.]*|ruby|perl|swift|osascript|php|tsx|ts-node)$/;
@@ -235,6 +238,11 @@ class ScopePlanner {
   private readonly made = new Set<string>();
   /** The build runs code in another language, which can write a script without saying its name. */
   private interpreted = false;
+  /** Such code writes a script whose name it puts together: it could be any of them, but the ones that write. */
+  private rewrites = false;
+  private readonly writers = new Set<string>();
+  /** Scripts named in the environment: code that writes may write them. */
+  private readonly handed = new Set<string>();
   private members: Promise<Map<string, string[]>> | null = null;
   private memberNames: RegExp | null = null;
   private memberSet: ReadonlySet<string> = new Set();
@@ -271,7 +279,7 @@ class ScopePlanner {
   private progress(): string {
     let values = 0;
     for (const set of this.definitions.values()) values += set.size;
-    return [this.selected.size, this.whole.size, this.projects.size, this.fileLists.size, this.headerFolders.size, this.made.size, this.interpreted, values].join(" ");
+    return [this.selected.size, this.whole.size, this.projects.size, this.fileLists.size, this.headerFolders.size, this.made.size, this.interpreted, this.rewrites, this.writers.size, this.handed.size, values].join(" ");
   }
 
   private async drain(): Promise<void> {
@@ -486,6 +494,7 @@ class ScopePlanner {
       if (name !== "Podfile") this.selectFolder(dir);
       return this.rubyFile(file);
     }
+    if (/\.gemspec$/i.test(name)) return this.gemspec(file);
     if (name === "Gemfile" || this.gemfiles.has(file)) return this.gemfile(file, dir);
     if (name === "project.yml" || this.specs.has(file)) return this.xcodeGen(file, dir);
     if (name === "package.json") return this.packageJson(file, dir);
@@ -896,7 +905,12 @@ class ScopePlanner {
     // A value handed on through the environment can be read by whatever runs next.
     const exported = /^(?:export|declare|typeset)$/.test(name) || (name !== "" && command.some((word) => word.first && isAssignment(word)));
     for (const { name: assigned, values: given } of assignmentsOf(command)) {
-      if (exported) for (const parts of given) if (parts) this.refer(this.shellValue(parts, scope), scope.cwds, `${what} ($${assigned})`);
+      if (!exported) continue;
+      for (const parts of given) {
+        const values_ = parts ? this.shellValue(parts, scope) : [];
+        this.refer(values_, scope.cwds, `${what} ($${assigned})`);
+        for (const value of values_) if (SCRIPT_FILE.test(value)) this.handed.add(path.posix.basename(value));
+      }
     }
     if (/^(?:export|declare|typeset|readonly)$/.test(name)) {
       for (const word of args) for (const value of scope.vars.get(plainText(word)) ?? []) this.refer([value], scope.cwds, what);
@@ -925,7 +939,7 @@ class ScopePlanner {
     if (name === "swift" && /^(?:run|test|package)$/.test(plainText(args[0]))) throw new ScopeUnclear("wide_tool", `${what} runs a Swift package's own program`);
 
     // A tool in a folder of the project that the script put on its `PATH`.
-    if (scope.assigned.has("PATH") && !values.some((value) => value.includes("/"))) {
+    if (scope.vars.has("PATH") && !values.some((value) => value.includes("/"))) {
       for (const dir of new Set([...(scope.vars.get("PATH") ?? [])].flatMap((value) => value.split(":")))) {
         if (dir.startsWith(REPO)) await this.runFiles(this.include(`${dir.slice(REPO.length).replace(/^\/+/, "")}/${name}`), scope);
         else if (dir && !/^[/~]/.test(dir) && !dir.includes(OUTSIDE)) await this.runFiles(this.refer([`${dir}/${name}`], scope.cwds, what, true), scope);
@@ -969,6 +983,7 @@ class ScopePlanner {
         ran = true;
         continue;
       }
+      if (languageTool && ran) for (const value of given) if (SCRIPT_FILE.test(value)) this.made.add(path.posix.basename(value));
       if (languageTool && option === "-m" && args[at + 1]) {
         const names = this.shellValue(args[at + 1]!.parts, scope);
         if (names.some((one) => one.includes(UNKNOWN))) throw new ScopeUnclear("unknown_command", `${what} runs a module not known here`);
@@ -1022,7 +1037,8 @@ class ScopePlanner {
 
   /** Refuses a script whose text isn't the one in the project: one the build makes or replaces, or one that isn't there. */
   private checkRun(values: readonly string[], files: readonly string[], what: string, sourced = false): void {
-    if (values.some((value) => this.made.has(path.posix.basename(value)))) throw new ScopeUnclear("unknown_command", `${what} runs a script the build makes`);
+    if (values.some((value) => this.made.has(path.posix.basename(value)) || (this.writers.size > 0 && this.handed.has(path.posix.basename(value))))) throw new ScopeUnclear("unknown_command", `${what} runs a script the build makes`);
+    if (this.rewrites && files.some((file) => !this.writers.has(file))) throw new ScopeUnclear("unknown_command", `${what} runs a script that other code may replace`);
     if (files.length) return;
     for (const value of values) {
       // An installed dependency's, or a tool's in the home folder (`~/.nvm/nvm.sh`).
@@ -1036,10 +1052,18 @@ class ScopePlanner {
     }
   }
 
-  private noteCode(text: string): void {
+  private noteCode(source: string, file: string | null): void {
     this.interpreted = true;
+    const text = source.replace(/^\s*(?:#|\/\/).*$/gm, "").replace(/\b(?:stdout|stderr)\.write/g, "");
     if (!CODE_THAT_WRITES.test(text)) return;
-    for (const [, , value = ""] of text.matchAll(/(["'`])((?:(?!\1)[^\n\\])+)\1/g)) if (/\.(?:sh|bash|zsh|command|py|rb|pl|[cm]?js|ts|swift)$/i.test(value)) this.made.add(path.posix.basename(value));
+    if (file) this.writers.add(file);
+    const rest = text.replace(/(["'`])((?:(?!\1)[^\n\\])+)\1/g, (whole, _quote, value: string) => {
+      const name = path.posix.basename(value);
+      if (!/^[\w@-][\w@.-]*\.(?:sh|bash|zsh|command|py|rb|pl|[cm]?js|ts|swift)$/i.test(name)) return whole;
+      this.made.add(name);
+      return " ";
+    });
+    if (/\.(?:sh|bash|zsh|command|py|rb|pl)\b|["'`](?:sh|bash|zsh|py|rb|pl)["'`]|\bchmod/i.test(rest)) this.rewrites = true;
   }
 
   /** What `echo` and `printf` say: only a message, unless it goes to a file or a command. Paths in it are kept either way. */
@@ -1063,8 +1087,8 @@ class ScopePlanner {
    * Code the build runs that isn't shell: it must not go up the tree or load what it works out. The files and modules it
    * names, beside it (`dir`) or where it runs, are kept and followed.
    */
-  private async code(text: string, dir: string, scope: ShellScope, what: string): Promise<void> {
-    this.noteCode(text);
+  private async code(text: string, dir: string, scope: ShellScope, what: string, file: string | null = null): Promise<void> {
+    this.noteCode(text, file);
     if (CODE_THAT_CLIMBS.test(text)) throw new ScopeUnclear("unknown_path", `${what} goes up the tree or starts other programs`);
     if (CODE_THAT_LOADS.test(text) || text === UNKNOWN) throw new ScopeUnclear("unknown_path", `${what} loads code it works out`);
     if (text.includes(`${UNKNOWN}/`)) throw new ScopeUnclear("unknown_variable", `${what} uses a path not known here`);
@@ -1122,8 +1146,12 @@ class ScopePlanner {
   }
 
   private async toolInput(file: string): Promise<void> {
-    const dir = dirOf(file);
-    for (const token of new Set((await this.text(file)).split(/[\s"'`,[\]{}()=:;|]+/))) {
+    this.namesBeside(await this.text(file), dirOf(file));
+  }
+
+  /** Keeps whatever text names in the folder it is read from. */
+  private namesBeside(text: string, dir: string): void {
+    for (const token of new Set(text.split(/[\s"'`,[\]{}()=:;|]+/))) {
       if (!token || /^[/~$<>-]/.test(token)) continue;
       if (climbs(token) || token === "." || /[*?]/.test(token) || this.filesAt(join(dir, token)).length || this.isFolder(join(dir, token))) this.includePattern(join(dir, token));
     }
@@ -1218,7 +1246,10 @@ class ScopePlanner {
       if (this.running.has(key)) continue;
       const text = await this.text(file);
       const compiled = text.includes("\0");
-      if (compiled) this.interpreted = true;
+      if (compiled) {
+        this.interpreted = true;
+        if (!KNOWN_BINARY.test(path.posix.basename(file)) && !/(?:^|\/)(?:Pods|[^/]+\.artifactbundle)\//.test(file)) throw new ScopeUnclear("wide_tool", `${scope.what} runs the compiled program ${file}`);
+      }
       const line = text.startsWith("#!") ? text.slice(0, 200).split("\n", 1)[0]! : "";
       if (/\.(?:[cm]?[jt]sx?)$/i.test(file) || /\bnode\b/.test(line)) {
         await this.strictScript(file, [...scope.cwds], true);
@@ -1236,7 +1267,7 @@ class ScopePlanner {
         this.selectFolder(dirOf(file));
         if (compiled || this.codes.has(key)) continue;
         this.codes.add(key);
-        await this.code(text.replace(/^\s*#(?!!|file).*$/gm, ""), dirOf(file), scope, file);
+        await this.code(text.replace(/^\s*#(?!!|file).*$/gm, ""), dirOf(file), scope, file, file);
       }
     }
   }
@@ -1431,6 +1462,14 @@ class ScopePlanner {
     if (/(?<![\w.])gemspec\b/.test(left) && !this.isWhole(dir)) this.selectFolder(dir);
   }
 
+  /** A gem's own files are kept with its folder: its gemspec must not reach out of it. */
+  private async gemspec(file: string): Promise<void> {
+    const text = (await this.text(file)).replace(/^\s*#.*$/gm, "")
+      // The gem's own `lib`: from `__FILE__`, the first `..` is only the file's folder.
+      .replace(/\bexpand_path\(?\s*(["'])\.\.(?:\/(?!\.\.)[^"'\n]*)?\1\s*,\s*__FILE__/g, "");
+    if (/(?:^|[^.])\.\.(?:\/|["'`])|\bparent\b|\bdirname\b[^\n]*\bdirname\b/m.test(text)) throw new ScopeUnclear("dynamic_ruby", `${file} uses files outside its folder`);
+  }
+
   // --- XcodeGen, tools ---------------------------------------------------------
 
   private async xcodeGen(file: string, dir: string): Promise<void> {
@@ -1469,6 +1508,15 @@ class ScopePlanner {
   }
 
   private async toolConfig(file: string, dir: string): Promise<void> {
+    // One above the app names files beside itself too (`included`, `child_config`). What it leaves out isn't needed.
+    if (LINT_CONFIG.test(path.posix.basename(file)) && !this.isWhole(dir)) {
+      let text = await this.text(file);
+      if (/\.ya?ml$/i.test(file)) {
+        const parsed = parseYaml(text) as Record<string, unknown> | null;
+        text = JSON.stringify(Object.fromEntries(Object.entries(parsed && typeof parsed === "object" ? parsed : {}).filter(([key]) => key !== "excluded")));
+      } else text = text.replace(/--exclude\s+\S+/g, "");
+      this.namesBeside(text, dir);
+    }
     for (const match of (await this.text(file)).matchAll(/(?:^|[\s"'[,:=(])((?:\.\.\/)[^\s"',\])]*|\.\.)(?=$|[\s"',\])])/gm)) this.includePattern(join(dir, match[1]!));
   }
 
@@ -1710,7 +1758,7 @@ class ScopePlanner {
     this.strictScripts.add(key);
     // What it reads is beside it. A config in a folder above the app can't bring that folder: there each path must be plain.
     if (run || !this.holdsApp(dirOf(file))) this.selectFolder(dirOf(file));
-    if (run) this.noteCode(await this.text(file));
+    if (run) this.noteCode(await this.text(file), file);
     const beside = this.isWhole(dirOf(file));
     const dynamic = (why: string): never => { throw new ScopeUnclear("dynamic_script", `${file} ${why}`); };
     let text = (await this.text(file)).replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(^|[^:\\])\/\/[^\n]*|\/\*[\s\S]*?\*\//gm, (_, string: string | undefined, before: string | undefined) => string ?? before ?? " ");
