@@ -18,12 +18,14 @@ import { setUsageProviderVisible, useUsageHeaderPreferences } from "./usageHeade
 import {
   type AccountLimitRow,
   type UsageAccountView,
-  accountTightestCell,
   buildAccountRows,
   buildLimitCards,
   orderLimitCards,
+  partialPoolLimitLabel,
   selectPrimaryAndSecondaryCards,
   soonestRestoreMs,
+  summarizeAccountLimit,
+  windowPoolName,
 } from "./usageLimitModel";
 import { useUsageMachineName } from "./usageMachineNames";
 import { humanizeProvider } from "./usageProviderNames";
@@ -105,7 +107,7 @@ function TileHeadroomRing({
   );
 }
 
-type TileStatusPill = { label: string; tone: "hot" | "warn" };
+type TileStatusPill = { label: string; tone: "hot" | "warn"; title?: string };
 
 function summarizeRows(
   rows: readonly AccountLimitRow[],
@@ -116,11 +118,19 @@ function summarizeRows(
   let hotPaceLabel: string | null = null;
   let remoteMachineLabel: string | null = null;
   // Accounts with a reading that can be read as headroom, and how many of
-  // them are out. "Limit hit" is for every one of them; one exhausted login
-  // beside one with room reads "1 of 2 at limit" in amber, never a red
-  // "Limit hit" next to a pooled "50% left".
+  // them are completely out. "Limit hit" is only when every pool of every
+  // account is out; one exhausted login beside one with room reads "1 of 2 at
+  // limit" in amber, and one exhausted model pool (e.g. Antigravity's Claude &
+  // GPT while Gemini still has room) reads "<Pool> at limit" in amber.
   let activeCount = 0;
   let atLimitCount = 0;
+  // Track per-pool availability across every active account so a provider-level
+  // "<Pool> at limit" pill only fires when every active account reporting that
+  // pool is at 0% (avoiding a false "at limit" pill beside a 50% pooled chip
+  // when a second login still has room in that pool).
+  const poolActiveCount = new Map<string, number>();
+  const poolExhaustedCount = new Map<string, number>();
+  let maxPoolCount = 1;
 
   for (const row of rows) {
     const groups = resetGroupsOf(row.account?.resetCredits);
@@ -132,24 +142,45 @@ function summarizeRows(
       remoteMachineLabel = name ? `On ${name}` : "Other machine";
     }
     if (row.account?.login === "signed_out") continue;
-    const tightest = accountTightestCell(row.cells);
-    if (!tightest) continue;
+    const summary = summarizeAccountLimit(row.cells);
+    if (!summary.effectiveCell) continue;
     activeCount += 1;
-    const atLimit = tightest.segment.percentLeft <= 0;
-    if (atLimit) {
+    maxPoolCount = Math.max(maxPoolCount, summary.poolCount);
+    // Count every named pool reported by each active account — including an
+    // account that only reported one named pool — so a single-pool reading
+    // with headroom prevents a false provider-level "<Pool> at limit" pill.
+    for (const pool of summary.usablePools) {
+      poolActiveCount.set(pool, (poolActiveCount.get(pool) ?? 0) + 1);
+    }
+    for (const pool of summary.exhaustedPools) {
+      poolActiveCount.set(pool, (poolActiveCount.get(pool) ?? 0) + 1);
+      poolExhaustedCount.set(pool, (poolExhaustedCount.get(pool) ?? 0) + 1);
+    }
+    if (summary.allAtLimit) {
       atLimitCount += 1;
       if (groups.some((group) => !group.blocked)) readyResets += 1;
     } else if (!hotPaceLabel) {
-      const pace = paceVisual(tightest.segment.window.pacing);
+      const pace = paceVisual(summary.effectiveCell.segment.window.pacing);
       if (pace?.tone === "hot") hotPaceLabel = pace.label;
     }
   }
+
+  const globallyExhaustedPools = [...poolExhaustedCount.entries()]
+    .filter(([pool, exhausted]) => exhausted >= (poolActiveCount.get(pool) ?? 0))
+    .map(([pool]) => pool);
 
   let statusPill: TileStatusPill | null = null;
   if (atLimitCount > 0 && atLimitCount >= activeCount) {
     statusPill = { label: "Limit hit", tone: "hot" };
   } else if (atLimitCount > 0) {
     statusPill = { label: `${atLimitCount} of ${activeCount} at limit`, tone: "warn" };
+  } else if (globallyExhaustedPools.length > 0) {
+    const label = partialPoolLimitLabel(globallyExhaustedPools, maxPoolCount);
+    statusPill = {
+      label,
+      tone: "warn",
+      title: `${globallyExhaustedPools.join(", ")} limit used up · other models still available`,
+    };
   } else if (hotPaceLabel) {
     statusPill = { label: hotPaceLabel, tone: "hot" };
   }
@@ -244,12 +275,19 @@ export function ProviderBentoTile({
     const isMonthly = (card: (typeof cards)[number]) => typeOf(card) === "monthly";
     const sameFamilyShort = primaryFamily ? tightest((card) => isShort(card) && familyOf(card) === primaryFamily) : undefined;
     const short = sameFamilyShort ?? tightest(isShort);
-    const otherFamilyWeekly = primaryFamily
-      ? tightest((card) => isWeekly(card) && familyOf(card) !== primaryFamily)
+    // For split-pool providers, pair the hero pool's 5h with the other pool's
+    // tightest window (preferring Weekly on ties so an exhausted weekly pool
+    // reads `wk 0%`, while a 5h-only hit reads `5h 0%`).
+    const otherFamilyCard = primaryFamily
+      ? others
+          .filter((card) => familyOf(card) !== primaryFamily)
+          .sort((a, b) => a.percentLeft - b.percentLeft || Number(isWeekly(b)) - Number(isWeekly(a)))[0]
       : undefined;
-    const weekly = otherFamilyWeekly ?? tightest(isWeekly);
+    const weekly = otherFamilyCard ?? tightest(isWeekly);
     const monthly = tightest(isMonthly);
-    return [short, weekly, monthly].filter((card): card is (typeof cards)[number] => Boolean(card)).slice(0, 2);
+    return [short, weekly, monthly]
+      .filter((card, index, list): card is (typeof cards)[number] => Boolean(card) && list.indexOf(card) === index)
+      .slice(0, 2);
   }, [cards, primary]);
 
   const { totalResets, readyResets, statusPill, pillNamesEveryRow, remoteMachineLabel } = useMemo(
@@ -337,7 +375,7 @@ export function ProviderBentoTile({
           secondaryWindows.length > 0
             ? ` · ${secondaryWindows
               .map((card) => {
-                const family = usageWindowFamilyName({ label: card.label });
+                const family = windowPoolName({ label: card.label }) ?? usageWindowFamilyName({ label: card.label });
                 return `${usageWindowShortKind({ label: card.label })}${family ? ` ${family}` : ""} ${Math.round(card.percentLeft)}%`;
               })
               .join(" · ")}`
@@ -369,7 +407,7 @@ export function ProviderBentoTile({
             {secondaryWindows.length > 0 ? (
               secondaryWindows.map((card) => {
                 const kindLabel = usageWindowShortKind({ label: card.label });
-                const familyName = usageWindowFamilyName({ label: card.label });
+                const familyName = windowPoolName({ label: card.label }) ?? usageWindowFamilyName({ label: card.label });
                 const pct = Math.round(card.percentLeft);
                 return (
                   <span
@@ -402,9 +440,9 @@ export function ProviderBentoTile({
             {readyResets > 0 ? (
               <span className="usage-bento-pill" data-tone="ok">Reset ready</span>
             ) : statusPill ? (
-              <span className="usage-bento-pill" data-tone={statusPill.tone}>
+              <span className="usage-bento-pill" data-tone={statusPill.tone} title={statusPill.title ?? statusPill.label}>
                 <i aria-hidden="true" />
-                {statusPill.label}
+                <span className="truncate">{statusPill.label}</span>
               </span>
             ) : null}
             {footerBits.length > 0 ? (

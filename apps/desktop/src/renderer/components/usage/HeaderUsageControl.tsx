@@ -60,6 +60,8 @@ type HeaderUsageWindowSummary = {
   /** A split bucket's group ("Gemini"), for the title; null for one window per type. */
   planGroup: string | null;
   fiveHourGroup: string | null;
+  /** Other independent model pools (e.g. Antigravity's Claude & GPT beside Gemini) for the tooltip. */
+  otherPools: Array<{ group: string; percentLeft: number }>;
   /** Account rows the tile counts for this provider ("2 accounts"). */
   accountCount: number;
 };
@@ -102,6 +104,7 @@ function headerUsageFor(
       planLabel: "wk",
       planGroup: null,
       fiveHourGroup: null,
+      otherPools: [],
       accountCount: 0,
     };
   }
@@ -109,20 +112,39 @@ function headerUsageFor(
   const { primary } = selectPrimaryAndSecondaryCards(cards);
   const typeOf = (card: LimitCard) => card.segments[0]?.window.windowType;
   const primaryType = primary ? typeOf(primary) : null;
-  // The account-wide short window when there is one, else the tightest bucket.
+  const planGroup = cardGroup(primary);
+  // Account-wide short window when present; for a named pool (Antigravity),
+  // stay scoped to that pool's short window because `otherPools` already
+  // summarizes sibling pools (avoiding duplicate tooltip entries).
   const shortCards = cards.filter((card) => card !== primary && typeOf(card) === "five_hour");
   const fiveHour = shortCards.find((card) => !cardGroup(card))
-    ?? shortCards.reduce<LimitCard | null>(
-      (tightest, card) => (!tightest || card.percentLeft < tightest.percentLeft ? card : tightest),
-      null,
-    );
+    ?? (planGroup
+      ? shortCards.find((card) => cardGroup(card) === planGroup) ?? null
+      : shortCards.reduce<LimitCard | null>(
+          (tightest, card) => (!tightest || card.percentLeft < tightest.percentLeft ? card : tightest),
+          null,
+        ));
+  const otherPoolMin = new Map<string, number>();
+  if (planGroup) {
+    for (const card of cards) {
+      const group = cardGroup(card);
+      if (!group || group === planGroup) continue;
+      const current = otherPoolMin.get(group);
+      if (current === undefined || card.percentLeft < current) otherPoolMin.set(group, card.percentLeft);
+    }
+  }
+  const otherPools = [...otherPoolMin.entries()].map(([group, percentLeft]) => ({
+    group,
+    percentLeft: Math.max(0, Math.min(100, Math.round(percentLeft))),
+  }));
   return {
     loaded: true,
     fiveHourPercent: fiveHour ? fiveHour.percentUsed : null,
     planPercent: primary ? primary.percentUsed : null,
     planLabel: primaryType === "monthly" ? "mo" : primaryType === "five_hour" ? "5h" : "wk",
-    planGroup: cardGroup(primary),
+    planGroup,
     fiveHourGroup: cardGroup(fiveHour),
+    otherPools,
     accountCount: buildAccountRows(provider, snapshot.windows, accounts, nowMs).length,
   };
 }
@@ -149,11 +171,13 @@ function formatUsageTitle(provider: UsageProvider, usage: HeaderUsageWindowSumma
   // Codex hold a "5h …" slot; once it lands, an account with no five-hour
   // window (idle, or a plan without one) does not get a phantom one.
   const fiveHourPending = !usage.loaded && (provider === "claude" || provider === "codex");
+  const other = usage.otherPools.map((pool) => `${pool.group} ${pool.percentLeft}% left`).join(" · ");
+  const otherSuffix = other ? ` · ${other}` : "";
   const accounts = usage.accountCount > 1 ? ` · ${usage.accountCount} accounts` : "";
   if (usage.fiveHourPercent != null || fiveHourPending) {
-    return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}${group(usage.fiveHourGroup)}${accounts}`;
+    return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}${group(usage.fiveHourGroup)}${otherSuffix}${accounts}`;
   }
-  return `${plan}${accounts}`;
+  return `${plan}${otherSuffix}${accounts}`;
 }
 
 function formatUpdatedAgo(snapshot: UsageSnapshot | null, nowMs: number): string {

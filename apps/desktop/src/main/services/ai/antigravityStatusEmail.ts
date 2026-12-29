@@ -55,7 +55,8 @@ type Login = { generation: number; itemAt: number | null };
 /** `answered`: whether agy answered at all. */
 type Entry = Login & { at: number; ttlMs: number; email: string | null; answered: boolean };
 /** `announce`: a caller stopped waiting with no address, so an address that comes later is news. */
-type Lookup = Login & { call: Promise<string | null>; announce: boolean };
+type LookupAnswer = { email: string | null; answered: boolean };
+type Lookup = Login & { call: Promise<LookupAnswer>; announce: boolean };
 let cache: Entry | null = null;
 let inFlight: Lookup | null = null;
 
@@ -93,7 +94,7 @@ async function askAgy(): Promise<{ email: string | null; answered: boolean }> {
  * for this login, which callers have while this lookup runs.
  */
 function lookUp(login: Login, known: string | null): Lookup {
-  const lookup: Lookup = { ...login, call: Promise.resolve(null), announce: false };
+  const lookup: Lookup = { ...login, call: Promise.resolve({ email: null, answered: false }), announce: false };
   lookup.call = askAgy()
     .catch((error: unknown) => {
       captureProblem("Antigravity account lookup (agy login --status) failed", {
@@ -106,13 +107,13 @@ function lookUp(login: Login, known: string | null): Lookup {
     })
     .then((answer) => {
       if (inFlight === lookup) inFlight = null;
-      if (!sameLogin(currentLogin(), login)) return null;
+      if (!sameLogin(currentLogin(), login)) return { email: null, answered: false };
       // No answer proves nothing: the address agy last gave for this login stays.
       const email = answer.answered ? answer.email : known;
       cache = { ...login, at: Date.now(), ttlMs: answer.answered && login.itemAt !== null ? CACHE_MS : SHORT_MS, email, answered: answer.answered };
       // Callers had another address meanwhile, or stopped waiting for one: an open page reads again.
       if (email !== known && (known !== null || lookup.announce)) notifyProviderLoginsChanged();
-      return email;
+      return { email, answered: answer.answered };
     });
   inFlight = lookup;
   return lookup;
@@ -124,15 +125,57 @@ function lookUp(login: Login, known: string | null): Lookup {
  * again. With no address yet, waits for agy at most `WAIT_MS`, and not at all
  * when agy didn't answer last time; an address that comes later makes open
  * pages read again. Null: a key method, no pinned agy, or no address.
+ *
+ * Pass `{ fresh: true }` for quota attribution: outside macOS (where the OS
+ * keyring has no creation timestamp to detect an external CLI account switch),
+ * awaits a fresh `agy login --status` answer and returns null rather than a
+ * cached previous address if agy does not answer in time.
  */
-export async function antigravityStatusEmail(): Promise<string | null> {
+export async function antigravityStatusEmail(options?: { fresh?: boolean }): Promise<string | null> {
+  const fresh = options?.fresh === true;
   const login = currentLogin();
   const last = cache && sameLogin(cache, login) ? cache : null;
-  if (last && Date.now() - last.at < last.ttlMs) return last.email;
+  if (last && Date.now() - last.at < last.ttlMs && (!fresh || login.itemAt !== null)) return last.email;
+  if (fresh && login.itemAt === null) {
+    // Outside macOS (`itemAt === null`), an external CLI switch does not bump
+    // `generation`. Do not reuse an older in-flight lookup that may have started
+    // under the previous account: wait for it to settle so its cache write cannot
+    // race, then start a new lookup within the same `WAIT_MS` budget.
+    const deadline = Date.now() + WAIT_MS;
+    const prior = inFlight;
+    if (prior) {
+      const settled = await withTimeout(prior.call, Math.max(0, deadline - Date.now()));
+      if (!settled) return null;
+    }
+    const nextLogin = currentLogin();
+    const nextLast = cache && sameLogin(cache, nextLogin) ? cache : null;
+    const freshLookup = inFlight && sameLogin(inFlight, nextLogin)
+      ? inFlight
+      : lookUp(nextLogin, nextLast?.email ?? null);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      freshLookup.announce = true;
+      return null;
+    }
+    const answer = await withTimeout(freshLookup.call, remaining);
+    if (!answer) {
+      freshLookup.announce = true;
+      return null;
+    }
+    return answer.answered ? answer.email : null;
+  }
   // A lookup started before a sign-in or sign-out here is about the old login.
   const lookup = inFlight && sameLogin(inFlight, login) ? inFlight : lookUp(login, last?.email ?? null);
+  if (fresh) {
+    const answer = await withTimeout(lookup.call, WAIT_MS);
+    if (!answer) {
+      lookup.announce = true;
+      return null;
+    }
+    return answer.answered ? answer.email : (login.itemAt !== null ? answer.email : null);
+  }
   if (last?.email != null) return last.email;
-  const email = last && !last.answered ? null : await withTimeout(lookup.call, WAIT_MS);
-  if (email === null) lookup.announce = true;
-  return email;
+  const answer = last && !last.answered ? null : await withTimeout(lookup.call, WAIT_MS);
+  if (!answer || answer.email === null) lookup.announce = true;
+  return answer?.email ?? null;
 }

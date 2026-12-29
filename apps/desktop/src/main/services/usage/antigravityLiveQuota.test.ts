@@ -77,23 +77,21 @@ describe("Antigravity account email", () => {
     expect(await resolveAntigravityAccountEmail()).toBeNull();
   });
 
-  it("keeps the allowed keyring email across hourly token refreshes (mdat changes, cdat stays) and drops it on recreate (newer cdat)", async () => {
-    const allowedAt = Date.UTC(2026, 11, 1, 12, 0, 0);
-    const sources = (createdAtMs: number | null): AntigravityEmailSources => ({
+  it("reads keyring email via agy status without vault allow and preserves cdat parsing across hourly refreshes", async () => {
+    const statusEmail = vi.fn(async () => "a@example.com");
+    const sources = (keyringItemExists: boolean): AntigravityEmailSources => ({
       method: () => null,
       tokenFile: () => ({ exists: false, email: null }),
-      keyringItemExists: async () => true,
-      keyringCreatedAtMs: () => createdAtMs,
-      allowedAccount: () => ({ email: "a@example.com", allowedAt }),
+      keyringItemExists: async () => keyringItemExists,
+      statusEmail,
     });
     // Hourly `security add-generic-password -U` updates mdat while preserving cdat.
     const refreshedStdout = `    "cdat"<timedate>=0x00 "20261201115900Z\\000"\n    "mdat"<timedate>=0x00 "20261201140000Z\\000"`;
-    expect(parseKeychainCreatedAtMs(refreshedStdout)).toBe(allowedAt - 60_000);
-    expect(await resolveAntigravityAccountEmail(sources(parseKeychainCreatedAtMs(refreshedStdout)))).toBe("a@example.com");
-    expect(await resolveAntigravityAccountEmail(sources(null))).toBe("a@example.com");
-    // Deleted and recreated after the Allow: cdat is newer, so the address is unknown.
-    expect(await resolveAntigravityAccountEmail(sources(allowedAt + 60_000))).toBeNull();
-    expect(await resolveAntigravityAccountEmail({ ...sources(null), keyringItemExists: async () => false })).toBeNull();
+    expect(parseKeychainCreatedAtMs(refreshedStdout)).toBe(Date.UTC(2026, 11, 1, 11, 59, 0));
+    expect(await resolveAntigravityAccountEmail(sources(true))).toBe("a@example.com");
+    expect(statusEmail).toHaveBeenCalledTimes(1);
+    expect(await resolveAntigravityAccountEmail(sources(false))).toBeNull();
+    expect(statusEmail).toHaveBeenCalledTimes(1);
   });
 });
 

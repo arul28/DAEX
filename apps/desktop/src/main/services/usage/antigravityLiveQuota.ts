@@ -58,13 +58,12 @@ import { resolveAcpExecutable } from "../ai/acpExecutables";
 import {
   antigravityCredentialEnv,
   antigravityKeyringItemExists,
-  clearAntigravityTokenFileEmailCache,
   inspectAntigravityCredentials,
-  peekAntigravityKeyringCreatedAtMs,
+  invalidateAntigravityAuthCache,
   readAntigravitySettings,
   readAntigravityTokenFileEmail,
 } from "../ai/antigravityAuth";
-import { providerLoginSync } from "../providerLogins/providerLoginSync";
+import { antigravityStatusEmail } from "../ai/antigravityStatusEmail";
 import { runReapedCommand } from "../shared/runReapedCommand";
 import { isRecord } from "../shared/utils";
 import { usageAccountId } from "./usageAccountId";
@@ -83,12 +82,6 @@ const CACHE_MS = 5 * 60_000;
 const USER_MIN_AGE_MS = 60_000;
 /** A peer's on-demand read (`requestRead`) is honoured by a poll within this long, then forgotten. */
 const REMOTE_REQUEST_TTL_MS = 60_000;
-/**
- * Slack between the keyring item's `mdat` and the Allow that copied it: the
- * Allow reads the item agy wrote a moment before, and the two clocks are the
- * same machine's, so only a later write (a new sign-in) clears this.
- */
-const KEYCHAIN_MDAT_SKEW_MS = 5_000;
 
 export type AntigravityUsageBucket = {
   window: string;
@@ -258,23 +251,20 @@ async function accountSignInKey(): Promise<string | null> {
   return state.method ?? "google";
 }
 
-/** Where the resolver looks; injectable so a test needs no real home, keyring or vault. */
+/** Where the resolver looks; injectable so a test needs no real home, keyring or CLI. */
 export type AntigravityEmailSources = {
   method: () => AntigravityAuthMethod | null;
   tokenFile: () => { exists: boolean; email: string | null };
   keyringItemExists: () => Promise<boolean>;
-  /** When the keyring item was created, from the attribute-only check (macOS `cdat`), else null. */
-  keyringCreatedAtMs: () => number | null;
-  /** The address on the copy the person last allowed from the keyring, and when. */
-  allowedAccount: () => { email: string; allowedAt: number } | null;
+  /** Asks pinned `agy login --status` silently without reading a keyring secret. */
+  statusEmail: () => Promise<string | null>;
 };
 
 const defaultEmailSources: AntigravityEmailSources = {
   method: () => readAntigravitySettings(process.env).method,
   tokenFile: readAntigravityTokenFileEmail,
   keyringItemExists: () => antigravityKeyringItemExists(),
-  keyringCreatedAtMs: peekAntigravityKeyringCreatedAtMs,
-  allowedAccount: () => providerLoginSync()?.antigravityAllowedAccount() ?? null,
+  statusEmail: () => antigravityStatusEmail({ fresh: true }),
 };
 
 /**
@@ -283,12 +273,8 @@ const defaultEmailSources: AntigravityEmailSources = {
  *
  * 1. A key method (Gemini API key, Agent Platform) has no Google account.
  * 2. agy's file store: the address in its token file (only the address is kept).
- * 3. agy's keyring item: the address on the copy the person allowed into the
- *    DAEX account. On macOS the item's `cdat` (attribute-only probe) must not
- *    be newer than that Allow: signing out and signing into a new account
- *    recreates the item, whereas agy's hourly token refresh updates `mdat` in
- *    place via `-U` while preserving `cdat`. (An in-place overwrite without
- *    sign-out keeps the previous email until the next Allow.)
+ * 3. agy's keyring item: asks pinned `agy login --status` silently (cached per
+ *    keyring creation time on macOS; skipped on locked Linux keyrings).
  * 4. Otherwise null; the reading stays `antigravity:local`.
  */
 export async function resolveAntigravityAccountEmail(sources: AntigravityEmailSources = defaultEmailSources): Promise<string | null> {
@@ -297,11 +283,7 @@ export async function resolveAntigravityAccountEmail(sources: AntigravityEmailSo
   const file = sources.tokenFile();
   if (file.exists) return file.email;
   if (!(await sources.keyringItemExists())) return null;
-  const allowed = sources.allowedAccount();
-  if (!allowed) return null;
-  const createdAtMs = sources.keyringCreatedAtMs();
-  if (createdAtMs !== null && createdAtMs > allowed.allowedAt + KEYCHAIN_MDAT_SKEW_MS) return null;
-  return allowed.email;
+  return await sources.statusEmail();
 }
 
 function pinnedBinary(): { path: string; args: string[] } | null {
@@ -407,6 +389,9 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     signedIn = key !== null;
     if (!key) {
       latest = null;
+      // Record the check time so API-key / Agent Platform turns do not re-trigger
+      // full provider polls on every turn (invalidate() clears failedAtMs on sign-in).
+      failedAtMs = Date.now();
       return;
     }
     if (latest && latest.signInKey !== key) latest = null;
@@ -451,8 +436,10 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     },
     noteActivity(nowMs = Date.now()) {
       lastActivityAtMs = Math.max(lastActivityAtMs, nowMs);
-      // A completed Antigravity turn proves agy is signed in now even if an earlier check saw it signed out.
-      if (signedIn === false) signedIn = null;
+      // A completed Antigravity turn can reflect an external OAuth sign-in, or
+      // an API-key / Agent Platform turn. Re-check signed-out state only after
+      // CACHE_MS so API-key turns never trigger a full poll on every turn.
+      if (signedIn === false && nowMs - lastAttemptAtMs() >= CACHE_MS) signedIn = null;
     },
     isReading() {
       return inFlight !== null;
@@ -463,7 +450,9 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       return true;
     },
     invalidate() {
-      clearAntigravityTokenFileEmailCache();
+      // Clear both the token-file cache and keyring/generation cache synchronously
+      // so antigravityStatusEmail() never reuses the previous account's email.
+      invalidateAntigravityAuthCache();
       generation += 1;
       latest = null;
       failedAtMs = 0;
