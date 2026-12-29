@@ -164,14 +164,19 @@ it("scans large blobs off the main loop and keeps secrets with NUL bytes", async
   const secret = writeBlob("large-secret.txt", `${large}\n${token}`);
   const utf16 = writeBlob("large-utf16.txt", Buffer.from(`${large}\n${token}`, "utf16le"));
   const workerPosts = vi.spyOn(Worker.prototype, "postMessage");
+  const workerTerminations = vi.spyOn(Worker.prototype, "terminate");
   const found: Array<[string, boolean]> = [];
   await forEachGitObject(cwd, [clean, secret, utf16], async (oid, content) => {
     expect(content).not.toBe("too_large");
     if (content !== "too_large") found.push([oid, await containsSecretContentAsync(content)]);
   });
   expect(found).toEqual([[clean, false], [secret, true], [utf16, true]]);
+  const npmrc = Buffer.from(`${"a".repeat(1024 * 1024 + 17)}\n_auth=secret`);
+  await expect(containsSecretContentAsync(npmrc, true)).resolves.toBe(true);
+  await expect(containsSecretContentAsync(npmrc)).resolves.toBe(false);
   const blobPosts = workerPosts.mock.calls.filter(([message]) => typeof message === "object" && message !== null && "bytes" in message);
-  expect(blobPosts).toHaveLength(3);
+  expect(blobPosts).toHaveLength(5);
+  expect(workerTerminations).not.toHaveBeenCalled();
 });
 
 it("falls back to the sync scan when the worker cannot take a large blob", async () => {
