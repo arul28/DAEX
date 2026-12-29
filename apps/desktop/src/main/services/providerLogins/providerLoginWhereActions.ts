@@ -17,12 +17,12 @@ import {
   type ProviderLoginStatus,
 } from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { antigravityKeyringItemExists, peekAntigravityKeyringPresent } from "../ai/antigravityAuth";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { setProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
-import { CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
+import { ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED } from "../../../shared/cloudSignIns";
 import { carryRow } from "./providerLoginCarry";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
 import { readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
@@ -73,15 +73,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const machine = deps.staticOff ? null : deps.machine();
     const accountUserId = deps.staticOff ? null : deps.accountUserId();
     if (off || !vault || !machine || !accountUserId) return failed(`${OFF_MESSAGES[off ?? "vault_unavailable"]} Nothing changed.`);
-    if (!deps.cloudComputer && provider === "antigravity" && peekAntigravityKeyringPresent() === null) {
-      await antigravityKeyringItemExists(s.ctx.env, s.platform).catch((error: unknown) => {
-        deps.logger.warn("provider_login.keyring_probe_failed", {
-          provider: "antigravity",
-          name: error instanceof Error ? error.name : "unknown",
-        });
-        return false;
-      });
-    }
     await syncNow(vault);
     await jobs.pass([provider]);
     return { vault, machine, accountUserId, state: loadState(accountUserId) };
@@ -386,11 +377,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       }
       removedLocalFiles = files === "removed";
       const cleared = await deps.signOutOfOwnLogin?.(provider) ?? null;
-      clearedLocalKeyring = hadOsStore && (cleared != null || peekAntigravityKeyringPresent() === false);
-      if (provider === "antigravity" && state.keychain?.antigravity && (cleared != null || peekAntigravityKeyringPresent() === false)) {
-        delete state.keychain.antigravity;
-        saveState(state);
-      }
+      clearedLocalKeyring = hadOsStore && cleared != null;
     } catch (error) {
       deps.logger.warn("provider_login.sign_out_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
       const restored = await restoreUntrackedLocal();
@@ -479,6 +466,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       if (files === "none" && !clearedOwn) return failed(`${BRAND.NAME} found no ${name} login it can remove on this computer. Sign out in ${name} itself.`);
     } catch (error) {
       deps.logger.warn("provider_login.sign_out_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
+      if (provider === "antigravity" && error instanceof AdeExpectedError && error.adeExpected === "user") return failed(error.message);
       return failed(`${name} couldn't sign out on this computer. Try again.`);
     }
     // It stays signed out: no copy in the account takes its place by itself.
@@ -493,9 +481,6 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       saveApplied(applied);
       // Only here: a copy that other computers use stays in the account.
       const state = loadState(accountUserId);
-      if (provider === "antigravity" && state.keychain?.antigravity && (clearedOwn != null || peekAntigravityKeyringPresent() === false)) {
-        delete state.keychain.antigravity;
-      }
       for (const key of Object.keys(state.pushed)) {
         const parsed = parseProviderLoginKey(key);
         if (parsed?.provider === provider && cloudChoiceKey(provider, parsed.slot) === place) delete state.pushed[key];
@@ -567,6 +552,13 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       // A DAEX Cloud computer answers for DAEX Cloud: it is one machine to the person.
       const elsewhere = args.machineKey && args.machineKey !== thisMachine ? args.machineKey : deps.cloudComputer ? DAEX_CLOUD_WHERE_KEY : null;
       const change = await (async (): Promise<ProviderLoginChange> => {
+        if (provider === "antigravity") {
+          // Only an explicit, local, unkeyed sign-out can remove a native login.
+          if (!on && !args.key && (!args.machineKey || args.machineKey === thisMachine)) {
+            return signOutOnlyHere(provider, null, args.evenIfInUse === true);
+          }
+          return { result: "sign_in_there", message: ANTIGRAVITY_LOGIN_CARRY_RETIRED };
+        }
         if (provider === "copilot") return copilot(on, Boolean(elsewhere), args.evenIfInUse === true);
         // Only removal of legacy selections is supported.
         if (provider === "claude" && args.key && isClaudePassKey(args.key)) {
@@ -606,6 +598,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
     /** "Use it on", before a sign-in here. */
     async chooseComputers(args: { provider: ProviderLoginProvider; where: WhereScope | null }): Promise<ProviderLoginStatus> {
+      if (args.provider === "antigravity" && args.where) throw new Error(ANTIGRAVITY_LOGIN_CARRY_RETIRED);
       const accountUserId = deps.staticOff ? null : deps.accountUserId();
       if (!accountUserId) throw new Error(OFF_MESSAGES[deps.staticOff ?? "signed_out"]);
       await s.drainInFlight();

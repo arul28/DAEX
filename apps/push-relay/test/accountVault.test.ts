@@ -242,12 +242,13 @@ describe("account vault", () => {
   // item no longer holds back the rest, and it learns which one and why. A
   // write older than the stored row (an eight-day-old queued Linear token
   // after another machine rotated it) comes back with that row to adopt.
-  it("permanently rejects uploads of retired Claude and Codex sign-ins from older clients while allowing Codex API keys", async () => {
+  it("permanently rejects uploads of retired sign-ins from older clients while allowing Codex API keys", async () => {
     const items = [
       sealed({ kind: "provider_login", key: "claude-pass/0123456789ab" }),
       sealed({ kind: "provider_login", key: "claude/0123456789ab.default" }),
       sealed({ kind: "integration", key: "cloud-claude-token" }),
       sealed({ kind: "integration", key: "claude" }),
+      sealed({ kind: "provider_login", key: "antigravity/0123456789ab.personal" }),
       sealed({ kind: "provider_login", key: "codex/0123456789ab.base" }),
       sealed({ kind: "provider_login", key: "codex/0123456789ab/x.work" }),
     ];
@@ -260,6 +261,7 @@ describe("account vault", () => {
         { status: "rejected", reason: expect.stringContaining("retired") },
         { status: "rejected", reason: expect.stringContaining("retired") },
         { status: "rejected", reason: expect.stringContaining("retired") },
+        { status: "rejected", reason: expect.stringContaining("Antigravity") },
         { status: "rejected", reason: expect.stringContaining("no longer shared") },
         { status: "rejected", reason: expect.stringContaining("no longer shared") },
       ],
@@ -422,7 +424,7 @@ describe("account vault", () => {
   it("lists keys without values, and reads one named item", async () => {
     await put([
       sealed(),
-      sealed({ kind: "provider_login", key: "antigravity/default", value: "login-blob" }),
+      sealed({ kind: "provider_login", key: "grok/a", value: "login-blob" }),
       sealed({ key: "openai", value: "sk-gone" }),
       sealed({ scope: "repo:github.com/o/r", key: "repo-only", value: "sk-repo" }),
     ]);
@@ -432,16 +434,35 @@ describe("account vault", () => {
     const keys = await call("GET", "/attention/account/vault/keys?scope=all");
     expect(keys.body.items).toEqual([
       { scope: "all", kind: "provider_key", key: "anthropic", updatedAt: expect.any(String) },
-      { scope: "all", kind: "provider_login", key: "antigravity/default", updatedAt: expect.any(String) },
+      { scope: "all", kind: "provider_login", key: "grok/a", updatedAt: expect.any(String) },
     ]);
     expect(JSON.stringify(keys.body)).not.toMatch(/sk-|login-blob/);
     const logins = await call("GET", "/attention/account/vault/keys?scope=all&kind=provider_login");
-    expect(logins.body.items).toEqual([expect.objectContaining({ key: "antigravity/default" })]);
+    expect(logins.body.items).toEqual([expect.objectContaining({ key: "grok/a" })]);
 
     const one = await call("GET", "/attention/account/vault/item?scope=all&kind=provider_key&key=anthropic");
     expect(one.body.item).toMatchObject({ key: "anthropic", value: "sk-live-abc123" });
     const missing = await call("GET", "/attention/account/vault/item?scope=all&kind=provider_key&key=other-account");
     expect(missing).toEqual({ status: 200, body: { ok: true, item: null } });
+  });
+
+  it.each(["antigravity", "codex"])("redacts retired %s logins without telling released desktops to sign out", async (provider) => {
+    const key = `${provider}/0123456789ab.base`;
+    const ref = { scope: "all", kind: "provider_login", key };
+    await put([sealed({ ...ref, key: "grok/a", value: "login-blob" })]);
+    // Simulate a legacy row. The relay must never try to open the ciphertext.
+    raw.prepare("update account_vault_items set item_key = ? where item_key = 'grok/a'").run(key);
+    const read = async (machine: string) => (await call("GET", "/attention/account/vault", undefined, USER,
+      { "x-ade-machine-key": machine, "x-ade-vault-where": "1" })).body.items;
+    const named = await call("GET", `/attention/account/vault/item?scope=all&kind=provider_login&key=${encodeURIComponent(key)}`);
+    expect(named.body.item).toMatchObject({ key, value: null });
+    expect(named.body.item).not.toHaveProperty("withheld");
+    expect((await call("PUT", "/attention/account/vault/where", { items: [ref], machine: "laptop", on: false })).status).toBe(200);
+    expect(await read("laptop")).toMatchObject([{ key, value: null, withheld: true }]);
+    const allowed = await read("desktop");
+    expect(allowed).toMatchObject([{ key, value: null }]);
+    expect(allowed).not.toHaveProperty("0.withheld");
+    expect((await call("DELETE", `/attention/account/vault/all/provider_login/${encodeURIComponent(key)}`)).status).toBe(200);
   });
 
   // The account directory's cron publishes a Linear grant it renewed, with the

@@ -15,8 +15,7 @@ import { retireCodexCopies } from "./providerLoginCodexAccounts";
  * - Renewal (`providerLoginTakeover.ts`): the owner computer renews ahead of
  *   expiry; when it is off, a cloud computer takes the renewal over, and the
  *   origin writes the newer copy back when it wakes.
- * - The person's reads (`providerLoginAllow.ts`): the OS keyring (Antigravity) and
- *   Copilot's GitHub CLI login.
+ * - Copilot's GitHub CLI login and the retired Allow action (`providerLoginAllow.ts`).
  * - Which computers have an account (`providerLoginWhere.ts`, its actions in
  *   `providerLoginWhereActions.ts`).
  * - The person's writes (`providerLoginWrites.ts`) and the status
@@ -95,7 +94,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     appliedSourceOf: apply.appliedSourceOf,
     ...takeover,
     ...where.jobs,
-    keychainStatus: allow.keychainStatus,
     ghCliStatus: allow.ghCliStatus,
     leaveTicks: access.leaveTicks,
     refreshAccess: access.refreshAccess,

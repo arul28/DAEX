@@ -6,8 +6,6 @@
  */
 
 import { readAgentCliSavedLogin } from "../ai/authDetector";
-import { antigravityKeyringReadsQuietly } from "../ai/antigravityAuth";
-import { antigravityStatusEmail } from "../ai/antigravityStatusEmail";
 import {
   isProviderLoginProvider,
   type ProviderLoginApplied,
@@ -41,15 +39,6 @@ export function createStatus(s: SyncShared) {
         const { signedIn, account } = await readAgentCliSavedLogin(own, ctx.env);
         return [own as ProviderLoginProvider, { signedIn, account: account ?? null }] as const;
       })));
-    // Antigravity's sign-in only the OS store has: agy names it (no secret read
-    // here, and only where the store opens without asking the person: never a
-    // locked Linux keyring). Cached; a first read waits at most 3 s.
-    const agyAsked = (!provider || provider === "antigravity") && !deps.cloudComputer && !deps.staticOff;
-    const agyQuiet = agyAsked && await antigravityKeyringReadsQuietly().catch((error: unknown) => {
-      deps.logger.warn("provider_login.keyring_probe_failed", { provider: "antigravity", name: error instanceof Error ? error.name : "unknown" });
-      return false;
-    });
-    const agyEmail = agyQuiet ? await antigravityStatusEmail() : null;
     const providers = PROVIDER_LOGIN_CARRY
       .filter((row) => !provider || row.provider === provider)
       .map((row) => {
@@ -63,11 +52,6 @@ export function createStatus(s: SyncShared) {
         let message = row.carry === "carried" && best.state !== "not_checked" ? LOCAL_MESSAGES[best.state] : row.message;
         const back = best.state === "written_back" && best.key ? writtenBack[best.key] ?? null : null;
         if (back) message = `Renewed by ${back.renewedBy}. ${BRAND.NAME} wrote the newer copy into the login file here.`;
-        const keychain = jobs.keychainStatus(row.provider, off, vault);
-        if (keychain?.key && !off) {
-          best = { state: "captured", key: keychain.key };
-          message = keychain.part.message;
-        }
         return {
           provider: row.provider,
           carry: row.carry,
@@ -77,7 +61,6 @@ export function createStatus(s: SyncShared) {
             key: best.key,
             ...(back ? { writtenBack: { at: new Date(back.at).toISOString(), renewedBy: back.renewedBy } } : {}),
           },
-          ...(keychain ? { keychain: best.state === "os_store" && agyEmail ? { ...keychain.part, account: agyEmail } : keychain.part } : {}),
           ...(row.provider === "copilot" && ghCli ? { ghCli } : {}),
           ...(ownLogins.has(row.provider) ? { ownLogin: ownLogins.get(row.provider) } : {}),
           ...(row.provider === "copilot" ? { gitHubLogin: Boolean(vault && accountUserId && accountGithubLogin(vault)) } : {}),

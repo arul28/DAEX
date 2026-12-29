@@ -31,7 +31,7 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
-import { isRetiredClaudeSignIn, isRetiredCodexSignIn } from "../../../../desktop/src/shared/cloudSignIns";
+import { isRetiredClaudeSignIn, isRetiredLoginCopy } from "../../../../desktop/src/shared/cloudSignIns";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
 /**
@@ -386,12 +386,12 @@ export function createAccountVaultStore(args: {
       if (isRecord(loaded) && Array.isArray(loaded.pending)) {
         loaded.pending = loaded.pending.filter((entry) => !isRecord(entry) || entry.deleted === true
           || typeof entry.kind !== "string" || typeof entry.key !== "string"
-          || (!isRetiredClaudeSignIn(entry.kind, entry.key) && !isRetiredCodexSignIn(entry.kind, entry.key)));
+          || (!isRetiredClaudeSignIn(entry.kind, entry.key) && !isRetiredLoginCopy(entry.kind, entry.key)));
       }
       if (isRecord(loaded) && isRecord(loaded.items)) {
         for (const [composite, row] of Object.entries(loaded.items)) {
           const parts = splitCacheKey(composite);
-          if (parts && isRetiredCodexSignIn(parts.kind, parts.key) && isRecord(row)) row.value = null;
+          if (parts && isRetiredLoginCopy(parts.kind, parts.key) && isRecord(row)) row.value = null;
         }
       }
       return loaded;
@@ -670,7 +670,7 @@ export function createAccountVaultStore(args: {
           ...where,
         };
       }
-      if (isRetiredCodexSignIn(item.kind, item.key)) {
+      if (isRetiredLoginCopy(item.kind, item.key)) {
         return {
           value: null, updatedAt: item.updatedAt, writerDeviceId: item.writerDeviceId,
           refreshOwner: item.refreshOwner, ...(item.withheld ? { withheld: true as const } : {}), ...where,
@@ -758,7 +758,7 @@ export function createAccountVaultStore(args: {
     value: string | null,
     options: AccountVaultStoreWriteOptions | undefined,
   ): AccountVaultWriteAnswer => {
-    if (value !== null && (isRetiredClaudeSignIn(kind, key) || isRetiredCodexSignIn(kind, key))) return "refused";
+    if (value !== null && (isRetiredClaudeSignIn(kind, key) || isRetiredLoginCopy(kind, key))) return "refused";
     const expectedRevision = options?.expectedRevision;
     let stale = false;
     const queued = cache.mutate((current, queue) => {

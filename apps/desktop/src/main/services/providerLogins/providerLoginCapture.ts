@@ -21,8 +21,8 @@ import fs from "node:fs";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { PROVIDER_LOGINS_CLOUD_SETTING, cloudChoiceKey, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import { isRecord } from "../shared/utils";
-import { readAppliedState, removeWholeLogin } from "./providerLoginApply";
-import { retireCodexRows } from "./providerLoginWhere";
+import { readAppliedState, removeApplied, removeWholeLogin } from "./providerLoginApply";
+import { retireLegacyLoginRows } from "./providerLoginWhere";
 import { retireCodexCopies } from "./providerLoginCodexAccounts";
 import type { ProviderLoginLocalState, ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import {
@@ -402,13 +402,26 @@ export function createCapture(s: SyncShared) {
     if (off) {
       if (off === "no_ade_cloud" || off === "all_off") {
         const vault = deps.vault();
-        if (vault && deps.accountUserId()) retireCodexRows(vault);
+        if (vault && deps.accountUserId()) retireLegacyLoginRows(vault);
       }
       const state = s.appliedCache ?? readAppliedState(deps.adeDir);
+      if (state?.applied.antigravity) {
+        try {
+          const { kept } = await removeApplied(state.applied.antigravity, ctx.homeDir);
+          if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "antigravity", place: "antigravity", kept });
+          delete state.applied.antigravity;
+          if (state.chosen) delete state.chosen.antigravity;
+          s.saveApplied(state);
+        } catch (error) {
+          // Retain the mark for retry if the CLI has the file locked.
+          deps.logger.warn("provider_login.remove_failed", { provider: "antigravity", code: (error as NodeJS.ErrnoException).code });
+        }
+      }
       const legacy = state?.applied.codex;
       if (state && legacy && !isSavedKeySource(legacy.source)) {
-        const { unreadable } = await removeWholeLogin(legacy);
+        const { kept, unreadable } = await removeWholeLogin(legacy);
         if (!unreadable) {
+          if (kept > 0) deps.logger.info("provider_login.retired_copy_kept", { provider: "codex", place: "codex", kept });
           delete state.applied.codex;
           s.saveApplied(state);
         }
@@ -462,8 +475,7 @@ export function createCapture(s: SyncShared) {
       localStates.set(row.provider, new Map());
       syncOwnLoginCodes(row.provider);
       const bundles = row.locate(ctx);
-      // Not looked at here (Antigravity on a Mac, read only on the person's
-      // Allow): its sign-in is not "gone from this computer".
+      // No observation is not evidence of a sign-out.
       if (!bundles.length) uncertain.add(row.provider);
       for (const bundle of bundles) {
         let observation = await observeLogins(row, bundle, state, origin12, false, vault, rows);

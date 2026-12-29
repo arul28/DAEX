@@ -10,9 +10,8 @@ struct NewChatCloudPick {
   let choice: CloudComputerChoice?
   /// What the start runs on, as far as the phone knows.
   let startSize: CloudStartSize
-  /// Why Send is off: a CLI session needs a terminal on the computer, and a
-  /// sign-in only the desktop can make that has not reached the account
-  /// would leave the computer waiting on it (the web's `useAdeCloudDraft`).
+  /// A fresh computer may need a desktop-only sign-in. Existing lanes
+  /// check the login on their own computer.
   let sendRefusal: String?
   /// Why the picked model can't run on a Mac, while the Mac is picked.
   let macRefusal: String?
@@ -55,9 +54,12 @@ struct NewChatCloudPick {
       // The default may still start bigger on the server (`startSizeOf`).
       startSize = .unknown
     }
-    if !isCloud {
+    if !isCloud || !isNewLane || cli {
       sendRefusal = nil
-    } else if !cli, provider != "claude", let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
+    } else if provider == "antigravity" {
+      // A new computer cannot use a copy advertised by an older account server.
+      sendRefusal = cloudDesktopSignInSentence(label: "Antigravity")
+    } else if provider != "claude", let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
       sendRefusal = cloudDesktopSignInSentence(label: entry.label)
     } else {
       sendRefusal = nil

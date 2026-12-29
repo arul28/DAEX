@@ -149,6 +149,7 @@ export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 
 export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
 export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
+export const ANTIGRAVITY_LOGIN_CARRY_RETIRED = "Antigravity logins are no longer shared across computers. Sign in to Antigravity on each computer.";
 
 /** Only sign-in records are retired. An API key or unrelated secret may also be named claude. */
 export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
@@ -160,6 +161,15 @@ export function isRetiredClaudeSignIn(kind: string, key: string): boolean {
 /** Codex/ChatGPT subscription logins (`provider_login` `codex/...`) are retired. Saved OpenAI API keys (`integration`/`provider_api_key`) remain supported. */
 export function isRetiredCodexSignIn(kind: string, key: string): boolean {
   return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("codex/");
+}
+
+export function isRetiredAntigravitySignIn(kind: string, key: string): boolean {
+  return kind === CLAUDE_PASS_VAULT_KIND && key.startsWith("antigravity/");
+}
+
+/** These login copies must be discarded even when an older vault still returns their values. */
+export function isRetiredLoginCopy(kind: string, key: string): boolean {
+  return isRetiredCodexSignIn(kind, key) || isRetiredAntigravitySignIn(kind, key);
 }
 
 /** The old Claude key remains addressable for removal. */

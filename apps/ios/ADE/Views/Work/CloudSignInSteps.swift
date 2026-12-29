@@ -43,11 +43,9 @@ struct ClaudeSignInCard<Content: View>: View {
   }
 }
 
-/// What a model whose sign-in happens only in ADE desktop says (Antigravity
-/// and every `remoteSignIn == "desktop"` provider). The login carries from
-/// the desktop to ADE Cloud, so the model stays selectable.
+/// A sign-in that the Cloud launch flow cannot complete remotely.
 func cloudDesktopSignInSentence(label: String) -> String {
-  "Sign in to \(label) in \(Brand.name) on your computer once. \(Brand.cloudName) then uses that sign-in."
+  "\(label) signs in on each computer. \(Brand.name) no longer copies its login."
 }
 
 /// The sentence under the sign-in step's title, by kind (the same on every

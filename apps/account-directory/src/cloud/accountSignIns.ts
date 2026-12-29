@@ -5,6 +5,7 @@ import {
   CLOUD_SIGN_IN_KEY_KIND,
   CLOUD_SIGN_IN_VAULT_SCOPE,
   LEGACY_CLAUDE_SIGN_IN_KEY,
+  ANTIGRAVITY_LOGIN_CARRY_RETIRED,
   CLAUDE_PASS_RETIRED,
   isRetiredClaudeSignIn,
   cleanCloudCloudKey,
@@ -101,7 +102,7 @@ function carriedKeysOf(keys: Array<{ kind?: unknown; key?: unknown }>): Map<stri
   for (const item of keys) {
     if (item.kind !== PROVIDER_LOGIN_KIND || typeof item.key !== "string") continue;
     const provider = item.key.split("/")[0] ?? "";
-    if (provider === "claude" || provider === "codex") continue; // Stale vault keys cannot sign Claude or Codex in on this computer.
+    if (provider === "claude" || provider === "codex" || provider === "antigravity") continue; // Retired copies cannot sign in here.
     if (isProviderLoginProvider(provider)) byProvider.set(provider, [...(byProvider.get(provider) ?? []), item.key]);
   }
   return byProvider;
@@ -319,7 +320,8 @@ export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: strin
   return typeof ownCopy === "string" && ownCopy.trim().length > 0;
 }
 
-function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
+function signInIdOf(raw: string | undefined): CloudAccountSignInId | "antigravity" | null {
+  if (raw === "antigravity") return raw; // Legacy login cleanup only. No Cloud key.
   if (raw === "claude") return raw; // DELETE still purges old items. PUT must return 410.
   return CLOUD_SIGN_INS.find((spec) => spec.id === raw)?.id ?? null;
 }
@@ -330,12 +332,29 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
   if (!authorization) return fail("unauthorized", "Sign in to DAEX to use DAEX Cloud.", 401);
   const rest = path.split("/").slice(3);
   const id = rest.length === 1 ? signInIdOf(rest[0]) : null;
+  if (request.method === "PUT" && id === "antigravity") return fail("bad_request", ANTIGRAVITY_LOGIN_CARRY_RETIRED, 410);
   if (request.method === "PUT" && id === "claude") return fail("bad_request", CLAUDE_PASS_RETIRED, 410);
   if (!callerRelayFetch(env, authorization)) return unavailable();
   if (rest.length === 0) {
     return request.method === "GET" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   }
   if (!id) return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
+
+  // Only old provider_login rows are removed here. Saved API keys have a separate lifecycle.
+  let removedLegacyLogins = false;
+  if (request.method === "DELETE" && (id === "codex" || id === "antigravity")) {
+    const listed = await readVaultKeyList(env, authorization, SCOPE, PROVIDER_LOGIN_KIND);
+    const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
+    if (!items) return unavailable();
+    for (const item of items) {
+      if (item.kind !== PROVIDER_LOGIN_KIND || typeof item.key !== "string" || !item.key.startsWith(`${id}/`)) continue;
+      if (!await deleteItem(env, authorization, PROVIDER_LOGIN_KIND, item.key)) return unavailable();
+      removedLegacyLogins = true;
+    }
+  }
+  if (id === "antigravity") {
+    return request.method === "DELETE" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
+  }
 
   if (request.method === "PUT") {
     const body = await readJson(request);
@@ -363,18 +382,6 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       for (const key of keys) if (!await deleteItem(env, authorization, PASS_KIND, key)) return unavailable();
       if (!await deleteItem(env, authorization, KEY_KIND, LEGACY_CLAUDE_SIGN_IN_KEY)) return unavailable();
     } else {
-      let removedLegacyLogins = false;
-      if (id === "codex") {
-        const listed = await readVaultKeyList(env, authorization, SCOPE, PROVIDER_LOGIN_KIND);
-        const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
-        if (!items) return unavailable();
-        for (const item of items) {
-          if (item.kind === PROVIDER_LOGIN_KIND && typeof item.key === "string" && item.key.startsWith("codex/")) {
-            if (!await deleteItem(env, authorization, PROVIDER_LOGIN_KIND, item.key)) return unavailable();
-            removedLegacyLogins = true;
-          }
-        }
-      }
       const held = await heldKeyOf(env, authorization, id);
       if (held === undefined) return unavailable();
       const store = apiStoreOf(env, authorization);
