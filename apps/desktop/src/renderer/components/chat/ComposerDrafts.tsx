@@ -497,8 +497,17 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         ? current.entries
         : [];
       if (rows.some((row) => row.id === created.id)) return current;
+      // Match the host's separate retention limits. Pending sends must stay
+      // visible and cancellable even if the next list read fails.
+      let drafts = 0;
+      let finished = 0;
+      const entries = [created, ...rows].filter((row) => {
+        if (isPendingSchedule(row)) return true;
+        if (isScheduledEntry(row)) return ++finished <= MAX_SCHEDULED_DRAFTS;
+        return ++drafts <= MAX_DRAFTS;
+      });
       return {
-        entries: [created, ...rows].slice(0, MAX_DRAFTS + MAX_SCHEDULED_DRAFTS),
+        entries,
         ownerBinding: binding,
         accountStamp: stamp,
       };
