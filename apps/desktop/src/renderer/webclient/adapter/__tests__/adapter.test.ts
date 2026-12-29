@@ -818,11 +818,11 @@ describe("createAdeWebAdapter", () => {
     release({ history: hist("c-app", [10]), threadComments: [] }); await pApp; expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "c-app", opts: small }, { sessionId: "c-app", opts: full }]);
     received.length = 0; fake.chatSubscribeCalls.length = 0; defer(); const pUnavail = open({ sessionId: "c-unavail" }); snap("c-unavail", [row("c-unavail", 2)], { threadComments: [c1] });
     release({ history: hist("c-unavail", [], { unavailable: true }) }); await pUnavail; expect(seqTypes()).toEqual([[2, "text"], [undefined, "session_meta_updated"]]); expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "c-unavail", opts: small }, { sessionId: "c-unavail", opts: full }]);
-    // 5) Delta 4 KiB cap, personal 48 KiB cap, and replaceProject / dispose boundary aborts.
+    // 5) Delta 4 KiB cap, personal 128 KiB ceiling, and replaceProject / dispose boundary aborts.
     fake.chatSubscribeCalls.length = 0; fake.commandResults.set("chat.openBundle", { history: hist("chat-delta", []), threadComments: [] }); await open({ sessionId: "chat-delta", afterOffset: 4096 });
     expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-delta", opts: { maxBytes: 128 * 1024, firstMaxBytes: 4 * 1024 } }]);
     fake.commandCalls.length = 0; fake.commandResults.set("personalChats.getEventHistory", hist("p-1", [], { sessionFound: true })); await adapter.ade.personalChats.call({ action: "getEventHistory", args: { sessionId: "p-1", maxBytes: 256 * 1024, maxEvents: 1000 } });
-    expect(fake.commandCalls[0]).toMatchObject({ action: "personalChats.getEventHistory", args: { sessionId: "p-1", maxBytes: 48 * 1024, maxEvents: 512 } });
+    expect(fake.commandCalls[0]).toMatchObject({ action: "personalChats.getEventHistory", args: { sessionId: "p-1", maxBytes: 128 * 1024, maxEvents: 512 } });
     for (const trigger of ["replaceProject", "dispose"] as const) {
       received.length = 0; fake.chatSubscribeCalls.length = 0; defer(); const pin = trigger === "dispose" ? { ...TEST_PIN, key: "remote:env-1:project-2", projectId: "project-2" } : TEST_PIN;
       const staleOpen = open({ sessionId: `c-${trigger}` }, pin); snap(`c-${trigger}`, [row(`c-${trigger}`, 99)], { threadComments: [c1] });

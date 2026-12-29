@@ -36,7 +36,11 @@ const LEGACY_PERSONAL_CHAT_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 const LEGACY_BUFFERED_EVENTS_LIMIT = 2_000;
 const LEGACY_BUFFER_COMPACT_THRESHOLD = 1_000;
 const WEB_PERSONAL_CHAT_INITIAL_HISTORY_MAX_EVENTS = 512;
-const WEB_PERSONAL_CHAT_INITIAL_HISTORY_MAX_BYTES = 48 * 1024;
+// Keep the 128 KiB ceiling on personal `getEventHistory` so send/steer
+// delivery reconciliation (which omits `maxBytes`) sees 48-128 KiB of trailing
+// output, while opening reads explicitly pass 48 KiB (`boundedPositiveInteger`
+// honors smaller values).
+const WEB_PERSONAL_CHAT_HISTORY_MAX_BYTES = 128 * 1024;
 const WEB_PERSONAL_CHAT_HISTORY_PAGE_BYTES = 512 * 1024;
 
 function boundedPositiveInteger(value: unknown, maximum: number): number {
@@ -228,7 +232,7 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
         ? {
             ...args,
             maxEvents: boundedPositiveInteger(args.maxEvents, WEB_PERSONAL_CHAT_INITIAL_HISTORY_MAX_EVENTS),
-            maxBytes: boundedPositiveInteger(args.maxBytes, WEB_PERSONAL_CHAT_INITIAL_HISTORY_MAX_BYTES),
+            maxBytes: boundedPositiveInteger(args.maxBytes, WEB_PERSONAL_CHAT_HISTORY_MAX_BYTES),
           }
         : request.action === "getEventHistoryPage"
           ? {

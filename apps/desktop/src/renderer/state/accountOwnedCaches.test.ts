@@ -905,4 +905,147 @@ describe("persisted lane cache of another machine's copy", () => {
       win.ade = prevAde;
     }
   });
+
+  it("keeps scoped locked-session summaries aligned with disk transcript cache across cold promotion, A->B moves, personal chats, unknown routes, and account drop", async () => {
+    const [
+      {
+        peekRememberedLockedSessionSummary,
+        rememberLockedSessionSummary,
+        seedLockedSessionSummaryFromDiskCache,
+        syncCloudTranscriptDiskCacheForView,
+      },
+      diskCache,
+      { rootAppStoreApi },
+      { publishAccountStatus },
+    ] = await Promise.all([
+      import("../components/chat/AgentChatPane"),
+      import("./cloudTranscriptDiskCache"),
+      import("./appStore"),
+      import("../lib/account"),
+    ]);
+
+    const prevBinding = rootAppStoreApi.getState().projectBinding;
+    const makeSummary = (sessionId: string, model: string, title: string): import("../../shared/types").AgentChatSessionSummary => ({
+      sessionId,
+      laneId: "lane-1",
+      provider: "claude",
+      model,
+      modelId: model,
+      title,
+      status: "idle",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      lastActivityAt: "2026-12-29T00:00:01.000Z",
+      endedAt: null,
+      lastOutputPreview: null,
+      summary: null,
+      nextWakeAt: null,
+    });
+    const makeEvent = (sessionId: string, text: string): import("../../shared/types").AgentChatEventEnvelope => ({
+      sessionId,
+      sequence: 1,
+      timestamp: "2026-12-29T00:00:01.000Z",
+      event: { type: "user_message", text } as never,
+    });
+
+    try {
+      publishAccountStatus(status("acct-summary-disk"));
+      rootAppStoreApi.setState({
+        projectBinding: {
+          kind: "remote",
+          key: "remote:mac-A:proj-1",
+          targetId: "mac-A",
+          runtimeName: "Mac A",
+          projectId: "proj-1",
+          rootPath: "/repo",
+          displayName: "Repo",
+        },
+      });
+      diskCache.resetCloudTranscriptDiskCacheForTests();
+
+      // 1) Live summary -> transcript write -> later live model update -> subsequent transcript write -> cold promotion.
+      const scopeA = "remote:mac-A:proj-1";
+      const scopeB = "remote:mac-B:proj-1";
+      const sid = "same-id-chat";
+      rememberLockedSessionSummary(makeSummary(sid, "claude-sonnet-4-5", "Title A1"), scopeA);
+      syncCloudTranscriptDiskCacheForView(sid, [makeEvent(sid, "hello A")], false, 0, false, { routeKey: scopeA, offset: 64, generation: 1 }, scopeA);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.routeKey).toBe(scopeA);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("claude-sonnet-4-5");
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.title).toBe("Title A1");
+
+      // Later live model/title update updates disk immediately and survives subsequent transcript writes.
+      rememberLockedSessionSummary(makeSummary(sid, "claude-opus-4-6", "Title A2"), scopeA);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("claude-opus-4-6");
+      syncCloudTranscriptDiskCacheForView(sid, [makeEvent(sid, "hello A2")], false, 0, false, undefined, scopeA);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("claude-opus-4-6");
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.title).toBe("Title A2");
+
+      // Cold promotion onto matching scopeA restores model & title without needing bare-key fallback.
+      const diskEntryA = diskCache.peekCloudTranscriptDiskCache(sid)!;
+      publishAccountStatus(status(null));
+      expect(peekRememberedLockedSessionSummary(sid, scopeA)).toBeUndefined();
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)).toBeNull();
+      publishAccountStatus(status("acct-summary-disk"));
+      diskCache.writeCloudTranscriptDiskCache(sid, {
+        events: diskEntryA.events,
+        routeKey: diskEntryA.routeKey,
+        model: diskEntryA.model,
+        source: "live",
+      });
+      const promotedEntryA = diskCache.peekCloudTranscriptDiskCache(sid)!;
+      expect(seedLockedSessionSummaryFromDiskCache(promotedEntryA, scopeA)).toBe(true);
+      expect(peekRememberedLockedSessionSummary(sid, scopeA)?.model).toBe("claude-opus-4-6");
+      expect(peekRememberedLockedSessionSummary(sid, scopeA)?.title).toBe("Title A2");
+
+      // 2) Same-ID A -> B: disk entry from A must NOT seed scopeB, and live write on B must NOT inherit A's model.
+      expect(seedLockedSessionSummaryFromDiskCache(promotedEntryA, scopeB)).toBe(false);
+      expect(peekRememberedLockedSessionSummary(sid, scopeB)).toBeUndefined();
+      syncCloudTranscriptDiskCacheForView(sid, [makeEvent(sid, "hello B")], false, 0, false, undefined, scopeB);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.routeKey).toBe(scopeB);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model).toBeNull();
+
+      // Live summary for B persists under scopeB; late summary for A cannot overwrite scopeB's disk model.
+      rememberLockedSessionSummary(makeSummary(sid, "gpt-5.2", "Title B"), scopeB);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("gpt-5.2");
+      rememberLockedSessionSummary(makeSummary(sid, "claude-stale-A", "Stale A"), scopeA);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.routeKey).toBe(scopeB);
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)?.model?.model).toBe("gpt-5.2");
+
+      // 3) Personal chat scope persists & restores under personal scope without leaking across machines.
+      const personalA = "personal:mac-A";
+      const personalB = "personal:mac-B";
+      const personalSid = "personal-chat-1";
+      rememberLockedSessionSummary(makeSummary(personalSid, "claude-haiku-4-5", "Personal A"), personalA);
+      syncCloudTranscriptDiskCacheForView(personalSid, [makeEvent(personalSid, "hi personal")], false, 0, false, undefined, personalA);
+      const personalDisk = diskCache.peekCloudTranscriptDiskCache(personalSid)!;
+      expect(personalDisk.routeKey).toBe(personalA);
+      expect(personalDisk.model?.model).toBe("claude-haiku-4-5");
+      expect(seedLockedSessionSummaryFromDiskCache(personalDisk, personalB)).toBe(false);
+      expect(peekRememberedLockedSessionSummary(personalSid, personalB)).toBeUndefined();
+
+      // 4) Unknown route (missing routeKey on disk or null pane scope) must NEVER seed as current.
+      const unknownSid = "unknown-route-chat";
+      diskCache.writeCloudTranscriptDiskCache(unknownSid, {
+        events: [makeEvent(unknownSid, "legacy saved")],
+        source: "saved",
+        model: { provider: "claude", model: "claude-legacy", title: "Legacy" },
+      });
+      const unknownDisk = diskCache.peekCloudTranscriptDiskCache(unknownSid)!;
+      expect(unknownDisk.routeKey).toBeUndefined();
+      expect(seedLockedSessionSummaryFromDiskCache(unknownDisk, scopeA)).toBe(false);
+      expect(seedLockedSessionSummaryFromDiskCache(unknownDisk, null)).toBe(false);
+      expect(peekRememberedLockedSessionSummary(unknownSid, scopeA)).toBeUndefined();
+      expect(peekRememberedLockedSessionSummary(unknownSid)).toBeUndefined();
+
+      // 5) Account drop wipes BOTH disk cache and scoped remembered summaries.
+      publishAccountStatus(status("acct-other"));
+      expect(diskCache.peekCloudTranscriptDiskCache(sid)).toBeNull();
+      expect(diskCache.peekCloudTranscriptDiskCache(personalSid)).toBeNull();
+      expect(peekRememberedLockedSessionSummary(sid, scopeB)).toBeUndefined();
+      expect(peekRememberedLockedSessionSummary(personalSid, personalA)).toBeUndefined();
+    } finally {
+      diskCache.resetCloudTranscriptDiskCacheForTests();
+      publishAccountStatus(status(null));
+      rootAppStoreApi.setState({ projectBinding: prevBinding });
+    }
+  });
 });

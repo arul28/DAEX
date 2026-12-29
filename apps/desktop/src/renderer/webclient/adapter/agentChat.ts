@@ -84,7 +84,13 @@ const WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES = 128 * 1024;
 const WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES = 16 * 1024;
 const WEB_CHAT_RESUME_SNAPSHOT_MAX_BYTES = 4 * 1024;
 const WEB_CHAT_INITIAL_HISTORY_MAX_EVENTS = 512;
+// Initial opening reads (`openBundle` and opening `getEventHistory` fallbacks
+// that explicitly request it) use a 48 KiB tail for fast first paint; direct
+// `getEventHistory` calls without `maxBytes` (send/steer delivery recovery and
+// launch reconciliation) keep the 128 KiB ceiling so 48-128 KiB of trailing
+// tool/assistant output does not hide a delivered user message or steer.
 const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 48 * 1024;
+const WEB_CHAT_HISTORY_MAX_BYTES = 128 * 1024;
 // Every older page is one round trip over the relay, and the renderer walks a
 // long chat to its head one page at a time. The renderer asks for 256 KB, so
 // the web client sends 512 KB pages whatever it asks for: a 2.7 MB chat takes
@@ -1542,7 +1548,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           ),
           maxBytes: boundedPositiveInteger(
             record.maxBytes,
-            WEB_CHAT_INITIAL_HISTORY_MAX_BYTES,
+            WEB_CHAT_HISTORY_MAX_BYTES,
           ),
         },
         {

@@ -628,4 +628,132 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps 48 KiB on initial web opens (bundle, fallback, personal) while preserving 128 KiB on Work and personal send/steer reconciliation", async () => {
+    const [{ createAdeWebAdapter }, { createPersonalAgentChatApi }, { sendArrivedInEnvelopes }] = await Promise.all([
+      import("../../webclient/adapter/index"),
+      import("../personalChats/personalAgentChatApi"),
+      import("./chatUnconfirmedSends"),
+    ]);
+    const OPEN_48_KIB = 48 * 1024;
+    const RECONCILE_128_KIB = 128 * 1024;
+    const deliveredText = "confirm-delivery-marker";
+    const deliveredEnvelope = {
+      sessionId: "sess-reconcile",
+      sequence: 1,
+      timestamp: "2026-12-29T00:00:01.000Z",
+      event: { type: "user_message", text: deliveredText, clientSendId: "send-80k" },
+    };
+    const trailing80KiB = {
+      sessionId: "sess-reconcile",
+      sequence: 2,
+      timestamp: "2026-12-29T00:00:02.000Z",
+      event: { type: "assistant_text", text: "x".repeat(80 * 1024) },
+    };
+    const sliceByMaxBytes = (maxBytes: unknown) => {
+      const budget = typeof maxBytes === "number" ? maxBytes : RECONCILE_128_KIB;
+      const tailEvents = budget >= 82 * 1024 ? [deliveredEnvelope, trailing80KiB] : [trailing80KiB];
+      return {
+        sessionId: "sess-reconcile",
+        events: tailEvents,
+        truncated: tailEvents.length < 2,
+        sessionFound: true,
+        capturedAt: "2026-12-29T00:00:02.000Z",
+      };
+    };
+
+    const calls: Array<{ action: string; args: Record<string, unknown> }> = [];
+    const fakeSync = {
+      getStatus: () => ({ state: "connected", readiness: "ready", envId: "target-1", hostDeviceId: "h1", activeProjectId: "project-1", selectedEnvId: "target-1" }),
+      subscribe: () => () => {},
+      getCommandDescriptors: () => [
+        "chat.openBundle",
+        "chat.getChatEventHistory",
+        "personalChats.getEventHistory",
+        "personalChats.streamEvents",
+      ].map((action) => ({ action, scope: "project", policy: { viewerAllowed: true } })),
+      sendCommand: vi.fn(async (action: string, args: Record<string, unknown>) => {
+        calls.push({ action, args });
+        if (action === "chat.openBundle") {
+          if (args.sessionId === "sess-fallback") throw new Error("bundle failed");
+          return { history: sliceByMaxBytes(args.maxBytes), summary: null, threadComments: [] };
+        }
+        if (action === "chat.getChatEventHistory" || action === "personalChats.getEventHistory") {
+          return sliceByMaxBytes(args.maxBytes);
+        }
+        return null;
+      }),
+      disconnect: () => {},
+      requestFile: async () => null,
+      subscribeChat: () => () => {},
+      subscribeTerminal: () => () => {},
+      sendTerminalInput: () => {},
+      sendTerminalResize: () => {},
+      requestTerminalHistory: async () => ({ sessionId: "", data: "", startOffset: 0, endOffset: 0, atStart: true }),
+      getProjectCatalog: async () => ({ projects: [] }),
+      switchProject: async () => ({ ok: true }),
+      onBrainStatus: () => () => {},
+      onTablesChanged: () => () => {},
+      onChatEvent: () => () => {},
+      onProjectCatalog: () => () => {},
+    };
+    const adapter = createAdeWebAdapter(fakeSync as never);
+    adapter.bindProject({ rootPath: "/repo", displayName: "Repo", baseRef: "main" }, "project-1");
+    try {
+      const workOpen = await readChatHistoryWithRemoteOpenBundle({
+        api: adapter.ade.agentChat as never,
+        chatPin: REMOTE_PIN,
+        sessionId: "sess-reconcile",
+        maxEvents: 512,
+        maxBytes: OPEN_48_KIB,
+        resumeFrom: null,
+      });
+      expect(calls.at(-1)).toMatchObject({ action: "chat.openBundle", args: { maxBytes: OPEN_48_KIB } });
+      expect(workOpen.events).toHaveLength(1);
+
+      await readChatHistoryWithRemoteOpenBundle({
+        api: adapter.ade.agentChat as never,
+        chatPin: REMOTE_PIN,
+        sessionId: "sess-fallback",
+        maxEvents: 512,
+        maxBytes: OPEN_48_KIB,
+        resumeFrom: null,
+      });
+      expect(calls.at(-1)).toMatchObject({ action: "chat.getChatEventHistory", args: { maxBytes: OPEN_48_KIB } });
+
+      const workReconcile = await adapter.ade.agentChat.getEventHistory({ sessionId: "sess-reconcile", maxEvents: 200 }, REMOTE_PIN);
+      expect(calls.at(-1)).toMatchObject({ action: "chat.getChatEventHistory", args: { maxBytes: RECONCILE_128_KIB } });
+      expect(sendArrivedInEnvelopes([workReconcile.events], {
+        clientSendId: "send-80k",
+        texts: [deliveredText],
+        submittedAt: "2026-12-29T00:00:00.000Z",
+        alreadyThere: 0,
+      })).toBe(true);
+      await adapter.ade.agentChat.getEventHistory({ sessionId: "sess-reconcile", maxEvents: 40 }, REMOTE_PIN);
+      expect(calls.at(-1)).toMatchObject({ action: "chat.getChatEventHistory", args: { maxBytes: RECONCILE_128_KIB } });
+
+      const personalApi = createPersonalAgentChatApi(adapter.ade.personalChats as never);
+      const personalOpen = await readChatHistoryWithRemoteOpenBundle({
+        api: personalApi as never,
+        chatPin: REMOTE_PIN,
+        sessionId: "sess-reconcile",
+        maxEvents: 512,
+        maxBytes: OPEN_48_KIB,
+        resumeFrom: null,
+      });
+      expect(calls.at(-1)).toMatchObject({ action: "personalChats.getEventHistory", args: { maxBytes: OPEN_48_KIB } });
+      expect(personalOpen.events).toHaveLength(1);
+
+      const personalReconcile = await personalApi.getEventHistory!({ sessionId: "sess-reconcile", maxEvents: 200 }, REMOTE_PIN);
+      expect(calls.at(-1)).toMatchObject({ action: "personalChats.getEventHistory", args: { maxBytes: RECONCILE_128_KIB } });
+      expect(sendArrivedInEnvelopes([personalReconcile.events], {
+        clientSendId: "send-80k",
+        texts: [deliveredText],
+        submittedAt: "2026-12-29T00:00:00.000Z",
+        alreadyThere: 0,
+      })).toBe(true);
+    } finally {
+      adapter.dispose();
+    }
+  });
 });

@@ -390,6 +390,7 @@ import {
   scheduleCloudTranscriptDiskCacheStreamingWrite,
   subscribeCloudTranscriptDiskCache,
   touchCloudTranscriptDiskCache,
+  updateCloudTranscriptDiskCacheModel,
   writeCloudTranscriptDiskCache,
   type CloudTranscriptDiskCacheEntry,
 } from "../../state/cloudTranscriptDiskCache";
@@ -2549,9 +2550,18 @@ type AgentChatSessionViewCache = {
   diskSource?: "live" | "prefetch" | "saved";
   /** Tail byte offset & generation from the host snapshot for `afterOffset` delta resume. */
   resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null;
+  /** Proven machine/account summary scope (remote pin key or personal scope key). */
+  scopeKey?: string | null;
   cachedAtMs: number;
   estimatedBytes: number;
 };
+
+/** Opening history tail budget for remote web opens (including openBundle fallbacks and personal opens). */
+const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 48 * 1024;
+
+function normalizedSummaryScopeKey(scopeKey: string | null | undefined): string | null {
+  return typeof scopeKey === "string" && scopeKey.trim().length > 0 ? scopeKey.trim() : null;
+}
 
 const AGENT_CHAT_VIEW_CACHE_ENABLED = import.meta.env.MODE !== "test";
 const agentChatSessionViewCacheBySessionId = new Map<string, AgentChatSessionViewCache>();
@@ -2647,6 +2657,7 @@ function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChat
     fromDiskCache: true,
     diskSource: entry.source,
     resumeMeta,
+    scopeKey: normalizedSummaryScopeKey(entry.routeKey),
     cachedAtMs: entry.updatedAtMs,
     estimatedBytes: entry.estimatedBytes,
   };
@@ -2664,13 +2675,14 @@ function removeAgentChatSessionViewCache(sessionId: string): void {
  * never replaces a newer live view, while oversized remote/cloud transcripts
  * still write their bounded latest tail (trimmed with `headTrimmed: true`).
  */
-function syncCloudTranscriptDiskCacheForView(
+export function syncCloudTranscriptDiskCacheForView(
   sessionId: string,
   events: AgentChatEventEnvelope[],
   turnActive: boolean,
   historyCursor: number | null,
   headTrimmed: boolean,
   resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null,
+  scopeKey?: string | null,
 ): void {
   if (events.length === 0) {
     deleteCloudTranscriptDiskCache(sessionId);
@@ -2679,6 +2691,8 @@ function syncCloudTranscriptDiskCacheForView(
   if (!isRemoteOrCloudChatSession(sessionId)) {
     return;
   }
+  const resolvedScopeKey = normalizedSummaryScopeKey(scopeKey)
+    ?? normalizedSummaryScopeKey(resumeMeta?.routeKey);
   const resumeFields = resumeMeta === undefined
     ? {}
     : resumeMeta === null
@@ -2688,14 +2702,18 @@ function syncCloudTranscriptDiskCacheForView(
           historyGeneration: resumeMeta.generation,
           routeKey: resumeMeta.routeKey,
         };
+  const rememberedSummary = resolvedScopeKey
+    ? peekRememberedLockedSessionSummary(sessionId, resolvedScopeKey)
+    : undefined;
   const input = {
     events,
     turnActive,
     historyCursor,
     headTrimmed: historyCursor == null && headTrimmed,
     ...resumeFields,
+    ...(resolvedScopeKey ? { routeKey: resolvedScopeKey } : {}),
     source: "live" as const,
-    model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
+    model: cachedModelFromSessionSummary(rememberedSummary),
   };
   const wrote = turnActive
     ? scheduleCloudTranscriptDiskCacheStreamingWrite(sessionId, input)
@@ -2783,10 +2801,35 @@ function evictAgentChatSessionViewCacheOverflow(): void {
   for (const evicted of evictions) removeAgentChatSessionViewCache(evicted);
 }
 
-function readAgentChatSessionViewCache(sessionId: string | null | undefined): AgentChatSessionViewCache | null {
+/**
+ * Seed the scoped locked-session summary cache from a cold-promoted disk entry
+ * ONLY when both the current pane scope and the disk entry's recorded route are
+ * known and equal. Never seeds an unknown-route entry or leaks across same-ID
+ * chats on different machines.
+ */
+export function seedLockedSessionSummaryFromDiskCache(
+  onDisk: CloudTranscriptDiskCacheEntry,
+  scopeKey?: string | null,
+): boolean {
+  const expectedScope = normalizedSummaryScopeKey(scopeKey);
+  const diskRoute = normalizedSummaryScopeKey(onDisk.routeKey);
+  if (!expectedScope || !diskRoute || diskRoute !== expectedScope) return false;
+  if (peekRememberedLockedSessionSummary(onDisk.sessionId, expectedScope)) return false;
+  const summary = fallbackSessionSummaryFromDiskCache(onDisk);
+  if (!summary) return false;
+  rememberLockedSessionSummary(summary, expectedScope, { persistToDisk: false });
+  return true;
+}
+
+function readAgentChatSessionViewCache(
+  sessionId: string | null | undefined,
+  scopeKey?: string | null,
+): AgentChatSessionViewCache | null {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED || !sessionId) return null;
+  const expectedScope = normalizedSummaryScopeKey(scopeKey);
   const inRam = agentChatSessionViewCacheBySessionId.get(sessionId);
   if (inRam) {
+    if (expectedScope && inRam.scopeKey && inRam.scopeKey !== expectedScope) return null;
     agentChatSessionViewCacheBySessionId.delete(sessionId);
     agentChatSessionViewCacheBySessionId.set(sessionId, inRam);
     touchCloudTranscriptDiskCache(sessionId);
@@ -2794,15 +2837,14 @@ function readAgentChatSessionViewCache(sessionId: string | null | undefined): Ag
   }
   const onDisk = touchCloudTranscriptDiskCache(sessionId);
   if (!onDisk) return null;
+  const diskRoute = normalizedSummaryScopeKey(onDisk.routeKey);
+  if (expectedScope && diskRoute && diskRoute !== expectedScope) return null;
   const promoted = viewCacheFromDiskEntry(onDisk);
   agentChatSessionViewCacheBySessionId.set(sessionId, promoted);
   evictAgentChatSessionViewCacheOverflow();
   // Seed the locked summary fallback from disk metadata so the composer shows
   // the last known model immediately instead of "Loading model…" until RPC lands.
-  if (!lastLockedSessionSummaryById.has(sessionId)) {
-    const summary = fallbackSessionSummaryFromDiskCache(onDisk);
-    if (summary) rememberLockedSessionSummary(summary);
-  }
+  seedLockedSessionSummaryFromDiskCache(onDisk, expectedScope);
   return promoted;
 }
 
@@ -2858,6 +2900,7 @@ function writeAgentChatSessionViewCache(
   detached = false,
   headTrimmed = false,
   resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null,
+  scopeKey?: string | null,
 ): void {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED) return;
   // A DETACHED view is skipped, never evicted: it is an older transcript
@@ -2868,21 +2911,30 @@ function writeAgentChatSessionViewCache(
   if (detached) return;
   // Preserve existing delta-resume metadata when omitted (e.g. `loadOlderHistory`,
   // `flushQueuedEvents`, `appendRetainedChatSessionEvents`); only explicit
-  // `null` clears it.
+  // `null` or a scope/machine change clears it.
   const existingCached = agentChatSessionViewCacheBySessionId.get(sessionId);
+  const resolvedScopeKey = normalizedSummaryScopeKey(scopeKey)
+    ?? normalizedSummaryScopeKey(resumeMeta?.routeKey)
+    ?? existingCached?.scopeKey
+    ?? null;
+  const routeChanged = Boolean(
+    resolvedScopeKey
+    && existingCached?.scopeKey
+    && resolvedScopeKey !== existingCached.scopeKey,
+  );
   const resolvedResumeMeta = resumeMeta === undefined
-    ? (existingCached?.resumeMeta ?? null)
+    ? (routeChanged ? null : (existingCached?.resumeMeta ?? null))
     : resumeMeta;
   // Cheap count check first so an oversized list never pays for the byte walk.
   if (events.length > maxEvents) {
     removeAgentChatSessionViewCache(sessionId);
-    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta, resolvedScopeKey);
     return;
   }
   const estimatedBytes = estimateAgentChatSessionViewBytes(events);
   if (!shouldCacheAgentChatSessionView(events.length, maxEvents, estimatedBytes)) {
     removeAgentChatSessionViewCache(sessionId);
-    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta, resolvedScopeKey);
     return;
   }
   removeAgentChatSessionViewCache(sessionId);
@@ -2895,12 +2947,13 @@ function writeAgentChatSessionViewCache(
     headTrimmed: historyCursor == null && headTrimmed,
     fromDiskCache: false,
     resumeMeta: resolvedResumeMeta,
+    scopeKey: resolvedScopeKey,
     cachedAtMs: Date.now(),
     estimatedBytes,
   });
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
-  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
+  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta, resolvedScopeKey);
   evictAgentChatSessionViewCacheOverflow();
 }
 
@@ -3901,20 +3954,32 @@ function lockedSessionSummaryKey(sessionId: string, scopeKey?: string | null): s
   const scope = typeof scopeKey === "string" && scopeKey.trim() ? scopeKey.trim() : "";
   return scope ? `${scope}\0${sessionId}` : sessionId;
 }
-function peekRememberedLockedSessionSummary(
+export function peekRememberedLockedSessionSummary(
   sessionId: string,
   scopeKey?: string | null,
 ): AgentChatSessionSummary | undefined {
   if (scopeKey) return lastLockedSessionSummaryById.get(lockedSessionSummaryKey(sessionId, scopeKey));
   return lastLockedSessionSummaryById.get(sessionId);
 }
-function rememberLockedSessionSummary(summary: AgentChatSessionSummary, scopeKey?: string | null): void {
-  const key = lockedSessionSummaryKey(summary.sessionId, scopeKey);
+export function rememberLockedSessionSummary(
+  summary: AgentChatSessionSummary,
+  scopeKey?: string | null,
+  options?: { persistToDisk?: boolean },
+): void {
+  const resolvedScope = normalizedSummaryScopeKey(scopeKey);
+  const key = lockedSessionSummaryKey(summary.sessionId, resolvedScope);
   lastLockedSessionSummaryById.delete(key);
   lastLockedSessionSummaryById.set(key, summary);
   if (lastLockedSessionSummaryById.size > LAST_LOCKED_SESSION_SUMMARY_LIMIT) {
     const oldest = lastLockedSessionSummaryById.keys().next().value;
     if (oldest != null) lastLockedSessionSummaryById.delete(oldest);
+  }
+  if (resolvedScope && options?.persistToDisk !== false) {
+    updateCloudTranscriptDiskCacheModel(
+      summary.sessionId,
+      cachedModelFromSessionSummary(summary),
+      resolvedScope,
+    );
   }
 }
 function forgetRememberedLockedSessionSummary(sessionId: string, scopeKey?: string | null): void {
@@ -4116,6 +4181,8 @@ function appendRetainedChatSessionEvents(
     MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
     false,
     trimmedHead || cached.headTrimmed === true,
+    undefined,
+    cached.scopeKey ?? cached.resumeMeta?.routeKey ?? null,
   );
 }
 
@@ -12850,7 +12917,7 @@ function AgentChatPaneContent({
   }, []);
 
   const applyCachedSessionView = useCallback((sessionId: string): boolean => {
-    const cached = readAgentChatSessionViewCache(sessionId);
+    const cached = readAgentChatSessionViewCache(sessionId, lockedSummaryScopeKeyRef.current);
     if (!cached) return false;
     // Never flash an obviously clipped disk/trimmed cache (raw closing scene
     // HTML/JS) when the chat's runtime is reachable and `openBundle` is about
@@ -12905,6 +12972,8 @@ function AgentChatPaneContent({
       MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
       detachedHistorySessionsRef.current.has(sessionId),
       trimmedHeadSessionsRef.current.has(sessionId),
+      undefined,
+      lockedSummaryScopeKeyRef.current,
     );
     const fallbackSummary = usableInitialSessionSummaryRef.current;
     commitSessionViewState(
@@ -12927,7 +12996,10 @@ function AgentChatPaneContent({
     const historyPin = options && "pin" in options
       ? options.pin ?? null
       : chatRuntimePinRef.current;
-    const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
+    const summaryScopeKey = lockedSummaryScopeKeyRef.current;
+    const historyRouteKey = isBoundScopePaneRef.current
+      ? (summaryScopeKey ?? historyPin?.key ?? activeProjectBindingKeyRef.current)
+      : (historyPin?.key ?? activeProjectBindingKeyRef.current);
     const connectionMark = chatHistoryConnectionMark(historyPin, sessionId);
     const account = historyPin?.kind === "remote" ? accountReadStamp() : null;
     const stillCurrent = () => !account || isAccountReadCurrent(account);
@@ -13050,7 +13122,7 @@ function AgentChatPaneContent({
               laneId: laneIdRef.current,
               projectRoot,
               maxEvents: openTail ? LOCAL_CHAT_OPEN_TAIL_EVENTS : INITIAL_SELECTED_CHAT_HISTORY_EVENTS,
-              maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
+              maxBytes: isWebClientMode() ? WEB_CHAT_INITIAL_HISTORY_MAX_BYTES : CHAT_HISTORY_PAGE_MAX_BYTES,
               resumeFrom,
               supersessionScope: paneHistorySupersessionScope,
               includeSummary: true,
@@ -13255,6 +13327,7 @@ function AgentChatPaneContent({
         detachedHistorySessionsRef.current.has(sessionId),
         trimmedHeadSessionsRef.current.has(sessionId),
         historyResumeBySessionRef.current.get(sessionId) ?? null,
+        summaryScopeKey,
       );
       commitSessionViewState(
         sessionId,
@@ -13521,6 +13594,9 @@ function AgentChatPaneContent({
           nextCursor,
           maxEvents,
           isDetached,
+          false,
+          undefined,
+          lockedSummaryScopeKeyRef.current,
         );
       } else {
         writeAgentChatSessionViewCache(
@@ -13530,6 +13606,9 @@ function AgentChatPaneContent({
           nextCursor,
           maxEvents,
           detachedHistorySessionsRef.current.has(sessionId),
+          false,
+          undefined,
+          lockedSummaryScopeKeyRef.current,
         );
       }
       applyOlderHistoryCursor(sessionId, nextCursor);
@@ -13607,7 +13686,17 @@ function AgentChatPaneContent({
     applyNewerHistoryCursor(sessionId, null);
     applyOlderHistoryCursor(sessionId, olderCursor, olderCursor == null);
     const derived = deriveRuntimeState(events);
-    writeAgentChatSessionViewCache(sessionId, events, derived, olderCursor, maxEvents, false, olderCursor == null);
+    writeAgentChatSessionViewCache(
+      sessionId,
+      events,
+      derived,
+      olderCursor,
+      maxEvents,
+      false,
+      olderCursor == null,
+      undefined,
+      lockedSummaryScopeKeyRef.current,
+    );
     eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: events };
     setEventsBySession((prev) => ({ ...prev, [sessionId]: events }));
     const fallbackSummary = usableInitialSessionSummaryRef.current;
@@ -13694,7 +13783,17 @@ function AgentChatPaneContent({
         ));
       }
       // A detached window is not cached (see writeAgentChatSessionViewCache).
-      writeAgentChatSessionViewCache(sessionId, plan.events, derived, plan.olderCursor, maxEvents, detaches);
+      writeAgentChatSessionViewCache(
+        sessionId,
+        plan.events,
+        derived,
+        plan.olderCursor,
+        maxEvents,
+        detaches,
+        false,
+        undefined,
+        lockedSummaryScopeKeyRef.current,
+      );
     };
     // Set when the window read cannot serve the jump; the older-page walk
     // runs after the in-flight mark below is released.
@@ -15721,6 +15820,8 @@ function AgentChatPaneContent({
           maxEvents,
           false,
           trimmedHeadSessionsRef.current.has(sessionId),
+          undefined,
+          lockedSummaryScopeKeyRef.current,
         );
       }
       // A tool that opened an approval, or anything else that moved turn state,
