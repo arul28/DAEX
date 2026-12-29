@@ -980,13 +980,13 @@ describe("createSyncRemoteCommandService", () => {
     const { service } = createService({ projectRoot });
 
     try {
-      const result = await service.execute(makePayload("chat.saveTempAttachment", {
+      const result = await service.execute(makePayload("chat.savePrivateTempAttachment", {
         dataUrl: `data:image/png;base64,${png.toString("base64")}`,
         filename: "pasted.png",
-      })) as { path: string; mimeType: string; previewDataUrl: string | null };
+      })) as { path: string };
 
-      expect(result.mimeType).toBe("image/png");
-      expect(result.previewDataUrl).toBeNull();
+      expect(result).toMatchObject({ mimeType: "image/png", byteLength: png.length, previewDataUrl: null });
+      if (process.platform !== "win32") expect((await fs.promises.stat(result.path)).mode & 0o777).toBe(0o600);
       expect(result.path.startsWith(path.join(projectRoot, ".daex", "attachments"))).toBe(true);
       await expect(fs.promises.readFile(result.path)).resolves.toEqual(png);
     } finally {

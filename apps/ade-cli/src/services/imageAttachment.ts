@@ -126,7 +126,7 @@ function parseTempAttachmentPayload(payload: Record<string, unknown>) {
 export async function saveImageTempAttachment(
   baseDir: string,
   payload: Record<string, unknown>,
-): Promise<{ path: string; mimeType: string; previewDataUrl: string | null }> {
+): Promise<{ path: string; mimeType: string; byteLength: number; previewDataUrl: string | null }> {
   const { content, filename, mimeType } = parseTempAttachmentPayload(payload);
   const attachmentsDir = path.resolve(baseDir);
   await fs.promises.mkdir(attachmentsDir, { recursive: true });
@@ -143,6 +143,8 @@ export async function saveImageTempAttachment(
     : Object.entries(IMAGE_ATTACHMENT_MEDIA_TYPES)
       .find(([, entryMime]) => entryMime === mimeType)?.[0] || ".png";
   const destPath = stagedAttachmentDestPath(attachmentsDir, ext);
-  await fs.promises.writeFile(destPath, content);
-  return { path: destPath, mimeType, previewDataUrl: null };
+  // Private to this user, as the chunked route stores its files. This mode and
+  // `byteLength` are what `chat.savePrivateTempAttachment` promises.
+  await fs.promises.writeFile(destPath, content, { mode: 0o600 });
+  return { path: destPath, mimeType, byteLength: content.byteLength, previewDataUrl: null };
 }

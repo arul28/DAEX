@@ -3718,6 +3718,12 @@ export type SyncRemoteCommandAction =
   | "chat.getCodexRealtimeState"
   | "chat.stopCodexRealtime"
   | "chat.saveTempAttachment"
+  /**
+   * `chat.saveTempAttachment` with two promises an older host does not keep
+   * under that name: the file is private to the host's user, and the answer
+   * carries the stored `byteLength`. A host that lists it keeps both.
+   */
+  | "chat.savePrivateTempAttachment"
   | "chat.createAttachmentUpload"
   | "chat.beginTempFileAttachment"
   | "chat.appendTempFileAttachmentChunk"

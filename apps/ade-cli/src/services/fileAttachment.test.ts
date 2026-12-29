@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  ATTACHMENT_APPEND_WINDOW_CHUNKS,
   ATTACHMENT_CHUNK_BYTES,
+  ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE,
   attachmentMimeTypeForPath,
   createChunkedAttachmentStagingRegistry,
   readAttachmentChunk,
@@ -230,6 +232,86 @@ describe("chunked attachment staging", () => {
     const dir = path.join(projectRoot, ".daex", "attachments");
     expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
     expect(registry.pendingCount()).toBe(0);
+  });
+
+  it("advertises a bounded append window and verifies explicit offsets inside runExclusive", async () => {
+    const projectRoot = tempProjectRoot();
+    const registry = createChunkedAttachmentStagingRegistry();
+    const owner = "project/device";
+    const begun = registry.begin({ projectRoot, owner, filename: "clip.mp4", totalBytes: 12 });
+    expect(begun.maxInFlightChunks).toBe(ATTACHMENT_APPEND_WINDOW_CHUNKS);
+
+    // Reject excess work before decoding it. A refused chunk and a decode
+    // failure must both leave room for the next pair of writes.
+    const request = { uploadId: begun.uploadId, owner, offset: 0, base64: "!" };
+    const rejected = await Promise.allSettled([
+      registry.append(request), registry.append(request), registry.append(request),
+    ]);
+    expect(rejected.map((item) => item.status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(rejected[2]).toMatchObject({ reason: { code: "attachment_window_full" } });
+    await expect(registry.append({ ...request, base64: Buffer.alloc(begun.chunkBytes + 1).toString("base64") }))
+      .rejects.toThrow(/too large/i);
+
+    // Two concurrent in-order appends with explicit offsets serialize and publish exact bytes.
+    const [first, second] = await Promise.all([
+      registry.append({ uploadId: begun.uploadId, owner, offset: 0, base64: Buffer.from("hello ").toString("base64") }),
+      registry.append({ uploadId: begun.uploadId, owner, offset: 6, base64: Buffer.from("world!").toString("base64") }),
+    ]);
+    expect(first).toEqual({ uploadId: begun.uploadId, receivedBytes: 6 });
+    expect(second).toEqual({ uploadId: begun.uploadId, receivedBytes: 12 });
+
+    const finished = await registry.finish({ uploadId: begun.uploadId, owner });
+    expect(fs.readFileSync(finished.path, "utf8")).toBe("hello world!");
+  });
+
+  it("aborts and unlinks on out-of-order chunk offsets, never resurrects or publishes corrupted data", async () => {
+    const projectRoot = tempProjectRoot();
+    const registry = createChunkedAttachmentStagingRegistry({ maxBytes: 16 });
+    const owner = "project/device";
+    const begun = registry.begin({ projectRoot, owner, filename: "video.mp4", totalBytes: 12 });
+
+    // Chunk 0 lands on disk first.
+    await expect(
+      registry.append({ uploadId: begun.uploadId, owner, offset: 0, base64: Buffer.from("aaaa").toString("base64") }),
+    ).resolves.toEqual({ uploadId: begun.uploadId, receivedBytes: 4 });
+
+    // Chunk 2 arrives before chunk 1: must reject with mismatch code, drop session, and unlink .part.
+    const mismatch = registry.append({
+      uploadId: begun.uploadId,
+      owner,
+      offset: 8,
+      base64: Buffer.from("cccc").toString("base64"),
+    });
+    const trailing = registry.append({
+      uploadId: begun.uploadId,
+      owner,
+      offset: 4,
+      base64: Buffer.from("bbbb").toString("base64"),
+    });
+    const [r1, r2] = await Promise.allSettled([mismatch, trailing]);
+    expect(r1.status).toBe("rejected");
+    expect(r2.status).toBe("rejected");
+    expect((r1 as PromiseRejectedResult).reason).toMatchObject({ code: ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE });
+    expect((r2 as PromiseRejectedResult).reason).toMatchObject({ code: ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE });
+
+    // Foreign owner does not learn the mismatch reason; finish never publishes; zero files on disk.
+    await expect(registry.append({ uploadId: begun.uploadId, owner: "other", offset: 4, base64: "AAAA" }))
+      .rejects.toThrow(/expired/i);
+    await expect(registry.finish({ uploadId: begun.uploadId, owner }))
+      .rejects.toMatchObject({ code: ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE });
+    expect(registry.pendingCount()).toBe(0);
+    const dir = path.join(projectRoot, ".daex", "attachments");
+    expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
+
+    // Mixed mode (omitting offset after offset mode started) and invalid offsets fail safely too.
+    const second = registry.begin({ projectRoot, owner, filename: "video.mp4", totalBytes: 8 });
+    await expect(registry.append({ uploadId: second.uploadId, owner, offset: -1, base64: "AAAA" }))
+      .rejects.toThrow(/invalid attachment chunk offset/i);
+    await registry.append({ uploadId: second.uploadId, owner, offset: 0, base64: Buffer.from("aaaa").toString("base64") });
+    await expect(registry.append({ uploadId: second.uploadId, owner, base64: Buffer.from("bbbb").toString("base64") }))
+      .rejects.toMatchObject({ code: ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE });
+    expect(registry.pendingCount()).toBe(0);
+    expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
   });
 });
 
