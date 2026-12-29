@@ -62,6 +62,18 @@ describe("Antigravity remote sign-in", () => {
     expect(runner.cancelAntigravitySignIn).toHaveBeenCalledOnce();
   });
 
+  it("releases a retried start with one cancel after the original response was lost", async () => {
+    const { runner, remote, flow } = fixture();
+    runner.getAntigravitySignInState.mockResolvedValueOnce({ ...flow, phase: "idle", flowId: null });
+    const waiterId = "launch-1";
+    await remote.start("antigravity", { waiterId });
+    const retry = await remote.start("antigravity", { waiterId });
+    expect(runner.startAntigravitySignIn).toHaveBeenCalledOnce();
+    await remote.cancel(retry.jobId, waiterId);
+    expect(runner.cancelAntigravitySignIn).toHaveBeenCalledOnce();
+    expect(runner.cancelAntigravitySignIn).toHaveBeenCalledWith({ flowId });
+  });
+
   it("joins a paste flow owned by Settings without replacing or cancelling it", async () => {
     const { runner, remote } = fixture();
     expect(await remote.start("antigravity")).toMatchObject({ jobId, url, state: "running" });

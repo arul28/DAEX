@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { readCloudKeyToken } from "../providerLogins/providerLoginSyncShared";
 import { applyCloudSignIns } from "./cloudSignInBoot";
 import { buildCloudSignInActions } from "./cloudSignInActions";
 
@@ -11,6 +12,57 @@ afterEach(() => {
 });
 
 const CLAUDE_TOKEN = `sk-ant-oat01-${"A".repeat(40)}`;
+
+describe("Cloud Gemini key ownership", () => {
+  function fixture(own: string | null) {
+    const rows = new Map<string, string>();
+    if (own) rows.set("provider_api_key/antigravity-gemini", own);
+    const read = (kind: string, key: string) => rows.get(`${kind}/${key}`) ?? null;
+    let failMirror = false;
+    const saved: string[] = [];
+    const actions = buildCloudSignInActions({
+      onSaved: id => saved.push(id),
+      vaults: () => (key, kind = "integration") => ({
+        get: async () => ({ ok: true, value: read(kind, key) }),
+        set: async value => {
+          if (failMirror && kind === "provider_api_key") throw new Error("store unavailable");
+          rows.set(`${kind}/${key}`, value);
+          return true;
+        },
+        remove: async () => { rows.delete(`${kind}/${key}`); return true; },
+      }),
+    });
+    return {
+      save: (key: string) => actions.cloud_sign_in_save_key({ id: "antigravity", key }),
+      remove: () => actions.cloud_sign_in_remove({ id: "antigravity" }),
+      current: () => readCloudKeyToken("antigravity", read),
+      setFailure: (fail: boolean) => { failMirror = fail; },
+      saved,
+    };
+  }
+
+  it.each([null, "computer-key", "replacement-test-key"])("removes a replaced Cloud key and preserves the original computer credential (%s)", async own => {
+    const store = fixture(own);
+    await store.save("first-test-key");
+    expect(store.current()).toBe("first-test-key");
+    await store.save("replacement-test-key");
+    expect(store.current()).toBe("replacement-test-key");
+    await store.remove();
+    expect(store.current()).toBe(own);
+  });
+
+  it("rejects an unsuccessful mirror and lets a retry replace the shadowing key", async () => {
+    const store = fixture(null);
+    await store.save("first-test-key");
+    store.setFailure(true);
+    await expect(store.save("replacement-test-key")).rejects.toThrow(/couldn't save/);
+    expect(store.saved).toEqual(["antigravity"]);
+    expect(store.current()).toBe("first-test-key");
+    store.setFailure(false);
+    await store.save("replacement-test-key");
+    expect(store.current()).toBe("replacement-test-key");
+  });
+});
 
 describe("applyCloudSignIns", () => {
   function home(): string {

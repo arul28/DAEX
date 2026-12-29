@@ -40559,13 +40559,7 @@ async function runServe(
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
   const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger);
-  const cloudRemoteSignIn = remoteProviderSignIn
-    ? {
-      start: (provider: string, options?: { timeoutMs?: number }) => remoteProviderSignIn.start(provider, options),
-      status: (jobId: string) => remoteProviderSignIn.status(jobId),
-      cancel: (jobId: string) => remoteProviderSignIn.cancel(jobId),
-    }
-    : undefined;
+  const cloudRemoteSignIn = remoteProviderSignIn ?? undefined;
   // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
   // or key saved on another screen is applied here now.
   const cloudRefreshVault = async () => {

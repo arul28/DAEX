@@ -164,14 +164,14 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
   // together before either sees the other’s flow. Only the last waiter may
   // stop a login we started, and Settings owns any flow we merely joined.
   let googleStart: Promise<AntigravitySignInState> | undefined;
-  let googleJob: { id: string; waiters: number; owned: boolean } | undefined;
+  let googleJob: { id: string; waiters: Set<string>; anonymous: number; owned: boolean } | undefined;
   const startOrJoinGoogle = async (runner: AntigravityRunner, timeoutMs?: number) => {
     const current = await runner.getAntigravitySignInState();
     const join = current.method === "oauth-personal" && current.transport === "paste" && isAntigravitySignInRunning(current);
     const flow = join ? current : await runner.startAntigravitySignIn({ method: "oauth-personal", transport: "paste", timeoutMs });
     if (!flow.flowId) throw new Error("Antigravity could not start sign-in.");
     const id = ANTIGRAVITY + flow.flowId;
-    if (googleJob?.id !== id) googleJob = { id, waiters: 0, owned: !join };
+    if (googleJob?.id !== id) googleJob = { id, waiters: new Set(), anonymous: 0, owned: !join };
     return flow;
   };
 
@@ -182,7 +182,7 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
   };
 
   return {
-    async start(provider: string, options?: { timeoutMs?: number }): Promise<CloudRemoteSignInStatus> {
+    async start(provider: string, options?: { timeoutMs?: number; waiterId?: string }): Promise<CloudRemoteSignInStatus> {
       const row = cloudRemoteSignInOf(provider);
       if (!row) throw new Error(`${BRAND.NAME} doesn't know the provider "${provider}".`);
       if (!cloudRemoteSignInRuns(row)) throw new Error(cloudRemoteSignInRefusal(row));
@@ -192,7 +192,12 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
         let flow = await googleStart;
         const flowId = flow.flowId;
         const jobId = ANTIGRAVITY + flowId;
-        if (googleJob?.id === jobId) googleJob.waiters++;
+        // A launch retries with the same id if it never received the link.
+        // Unkeyed callers still represent one independent waiter per start.
+        if (googleJob?.id === jobId) {
+          if (options?.waiterId) googleJob.waiters.add(options.waiterId);
+          else googleJob.anonymous++;
+        }
         const until = Date.now() + FIRST_LINK_WAIT_MS;
         while (flow.flowId === flowId && Date.now() < until
           && (flow.phase === "starting" || (flow.phase === "waiting" && !flow.authorizationUrl))) {
@@ -256,14 +261,20 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
     },
 
     /** Stops a sign-in a launch's wait started (the wait ended). */
-    async cancel(jobId: string): Promise<void> {
+    async cancel(jobId: string, waiterId?: string): Promise<void> {
       const id = jobId.trim();
       if (id.startsWith(ANTIGRAVITY)) {
         const runner = await deps.antigravity();
         // A second waiter may still be reading the current flow.
         if (googleStart) await googleStart.catch(() => undefined);
+        if (waiterId && googleJob?.id !== id) return;
         if (googleJob?.id === id) {
-          if (--googleJob.waiters > 0) return;
+          if (waiterId) {
+            if (!googleJob.waiters.delete(waiterId)) return;
+          } else if (googleJob.anonymous > 0) {
+            googleJob.anonymous--;
+          }
+          if (googleJob.waiters.size || googleJob.anonymous) return;
           const owned = googleJob.owned;
           googleJob = undefined;
           if (!owned) return;

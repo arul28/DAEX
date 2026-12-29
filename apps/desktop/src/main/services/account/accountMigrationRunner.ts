@@ -215,7 +215,8 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
   /**
    * ADE Cloud's saved keys (`integration/cloud-key-<id>`) into the one API
    * key store (`provider_api_key`), once per machine and safe to run again on
-   * any machine: a provider row that is empty takes the key; one that holds
+   * any machine. Dedicated keys always use the Cloud row. For other keys,
+   * a provider row that is empty takes the key; one that holds
    * it already is left; one with a different key (or a key someone removed
    * there) is left as it is, and ADE Cloud's key goes beside it as
    * `<provider>#ade-cloud`, which cloud computers read first. Nothing is
@@ -226,7 +227,7 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     isCurrent: () => boolean,
     expectedAccountUserId: string,
   ): Promise<AccountMigrationSourceResult> => {
-    const [{ savedKeyTokenOf }, { CLOUD_KEY_API_PROVIDER }] = await Promise.all([
+    const [{ savedKeyTokenOf }, { CLOUD_KEY_API_PROVIDER, cloudKeyUsesDedicatedRow }] = await Promise.all([
       import("../providerLogins/providerLoginSyncShared"),
       import("../../../shared/cloudSignIns"),
     ]);
@@ -246,13 +247,15 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     let skipped = 0;
     for (const item of listed) {
       if (item.scope !== "all" || item.kind !== "integration" || item.deleted || !item.key.startsWith("cloud-key-")) continue;
-      const provider = CLOUD_KEY_API_PROVIDER[item.key.slice("cloud-key-".length)];
+      const id = item.key.slice("cloud-key-".length);
+      const provider = CLOUD_KEY_API_PROVIDER[id];
       if (!provider) continue;
       const raw = await read("integration", item.key, item.value);
       if (raw === undefined) return { moved, skipped, complete: false };
       const token = savedKeyTokenOf(raw);
       if (!token) continue;
-      const own = rows.get(provider);
+      const dedicated = cloudKeyUsesDedicatedRow(id);
+      const own = dedicated ? undefined : rows.get(provider);
       const ownValue = own && !own.deleted ? await read("provider_api_key", provider, own.value) : null;
       if (ownValue === undefined) return { moved, skipped, complete: false };
       const cloudKey = `${provider}#ade-cloud`;
@@ -264,7 +267,7 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
         continue;
       }
       // An empty provider row takes the key, never one a person removed (its tombstone stays theirs).
-      const target = !own ? provider : cloudKey;
+      const target = !dedicated && !own ? provider : cloudKey;
       const saved = await setVaultItem(isCurrent, expectedAccountUserId, "all", "provider_api_key", target, token);
       if (!saved?.ok) return { moved, skipped, complete: false };
       moved += 1;

@@ -185,10 +185,10 @@ export type CloudBootLaunchDeps = {
   /** The provider's own sign-in for a person on another screen (`ade providers sign-in --remote`). */
   remoteSignIn?: {
     /** `timeoutMs`: how long the provider's sign-in may run (the wait's own end), so its link holds for the whole wait. */
-    start: (provider: string, options?: { timeoutMs?: number }) => Promise<CloudRemoteSignInStatus>;
+    start: (provider: string, options?: { timeoutMs?: number; waiterId?: string }) => Promise<CloudRemoteSignInStatus>;
     status: (jobId: string) => Promise<CloudRemoteSignInStatus>;
     /** Stops a sign-in the wait started, once the wait ends. Left out: it runs to its own timeout. */
-    cancel?: (jobId: string) => Promise<void>;
+    cancel?: (jobId: string, waiterId?: string) => Promise<void>;
   };
   /** Pulls the account vault now, so a key saved on another screen is read. */
   refreshVault?: () => Promise<void>;

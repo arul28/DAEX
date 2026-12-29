@@ -264,7 +264,11 @@ describe("Claude CLI launch sign-in", () => {
     const text = await response.text();
     expect(text).not.toContain("test-gemini-key");
     expect(JSON.parse(text).signIns).toContainEqual(expect.objectContaining({ id: "antigravity", saved: true }));
-    expect(store.get(rowId("provider_api_key", "antigravity-gemini"))?.value).toBe("test-gemini-key");
+    const cloudRow = rowId("provider_api_key", "antigravity-gemini#ade-cloud");
+    expect(store.get(cloudRow)?.value).toBe("test-gemini-key");
+    expect((await harness.send(OWNER, "PUT", path, { key: "replacement-key" })).status).toBe(200);
+    expect(store.get(cloudRow)?.value).toBe("replacement-key");
+    expect(store.has(rowId("provider_api_key", "antigravity-gemini"))).toBe(false);
     expect(store.has(rowId("integration", "cloud-key-antigravity"))).toBe(true);
     expect((await harness.send(OWNER, "DELETE", path)).status).toBe(200);
     expect(store.size).toBe(0);
