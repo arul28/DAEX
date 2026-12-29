@@ -19,7 +19,7 @@ Both live in one synced table, `prompt_stashes`.
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | Agent access (below). |
 | `apps/desktop/src/renderer/components/chat/ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Desktop Drafts control and schedule form. |
 | `apps/desktop/src/renderer/components/chat/DraftListRow.tsx`, `DraftDetailPanel.tsx`, `DraftImage.tsx`, `draftsFormat.ts` | List row, detail panel, lazy image thumbnail, grouping and search helpers. |
-| `apps/desktop/src/renderer/browserMockDrafts.ts` | Made-up drafts for the web preview: `?mockDrafts` (`=empty`, `=many`), `mockDraftsSlow`, `mockDraftsListError`, `mockDraftsSaveError`, `mockDraftsRemote=<seconds>`. |
+| `apps/desktop/src/renderer/browserMockDrafts.ts` | Made-up drafts for the web preview: `?mockDrafts` (`=empty`, `=many`, `=one`), `mockDraftsSlow`, `mockDraftsListError`, `mockDraftsSaveError`, `mockDraftsEditError`, `mockDraftsRemote=<seconds>`, `mockDraftsAccountSwitch=<seconds>`. |
 | `apps/desktop/src/preload/preload.ts` (`agentChat.drafts.*`) | Renderer IPC, pinned to the runtime that owns the draft. |
 | `apps/ios/ADE/Views/Work/WorkDrafts.swift`, `WorkDraftScheduleSheet.swift` | iOS list and schedule sheet. |
 | `apps/ade-cli/src/cli.ts` | `daex drafts` (also `ade drafts`). |
@@ -136,10 +136,21 @@ actions; there is no `daex sends`. A schedule needs `--target <session>` or
 - A thumbnail reads an image only when the row is on screen and the image is
   on this machine. Images on another machine show a plain tile.
 - An edit in the detail panel stays until Save. Duplicate, Schedule, Send now
-  and Open wait for Save, and they say why. A change from another device shows
-  a notice, and the edit stays with **Copy text** and **Use their version**.
+  and Open wait for Save, and they say why. Duplicate and Schedule also refuse
+  a draft whose images are on another computer.
+- An unsaved edit stays in memory when the person opens another draft, goes
+  back, hides the pane or goes to another chat. It shows again only for the
+  same chat and account; an account change clears all of them. The memory
+  never goes to disk.
+- Save reads the list first. If the row changed on another device, nothing is
+  saved: the panel shows **Their version**, and **Replace with mine** saves
+  over exactly that version. If the row is gone, its edit stays under
+  **Unsaved edits** with **Save as new draft** and **Copy text**. The list
+  stays open while it holds unsaved text.
 - List keys (arrows, Enter, Mod+Enter, Mod+Backspace) act only when the
-  composer is empty and no draft is open. Escape goes back, then closes.
+  composer is empty and no draft is open. Any edit of the composer text closes
+  the list, and a held key acts once. Escape goes back to the row (focus
+  follows), then closes and gives focus back.
 
 ## iOS
 

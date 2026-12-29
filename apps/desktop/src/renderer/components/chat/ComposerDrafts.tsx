@@ -30,7 +30,7 @@ import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { Banner } from "../ui/notice/Banner";
 import { DraftDetailPanel, type DraftBusyAction, type DraftLiveState } from "./DraftDetailPanel";
-import { DraftListRow } from "./DraftListRow";
+import { DetachedEditRow, DraftListRow } from "./DraftListRow";
 import {
   attachmentName,
   base64FromDataUrl,
@@ -71,12 +71,44 @@ const DRAFTS_MENU_GAP = 10;
 const MAX_SCOPED_ERRORS = 16;
 /** Above this many rows the list offers a search field. */
 const DRAFTS_SEARCH_MIN_ENTRIES = 7;
+
+/** Held edits kept in memory at most; the oldest goes first. */
+const MAX_HELD_EDITS = 32;
+
+/** An unsaved detail edit of a row that is not open now. */
+type HeldDraftEdit = {
+  /** The row as it was when the edit started; a conflict compares to it. */
+  base: DraftEntry;
+  text: string;
+  /** The full composer owner (machine, chat, scope, lane) the edit belongs to. */
+  ownerKey: string;
+  ownerBindingKey: string | null;
+  accountStamp: AccountReadStamp;
+};
+
+function withoutHeldEdit(held: Record<string, HeldDraftEdit>, id: string): Record<string, HeldDraftEdit> {
+  if (!(id in held)) return held;
+  const { [id]: _removed, ...rest } = held;
+  return rest;
+}
+
+function withHeldEdit(held: Record<string, HeldDraftEdit>, id: string, value: HeldDraftEdit): Record<string, HeldDraftEdit> {
+  const next = { ...withoutHeldEdit(held, id), [id]: value };
+  const ids = Object.keys(next);
+  while (ids.length > MAX_HELD_EDITS) {
+    const oldest = ids.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  return next;
+}
 const COMPOSER_NOT_EMPTY_MESSAGE =
   "Your composer already has text or images. Send, save or clear them first, so nothing is replaced.";
 const SAVE_EDIT_FIRST_MESSAGE = "Save your changes to this draft first. That action uses the saved text.";
 const ARMED_SEND_MESSAGE = "A scheduled send stays armed until it goes out. Use Duplicate for an editable copy.";
 const IMAGES_ELSEWHERE_MESSAGE =
   "These images live on the machine where this draft was made. Connect to that machine to use it.";
+const CHANGED_ELSEWHERE_MESSAGE =
+  "This draft changed on another device, so nothing was saved. Your text is still here. Check its new version, then save again.";
 const LOCAL_RUNTIME_PROJECT_UNAVAILABLE_MESSAGE =
   "Local runtime project is not available for this window.";
 
@@ -303,6 +335,18 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
 }, ref) {
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  /** Keyboard focus is in the menu, or was lost to the page when a part of it went away. */
+  const focusIsInMenu = useCallback((): boolean => {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    return !active || active === document.body || (menuRef.current?.contains(active) ?? false);
+  }, []);
+  /** The row whose detail just closed, to take focus back once the list shows. */
+  const focusRowAfterDetailRef = useRef<string | null>(null);
+  /** The detail that just opened takes focus (it was in the menu before). */
+  const focusDetailOnOpenRef = useRef(false);
+  /** Where focus was when the menu opened; it goes back there on close. */
+  const focusReturnRef = useRef<HTMLElement | null>(null);
   const operationInFlightRef = useRef(false);
   const operationSeqRef = useRef(0);
   const refreshSequenceRef = useRef(0);
@@ -373,19 +417,19 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const [filter, setFilter] = useState<DraftFilter>("all");
   const [openEntryState, setOpenEntryState] = useState<{
     entry: DraftEntry;
+    /** The full composer owner that opened the row. */
+    ownerKey: string;
     ownerBindingKey: string | null;
     accountStamp: AccountReadStamp;
   } | null>(null);
   /**
-   * The opened row an unsaved edit started from, kept while the person looks at
-   * the list or closes the menu, so reopening the row brings the edit back.
-   * Cleared with every other piece of owner state.
+   * Unsaved detail edits of rows that are not open now, by draft id, with the
+   * row each edit started from. Opening the row again brings its edit back.
+   * They live only in memory, in this pane, and each shows only for the
+   * composer owner that made it (back in the same chat, it is there again).
+   * An account change clears them all.
    */
-  const [parkedEditBase, setParkedEditBase] = useState<{
-    entry: DraftEntry;
-    ownerBindingKey: string | null;
-    accountStamp: AccountReadStamp;
-  } | null>(null);
+  const [heldEdits, setHeldEdits] = useState<Record<string, HeldDraftEdit>>({});
   const [editTextState, setEditTextState] = useState<{
     entryId: string;
     ownerBindingKey: string | null;
@@ -477,6 +521,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const currentMutationIsGuidance = currentMutationError !== null && mutationErrorEntry?.guidance === true;
   const error = currentMutationError ?? currentListError;
   const openEntry = openEntryState
+    && openEntryState.ownerKey === currentOwnerKey
     && openEntryState.ownerBindingKey === currentBindingKey
     && isDraftBindingStillOwned(openEntryState.ownerBindingKey, openEntryState.accountStamp)
     ? openEntryState.entry
@@ -550,10 +595,6 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // The slot is always held, so the icons beside it never jump while typing;
   // with nothing to save and nothing saved, the button sits there inactive.
   const renderButton = buttonVisible;
-  const nothingToShow = !hasComposerContent && entries.length === 0;
-  // A failed list read with no rows says nothing about what is saved, so the
-  // panel must not claim "No drafts yet".
-  const listUnavailable = entries.length === 0 && currentListError !== null;
   const attachmentSignature = attachments.map((attachment) => (
     `${attachment.type}:${attachment.path}`
   )).join("\n");
@@ -579,6 +620,27 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     [visibleSections],
   );
   const composerOccupied = hasDraft || attachments.length > 0;
+  // Held edits whose row is not in a list that loaded for this owner: another
+  // device (or a delete here) took the row, and the typed text is still here.
+  const listLoadedForOwner = entriesOwnerBinding != null && currentListError === null;
+  const detachedEdits = useMemo(() => {
+    if (!listLoadedForOwner) return [];
+    const liveIds = new Set(entries.map((entry) => entry.id));
+    return Object.values(heldEdits).filter((held) => (
+      held.ownerKey === currentOwnerKey
+      && held.ownerBindingKey === currentBindingKey
+      && isDraftBindingStillOwned(held.ownerBindingKey, held.accountStamp)
+      && held.text !== held.base.text
+      && !liveIds.has(held.base.id)
+    ));
+  }, [currentBindingKey, currentOwnerKey, entries, heldEdits, listLoadedForOwner]);
+  // Unsaved text without its row still needs the list, so it counts as content.
+  const nothingToShow = !hasComposerContent && entries.length === 0 && detachedEdits.length === 0;
+  // A failed list read with no rows says nothing about what is saved, so the
+  // panel must not claim "No drafts yet".
+  const listUnavailable = entries.length === 0 && currentListError !== null;
+
+  const detachedEditCount = detachedEdits.length;
 
   // The opened row against the list the runtime last sent: another device may
   // have edited, sent or taken it while it was open here.
@@ -611,22 +673,51 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveOpenSignature, openEntry?.id, openEntrySignature, openEditDirty]);
 
-  const parkedEditBaseRef = useRef(parkedEditBase);
-  parkedEditBaseRef.current = parkedEditBase;
+  const heldEditsRef = useRef(heldEdits);
+  heldEditsRef.current = heldEdits;
   const latestOpenEntryStateRef = useRef(openEntryState);
   latestOpenEntryStateRef.current = openEntryState;
-  /** Whether the person has typed into this row's opened copy without saving. */
+  const latestOwnerKeyRef = useRef(currentOwnerKey);
+  latestOwnerKeyRef.current = currentOwnerKey;
+  /** The held edit of a row, when it belongs to the owner shown now. */
+  const readHeldEdit = useCallback((entryId: string): HeldDraftEdit | null => {
+    const held = heldEditsRef.current[entryId];
+    return held
+      && held.ownerKey === latestOwnerKeyRef.current
+      && held.ownerBindingKey === (latestComposerMachineBindingRef.current?.key ?? null)
+      && isDraftBindingStillOwned(held.ownerBindingKey, held.accountStamp)
+      ? held
+      : null;
+  }, []);
+  /** Whether the person has typed into this row's copy without saving. */
   const hasUnsavedEdit = useCallback((entryId: string): boolean => {
     const current = latestEditTextStateRef.current;
-    if (!current || current.entryId !== entryId) return false;
-    const base = latestOpenEntryStateRef.current?.entry.id === entryId
-      ? latestOpenEntryStateRef.current.entry
-      : parkedEditBaseRef.current?.entry.id === entryId
-        ? parkedEditBaseRef.current.entry
-        : null;
-    return base != null && current.text !== base.text;
+    const open = latestOpenEntryStateRef.current;
+    if (current && open && current.entryId === entryId && open.entry.id === entryId && open.ownerKey === latestOwnerKeyRef.current) {
+      return current.text !== open.entry.text;
+    }
+    const held = readHeldEdit(entryId);
+    return held != null && held.text !== held.base.text;
+  }, [readHeldEdit]);
+  /** Keep the open row's unsaved edit in memory before the detail closes. */
+  const holdOpenEdit = useCallback(() => {
+    const open = latestOpenEntryStateRef.current;
+    const edit = latestEditTextStateRef.current;
+    if (!open || !edit || edit.entryId !== open.entry.id || edit.text === open.entry.text) return;
+    if (edit.ownerBindingKey !== open.ownerBindingKey) return;
+    if (!isDraftBindingStillOwned(open.ownerBindingKey, open.accountStamp)) return;
+    const held: HeldDraftEdit = {
+      base: open.entry,
+      text: edit.text,
+      ownerKey: open.ownerKey,
+      ownerBindingKey: open.ownerBindingKey,
+      accountStamp: open.accountStamp,
+    };
+    setHeldEdits((current) => withHeldEdit(current, open.entry.id, held));
   }, []);
 
+  const latestEntriesRef = useRef(entries);
+  latestEntriesRef.current = entries;
   const highlightedEntry = useMemo(
     () => visibleEntries.find((entry) => entry.id === highlightedId) ?? visibleEntries[0] ?? null,
     [visibleEntries, highlightedId],
@@ -672,22 +763,25 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   // changes so a hidden project or another chat never sees a stale detail sheet.
   useEffect(() => {
     if (draftsVisible) return;
+    // The pane keeps its owner while hidden: an open edit waits in memory.
+    holdOpenEdit();
     updateMenuOpen(false);
     setOpenEntryState(null);
     setEditTextState(null);
-    setParkedEditBase(null);
     setQuery("");
-  }, [draftsVisible, updateMenuOpen]);
+  }, [draftsVisible, holdOpenEdit, updateMenuOpen]);
 
   useEffect(() => {
+    // An open edit stays in memory under the owner that made it, so it comes
+    // back when this composer shows that chat again.
+    holdOpenEdit();
     updateMenuOpen(false);
     setOpenEntryState(null);
     setEditTextState(null);
-    setParkedEditBase(null);
     setMissingEntryId(null);
     setQuery("");
     setSaveReceiptState((prev) => (prev && prev.ownerKey === currentOwnerKey ? prev : null));
-  }, [currentOwnerKey, updateMenuOpen]);
+  }, [currentOwnerKey, holdOpenEdit, updateMenuOpen]);
 
   // Drop ONLY account-owned (remote/unpinned) drafts state on a real account
   // switch or sign-out. Switching local <-> remote on the same account never
@@ -733,9 +827,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     setEditTextState((prev) => (
       prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
     ));
-    setParkedEditBase((prev) => (
-      prev && isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp) ? prev : null
-    ));
+    // Held edits are typed text of the last account: none of them stays.
+    setHeldEdits({});
     setHighlightedState((prev) => (
       isDraftBindingStillOwned(prev.ownerBindingKey, prev.accountStamp)
         ? prev
@@ -773,16 +866,18 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     if (prev.ownerKey !== currentOwnerKey) return;
     if (prev.attachmentSig === attachmentSignature && prev.draft === draft && prev.hasDraft === hasDraft) return;
     setMutationError(readCurrentOwner(), null);
-  }, [attachmentSignature, currentOwnerKey, draft, hasDraft, readCurrentOwner, setMutationError]);
+    // Without a change subscription, a text edit closes the list here.
+    if (!subscribeDraftChange && prev.draft !== draft && menuOpenRef.current) updateMenuOpen(false);
+  }, [attachmentSignature, currentOwnerKey, draft, hasDraft, readCurrentOwner, setMutationError, subscribeDraftChange, updateMenuOpen]);
 
   useEffect(() => {
     if (!subscribeDraftChange) return undefined;
     return subscribeDraftChange(() => {
       localContentEditRevRef.current += 1;
       setMutationError(readCurrentOwner(), null);
-      if (menuOpenRef.current && readCurrentDraft().trim().length > 0) {
-        updateMenuOpen(false);
-      }
+      // Any edit of the composer text (also one that empties it) gives the keys
+      // back to the composer: a key that edited the text never acts on a row next.
+      if (menuOpenRef.current) updateMenuOpen(false);
     });
   }, [readCurrentOwner, setMutationError, subscribeDraftChange, updateMenuOpen]);
 
@@ -811,11 +906,14 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     }
   }, [currentMutationError, hasComposerContent, menuOpen, updateMenuOpen]);
 
+  // An empty list closes, unless it still holds unsaved text (an open row or
+  // an edit whose row went away), so that text always stays in reach.
+  const listHoldsUnsavedText = openEntry != null || detachedEdits.length > 0;
   useEffect(() => {
-    if (menuOpen && entries.length === 0 && !busy && !error) {
+    if (menuOpen && entries.length === 0 && !busy && !error && !listHoldsUnsavedText) {
       updateMenuOpen(false);
     }
-  }, [busy, entries.length, error, menuOpen, updateMenuOpen]);
+  }, [busy, entries.length, error, listHoldsUnsavedText, menuOpen, updateMenuOpen]);
 
   useLayoutEffect(() => {
     if (!effectiveMenuOpen) return;
@@ -931,7 +1029,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     }
     if (!savedText.trim() && savedAttachments.length === 0) {
       if (schedule !== null) return null;
-      if (!entries.length) {
+      if (!entries.length && !detachedEditCount) {
         if (error && draftsVisibleRef.current) updateMenuOpen(true);
         return null;
       }
@@ -1088,7 +1186,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setBusy(false);
       setBusyAction(null);
     }
-  }, [disabled, entries.length, error, isBindingOwnerCurrent, modelId, onDraftChange, onRemoveAttachment, provider, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
+  }, [detachedEditCount, disabled, entries.length, error, isBindingOwnerCurrent, modelId, onDraftChange, onRemoveAttachment, provider, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
 
   const save = useCallback(
     (preserveDraft = false) => persistComposerDraft(null, preserveDraft),
@@ -1256,11 +1354,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                 ? { ...current, entryId: restored.id }
                 : current
             ));
-            setParkedEditBase((current) => (
-              current && current.entry.id === claimed.id && current.ownerBindingKey === operationBindingKey
-                ? { ...current, entry: restored }
-                : current
-            ));
+            setHeldEdits((current) => {
+              const held = current[claimed.id];
+              if (!held || held.ownerBindingKey !== operationBindingKey) return current;
+              const { [claimed.id]: _moved, ...rest } = current;
+              return { ...rest, [restored.id]: { ...held, base: restored } };
+            });
           }
           if (reasonForUser && isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
             setMutationError(opOwner, reasonForUser, opOwner.accountStamp, true);
@@ -1341,7 +1440,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           : current
       ));
       setEditTextState(null);
-      setParkedEditBase((current) => (current?.entry.id === entry.id ? null : current));
+      setHeldEdits((current) => withoutHeldEdit(current, entry.id));
       onDraftChange(claimed.text);
     });
   }, [disabled, entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, onAddAttachment, onDraftChange, onRemoveAttachment, readCurrentOwner, refresh, runDraftOperation, setHighlightedIdForBinding, setMutationError, updateMenuOpen]);
@@ -1387,6 +1486,9 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             : current
         ));
         setHighlightedIdForBinding(operationBindingKey, opAccountStamp, (current) => current === entry.id ? null : current);
+        // An unsaved edit of the removed row stays in memory and shows as
+        // "Unsaved edit" without its draft, so the text is never lost here.
+        if (latestOpenEntryStateRef.current?.entry.id === entry.id) holdOpenEdit();
         setOpenEntryState((current) => (
           current
           && current.entry.id === entry.id
@@ -1395,7 +1497,6 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             ? null
             : current
         ));
-        setParkedEditBase((current) => (current?.entry.id === entry.id ? null : current));
         setEditTextState((current) => (current?.entryId === entry.id ? null : current));
       }
       return true;
@@ -1412,19 +1513,41 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setBusy(false);
       setBusyAction(null);
     }
-  }, [entriesOwnerBinding, isBindingOwnerCurrent, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError]);
+  }, [entriesOwnerBinding, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, setHighlightedIdForBinding, setMutationError]);
 
+  /**
+   * Save an edit over `entry`: the version of the row the person saw (the
+   * opened copy, or with "Replace with mine" the newer version shown). A write
+   * never replaces a version the person did not see: the list is read first,
+   * and a row that moved on since `entry` stays as it is, with the typed text
+   * kept and the new version shown.
+   */
   const saveEdit = useCallback(async (entry: DraftEntry, text: string) => {
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
-    await runDraftOperation("Could not save this draft.", "save-edit", async ({ opOwner }) => {
+    await runDraftOperation("Could not save this draft.", "save-edit", async ({ opOwner, opSeq }) => {
       if (
         operationBindingKey !== opOwner.bindingKey
         || !isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)
       ) {
         return;
       }
+      refreshSequenceRef.current += 1;
+      const latest = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.list(chatPin));
+      if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) return;
+      const latestRow = latest.find((candidate) => candidate.id === entry.id) ?? null;
+      if (!latestRow || draftEntrySignature(latestRow) !== draftEntrySignature(entry)) {
+        refreshSequenceRef.current += 1;
+        setDraftSnapshot({ entries: latest, ownerBinding: operationBinding, accountStamp: opOwner.accountStamp });
+        if (!latestRow) setMissingEntryId(entry.id);
+        else if (operationSeqRef.current === opSeq) setMutationError(opOwner, CHANGED_ELSEWHERE_MESSAGE, opOwner.accountStamp, true);
+        return;
+      }
+      // draftVersionGuard: `entry` is the version this write may replace
+      // (compare `entry.updatedAt`, or the full row, on the runtime).
       const updated = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.update({ id: entry.id, text }, chatPin));
+      // A list read that started before this write ended has the old row.
+      refreshSequenceRef.current += 1;
       if (!isDraftBindingStillOwned(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
@@ -1454,7 +1577,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         && current.entry.id === entry.id
         && current.ownerBindingKey === operationBindingKey
         && isDraftBindingStillOwned(current.ownerBindingKey, current.accountStamp)
-          ? { entry: updated, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp }
+          ? { ...current, entry: updated, accountStamp: opOwner.accountStamp }
           : current
       ));
       // Typing that went on during a slow save stays: only text that still
@@ -1468,13 +1591,16 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           ? { ...current, text: updated.text }
           : current
       ));
-      setParkedEditBase((current) => (
-        current && current.entry.id === entry.id && current.ownerBindingKey === operationBindingKey
-          ? { ...current, entry: updated }
-          : current
-      ));
+      // The person left the row while it saved: its held edit now starts from
+      // the saved copy, and goes when nothing newer was typed.
+      setHeldEdits((current) => {
+        const held = current[entry.id];
+        if (!held || held.ownerBindingKey !== operationBindingKey) return current;
+        if (held.text === updated.text) return withoutHeldEdit(current, entry.id);
+        return { ...current, [entry.id]: { ...held, base: updated } };
+      });
     });
-  }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation]);
+  }, [entriesOwnerBinding, isBindingOwnerCurrent, refresh, runDraftOperation, setMutationError]);
 
   /**
    * Deliver a draft immediately. The row keeps whatever schedule it had, so a
@@ -1518,14 +1644,24 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     });
   }, [entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
 
-  /** Copy a draft to the top of the list; the copy is a plain draft. */
-  const duplicate = useCallback(async (entry: DraftEntry) => {
+  /**
+   * Copy a draft to the top of the list; the copy is a plain draft. With
+   * `text`, the copy takes that text: an edit whose row went away elsewhere
+   * becomes a new draft.
+   */
+  const duplicate = useCallback(async (entry: DraftEntry, text?: string) => {
     const operationBinding = entriesOwnerBinding;
     const operationBindingKey = operationBinding?.key ?? null;
     if (operationInFlightRef.current) return;
-    if (hasUnsavedEdit(entry.id)) {
+    if (text === undefined && hasUnsavedEdit(entry.id)) {
       const owner = readCurrentOwner();
       setMutationError(owner, SAVE_EDIT_FIRST_MESSAGE, owner.accountStamp, true);
+      return;
+    }
+    // The copy would point at image files this computer does not have.
+    if (draftAttachmentsUnavailable(entry)) {
+      const owner = readCurrentOwner();
+      setMutationError(owner, IMAGES_ELSEWHERE_MESSAGE, owner.accountStamp, true);
       return;
     }
     await runDraftOperation("Could not duplicate this draft.", "duplicate", async ({ opOwner, opSeq }) => {
@@ -1537,7 +1673,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       const entryAttachments = draftAttachments(entry);
       const created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
-        text: entry.text,
+        text: text ?? entry.text,
         ...(entryAttachments.length ? { attachments: entryAttachments } : {}),
         provider: entry.provider,
         modelId: entry.modelId,
@@ -1546,6 +1682,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       if (!isBindingOwnerCurrent(operationBindingKey, opOwner.accountStamp)) {
         return;
       }
+      // The saved copy now holds that text: the old edit has nothing left to keep.
+      if (text !== undefined) {
+        setHeldEdits((current) => withoutHeldEdit(current, entry.id));
+        setMissingEntryId((current) => (current === entry.id ? null : current));
+      }
       await refresh(operationBinding);
       if (
         operationSeqRef.current === opSeq
@@ -1553,12 +1694,23 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
         && menuOpenRef.current
         && sameDraftsFullOwner(opOwner, readCurrentOwner())
       ) {
-        setOpenEntryState({ entry: created, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp });
+        // Another row's unsaved edit stays in memory while the copy opens.
+        if (text === undefined) holdOpenEdit();
+        // The old panel goes away with the button that had focus: the copy takes it.
+        if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
+        setOpenEntryState({
+          entry: created,
+          ownerKey: draftsOwnerStorageKey(opOwner),
+          ownerBindingKey: operationBindingKey,
+          accountStamp: opOwner.accountStamp,
+        });
         setEditTextState({ entryId: created.id, ownerBindingKey: operationBindingKey, accountStamp: opOwner.accountStamp, text: created.text });
-        setParkedEditBase(null);
+      } else if (text !== undefined) {
+        setOpenEntryState((current) => (current?.entry.id === entry.id ? null : current));
+        setEditTextState((current) => (current?.entryId === entry.id ? null : current));
       }
     });
-  }, [entriesOwnerBinding, hasUnsavedEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
+  }, [entriesOwnerBinding, focusIsInMenu, hasUnsavedEdit, holdOpenEdit, isBindingOwnerCurrent, readCurrentOwner, refresh, runDraftOperation, setMutationError]);
 
   /**
    * Open a row's detail. Reopening the row whose edit was left unsaved brings
@@ -1567,38 +1719,31 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
   const openDetail = useCallback((entry: DraftEntry) => {
     const stamp = accountReadStamp();
     setHighlightedIdForBinding(currentBindingKey, stamp, entry.id);
-    const parked = parkedEditBaseRef.current;
-    const edit = latestEditTextStateRef.current;
-    if (
-      parked
-      && edit
-      && parked.entry.id === entry.id
-      && edit.entryId === entry.id
-      && parked.ownerBindingKey === currentBindingKey
-      && edit.ownerBindingKey === currentBindingKey
-      && isDraftBindingStillOwned(parked.ownerBindingKey, parked.accountStamp)
-      && isDraftBindingStillOwned(edit.ownerBindingKey, edit.accountStamp)
-    ) {
-      setOpenEntryState(parked);
-      setParkedEditBase(null);
+    if (latestOpenEntryStateRef.current?.entry.id === entry.id) return;
+    // Focus that was in the menu moves into the detail; focus in the composer stays.
+    if (focusIsInMenu()) focusDetailOnOpenRef.current = true;
+    holdOpenEdit();
+    setMissingEntryId(null);
+    const held = readHeldEdit(entry.id);
+    if (held) {
+      setOpenEntryState({ entry: held.base, ownerKey: held.ownerKey, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp });
+      setEditTextState({ entryId: entry.id, ownerBindingKey: held.ownerBindingKey, accountStamp: held.accountStamp, text: held.text });
+      setHeldEdits((current) => withoutHeldEdit(current, entry.id));
       return;
     }
-    setParkedEditBase(null);
-    setMissingEntryId(null);
-    setOpenEntryState({ entry, ownerBindingKey: currentBindingKey, accountStamp: stamp });
+    setOpenEntryState({ entry, ownerKey: currentOwnerKey, ownerBindingKey: currentBindingKey, accountStamp: stamp });
     setEditTextState({ entryId: entry.id, ownerBindingKey: currentBindingKey, accountStamp: stamp, text: entry.text });
-  }, [currentBindingKey, setHighlightedIdForBinding]);
+  }, [currentBindingKey, currentOwnerKey, focusIsInMenu, holdOpenEdit, readHeldEdit, setHighlightedIdForBinding]);
 
   /** Leave the detail; an unsaved edit is kept for when the row opens again. */
   const leaveDetail = useCallback(() => {
     const current = latestOpenEntryStateRef.current;
-    if (current && hasUnsavedEdit(current.entry.id)) {
-      setParkedEditBase(current);
-    } else {
-      setEditTextState(null);
-    }
+    // Focus that was in the detail goes back to the row it showed.
+    if (current && focusIsInMenu()) focusRowAfterDetailRef.current = current.entry.id;
+    holdOpenEdit();
+    setEditTextState(null);
     setOpenEntryState(null);
-  }, [hasUnsavedEdit]);
+  }, [focusIsInMenu, holdOpenEdit]);
 
   /**
    * Keys from the composer while the menu is open. Escape always dismisses
@@ -1611,6 +1756,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     key: string;
     metaKey: boolean;
     ctrlKey: boolean;
+    repeat?: boolean;
   }): boolean => {
     if (!effectiveMenuOpen || !menuOpenRef.current) return false;
     if (event.key === "Escape") {
@@ -1632,19 +1778,24 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setHighlightedIdForBinding(currentBindingKey, accountReadStamp(), visibleEntries[nextIndex]?.id ?? null);
       return true;
     }
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && highlightedEntry) {
-      void attach(highlightedEntry);
-      return true;
-    }
-    if (event.key === "Enter" && highlightedEntry) {
-      openDetail(highlightedEntry);
-      return true;
-    }
-    if (event.key === "Backspace" && (event.metaKey || event.ctrlKey) && highlightedEntry) {
+    const rowKey = event.key === "Enter" || (event.key === "Backspace" && (event.metaKey || event.ctrlKey));
+    if (!rowKey || !highlightedEntry) return false;
+    // A held key repeats: only the first press acts, so one press never
+    // deletes or opens a second row.
+    if (event.repeat) return true;
+    // The row must still be the highlighted one on screen and in the list.
+    const shown = menuRef.current?.querySelector(`[data-draft-row="${CSS.escape(highlightedEntry.id)}"]`);
+    if (!shown || !latestEntriesRef.current.some((entry) => entry.id === highlightedEntry.id)) return true;
+    if (event.key === "Backspace") {
       void remove(highlightedEntry);
       return true;
     }
-    return false;
+    if (event.metaKey || event.ctrlKey) {
+      void attach(highlightedEntry);
+      return true;
+    }
+    openDetail(highlightedEntry);
+    return true;
   }, [attach, currentBindingKey, effectiveMenuOpen, highlightedEntry, leaveDetail, openDetail, openEntry, remove, setHighlightedIdForBinding, updateMenuOpen, visibleEntries]);
 
   useImperativeHandle(ref, () => ({
@@ -1686,6 +1837,80 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     row?.scrollIntoView?.({ block: "nearest" });
   }, [highlightedRowId]);
 
+  // Focus follows the panel: into the detail it opened, back to the row it
+  // left (else the highlighted row, the first row, the search, the menu).
+  const openEntryId = openEntry?.id ?? null;
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!effectiveMenuOpen || !menu) return;
+    if (openEntryId) {
+      if (!focusDetailOnOpenRef.current) return;
+      focusDetailOnOpenRef.current = false;
+      const field = menu.querySelector<HTMLTextAreaElement>("[data-draft-detail] textarea");
+      field?.focus();
+      field?.setSelectionRange(field.value.length, field.value.length);
+      return;
+    }
+    const rowId = focusRowAfterDetailRef.current;
+    if (!rowId) return;
+    focusRowAfterDetailRef.current = null;
+    const previewOf = (id: string | null | undefined) => (
+      id ? menu.querySelector<HTMLElement>(`[data-draft-row="${CSS.escape(id)}"] [data-draft-preview]`) : null
+    );
+    const target = previewOf(rowId)
+      ?? previewOf(highlightedRowId)
+      ?? menu.querySelector<HTMLElement>("[data-draft-preview]")
+      ?? menu.querySelector<HTMLElement>("input[type=search]")
+      ?? menu;
+    target.focus();
+  }, [effectiveMenuOpen, highlightedRowId, openEntryId]);
+
+  // A button that had focus can go away after its action (a save hides
+  // "Save changes"): focus then falls to the page, where Escape and the
+  // arrows do nothing. It goes back into the menu: the opened draft's text,
+  // else the highlighted row.
+  const focusInMenuRef = useRef(false);
+  const openSaveDirty = openEntry != null && editText !== openEntry.text;
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!effectiveMenuOpen || !menu || !focusInMenuRef.current) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const target = menu.querySelector<HTMLElement>("[data-draft-detail] textarea")
+      ?? (highlightedRowId
+        ? menu.querySelector<HTMLElement>(`[data-draft-row="${CSS.escape(highlightedRowId)}"] [data-draft-preview]`)
+        : null)
+      ?? menu.querySelector<HTMLElement>("[data-draft-preview]")
+      ?? menu;
+    target.focus();
+  }, [busy, effectiveMenuOpen, highlightedRowId, openEntryId, openLiveState, openSaveDirty, detachedEditCount, entries.length]);
+  useEffect(() => {
+    if (!effectiveMenuOpen) focusInMenuRef.current = false;
+  }, [effectiveMenuOpen]);
+
+  // Closing the menu gives focus back to where it was when the menu opened,
+  // when the close left it nowhere (it was inside the menu).
+  const menuWasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = menuWasOpenRef.current;
+    menuWasOpenRef.current = effectiveMenuOpen;
+    if (effectiveMenuOpen && !wasOpen) {
+      const active = document.activeElement;
+      focusReturnRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+      return;
+    }
+    if (effectiveMenuOpen || !wasOpen) return;
+    const target = focusReturnRef.current;
+    focusReturnRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    if (!draftsVisibleRef.current) return;
+    const fallback = rootRef.current?.querySelector<HTMLElement>("[data-drafts-count-button]")
+      ?? rootRef.current?.querySelector<HTMLElement>("button:not(:disabled)")
+      ?? null;
+    (target?.isConnected ? target : fallback)?.focus();
+  }, [effectiveMenuOpen]);
+
   // The buttons read only facts about the draft (empty or not), so they skip
   // the keystrokes that do not change them. The bookmark saves (or, with an
   // empty composer, opens the list); the count beside it always opens the
@@ -1716,6 +1941,8 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             error && !effectiveMenuOpen && "text-red-300/80",
             saveReceiptVisible && "text-emerald-200/80",
             "disabled:cursor-not-allowed disabled:opacity-35",
+            // A save in flight stays easy to see: a second press waits on it.
+            busy && "disabled:cursor-wait disabled:opacity-90",
           )}
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => void save()}
@@ -1729,25 +1956,27 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           )}
         </button>
       </SmartTooltip>
-      {entries.length > 0 ? (
+      {entries.length + detachedEditCount > 0 ? (
         <SmartTooltip
           forceEnabled
           content={{
             label: "Open drafts",
-            description: needsYouCount > 0
-              ? `${needsYouCount} send${needsYouCount === 1 ? " needs" : "s need"} you.`
-              : "Find, preview and reopen saved drafts and scheduled sends.",
+            description: detachedEditCount > 0
+              ? `${detachedEditCount} unsaved edit${detachedEditCount === 1 ? " waits" : "s wait"} for you.`
+              : needsYouCount > 0
+                ? `${needsYouCount} send${needsYouCount === 1 ? " needs" : "s need"} you.`
+                : "Find, preview and reopen saved drafts and scheduled sends.",
           }}
         >
           <button
             type="button"
-            aria-label={`Open drafts (${entries.length}${needsYouCount > 0 ? `, ${needsYouCount} need you` : ""})`}
+            aria-label={`Open drafts (${entries.length}${needsYouCount > 0 ? `, ${needsYouCount} need you` : ""}${detachedEditCount > 0 ? `, ${detachedEditCount} unsaved` : ""})`}
             aria-expanded={effectiveMenuOpen}
             aria-haspopup="dialog"
             data-drafts-count-button=""
             className={cn(
               "-ml-0.5 inline-flex h-7 min-w-[22px] items-center justify-center rounded-lg px-1 font-mono text-[10px] font-semibold tabular-nums transition-colors",
-              needsYouCount > 0
+              needsYouCount > 0 || detachedEditCount > 0
                 ? "text-amber-200/80 hover:bg-amber-400/[0.10]"
                 : "text-muted-fg/55 hover:bg-violet-500/[0.07] hover:text-violet-100/80",
               effectiveMenuOpen && "bg-violet-500/[0.09] text-violet-100/85",
@@ -1755,12 +1984,12 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
             onPointerDown={(event) => event.preventDefault()}
             onClick={toggleList}
           >
-            {entries.length}
+            {entries.length + detachedEditCount}
           </button>
         </SmartTooltip>
       ) : null}
     </div>
-  ) : null), [busy, disabled, effectiveMenuOpen, entries.length, error, hasComposerContent, needsYouCount, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel, toggleList]);
+  ) : null), [busy, detachedEditCount, disabled, effectiveMenuOpen, entries.length, error, hasComposerContent, needsYouCount, nothingToShow, renderButton, save, saveReceiptKey, saveReceiptVisible, shortcutLabel, toggleList]);
 
   const modLabel = shortcutLabel.replace(/\+?S$/i, "").replace(/\+$/, "") || "Ctrl";
   const rowOpenBlock = (entry: DraftEntry): string | null => {
@@ -1799,6 +2028,31 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
           data-drafts-menu=""
           role="dialog"
           aria-label="Drafts"
+          tabIndex={-1}
+          onFocus={() => { focusInMenuRef.current = true; }}
+          onBlur={(event) => {
+            // Focus that moves out of the menu (not one that just disappears) is gone.
+            const next = event.relatedTarget as Node | null;
+            if (next && !menuRef.current?.contains(next)) focusInMenuRef.current = false;
+          }}
+          onKeyDown={(event) => {
+            // The detail and the search handle their own keys first.
+            if (event.defaultPrevented) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              updateMenuOpen(false);
+              return;
+            }
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            const target = event.target as HTMLElement | null;
+            if (!target?.hasAttribute("data-draft-preview")) return;
+            const previews = Array.from(menuRef.current?.querySelectorAll<HTMLElement>("[data-draft-preview]") ?? []);
+            const next = previews[previews.indexOf(target) + (event.key === "ArrowDown" ? 1 : -1)];
+            if (!next) return;
+            event.preventDefault();
+            next.focus();
+          }}
           className="pointer-events-auto absolute flex max-h-[min(560px,calc(100vh-32px))] w-[min(380px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-fg/[0.09] bg-(color:--work-popover-bg) shadow-[0_24px_72px_-28px_rgba(0,0,0,0.95)] backdrop-blur-2xl"
           style={{ left: menuPosition.left, top: menuPosition.top }}
         >
@@ -1811,7 +2065,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               busy={busy}
               busyAction={busyAction}
               liveState={openLiveState}
-              latestText={openLiveState === "changed" && liveOpenEntry ? liveOpenEntry.text : null}
+              latestEntry={openLiveState === "changed" && liveOpenEntry ? liveOpenEntry : null}
               openBlockedReason={composerOccupied
                 ? COMPOSER_NOT_EMPTY_MESSAGE
                 : draftAttachmentsUnavailable(openEntry)
@@ -1835,8 +2089,15 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               onAttach={(entry) => { void attach(entry); }}
               onSendNow={(entry) => { void sendNow(entry); }}
               onDuplicate={(entry) => { void duplicate(entry); }}
+              onSaveAsNew={(entry, text) => { void duplicate(entry, text); }}
               onSchedule={onRequestSchedule ? (entry) => {
                 if (hasUnsavedEdit(entry.id)) return;
+                // A send from here cannot read images that live on another computer.
+                if (draftAttachmentsUnavailable(entry)) {
+                  const owner = readCurrentOwner();
+                  setMutationError(owner, IMAGES_ELSEWHERE_MESSAGE, owner.accountStamp, true);
+                  return;
+                }
                 onRequestSchedule(entry);
                 setOpenEntryState(null);
                 setEditTextState(null);
@@ -1926,6 +2187,23 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
+                {detachedEdits.length ? (
+                  <div role="group" aria-label="Unsaved edits">
+                    <div className="sticky top-0 z-[1] bg-(color:--work-popover-bg) px-2 pb-1 pt-2 font-sans text-[9.5px] font-semibold uppercase tracking-wide text-amber-200/60">
+                      Unsaved edits
+                      <span className="ml-1.5 font-mono tabular-nums opacity-70">{detachedEdits.length}</span>
+                    </div>
+                    {detachedEdits.map((held) => (
+                      <DetachedEditRow
+                        key={held.base.id}
+                        id={held.base.id}
+                        text={held.text}
+                        onPreview={() => openDetail(held.base)}
+                        onDiscard={() => setHeldEdits((current) => withoutHeldEdit(current, held.base.id))}
+                      />
+                    ))}
+                  </div>
+                ) : null}
                 {visibleSections.length ? visibleSections.map((section) => (
                   <div key={section.key} role="group" aria-label={section.label}>
                     <div className="sticky top-0 z-[1] bg-(color:--work-popover-bg) px-2 pb-1 pt-2 font-sans text-[9.5px] font-semibold uppercase tracking-wide text-muted-fg/45">
@@ -1965,7 +2243,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
                       {busy ? "Loading…" : "Try again"}
                     </button>
                   </div>
-                ) : (
+                ) : detachedEdits.length ? null : (
                   <div className="px-3 py-7 text-center">
                     <BookmarkSimple size={18} className="mx-auto text-muted-fg/28" aria-hidden />
                     <div className="mt-2 font-sans text-[11px] text-fg/60">

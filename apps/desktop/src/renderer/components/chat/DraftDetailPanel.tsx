@@ -41,8 +41,11 @@ export type DraftDetailPanelProps = {
   busy: boolean;
   busyAction: DraftBusyAction | null;
   liveState: DraftLiveState;
-  /** The latest copy when another device changed this row; null otherwise. */
-  latestText: string | null;
+  /**
+   * The newer version when another device changed this row's text; null
+   * otherwise. "Replace with mine" saves over exactly this version.
+   */
+  latestEntry: DraftEntry | null;
   /** Why "Open in composer" cannot run now (composer not empty, images elsewhere); null when it can. */
   openBlockedReason: string | null;
   /** The machine whose runtime holds this row's images. */
@@ -58,6 +61,8 @@ export type DraftDetailPanelProps = {
   onAttach: (entry: DraftEntry) => void;
   onSendNow: (entry: DraftEntry) => void;
   onDuplicate: (entry: DraftEntry) => void;
+  /** Keep this text as a new draft; offered when the row is gone. */
+  onSaveAsNew: (entry: DraftEntry, text: string) => void;
   /** Absent hides the schedule action. */
   onSchedule?: ((entry: DraftEntry) => void) | undefined;
 };
@@ -81,7 +86,7 @@ export function DraftDetailPanel({
   busy,
   busyAction,
   liveState,
-  latestText,
+  latestEntry,
   openBlockedReason,
   composerMachineBinding,
   shortcutLabel,
@@ -93,6 +98,7 @@ export function DraftDetailPanel({
   onAttach,
   onSendNow,
   onDuplicate,
+  onSaveAsNew,
   onSchedule,
 }: DraftDetailPanelProps) {
   const scheduled = isScheduledEntry(entry);
@@ -131,6 +137,12 @@ export function DraftDetailPanel({
     ? null
     : savedOnlyReason ?? openBlockedReason;
   const canSave = dirty && !gone && !busy;
+  // An edit over a version that changed elsewhere replaces the version shown.
+  const saveTarget = latestEntry ?? entry;
+  const copyBlockedReason = imagesElsewhere
+    ? "These images are on the computer where this draft was made. Connect to it, or copy the text."
+    : null;
+  const canSaveAsNew = gone && !busy && text.trim().length > 0 && copyBlockedReason === null;
   const canOpen = attachable && openReason === null && !busy;
 
   const copyText = () => {
@@ -162,7 +174,8 @@ export function DraftDetailPanel({
     if (event.key.toLowerCase() === "s" && isModKey(event) && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      if (canSave) onSaveEdit(entry, text);
+      if (canSave) onSaveEdit(saveTarget, text);
+      else if (canSaveAsNew) onSaveAsNew(entry, text);
       return;
     }
     if (event.key === "Enter" && isModKey(event)) {
@@ -237,20 +250,28 @@ export function DraftDetailPanel({
               id: `draft-gone-${entry.id}`,
               tone: "warning",
               title: "This draft was opened, sent or deleted on another device.",
-              detail: "Your text is still here. Copy it before you leave.",
+              detail: "Your text is still here. Save it as a new draft or copy it.",
             }}
           />
-        ) : liveState === "changed" && latestText !== null ? (
-          <Banner
-            layout="inline"
-            style={{ marginTop: 6 }}
-            model={{
-              id: `draft-changed-${entry.id}`,
-              tone: "info",
-              title: "Another device changed this draft.",
-              detail: "Save replaces their version with yours. Copy yours first if you want both.",
-            }}
-          />
+        ) : liveState === "changed" && latestEntry !== null ? (
+          <>
+            <Banner
+              layout="inline"
+              style={{ marginTop: 6 }}
+              model={{
+                id: `draft-changed-${entry.id}`,
+                tone: "info",
+                title: "Another device changed this draft.",
+                detail: "Replace with mine saves your text over the version below. Copy yours first if you want both.",
+              }}
+            />
+            <div className="mt-1.5 rounded-lg border border-fg/[0.07] bg-black/15 px-2.5 py-1.5" data-draft-latest-version="">
+              <div className="font-sans text-[9.5px] font-semibold uppercase tracking-wide text-muted-fg/45">Their version</div>
+              <div className="mt-0.5 max-h-24 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11px] leading-4 text-fg/65">
+                {latestEntry.text || "(no text)"}
+              </div>
+            </div>
+          </>
         ) : null}
 
         <div className="mt-1.5 flex min-h-6 flex-wrap items-center gap-1 font-sans text-[10px] text-muted-fg/50">
@@ -260,7 +281,7 @@ export function DraftDetailPanel({
               Discard
             </button>
           ) : null}
-          {liveState === "changed" && latestText !== null ? (
+          {liveState === "changed" && latestEntry !== null ? (
             <button type="button" className="rounded-md px-1.5 py-0.5 hover:bg-fg/[0.05] hover:text-fg/75" onClick={onLoadLatest}>
               Use their version
             </button>
@@ -379,22 +400,35 @@ export function DraftDetailPanel({
           </div>
         ) : null}
         <div className="flex flex-wrap items-center gap-1">
-          {dirty || busyAction === "save-edit" ? (
+          {gone ? (
+            <button
+              type="button"
+              disabled={!canSaveAsNew}
+              title={copyBlockedReason ?? `Save this text as a new draft (${shortcutLabel})`}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg/[0.10] px-2.5 font-sans text-[11px] font-semibold text-fg/90 transition-colors hover:bg-fg/[0.15] disabled:cursor-not-allowed disabled:opacity-45"
+              onClick={() => onSaveAsNew(entry, text)}
+            >
+              {busyAction === "duplicate" ? <SpinnerGap size={12} className="animate-spin" aria-hidden /> : null}
+              {busyAction === "duplicate" ? "Saving…" : "Save as new draft"}
+            </button>
+          ) : dirty || busyAction === "save-edit" ? (
             <button
               type="button"
               disabled={!canSave}
-              title={`Save changes (${shortcutLabel})`}
+              title={latestEntry
+                ? `Save your text over their version (${shortcutLabel})`
+                : `Save changes (${shortcutLabel})`}
               className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg/[0.10] px-2.5 font-sans text-[11px] font-semibold text-fg/90 transition-colors hover:bg-fg/[0.15] disabled:cursor-not-allowed disabled:opacity-45"
-              onClick={() => onSaveEdit(entry, text)}
+              onClick={() => onSaveEdit(saveTarget, text)}
             >
               {busyAction === "save-edit" ? <SpinnerGap size={12} className="animate-spin" aria-hidden /> : null}
-              {busyAction === "save-edit" ? "Saving…" : "Save changes"}
+              {busyAction === "save-edit" ? "Saving…" : latestEntry ? "Replace with mine" : "Save changes"}
             </button>
           ) : null}
           <button
             type="button"
-            disabled={busy || savedOnlyReason !== null}
-            title={savedOnlyReason ?? "Make a plain draft copy"}
+            disabled={busy || savedOnlyReason !== null || copyBlockedReason !== null}
+            title={savedOnlyReason ?? copyBlockedReason ?? "Make a plain draft copy"}
             className={secondaryButton}
             onClick={() => onDuplicate(entry)}
           >
@@ -404,8 +438,8 @@ export function DraftDetailPanel({
           {onSchedule ? (
             <button
               type="button"
-              disabled={busy || savedOnlyReason !== null}
-              title={savedOnlyReason ?? undefined}
+              disabled={busy || savedOnlyReason !== null || copyBlockedReason !== null}
+              title={savedOnlyReason ?? copyBlockedReason ?? undefined}
               className={secondaryButton}
               onClick={() => onSchedule(entry)}
             >

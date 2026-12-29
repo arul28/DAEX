@@ -129,6 +129,7 @@ export function DraftListRow({
         type="button"
         className="min-w-0 flex-1 rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-violet-400/50"
         aria-label={`Preview: ${label}`}
+        data-draft-preview=""
         onPointerDown={(event) => event.preventDefault()}
         onClick={onPreview}
       >
@@ -205,6 +206,58 @@ export function DraftListRow({
           <Trash size={12} aria-hidden />
         </button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * An unsaved edit whose draft is gone from the list (opened, sent or deleted
+ * on another device, or deleted here). The text lives only in this pane's
+ * memory; the row opens it to copy it or save it as a new draft.
+ */
+export function DetachedEditRow({
+  id,
+  text,
+  onPreview,
+  onDiscard,
+}: {
+  id: string;
+  text: string;
+  onPreview: () => void;
+  onDiscard: () => void;
+}) {
+  const label = text.trim().split("\n")[0]?.trim() || "Untitled edit";
+  return (
+    <div
+      data-draft-row={id}
+      className="group flex scroll-mt-8 scroll-mb-1 items-center gap-2.5 rounded-xl px-2 py-1.5 transition-colors hover:bg-fg/[0.04]"
+    >
+      <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-400/20 bg-amber-400/[0.08] text-amber-300/90">
+        <NotePencil size={15} aria-hidden />
+      </span>
+      <button
+        type="button"
+        className="min-w-0 flex-1 rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-violet-400/50"
+        aria-label={`Preview unsaved edit: ${label}`}
+        data-draft-preview=""
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={onPreview}
+      >
+        <div className="truncate font-sans text-[11.5px] leading-5 text-fg/82">{label}</div>
+        <div className="truncate font-mono text-[9.5px] leading-4 text-amber-200/70">
+          Its draft is gone. Open to copy it or save it as new.
+        </div>
+      </button>
+      <button
+        type="button"
+        aria-label={`Discard unsaved edit: ${label}`}
+        title="Discard this edit"
+        className="inline-flex h-7 shrink-0 items-center rounded-lg px-2 font-sans text-[10.5px] font-medium text-muted-fg/50 opacity-0 transition-[opacity,color,background-color] hover:bg-red-500/10 hover:text-red-300/80 focus-visible:opacity-100 group-hover:opacity-100"
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={onDiscard}
+      >
+        Discard
+      </button>
     </div>
   );
 }

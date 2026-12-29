@@ -251,7 +251,7 @@ import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserM
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
-import { browserMockDraftsDelayMs, browserMockDraftsListFails, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
+import { browserMockDraftsDelayMs, browserMockDraftsEditFails, browserMockDraftsListFails, browserMockDraftsSaveFails, browserMockSeedDrafts, scheduleBrowserMockAccountSwitch, scheduleBrowserMockDraftsRemoteChange } from "./browserMockDrafts";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -8916,6 +8916,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   const browserMockPersonalChats: any[] = browserMockSeedPersonalChats();
   const browserMockDrafts: DraftEntry[] = browserMockSeedDrafts();
   scheduleBrowserMockDraftsRemoteChange(browserMockDrafts);
+  scheduleBrowserMockAccountSwitch();
   const browserMockDraftsWait = () => new Promise<void>((resolve) => { window.setTimeout(resolve, browserMockDraftsDelayMs()); });
 
   /**
@@ -12551,6 +12552,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           _pin?: OpenProjectBinding | null,
         ): Promise<DraftEntry | null> => {
           await browserMockDraftsWait();
+          if (browserMockDraftsEditFails()) throw new Error("The runtime did not answer. Your edit is still here.");
           const index = browserMockDrafts.findIndex((entry) => entry.id === args.id);
           if (index < 0) return null;
           const current = browserMockDrafts[index]!;

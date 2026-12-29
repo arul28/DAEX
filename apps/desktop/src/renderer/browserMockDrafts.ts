@@ -9,7 +9,9 @@ import type { AgentChatFileRef, DraftEntry } from "../shared/types";
  *   whose images live on another machine.
  * - `?mockDraftsSlow`: every draft call waits 1.5 s, to see the busy state.
  * - `?mockDraftsListError`: the list call fails, to see the error state.
+ * - `?mockDrafts=one`: only the one-image draft, so a remote take empties the list.
  * - `?mockDraftsSaveError`: saving a new draft fails, to see a failed save.
+ * - `?mockDraftsEditError`: saving an edit of a draft fails.
  * - `?mockDraftsRemote=<seconds>`: that long after load, "another device"
  *   rewrites the plain draft about the price formatter and takes the
  *   one-image draft, then the window gets focus (which re-reads the list).
@@ -48,6 +50,10 @@ export function browserMockDraftsDelayMs(): number {
 
 export function browserMockDraftsSaveFails(): boolean {
   return flag("mockDraftsSaveError");
+}
+
+export function browserMockDraftsEditFails(): boolean {
+  return flag("mockDraftsEditError");
 }
 
 export function browserMockDraftsListFails(): boolean {
@@ -207,6 +213,7 @@ export function browserMockSeedDrafts(): DraftEntry[] {
       targetSessionId: "mock-session-claude-1",
     },
   ];
+  if (variant === "one") return entries.filter((entry) => entry.id === "mock-draft-one-image");
   if (variant === "many") {
     for (let index = 0; index < 9; index += 1) {
       entries.push({
@@ -239,5 +246,26 @@ export function scheduleBrowserMockDraftsRemoteChange(drafts: DraftEntry[]): voi
     const taken = drafts.findIndex((entry) => entry.id === "mock-draft-one-image");
     if (taken >= 0) drafts.splice(taken, 1);
     window.dispatchEvent(new Event("focus"));
+  }, seconds * 1000);
+}
+
+/**
+ * Stand in for an account change: `?mockDraftsAccountSwitch=<seconds>` signs
+ * the mock account out after that delay and back in 2 s later, so the page
+ * ends signed in and nothing stays in local storage.
+ */
+export function scheduleBrowserMockAccountSwitch(): void {
+  const seconds = Number(param("mockDraftsAccountSwitch"));
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  const reread = () => {
+    void import("./lib/account").then(({ fetchAccountStatus }) => fetchAccountStatus({ force: true }));
+  };
+  window.setTimeout(() => {
+    window.localStorage.setItem("ade.mock.account", "out");
+    reread();
+    window.setTimeout(() => {
+      window.localStorage.removeItem("ade.mock.account");
+      reread();
+    }, 2000);
   }, seconds * 1000);
 }
