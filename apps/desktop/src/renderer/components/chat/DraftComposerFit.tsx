@@ -43,7 +43,11 @@ export function DraftComposerFit({ active, className, children }: {
     const observer = new ResizeObserver(() => fit(frame));
     observerRef.current = observer;
     observedRef.current = [];
+    // The scene hides or shows the logo with no commit here, and a hidden logo may not change any size.
+    const scene = new MutationObserver(() => fit(frame));
+    scene.observe(document.documentElement, { attributeFilter: ["data-scene", "data-scene-pending"] });
     return () => {
+      scene.disconnect();
       observer.disconnect();
       observerRef.current = null;
       observedRef.current = [];
@@ -80,6 +84,12 @@ function essentialRows(frame: HTMLElement): HTMLElement[] {
   return rows.slice(first, Math.max(first, last) + 1);
 }
 
+/** A scene picture hides the logo by itself, also while the picture is on its way (`scene.css`). */
+function sceneHidesMark(): boolean {
+  const root = document.documentElement;
+  return root.dataset.scene === "image" || root.hasAttribute("data-scene-pending");
+}
+
 function fit(frame: HTMLElement): void {
   const rows = essentialRows(frame);
   const first = rows[0];
@@ -88,8 +98,7 @@ function fit(frame: HTMLElement): void {
   if (!first || !last || !editor || frame.clientHeight === 0) return;
   const rest = last.offsetTop + last.offsetHeight - first.offsetTop - editor.offsetHeight + BOTTOM_MARGIN_PX;
   const room = frame.clientHeight - rest;
-  // A scene picture hides the logo by itself.
-  const markRow = document.documentElement.dataset.scene === "image" ? 0 : MARK_ROW_PX;
+  const markRow = sceneHidesMark() ? 0 : MARK_ROW_PX;
   const markFits = room - markRow >= EDITOR_CAP_WITH_MARK_PX;
   const cap = Math.max(EDITOR_CAP_FLOOR_PX, Math.min(EDITOR_CAP_PX, Math.floor(markFits ? room - markRow : room)));
   const state = markFits ? "" : room >= EDITOR_CAP_FLOOR_PX ? "compact" : "scroll";
