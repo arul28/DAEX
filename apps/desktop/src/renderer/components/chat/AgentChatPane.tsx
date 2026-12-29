@@ -10058,8 +10058,11 @@ function AgentChatPaneContent({
   const summaryUnconfirmed = selectedSession != null && unconfirmedSummarySessionId === selectedSession.sessionId;
   const lockSessionReasoningEffortRef = useRef(lockSessionReasoningEffort);
   lockSessionReasoningEffortRef.current = lockSessionReasoningEffort;
+  const effortPicked = pickedEffort !== null
+    && pickedEffort.sessionId === selectedSessionId && pickedEffort.effort === reasoningEffort;
   const sessionEffortUnread = composerHasChat
     && reasoningEffort === null
+    && !effortPicked
     && (!selectedSession || (selectedSession.reasoningEffort === undefined && (summaryNotRead || summaryUnconfirmed)));
   // The row's effort stands in for display only: a send never carries it
   // (`buildDeferredSessionUpdate`), since the row can trail the chat.
@@ -10072,8 +10075,6 @@ function AgentChatPaneContent({
   // with none named, the chat runs on its own.
   const sessionEffortConfirmed = Boolean(selectedSession) && !sessionEffortUnread
     && !summaryNotRead && !summaryUnconfirmed;
-  const effortPicked = pickedEffort !== null
-    && pickedEffort.sessionId === selectedSessionId && pickedEffort.effort === reasoningEffort;
   // A launch says which effort it runs on, and an away computer may never
   // answer: both keep showing the model's default.
   const reasoningEffortLoading = sessionEffortUnread
@@ -10733,6 +10734,7 @@ function AgentChatPaneContent({
       // its effort over a model switch, so the box follows it until one is picked
       // here. The control marks a level that the new model does not have.
       if (session.reasoningEffort !== undefined && pickedEffortRef.current?.sessionId !== session.sessionId) {
+        composerEffortSessionIdRef.current = session.sessionId;
         setReasoningEffort(session.reasoningEffort);
       }
       return;
@@ -22058,7 +22060,7 @@ function AgentChatPaneContent({
     // loading (or another chat's) must not let the default overwrite it.
     const summaryLoaded = selectedSession?.sessionId === sessionId && sessionEffortConfirmed;
     const sessionEffort = summaryLoaded ? selectedSession?.reasoningEffort ?? null : null;
-    const sendEffort = modelPicked || effortPicked || sessionEffortConfirmed || unfinishedSwitch
+    const sendEffort = effortPicked || sessionEffortConfirmed || unfinishedSwitch
       ? reasoningEffort ?? (summaryLoaded && sessionEffort === null ? effectiveReasoningEffort : null)
       : null;
     const reasoningChanged = sendEffort !== null && (
