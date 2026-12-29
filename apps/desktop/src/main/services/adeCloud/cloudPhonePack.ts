@@ -1040,14 +1040,8 @@ export function detectUnambiguousScheme(
 ): string | undefined {
   if (expo) return undefined;
   const normalizedSub = sub ? sub.replace(/\\/g, "/").replace(/\/+$/, "") : "";
-  const isXcodeproj = /\.xcodeproj$/i.test(normalizedSub);
-  const isXcworkspace = /\.xcworkspace$/i.test(normalizedSub);
-  const folderPrefix = isXcodeproj || isXcworkspace
-    ? (() => {
-        const dir = path.posix.dirname(normalizedSub);
-        return dir === "." ? "" : `${dir}/`;
-      })()
-    : normalizedSub ? `${normalizedSub}/` : "";
+  const isNamedBundle = /\.(?:xcodeproj|xcworkspace)$/i.test(normalizedSub);
+  const folderPrefix = !isNamedBundle && normalizedSub ? `${normalizedSub}/` : "";
 
   const candidates = new Map<string, { projectPath: string; name: string; relFile: string }>();
   const projectsBySchemeName = new Map<string, Set<string>>();
@@ -1065,7 +1059,9 @@ export function detectUnambiguousScheme(
 
   for (const file of files) {
     if (!file.endsWith(".xcscheme")) continue;
-    if (isXcodeproj) {
+    // When `--path` explicitly names an `.xcodeproj` or `.xcworkspace`, keep scheme inference scoped strictly
+    // to that bundle so an unrelated sibling project's shared scheme can never override it.
+    if (isNamedBundle) {
       if (!file.startsWith(`${normalizedSub}/xcshareddata/xcschemes/`)) continue;
       const tail = file.slice(`${normalizedSub}/xcshareddata/xcschemes/`.length);
       if (tail.includes("/")) continue;
@@ -1133,7 +1129,7 @@ export async function planProject(root: string, requested?: string, signal?: Abo
   return {
     sub,
     expo,
-    prepare: (prepareSignal?: AbortSignal) => preparePlanned(root, project, sub, expo, requested, prepareSignal ?? signal),
+    prepare: (prepareSignal?: AbortSignal) => preparePlanned(root, project, sub, expo, requested, prepareSignal ?? signal, { checkMembershipBeforePack: true }),
     pack: (packSignal?: AbortSignal) => packPlanned(root, project, sub, expo, requested, packSignal ?? signal),
   };
 }
@@ -1816,6 +1812,15 @@ async function relistVerifiedProject(
   return nextProject;
 }
 
+function sameProjectListing(a: ProjectFiles, b: ProjectFiles): boolean {
+  if (a.files.length !== b.files.length || a.lf.size !== b.lf.size || a.modes.size !== b.modes.size) return false;
+  const setA = new Set(a.files);
+  for (const file of b.files) if (!setA.has(file)) return false;
+  for (const file of b.lf) if (!a.lf.has(file)) return false;
+  for (const [file, mode] of b.modes) if (a.modes.get(file) !== mode) return false;
+  return true;
+}
+
 async function preparePlanned(
   root: string,
   project: ProjectFiles,
@@ -1823,6 +1828,7 @@ async function preparePlanned(
   expo: boolean,
   requested?: string,
   prepareSignal?: AbortSignal,
+  options: { checkMembershipBeforePack?: boolean } = {},
 ): Promise<PreparedProject> {
   let initialProject = project;
   let initialAttempt = 0;
@@ -1851,19 +1857,38 @@ async function preparePlanned(
       if (activeSignal?.aborted) return Promise.reject(abortError(activeSignal));
       if (!packedPromise) {
         const attemptPromise = (async () => {
-          // One fresh listing for either a disappearing source or a content change. A second
+          // One fresh listing for either a disappearing source or a content/membership change. A second
           // change can still be sent without build reuse, but a missing input must fail.
           let currentProject = prepared.projectFiles;
           let currentPre = pre;
+          let needPreHash = false;
+          if (options.checkMembershipBeforePack) {
+            // Lazy `packTar()` may run after an async wait (e.g. phone boot), so check whether files were
+            // added or removed since `prepare()` before packing a stale listing.
+            const latestProject = await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
+            if (!sameProjectListing(currentProject, latestProject)) {
+              currentProject = latestProject;
+              needPreHash = true;
+            }
+          }
           for (let attempt = initialAttempt; ; attempt++) {
             let packed: Packed | undefined;
             let keep = false;
+            let relistedNext: ProjectFiles | null = null;
             try {
-              if (attempt > initialAttempt) {
+              if (attempt > initialAttempt || needPreHash) {
                 currentPre = await sourceContentFingerprintWithSnapshot(root, currentProject, activeSignal);
+                needPreHash = false;
               }
               packed = await packProjectFiles(root, currentProject, activeSignal);
-              const stable = await verifyFingerprintStability(root, currentProject, currentPre, activeSignal);
+              let stable = await verifyFingerprintStability(root, currentProject, currentPre, activeSignal);
+              if (stable) {
+                const postProject = await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
+                if (!sameProjectListing(currentProject, postProject)) {
+                  stable = false;
+                  relistedNext = postProject;
+                }
+              }
               if (stable || attempt > 0) {
                 if (currentProject !== initialProject) {
                   const refreshedMeta = projectMetadata(root, currentProject.files, sub, expo);
@@ -1883,7 +1908,8 @@ async function preparePlanned(
             } finally {
               if (packed && !keep) fs.rmSync(packed.file, { force: true });
             }
-            currentProject = await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
+            currentProject = relistedNext ?? await relistVerifiedProject(root, project.files, sub, expo, requested, activeSignal);
+            needPreHash = true;
           }
         })();
         packedPromise = attemptPromise;

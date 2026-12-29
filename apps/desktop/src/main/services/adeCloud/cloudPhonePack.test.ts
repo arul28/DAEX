@@ -408,6 +408,32 @@ describe("packApp: what goes up runs on the phone", () => {
 
     // Single valid runnable `.app` scheme succeeds.
     expect(detectUnambiguousScheme(dir, ["AppA.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme"], undefined, false)).toBe("Shared");
+
+    // When `--path` explicitly names an `.xcworkspace`, ignore unrelated sibling `.xcodeproj` schemes
+    // and only resolve schemes defined directly inside the selected workspace.
+    write("Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme", runnableXml);
+    write("App.xcworkspace/contents.xcworkspacedata", "<Workspace/>");
+    expect(
+      detectUnambiguousScheme(
+        dir,
+        ["App.xcworkspace/contents.xcworkspacedata", "Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme"],
+        "App.xcworkspace",
+        false,
+      ),
+    ).toBeUndefined();
+    write("App.xcworkspace/xcshareddata/xcschemes/App.xcscheme", runnableXml);
+    expect(
+      detectUnambiguousScheme(
+        dir,
+        [
+          "App.xcworkspace/contents.xcworkspacedata",
+          "App.xcworkspace/xcshareddata/xcschemes/App.xcscheme",
+          "Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme",
+        ],
+        "App.xcworkspace",
+        false,
+      ),
+    ).toBe("App");
   });
 
   it("guards stat caches against racy mtimes and Windows ctime, refreshes PreparedProject metadata on instability, and clears rejected packTar", async () => {
@@ -458,6 +484,28 @@ describe("packApp: what goes up runs on the phone", () => {
     expect(prepared.projectFiles.files).toContain("Shader.metal");
     const members = membersOf(packed.file);
     expect(members.get("Main.swift")?.data.toString("utf8")).toBe("let version = 2\n");
+
+    // Adding ONLY a new file between `plan.prepare()` and lazy `packTar()` (without touching existing files)
+    // must relist, include the new file in the archive, and refresh fingerprint + metadata.
+    const repo2 = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-added-only-"));
+    dirs.push(repo2);
+    fs.mkdirSync(path.join(repo2, "App.xcodeproj"), { recursive: true });
+    fs.writeFileSync(path.join(repo2, "App.xcodeproj", "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+    fs.writeFileSync(path.join(repo2, "Main.swift"), "let stable = 1\n");
+    const plan2 = await planProject(repo2);
+    const prepared2 = await plan2.prepare!();
+    const fp2 = prepared2.fingerprint;
+    expect(prepared2.count).toBe(2);
+    expect(prepared2.metal).toBe(false);
+    fs.writeFileSync(path.join(repo2, "Added.metal"), "kernel void added() {}\n");
+    const packed2 = await prepared2.packTar();
+    dirs.push(packed2.file);
+    expect(packed2.fingerprint).not.toBe(fp2);
+    expect(prepared2.fingerprint).toBe(packed2.fingerprint);
+    expect(prepared2.count).toBe(3);
+    expect(prepared2.metal).toBe(true);
+    expect(prepared2.projectFiles.files).toContain("Added.metal");
+    expect(membersOf(packed2.file).get("Added.metal")?.data.toString("utf8")).toBe("kernel void added() {}\n");
   }, 30_000);
 
   it("prepareNomacDeltaSync validateFresh detects racy same-length edits, additions, and deletions", async () => {

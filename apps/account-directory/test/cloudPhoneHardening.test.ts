@@ -149,6 +149,24 @@ describe("ADE Cloud iPhone hardening & provider contracts", () => {
     expect(await errorCode(capRefused)).toBe("spend_cap_reached");
     expect(stopCalls).toBe(0);
     expect(harness.row("select state from cloud_phones where phone_id = 'ses_keep'")).toEqual({ state: "live" });
+
+    // Finding 2: if another build holds `phone_start_claim`, swap refuses 409 phone_starting before stopping `ses_keep`.
+    harness.exec("update cloud_accounts set phone_start_claim = ? where user_id = ?", clock, OWNER);
+    const busyRefused = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], builds: ["metal"] }, headers);
+    expect([busyRefused.status, await errorCode(busyRefused)]).toEqual([409, "phone_starting"]);
+    expect(stopCalls).toBe(0);
+    expect(harness.row("select state from cloud_phones where phone_id = 'ses_keep'")).toEqual({ state: "live" });
+
+    // Finding 1: with a sibling live slot and only 1.5 phone-minutes left across 2 equal-rate phones (extra credits off),
+    // swap preflights sharedAllowedMinutes and refuses 402 phone_credits_out before stopping `ses_keep`, releasing the claim.
+    harness.exec("update cloud_accounts set phone_start_claim = null, included_milli = 6500, used_milli = 5000, extra_enabled = 0 where user_id = ?", OWNER);
+    harness.exec("update cloud_phone_beta set max_phones = 2 where user_id = ?", OWNER);
+    seedPhone("ses_sibling", 0, clock, "live", true, { provider: "nomac", slot: "two" });
+    const sharedCreditsRefused = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], builds: ["metal"] }, headers);
+    expect([sharedCreditsRefused.status, await errorCode(sharedCreditsRefused)]).toEqual([402, "phone_credits_out"]);
+    expect(stopCalls).toBe(0);
+    expect(harness.row("select state from cloud_phones where phone_id = 'ses_keep'")).toEqual({ state: "live" });
+    expect(harness.row("select phone_start_claim from cloud_accounts where user_id = ?", OWNER)).toEqual({ phone_start_claim: null });
   });
 
   it("build.start still enforces pause and clamps timeoutSeconds/reservedSeconds to remaining Revyl allowance when a Revyl phone is live", async () => {
@@ -423,6 +441,17 @@ describe("Revyl runner budget", () => {
     const headers = { "cf-connecting-ip": "192.0.2.77", "x-ade-computer": "9".repeat(64) };
     for (const body of [{}, { ...source, source_key: "another/app" }, { ...source, path: "../" }, { ...source, file_size: -1 }]) {
       const answer = await harness.send(OWNER, "POST", "/cloud/phone/call", { action: "build.start", body, ...revylOnly }, headers);
+      expect(answer.status).toBe(400);
+    }
+    for (const [action, body] of [
+      ["build.unsigned_ipa", {}],
+      ["build.unsigned_ipa", { ...source, source_key: "org/x/build-sources/99999999-9999-4999-8999-999999999999/a.tar.gz" }],
+      ["build.unsigned_ipa", { ...source, prebuilt: true }],
+      ["build.release", {}],
+      ["build.release", { ...source, path: "../" }],
+      ["build.release", { ...source, team: "bad team!" }],
+    ] as const) {
+      const answer = await harness.send(OWNER, "POST", "/cloud/phone/call", { action, body }, headers);
       expect(answer.status).toBe(400);
     }
     expect(paths).toEqual([]);

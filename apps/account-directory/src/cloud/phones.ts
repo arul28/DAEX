@@ -2039,91 +2039,118 @@ async function startPhone(
   // can, but only once a start may go there; a refusal leaves the live phone as it is and burns no unverified quota.
   const swapping = session && body.attach !== true && builds.length && gapped.has(provider) && (!picked || !strict);
   let unverifiedChecked = false;
-  if (session && swapping) {
-    const refused = (answer: Response, reason: string): Response => {
-      logCloud("cloud.phone_start_refused", { userId, code: reason, builds, provider });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason }, reason, now);
-      return answer;
-    };
-    const held = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
-    if (held) return refused(held.answer, held.reason);
-    // The new phone is the same model as the one it replaces (a launch names none).
-    const swapDevice = device ?? (isCloudPhoneDevice(session.device) ? session.device : undefined);
-    const swap = await routeOfStart(env, userId, context, plan, picked, free, drives, now, { needs, ...(swapDevice ? { device: swapDevice } : {}), strict });
-    const usable = swap instanceof Response
-      ? swap
-      : routeForBuilds(env, swap.route, { builds, gapped, needs, ...(swapDevice ? { device: swapDevice } : {}), free, revylOpen: swap.revylShareSeconds !== 0, drives, strict });
-    if (usable instanceof Response) return refused(usable, await refusalCode(usable));
-    // Verify unsure-start / active-reservation holds BEFORE burning unverified quota or stopping the live phone.
-    const [heldRes, reservationsRes, liveSlotsRes] = await env.DB.batch([
-      env.DB.prepare("select phone_start_unsure, phone_start_unsure_at from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
-      env.DB.prepare("select slot, provider, updated_at from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?").bind(userId, now - UNSURE_START_MS),
-      env.DB.prepare("select slot from cloud_phones where user_id = ? and state = 'live'").bind(userId),
-    ]);
-    const heldAccount = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
-    if (!heldAccount) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
-    const activeReservations = (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "provider" | "updated_at">>;
-    const liveSlots = new Set(((liveSlotsRes?.results ?? []) as Array<{ slot: string | null }>).map((row) => row.slot ?? CLOUD_PHONE_DEFAULT_SLOT));
-    const slotReservation = activeReservations.find((r) => r.slot === slot) ?? null;
-    const effectiveHeld = !heldAccount.phone_start_unsure && slotReservation && isCloudPhoneProvider(slotReservation.provider)
-      ? { phone_start_unsure: encodeUnsureStart(slotReservation.provider, slot), phone_start_unsure_at: slotReservation.updated_at }
-      : heldAccount;
-    const heldRoute = heldToUnsureStart(usable, effectiveHeld, now, slot);
-    if (heldRoute instanceof Response) return refused(heldRoute, "phone_start_unsure");
-    if (!heldRoute.order.some((p) => cloudPhoneLacks(p, needs).length === 0)) {
-      return refused(fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503), "phone_start_unsure");
-    }
-    const unsure = unsureStartOf(effectiveHeld, now);
-    const otherSlotReservation = activeReservations.find((r) => r.slot !== slot && !liveSlots.has(r.slot));
-    if ((unsure && unsure.slot !== slot && !liveSlots.has(unsure.slot)) || otherSlotReservation) {
-      return refused(fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503), "phone_start_unsure");
-    }
-    if (dailyCapMinutes !== null) {
-      const otherCommittedSeconds = Math.max(context.usageTodayUtc.seconds, context.usageTodayUtc.committedSeconds - context.usageTodayUtc.slotRemainingSeconds);
-      if (dailyCapMinutes * 60 - otherCommittedSeconds < 60) {
-        return refused(fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402), "spend_cap_reached");
+  let claimHeld = false;
+  const startingElsewhere = (): Response => fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
+  try {
+    if (session && swapping) {
+      const refused = (answer: Response, reason: string): Response => {
+        logCloud("cloud.phone_start_refused", { userId, code: reason, builds, provider });
+        captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason }, reason, now);
+        return answer;
+      };
+      const held = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
+      if (held) return refused(held.answer, held.reason);
+      // The new phone is the same model as the one it replaces (a launch names none).
+      const swapDevice = device ?? (isCloudPhoneDevice(session.device) ? session.device : undefined);
+      const swap = await routeOfStart(env, userId, context, plan, picked, free, drives, now, { needs, ...(swapDevice ? { device: swapDevice } : {}), strict });
+      const usable = swap instanceof Response
+        ? swap
+        : routeForBuilds(env, swap.route, { builds, gapped, needs, ...(swapDevice ? { device: swapDevice } : {}), free, revylOpen: swap.revylShareSeconds !== 0, drives, strict });
+      if (usable instanceof Response) return refused(usable, await refusalCode(usable));
+      // Acquire the shared account start claim BEFORE destructive swap work (`stopPhone`) and hold it through
+      // replacement admission so a concurrent build or start never causes us to lose a working phone.
+      if (!(await claimPhoneStart(env, userId, now))) {
+        return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
       }
+      claimHeld = true;
+      // Verify unsure-start / active-reservation holds, concurrency limits, and shared multi-slot credits BEFORE
+      // burning unverified quota or stopping the live phone.
+      const [heldRes, reservationsRes, liveRowsRes] = await env.DB.batch([
+        env.DB.prepare("select phone_start_unsure, phone_start_unsure_at from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
+        env.DB.prepare("select slot, provider, updated_at from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?").bind(userId, now - UNSURE_START_MS),
+        env.DB.prepare("select slot, rate_milli from cloud_phones where user_id = ? and state = 'live'").bind(userId),
+      ]);
+      const heldAccount = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
+      if (!heldAccount) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+      const activeReservations = (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "provider" | "updated_at">>;
+      const liveRows = (liveRowsRes?.results ?? []) as Array<{ slot: string | null; rate_milli: number | null }>;
+      const liveSlots = new Set(liveRows.map((row) => row.slot ?? CLOUD_PHONE_DEFAULT_SLOT));
+      const slotReservation = activeReservations.find((r) => r.slot === slot) ?? null;
+      const effectiveHeld = !heldAccount.phone_start_unsure && slotReservation && isCloudPhoneProvider(slotReservation.provider)
+        ? { phone_start_unsure: encodeUnsureStart(slotReservation.provider, slot), phone_start_unsure_at: slotReservation.updated_at }
+        : heldAccount;
+      const heldRoute = heldToUnsureStart(usable, effectiveHeld, now, slot);
+      if (heldRoute instanceof Response) return refused(heldRoute, "phone_start_unsure");
+      if (!heldRoute.order.some((p) => cloudPhoneLacks(p, needs).length === 0)) {
+        return refused(fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503), "phone_start_unsure");
+      }
+      const unsure = unsureStartOf(effectiveHeld, now);
+      const otherSlotReservation = activeReservations.find((r) => r.slot !== slot && !liveSlots.has(r.slot));
+      if ((unsure && unsure.slot !== slot && !liveSlots.has(unsure.slot)) || otherSlotReservation) {
+        return refused(fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503), "phone_start_unsure");
+      }
+      const siblingRates: Array<number | null> = liveRows
+        .filter((row) => (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot)
+        .map((row) => row.rate_milli);
+      if (siblingRates.length >= maxPhones) {
+        return refused(
+          fail("phone_limit_reached", `You already have ${siblingRates.length} cloud iPhone${siblingRates.length === 1 ? "" : "s"} running (limit ${maxPhones}). Stop one first (daex apple stop).`, 409),
+          "phone_limit_reached",
+        );
+      }
+      if (sharedAllowedMinutes(context.account, context.liveUsedMilli, [...siblingRates, context.startRateMilli]) <= 0) {
+        return refused(
+          fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) }),
+          "phone_credits_out",
+        );
+      }
+      if (dailyCapMinutes !== null) {
+        const otherCommittedSeconds = Math.max(context.usageTodayUtc.seconds, context.usageTodayUtc.committedSeconds - context.usageTodayUtc.slotRemainingSeconds);
+        if (dailyCapMinutes * 60 - otherCommittedSeconds < 60) {
+          return refused(fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402), "spend_cap_reached");
+        }
+      }
+      const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
+      unverifiedChecked = true;
+      if (!(await stopPhone(env, userId, session.id, now, "build_tool"))) {
+        return fail("phone_unavailable", "Your DAEX Cloud iPhone couldn't be swapped for one that can build this app yet. Try again in a moment.", 503);
+      }
+      logCloud("cloud.phone_build_swap", { userId, phoneId: session.id, from: provider, builds });
+      device = swapDevice;
+      const fresh = await phoneContext(env, userId, now, { slot });
+      if (fresh instanceof Response) return fresh;
+      context = { ...fresh, live: null };
+      session = null;
+      reused = false;
     }
-    const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
-    if (network.refusal) return network.refusal;
-    unverifiedChecked = true;
-    if (!(await stopPhone(env, userId, session.id, now, "build_tool"))) {
-      return fail("phone_unavailable", "Your DAEX Cloud iPhone couldn't be swapped for one that can build this app yet. Try again in a moment.", 503);
+    if (!session && !unverifiedChecked) {
+      const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
     }
-    logCloud("cloud.phone_build_swap", { userId, phoneId: session.id, from: provider, builds });
-    device = swapDevice;
-    const fresh = await phoneContext(env, userId, now, { slot });
-    if (fresh instanceof Response) return fresh;
-    context = { ...fresh, live: null };
-    session = null;
-    reused = false;
-  }
-  if (!session && !unverifiedChecked) {
-    const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
-    if (network.refusal) return network.refusal;
-  }
-  if (!session) {
-    const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
-    if (refusal) {
-      logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
-      captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
-      return refusal.answer;
-    }
-    // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
-    if (context.liveRowId) {
-      logCloud("cloud.phone_start_refused", { userId, code: "phone_unreadable", phoneId: context.liveRowId });
-      return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment, or stop it first.", 503);
-    }
-    // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
-    // and fences starts against account deletion, recorded or run.
-    const startingElsewhere = (): Response => fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
-    if (!(await claimPhoneStart(env, userId, now))) {
-      return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
-    }
-    let begun: Awaited<ReturnType<typeof startOnRoute>>;
-    let priorLiveCount = 0;
-    let minutes = Math.min(requestedMaxMinutes, allowedMinutes(context.usage));
-    try {
+    if (!session) {
+      const refusal = await newPhoneRefusal(env, context, now, { freeCap: true, waitUntil });
+      if (refusal) {
+        logCloud("cloud.phone_start_refused", { userId, code: refusal.reason, left: context.usage.left, used: context.usage.used });
+        captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason: refusal.reason }, refusal.reason, now);
+        return refusal.answer;
+      }
+      // A live phone in this slot whose provider couldn't answer for now may still be running: ask again, or stop it.
+      if (context.liveRowId) {
+        logCloud("cloud.phone_start_refused", { userId, code: "phone_unreadable", phoneId: context.liveRowId });
+        return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment, or stop it first.", 503);
+      }
+      // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
+      // and fences starts against account deletion, recorded or run.
+      if (!claimHeld) {
+        if (!(await claimPhoneStart(env, userId, now))) {
+          return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
+        }
+        claimHeld = true;
+      }
+      let begun: Awaited<ReturnType<typeof startOnRoute>>;
+      let priorLiveCount = 0;
+      let minutes = Math.min(requestedMaxMinutes, allowedMinutes(context.usage));
       const planned = await routeOfStart(env, userId, context, plan, picked, free, drives, now, { needs, ...(device ? { device } : {}), strict });
       if (planned instanceof Response) {
         const code = await refusalCode(planned);
@@ -2408,37 +2435,39 @@ async function startPhone(
         await env.DB.batch(cleanupStmts);
         return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       }
-    } finally {
       await releasePhoneStart(env, userId, now);
+      claimHeld = false;
+      const { started, reason } = begun;
+      if (started.rejection) return started.rejection;
+      provider = begun.provider;
+      ({ session, reused } = started);
+      // If reservation recovery resolved a previously started session that has already ended, `savePhone` has now
+      // settled its billing row and cleared the reservation; return retryable 409 so the caller starts a fresh phone.
+      if (phoneFacts(session, now).ended) {
+        logCloud("cloud.phone_start_settled_ended", { userId, phoneId: session.id, provider, route: reason, slot });
+        return fail("phone_starting", "Your previous DAEX Cloud iPhone ended and was settled. Retrying will start a fresh one.", 409);
+      }
+      // If orphan recovery adopted a live session with a different device model than requested, save succeeded (billed accurately)
+      // and now report the device mismatch instead of returning the wrong device mislabeled.
+      if (reused && device && session.device && session.device !== device) {
+        return fail("phone_running", `Your DAEX Cloud iPhone is already running as ${session.device}. Stop it first (daex apple stop) to start an ${device}.`, 409);
+      }
+      logCloud("cloud.phone_started", { userId, phoneId: session.id, reused, device: session.device ?? "iphone", minutes, extra: context.usage.left === 0, provider, route: reason, slot, ...(needs.length ? { needs } : {}), ...(builds.length ? { builds } : {}) });
+      if (!reused) {
+        captureCloudPhone(env, waitUntil, userId, {
+          step: "started",
+          plan,
+          ...(isCompAccount(context.account) ? { comp: true } : {}),
+          device: session.device ?? "iphone",
+          minutesLeft: context.usage.left,
+          extra: context.usage.left === 0,
+          provider,
+          route: reason,
+        }, session.id, now);
+      }
     }
-    const { started, reason } = begun;
-    if (started.rejection) return started.rejection;
-    provider = begun.provider;
-    ({ session, reused } = started);
-    // If reservation recovery resolved a previously started session that has already ended, `savePhone` has now
-    // settled its billing row and cleared the reservation; return retryable 409 so the caller starts a fresh phone.
-    if (phoneFacts(session, now).ended) {
-      logCloud("cloud.phone_start_settled_ended", { userId, phoneId: session.id, provider, route: reason, slot });
-      return fail("phone_starting", "Your previous DAEX Cloud iPhone ended and was settled. Retrying will start a fresh one.", 409);
-    }
-    // If orphan recovery adopted a live session with a different device model than requested, save succeeded (billed accurately)
-    // and now report the device mismatch instead of returning the wrong device mislabeled.
-    if (reused && device && session.device && session.device !== device) {
-      return fail("phone_running", `Your DAEX Cloud iPhone is already running as ${session.device}. Stop it first (daex apple stop) to start an ${device}.`, 409);
-    }
-    logCloud("cloud.phone_started", { userId, phoneId: session.id, reused, device: session.device ?? "iphone", minutes, extra: context.usage.left === 0, provider, route: reason, slot, ...(needs.length ? { needs } : {}), ...(builds.length ? { builds } : {}) });
-    if (!reused) {
-      captureCloudPhone(env, waitUntil, userId, {
-        step: "started",
-        plan,
-        ...(isCompAccount(context.account) ? { comp: true } : {}),
-        device: session.device ?? "iphone",
-        minutesLeft: context.usage.left,
-        extra: context.usage.left === 0,
-        provider,
-        route: reason,
-      }, session.id, now);
-    }
+  } finally {
+    if (claimHeld) await releasePhoneStart(env, userId, now);
   }
   // An iPhone is a first DAEX Cloud use too: an accepted promo code's credits land now.
   const usage = (await payPromoQuietly(env, userId, { now, waitUntil })) === "paid"
@@ -2566,14 +2595,15 @@ async function dispatchPhoneCall(
         order by p.created_at desc limit 1
       `).bind(userId, slot).first<CallPhoneRow>();
   const onEnded = (end: RevylBuildEnd, job: string) => captureBuildEnd(env, userId, end, job, now, waitUntil);
-  // Install links and signed releases run without a phone or credits. Only a start counts on the network.
+  // Install links and signed releases run without a phone or credits. Validate arguments before settlement
+  // and unverified network counting so malformed requests never consume network quota.
   if (body.action === "build.release" || body.action === "build.unsigned_ipa") {
-    const allowance = await deviceBuildAllowance(env, userId, now, onEnded, waitUntil, request);
-    if (allowance.refusal) return allowance.refusal;
-    const options = { timeoutSeconds: allowance.maxSeconds, phoneStopAt: allowance.phoneStopAt, onEnded };
+    const preflight = await deviceBuildPreflight(env, userId, now, waitUntil);
+    if (preflight) return preflight;
+    const mayBuild = () => deviceBuildAllowance(env, userId, now, onEnded, waitUntil, request);
     return body.action === "build.release"
-      ? routeRevylRelease(env, userId, body, now, { ...options, authorization: request.headers.get("authorization") })
-      : routeRevylUnsignedIpa(env, userId, body, now, options);
+      ? routeRevylRelease(env, userId, body, now, { mayBuild, onEnded, authorization: request.headers.get("authorization") })
+      : routeRevylUnsignedIpa(env, userId, body, now, { mayBuild, onEnded });
   }
   if (body.action === "build.download_url") {
     return routeRevylBuildDownloadUrl(env, userId, body, now);
@@ -2705,6 +2735,23 @@ async function buildAllowance(
     if (network.refusal) return { refusal: network.refusal };
   }
   return { refusal: null, maxSeconds, phoneStopAt };
+}
+
+/** Read-only availability & monthly free-cap preflight for device builds, before argument validation or network accounting. */
+async function deviceBuildPreflight(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+): Promise<Response | null> {
+  if (env.CLOUD_PHONES_PAUSED?.trim() === "1") {
+    return fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503);
+  }
+  const unavailable = () => fail("phone_unavailable", "DAEX Cloud can't build this app right now. Build on a Mac or try again later.", 503);
+  if (!PHONE_PROVIDERS.revyl.canStart(env)) return unavailable();
+  const account = await loadAccount(env, userId, now);
+  if (await freeCapRefuses(env, account, now, waitUntil)) return unavailable();
+  return null;
 }
 
 /** Install links and TestFlight share one monthly runner allowance, including any outstanding reservation. */
