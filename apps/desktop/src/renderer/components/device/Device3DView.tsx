@@ -305,6 +305,12 @@ function createViewer(
    */
   let shownDistance = 0;
   let lastDistanceAt = 0;
+  /**
+   * The body has been drawn once. Until then a new fit is taken at once: the
+   * pane finds its size while the body loads, and easing out from that first
+   * fit opened on a phone zoomed far past the pane.
+   */
+  let framed = false;
   let viewport = { width: 0, height: 0, pixelRatio: 1 };
   /**
    * True while a render owns the renderer: the live loop does not draw, or it
@@ -399,7 +405,7 @@ function createViewer(
     }
     const distance = fit + Math.max(0, bounds.max.z);
     fitDistance = Math.max(1.4, distance);
-    if (!shownDistance) shownDistance = fitDistance;
+    if (!shownDistance || !framed) shownDistance = fitDistance;
     camera.position.set(0, 0, shownDistance * Math.exp(zoomLog));
     camera.lookAt(0, 0, 0);
     camera.updateProjectionMatrix();
@@ -468,6 +474,7 @@ function createViewer(
       camera.position.z = shownDistance * Math.exp(zoomLog);
       camera.updateProjectionMatrix();
       renderer.render(scene, camera);
+      if (body) framed = true;
       if (motion.needsFrame() || folding || easing) invalidate();
       else notifyPose(true);
     } catch {

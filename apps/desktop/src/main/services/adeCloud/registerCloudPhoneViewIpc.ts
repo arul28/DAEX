@@ -20,6 +20,7 @@ import type {
 } from "../../../shared/types/cloudPhoneView";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import type { Logger } from "../logging/logger";
+import { cloudPhonePagesForgotten } from "./cloudPhoneNomacSurface";
 import { createCloudPhoneViewHost, type CloudPhoneViewHost } from "./cloudPhoneViewHost";
 import { BRAND } from "../../../shared/brand";
 import { isRecord } from "../../../shared/guards";
@@ -96,11 +97,15 @@ export function registerCloudPhoneViewIpc(args: { logger: Logger }): void {
     return viewId && viewHost.owns(event.sender, viewId) ? viewId : null;
   };
 
-  ipcMain.handle(IPC.cloudPhoneViewOpen, (event, raw: unknown): CloudPhoneViewOpenResult => {
+  ipcMain.handle(IPC.cloudPhoneViewOpen, async (event, raw: unknown): Promise<CloudPhoneViewOpenResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudPhoneViewOpen)) {
       throw new Error(`${BRAND.NAME} can't do that from here.`);
     }
-    return viewHost.open({ ...readOpenArgs(raw), sender: event.sender });
+    const openArgs = readOpenArgs(raw);
+    await cloudPhonePagesForgotten();
+    // The page that asked may have reloaded meanwhile, and its view would have nobody to close it.
+    if (event.sender.isDestroyed() || !event.senderFrame || event.senderFrame.detached) throw new Error("That window is gone.");
+    return viewHost.open({ ...openArgs, sender: event.sender });
   });
 
   ipcMain.handle(IPC.cloudPhoneViewClose, (event, raw: unknown) => {

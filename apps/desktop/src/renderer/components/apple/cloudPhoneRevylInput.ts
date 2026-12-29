@@ -40,6 +40,8 @@ export type RevylInput = {
   text: (text: string) => void;
   home: () => void;
   updateLink: (url: string | null, points: CloudPhonePoints) => void;
+  /** After the phone said it ended: dial the current link again. */
+  restart: () => void;
   setSuspended: (suspended: boolean) => void;
   close: () => void;
 };
@@ -188,9 +190,10 @@ export function openRevylInput(options: RevylInputOptions): RevylInput {
       if (everOpened) {
         if (down) heldAt = down.last;
         else if (wheel) heldAt = { x: Math.round(wheel.cx), y: Math.round(wheel.cy) };
-        resetGestures();
-      } else if (++neverOpened >= NEVER_OPENED_BEFORE_UNREACHABLE && globalThis.navigator?.onLine !== false) {
-        resetGestures();
+      }
+      // What a gesture had queued is gone, so its end must not go out alone.
+      resetGestures();
+      if (!everOpened && ++neverOpened >= NEVER_OPENED_BEFORE_UNREACHABLE && globalThis.navigator?.onLine !== false) {
         options.onUnreachable?.();
         return;
       }
@@ -342,6 +345,11 @@ export function openRevylInput(options: RevylInputOptions): RevylInput {
       }
       // An open socket keeps working on the link it opened with.
       if (!socket) connect();
+    },
+    restart() {
+      if (!ended || closed) return;
+      ended = false;
+      connect();
     },
     setSuspended(next) {
       if (suspended === next || closed || ended) return;

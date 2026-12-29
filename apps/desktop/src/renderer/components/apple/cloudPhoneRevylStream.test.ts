@@ -121,14 +121,17 @@ describe("a phone's video played by the desktop", () => {
     expect(asked).toEqual(["https://x.revyl.ai/1", "https://x.revyl.ai/2"]);
   });
 
-  it.each([404, 410])("ends on %s and stays ended until a new link comes", async (status) => {
+  it.each([404, 410])("ends on %s and stays ended until it is asked again or a new link comes", async (status) => {
     const { stream, states, asked, settle } = setup((url) => url.endsWith("/1") ? { ok: false, status } : {});
     await settle(60_000);
     expect(states).toEqual(["connecting", "ended"]);
     expect(asked).toHaveLength(1);
+    stream.restart();
+    await settle();
+    expect(asked).toEqual(["https://x.revyl.ai/1", "https://x.revyl.ai/1"]);
     stream.updateLink({ whep: "https://x.revyl.ai/2", iceServers: [] });
     await settle();
-    expect(asked).toHaveLength(2);
+    expect(asked).toHaveLength(3);
   });
 
   it("asks for a new link when this one is refused", async () => {

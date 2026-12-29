@@ -26,8 +26,10 @@ function turned(points: CloudPhonePoints, pixels: { width: number; height: numbe
  * phone does: a newer link for it, a change between 3D and flat, or a while
  * off screen never starts a second one. `link` null closes it.
  */
-export function useRevylPhone({ link, modelPoints, hidden, onLinkStale, onUnreachable }: {
+export function useRevylPhone({ link, renewals, modelPoints, hidden, onLinkStale, onUnreachable }: {
   link: CloudPhoneDirectLink | null;
+  /** Grows each time an asked-for link arrives, which may be the same link again. */
+  renewals: number;
   modelPoints: CloudPhonePoints;
   hidden: boolean;
   /** The link was refused, or no longer matches the screen: a fresh one is wanted. */
@@ -105,6 +107,12 @@ export function useRevylPhone({ link, modelPoints, hidden, onLinkStale, onUnreac
     streamRef.current?.updateLink(link);
     input.current?.updateLink(link.control, { width: pointWidth, height: pointHeight });
   }, [link, pointHeight, pointWidth]);
+
+  // The phone still runs, or no link would have come: what had ended starts again.
+  useEffect(() => {
+    streamRef.current?.restart();
+    input.current?.restart();
+  }, [renewals]);
 
   useEffect(() => {
     if (isTurned) callbacks.current.onLinkStale();

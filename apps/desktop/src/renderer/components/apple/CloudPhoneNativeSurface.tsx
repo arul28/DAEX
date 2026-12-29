@@ -17,6 +17,12 @@ const FIRST_STILL_MS = 600;
 export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | null; poster: HTMLCanvasElement | null }) {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const noElement = useRef<HTMLDivElement | null>(null);
+  /** The view is cut to the pane: the main process only knows the window's edges. */
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    surfaceRef.current = node;
+    paneRef.current = node?.closest<HTMLDivElement>("[data-apple-pane]") ?? null;
+  }, []);
   const viewScaleRef = useRef(1);
   const neverRef = useRef(false);
 
@@ -34,7 +40,7 @@ export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | n
     surfaceRef,
     stageRef: noElement,
     viewportRef: noElement,
-    panelRef: noElement,
+    panelRef: paneRef,
     viewScaleRef,
     captureModeRef: neverRef,
     launchpadVisibleRef: neverRef,
@@ -43,6 +49,7 @@ export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | n
     stopInspect: NOTHING_TO_STOP,
     captureFrame,
     onError,
+    tooltipsCover: true,
   });
 
   // The box can move without changing size (a strip above it comes and goes).
@@ -81,7 +88,7 @@ export function CloudPhoneNativeSurface({ viewId, poster }: { viewId: string | n
   }, [poster]);
 
   return (
-    <div ref={surfaceRef} data-testid="cloud-iphone-native" className="absolute inset-0 overflow-hidden rounded-[10px] bg-black">
+    <div ref={attach} data-testid="cloud-iphone-native" className="absolute inset-0 overflow-hidden rounded-[10px] bg-black">
       {underlay ? (
         <img src={underlay.dataUrl} alt="" draggable={false} className="absolute inset-0 h-full w-full object-fill" />
       ) : null}

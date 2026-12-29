@@ -44,9 +44,11 @@ export type CloudPhoneFrames = {
 const PAGE_PIXELS_PER_POINT = 3;
 const PASTE_MAX_CHARS = 2_000;
 
-export function useCloudPhoneFrames({ url, family, pointSize, mode: wantedMode, hidden, onLinkStale }: {
+export function useCloudPhoneFrames({ url, renewals, family, pointSize, mode: wantedMode, hidden, onLinkStale }: {
   /** The control-view link (NoMac's page or DAEX's viewer page). Null closes the view. */
   url: string | null;
+  /** Grows each time a link asked for with `onLinkStale` arrives, even when it is the same one. */
+  renewals: number;
   family: CloudPhoneViewDeviceFamily;
   /** The model's screen in points. */
   pointSize: { width: number; height: number };
@@ -67,6 +69,7 @@ export function useCloudPhoneFrames({ url, family, pointSize, mode: wantedMode, 
 
   const revyl = useRevylPhone({
     link: direct,
+    renewals,
     modelPoints: pointSize,
     hidden,
     onLinkStale,
@@ -74,6 +77,7 @@ export function useCloudPhoneFrames({ url, family, pointSize, mode: wantedMode, 
   });
   const page = useCloudPhonePage({
     url: direct ? null : url,
+    renewals,
     wantedSurface: wantedMode === "3d" ? "texture" : "native",
     family,
     points: pointSize,

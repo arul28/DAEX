@@ -203,6 +203,8 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
   const pageRules = () => ({ allowLoopback: !app.isPackaged });
 
   const alive = (view: View): boolean => !view.closed && !view.surface.contents.isDestroyed();
+  /** Not yet ended or failed: only then is its page worth reading, or showing. */
+  const running = (view: View): boolean => view.state === "loading" || view.state === "live";
   const liveView = (viewId: string): View | null => {
     const view = views.get(viewId);
     return view && alive(view) ? view : null;
@@ -296,7 +298,7 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       })
       .finally(() => {
         view.probing = false;
-        if (view.state === "loading" || view.state === "live") {
+        if (running(view)) {
           schedule(view, () => probe(view), view.state === "live" ? PROBE_LIVE_MS : PROBE_LOADING_MS);
         }
       });
@@ -308,11 +310,11 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
    * the script reports either state and a miss is retried briefly.
    */
   const takeControl = (view: View, attempt = 0): void => {
-    if (!alive(view)) return;
+    if (!alive(view) || !running(view)) return;
     void view.surface.contents
       .executeJavaScript(TAKE_CONTROL_JS, true)
       .then((result: unknown) => {
-        if (result === "clicked" || result === "controlled" || attempt >= CONTROL_ATTEMPTS) return;
+        if (result === "clicked" || result === "controlled" || attempt >= CONTROL_ATTEMPTS || !running(view)) return;
         schedule(view, () => takeControl(view, attempt + 1), CONTROL_RETRY_MS);
       })
       .catch(() => {});
@@ -551,7 +553,7 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       const view = liveView(viewId);
       if (!view || view.hidden === hidden) return;
       view.hidden = hidden;
-      if (view.state === "loading" || view.state === "live") view.surface.setHidden(hidden);
+      if (running(view)) view.surface.setHidden(hidden);
     },
     setBounds: ({ viewId, bounds }) => liveView(viewId)?.surface.setBounds(bounds),
     still: async ({ viewId }) => {

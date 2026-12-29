@@ -53,8 +53,10 @@ function posterFrom(image: CanvasImageSource, part: { x: number; y: number } & S
  * two people driving it, and its last picture stays up until the new one
  * draws: the pane never drops back to its loading card. `url` null closes it.
  */
-export function useCloudPhonePage({ url, wantedSurface, family, points, hidden }: {
+export function useCloudPhonePage({ url, renewals, wantedSurface, family, points, hidden }: {
   url: string | null;
+  /** A link asked for because the page had stopped: it opens again, even on the same `url`. */
+  renewals: number;
   wantedSurface: CloudPhoneViewSurface;
   family: CloudPhoneViewDeviceFamily;
   points: Size;
@@ -132,12 +134,12 @@ export function useCloudPhonePage({ url, wantedSurface, family, points, hidden }
     // A picture already up stays up; otherwise the pane shows its loading card.
     if (stateRef.current !== "live") setState("loading");
     setMessage(null);
-    void closingRef.current
+    const opening = closingRef.current
       .then(() => cancelled ? null : api.open({ url, surface, deviceFamily: family, pointSize: { width: pointWidth, height: pointHeight } }))
-      .then((result) => {
+      .then(async (result) => {
         if (!result) return;
         if (cancelled) {
-          if (result.viewId) void api.close({ viewId: result.viewId }).catch(() => {});
+          if (result.viewId) await api.close({ viewId: result.viewId }).catch(() => {});
           return;
         }
         if (!result.viewId) {
@@ -162,18 +164,26 @@ export function useCloudPhonePage({ url, wantedSurface, family, points, hidden }
       const wanted = mountedRef.current && urlRef.current !== null && stateRef.current === "live";
       if (last && wanted) {
         const { frame, crop } = last;
-        const drawn = posterFrom(frame, {
-          x: crop.x * frame.displayWidth,
-          y: crop.y * frame.displayHeight,
-          width: crop.width * frame.displayWidth,
-          height: crop.height * frame.displayHeight,
-        });
-        if (drawn) setPoster(drawn);
+        try {
+          const drawn = posterFrom(frame, {
+            x: crop.x * frame.displayWidth,
+            y: crop.y * frame.displayHeight,
+            width: crop.width * frame.displayWidth,
+            height: crop.height * frame.displayHeight,
+          });
+          if (drawn) setPoster(drawn);
+        } catch {
+          // The GPU took the frame back: no poster, but the view still closes below.
+        }
       }
       feed.clear();
       setPixelSize(null);
       const closing = opened;
-      if (!closing) return;
+      if (!closing) {
+        // Still opening: it closes itself once it has, and the next open waits for that.
+        closingRef.current = opening;
+        return;
+      }
       closingRef.current = (async () => {
         try {
           const still = !last && wanted ? await api.still({ viewId: closing }) : null;
@@ -185,7 +195,7 @@ export function useCloudPhonePage({ url, wantedSurface, family, points, hidden }
         await api.close({ viewId: closing }).catch(() => {});
       })();
     };
-  }, [family, feed, pointHeight, pointWidth, surface, url]);
+  }, [family, feed, pointHeight, pointWidth, renewals, surface, url]);
 
   useEffect(() => {
     if (!viewId) return;

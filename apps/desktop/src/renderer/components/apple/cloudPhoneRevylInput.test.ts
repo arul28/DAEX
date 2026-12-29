@@ -142,8 +142,11 @@ describe("a person's input on a directly played phone", () => {
     expect(sockets).toHaveLength(1);
     input.updateLink("wss://worker.revyl.ai/a", { width: 400, height: 800 });
     expect(sockets).toHaveLength(1);
-    input.updateLink("wss://worker.revyl.ai/b", { width: 400, height: 800 });
+    input.restart();
     expect(sockets).toHaveLength(2);
+    sockets[1]!.drop(4404);
+    input.updateLink("wss://worker.revyl.ai/b", { width: 400, height: 800 });
+    expect(sockets).toHaveLength(3);
   });
 
   it("asks for a new link when this one is refused, and dials the new one", () => {
@@ -156,6 +159,18 @@ describe("a person's input on a directly played phone", () => {
     sockets[1]!.open();
     input.pointer("begin", 700, 700);
     expect(sockets[1]!.said()).toEqual([["MANUAL_TOUCH_DOWN", { x: 700, y: 400 }]]);
+  });
+
+  it("never sends the end of a gesture whose start was lost with a socket that did not open", () => {
+    const { input, sockets } = setup();
+    input.pointer("begin", 100, 100);
+    sockets[0]!.drop();
+    vi.advanceTimersByTime(500);
+    sockets[1]!.open();
+    input.pointer("move", 120, 120);
+    input.pointer("end", 120, 120);
+    vi.advanceTimersByTime(100);
+    expect(sockets[1]!.said()).toEqual([]);
   });
 
   it("keeps an open socket when a newer link comes", () => {

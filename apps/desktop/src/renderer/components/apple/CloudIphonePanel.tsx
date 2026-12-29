@@ -224,8 +224,11 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
   error: string | null;
   /** Fetch a new link for the same phone now, at most once every 10 s. */
   renew: () => void;
+  /** Counts the links `renew` brought. A provider may give the same one again, and the view must still retry. */
+  renewals: number;
 } {
   const [link, setLink] = useState<CloudPhoneView | null>(null);
+  const [renewals, setRenewals] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
@@ -242,6 +245,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
     let cancelled = false;
     let inFlight = false;
     let waitingForVisibility = false;
+    let renewing = false;
     let lastFetchAt = 0;
     let timer: number | undefined;
     const clearTimer = () => {
@@ -264,6 +268,8 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
         if (cancelled) return;
         setLink(next);
         setError(null);
+        if (renewing) setRenewals((count) => count + 1);
+        renewing = false;
         // A minute before it expires, a fresh one (the page reconnects by itself).
         timer = window.setTimeout(fetchLink, Math.max(60_000, next.expiresAt - Date.now() - 60_000));
       }, (caught: unknown) => {
@@ -277,6 +283,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
       if (waitingForVisibility) fetchLink();
     };
     renewRef.current = () => {
+      renewing = true;
       if (inFlight || waitingForVisibility) return;
       clearTimer();
       timer = window.setTimeout(fetchLink, Math.max(0, lastFetchAt + LINK_RETRY_MS - Date.now()));
@@ -294,7 +301,7 @@ function useCloudPhoneLink(pin: OpenProjectBinding | null, phoneId: string | nul
     if (!hidden) wakeRef.current?.();
   }, [hidden]);
   const renew = useCallback(() => renewRef.current?.(), []);
-  return { link, error, renew };
+  return { link, error, renew, renewals };
 }
 
 /**
@@ -311,7 +318,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
   const ready = phone?.state === "ready";
   // Pricing v3: the phone's price now (and why full) while it runs, else its two prices a minute.
   const price = cloudPhonePriceWords(account, words, ready);
-  const { link, error: linkError, renew: renewLink } = useCloudPhoneLink(pin, ready ? phone.id : null, hidden);
+  const { link, error: linkError, renew: renewLink, renewals: linkRenewals } = useCloudPhoneLink(pin, ready ? phone.id : null, hidden);
   const device = cloudPhoneDeviceOf(phone?.device);
   const [error, setError] = useState<unknown>(null);
   // A dismissed read failure stays hidden until a different one comes (the reads go on retrying).
@@ -356,6 +363,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     ready,
     link,
     renewLink,
+    linkRenewals,
     /** What the strip shows first: a failed Start/Stop or capture, else a failed read not dismissed. */
     /** A failed Start/Stop. */
     actionError: error,
@@ -644,12 +652,13 @@ function CloudIphoneLive({ pin, sessionId, laneId, hidden: hiddenProp = false }:
   const offScreen = usePaneOffScreen(bodyRef, { parked: true });
   const hidden = hiddenProp || offScreen;
   const control = useCloudPhoneControl(pin, hidden);
-  const { ready, link, renewLink, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
+  const { ready, link, renewLink, linkRenewals, device, model, family, minutesLine, off, busy, refresh, run, setError, pinRef } = control;
   const [mode, setModeState] = useState<AppleViewMode>(() => readAppleViewMode(null));
   /** Why the 3D body itself cannot be drawn here, once it has failed. */
   const [bodyFailure, setBodyFailure] = useState<string | null>(null);
   const frames = useCloudPhoneFrames({
     url: link?.url ?? null,
+    renewals: linkRenewals,
     family,
     pointSize: model.points,
     mode: bodyFailure ? "flat" : mode,

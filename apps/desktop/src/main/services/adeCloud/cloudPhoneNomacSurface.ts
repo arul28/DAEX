@@ -55,10 +55,15 @@ function phoneSession(): Session {
   return current;
 }
 
+let forgetting: Promise<void> = Promise.resolve();
 /** The last view closed: the pages' cookies and storage go now, not when the app quits. */
 export function forgetCloudPhonePages(): void {
-  if (!hardened) return;
-  void hardened.clearStorageData().catch(() => {});
+  if (hardened) forgetting = hardened.clearStorageData().catch(() => {});
+}
+
+/** The next view opens after this, so what it stores is not cleared with the last one's. */
+export function cloudPhonePagesForgotten(): Promise<void> {
+  return forgetting;
 }
 
 function pagePreferences() {

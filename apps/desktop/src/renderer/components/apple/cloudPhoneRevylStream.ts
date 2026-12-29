@@ -42,6 +42,8 @@ export type RevylStream = {
    * connection uses it. After "ended" it starts again: only the old link had.
    */
   updateLink: (link: RevylStreamLink) => void;
+  /** After "ended": try again on the current link, which may be the same one renewed. */
+  restart: () => void;
   /** The phone said it ended, on its input socket. */
   end: () => void;
   /** Off screen for a while: drop the connection, keep the last picture. */
@@ -267,6 +269,13 @@ export function openRevylStream(options: RevylStreamOptions): RevylStream {
     }
   };
 
+  const restart = () => {
+    if (closed || state !== "ended") return;
+    state = null;
+    failures = 0;
+    void connect();
+  };
+
   void connect();
 
   return {
@@ -275,9 +284,8 @@ export function openRevylStream(options: RevylStreamOptions): RevylStream {
       link = next;
       if (closed) return;
       if (state === "ended") {
-        if (!renewed) return;
-        state = null;
-        failures = 0;
+        if (renewed) restart();
+        return;
       }
       if (suspended) return;
       // A connection that waits to retry, tries the new link now.
@@ -286,6 +294,7 @@ export function openRevylStream(options: RevylStreamOptions): RevylStream {
         void connect();
       }
     },
+    restart,
     end() {
       if (!closed) end();
     },
