@@ -151,6 +151,8 @@ struct CloudSignInStepDetail: View {
     CloudSignInCodeOutcome.refusalFallback
   ]
 
+  private static let accessUnread = "Couldn't check Free Models access. Check your account and try again."
+
   private var isKey: Bool { signIn.kind == "api_key" }
   private var needsInput: Bool { isKey || signIn.kind == "url_paste" || signIn.needsPastedCode }
   private var busy: Bool { codeState == .checking }
@@ -315,7 +317,11 @@ struct CloudSignInStepDetail: View {
     freeModelError = nil
     Task {
       defer { if token == attempt { freeModelBusy = false } }
-      guard await trackingAllows(choice.modelId) else {
+      guard let allowed = await trackingAllows(choice.modelId) else {
+        if token == attempt { freeModelError = Self.accessUnread }
+        return
+      }
+      guard allowed else {
         guard token == attempt else { return }
         consentChoice = choice
         consentOpen = true
@@ -335,15 +341,17 @@ struct CloudSignInStepDetail: View {
   }
 
   /// With ads already on, Apple's question is all a DAEX Free Model still needs, and no sheet of ours
-  /// asks it. False: tracking stays off, which the gate sheet explains.
-  private func trackingAllows(_ modelId: String) async -> Bool {
+  /// asks it. False: tracking stays off, which the gate sheet explains. Nil: the account can't be
+  /// read, so nothing starts.
+  private func trackingAllows(_ modelId: String) async -> Bool? {
     guard workIsAdeFreeModel(modelId) else { return true }
     let sponsored = CloudSponsoredStore.shared
     sponsored.refreshTracking()
     if sponsored.tracking == CloudSponsoredTracking.authorized { return true }
     // Not read yet: whether ads are on decides who asks first, Apple or the sheet.
     if AccountCloudStore.shared.account == nil { await AccountCloudStore.shared.refreshFreeModelsUsage(using: syncService) }
-    guard AccountCloudStore.shared.account?.freeModels?.granted == true else { return true }
+    guard let account = AccountCloudStore.shared.account else { return nil }
+    guard account.freeModels?.granted == true else { return true }
     await sponsored.askTrackingOnce()
     return sponsored.tracking == CloudSponsoredTracking.authorized
   }
@@ -463,7 +471,11 @@ struct CloudSignInStepDetail: View {
     let token = attempt
     Task {
       defer { if token == attempt { freeModelBusy = false } }
-      guard await trackingAllows(freeModel.modelId) else {
+      guard let allowed = await trackingAllows(freeModel.modelId) else {
+        if token == attempt { freeModelError = Self.accessUnread }
+        return
+      }
+      guard allowed else {
         if token == attempt { consentOpen = true }
         return
       }

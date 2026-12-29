@@ -2141,10 +2141,6 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   const free = await freeModelAdGate(env, userId, chatId, who, now);
   if (free && "reason" in free) return answer(false);
   if (!free) {
-    // A card shown before its chat's first model call: the row alone says which answer it was asked under.
-    const asked = await env.DB.prepare("select reason from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?")
-      .bind(userId, chatId, turnId).first<{ reason: string | null }>();
-    if (askedForFreeModels(asked?.reason ?? null) && !(await freeYesNow(env, userId, who, now))) return answer(false);
     const account = await loadAccount(env, userId, now);
     if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
     const consent = await honorGpc(env, account, await readConsent(env, userId), who, now);
@@ -2154,9 +2150,13 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   const row = await env.DB.prepare(`
     update cloud_sponsored_turns set feedback = ?
     where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and feedback is null and created_at >= ?
-    returning ad_json, session_chat_id
-  `).bind(sentiment, userId, chatId, turnId, now - TURN_TTL_MS).first<{ ad_json: string; session_chat_id: string | null }>();
+    returning ad_json, reason, session_chat_id
+  `).bind(sentiment, userId, chatId, turnId, now - TURN_TTL_MS).first<{ ad_json: string; reason: string | null; session_chat_id: string | null }>();
   if (!row) return answer(false);
+  // Read last, right before it goes: a card of a chat these models ever served, or asked for one before its first
+  // model call, goes nowhere without their yes, also when the gate above no longer counts the chat as theirs.
+  const theirs = free != null || askedForFreeModels(row.reason) || await readFreeModelChat(env, userId, chatId, 0) != null;
+  if (theirs && !(await freeYesNow(env, userId, who, now))) return answer(false);
   let ad: CloudSponsoredAd | null = null;
   try { ad = JSON.parse(row.ad_json) as CloudSponsoredAd; } catch { /* a row this server wrote: never unreadable */ }
   const impUrl = [ad?.impUrl, ad?.gravity?.impUrl].find((url) => isGravityUrl(url));

@@ -3310,15 +3310,19 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
   // An outside agent never takes this step for the person.
   if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  const asked = shortString(body.modelId, 200);
+  // Another device moved the chat first, to the other free model than this button named: never told as this one's.
+  const movedElsewhere = (modelId: string) => asked != null && isAdeFreeModelId(asked) !== isAdeFreeModelId(modelId);
+  const elsewhere = () => fail("launch_not_waiting", "This chat already started on another free model.", 409);
   // Already on a free model (this call ran before): the same answer again.
   if (row.kind === "chat" && stored?.chat && isFreeModelId(stored.chat.modelId)) {
+    if (movedElsewhere(stored.chat.modelId)) return elsewhere();
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
     return json(record);
   }
   if (!canSwitchToFreeModel(row, stored)) return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
   const gate: FreeModelGate = deps.freeModelGate ? await deps.freeModelGate() : { kind: "unavailable", message: "DAEX Free Models aren't available right now." };
-  const asked = shortString(body.modelId, 200);
   // Zen's free model needs no yes, so a button that named it asks nothing.
   const namedZen = deps.zenFreeModel === true && asked === ZEN_SWITCH_MODEL.modelId;
   // A client that doesn't know Zen's free model, or whose button named a DAEX one, never gets Zen's instead.
@@ -3342,7 +3346,7 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
   if ((written.meta?.changes ?? 0) !== 1) {
     // Another call switched it, or the step ended meanwhile.
     const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
-    if (latestRequest?.chat && isFreeModelId(latestRequest.chat.modelId)) return json(recordOf(latest, deps.now));
+    if (latestRequest?.chat && isFreeModelId(latestRequest.chat.modelId)) return movedElsewhere(latestRequest.chat.modelId) ? elsewhere() : json(recordOf(latest, deps.now));
     return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
   }
   noteSignInStep(env, deps, row, "free_model", signInClientOf(request), deps.now);

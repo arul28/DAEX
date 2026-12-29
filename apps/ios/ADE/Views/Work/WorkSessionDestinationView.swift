@@ -1844,22 +1844,20 @@ struct WorkSessionDestinationContent: View {
 
   /// The DAEX Free Model an outgoing send would run on: idle or resting-cloud
   /// sends carry any held model pick, whereas active-turn steers still run on
-  /// the active turn's model. Nil also where the account can't run it, the
-  /// GitHub rule holds it (the line above the prompt box says so) or the chat
-  /// reports to a parent: the server's or the computer's own refusal answers those.
-  /// Before the account is read, the model's own id says it is one.
+  /// the active turn's model. Nil also while the GitHub rule holds it (the line
+  /// above the prompt box says so) or the chat reports to a parent: the server's
+  /// or the computer's own refusal answers those. The model's own id says it is
+  /// one also before the account is read, and where it can't run them.
   func freeModelForOutgoingSend(useSteer: Bool) -> String? {
     let state = accountCloud.account?.freeModels
-    if accountCloud.account != nil {
-      guard let state, state.available, state.locked == nil else { return nil }
-    }
+    guard state?.locked == nil else { return nil }
     let summary = useSteer
       ? composerChatSummary
       : workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId))
     guard let summary,
           !workChatReportsToParent(spawnKind: summary.spawnKind, parentSessionId: summary.orchestrationParentSessionId)
     else { return nil }
-    return [summary.modelId ?? "", summary.model].first { state?.lists($0) ?? workIsAdeFreeModel($0) }
+    return [summary.modelId ?? "", summary.model].first { state?.lists($0) == true || workIsAdeFreeModel($0) }
   }
 
   /// The DAEX Free Model that stops an outgoing send until the person answers:

@@ -715,14 +715,14 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   };
   // Nothing more goes to Gravity or a provider for this call once the person says no, moves to where they must be
   // asked, or turns tracking off, however long an earlier answer took.
-  const yesNow = async (): Promise<boolean> => {
+  const yesNow = async (otherProviders = false): Promise<boolean> => {
     const [answer, look] = await Promise.all([readFreeConsent(env, userId), readViewer()]);
     return look != null && freeYesHolds(env, answer, { country: look.country, region: look.region, gpc: false })
-      && hashedEmailFor(look, answer.email_hash) != null;
+      && hashedEmailFor(look, answer.email_hash) != null && (!otherProviders || yesNamesOtherProviders(answer));
   };
-  const stopped = async (): Promise<Response | null> => {
+  const stopped = async (otherProviders = false): Promise<Response | null> => {
     try {
-      return await yesNow() ? null : refuse("free_models_consent");
+      return await yesNow(otherProviders) ? null : refuse("free_models_consent");
     } catch (error) {
       reportCloudFailure("cloud.free_models.consent_unread", { message: error instanceof Error ? error.message : "unknown" });
       return refuse("free_models_unavailable");
@@ -733,7 +733,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
     if (!(await mayUseOwnKey())) return null;
     const result = await callFallback({
-      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, stopped, count, keep,
+      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, stopped: () => stopped(true), count, keep,
       sessionId: await ownKeySessionId(userId, chatId),
       recordTokens: (usage) => recordUsage(env, userId, chatId, null, usage, Date.now()),
       onActivity: touchChat,
