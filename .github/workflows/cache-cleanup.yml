@@ -39,7 +39,7 @@ on:
       dry_run:
         description: Log what would be pruned on main without deleting anything.
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -110,7 +110,7 @@ jobs:
           done
 
   prune-main-caches:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -119,6 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: main
           fetch-depth: 1
           persist-credentials: false
 

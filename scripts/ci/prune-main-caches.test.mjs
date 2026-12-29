@@ -42,6 +42,16 @@ test("never touches non-main refs or unknown cache prefixes", () => {
   assert.deepEqual(plan.toDelete, []);
 });
 
+test("keeps newest created main cache even when an older generation was accessed more recently", () => {
+  const caches = [
+    { id: 40, ref: MAIN_REF, key: "nm-web-v1-Linux-old", created_at: HOURS_AGO(48), last_accessed_at: HOURS_AGO(8) },
+    { id: 41, ref: MAIN_REF, key: "nm-web-v1-Linux-current", created_at: HOURS_AGO(11), last_accessed_at: HOURS_AGO(11) },
+  ];
+  const plan = planMainCachePrune(caches, { nowMs: NOW });
+  assert.deepEqual(plan.kept.map((x) => x.entry.id), [41]);
+  assert.deepEqual(plan.toDelete.map((x) => x.entry.id), [40]);
+});
+
 test("fails closed when last_accessed_at is missing or unparseable", () => {
   const caches = [
     { id: 30, ref: MAIN_REF, key: "spm-v1-good", created_at: HOURS_AGO(10), last_accessed_at: HOURS_AGO(1) },

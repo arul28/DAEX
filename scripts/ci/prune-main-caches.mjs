@@ -7,8 +7,8 @@
 //      close trigger in cache-cleanup.yml).
 //   2. Only touches keys matching an explicit allowlist of single-active-entry
 //      prefixes; unknown or newly introduced cache prefixes are never deleted.
-//   3. Always keeps the newest 1 entry per prefix (by last_accessed_at, then
-//      created_at, then id), even if it has not been accessed recently.
+//   3. Always keeps the newest 1 entry per prefix (by created_at, then id),
+//      even if it has not been accessed recently.
 //   4. Enforces a 6-hour grace window on superseded entries so an in-flight
 //      run that started right before a lockfile change never loses its cache.
 //   5. Fails closed on unparseable timestamps and warns (exit 0) on GitHub API
@@ -53,9 +53,10 @@ function parseIsoMs(value) {
 }
 
 function compareNewestFirst(a, b) {
-  const aLast = parseIsoMs(a.last_accessed_at) ?? -1;
-  const bLast = parseIsoMs(b.last_accessed_at) ?? -1;
-  if (aLast !== bLast) return bLast - aLast;
+  // Rank by creation time (not last_accessed_at) so a rerun or older release
+  // restoring a previous generation can never outrank the newest saved main
+  // cache. Active older entries are still protected by the 6h last_accessed_at
+  // grace window below.
   const aCreated = parseIsoMs(a.created_at) ?? -1;
   const bCreated = parseIsoMs(b.created_at) ?? -1;
   if (aCreated !== bCreated) return bCreated - aCreated;
