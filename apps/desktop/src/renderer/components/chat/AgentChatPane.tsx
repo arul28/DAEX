@@ -369,7 +369,7 @@ import { ChatBackgroundSetupChip } from "./ChatBackgroundSetupChip";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
 import { settingsCardSelector, showSpotlight } from "../onboarding/spotlight/spotlight";
 import { noteFastModeAllowedFromHost, useFastModeEnabled } from "../../lib/fastModePolicy";
-import { AgentChatApiProvider, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type RefusedSend } from "./agentChatApi";
+import { AgentChatApiProvider, isThisComputersChatScope, useChatPaneScope, type AgentChatApi, type ChatPaneScope, type RefusedSend } from "./agentChatApi";
 import { subscribeWhenChatApiReady } from "./chatEventSubscription";
 import {
   chatReadsSavedCopy,
@@ -7368,6 +7368,7 @@ function AgentChatPaneContent({
 
   const appliedInitialSessionIdRef = useRef<string | null>(initialSessionId ?? null);
   const loadedHistoryRef = useRef<Set<string>>(new Set());
+  const loadedHistoryAccountGenRef = useRef<Map<string, number | undefined>>(new Map());
   // Tracks sessions whose initial history read (or cached view restore) has
   // completed, so `selectedSessionHasUnresolvedBrainWait` reacts on completion
   // rather than at load start (when `loadedHistoryRef` is set for deduping).
@@ -7394,7 +7395,7 @@ function AgentChatPaneContent({
    * still held asks only for what came after: a switch back to a chat on
    * another machine re-downloaded its whole recent window every time.
    */
-  const historyResumeBySessionRef = useRef<Map<string, { routeKey: string | null; offset: number; generation: number }>>(new Map());
+  const historyResumeBySessionRef = useRef<Map<string, { routeKey: string | null; offset: number; generation: number; accountGeneration?: number }>>(new Map());
   /** Bounded per-session count of automatic immediate older-page fetches triggered to heal a clipped leading reply. */
   const clippedHealAttemptsBySessionRef = useRef<Map<string, number>>(new Map());
   /**
@@ -7533,7 +7534,7 @@ function AgentChatPaneContent({
   const newerHistoryCursorRef = useRef<Record<string, number>>({});
   /** The host's history generation when each newer cursor was read. */
   const newerHistoryGenerationRef = useRef<Record<string, number | undefined>>({});
-  const newerHistoryInFlightRef = useRef<Map<string, number>>(new Map());
+  const newerHistoryInFlightRef = useRef<Map<string, { requestId: number; stillCurrent: () => boolean }>>(new Map());
   /**
    * Chats, by route (pin key, or the tab's binding) and id, whose host
    * answered a window or newer request with a plain older page: it predates
@@ -7563,9 +7564,9 @@ function AgentChatPaneContent({
   const [trimmedHeadSessionIds, setTrimmedHeadSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   /** Head trims per chat, so a page walk can tell a trim landed while it waited. */
   const headTrimCountRef = useRef<Map<string, number>>(new Map());
-  const olderHistoryInFlightRef = useRef<Map<string, number>>(new Map());
+  const olderHistoryInFlightRef = useRef<Map<string, { requestId: number; stillCurrent: () => boolean }>>(new Map());
   /** When each chat last re-read its history to find a lost paging position. */
-  const olderHistoryCursorRecoveryAtRef = useRef<Map<string, number>>(new Map());
+  const olderHistoryCursorRecoveryAtRef = useRef<Map<string, { at: number; stillCurrent: () => boolean }>>(new Map());
   const olderHistoryRequestSequenceRef = useRef(0);
   // Globally unique per mounted pane across Electron windows and web clients so
   // panes in different React roots never share a supersession scope (`pane::r1:`).
@@ -8046,6 +8047,13 @@ function AgentChatPaneContent({
   // the last chat would read as moved to it and open itself again.
   useFollowLaneMoves({ sessionId: composerSessionId, laneId: selectedSession?.laneId ?? null, pin: chatRuntimePin });
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
+  const scopeOwnedByAccountRef = useRef(false);
+  scopeOwnedByAccountRef.current = chatScope != null && !isThisComputersChatScope(chatScope, projectBinding);
+  /** Another computer's history answers for the account that asked. This computer's own is no account's (null). */
+  const startHistoryRead = useCallback((pin: OpenProjectBinding | null) => {
+    const account = pin?.kind === "remote" || scopeOwnedByAccountRef.current ? accountReadStamp() : null;
+    return { account, stillCurrent: () => !account || isAccountReadCurrent(account) };
+  }, []);
   // While this chat is on screen its computer keeps its ADE Web connection
   // slot: connecting another computer never parks it.
   useMachineSlotHold(chatRuntimePin ?? projectBinding, isTileVisible);
@@ -11956,10 +11964,11 @@ function AgentChatPaneContent({
   const readSendOnEnter = useCallback((isCurrent: () => boolean) => {
     const pin = chatRuntimePinRef.current;
     if (!projectRoot || isAccountAnsweredPin(pin) || chatComputerAwayRef.current) return;
+    const { stillCurrent } = startHistoryRead(pin);
     sendOnEnterUnreadRef.current = true;
     void getProjectConfigCached({ projectRoot, pin })
       .then((snapshot) => {
-        if (!isCurrent()) return;
+        if (!isCurrent() || !stillCurrent()) return;
         // DAEX Web fills in a config with no file paths when the computer could
         // not give its own: that is not an answer, so this project's last one holds.
         const answered = Boolean(snapshot.paths?.sharedPath);
@@ -11971,7 +11980,7 @@ function AgentChatPaneContent({
       .catch(() => {
         // Keep the last answer. The next chat the pane shows reads it again.
       });
-  }, [projectRoot]);
+  }, [projectRoot, startHistoryRead]);
 
   // The chat's computer woke up, or the pane moved from a chat whose computer
   // is away to one whose is not: nothing here asked it yet, so its sign-ins,
@@ -12675,9 +12684,11 @@ function AgentChatPaneContent({
     historyNavigationBySessionRef.current.set(sessionId, (historyNavigationBySessionRef.current.get(sessionId) ?? 0) + 1);
   }, []);
 
-  /** The route a history read goes to: the chat's pin, else the tab's machine. */
+  /** The route a history read goes to: the chat's scope/pin, else the tab's machine. */
   const historyRouteKey = useCallback((pin: OpenProjectBinding | null | undefined): string => (
-    pin?.key ?? activeProjectBindingKeyRef.current ?? ""
+    isBoundScopePaneRef.current
+      ? (lockedSummaryScopeKeyRef.current ?? pin?.key ?? activeProjectBindingKeyRef.current ?? "")
+      : (pin?.key ?? activeProjectBindingKeyRef.current ?? "")
   ), []);
 
   /**
@@ -12812,6 +12823,7 @@ function AgentChatPaneContent({
     // to deliver the aligned message.
     const canFetchLive = !chatComputerAwayRef.current && !isAccountAnsweredPin(chatRuntimePinRef.current);
     if (shouldSuppressClippedCachedView(cached, canFetchLive)) return false;
+    const { account } = startHistoryRead(chatRuntimePinRef.current);
     // Seed delta-resume state from persisted disk metadata so reopening after
     // reload or idle cache reclaim can fetch an `afterOffset` delta instead of
     // re-downloading 256 KiB.
@@ -12821,9 +12833,13 @@ function AgentChatPaneContent({
       && cached.historyCursor != null
       && !cached.headTrimmed
     ) {
-      historyResumeBySessionRef.current.set(sessionId, cached.resumeMeta);
+      historyResumeBySessionRef.current.set(sessionId, {
+        ...cached.resumeMeta,
+        accountGeneration: account?.generation,
+      });
     }
     loadedHistoryRef.current.add(sessionId);
+    loadedHistoryAccountGenRef.current.set(sessionId, account?.generation);
     applyOlderHistoryCursor(
       sessionId,
       typeof cached.historyCursor === "number" ? cached.historyCursor : null,
@@ -12841,7 +12857,7 @@ function AgentChatPaneContent({
       sessionSummary,
     );
     return true;
-  }, [applyOlderHistoryCursor, commitSessionViewState, usableInitialSessionSummary]);
+  }, [applyOlderHistoryCursor, commitSessionViewState, startHistoryRead, usableInitialSessionSummary]);
 
   /** Takes the bubbles of kept messages out of the view, and out of the view this window keeps for the next open. */
   const dropTakenBackMessages = useCallback((sessionId: string, messageIds: readonly string[]) => {
@@ -12889,8 +12905,7 @@ function AgentChatPaneContent({
       ? (summaryScopeKey ?? historyPin?.key ?? activeProjectBindingKeyRef.current)
       : (historyPin?.key ?? activeProjectBindingKeyRef.current);
     const connectionMark = chatHistoryConnectionMark(historyPin, sessionId);
-    const account = historyPin?.kind === "remote" ? accountReadStamp() : null;
-    const stillCurrent = () => !account || isAccountReadCurrent(account);
+    const { account, stillCurrent } = startHistoryRead(historyPin);
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
     // timers via `skipIfInFlight`) while an `openBundle` / `getEventHistory`
     // RPC is already in flight for the same session and machine. Explicit
@@ -12904,8 +12919,12 @@ function AgentChatPaneContent({
     if (options?.force) {
       loadedHistoryRef.current.delete(sessionId);
     }
-    if (loadedHistoryRef.current.has(sessionId)) return false;
+    if (
+      loadedHistoryRef.current.has(sessionId)
+      && loadedHistoryAccountGenRef.current.get(sessionId) === account?.generation
+    ) return false;
     loadedHistoryRef.current.add(sessionId);
+    loadedHistoryAccountGenRef.current.set(sessionId, account?.generation);
     const historyArrivalWatermark = captureAgentChatHistoryArrivalWatermark(
       eventsBySessionRef.current[sessionId] ?? [],
     );
@@ -12923,6 +12942,7 @@ function AgentChatPaneContent({
     // a full read sets it again.
     const resume = heldResume
       && heldResume.routeKey === historyRouteKey
+      && heldResume.accountGeneration === account?.generation
       && (eventsBySessionRef.current[sessionId]?.length ?? 0) > 0
       && olderHistoryCursorRef.current[sessionId] != null
       && !detachedHistorySessionsRef.current.has(sessionId)
@@ -13057,6 +13077,7 @@ function AgentChatPaneContent({
               routeKey: historyRouteKey,
               offset: snapshot.tailEndOffset,
               generation: snapshot.historyGeneration,
+              accountGeneration: account?.generation,
             });
           }
           if (snapshot?.sessionId === sessionId && snapshot.unavailable === true) {
@@ -13071,6 +13092,7 @@ function AgentChatPaneContent({
             const summary = bundledSummarySeen
               ? bundledSummaryValue
               : await withChatPin(chatApiPin(historyPin, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.getSummary({ sessionId }, chatPin)).catch(() => null);
+            if (!stillCurrent()) return false;
             if (!summary) {
               applyHistoryMiss({ unavailable: snapshot.unavailable });
               return false;
@@ -13094,6 +13116,7 @@ function AgentChatPaneContent({
       }
       if (!usedSnapshotPath) {
         const summary = await withChatPin(historyPin, (chatPin) => window.ade.sessions.get(sessionId, chatPin));
+        if (!stillCurrent()) return false;
         if (!summary || !isChatToolType(summary.toolType)) {
           // Clear the loaded flag so a subsequent remount/tab switch can retry.
           // Without this, a transient lookup miss (e.g. session summary not yet
@@ -13107,6 +13130,7 @@ function AgentChatPaneContent({
           maxBytes: CHAT_HISTORY_READ_MAX_BYTES,
           raw: true
         }, chatPin));
+        if (!stillCurrent()) return false;
         parsed = parseAgentChatTranscript(raw).filter((entry) => entry.sessionId === sessionId && isParentVisibleTranscriptEnvelope(entry));
         // This read has no byte positions. The next one starts over in full,
         // so it can set the paging position again.
@@ -13206,6 +13230,7 @@ function AgentChatPaneContent({
       }
 
       const derived = deriveRuntimeState(merged);
+      const nextResume = historyResumeBySessionRef.current.get(sessionId);
       writeAgentChatSessionViewCache(
         sessionId,
         merged,
@@ -13214,7 +13239,7 @@ function AgentChatPaneContent({
         maxHistoryEvents,
         detachedHistorySessionsRef.current.has(sessionId),
         trimmedHeadSessionsRef.current.has(sessionId),
-        historyResumeBySessionRef.current.get(sessionId) ?? null,
+        nextResume ? { routeKey: nextResume.routeKey, offset: nextResume.offset, generation: nextResume.generation } : null,
         summaryScopeKey,
       );
       commitSessionViewState(
@@ -13227,6 +13252,7 @@ function AgentChatPaneContent({
       );
       return true;
     } catch {
+      if (!stillCurrent()) return false;
       // Clear the loaded flag so the caller can retry on next remount or tab
       // switch — otherwise a transient failure leaves the UI stuck with no
       // events. Without this clearSessionView, a failed initial load
@@ -13252,7 +13278,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, keepsSelectedResidentWindow, markHistoryCompleted, markLiveHistorySettled, usableInitialSessionSummary]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, keepsSelectedResidentWindow, markHistoryCompleted, markLiveHistorySettled, usableInitialSessionSummary, startHistoryRead]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -13337,9 +13363,12 @@ function AgentChatPaneContent({
         && !detachedHistorySessionsRef.current.has(sessionId)
         && roomFrom() == null
       ) return;
-      const lastRecoveryAt = olderHistoryCursorRecoveryAtRef.current.get(sessionId) ?? 0;
-      if (Date.now() - lastRecoveryAt < OLDER_HISTORY_CURSOR_RECOVERY_INTERVAL_MS) return;
-      olderHistoryCursorRecoveryAtRef.current.set(sessionId, Date.now());
+      const lastRecovery = olderHistoryCursorRecoveryAtRef.current.get(sessionId);
+      if (lastRecovery && lastRecovery.stillCurrent() && Date.now() - lastRecovery.at < OLDER_HISTORY_CURSOR_RECOVERY_INTERVAL_MS) return;
+      const { stillCurrent } = startHistoryRead(pin);
+      const recoveryRouteKey = historyRouteKey(pin);
+      const recovery = { at: Date.now(), stillCurrent };
+      olderHistoryCursorRecoveryAtRef.current.set(sessionId, recovery);
       historyResumeBySessionRef.current.delete(sessionId);
       // Shown as an older-history load: the list re-arms its own paging when
       // that ends, so a recovered position pages on without another scroll.
@@ -13347,18 +13376,30 @@ function AgentChatPaneContent({
       try {
         await loadHistory(sessionId, { force: true, pin });
       } finally {
-        setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
+        if (
+          olderHistoryCursorRecoveryAtRef.current.get(sessionId) === recovery
+          && !olderHistoryInFlightRef.current.get(sessionId)?.stillCurrent()
+        ) {
+          setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
+        }
       }
       // The wait is for a re-read that found no position. One that found it
       // has done its job: a later trim (one during the walk from it, say)
       // may re-read at once instead of stopping paging for 15 s.
-      if (olderHistoryCursorRef.current[sessionId] != null) {
+      if (
+        stillCurrent()
+        && !olderHistoryPaneUnmountedRef.current
+        && historyRouteKey(chatRuntimePinRef.current) === recoveryRouteKey
+        && renderedSessionIdRef.current === sessionId
+        && olderHistoryCursorRecoveryAtRef.current.get(sessionId) === recovery
+        && olderHistoryCursorRef.current[sessionId] != null
+      ) {
         olderHistoryCursorRecoveryAtRef.current.delete(sessionId);
       }
       return;
     }
     if (cursor <= 0) return;
-    if (olderHistoryInFlightRef.current.has(sessionId)) return;
+    if (olderHistoryInFlightRef.current.get(sessionId)?.stillCurrent()) return;
     if (typeof agentChatApiRef.current.getEventHistoryPage !== "function") return;
     const refused = refusedOlderPageRef.current;
     if (
@@ -13379,9 +13420,11 @@ function AgentChatPaneContent({
       const current = olderHistoryCursorRef.current[sessionId];
       return current === cursor || (current == null && trimmedHeadSessionsRef.current.has(sessionId));
     };
+    const { stillCurrent } = startHistoryRead(pin);
     const isCurrentRequest = () => (
-      !olderHistoryPaneUnmountedRef.current
-      && olderHistoryInFlightRef.current.get(sessionId) === requestId
+      stillCurrent()
+      && !olderHistoryPaneUnmountedRef.current
+      && olderHistoryInFlightRef.current.get(sessionId)?.requestId === requestId
       && cursorHolds()
       && historyRouteKey(chatRuntimePinRef.current) === requestRouteKey
       && renderedSessionIdRef.current === sessionId
@@ -13389,7 +13432,7 @@ function AgentChatPaneContent({
     // A read that crosses the network (a chat on another machine, or a tab
     // bound to one) walks a smaller share of a recovered position per trigger.
     const farRead = (pin ?? activeProjectBindingRef.current)?.kind === "remote";
-    olderHistoryInFlightRef.current.set(sessionId, requestId);
+    olderHistoryInFlightRef.current.set(sessionId, { requestId, stillCurrent });
     setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: true }));
     if (!options?.interactive) {
       setOlderHistoryErrorBySession((prev) => ({ ...prev, [sessionId]: null }));
@@ -13524,6 +13567,7 @@ function AgentChatPaneContent({
           ));
           return;
         } catch (error) {
+          if (!isCurrentRequest()) return;
           lastError = error;
         }
       }
@@ -13538,7 +13582,7 @@ function AgentChatPaneContent({
           : "Couldn’t load earlier messages.",
       }));
     } finally {
-      if (olderHistoryInFlightRef.current.get(sessionId) === requestId) {
+      if (olderHistoryInFlightRef.current.get(sessionId)?.requestId === requestId) {
         const requestBecameStale = !isCurrentRequest();
         olderHistoryInFlightRef.current.delete(sessionId);
         if (requestBecameStale) {
@@ -13549,7 +13593,7 @@ function AgentChatPaneContent({
         setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
       }
     }
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, markHistoryCompleted, residentCapsFor, waitBeforeOlderHistoryRetry]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, markHistoryCompleted, residentCapsFor, waitBeforeOlderHistoryRetry, startHistoryRead]);
 
   /**
    * A detached window rejoined the live tail (`rejoin`): it is the chat's
@@ -13623,15 +13667,17 @@ function AgentChatPaneContent({
       return;
     }
     // A page already out moves the cursor; the list asks again once it lands.
-    if (olderHistoryInFlightRef.current.has(sessionId)) return;
+    if (olderHistoryInFlightRef.current.get(sessionId)?.stillCurrent()) return;
     const requestId = ++olderHistoryRequestSequenceRef.current;
+    const { stillCurrent } = startHistoryRead(pin);
     const isCurrentRequest = () => (
-      !olderHistoryPaneUnmountedRef.current
-      && olderHistoryInFlightRef.current.get(sessionId) === requestId
+      stillCurrent()
+      && !olderHistoryPaneUnmountedRef.current
+      && olderHistoryInFlightRef.current.get(sessionId)?.requestId === requestId
       && historyRouteKey(chatRuntimePinRef.current) === routeKey
       && renderedSessionIdRef.current === sessionId
     );
-    olderHistoryInFlightRef.current.set(sessionId, requestId);
+    olderHistoryInFlightRef.current.set(sessionId, { requestId, stillCurrent });
     setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: true }));
     /** Show the host's window around the event (planChatHistoryWindowJump). */
     const applyWindow = (page: ChatHistoryWindowPage) => {
@@ -13705,18 +13751,25 @@ function AgentChatPaneContent({
         applyWindow(page);
       }
     } catch (error) {
+      if (!isCurrentRequest()) return;
       console.warn("[chat] history window read failed", error);
       fallBack = true;
     } finally {
-      if (olderHistoryInFlightRef.current.get(sessionId) === requestId) {
+      if (olderHistoryInFlightRef.current.get(sessionId)?.requestId === requestId) {
         olderHistoryInFlightRef.current.delete(sessionId);
         setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
       }
     }
-    if (fallBack && !olderHistoryPaneUnmountedRef.current && renderedSessionIdRef.current === sessionId) {
+    if (
+      fallBack
+      && stillCurrent()
+      && !olderHistoryPaneUnmountedRef.current
+      && historyRouteKey(chatRuntimePinRef.current) === routeKey
+      && renderedSessionIdRef.current === sessionId
+    ) {
       await loadOlderHistory(sessionId, pin);
     }
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, detachHistoryView, historyRouteKey, loadOlderHistory, noteHistoryNavigation, reattachHistoryWindow, residentCapsFor]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, detachHistoryView, historyRouteKey, loadOlderHistory, noteHistoryNavigation, reattachHistoryWindow, residentCapsFor, startHistoryRead]);
 
   /**
    * Page NEWER history below a detached window (`afterOffset`), toward the
@@ -13733,20 +13786,22 @@ function AgentChatPaneContent({
     if (options?.fill && newerFillCappedSessionsRef.current.has(sessionId)) return;
     const cursor = newerHistoryCursorRef.current[sessionId];
     if (cursor == null) return;
-    if (newerHistoryInFlightRef.current.has(sessionId)) return;
+    if (newerHistoryInFlightRef.current.get(sessionId)?.stillCurrent()) return;
     const api = agentChatApiRef.current;
     if (typeof api.getEventHistoryPage !== "function") return;
     const routeKey = historyRouteKey(pin);
     const requestId = ++olderHistoryRequestSequenceRef.current;
+    const { stillCurrent } = startHistoryRead(pin);
     const isCurrentRequest = () => (
-      !olderHistoryPaneUnmountedRef.current
-      && newerHistoryInFlightRef.current.get(sessionId) === requestId
+      stillCurrent()
+      && !olderHistoryPaneUnmountedRef.current
+      && newerHistoryInFlightRef.current.get(sessionId)?.requestId === requestId
       && newerHistoryCursorRef.current[sessionId] === cursor
       && detachedHistorySessionsRef.current.has(sessionId)
       && historyRouteKey(chatRuntimePinRef.current) === routeKey
       && renderedSessionIdRef.current === sessionId
     );
-    newerHistoryInFlightRef.current.set(sessionId, requestId);
+    newerHistoryInFlightRef.current.set(sessionId, { requestId, stillCurrent });
     setNewerHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: true }));
     setNewerHistoryErrorBySession((prev) => (prev[sessionId] ? { ...prev, [sessionId]: null } : prev));
     try {
@@ -13813,12 +13868,12 @@ function AgentChatPaneContent({
         [sessionId]: error instanceof Error && error.message.trim() ? error.message : "Couldn’t load newer messages.",
       }));
     } finally {
-      if (newerHistoryInFlightRef.current.get(sessionId) === requestId) {
+      if (newerHistoryInFlightRef.current.get(sessionId)?.requestId === requestId) {
         newerHistoryInFlightRef.current.delete(sessionId);
         setNewerHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
       }
     }
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, historyRouteKey, loadHistory, noteHistoryNavigation, reattachHistoryWindow, residentCapsFor]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, historyRouteKey, loadHistory, noteHistoryNavigation, reattachHistoryWindow, residentCapsFor, startHistoryRead]);
 
   // Cancel pending paging retries when the selection moves or the pane
   // unmounts, so no timer outlives the view that scheduled it.
@@ -15555,20 +15610,21 @@ function AgentChatPaneContent({
     }
     let cancelled = false;
     const fetchDelta = () => {
+      const { stillCurrent } = startHistoryRead(chatRuntimePinRef.current);
       withChatPin(chatRuntimePinRef.current, (chatPin) => window.ade.sessions.getDelta(readableSessionId, chatPin))
         .then((delta) => {
-          if (cancelled) return;
+          if (cancelled || !stillCurrent()) return;
           if (delta && (delta.insertions > 0 || delta.deletions > 0)) {
             setSessionDelta({ insertions: delta.insertions, deletions: delta.deletions });
           } else {
             setSessionDelta(null);
           }
         })
-        .catch(() => { if (!cancelled) setSessionDelta(null); });
+        .catch(() => { if (!cancelled && stillCurrent()) setSessionDelta(null); });
     };
     fetchDelta();
     return () => { cancelled = true; };
-  }, [isBoundScopePane, isRemoteChat, isTileActive, readableSessionId, turnActive]);
+  }, [isBoundScopePane, isRemoteChat, isTileActive, readableSessionId, startHistoryRead, turnActive]);
 
   const flushQueuedEvents = useCallback(() => {
     let queued = pendingEventQueueRef.current;

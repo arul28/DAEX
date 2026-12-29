@@ -518,6 +518,35 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     expect(await kept()).toEqual({ hit: false });
     feed.take("sess-acct", comments);
     expect(await kept()).toEqual({ hit: false });
+
+    // An openBundle failure or empty reply after account turnover must not fall
+    // back to a stale getEventHistory RPC or mark openBundle unsupported.
+    let rejectBundle!: (err: unknown) => void;
+    const getEventHistory = vi.fn(async () => HISTORY);
+    const rejectingBundle = readBundle({
+      api: {
+        openBundle: vi.fn(() => new Promise((_, reject) => { rejectBundle = reject; })),
+        getEventHistory,
+      },
+      sessionId: "sess-acct-reject",
+    });
+    as("user-c");
+    rejectBundle(new Error("unknown action"));
+    await expect(rejectingBundle).rejects.toThrow("unknown action");
+    expect(getEventHistory).not.toHaveBeenCalled();
+
+    let resolveNullBundle!: (val: null) => void;
+    const nullBundle = readBundle({
+      api: {
+        openBundle: vi.fn(() => new Promise<null>((resolve) => { resolveNullBundle = resolve; })),
+        getEventHistory,
+      },
+      sessionId: "sess-acct-null",
+    });
+    as("user-d");
+    resolveNullBundle(null);
+    expect(await nullBundle).toEqual({ sessionId: "sess-acct-null", events: [], truncated: false, unavailable: true });
+    expect(getEventHistory).not.toHaveBeenCalled();
   });
 
   it("forgets a hidden chat's reads when its feed ends by the cap or the time limit, not when a pane takes it back", () => {

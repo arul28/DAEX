@@ -900,6 +900,20 @@ describe("persisted lane cache of another machine's copy", () => {
       projectSlashReads.shift()!.reject(new Error("offline"));
       await expect(p2).rejects.toThrow("offline");
       expect(slashCache.peekAgentChatSlashCommandsCache(slashArgs, pin)).toEqual(savedCmds);
+
+      // 6) Bound chat scope ownership: this computer's scopes survive account turnover, remote/cloud/guest scopes do not.
+      const { isThisComputersChatScope } = await import("../components/chat/agentChatApi");
+      const { THIS_MACHINE_ID } = await import("../../shared/machineIdentity");
+      const baseScope = { agentChat: {} as never, modelCatalogScopeKey: "personal:test" };
+      const localPin = { kind: "local" as const, key: "local:p1", projectId: "p1", rootPath: "/repo", displayName: "repo" };
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: { machineKey: THIS_MACHINE_ID, targetId: THIS_MACHINE_ID } }, pin)).toBe(true);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: { machineKey: "mac-2", targetId: "mac-2" } }, localPin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: null }, localPin)).toBe(true);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: null }, pin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: localPin }, pin)).toBe(true);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: pin }, localPin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: null, cloudMachine: { machineKey: "cloud-1", targetId: "cloud-1" } }, localPin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "lane_share_guest" }, localPin)).toBe(false);
     } finally {
       unregister();
       win.ade = prevAde;
