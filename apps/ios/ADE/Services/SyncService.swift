@@ -5473,6 +5473,14 @@ struct MissingParentReadScope: Equatable {
   }
 }
 
+/// A copied project can have the same chat ids as its source. Keep drawing
+/// state separate from both copies' persistent Lead configurations.
+struct LeadGenerationKey: Hashable, Sendable {
+  let machineKey: String?
+  let projectId: String
+  let sessionId: String
+}
+
 @MainActor
 final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// What the screens show about the computer: `connectionState` is the socket,
@@ -6384,10 +6392,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// events after a replay. Events without `seq` (older hosts) bypass this
   /// entirely, preserving today's behavior.
   private(set) var chatEventLastSeqBySession: [String: Int] = [:]
-  /// Per-session monotonic counter bumped on every local Lead mutation
-  /// (`setSessionLead` promote/customize/demote) so a late `generateLeadAvatar`
-  /// reply can never overwrite a newer mutation or resurrect a demoted Lead.
-  private var leadMutationGenerationBySessionId: [String: UInt64] = [:]
+  /// A new request must never be cleared by an older reply after a reset,
+  /// edit or demotion. Only the presentation layer draws these pending rings.
+  @Published private(set) var pendingLeadGenerations: [LeadGenerationKey: UUID] = [:]
   /// Latest known chat summary keyed by session id. Populated by the Work
   /// list and chat detail screens so the LA reconcile can read `modelId`
   /// + a real `lastActivityAt` without round-tripping for each running chat.
@@ -14687,7 +14694,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       clearPendingChatCreations()
       resetPendingSessionSettleStates()
       resetPendingAttentionClearStates()
-      leadMutationGenerationBySessionId.removeAll()
+      pendingLeadGenerations.removeAll()
       resetChatEventState(clearHistory: true)
       resetTerminalSubscriptionState(clearHistory: true)
       clearPullRequestCaches()
@@ -15019,7 +15026,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     workspaceCheckoutRepos = [:]
     SyncRemoteWorkCopyProjects.shared.clear()
     LaneShareStatusStore.shared.clear()
-    leadMutationGenerationBySessionId.removeAll()
+    pendingLeadGenerations.removeAll()
     forgetThreadComments()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
@@ -18755,12 +18762,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The one copy of a project whose rows a Lead change is about. A folder
   /// copied with its `.ade` has chats with the same ids, so the id alone never
   /// says which rows to change.
-  struct LeadOwner {
+  struct LeadOwner: Equatable {
     /// Nil before a computer is workspace.
     let machineKey: String?
     let projectId: String
     /// Whether it is the open project, whose rows are in the phone's database.
     let keepsPhoneRow: Bool
+
+    func generationKey(_ sessionId: String) -> LeadGenerationKey {
+      LeadGenerationKey(machineKey: machineKey, projectId: projectId, sessionId: sessionId)
+    }
   }
 
   /// Where a command about this chat goes (`sendCommand`), as the rows it changes.
@@ -18817,9 +18828,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
-    leadMutationGenerationBySessionId[trimmedId] = (leadMutationGenerationBySessionId[trimmedId] ?? 0) &+ 1
     let targetProjectId = projectKey ?? scope.projectId
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
+    pendingLeadGenerations[owner.generationKey(trimmedId)] = nil
     let baselineLocalRow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
     let baselineRosterRow = rosterChat(
       trimmedId,
@@ -18952,7 +18963,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       || supportsRemoteAction("work.generateLeadAvatar") else {
       throw sessionLifecycleUnsupportedError("Lead avatar generation")
     }
-    let startGeneration = leadMutationGenerationBySessionId[trimmedId] ?? 0
     var scope = chatCommandScope(for: trimmedId)
     if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
     let targetProjectId = projectKey ?? scope.projectId
@@ -18968,6 +18978,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       localLead: localRowBefore.flatMap { accountSessionEdits.apply(to: $0).lead },
       rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
     )
+    let key = owner.generationKey(trimmedId)
+    if pendingLeadGenerations[key] != nil, let baselineLead { return baselineLead }
+    let token = UUID()
+    pendingLeadGenerations[key] = token
+    defer {
+      if pendingLeadGenerations[key] == token { pendingLeadGenerations[key] = nil }
+    }
     var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
     if let color = request.color {
       args["color"] = color
@@ -18987,7 +19004,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         NSLocalizedDescriptionKey: "Couldn’t read the generated Lead avatar from the host. Try again.",
       ])
     }
-    guard (leadMutationGenerationBySessionId[trimmedId] ?? 0) == startGeneration else {
+    guard pendingLeadGenerations[key] == token,
+          leadOwner(of: trimmedId, projectKey: projectKey) == owner else {
       syncChatLog.info("lead_generate_persist_skipped_stale_generation session=\(trimmedId, privacy: .public)")
       return decoded
     }

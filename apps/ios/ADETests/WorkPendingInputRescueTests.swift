@@ -1322,8 +1322,8 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       id: "shell-outer",
       laneId: "lane-a",
       toolType: "shell",
-      status: "running",
-      runtimeState: "running",
+      status: "idle",
+      runtimeState: "idle",
       startedAt: "2026-12-25T09:01:00Z",
       chatSessionId: "outer"
     )
@@ -1331,8 +1331,8 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       id: "shell-on-lead",
       laneId: "lane-b",
       toolType: "shell",
-      status: "running",
-      runtimeState: "running",
+      status: "idle",
+      runtimeState: "idle",
       startedAt: "2026-12-25T09:02:00Z",
       chatSessionId: "lead-settled"
     )
@@ -1369,7 +1369,7 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     XCTAssertEqual(presentation.leadSessions.map(\.id), ["lead-settled"])
     XCTAssertEqual(presentation.shellDrawerByParentId["lead-settled"]?.children.map(\.id), ["shell-on-lead"])
     XCTAssertEqual(presentation.shellDrawerByParentId["outer"]?.children.map(\.id), ["shell-outer"])
-    // Running shell and nested subagent owned by `lead-settled` are excluded from
+    // Idle shell and nested subagent owned by `lead-settled` are excluded from
     // `laneQuietReferenceSessions` so unrelated `lane-b` stays on the Settled shelf.
     let quietRefIds = Set(presentation.laneQuietReferenceSessions.map(\.id))
     XCTAssertFalse(quietRefIds.contains("shell-on-lead"))

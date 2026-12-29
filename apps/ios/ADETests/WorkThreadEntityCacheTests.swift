@@ -632,13 +632,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
 
   func testWorkPrepareAndBuildRootSessionPresentationProducesExpectedRows() {
     let lane = makeLane(id: "lane-1", name: "Primary")
-    let session = makeSession(
-      id: "sess-1",
-      laneId: "lane-1",
-      title: "Fix bug",
-      status: "running",
-      runtimeState: "running"
-    )
+    let session = makeSession(id: "sess-1", laneId: lane.id, title: "Fix bug", status: "running", runtimeState: "running")
     // No summary is loaded (a launch, or its computer is asleep) and its roster
     // row carries no mark, so only the known id says this chat is a scout's.
     // Its terminal goes with it.
@@ -652,12 +646,9 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       lanes: [RemoteRosterLane(id: "lane-1", name: "Primary", color: nil, icon: nil, laneType: "worktree", branchRef: "main")],
       chats: [RemoteRosterChat(id: "scout-chat", laneId: "lane-1", title: "Scout", provider: "claude", model: nil, toolType: "claude-chat", status: .idle, lastActivityAt: nil)]
     )
-    let input = WorkRootPresentationBuildInput(
+    var input = WorkRootPresentationBuildInput(
       localSessions: [session, scout, scoutShell],
-      localLanes: [lane],
-      localArchivedLanes: [],
-      localChatSummaries: [:],
-      syncChatSummaryCache: [:],
+      localLanes: [lane], localArchivedLanes: [], localChatSummaries: [:], syncChatSummaryCache: [:],
       activeRoster: roster,
       workspaceListed: true,
       remoteMachineRepos: [],
@@ -688,6 +679,18 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let built = workPrepareAndBuildRootSessionPresentation(input: input)
     XCTAssertEqual(built.presentation.mergedSessions.map(\.id), ["sess-1"])
     XCTAssertTrue(built.startedElsewhereIds.isEmpty)
+
+    // A pending drawing is display-only, belongs to one copy, and cannot undo a demotion.
+    input.drawingLeads = [LeadGenerationKey(machineKey: "mac", projectId: "p1", sessionId: session.id)]
+    input.workspaceMachineKey = "mac"
+    func displayedLead() -> SessionLeadConfig? {
+      workPrepareAndBuildRootSessionPresentation(input: input).presentation.rowById[session.id]?.lead
+    }
+    XCTAssertNil(displayedLead())
+    input.localSessions[0].lead = createDefaultLeadConfig(seed: session.id, promotedAt: session.startedAt)
+    XCTAssertEqual(displayedLead()?.avatar.generating, true)
+    input.workspaceMachineKey = "other"
+    XCTAssertEqual(displayedLead(), input.localSessions[0].lead)
   }
 
   func testWorkSessionDestinationSyncInputsIsolatesUnrelatedSessionsAndMachines() {
@@ -1088,7 +1091,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       foldBusyLanes: true, now: now
     )
     let workingShelf = fullPres.sessionGroups.first { $0.id == workWorkingSectionId }
-    XCTAssertEqual(workingShelf?.displayCount, 4, "Working count must exclude nested subagents & filed shells")
+    XCTAssertEqual(workingShelf?.displayCount, 5, "Working count excludes nested subagents; an active attached shell keeps its own row without a drawer")
     XCTAssertEqual(workingShelf?.shelfDetail, "1 done")
     XCTAssertTrue(fullPres.busySubagentParentIds.contains(crossCoord.id))
     XCTAssertTrue(fullPres.sessionGroups.first { $0.laneId == laneFold.id }?.inWorkingShelf == true)

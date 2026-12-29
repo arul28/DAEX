@@ -438,7 +438,7 @@ struct LaneManageSheet: View {
     let protected = effectiveDeleteRisk.isPrimaryBranchProtected
     let localCount = ((deleteSelection.localBranch && !protected) ? 1 : 0) + selectedExtraLocalBranches.count
     let remoteCount = ((deleteSelection.remoteBranch && !protected && remoteBranchBlocked == nil && !effectiveDeleteRisk.resolvedRemoteHostKind.isLocalOnly) ? 1 : 0) + selectedExtraRemoteBranches.count
-    var parts = ["folder"]
+    var parts = ["worktree folder"]
     if localCount > 0 {
       parts.append(localCount == 1 ? "local branch" : "\(localCount) local branches")
     }
@@ -631,7 +631,7 @@ struct LaneManageSheet: View {
     let path = snapshot.lane.worktreePath
     let showComputer = !computerName.isEmpty
     if showComputer || !branchLabel.isEmpty || !path.isEmpty {
-      VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 8) {
         if showComputer {
           metadataRow(
             symbol: isCloudLane ? ADECloudMachine.symbol : "desktopcomputer",
@@ -665,12 +665,12 @@ struct LaneManageSheet: View {
             value: path,
             monospaced: false,
             accessibilityNoun: "Path",
-            lineLimit: 2
+            lineLimit: 1
           )
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .adeKitCard(padding: 12)
+      .adeKitCard(padding: 10)
     }
   }
 
@@ -902,15 +902,13 @@ struct LaneManageSheet: View {
       return "Recoverable in Deleted & Archived"
     }()
     return VStack(alignment: .leading, spacing: 8) {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
+      VStack(alignment: .leading, spacing: 2) {
         Label("Chats in this lane (\(visibleChats.count))", systemImage: "bubble.left")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
-        Spacer(minLength: 4)
         Text(trailingNote)
           .font(.caption2)
           .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
       }
       .padding(.horizontal, 4)
 

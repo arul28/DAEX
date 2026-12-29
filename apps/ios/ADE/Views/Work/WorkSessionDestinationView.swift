@@ -331,6 +331,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
 
   var cachedChatSummary: AgentChatSessionSummary?
   var remoteRosterMeta: WorkDestinationRemoteRosterMeta?
+  var drawingLeadAvatar = false
   var reportingParentTitle: String?
   var threadComments: [ChatThreadComment]
   var threadCommentSaveStates: [String: ThreadCommentSaveState] = [:]
@@ -585,6 +586,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       )?.machineKey,
       cachedChatSummary: cachedSummary,
       remoteRosterMeta: remoteRosterMeta,
+      drawingLeadAvatar: !syncService.pendingLeadGenerations.isEmpty
+        && syncService.pendingLeadGenerations[syncService.leadOwner(of: trimmedSessionId).generationKey(trimmedSessionId)] != nil,
       reportingParentTitle: reportingParentTitle,
       threadComments: threadComments,
       threadCommentSaveStates: supportsComments ? syncService.threadCommentSaveStates(sessionId: sessionId) : [:],
@@ -1674,6 +1677,7 @@ struct WorkSessionDestinationContent: View {
   /// The chat's Lead identity; nil for any other chat.
   var chatLead: SessionLeadConfig? {
     guard var lead = rawChatLead else { return nil }
+    if syncInputs.drawingLeadAvatar { lead.avatar.generating = true }
     let titleRow = session ?? initialSession
     // Settled here, where the title is known, so every face in the chat matches its row.
     lead.avatar.definition = resolveLeadAvatarSpec(

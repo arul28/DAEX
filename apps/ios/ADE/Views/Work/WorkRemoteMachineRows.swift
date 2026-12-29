@@ -487,8 +487,8 @@ struct WorkRemoteMachineMerge {
   var lanes: [LaneSummary]
   /// Session id -> where the session lives, for routing and navigation.
   var remoteChats: [String: SyncRemoteMachineChat]
-  /// Listed chats whose id a second project on the same computer has too: a
-  /// parent id that names the computer cannot say which of them it means.
+  /// Listed chats whose id a second project or computer has too: a parent id
+  /// that names the computer cannot say which of them it means.
   var sharedChatIds: Set<String> = []
 }
 
@@ -624,8 +624,10 @@ func workMergeRemoteMachineRows(
     for index in repo.chats.indices {
       let chatId = repo.chats[index].id
       guard seenSessionIds.insert(chatId).inserted else {
-        // A row without a route is the open project's.
-        if (remoteChats[chatId]?.machineKey ?? workspaceMachineKey) == repo.machineKey { sharedChatIds.insert(chatId) }
+        // The same chat id on this computer or another one is ambiguous for a
+        // parent reference such as `remote:<device>:<chat>`. Never let a foreign
+        // fallback match the surviving row to a different computer's Lead.
+        sharedChatIds.insert(chatId)
         continue
       }
       let chat = repo.chats[index]

@@ -585,6 +585,28 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
       ].map((session) => [session.id, session] as const),
     );
 
+    // A full foreign page can list the shells before their settled owner arrives in history.
+    const firstPage: SpawnNestingSession[] = [
+      cloudAttachedShell,
+      { ...cloudAttachedShell, id: "stopped", status: "disposed", runtimeState: "killed" },
+      { ...cloudAttachedShell, id: "running", runtimeState: "running" },
+      { ...cloudAttachedShell, id: "asking", pendingInputItemId: "ask" },
+      { ...cloudAttachedShell, id: "standalone", chatSessionId: null },
+      { ...cloudAttachedShell, id: "cli", toolType: "claude" },
+    ];
+    const partial = buildWorkNesting(firstPage, { parentSessions: new Map([[macLead.id, macLead]]), nowMs });
+    expect(partial.excludedTopLevelIds).toEqual(new Set([cloudAttachedShell.id, "stopped"]));
+    expect(buildWorkNesting(firstPage, { nestSubagents: false, nowMs }).excludedTopLevelIds.size).toBe(0);
+    expect(buildWorkNesting(firstPage, {
+      parentSessions: combinedRosterById, visibleParentIds: new Set(firstPage.map((row) => row.id)), nowMs,
+    }).excludedTopLevelIds.size).toBe(0);
+    // A quiet shell whose owner is locally present but hidden by a filter still
+    // stays at the top level, even when the caller supplies no parent map.
+    const localFiltered = buildWorkNesting([cloudChildOfMacLead, cloudAttachedShell], {
+      visibleParentIds: new Set([cloudAttachedShell.id]), nowMs,
+    });
+    expect(localFiltered.excludedTopLevelIds.has(cloudAttachedShell.id)).toBe(false);
+
     // 1. Foreign fan-out lane (only contains children of Mac Lead + a peer)
     const cloudFanoutSlice = [cloudChildOfMacLead, cloudGrandchild, cloudAttachedShell, cloudPeerOfMacLead];
     const fanoutNesting = buildWorkNesting(cloudFanoutSlice, {

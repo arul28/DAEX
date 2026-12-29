@@ -994,7 +994,8 @@ private struct TerminalCliLineage: View {
             subject: "session", parentTitle: title, parentBotId: parentBotId, takeOverEnabled: enabled, keepReportingEnabled: !changing,
             onTakeOver: { await setReporting(false) }, onKeepReporting: { showingTakeover = false }
           )
-          .frame(idealWidth: 300)
+          .padding(10)
+          .frame(idealWidth: 330)
           .presentationCompactAdaptation(.popover)
         }
       }

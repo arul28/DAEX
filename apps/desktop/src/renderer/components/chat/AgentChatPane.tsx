@@ -285,7 +285,7 @@ import {
 } from "./chatPromptHistory";
 import { ChatLifecyclePill } from "./ChatLifecyclePill";
 import { ChatReportingMenu, ReportingParentIcon } from "./ChatReportingMenu";
-import { ChatSubagentTakeoverBanner } from "./ChatSubagentTakeoverBanner";
+import { ChatSubagentTakeoverCard } from "./ChatSubagentTakeoverCard";
 import { resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { latestContextUsageInput, toUsageViewModel, type ContextUsageViewModel } from "./usage/contextUsageModel";
 import { CompactFirstChip } from "./CompactFirstChip";
@@ -29963,18 +29963,20 @@ function AgentChatPaneContent({
     && selectedSession.orchestrationParentReachable !== false
     && !selectedSession.subagentTakeoverPromptShownAt
     ? (
-      <ChatSubagentTakeoverBanner
+      <ChatSubagentTakeoverCard
         parentTitle={reportingParentBotId ? reportingParentBot?.name ?? BRAND.BOT_NOUN : spawnLineage?.parentTitle ?? null}
         parentLook={reportingParentBot?.look}
-        // Matches ChatComposerShell's own width rule exactly so the banner and
-        // the prompt box share an edge: capped column when standard, full
-        // bleed inside a grid tile where the composer drops its max width.
+        // Matches the composer's own width rule exactly so the card and the
+        // prompt box share an edge: its 12px side inset (`mx-3`) and capped
+        // column when standard, full bleed inside a grid tile.
         style={layoutVariant === "grid-tile"
           ? { width: "100%" }
-          : { width: "100%", maxWidth: "var(--chat-column,52rem)", marginLeft: "auto", marginRight: "auto" }}
+          : { width: "calc(100% - 24px)", maxWidth: "var(--chat-column,52rem)", marginLeft: "auto", marginRight: "auto" }}
         onTakeOver={() => changeReporting("peer")}
         onKeepReporting={() => {
           const sessionId = composerSessionId;
+          if (!sessionId || pendingReportingChanges.current.has(sessionId)) return;
+          pendingReportingChanges.current.add(sessionId);
           const shownAt = new Date().toISOString();
           patchSessionSummary(sessionId, { subagentTakeoverPromptShownAt: shownAt });
           void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
@@ -29990,6 +29992,8 @@ function AgentChatPaneContent({
           }).catch((err) => {
             patchSessionSummary(sessionId, { subagentTakeoverPromptShownAt: null });
             setError(plainErrorText(err, `${BRAND.NAME} couldn't take over the subagent.`));
+          }).finally(() => {
+            pendingReportingChanges.current.delete(sessionId);
           });
         }}
       />

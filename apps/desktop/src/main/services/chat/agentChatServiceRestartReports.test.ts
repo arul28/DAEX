@@ -813,11 +813,19 @@ describe("a restart that cuts off a managed subagent", () => {
       const startupDelay = 3_000;
       await vi.advanceTimersByTimeAsync(startupDelay);
       const firstSweepStartedAt = Date.now();
-      await waitForResults(run, events, 25, 2_000);
-      await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
-      await filesIdle();
-      await vi.advanceTimersByTimeAsync(100);
-      await filesIdle();
+      // A result card can arrive before the Lead finishes its turn. While the
+      // Lead is busy the next batch stays held, even as the fake clock advances.
+      const waitForSweep = async (children: number, turns: number) => {
+        await waitForResults(run, events, children, 4_000);
+        await vi.advanceTimersByTimeAsync(LEAD_WAKE_BATCH_HOLD_MS);
+        await waitForFakeTimers(async () => {
+          await filesIdle();
+          const completed = events.filter(({ sessionId, event }) =>
+            sessionId === run.parentId && event.type === "status" && event.turnStatus === "completed");
+          expect(completed).toHaveLength(turns);
+        }, { realYield: true, stepMs: 10, steps: 4_000 });
+      };
+      await waitForSweep(25, 1);
       expect(run.wakes(events)).toBe(1);
       expect(run.reports(events)).toHaveLength(25);
 
@@ -825,7 +833,7 @@ describe("a restart that cuts off a managed subagent", () => {
       // its earliest start, then step through the remaining reads as above.
       const rescanDelay = Math.max(0, STALE_RUNNING_SESSION_RESCAN_DELAY_MS + 5_000 - startupDelay);
       await vi.advanceTimersByTimeAsync(Math.max(0, firstSweepStartedAt + rescanDelay - Date.now()));
-      await waitForResults(run, events, 30, 4_000);
+      await waitForSweep(30, 2);
       await settle(60_000);
       expect(run.reports(events).sort()).toEqual(run.children.map((_, index) => `${index}:stopped`).sort());
       expect(childTurns(run, events)).toBe(0);

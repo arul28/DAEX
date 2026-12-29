@@ -226,6 +226,7 @@ extension WorkRootListScreen {
       activeRoster: activeRoster,
       workspaceMachineKey: syncService.workspaceMachineKey,
       openPlace: syncService.openProjectPlace,
+      drawingLeads: inputs.drawingLeads,
       workspaceListed: workspaceListed,
       remoteMachineRepos: remoteRowsAreCurrent ? inputs.remoteMachineRepos : [],
       activeLaunches: localProjectionIsCurrent && workspaceListed ? syncService.activeProjectChatLaunches() : [],
@@ -2162,6 +2163,7 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var workspaceMachineKey: String? = nil
   /// Where the open project's rows are, for the archive marks.
   var openPlace: SyncPlace? = nil
+  var drawingLeads: Set<LeadGenerationKey> = []
   var workspaceListed: Bool
   var remoteMachineRepos: [WorkRemoteMachineRepo]
   var activeLaunches: [ChatLaunchEntry]
@@ -2219,6 +2221,7 @@ extension WorkRootPresentationBuildInput {
       activeRoster: roster,
       workspaceMachineKey: sync.workspaceMachineKey,
       openPlace: sync.openProjectPlace,
+      drawingLeads: inputs.drawingLeads,
       workspaceListed: inputs.workspaceListsWork,
       remoteMachineRepos: inputs.remoteMachineReposProjectId == project?.id ? inputs.remoteMachineRepos : [],
       activeLaunches: inputs.workspaceListsWork ? sync.activeProjectChatLaunches() : [],
@@ -2351,6 +2354,17 @@ func workPrepareAndBuildRootSessionPresentation(
   let sessionsSnapshot: [TerminalSessionSummary] = laneFiling.sessions.compactMap { rawSession in
     guard !input.hiddenSessionIds.contains(rawSession.id) else { return nil }
     var session = rawSession
+    // Apply only the ring, after choosing the winning checkout. A demotion
+    // or a new avatar from sync always wins over the provisional UI.
+    if session.lead != nil, !input.drawingLeads.isEmpty {
+      let remote = remoteMerge.remoteChats[session.id]
+      let key = LeadGenerationKey(
+        machineKey: remote?.machineKey ?? input.workspaceMachineKey,
+        projectId: remote?.projectId ?? input.activeRoster?.projectId ?? input.openPlace?.projectId ?? "",
+        sessionId: session.id
+      )
+      if input.drawingLeads.contains(key) { session.lead?.avatar.generating = true }
+    }
     let liveSummary = chatSummariesSnapshot[session.id]
     let knownSummary = liveSummary ?? knownChatSummaries[session.id]
     let rosterChat = rosterChatsById[session.id]

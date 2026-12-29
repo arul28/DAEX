@@ -162,8 +162,8 @@ struct LaneManageTabBar: View {
         AnyView(Image(systemName: tab.symbol).font(.caption2.weight(.medium)).accessibilityHidden(true)),
         AnyView(Text(tab.title).font(.caption.weight(selected ? .semibold : .medium)).lineLimit(1).fixedSize())
       )
-      // The kit segmented track; red marks only the selected Delete tab.
-      .foregroundStyle(selected ? (tab == .delete ? ADEColor.danger : ADEColor.textPrimary) : ADEColor.textSecondary)
+      // The kit segmented track; Delete is an action, not a warning state.
+      .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
       .opacity(reason == nil ? 1 : 0.45)
       .padding(.horizontal, 5)
       .padding(.vertical, 6)
@@ -224,9 +224,8 @@ struct CloudLaneDeleteOpenedRead: Equatable {
   let keepsCopy: Bool
 }
 
-/// Flat "What gets deleted" section for a DAEX Cloud lane (awake, asleep, or computer-gone).
-/// Matches `LaneDeleteSingleTargetsView` (no dead checkbox, optional Archive instead,
-/// and a separate small secondary "Keep saved chats in Work to read" checkbox off by default).
+/// Checklist for a DAEX Cloud lane (awake, asleep, or computer-gone). Same
+/// clear checkbox language as `LaneDeleteSingleTargetsView`.
 struct CloudLaneDeleteTargetsView: View {
   let hasComputer: Bool
   let branchName: String
@@ -236,82 +235,96 @@ struct CloudLaneDeleteTargetsView: View {
   var onSwitchToArchive: (() -> Void)?
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 8) {
       Text("What gets deleted")
         .font(.footnote.weight(.semibold))
         .foregroundStyle(ADEColor.textSecondary)
         .padding(.horizontal, 4)
 
+      Text(offersKeepChats
+        ? "This part always goes. Chats stay only if you tick Keep saved chats."
+        : "This part always goes with the saved lane.")
+        .font(.caption2)
+        .foregroundStyle(ADEColor.textMuted)
+        .padding(.horizontal, 4)
+
       VStack(spacing: 0) {
-        HStack(alignment: .top, spacing: 10) {
-          Image(systemName: "checkmark")
-            .font(.system(size: 11, weight: .bold))
-            .foregroundStyle(ADEColor.danger)
-            .frame(width: 20, height: 20)
-            .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(alignment: .top, spacing: 11) {
+            Image(systemName: hasComputer ? ADECloudMachine.symbol : "tray.full")
+              .font(.system(size: 15, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 22, height: 22)
+              .accessibilityHidden(true)
 
-          Image(systemName: ADECloudMachine.symbol)
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(ADEColor.danger)
-            .frame(width: 20, height: 20)
-            .accessibilityHidden(true)
-
-          VStack(alignment: .leading, spacing: 3) {
-            Text(hasComputer ? "\(Brand.cloudName) computer & lane" : "Saved lane record & chats")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            Text(hasComputer
-              ? "Removes the cloud computer, workspace, and saved work. Its branch stays on GitHub."
-              : "Removes this lane's saved chats and saved work. Its branch stays on GitHub.")
-              .font(.caption)
-              .foregroundStyle(ADEColor.textMuted)
-              .fixedSize(horizontal: false, vertical: true)
-            if !branchName.isEmpty {
-              Text(branchName)
-                .font(.caption.monospaced())
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(hasComputer ? "\(Brand.cloudName) computer & lane" : "Saved lane record & chats")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+              Text(hasComputer
+                ? "Removes the cloud computer, workspace, and saved work. Its branch stays on GitHub."
+                : "Removes this lane's saved chats and saved work. Its branch stays on GitHub.")
+                .font(.caption)
+                .foregroundStyle(ADEColor.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+              if !branchName.isEmpty {
+                Text(branchName)
+                  .font(.caption2.monospaced())
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+              }
             }
+            Spacer(minLength: 0)
+          }
+          HStack(spacing: 8) {
+            Text("Always removed")
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(ADEColor.textMuted)
+            Spacer(minLength: 8)
             if let onSwitchToArchive {
               Button("Archive instead", action: onSwitchToArchive)
-                .font(.caption.weight(.medium))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(ADEColor.accentText)
                 .buttonStyle(.plain)
-                .padding(.top, 2)
                 .disabled(disabled)
             }
           }
-          Spacer(minLength: 0)
+          .padding(.leading, 33)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+
+        if offersKeepChats {
+          Rectangle().fill(ADEKit.rule).frame(height: 0.75)
+          Button {
+            guard !disabled else { return }
+            keepChats.toggle()
+          } label: {
+            HStack(alignment: .center, spacing: 11) {
+              LaneDeleteTick(on: keepChats)
+                .opacity(disabled ? 0.45 : 1)
+              VStack(alignment: .leading, spacing: 2) {
+                Text("Keep saved chats in Work")
+                  .font(.footnote.weight(.semibold))
+                  .foregroundStyle(disabled ? ADEColor.textMuted : ADEColor.textPrimary)
+                Text("Unticked, they are deleted with this lane.")
+                  .font(.caption2)
+                  .foregroundStyle(ADEColor.textMuted)
+              }
+              Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(disabled)
+          .accessibilityLabel("Keep saved chats in Work")
+          .accessibilityValue(keepChats ? "On" : "Off")
+        }
       }
       .adeKitCard(padding: nil)
-
-      // Separate small secondary chat retention toggle — off by default, no card, destination in label.
-      if offersKeepChats {
-        Button {
-          guard !disabled else { return }
-          keepChats.toggle()
-        } label: {
-          HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: keepChats ? "checkmark.square.fill" : "square")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(keepChats ? ADEColor.accentText : ADEColor.textMuted)
-              .accessibilityHidden(true)
-            Text("Keep saved chats in Work to read")
-              .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
-            Spacer(minLength: 0)
-          }
-          .padding(.horizontal, 4)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .accessibilityValue(keepChats ? "Selected" : "Not selected")
-      }
     }
   }
 }

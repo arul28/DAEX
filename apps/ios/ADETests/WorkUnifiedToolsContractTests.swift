@@ -373,14 +373,16 @@ final class WorkUnifiedToolsContractTests: XCTestCase {
       listed: ["own": [lead, helperInOwn], "mismatch": [], "nested": []]
     )
 
-    // Branch mismatch is non-blocking with plain-English "Switched from ... to ..."; NO Discard checkbox.
+    // A branch switch warns without blocking deletion or requiring a second confirmation.
     let mismatchAssessment = model.assessment(for: mismatchRow)
     XCTAssertFalse(mismatchAssessment.isHardBlocked)
     XCTAssertFalse(mismatchAssessment.needsConfirmation)
     XCTAssertTrue(mismatchAssessment.hasBranchMismatch)
-    XCTAssertTrue(mismatchAssessment.reasons.contains { $0.text == "Switched from feat/x to other" })
+    XCTAssertTrue(mismatchAssessment.reasons.contains { $0.kind == .branchMismatch })
 
-    // Exclusive checked-out branch on mismatch defaults selected locally; shared branch does NOT.
+    // Only the exclusive checked-out local branch is selected. The original stays opt-in.
+    XCTAssertFalse(model.depth(mismatchRow).localBranch)
+    XCTAssertFalse(model.depth(mismatchRow).remoteBranch)
     XCTAssertEqual(model.selectedExtraLocalBranches(for: mismatchRow), ["other"])
     XCTAssertEqual(model.selectedExtraRemoteBranches(for: mismatchRow), [])
 

@@ -241,18 +241,39 @@ final class WorkSessionParents {
   }
 
   /// A plain id is a chat of the row's own copy of the project;
-  /// `remote:<device>:<chat>` is one on the computer it names.
+  /// `remote:<device>:<chat>` is one on the computer it names. The device
+  /// segment is the identity that computer was paired under, which for a
+  /// restored or cloud computer can differ from the account roster's current
+  /// device id; with no shared copy, the unique chat id names the same chat
+  /// (mirroring desktop's id lookup).
   func chat(_ reference: String?, namedBy session: TerminalSessionSummary) -> TerminalSessionSummary? {
     guard let id = workParentChatRowId(reference), id != session.id else { return nil }
-    let foreign = workParseForeignCallerSessionId(reference)
+    if let foreign = workParseForeignCallerSessionId(reference) {
+      let peerMachineKey = HiddenMachineStore.fleetKey(deviceId: foreign.peerDeviceId)
+      var candidates: [TerminalSessionSummary] = []
+      var seenIds: Set<String> = []
+      if let live = byId[id], live.id != session.id {
+        candidates.append(live)
+        seenIds.insert(live.id)
+      }
+      for rowId in copiesBySessionId[id] ?? [] where rowId != session.id && seenIds.insert(rowId).inserted {
+        if let saved = byId[rowId] { candidates.append(saved) }
+      }
+      let usable = candidates.filter {
+        !sharedChatIds.contains(id) && !sharedChatIds.contains($0.id)
+      }
+      if let exact = usable.first(where: {
+        workSessionCopy($0, workspaceMachineKey: workspaceMachineKey).machineKey == peerMachineKey
+      }) {
+        return exact
+      }
+      if usable.count == 1 { return usable[0] }
+      return nil
+    }
+    let copy = workSessionCopy(session, workspaceMachineKey: workspaceMachineKey)
     func matches(_ chat: TerminalSessionSummary) -> Bool {
       guard chat.id != session.id else { return false }
-      let copy = workSessionCopy(chat, workspaceMachineKey: workspaceMachineKey)
-      if let foreign {
-        return copy.machineKey == HiddenMachineStore.fleetKey(deviceId: foreign.peerDeviceId)
-          && !sharedChatIds.contains(id) && !sharedChatIds.contains(chat.id)
-      }
-      return copy.mayBe(workSessionCopy(session, workspaceMachineKey: workspaceMachineKey))
+      return workSessionCopy(chat, workspaceMachineKey: workspaceMachineKey).mayBe(copy)
     }
     if let live = byId[id], matches(live) { return live }
     // A sleeping CLI has a distinct, read-only row id. Its children keep
@@ -375,29 +396,109 @@ func workIndexNestedSubagents(
   // and its own children stay nested under it. Shallowest first, so the result
   // does not depend on the order of `sessions`. A direct child has its root as
   // its parent and passed the rule above, so only deeper rows are read here.
+  var depthCache: [String: Int] = [:]
+  func depthOf(_ sessionId: String) -> Int {
+    if let cached = depthCache[sessionId] { return cached }
+    var path: [String] = []
+    var onPath: Set<String> = []
+    var current = sessionId
+    while true {
+      if let known = depthCache[current] {
+        var depth = known
+        for node in path.reversed() {
+          depth += 1
+          depthCache[node] = depth
+        }
+        return depthCache[sessionId] ?? depth
+      }
+      if onPath.contains(current) {
+        // Corrupted parent loop: match the exact traversal without caching a
+        // truncated chain.
+        for node in path where depthCache[node] == nil {
+          var depth = 0
+          var walk = node
+          var seen: Set<String> = [node]
+          while let parentId = nestUnderImmediate[walk], seen.insert(parentId).inserted {
+            depth += 1
+            if isEffectiveLeadId(parentId) { break }
+            walk = parentId
+          }
+          depthCache[node] = depth
+        }
+        return depthCache[sessionId] ?? 0
+      }
+      onPath.insert(current)
+      path.append(current)
+      guard let parentId = nestUnderImmediate[current] else {
+        var depth = 0
+        for node in path.reversed() {
+          depthCache[node] = depth
+          depth += 1
+        }
+        return depthCache[sessionId] ?? 0
+      }
+      if isEffectiveLeadId(parentId) {
+        var depth = 1
+        for node in path.reversed() {
+          depthCache[node] = depth
+          depth += 1
+        }
+        return depthCache[sessionId] ?? 0
+      }
+      current = parentId
+    }
+  }
   let deepChildIds = nestUnderImmediate.keys
-    .map { (id: $0, depth: workSpawnDepth(sessionId: $0, nestUnderImmediate: nestUnderImmediate, shouldStopAt: isEffectiveLeadId)) }
+    .map { (id: $0, depth: depthOf($0)) }
     .filter { $0.depth > 1 }
     .sorted { $0.depth < $1.depth }
     .map(\.id)
+  var rootCache: [String: String] = [:]
+  func rootOf(_ sessionId: String) -> String? {
+    if let cached = rootCache[sessionId], !cached.isEmpty { return cached }
+    if let cached = rootCache[sessionId], cached.isEmpty { return nil }
+    var deferred: [String] = []
+    var seen: Set<String> = []
+    var current = sessionId
+    var result: String?
+    while true {
+      if let known = rootCache[current] {
+        result = known.isEmpty ? nil : known
+        break
+      }
+      if seen.contains(current) {
+        result = nil
+        break
+      }
+      seen.insert(current)
+      guard let parentId = nestUnderImmediate[current] else {
+        result = nil
+        break
+      }
+      if nestUnderImmediate[parentId] == nil || isEffectiveLeadId(parentId) {
+        rootCache[current] = parentId
+        result = parentId
+        break
+      }
+      deferred.append(current)
+      current = parentId
+    }
+    let encoded = result ?? ""
+    for node in deferred { rootCache[node] = encoded }
+    rootCache[sessionId] = encoded
+    return result
+  }
   for childId in deepChildIds {
-    guard let rootParentId = workFlattenToRootParentId(
-      sessionId: childId,
-      nestUnderImmediate: nestUnderImmediate,
-      shouldStopAt: isEffectiveLeadId
-    ), pullsUp(childId, from: rootParentId) else { continue }
+    guard let rootParentId = rootOf(childId), pullsUp(childId, from: rootParentId) else { continue }
     nestUnderImmediate[childId] = nil
+    rootCache.removeAll(keepingCapacity: true)
   }
 
   var childrenByRootParentId: [String: [TerminalSessionSummary]] = [:]
   var nestedChildIds: Set<String> = []
   var nestedChildToRootParentId: [String: String] = [:]
   for session in sessions {
-    guard let rootParentId = workFlattenToRootParentId(
-      sessionId: session.id,
-      nestUnderImmediate: nestUnderImmediate,
-      shouldStopAt: isEffectiveLeadId
-    ) else { continue }
+    guard let rootParentId = rootOf(session.id) else { continue }
     guard visibleParentIds.contains(rootParentId) else { continue }
     nestedChildIds.insert(session.id)
     nestedChildToRootParentId[session.id] = rootParentId
@@ -505,13 +606,21 @@ private func workAttachedShellPlacement(
     session: session,
     nestedChildToRootParentId: nestedChildToRootParentId,
     rosterById: rosterById
-  ), let parent = rosterById[parentId] else { return .topLevel }
-  // A shell that waits on the user leaves a quiet chat, and a Lead on the top
-  // shelf: the drawer would hide the question. A dead, archived one asks nothing.
+  ) else { return .topLevel }
+  guard let parent = rosterById[parentId] else {
+    // Mirror desktop's paginated Work page: a quiet shell whose owner has not
+    // loaded yet is noise, not a row. A working/asking one stays reachable.
+    if session.toolType == "shell",
+      !workIsNotDone(session, summary: chatSummaries[session.id], now: now) {
+      return .listedElsewhere
+    }
+    return .topLevel
+  }
+  // iPhone has no shell drawer: a live, failed or input-blocked shell keeps a
+  // row of its own so its terminal, output and actions stay reachable. Quiet
+  // shells stay filed/hidden until the chat's own surface lists them.
   if !workIsArchivedAttachedShell(session),
-    workCanonicalSessionState(session: session, summary: chatSummaries[session.id], now: now).phase == .needsYou,
-    parent.isLead || workIsQuietParent(parent, summary: chatSummaries[parentId], now: now)
-  {
+    workIsNotDone(session, summary: chatSummaries[session.id], now: now) {
     return .topLevel
   }
   return .filed(parentId: parentId)
@@ -553,42 +662,6 @@ func workOrchestrationParentId(
   if !fromResume.isEmpty { return fromResume }
   let fromSummary = summary?.orchestrationParentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return fromSummary.isEmpty ? nil : fromSummary
-}
-
-/// How many parents a filed session has above it, before any pull-up. Stops at
-/// any ancestor matched by `shouldStopAt` (e.g. a DAEX Lead) or a cycle.
-private func workSpawnDepth(
-  sessionId: String,
-  nestUnderImmediate: [String: String],
-  shouldStopAt: (String) -> Bool = { _ in false }
-) -> Int {
-  var depth = 0
-  var current = sessionId
-  var seen: Set<String> = [sessionId]
-  while let parentId = nestUnderImmediate[current], seen.insert(parentId).inserted {
-    depth += 1
-    if shouldStopAt(parentId) { break }
-    current = parentId
-  }
-  return depth
-}
-
-private func workFlattenToRootParentId(
-  sessionId: String,
-  nestUnderImmediate: [String: String],
-  shouldStopAt: (String) -> Bool = { _ in false }
-) -> String? {
-  guard var parentId = nestUnderImmediate[sessionId] else { return nil }
-  var stoppedAt: String?
-  var seen: Set<String> = [sessionId]
-  while nestUnderImmediate[parentId] != nil {
-    if seen.contains(parentId) { return nil }
-    if stoppedAt == nil, shouldStopAt(parentId) { stoppedAt = parentId }
-    seen.insert(parentId)
-    guard let next = nestUnderImmediate[parentId] else { break }
-    parentId = next
-  }
-  return stoppedAt ?? parentId
 }
 
 private func workIsQuietParent(
@@ -665,11 +738,10 @@ struct WorkShellDrawer: Equatable, Identifiable {
   }
 }
 
-/// Every attached shell whose chat is visible is FILED under that chat, so it
-/// is not a top-level row. The one exception is a shell that waits on the user
-/// under a quiet chat. An archived one is left out of the drawer: dead agent
-/// shells are archived on purpose to keep it quiet. Filing mirrors desktop
-/// `groupAttachedShellsByParentId`.
+/// Attached shells without a Work-row drawer: live, failed and input-blocked
+/// ones stay top-level rows; quiet/archived ones file under a visible parent
+/// (hidden) and a quiet shell whose owner has not loaded also leaves the top
+/// level. Mirrors desktop `buildWorkNesting`.
 struct WorkAttachedShellFiling {
   var groupsByParentId: [String: WorkShellDrawer]
   var filedShellIds: Set<String>

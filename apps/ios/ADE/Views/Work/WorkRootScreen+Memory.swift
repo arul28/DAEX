@@ -295,29 +295,14 @@ struct WorkListChoices: Equatable {
   let archived: String
 }
 
-/// One cell of a group: a chat's row, or the shells filed under it. One view
-/// each, so the List can count a group's cells without building them.
-enum WorkListCell: Identifiable {
-  case row(TerminalSessionSummary)
-  case shells(WorkShellDrawer, under: String)
-
-  var id: String {
-    switch self {
-    case .row(let session): return session.id
-    case .shells(_, let parentId): return "shells:\(parentId)"
-    }
-  }
-}
-
 /// The same for a Workstream Group, whose cells also know their neighbours.
 struct WorkStreamListCell: Identifiable {
   let item: WorkStreamGroupItem
-  let shells: WorkShellDrawer?
   let isFirst: Bool
   let isLast: Bool
   let nextIsRow: Bool
 
-  var id: String { shells == nil ? item.id : "shells:\(item.id)" }
+  var id: String { item.id }
 }
 
 /// What a chat's computer offers for it, as the row menu shows it.
