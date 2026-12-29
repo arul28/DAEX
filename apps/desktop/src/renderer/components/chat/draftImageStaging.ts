@@ -1,8 +1,10 @@
+import { BRAND } from "../../../shared/brand";
 import { legacyAttachmentCapMessage } from "../../../shared/chatAttachmentLimits";
 import {
   isImageAttachmentPath,
   type AgentChatFileRef,
   type ChatAttachmentStagingMode,
+  type DraftEntry,
   type OpenProjectBinding,
 } from "../../../shared/types";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
@@ -18,7 +20,15 @@ import {
   rememberAttachmentMachine,
 } from "./draftAttachmentSources";
 import { isPortableDraftAttachment } from "./draftAttachmentTransfer";
-import { attachmentName, base64FromDataUrl } from "./draftsFormat";
+import {
+  attachmentName,
+  base64FromDataUrl,
+  draftAttachmentCount,
+  draftAttachments,
+  draftAttachmentsUnavailable,
+  isDraftableAttachment,
+  sameAttachment,
+} from "./draftsFormat";
 import { isHeldAttachmentPath } from "./heldChatAttachments";
 
 export type DraftImageStagingApi = Pick<
@@ -50,6 +60,20 @@ export type PreflightClaimedDraftAttachmentsResult = {
 export type ResolvedClaimedDraftAttachments =
   | { ok: true; attachments: AgentChatFileRef[] }
   | { ok: false; reason: string };
+
+export type ConfirmCreatedDraftAttachmentsOptions = {
+  expectedAttachments: readonly AgentChatFileRef[];
+  created: DraftEntry;
+  operationBinding: OpenProjectBinding | null;
+  /** Original row id when duplicating/saving-as-new so rollback can never delete the source row. */
+  sourceEntryId?: string | null;
+  /** Guard evaluated right before rollback `drafts.delete` (return false after signout/account switch). */
+  canRollback?: () => boolean;
+  /** Optional drafts API override (defaults to `window.ade.agentChat.drafts`). */
+  draftsApi?: Pick<Window["ade"]["agentChat"]["drafts"], "delete">;
+  /** Optional user-facing message thrown when the runtime did not preserve the expected images. */
+  failureMessage?: string;
+};
 
 export type PrepareDraftAttachmentsOptions = {
   attachments: readonly AgentChatFileRef[];
@@ -331,6 +355,107 @@ export function resolveClaimedDraftAttachmentsForComposer(args: {
     resolved.push(targetPath === attachment.path ? attachment : { ...attachment, path: targetPath });
   }
   return { ok: true, attachments: resolved };
+}
+
+/**
+ * Validate and forward a saved draft's attachments for `duplicate(entry, text?)`
+ * ("Duplicate" and "Save as new draft") without re-uploading, round-tripping
+ * bytes, or consulting renderer path caches (so another machine's open
+ * composer at the same path string is never trusted or mutated).
+ *
+ * Refuses missing machine bindings, foreign/unavailable/incomplete attachment
+ * lists, non-durable `ade-held:` paths, and unsupported/malformed attachments
+ * before `drafts.create` runs so draft content and held edits stay intact.
+ */
+export function prepareSavedDraftAttachmentsForDuplicate(
+  entry: DraftEntry,
+  operationBinding: OpenProjectBinding | null,
+): AgentChatFileRef[] {
+  if (!operationBinding) {
+    throw noChatMachineError();
+  }
+  const attachments = draftAttachments(entry);
+  if (
+    draftAttachmentsUnavailable(entry)
+    || (typeof entry.attachmentCount === "number" && entry.attachmentCount > attachments.length)
+  ) {
+    throw new Error("These images live on the machine where this draft was made. Connect to that machine to copy it.");
+  }
+  const validated: AgentChatFileRef[] = [];
+  for (const attachment of attachments) {
+    if (!isDraftableAttachment(attachment)) {
+      throw new Error("This draft contains an unsupported attachment and could not be copied.");
+    }
+    if (attachment.type === "image") {
+      if (!attachment.path.trim() || isHeldAttachmentPath(attachment.path)) {
+        throw new Error("This draft contains an image that was not saved to this computer and could not be copied.");
+      }
+    } else if (attachment.type === "image-url" && !attachment.url.trim()) {
+      throw new Error("This draft contains an invalid image link and could not be copied.");
+    }
+    validated.push(attachment);
+  }
+  return validated;
+}
+
+/**
+ * Verify that `created` preserved every expected attachment (1-to-1 multiset
+ * match so duplicate paths like `[P, P]` require both entries, and local
+ * images cannot be marked unavailable).
+ */
+export function areDraftAttachmentsConfirmed(
+  expected: readonly AgentChatFileRef[],
+  created: DraftEntry,
+): boolean {
+  if (expected.length === 0) return true;
+  const expectsLocalImages = expected.some((attachment) => attachment.type === "image");
+  if (expectsLocalImages && created.attachmentsAvailable === false) return false;
+  const confirmed = draftAttachments(created);
+  if (confirmed.length < expected.length || draftAttachmentCount(created) < expected.length) {
+    return false;
+  }
+  const matched = new Array<boolean>(confirmed.length).fill(false);
+  for (const want of expected) {
+    const index = confirmed.findIndex((candidate, at) => !matched[at] && sameAttachment(candidate, want));
+    if (index < 0) return false;
+    matched[index] = true;
+  }
+  return true;
+}
+
+/**
+ * Reusable post-`drafts.create` check for both composer saves and draft
+ * duplicates. If the runtime dropped, truncated, or marked unavailable any
+ * expected attachment, narrowly rolls back ONLY the newly created broken row
+ * (`created.id`, never `sourceEntryId`, and only when `canRollback()` permits
+ * it so signout/account switches never start a follow-up delete) and throws so
+ * the caller preserves draft content / held edits without retrying `create`.
+ */
+export async function confirmOrRollbackCreatedDraftAttachments(
+  options: ConfirmCreatedDraftAttachmentsOptions,
+): Promise<DraftEntry> {
+  const {
+    expectedAttachments,
+    created,
+    operationBinding,
+    sourceEntryId = null,
+    canRollback,
+    draftsApi = window.ade.agentChat.drafts,
+    failureMessage = `The connected ${BRAND.NAME} runtime could not preserve the attached images. Your draft content was kept.`,
+  } = options;
+  if (areDraftAttachmentsConfirmed(expectedAttachments, created)) {
+    return created;
+  }
+  const allowRollback = canRollback ? canRollback() : true;
+  if (allowRollback && operationBinding && created.id && created.id !== sourceEntryId) {
+    try {
+      await withChatPin(operationBinding, (chatPin) => draftsApi.delete({ id: created.id }, chatPin));
+    } catch {
+      // Preserve draft content / unsaved edits even if an older runtime
+      // cannot roll back the text-only compatibility write.
+    }
+  }
+  throw new Error(failureMessage);
 }
 
 /**

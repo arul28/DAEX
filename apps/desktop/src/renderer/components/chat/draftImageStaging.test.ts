@@ -22,10 +22,13 @@ import {
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
 import {
+  areDraftAttachmentsConfirmed,
+  confirmOrRollbackCreatedDraftAttachments,
   hasClaimedAttachmentPathConflict,
   isAlreadyStagedProjectImagePath,
   preflightClaimedDraftAttachments,
   prepareDraftAttachmentsForSave,
+  prepareSavedDraftAttachmentsForDuplicate,
   rememberClaimedDraftAttachmentMachine,
   resolveClaimedDraftAttachmentsForComposer,
   type DraftImageClaimPreflightApi,
@@ -857,5 +860,144 @@ describe("draftImageStaging", () => {
       preflightResolvedPaths: new Map(),
     });
     expect(newConflictAfterClaim.ok).toBe(false);
+  });
+
+  it("validates duplicated draft attachments without trusting foreign caches and rolls back only broken newly created copies", async () => {
+    const bindingA: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:env-a:proj-dup",
+      targetId: "env-a",
+      runtimeName: "Mac A",
+      projectId: "proj-dup",
+      rootPath: "/shared/repo",
+      displayName: "Shared Repo",
+    };
+    const bindingB: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote:env-b:proj-dup",
+      targetId: "env-b",
+      runtimeName: "Mac B",
+      projectId: "proj-dup",
+      rootPath: "/shared/repo",
+      displayName: "Shared Repo",
+    };
+
+    const img1: AgentChatFileRef = { path: `/shared/repo/.daex/attachments/${crypto.randomUUID()}.png`, type: "image" };
+    const img2: AgentChatFileRef = { path: `/shared/repo/.daex/attachments/${crypto.randomUUID()}.png`, type: "image" };
+    const urlRef: AgentChatFileRef = { path: "https://example.invalid/pic.png", type: "image-url", url: "https://example.invalid/pic.png" };
+    const baseEntry = {
+      id: "orig-draft-1",
+      text: "Original text",
+      createdAt: "2026-12-29T10:00:00.000Z",
+      provider: "codex",
+      modelId: "gpt-5",
+      attachments: [img1, img1, urlRef],
+      attachmentCount: 3,
+      attachmentsAvailable: true,
+    };
+
+    // Machine A happens to have an open composer at the exact same path string `img1.path`:
+    // duplicating B's saved draft must neither fail nor touch A's owner/source bytes.
+    const pngA = Buffer.concat([PNG_HEADER, Buffer.from("machine-A-unrelated-bytes")]).toString("base64");
+    rememberAttachmentMachine(img1.path, bindingA);
+    rememberDraftAttachmentSource(img1.path, { kind: "bytes", data: pngA, filename: "a.png" });
+
+    // 1. Pre-create validation forwards saved paths (incl. duplicate paths) with zero mutations to A.
+    const forwarded = prepareSavedDraftAttachmentsForDuplicate(baseEntry, bindingB);
+    expect(forwarded).toEqual([img1, img1, urlRef]);
+    expect(attachmentMachine(img1.path)?.key).toBe(bindingA.key);
+    expect(draftAttachmentSource(img1.path)).toMatchObject({ kind: "bytes", data: pngA });
+
+    // 2. Refusals before create: missing binding, foreign/unavailable, incomplete count, held, non-draftable.
+    expect(() => prepareSavedDraftAttachmentsForDuplicate(baseEntry, null)).toThrow(NO_CHAT_MACHINE_MESSAGE);
+    expect(() => prepareSavedDraftAttachmentsForDuplicate({
+      ...baseEntry,
+      attachments: [],
+      attachmentCount: 2,
+      attachmentsAvailable: false,
+    }, bindingB)).toThrow(/live on the machine/i);
+    expect(() => prepareSavedDraftAttachmentsForDuplicate({
+      ...baseEntry,
+      attachments: [img1],
+      attachmentCount: 2,
+      attachmentsAvailable: true,
+    }, bindingB)).toThrow(/live on the machine/i);
+    expect(() => prepareSavedDraftAttachmentsForDuplicate({
+      ...baseEntry,
+      attachments: [{ path: `ade-held:${crypto.randomUUID()}/temp.png`, type: "image" }],
+      attachmentCount: 1,
+    }, bindingB)).toThrow(/not saved to this computer/i);
+    expect(() => prepareSavedDraftAttachmentsForDuplicate({
+      ...baseEntry,
+      attachments: [{ path: "/shared/repo/notes.txt", type: "file" }],
+      attachmentCount: 1,
+    }, bindingB)).toThrow(/unsupported attachment/i);
+
+    // 3. Multiset confirmation catches partial drops on duplicate paths ([img1, img1] -> [img1]) and unavailable flags.
+    expect(areDraftAttachmentsConfirmed([img1, img1, urlRef], {
+      ...baseEntry,
+      id: "copy-ok",
+      attachments: [img1, urlRef, img1],
+      attachmentCount: 3,
+      attachmentsAvailable: true,
+    })).toBe(true);
+    expect(areDraftAttachmentsConfirmed([img1, img1], {
+      ...baseEntry,
+      id: "copy-deduped-drop",
+      attachments: [img1],
+      attachmentCount: 1,
+      attachmentsAvailable: true,
+    })).toBe(false);
+    expect(areDraftAttachmentsConfirmed([img1], {
+      ...baseEntry,
+      id: "copy-unavail",
+      attachments: [img1],
+      attachmentCount: 1,
+      attachmentsAvailable: false,
+    })).toBe(false);
+
+    // 4. Old host silently dropping images: narrowly rolls back ONLY created.id (never sourceEntryId), no retry.
+    const deleteSpy = vi.fn(async () => true);
+    await expect(confirmOrRollbackCreatedDraftAttachments({
+      expectedAttachments: [img1, img2],
+      created: { ...baseEntry, id: "broken-copy-1", attachments: [img1], attachmentCount: 1 },
+      operationBinding: bindingB,
+      sourceEntryId: baseEntry.id,
+      draftsApi: { delete: deleteSpy },
+    })).rejects.toThrow(/could not preserve the attached images/i);
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledWith({ id: "broken-copy-1" }, bindingB);
+
+    // 5. Never deletes sourceEntryId even if a broken host echoes it, and never deletes after signout/account switch.
+    deleteSpy.mockClear();
+    await expect(confirmOrRollbackCreatedDraftAttachments({
+      expectedAttachments: [img1],
+      created: { ...baseEntry, id: baseEntry.id, attachments: [], attachmentCount: 0 },
+      operationBinding: bindingB,
+      sourceEntryId: baseEntry.id,
+      draftsApi: { delete: deleteSpy },
+    })).rejects.toThrow(/could not preserve the attached images/i);
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    await expect(confirmOrRollbackCreatedDraftAttachments({
+      expectedAttachments: [img1],
+      created: { ...baseEntry, id: "broken-copy-2", attachments: [], attachmentCount: 0 },
+      operationBinding: bindingB,
+      sourceEntryId: baseEntry.id,
+      canRollback: () => false,
+      draftsApi: { delete: deleteSpy },
+    })).rejects.toThrow(/could not preserve the attached images/i);
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    // 6. Rollback delete throwing still surfaces the image-preservation error cleanly.
+    const failingDelete = vi.fn(async () => { throw new Error("delete unsupported"); });
+    await expect(confirmOrRollbackCreatedDraftAttachments({
+      expectedAttachments: [img1],
+      created: { ...baseEntry, id: "broken-copy-3", attachments: [], attachmentCount: 0 },
+      operationBinding: bindingB,
+      sourceEntryId: baseEntry.id,
+      draftsApi: { delete: failingDelete },
+    })).rejects.toThrow(/could not preserve the attached images/i);
+    expect(failingDelete).toHaveBeenCalledTimes(1);
   });
 });
