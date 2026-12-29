@@ -14,15 +14,21 @@
 # Never touched: pnpm's store at the drive's root (node_modules are hard links
 # into it) and Yarn Berry's cache (a project may run from it).
 
-# The folder on the drive's .cache that the link $1 points to; nothing for
-# anything else, a repository included.
+# The folder in the drive's own .cache that the link $1 points to; nothing for
+# anything else: a .cache that is itself a link, or a repository or a folder
+# inside one.
 daex_drive_cache_of() {
-  local at="$1" cache real
+  local at="$1" cache real dir
   [ -L "$at" ] || return 1
-  cache=$(cd "$HOME/drive/.cache" 2>/dev/null && pwd -P) || return 1
+  cache="$(cd "$HOME/drive" 2>/dev/null && pwd -P)/.cache"
+  [ "$(cd "$cache" 2>/dev/null && pwd -P)" = "$cache" ] || return 1
   real=$(cd "$at" 2>/dev/null && pwd -P) || return 1
   case "$real" in "$cache"/?*) ;; *) return 1 ;; esac
-  [ -e "$real/.git" ] && return 1
+  dir=$real
+  while [ "$dir" != "$cache" ]; do
+    [ -e "$dir/.git" ] && return 1
+    dir=${dir%/*}
+  done
   printf '%s\n' "$real"
 }
 

@@ -221,7 +221,8 @@ describe("ade-cloud-mac drive layout", () => {
       put("drive/.cache/DerivedData/ROOT/App/Build/x");
       link("drive/.cache/DerivedData/ROOT", "Library/Developer/Xcode/DerivedData");
       put("drive/.cache/clone/.git/HEAD");
-      link("drive/.cache/clone", "Library/Logs");
+      put("drive/.cache/clone/logs/x");
+      link("drive/.cache/clone/logs", "Library/Logs");
       put("drive/src/app/logs/x");
       link("drive/src/app/logs", "Library/Caches/Yarn");
       put("Library/Caches/pnpm/x");
@@ -235,10 +236,27 @@ describe("ade-cloud-mac drive layout", () => {
         npx: has(".npm/_npx/server/x"),
         previewsOnDrive: has("drive/.cache/previews"),
         buildData: has("Library/Developer/Xcode/DerivedData/App/Build/x") && isLink("Library/Developer/Xcode/DerivedData"),
-        clone: has("drive/.cache/clone/.git/HEAD") && isLink("Library/Logs"),
+        clone: has("drive/.cache/clone/logs/x") && isLink("Library/Logs"),
         repository: has("drive/src/app/logs/x") && isLink("Library/Caches/Yarn"),
         ownFolder: has("Library/Caches/pnpm/x"),
       }, { npmOnDrive: false, npx: true, previewsOnDrive: false, buildData: true, clone: true, repository: true, ownFolder: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a cache folder that is itself a link keeps what it leads to", async () => {
+    const { root, put, link, has } = sessionHome();
+    try {
+      put("drive/work/logs/x");
+      put("drive/work/npm/_cacache/x");
+      link("drive/work", "drive/.cache");
+      link("drive/.cache/logs", "Library/Logs");
+      link("drive/.cache/npm", ".npm");
+
+      await layout(root);
+
+      assert.deepEqual([has("drive/work/logs/x"), has("drive/work/npm/_cacache/x")], [true, true]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
