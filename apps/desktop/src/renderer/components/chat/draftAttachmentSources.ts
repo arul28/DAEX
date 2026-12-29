@@ -101,6 +101,12 @@ const savedOn = new Map<string, OpenProjectBinding>();
 
 export function rememberAttachmentMachine(path: string, machine: OpenProjectBinding | null | undefined): void {
   if (!machine) return;
+  const previous = savedOn.get(path);
+  if (previous && previous.key !== machine.key) {
+    // A cached source from another computer must never stand in for a same-path file here.
+    const source = draftAttachmentSource(path);
+    if (source) dropSource(path, source);
+  }
   savedOn.delete(path);
   savedOn.set(path, machine);
   for (const key of savedOn.keys()) {

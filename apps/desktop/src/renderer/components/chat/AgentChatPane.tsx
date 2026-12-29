@@ -778,7 +778,7 @@ import {
   type AttachmentOrdinalIds,
 } from "../../../shared/attachmentLabels";
 import { parsePendingAttachmentTokens, stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
-import { attachmentMachine, draftAttachmentSource, forgetBrowserAttachment, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
+import { attachmentMachine, draftAttachmentImageMimeType, draftAttachmentSource, forgetBrowserAttachment, clearDraftAttachmentOriginal, rememberAttachmentMachine } from "./draftAttachmentSources";
 import { carriedMachineFiles, draftContentFor, isSameMachine, type ComposerDraftContent, type ComposerFileRoom } from "./composerDraftCarry";
 import { useDraftAttachmentAnnotation } from "./draftAttachmentAnnotation";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
@@ -5040,6 +5040,7 @@ type UnsentTextRestoredDetail = {
   iosContextItems?: IosElementContextItem[];
   appControlContextItems?: AppControlContextItem[];
   builtInBrowserContextItems?: BuiltInBrowserContextItem[];
+  attachmentOwnerBinding?: OpenProjectBinding | null;
 };
 /**
  * What a send put back in its chat's saved draft when the pane closed before
@@ -5053,6 +5054,7 @@ type UnsentSendRestore = {
   iosContextItems: IosElementContextItem[];
   appControlContextItems: AppControlContextItem[];
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
+  attachmentOwnerBinding?: OpenProjectBinding | null;
 };
 
 // A personal first send can outlive its pane. Only the current send of this
@@ -6504,6 +6506,9 @@ function AgentChatPaneContent({
       && next.length && next.some((file, i) => current[i] !== file)) {
       clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
+    }
+    if (next.length && next.some((file, i) => current[i] !== file)) {
+      releasedPersonalFirstSendKeyRef.current = null;
     }
     attachmentDraftIdsRef.current = reconcileDraftAttachmentIds(
       current,
@@ -8555,6 +8560,7 @@ function AgentChatPaneContent({
       notePersonalDraftEdit();
       clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
+      releasedPersonalFirstSendKeyRef.current = null;
     }
     // Words that a put-back brought stay the send's own when only the box rewrote them.
     if (!fromBox || draftStore.get() === lastUserDraftTextRef.current) lastUserDraftTextRef.current = value;
@@ -16671,7 +16677,8 @@ function AgentChatPaneContent({
       : selectedSessionIdRef.current ? chatRuntimePinRef.current : draftExecutionBindingRef.current;
     const attachmentOwnerBinding = composerBinding();
     const holdScreenshotOnDevice = (!selectedSessionIdRef.current && adeCloudModeRef.current)
-      || launchRunsOnAdeCloudRef.current;
+      || launchRunsOnAdeCloudRef.current
+      || (isUnsentPersonalDraftRef.current && accountScope() === undefined);
     if (!selectedSessionIdRef.current && !holdScreenshotOnDevice && draftExecutionBindingRequiredRef.current && !attachmentOwnerBinding) {
       setError({ message: `Reconnect the selected machine project or choose another machine before adding ${args.surfaceLabel} context.`, kind: "status" });
       return null;
@@ -17712,6 +17719,7 @@ function AgentChatPaneContent({
       }
     }
     suppressLeavingPersonalDraftMemoryRef.current = true;
+    releasedPersonalFirstSendKeyRef.current = null;
     personalDraftAccountRef.current = null;
     latestComposerDraftSnapshotRef.current = null;
     lastUserDraftTextRef.current = "";
@@ -17839,32 +17847,92 @@ function AgentChatPaneContent({
       || (saved.builtInBrowserContextItems.length > 0
         && JSON.stringify(saved.builtInBrowserContextItems) !== JSON.stringify(restore.builtInBrowserContextItems));
     if (hasNewerContent && !joinsNewerDraft) return false;
-    const written = writeComposerDraftSnapshot(storageKey, hasNewerContent ? draftWithUnsent(saved, restore) : {
-      ...saved,
-      text: restore.text,
-      attachments: restore.attachments,
-      attachmentDraftIds: restore.attachmentDraftIds,
-      contextAttachments: restore.contextAttachments,
-      iosContextItems: restore.iosContextItems,
-      appControlContextItems: restore.appControlContextItems,
-      builtInBrowserContextItems: restore.builtInBrowserContextItems,
-      // Names the send this content belongs to, so its delivery can take it
-      // back; the person's next edit writes a draft without it.
-      ...(clientSendId ? { restoredFor: clientSendId } : {}),
-      updatedAt: new Date().toISOString(),
-    });
+    const savedHasMachineFiles = saved.attachments.some((file) => !isPortableDraftAttachment(file));
+    const restoreHasMachineFiles = restore.attachments.some((file) => !isPortableDraftAttachment(file));
+    const savedOwner = saved.attachmentOwnerBinding ?? null;
+    const restoreOwner = restore.attachmentOwnerBinding ?? null;
+    const ownersConflict = hasNewerContent && savedHasMachineFiles && restoreHasMachineFiles
+      && (!savedOwner || !restoreOwner || savedOwner.key !== restoreOwner.key);
+    let effectiveRestore = restore;
+    if (ownersConflict) {
+      const keptAttachments: AgentChatFileRef[] = [];
+      const keptIds: string[] = [];
+      const unmergedNames: string[] = [];
+      const collidingPaths = new Set<string>();
+      restore.attachments.forEach((file, index) => {
+        const draftId = restore.attachmentDraftIds[index] ?? createDraftAttachmentId();
+        if (isPortableDraftAttachment(file)) {
+          keptAttachments.push(file);
+          keptIds.push(draftId);
+          return;
+        }
+        collidingPaths.add(file.path);
+        const src = draftAttachmentSource(file.path);
+        const heldPath = src?.kind === "bytes"
+          ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
+          : null;
+        if (heldPath) {
+          keptAttachments.push({ ...file, path: heldPath });
+          keptIds.push(draftId);
+        } else {
+          unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
+        }
+      });
+      if (savedOwner) {
+        for (const file of saved.attachments) {
+          if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, savedOwner);
+        }
+      }
+      if (unmergedNames.length > 0) {
+        showToast({
+          tone: "warning",
+          title: "Some attachments couldn't be restored",
+          message: unmergedNames.length === 1
+            ? `"${unmergedNames[0]}" could not be merged with the saved draft because the files belong to different computers. Reattach it if needed.`
+            : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the saved draft because the files belong to different computers. Reattach them if needed.`,
+        });
+      }
+      effectiveRestore = {
+        ...restore,
+        text: renumberAttachmentTokensByIds(restore.text, restore.attachments, restore.attachmentDraftIds, keptAttachments, keptIds),
+        attachments: keptAttachments,
+        attachmentDraftIds: keptIds,
+      };
+    }
+    const effectiveRestoreHasMachineFiles = effectiveRestore.attachments.some((file) => !isPortableDraftAttachment(file));
+    const nextOwnerBinding = hasNewerContent
+      ? (savedHasMachineFiles ? savedOwner : effectiveRestoreHasMachineFiles ? restoreOwner : null)
+      : (effectiveRestoreHasMachineFiles ? restoreOwner : null);
+    const written = writeComposerDraftSnapshot(storageKey, hasNewerContent
+      ? { ...draftWithUnsent(saved, effectiveRestore), attachmentOwnerBinding: nextOwnerBinding }
+      : {
+        ...saved,
+        text: effectiveRestore.text,
+        attachments: effectiveRestore.attachments,
+        attachmentDraftIds: effectiveRestore.attachmentDraftIds,
+        attachmentOwnerBinding: nextOwnerBinding,
+        contextAttachments: effectiveRestore.contextAttachments,
+        iosContextItems: effectiveRestore.iosContextItems,
+        appControlContextItems: effectiveRestore.appControlContextItems,
+        builtInBrowserContextItems: effectiveRestore.builtInBrowserContextItems,
+        // Names the send this content belongs to, so its delivery can take it
+        // back; the person's next edit writes a draft without it.
+        ...(clientSendId ? { restoredFor: clientSendId } : {}),
+        updatedAt: new Date().toISOString(),
+      });
     window.dispatchEvent(new CustomEvent<UnsentTextRestoredDetail>(UNSENT_TEXT_RESTORED_EVENT, {
       detail: {
         storageKey,
         clientSendId,
         joinsDraft: joinsNewerDraft,
-        text: restore.text,
-        attachments: restore.attachments,
-        attachmentDraftIds: restore.attachmentDraftIds,
-        contextAttachments: restore.contextAttachments,
-        iosContextItems: restore.iosContextItems,
-        appControlContextItems: restore.appControlContextItems,
-        builtInBrowserContextItems: restore.builtInBrowserContextItems,
+        text: effectiveRestore.text,
+        attachments: effectiveRestore.attachments,
+        attachmentDraftIds: effectiveRestore.attachmentDraftIds,
+        attachmentOwnerBinding: effectiveRestoreHasMachineFiles ? restoreOwner : null,
+        contextAttachments: effectiveRestore.contextAttachments,
+        iosContextItems: effectiveRestore.iosContextItems,
+        appControlContextItems: effectiveRestore.appControlContextItems,
+        builtInBrowserContextItems: effectiveRestore.builtInBrowserContextItems,
       },
     }));
     return written;
@@ -17919,10 +17987,68 @@ function AgentChatPaneContent({
           builtInBrowserContextItems: detail.builtInBrowserContextItems ?? [],
         };
       }
+      const detailAttachments = detail.attachments ?? [];
+      const detailIds = detail.attachmentDraftIds ?? [];
+      const liveHasMachineFiles = attachmentsRef.current.some((file) => !isPortableDraftAttachment(file));
+      const detailHasMachineFiles = detailAttachments.some((file) => !isPortableDraftAttachment(file));
+      const liveOwner = draftAttachmentOwnerBindingRef.current;
+      const detailOwner = detail.attachmentOwnerBinding ?? null;
+      const detailOwnersConflict = liveHasMachineFiles && detailHasMachineFiles
+        && (!liveOwner || !detailOwner || liveOwner.key !== detailOwner.key);
+      let nextDetailText = detail.text ?? "";
+      let nextDetailAttachments = detailAttachments;
+      let nextDetailIds = detailIds;
+      if (detailOwnersConflict) {
+        const keptAttachments: AgentChatFileRef[] = [];
+        const keptIds: string[] = [];
+        const unmergedNames: string[] = [];
+        const collidingPaths = new Set<string>();
+        detailAttachments.forEach((file, index) => {
+          const draftId = detailIds[index] ?? createDraftAttachmentId();
+          if (isPortableDraftAttachment(file)) {
+            keptAttachments.push(file);
+            keptIds.push(draftId);
+            return;
+          }
+          collidingPaths.add(file.path);
+          const src = draftAttachmentSource(file.path);
+          const heldPath = src?.kind === "bytes"
+            ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
+            : null;
+          if (heldPath) {
+            keptAttachments.push({ ...file, path: heldPath });
+            keptIds.push(draftId);
+          } else {
+            unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
+          }
+        });
+        if (liveOwner) {
+          for (const file of attachmentsRef.current) {
+            if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, liveOwner);
+          }
+        }
+        if (unmergedNames.length > 0) {
+          showToast({
+            tone: "warning",
+            title: "Some attachments couldn't be restored",
+            message: unmergedNames.length === 1
+              ? `"${unmergedNames[0]}" could not be merged with the current draft because the files belong to different computers. Reattach it if needed.`
+              : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the current draft because the files belong to different computers. Reattach them if needed.`,
+          });
+        }
+        nextDetailText = renumberAttachmentTokensByIds(detail.text ?? "", detailAttachments, detailIds, keptAttachments, keptIds);
+        nextDetailAttachments = keptAttachments;
+        nextDetailIds = keptIds;
+      }
+      if (detail.attachmentOwnerBinding !== undefined
+        && !liveHasMachineFiles
+        && nextDetailAttachments.some((file) => !isPortableDraftAttachment(file))) {
+        draftAttachmentOwnerBindingRef.current = detail.attachmentOwnerBinding;
+      }
       mergeRestoredIntoComposer({
-        text: detail.text ?? "",
-        attachments: detail.attachments ?? [],
-        attachmentDraftIds: detail.attachmentDraftIds ?? [],
+        text: nextDetailText,
+        attachments: nextDetailAttachments,
+        attachmentDraftIds: nextDetailIds,
         combine: detail.joinsDraft ? draftTextWithUnsent : (current, restoredText) => detail.appendDictation
           ? (current.trim() ? current.trimEnd() + " " + restoredText : restoredText)
           : (current.trim().length || !restoredText ? current : restoredText),
@@ -18007,7 +18133,9 @@ function AgentChatPaneContent({
   const prevDraftKeyRef = useRef<string | undefined>(undefined);
   const hydratedDraftScopeRef = useRef<string | null>(null);
   const prevDraftProjectRef = useRef<{ root: string | null; storageKeys: readonly string[] } | null>(null);
+  const releasedPersonalFirstSendKeyRef = useRef<string | null>(null);
   useEffect(() => {
+    releasedPersonalFirstSendKeyRef.current = null;
     const draftScope = `${companionStateKey}\u0000${composerDraftStorageKeyValue}`;
     const externalReload = composerDraftExternalReloadRef.current;
     composerDraftExternalReloadRef.current = null;
@@ -18103,25 +18231,83 @@ function AgentChatPaneContent({
         : (unknownIsInFlightFirstSend ? null : consumeUnknownPersonalDraft<ComposerDraftStorageSnapshot>(companionStateKey)))
       : null;
     const unknownHasContent = unknownPersonalDraft != null && draftHasContent(unknownPersonalDraft);
-    const mergedFirstIdentityDraft = isUnsentPersonalDraft && accountScopeValue !== undefined && unknownHasContent
-      ? (storedDraft && draftHasContent(storedDraft)
-        ? {
+    let startupAttachmentConflictNotice: string | null = null;
+    let mergedFirstIdentityDraft: ComposerDraftStorageSnapshot | null = null;
+    if (isUnsentPersonalDraft && accountScopeValue !== undefined && unknownHasContent) {
+      if (storedDraft && draftHasContent(storedDraft)) {
+        const storedHasMachineFiles = storedDraft.attachments.some((file) => !isPortableDraftAttachment(file));
+        const unknownHasMachineFiles = unknownPersonalDraft.attachments.some((file) => !isPortableDraftAttachment(file));
+        const storedOwner = storedDraft.attachmentOwnerBinding ?? null;
+        const unknownOwner = unknownPersonalDraft.attachmentOwnerBinding ?? null;
+        const ownersConflict = storedHasMachineFiles && unknownHasMachineFiles
+          && (!storedOwner || !unknownOwner || storedOwner.key !== unknownOwner.key);
+        let mergeUnknownText = unknownPersonalDraft.text;
+        let mergeUnknownAttachments = unknownPersonalDraft.attachments;
+        let mergeUnknownIds = unknownPersonalDraft.attachmentDraftIds;
+        if (ownersConflict) {
+          const keptAttachments: AgentChatFileRef[] = [];
+          const keptIds: string[] = [];
+          const unmergedNames: string[] = [];
+          const collidingPaths = new Set<string>();
+          unknownPersonalDraft.attachments.forEach((file, index) => {
+            const draftId = unknownPersonalDraft.attachmentDraftIds[index] ?? createDraftAttachmentId();
+            if (isPortableDraftAttachment(file)) {
+              keptAttachments.push(file);
+              keptIds.push(draftId);
+              return;
+            }
+            collidingPaths.add(file.path);
+            const src = draftAttachmentSource(file.path);
+            const heldPath = src?.kind === "bytes"
+              ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
+              : null;
+            if (heldPath) {
+              keptAttachments.push({ ...file, path: heldPath });
+              keptIds.push(draftId);
+            } else {
+              unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
+            }
+          });
+          if (storedOwner) {
+            for (const file of storedDraft.attachments) {
+              if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, storedOwner);
+            }
+          }
+          mergeUnknownText = renumberAttachmentTokensByIds(
+            unknownPersonalDraft.text,
+            unknownPersonalDraft.attachments,
+            unknownPersonalDraft.attachmentDraftIds,
+            keptAttachments,
+            keptIds,
+          );
+          mergeUnknownAttachments = keptAttachments;
+          mergeUnknownIds = keptIds;
+          if (unmergedNames.length > 0) {
+            startupAttachmentConflictNotice = unmergedNames.length === 1
+              ? `"${unmergedNames[0]}" could not be merged with the saved draft because the files belong to different computers. Reattach it if needed.`
+              : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the saved draft because the files belong to different computers. Reattach them if needed.`;
+          }
+        }
+        const mergedUnknownHasMachineFiles = mergeUnknownAttachments.some((file) => !isPortableDraftAttachment(file));
+        mergedFirstIdentityDraft = {
           ...draftWithUnsent(storedDraft, {
-            text: unknownPersonalDraft.text,
-            attachments: unknownPersonalDraft.attachments,
-            attachmentDraftIds: unknownPersonalDraft.attachmentDraftIds,
+            text: mergeUnknownText,
+            attachments: mergeUnknownAttachments,
+            attachmentDraftIds: mergeUnknownIds,
             contextAttachments: unknownPersonalDraft.contextAttachments,
             iosContextItems: unknownPersonalDraft.iosContextItems,
             appControlContextItems: unknownPersonalDraft.appControlContextItems,
             builtInBrowserContextItems: unknownPersonalDraft.builtInBrowserContextItems,
           }),
           mentionLabels: { ...storedDraft.mentionLabels, ...unknownPersonalDraft.mentionLabels },
-          attachmentOwnerBinding: draftHasFiles(storedDraft)
-            ? (storedDraft.attachmentOwnerBinding ?? unknownPersonalDraft.attachmentOwnerBinding)
-            : unknownPersonalDraft.attachmentOwnerBinding,
-        }
-        : unknownPersonalDraft)
-      : null;
+          attachmentOwnerBinding: storedHasMachineFiles
+            ? storedOwner
+            : mergedUnknownHasMachineFiles ? unknownOwner : null,
+        };
+      } else {
+        mergedFirstIdentityDraft = unknownPersonalDraft;
+      }
+    }
     const remembered = draftsPerSessionRef.current.get(companionStateKey);
     // A save the full storage refused leaves the saved copy older than what
     // this pane last held: the newer draft in memory wins over it.
@@ -18206,6 +18392,10 @@ function AgentChatPaneContent({
       setHydratedComposerDraftStorageKey(
         isWorkDraftComposer || forceDraft || isUnsentPersonalDraft ? (composerDraftStorageKeyValue || null) : null,
       );
+      if (startupAttachmentConflictNotice) {
+        setError({ message: startupAttachmentConflictNotice, kind: "status" });
+        showToast({ tone: "warning", title: "Some attachments couldn't be merged", message: startupAttachmentConflictNotice });
+      }
       return;
     }
     // No saved draft to read (storage full, or none yet), or one older than
@@ -18524,6 +18714,7 @@ function AgentChatPaneContent({
           return;
         }
         if (!personalDraftStorageKeyMatchesCurrentAccount(composerDraftStorageKeyValue)) return;
+        if (composerDraftStorageKeyValue && composerDraftStorageKeyValue === releasedPersonalFirstSendKeyRef.current) return;
       }
       const owner = isUnsentPersonalDraft ? personalDraftOwnerRef.current : null;
       // Keep in-memory draft text current without allocating a full storage
@@ -24041,6 +24232,7 @@ function AgentChatPaneContent({
       iosContextItems: iosContextSnapshot,
       appControlContextItems: appControlContextSnapshot,
       builtInBrowserContextItems: builtInBrowserContextSnapshot,
+      attachmentOwnerBinding: attachmentOwnerAtEnter,
     };
     const hasPastedPrompt = hasPastedTextPromptAttachment(attachmentsSnapshot);
     const isCodexGoalSlashCommand = sessionProvider === "codex" && isCodexGoalSlashInput(text);
@@ -24170,16 +24362,72 @@ function AgentChatPaneContent({
         && Boolean(composerDraftStorageKeyRef.current);
       const joins = (composerReleased || boxReplacedByFirstIdentity) && (!inDoubt || !hasTypedWords(textBefore));
       const joinsDraft = joins && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0 || contextBefore.length > 0);
+      const liveHasMachineFiles = attachmentsRef.current.some((file) => !isPortableDraftAttachment(file));
+      const restoreHasMachineFiles = attachmentsSnapshot.some((file) => !isPortableDraftAttachment(file));
+      const liveOwner = draftAttachmentOwnerBindingRef.current;
+      const restoreOwner = unsentRestoreAtSend.attachmentOwnerBinding ?? null;
+      const restoreOwnersConflict = joinsDraft && liveHasMachineFiles && restoreHasMachineFiles
+        && (!liveOwner || !restoreOwner || liveOwner.key !== restoreOwner.key);
+      let restoreTextForBox = draftSnapshot;
+      let restoreAttachmentsForBox = attachmentsSnapshot;
+      let restoreIdsForBox = attachmentDraftIdsAtSend;
+      if (restoreOwnersConflict) {
+        const keptAttachments: AgentChatFileRef[] = [];
+        const keptIds: string[] = [];
+        const unmergedNames: string[] = [];
+        const collidingPaths = new Set<string>();
+        attachmentsSnapshot.forEach((file, index) => {
+          const draftId = attachmentDraftIdsAtSend[index] ?? createDraftAttachmentId();
+          if (isPortableDraftAttachment(file)) {
+            keptAttachments.push(file);
+            keptIds.push(draftId);
+            return;
+          }
+          collidingPaths.add(file.path);
+          const src = draftAttachmentSource(file.path);
+          const heldPath = src?.kind === "bytes"
+            ? holdAttachmentBytes({ data: src.data, filename: src.filename, mimeType: draftAttachmentImageMimeType(src.filename) })
+            : null;
+          if (heldPath) {
+            keptAttachments.push({ ...file, path: heldPath });
+            keptIds.push(draftId);
+          } else {
+            unmergedNames.push(file.path.split(/[\\/]/).pop() || "attachment");
+          }
+        });
+        if (liveOwner) {
+          for (const file of attachmentsRef.current) {
+            if (!isPortableDraftAttachment(file) && collidingPaths.has(file.path)) rememberAttachmentMachine(file.path, liveOwner);
+          }
+        }
+        if (unmergedNames.length > 0) {
+          showToast({
+            tone: "warning",
+            title: "Some attachments couldn't be restored",
+            message: unmergedNames.length === 1
+              ? `"${unmergedNames[0]}" could not be merged with the current draft because the files belong to different computers. Reattach it if needed.`
+              : `${unmergedNames.length} files (${unmergedNames.join(", ")}) could not be merged with the current draft because the files belong to different computers. Reattach them if needed.`,
+          });
+        }
+        restoreTextForBox = renumberAttachmentTokensByIds(draftSnapshot, attachmentsSnapshot, attachmentDraftIdsAtSend, keptAttachments, keptIds);
+        restoreAttachmentsForBox = keptAttachments;
+        restoreIdsForBox = keptIds;
+      }
+      if ((joinsDraft || !attachmentsRef.current.length)
+        && !liveHasMachineFiles
+        && restoreAttachmentsForBox.some((file) => !isPortableDraftAttachment(file))) {
+        draftAttachmentOwnerBindingRef.current = restoreOwner;
+      }
       if (joinsDraft) {
         mergeRestoredIntoComposer({
-          text: draftSnapshot,
-          attachments: attachmentsSnapshot,
-          attachmentDraftIds: attachmentDraftIdsAtSend,
+          text: restoreTextForBox,
+          attachments: restoreAttachmentsForBox,
+          attachmentDraftIds: restoreIdsForBox,
           combine: draftTextWithUnsent,
         });
       } else {
-        if (!textBefore.trim().length) setDraft(draftSnapshot);
-        if (!attachmentsRef.current.length) setAttachmentsWithIds(attachmentsSnapshot, attachmentDraftIdsAtSend);
+        if (!textBefore.trim().length) setDraft(restoreTextForBox);
+        if (!attachmentsRef.current.length) setAttachmentsWithIds(restoreAttachmentsForBox, restoreIdsForBox);
       }
       const putBackItems = <T,>(items: T[], merge: (current: T[], incoming: T[]) => T[]) => (current: T[]): T[] => {
         if (!current.length) return items;
@@ -24431,6 +24679,7 @@ function AgentChatPaneContent({
       if (deviceHeld.attachments !== attachmentsSnapshot) {
         attachmentsSnapshot = deviceHeld.attachments;
         unsentRestoreAtSend.attachments = attachmentsSnapshot;
+        if (deviceHeld.pin) unsentRestoreAtSend.attachmentOwnerBinding = deviceHeld.pin;
         selectedAttachmentsForOptimistic = attachmentsSnapshot;
         if (goesToBusyChat && selectedSessionId) patchOutgoingMessage(selectedSessionId, sendId, { attachments: attachmentsSnapshot });
       }
@@ -24598,15 +24847,25 @@ function AgentChatPaneContent({
         }
         if (!firstSend || (paneMountedRef.current && !accountChanged())) {
           if (firstSend && justCreatedSession) {
-            if (composerDraftWriteTimerRef.current != null) {
-              window.clearTimeout(composerDraftWriteTimerRef.current);
-              composerDraftWriteTimerRef.current = null;
+            if (firstSend.storageKey) {
+              // Flush any rapid (<350 ms) edit on the submitting owner's key
+              // before clearing the box and before `leavesWindowNow` snapshots
+              // storage, so ACK retires the full sent revision and post-signout
+              // rejection keeps the outgoing edit (while preserving any newer
+              // sibling write via `storedComposerDraftIsNewer`).
+              flushPendingComposerDraftWrite();
+            } else {
+              if (composerDraftWriteTimerRef.current != null) {
+                window.clearTimeout(composerDraftWriteTimerRef.current);
+                composerDraftWriteTimerRef.current = null;
+              }
+              if (pendingComposerDraftWriteRef.current?.companionStateKey === firstSend.companionStateKey) {
+                pendingComposerDraftWriteRef.current = null;
+              }
             }
-            if (pendingComposerDraftWriteRef.current?.companionStateKey === firstSend.companionStateKey) {
-              pendingComposerDraftWriteRef.current = null;
-            }
-            composerDraftHydratingRef.current = true;
-            composerDraftHydratingTextRef.current = "";
+            // Once the new session is created, clearing the composer for that
+            // session must never overwrite the unsent `personal:draft` key.
+            releasedPersonalFirstSendKeyRef.current = composerDraftStorageKeyRef.current || null;
           }
           lastUserDraftTextRef.current = "";
           setDraft("");
@@ -31172,7 +31431,7 @@ function AgentChatPaneContent({
             attachmentDraftIds={attachmentDraftIds}
             annotationHandlers={draftAnnotationHandlers}
             composerMachineBinding={composerMachineBinding}
-            holdFilesOnDevice={holdCloudFilesOnDevice}
+            holdFilesOnDevice={holdCloudFilesOnDevice || (isUnsentPersonalDraft && accountScopeValue === undefined)}
             holdFilesMaxBytes={holdCloudFilesOnDevice ? CLOUD_LAUNCH_MAX_FILE_BYTES : undefined}
             composerMachineLabel={launchRunsOnAdeCloud ? ADE_CLOUD_NAME : null}
             machineChipAction={machineChipAction}
