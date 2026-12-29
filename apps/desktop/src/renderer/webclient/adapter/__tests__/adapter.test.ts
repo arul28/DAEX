@@ -718,15 +718,7 @@ describe("createAdeWebAdapter", () => {
     await expect(
       adapter.ade.git.getSyncStatuses(
         { laneIds: ["lane-1"] },
-        {
-          kind: "remote",
-          key: "remote:env-2:project-2",
-          targetId: "env-2",
-          projectId: "project-2",
-          runtimeName: "env-2",
-          rootPath: "/repo",
-          displayName: "env-2",
-        } as never,
+        { kind: "remote", key: "remote:env-2:project-2", targetId: "env-2", projectId: "project-2", runtimeName: "env-2", rootPath: "/repo", displayName: "env-2" } as never,
       ),
     ).rejects.toThrow(/git\.getSyncStatuses/);
     expect(fake.commandCalls).toEqual([]);
@@ -735,97 +727,109 @@ describe("createAdeWebAdapter", () => {
   });
 
   it("replays reconnect snapshots without duplicating already-delivered chat events", async () => {
-    fake.descriptors = descriptors(["chat.getSummary"]);
-    fake.commandResults.set("chat.getSummary", { sessionId: "chat-restarted" });
-    const adapter = createAdeWebAdapter(fake.asClient());
-    adapter.bindProject(project, "project-1");
-    await adapter.ade.agentChat.getSummary({ sessionId: "chat-restarted" }, TEST_PIN);
-    fake.commandResults.set("chat.getSummary", { sessionId: "chat-unrelated" });
-    await adapter.ade.agentChat.getSummary({ sessionId: "chat-unrelated" }, TEST_PIN);
+    fake.descriptors = descriptors(["chat.getChatEventHistory", "chat.getSummary"]);
+    fake.commandResults.set("chat.getSummary", { sessionId: "chat-metadata-only" });
+    const adapter = createAdeWebAdapter(fake.asClient()); adapter.bindProject(project, "project-1");
+    await adapter.ade.agentChat.getSummary({ sessionId: "chat-metadata-only" }, TEST_PIN);
+    expect(fake.chatSubscribeCalls).toEqual([]);
+    for (const sessionId of ["chat-restarted", "chat-unrelated"]) {
+      fake.commandResults.set("chat.getChatEventHistory", { sessionId, events: [], truncated: false, sessionFound: true });
+      await adapter.ade.agentChat.getEventHistory({ sessionId }, TEST_PIN);
+    }
     const received: SyncChatEventPayload[] = [];
     adapter.ade.agentChat.onEvent((event) => received.push(event as SyncChatEventPayload), TEST_PIN);
-
-    const initialSnapshotEvent = transcriptChatEvent("chat-restarted", 1, "snapshot-source");
-    fake.emitChatSnapshot("chat-restarted", {
-      sessionId: "chat-restarted",
-      capturedAt: "2026-07-20T00:00:00.000Z",
-      truncated: false,
-      resumed: false,
-      events: [initialSnapshotEvent, { ...initialSnapshotEvent }],
-    });
+    const first = transcriptChatEvent("chat-restarted", 1, "snapshot-source");
+    const unrelated = chatEvent("chat-unrelated", 1, "old-unrelated");
+    const after = chatEvent("chat-restarted", 1, "live-after-restart");
+    fake.emitChatSnapshot("chat-restarted", { sessionId: "chat-restarted", capturedAt: "2026-07-20T00:00:00.000Z", truncated: false, resumed: false, events: [first, { ...first }] });
     fake.emitChat(chatEvent("chat-restarted", 1, "live-before-restart"));
-    const unrelatedEvent = chatEvent("chat-unrelated", 1, "old-unrelated");
-    fake.emitChat(unrelatedEvent);
-    const liveAfterRestart = chatEvent("chat-restarted", 1, "live-after-restart");
-    fake.emitChat(liveAfterRestart);
-    fake.emitChat({ ...liveAfterRestart });
-    fake.emitChatSnapshot("chat-restarted", {
-      sessionId: "chat-restarted",
-      capturedAt: "2026-07-20T00:00:01.000Z",
-      truncated: false,
-      resumed: false,
-      events: [liveAfterRestart, transcriptChatEvent("chat-restarted", 1, "snapshot-after-restart")],
-    });
-    fake.emitChat({ ...unrelatedEvent });
-
-    expect(received.map((payload) => [payload.sessionId, payload.event])).toEqual([
-      ["chat-restarted", expect.objectContaining({ marker: "snapshot-source" })],
-      ["chat-restarted", expect.objectContaining({ marker: "live-before-restart" })],
-      ["chat-unrelated", expect.objectContaining({ marker: "old-unrelated" })],
-      ["chat-restarted", expect.objectContaining({ marker: "live-after-restart" })],
-      ["chat-restarted", expect.objectContaining({ marker: "snapshot-after-restart" })],
+    fake.emitChat(unrelated); fake.emitChat(after); fake.emitChat({ ...after });
+    fake.emitChatSnapshot("chat-restarted", { sessionId: "chat-restarted", capturedAt: "2026-07-20T00:00:01.000Z", truncated: false, resumed: false, events: [after, transcriptChatEvent("chat-restarted", 1, "snapshot-after-restart")] });
+    fake.emitChat({ ...unrelated });
+    expect(received.map((p) => [p.sessionId, (p.event as { marker?: string }).marker])).toEqual([
+      ["chat-restarted", "snapshot-source"], ["chat-restarted", "live-before-restart"], ["chat-unrelated", "old-unrelated"],
+      ["chat-restarted", "live-after-restart"], ["chat-restarted", "snapshot-after-restart"],
     ]);
     adapter.dispose();
   });
 
-  it("follows an opened chat before its history read, and asks for the full snapshot only when that read fails or leaves a gap", async () => {
-    fake.descriptors = descriptors(["chat.getSummary", "chat.openBundle", "chat.getChatEventHistory"]);
+  it("follows an opened chat before its history read, reconciles comments and races, and never leaks held snapshots across boundaries", async () => {
+    fake.descriptors = descriptors(["chat.getSummary", "chat.openBundle", "chat.getChatEventHistory", "chat.listThreadComments", "personalChats.getEventHistory"]);
     fake.commandResults.set("chat.getSummary", { sessionId: "chat-1" });
     let release!: (value: unknown) => void;
-    fake.commandResults.set("chat.openBundle", new Promise((resolve) => { release = resolve; }));
-    const adapter = createAdeWebAdapter(fake.asClient());
-    adapter.bindProject(project, "project-1");
-    const small = { maxBytes: 128 * 1024, firstMaxBytes: 16 * 1024 };
-
-    const opened = adapter.ade.agentChat.openBundle!({ sessionId: "chat-1" } as never, TEST_PIN);
-    expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-1", opts: small }]);
-    const row = (sessionId: string, sequence: number) => ({
-      sessionId, sequence, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "text" as const, text: `row ${sequence}` },
-    });
-    const snapshot = (sessionId: string, first: number) => fake.emitChatSnapshot(sessionId, {
-      sessionId, capturedAt: "2026-01-01T00:00:01.000Z", truncated: true, events: [row(sessionId, first)],
-    });
-    release({ history: { sessionId: "chat-1", events: [row("chat-1", 10)], truncated: false } });
-    await opened;
-    snapshot("chat-1", 11);
-    await adapter.ade.agentChat.getSummary({ sessionId: "chat-1" }, TEST_PIN);
-    expect(fake.chatSubscribeCalls).toHaveLength(1);
-
+    const defer = (action = "chat.openBundle") => { fake.commandResults.set(action, new Promise((resolve) => { release = resolve; })); };
+    const adapter = createAdeWebAdapter(fake.asClient()); adapter.bindProject(project, "project-1");
+    const small = { maxBytes: 128 * 1024, firstMaxBytes: 16 * 1024 }, full = { maxBytes: 128 * 1024, fromStart: true };
+    const received: SyncChatEventPayload[] = []; adapter.ade.agentChat.onEvent((event) => received.push(event as SyncChatEventPayload), TEST_PIN);
+    const row = (sessionId: string, sequence: number) => ({ sessionId, sequence, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "text" as const, text: `r${sequence}` } });
+    const snap = (sessionId: string, events: SyncChatEventPayload[], extra: Partial<SyncChatSubscribeSnapshotPayload> = {}) => fake.emitChatSnapshot(sessionId, { sessionId, capturedAt: "2026-01-01T00:00:01.000Z", truncated: false, resumed: false, events, ...extra });
+    const hist = (sessionId: string, seqs: number[], extra: Record<string, unknown> = {}) => ({ sessionId, events: seqs.map((s) => row(sessionId, s)), truncated: false, ...extra });
+    const open = (args: Record<string, unknown>, pin: Parameters<NonNullable<typeof adapter.ade.agentChat.openBundle>>[1] = TEST_PIN) => adapter.ade.agentChat.openBundle!(args as never, pin);
+    const c1 = { id: "tc-1", body: "one" } as never, c2 = { id: "tc-2", body: "two" } as never;
+    const seqTypes = (items = received) => items.map((p) => [p.sequence, p.event.type]);
+    // 1) Identical held comments suppressed; newer events emitted; reconnect converges; summary skips subscribe.
+    defer(); const opened = open({ sessionId: "chat-1" }); expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-1", opts: small }]);
+    snap("chat-1", [row("chat-1", 10), row("chat-1", 11)], { threadComments: [] }); expect(received).toEqual([]);
+    release({ history: hist("chat-1", [10]), threadComments: [] }); await opened; expect(seqTypes()).toEqual([[11, "text"]]);
+    snap("chat-1", [row("chat-1", 12)], { threadComments: [c1] }); expect(seqTypes(received.slice(1))).toEqual([[12, "text"], [undefined, "session_meta_updated"]]);
+    await adapter.ade.agentChat.getSummary({ sessionId: "chat-1" }, TEST_PIN); expect(fake.chatSubscribeCalls).toHaveLength(1);
+    // 2) Failed/sequential reads escalate; gap-filling works in either order.
     fake.commandErrors.set("chat.getChatEventHistory", new Error("read failed"));
-    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-2" }, TEST_PIN).catch(() => {});
-    // The first read of chat-1 can have filled only a cache, so a later read that fails asks too.
-    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-1" }, TEST_PIN).catch(() => {});
-    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-1" }, TEST_PIN).catch(() => {});
-    const full = { maxBytes: 128 * 1024, fromStart: true };
-    expect(fake.chatSubscribeCalls.slice(1)).toEqual([
-      { sessionId: "chat-2", opts: small },
-      { sessionId: "chat-2", opts: full },
-      { sessionId: "chat-1", opts: full },
-    ]);
-
-    // Rows 11 to 13 came after the read ended and before the follow started. Either answer can be the last one.
+    for (const sid of ["chat-2", "chat-1", "chat-1"]) await adapter.ade.agentChat.getEventHistory({ sessionId: sid }, TEST_PIN).catch(() => {});
+    expect(fake.chatSubscribeCalls.slice(1)).toEqual([{ sessionId: "chat-2", opts: small }, { sessionId: "chat-2", opts: full }, { sessionId: "chat-1", opts: full }]);
     fake.commandErrors.clear();
-    for (const [sessionId, snapshotFirst] of [["chat-3", true], ["chat-4", false]] as const) {
-      fake.chatSubscribeCalls.length = 0;
-      fake.commandResults.set("chat.openBundle", new Promise((resolve) => { release = resolve; }));
-      const opening = adapter.ade.agentChat.openBundle!({ sessionId } as never, TEST_PIN);
-      if (snapshotFirst) snapshot(sessionId, 14);
-      release({ history: { sessionId, events: [row(sessionId, 10)], truncated: false } });
-      await opening;
-      if (!snapshotFirst) snapshot(sessionId, 14);
-      expect(fake.chatSubscribeCalls).toEqual([{ sessionId, opts: small }, { sessionId, opts: full }]);
+    for (const [sid, snapFirst] of [["chat-3", true], ["chat-4", false]] as const) {
+      fake.chatSubscribeCalls.length = 0; defer(); const p = open({ sessionId: sid }); if (snapFirst) snap(sid, [row(sid, 14)], { truncated: true });
+      release({ history: hist(sid, [10]) }); await p; if (!snapFirst) snap(sid, [row(sid, 14)], { truncated: true });
+      expect(fake.chatSubscribeCalls).toEqual([{ sessionId: sid, opts: small }, { sessionId: sid, opts: full }]);
     }
-    adapter.dispose();
+    // 3) Differing comments (add/delete/identical) & in-flight reversed reconciliation via chat.listThreadComments.
+    for (const [sid, bundleC, snapC, expectEmit] of [["c-add", [], [c1], [c1]], ["c-del", [c1], [], []], ["c-same", [c1], [c1], null]] as const) {
+      received.length = 0; fake.commandResults.set("chat.openBundle", { history: hist(sid, [1]), threadComments: bundleC });
+      await open({ sessionId: sid }); snap(sid, [row(sid, 1)], { threadComments: snapC as never });
+      expect(received.map((p) => (p.event as { threadComments?: unknown }).threadComments)).toEqual(expectEmit ? [expectEmit] : []);
+    }
+    for (const [sid, auth, snapC, bundleC, expected] of [["c-rev", [c1], [], [c1], []], ["c-rev2", [c1, c2], [c2], [c1], [[c1, c2]]]] as const) {
+      received.length = 0; fake.commandResults.set("chat.listThreadComments", auth); defer(); const p = open({ sessionId: sid });
+      snap(sid, [row(sid, 1)], { threadComments: snapC as never }); release({ history: hist(sid, [1]), threadComments: bundleC }); await p; await Promise.resolve();
+      expect(received.map((e) => (e.event as { threadComments?: unknown }).threadComments)).toEqual(expected);
+    }
+    // 4) Empty first snapshot + reconnect; live flushes held snapshot first; overlapping Math.min (incl. empty/unnumbered pane both orders + truncated gap) + any failure escalates; leading approval gap; unavailable flush+escalate.
+    received.length = 0; defer(); const emp = open({ sessionId: "c-empty" }); snap("c-empty", []); release({ history: hist("c-empty", [5]), threadComments: [] }); await emp;
+    snap("c-empty", [row("c-empty", 5), row("c-empty", 6)], { threadComments: [c1] }); expect(seqTypes()).toEqual([[5, "text"], [6, "text"], [undefined, "session_meta_updated"]]);
+    received.length = 0; defer(); const pLive = open({ sessionId: "c-live" }); snap("c-live", [row("c-live", 10)]); fake.emitChat(row("c-live", 11)); release({ history: hist("c-live", [9]), threadComments: [] }); await pLive; expect(received.map((p) => p.sequence)).toEqual([10, 11]);
+    for (const [sid, pEnd, paneEvs, snapEvs, trunc, paneFirst, expSeqs, expFull] of [
+      ["c-min", [110], [row("c-min", 100)], [row("c-min", 105)], false, false, [105], false],
+      ["c-min-e1", [5], [], [row("c-min-e1", 1), row("c-min-e1", 5)], false, false, [1, 5], false],
+      ["c-min-e2", [5], [], [row("c-min-e2", 1), row("c-min-e2", 5)], false, true, [1, 5], false],
+      ["c-min-t", [5], [{ sessionId: "c-min-t", timestamp: "2026-01-01T00:00:00.000Z", event: { type: "approval_request", requestId: "a0", tool: "Bash", input: {} } } as never], [row("c-min-t", 4)], true, false, [4], true],
+    ] as const) {
+      received.length = 0; fake.chatSubscribeCalls.length = 0; let relA!: (v: unknown) => void, relB!: (v: unknown) => void;
+      fake.commandResults.set("chat.openBundle", new Promise((r) => { relA = r; })); fake.commandResults.set("chat.getChatEventHistory", new Promise((r) => { relB = r; }));
+      const pPrefetch = open({ sessionId: sid }), pPane = adapter.ade.agentChat.getEventHistory({ sessionId: sid }, TEST_PIN); snap(sid, [...snapEvs], { truncated: trunc, threadComments: [] });
+      if (paneFirst) { relB({ ...hist(sid, []), events: [...paneEvs] }); relA({ history: hist(sid, [...pEnd]), threadComments: [] }); } else { relA({ history: hist(sid, [...pEnd]), threadComments: [] }); relB({ ...hist(sid, []), events: [...paneEvs] }); }
+      await Promise.all([pPrefetch, pPane]); expect(received.map((p) => p.sequence)).toEqual([...expSeqs]);
+      expect(fake.chatSubscribeCalls).toEqual(expFull ? [{ sessionId: sid, opts: small }, { sessionId: sid, opts: full }] : [{ sessionId: sid, opts: small }]);
+    }
+    received.length = 0; fake.chatSubscribeCalls.length = 0; let rejFail!: (e: Error) => void; defer(); const pOk = open({ sessionId: "c-conc" });
+    fake.commandResults.set("chat.getChatEventHistory", new Promise((_, reject) => { rejFail = reject; })); const pFail = adapter.ade.agentChat.getEventHistory({ sessionId: "c-conc" }, TEST_PIN).catch(() => {});
+    snap("c-conc", [row("c-conc", 10), row("c-conc", 11)], { threadComments: [] }); rejFail(new Error("transient")); await pFail; release({ history: hist("c-conc", [10]), threadComments: [] }); await pOk; expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "c-conc", opts: small }, { sessionId: "c-conc", opts: full }]);
+    fake.chatSubscribeCalls.length = 0; defer(); const pApp = open({ sessionId: "c-app" }); snap("c-app", [{ sessionId: "c-app", sequence: 2, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "approval_request", requestId: "a1", tool: "Bash", input: {} } } as never, row("c-app", 15)], { truncated: true });
+    release({ history: hist("c-app", [10]), threadComments: [] }); await pApp; expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "c-app", opts: small }, { sessionId: "c-app", opts: full }]);
+    received.length = 0; fake.chatSubscribeCalls.length = 0; defer(); const pUnavail = open({ sessionId: "c-unavail" }); snap("c-unavail", [row("c-unavail", 2)], { threadComments: [c1] });
+    release({ history: hist("c-unavail", [], { unavailable: true }) }); await pUnavail; expect(seqTypes()).toEqual([[2, "text"], [undefined, "session_meta_updated"]]); expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "c-unavail", opts: small }, { sessionId: "c-unavail", opts: full }]);
+    // 5) Delta 4 KiB cap, personal 128 KiB ceiling, and replaceProject / dispose boundary aborts.
+    fake.chatSubscribeCalls.length = 0; fake.commandResults.set("chat.openBundle", { history: hist("chat-delta", []), threadComments: [] }); await open({ sessionId: "chat-delta", afterOffset: 4096 });
+    expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-delta", opts: { maxBytes: 128 * 1024, firstMaxBytes: 4 * 1024 } }]);
+    fake.commandCalls.length = 0; fake.commandResults.set("personalChats.getEventHistory", hist("p-1", [], { sessionFound: true })); await adapter.ade.personalChats.call({ action: "getEventHistory", args: { sessionId: "p-1", maxBytes: 256 * 1024, maxEvents: 1000 } });
+    expect(fake.commandCalls[0]).toMatchObject({ action: "personalChats.getEventHistory", args: { sessionId: "p-1", maxBytes: 128 * 1024, maxEvents: 512 } });
+    for (const trigger of ["replaceProject", "dispose"] as const) {
+      received.length = 0; fake.chatSubscribeCalls.length = 0; defer(); const pin = trigger === "dispose" ? { ...TEST_PIN, key: "remote:env-1:project-2", projectId: "project-2" } : TEST_PIN;
+      const staleOpen = open({ sessionId: `c-${trigger}` }, pin); snap(`c-${trigger}`, [row(`c-${trigger}`, 99)], { threadComments: [c1] });
+      if (trigger === "replaceProject") adapter.replaceProject({ ...project, rootPath: "/repo-2", displayName: "Repo 2" }, "project-2"); else adapter.dispose();
+      release({ history: hist(`c-${trigger}`, [], { unavailable: true }) }); await staleOpen; expect(received).toEqual([]);
+      expect(fake.chatSubscribeCalls).toEqual([{ sessionId: `c-${trigger}`, opts: trigger === "dispose" ? { ...small, projectId: "project-2" } : small }]);
+    }
   });
 
   it("rejects disconnected chat mutations instead of fabricating success", async () => {

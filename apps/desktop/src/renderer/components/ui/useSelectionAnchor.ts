@@ -38,6 +38,14 @@ export function useSelectionAnchor<T extends { rect: DOMRect }>(
     }
     const sync = () => {
       try {
+        // When no toolbar is open, ignore collapsed selections (such as typing
+        // or moving the caret in the composer) without walking DOM ancestors.
+        // Do not gate on `document.activeElement`, because dragging to select
+        // assistant or PR text keeps focus in an open textarea/input.
+        if (!showingRef.current) {
+          const sel = window.getSelection();
+          if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+        }
         const next = latest.current.read();
         if (!next) {
           setAnchor(null);

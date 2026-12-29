@@ -12,7 +12,14 @@ import {
   personalChatCatalogScopeKey,
   registerPersonalCatalogReader,
 } from "../shared/ModelPicker/modelCatalog";
-import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../shared/ModelPicker/runtimeCatalogCache";
+import {
+  beginRuntimeCatalogRead,
+  getSharedRuntimeCatalog,
+  rememberRuntimeCatalog,
+  reserveRuntimeCatalogScope,
+  runtimeCatalogScopeInvalidationGeneration,
+  runtimeCatalogScopeNeedsRefresh,
+} from "../shared/ModelPicker/runtimeCatalogCache";
 import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { createPersonalAgentChatApi, personalCallResult, type PersonalChatsBridge } from "./personalAgentChatApi";
 import { personalAttachmentBinding } from "./personalAttachmentMachine";
@@ -22,6 +29,8 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { useCloudAccount } from "../../state/cloudAccountStore";
+import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 
 /**
  * The machine's personal-chat bridge. Resolved per call, so a runtime without
@@ -94,7 +103,24 @@ export function usePersonalChatPaneScope(
   const personalCatalogScopeKey = personalChatCatalogScopeKey(targetKey);
   const personalCatalogScopeKeyRef = useRef(personalCatalogScopeKey);
   personalCatalogScopeKeyRef.current = personalCatalogScopeKey;
-  const [catalog, setCatalog] = useState<AgentChatModelCatalog | null>(null);
+  const accountDropEpoch = useAccountOwnedDropEpoch();
+  const accountDropEpochRef = useRef(accountDropEpoch);
+  accountDropEpochRef.current = accountDropEpoch;
+  // Bind held catalog state to (machine scope, account drop epoch) so switching
+  // an idle personal draft from machine A -> B (or changing accounts) never
+  // parses A's catalog under B's scope key before the effect settles.
+  const [catalogState, setCatalogState] = useState<{
+    scopeKey: string;
+    dropEpoch: number;
+    catalog: AgentChatModelCatalog | null;
+  }>(() => ({
+    scopeKey: personalCatalogScopeKey,
+    dropEpoch: accountDropEpoch,
+    catalog: getSharedRuntimeCatalog(personalCatalogScopeKey),
+  }));
+  const catalog = catalogState.scopeKey === personalCatalogScopeKey && catalogState.dropEpoch === accountDropEpoch
+    ? catalogState.catalog
+    : getSharedRuntimeCatalog(personalCatalogScopeKey);
   const generationRef = useRef(0);
   const requestSeqRef = useRef(0);
 
@@ -131,11 +157,18 @@ export function usePersonalChatPaneScope(
     const requestId = ++requestSeqRef.current;
     ownLoadInFlightRef.current = requestId;
     const scopeKey = personalCatalogScopeKeyRef.current;
+    const dropEpochAtStart = accountDropEpochRef.current;
+    const readStamp = accountReadStamp();
     const current = () => (
       generation === generationRef.current
       && requestId === requestSeqRef.current
       && scopeKey === personalCatalogScopeKeyRef.current
+      && dropEpochAtStart === accountDropEpochRef.current
+      && isAccountReadCurrent(readStamp)
     );
+    const scopeSerial = reserveRuntimeCatalogScope(scopeKey);
+    const invalidationGeneration = runtimeCatalogScopeInvalidationGeneration(scopeKey);
+    const readSeq = beginRuntimeCatalogRead(scopeKey);
     const targetMachineId = machineIdRef.current;
     const readCatalog = (mode: "refresh-stale" | "force") => (targetMachineId
       ? callPersonalOn<AgentChatModelCatalog>(targetMachineId, "modelCatalog", { mode })
@@ -143,14 +176,31 @@ export function usePersonalChatPaneScope(
     try {
       let next = await readCatalog("refresh-stale");
       if (!current()) return;
-      setCatalog(next);
+      next = rememberRuntimeCatalog(next, {
+        mode: "refresh-stale",
+        scopeKey,
+        scopeSerial,
+        invalidationGeneration,
+        readSeq,
+      });
+      setCatalogState({ scopeKey, dropEpoch: dropEpochAtStart, catalog: next });
       if (next.stale === true || !agentChatModelCatalogHasAvailableModels(next)) {
+        const forceReadSeq = beginRuntimeCatalogRead(scopeKey);
         next = await readCatalog("force");
-        if (current()) setCatalog(next);
+        if (current()) {
+          next = rememberRuntimeCatalog(next, {
+            mode: "force",
+            scopeKey,
+            scopeSerial,
+            invalidationGeneration,
+            readSeq: forceReadSeq,
+          });
+          setCatalogState({ scopeKey, dropEpoch: dropEpochAtStart, catalog: next });
+        }
       }
     } catch (error) {
       // A load another answer replaced (a newer load, a Refresh the pane
-      // took) reports nothing: its failure is not the pane's state.
+      // took, unmount, or an account change) reports nothing.
       if (current()) throw error;
     } finally {
       if (ownLoadInFlightRef.current === requestId) ownLoadInFlightRef.current = null;
@@ -160,13 +210,29 @@ export function usePersonalChatPaneScope(
   useEffect(() => {
     const generation = ++generationRef.current;
     requestSeqRef.current += 1;
-    setCatalog(null);
-    if (!enabled) return;
-    void loadModelCatalog(generation).catch((reason) => {
-      if (generation !== generationRef.current) return;
-      onErrorRef.current?.(reason instanceof Error ? reason.message : String(reason));
-    });
-  }, [enabled, loadModelCatalog, targetKey]);
+    const readStamp = accountReadStamp();
+    const cached = getSharedRuntimeCatalog(personalCatalogScopeKey);
+    setCatalogState({ scopeKey: personalCatalogScopeKey, dropEpoch: accountDropEpoch, catalog: cached });
+    if (
+      enabled
+      && !(
+        cached
+        && !runtimeCatalogScopeNeedsRefresh(personalCatalogScopeKey)
+        && agentChatModelCatalogHasAvailableModels(cached)
+      )
+    ) {
+      void loadModelCatalog(generation).catch((reason) => {
+        if (generation !== generationRef.current || !isAccountReadCurrent(readStamp)) return;
+        onErrorRef.current?.(reason instanceof Error ? reason.message : String(reason));
+      });
+    }
+    return () => {
+      // Invalidate any in-flight read on unmount, target change, or account
+      // change so a late response never overwrites a newer reader's catalog.
+      generationRef.current += 1;
+      requestSeqRef.current += 1;
+    };
+  }, [accountDropEpoch, enabled, loadModelCatalog, personalCatalogScopeKey, targetKey]);
 
   // The picker's reads and Refresh for this bucket go to this pane's machine.
   // A layout effect, so it is registered before any child's ordinary effect
@@ -204,8 +270,8 @@ export function usePersonalChatPaneScope(
       && ownLoadInFlightRef.current === requestSeqRef.current;
     if (ownLoadRunning && !agentChatModelCatalogHasAvailableModels(shared)) return;
     requestSeqRef.current += 1;
-    setCatalog(shared);
-  }, [enabled, personalCatalogScopeKey, sharedCatalogVersion]);
+    setCatalogState({ scopeKey: personalCatalogScopeKey, dropEpoch: accountDropEpoch, catalog: shared });
+  }, [accountDropEpoch, enabled, personalCatalogScopeKey, sharedCatalogVersion]);
 
   // ADE Free Models are the account's, not the machine catalog's (the picker
   // lists them from the account): once the person agreed, the page sends with

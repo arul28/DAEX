@@ -64,8 +64,12 @@ export function useComposerControlsFit(): (row: HTMLElement | null) => void {
     if (!row || typeof ResizeObserver === "undefined") return;
     let frame = 0;
     const apply = (fit: ComposerControlsFit | null) => {
-      if (fit) row.setAttribute("data-composer-fit", fit);
-      else row.removeAttribute("data-composer-fit");
+      const current = row.getAttribute("data-composer-fit");
+      if (fit) {
+        if (current !== fit) row.setAttribute("data-composer-fit", fit);
+      } else if (current !== null) {
+        row.removeAttribute("data-composer-fit");
+      }
     };
     const measure = () => {
       frame = 0;
@@ -87,7 +91,7 @@ export function useComposerControlsFit(): (row: HTMLElement | null) => void {
     // or a label change alters the content width without resizing the row.
     const mutations = new MutationObserver(schedule);
     mutations.observe(row, { childList: true, subtree: true, characterData: true });
-    measure();
+    schedule();
     return () => {
       if (frame) window.cancelAnimationFrame(frame);
       resize.disconnect();

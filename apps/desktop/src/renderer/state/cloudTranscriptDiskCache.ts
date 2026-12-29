@@ -978,19 +978,29 @@ export function writeCloudTranscriptDiskCache(
   if (fitted.events.length === 0) return false;
 
   const now = Date.now();
-  const mergedModel = normalizeModel(input.model ?? existing?.model ?? null);
-  const rawTailEndOffset = input.tailEndOffset === undefined ? existing?.tailEndOffset : input.tailEndOffset;
-  const rawHistoryGeneration = input.historyGeneration === undefined ? existing?.historyGeneration : input.historyGeneration;
-  const rawRouteKey = input.routeKey === undefined ? existing?.routeKey : input.routeKey;
+  const incomingRouteKey = typeof input.routeKey === "string" && input.routeKey.trim()
+    ? input.routeKey.trim()
+    : input.routeKey === null
+      ? null
+      : undefined;
+  const existingRouteKey = typeof existing?.routeKey === "string" && existing.routeKey.trim()
+    ? existing.routeKey.trim()
+    : null;
+  const routeChanged = Boolean(incomingRouteKey && existingRouteKey && incomingRouteKey !== existingRouteKey);
+  const mergedModel = normalizeModel(input.model ?? (routeChanged ? null : existing?.model ?? null));
+  const rawTailEndOffset = input.tailEndOffset === undefined
+    ? (routeChanged ? null : existing?.tailEndOffset)
+    : input.tailEndOffset;
+  const rawHistoryGeneration = input.historyGeneration === undefined
+    ? (routeChanged ? null : existing?.historyGeneration)
+    : input.historyGeneration;
   const tailEndOffset = typeof rawTailEndOffset === "number" && Number.isSafeInteger(rawTailEndOffset) && rawTailEndOffset >= 0
     ? rawTailEndOffset
     : null;
   const historyGeneration = typeof rawHistoryGeneration === "number" && Number.isSafeInteger(rawHistoryGeneration)
     ? rawHistoryGeneration
     : null;
-  const routeKey = typeof rawRouteKey === "string" && rawRouteKey.trim()
-    ? rawRouteKey.trim()
-    : null;
+  const routeKey = incomingRouteKey !== undefined ? incomingRouteKey : existingRouteKey;
   const entry: CloudTranscriptDiskCacheEntry = {
     sessionId,
     accountId: owner.kind === "user" ? owner.userId : null,
@@ -999,8 +1009,9 @@ export function writeCloudTranscriptDiskCache(
     historyCursor: fitted.historyCursor,
     headTrimmed: fitted.headTrimmed,
     ...(tailEndOffset != null && historyGeneration != null
-      ? { tailEndOffset, historyGeneration, ...(routeKey ? { routeKey } : {}) }
+      ? { tailEndOffset, historyGeneration }
       : {}),
+    ...(routeKey ? { routeKey } : {}),
     ...(input.source ? { source: input.source } : {}),
     model: mergedModel,
     updatedAtMs: input.updatedAtMs ?? now,
@@ -1032,16 +1043,35 @@ export function writeCloudTranscriptDiskCache(
 export function updateCloudTranscriptDiskCacheModel(
   sessionId: string,
   model: CloudTranscriptCachedModel | null | undefined,
+  expectedRouteKey?: string | null,
 ): void {
   if (!sessionId || !model) return;
   const existing = hotCache.get(sessionId);
-  if (!existing) return;
-  const merged = normalizeModel({ ...existing.model, ...model });
-  if (!merged) return;
   const pendingStreaming = pendingStreamingWrites.get(sessionId);
-  if (pendingStreaming) {
-    pendingStreamingWrites.set(sessionId, { ...pendingStreaming, model: merged });
+  if (!existing && !pendingStreaming) return;
+  const routeScoped = expectedRouteKey !== undefined;
+  const expected = routeScoped && typeof expectedRouteKey === "string" && expectedRouteKey.trim()
+    ? expectedRouteKey.trim()
+    : null;
+  if (routeScoped && !expected) return;
+  const matchesRoute = (routeKey: string | null | undefined): boolean => {
+    if (!routeScoped) return true;
+    const normalized = typeof routeKey === "string" && routeKey.trim() ? routeKey.trim() : null;
+    return normalized !== null && normalized === expected;
+  };
+  if (pendingStreaming && matchesRoute(pendingStreaming.routeKey)) {
+    const mergedPending = routeScoped
+      ? normalizeModel(model)
+      : normalizeModel({ ...pendingStreaming.model, ...model });
+    if (mergedPending) {
+      pendingStreamingWrites.set(sessionId, { ...pendingStreaming, model: mergedPending });
+    }
   }
+  if (!existing || !matchesRoute(existing.routeKey)) return;
+  const merged = routeScoped
+    ? normalizeModel(model)
+    : normalizeModel({ ...existing.model, ...model });
+  if (!merged) return;
   const updated: CloudTranscriptDiskCacheEntry = {
     ...existing,
     model: merged,

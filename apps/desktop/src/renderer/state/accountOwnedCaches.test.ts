@@ -333,4 +333,619 @@ describe("persisted lane cache of another machine's copy", () => {
   ])("$name", async ({ run }) => {
     await run();
   });
+
+  it("drops personal runtime catalogs and rejects out-of-order or stale-account catalog and slash-command writes", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    const catalogCache = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const slashCache = await import("../lib/agentChatSlashCommandsCache");
+    const scopeKey = catalogCache.personalChatCatalogScopeKey("machine-a");
+    const cat = (tag: string) => ({ tag, groups: [] } as unknown as import("../../shared/types").AgentChatModelCatalog);
+    const tagOf = (c: import("../../shared/types").AgentChatModelCatalog | null | undefined) => (c as { tag?: string } | null | undefined)?.tag;
+
+    publishAccountStatus(status("user-a"));
+    const scopeSerial = catalogCache.reserveRuntimeCatalogScope(scopeKey);
+    const invalidationGeneration = catalogCache.runtimeCatalogScopeInvalidationGeneration(scopeKey);
+    const seq1 = catalogCache.beginRuntimeCatalogRead(scopeKey);
+    const seq2 = catalogCache.beginRuntimeCatalogRead(scopeKey);
+
+    catalogCache.rememberRuntimeCatalog(cat("newer"), { mode: "refresh-stale", scopeKey, scopeSerial, invalidationGeneration, readSeq: seq2 });
+    expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer");
+    const rolled = catalogCache.rememberRuntimeCatalog(cat("older"), { mode: "refresh-stale", scopeKey, scopeSerial, invalidationGeneration, readSeq: seq1 });
+    expect(tagOf(rolled)).toBe("newer");
+    expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer");
+
+    let releaseSlash!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    const pendingSlash = slashCache.getScopedSlashCommandsCached(
+      scopeKey,
+      "session:chat-a",
+      () => new Promise((resolve) => { releaseSlash = resolve; }),
+    );
+    catalogCache.rememberRuntimeCatalog(cat("default-local"), { mode: "refresh-stale", scopeKey: catalogCache.DEFAULT_RUNTIME_CATALOG_SCOPE });
+
+    publishAccountStatus(status("user-b"));
+    expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+    expect(tagOf(catalogCache.getSharedRuntimeCatalog(catalogCache.DEFAULT_RUNTIME_CATALOG_SCOPE))).toBe("default-local");
+    catalogCache.rememberRuntimeCatalog(cat("pre-account"), { mode: "force", scopeKey, scopeSerial, invalidationGeneration, readSeq: seq2 });
+    expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+
+    releaseSlash([{ name: "/old-a", description: "old" } as import("../../shared/types").AgentChatSlashCommand]);
+    await pendingSlash;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-a")).toBeUndefined();
+
+    // Forced scoped slash-command refresh:
+    //  a) Forced success beats older pending response in both orders;
+    //  b) Forced failure while older initial read is pending lets the older valid read populate;
+    //  c) Forced failure after a valid cached list keeps the last valid list (expired for retry).
+    let releaseEarly!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    let releaseForced!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    const earlyCmd = [{ name: "/early", description: "early" } as import("../../shared/types").AgentChatSlashCommand];
+    const fullCmd = [{ name: "/full", description: "full" } as import("../../shared/types").AgentChatSlashCommand];
+    const pEarly = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-b", () => new Promise((r) => { releaseEarly = r; }));
+    const pForced = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-b", () => new Promise((r) => { releaseForced = r; }), { force: true });
+    releaseForced(fullCmd);
+    expect(await pForced).toEqual(fullCmd);
+    releaseEarly(earlyCmd);
+    await pEarly;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-b")).toEqual(fullCmd);
+
+    // Forced failure preserves existing cached commands (never wipes last valid list)
+    await expect(slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-b", () => Promise.reject(new Error("boom")), { force: true })).rejects.toThrow("boom");
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-b")).toEqual(fullCmd);
+
+    // Forced failure while an older initial read is still pending allows the older read to populate
+    let releaseInit!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    let rejectForced!: (err: Error) => void;
+    const pInit = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-c", () => new Promise((r) => { releaseInit = r; }));
+    const pForcedFail = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-c", () => new Promise((_, rej) => { rejectForced = rej; }), { force: true });
+    rejectForced(new Error("transient"));
+    await expect(pForcedFail).rejects.toThrow("transient");
+    releaseInit(earlyCmd);
+    await pInit;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-c")).toEqual(earlyCmd);
+
+    // Initial pending -> forced fails (deletes empty entry) -> retry succeeds /fresh ->
+    // older initial resolves /old: monotonic request counter prevents /old overwriting /fresh on remount.
+    let releaseOld!: (cmds: import("../../shared/types").AgentChatSlashCommand[]) => void;
+    let rejectFirstForced!: (err: Error) => void;
+    const freshCmd = [{ name: "/fresh", description: "fresh" } as import("../../shared/types").AgentChatSlashCommand];
+    const oldCmd = [{ name: "/old", description: "old" } as import("../../shared/types").AgentChatSlashCommand];
+    const pOld = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => new Promise((r) => { releaseOld = r; }));
+    const pFail2 = slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => new Promise((_, rej) => { rejectFirstForced = rej; }), { force: true });
+    rejectFirstForced(new Error("transient-2"));
+    await expect(pFail2).rejects.toThrow("transient-2");
+    expect(await slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => Promise.resolve(freshCmd), { force: true })).toEqual(freshCmd);
+    releaseOld(oldCmd);
+    await pOld;
+    expect(slashCache.peekScopedSlashCommandsCache(scopeKey, "session:chat-d")).toEqual(freshCmd);
+    // Remount reads cached /fresh without issuing a new read or seeing /old.
+    let remountReads = 0;
+    expect(await slashCache.getScopedSlashCommandsCached(scopeKey, "session:chat-d", () => { remountReads += 1; return Promise.resolve([]); })).toEqual(freshCmd);
+    expect(remountReads).toBe(0);
+  });
+
+  it("rejects stale-account shared runtime catalog fetches while preserving initial unknown-to-known hydration", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    const catalogCache = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const { registerPersonalCatalogReader } = await import("../components/shared/ModelPicker/modelCatalog");
+    const { fetchSharedRuntimeCatalog } = await import("../components/shared/ModelPicker/sharedCatalogFetch");
+    const scopeKey = catalogCache.personalChatCatalogScopeKey("machine-shared");
+    const cat = (tag: string) => ({ tag, groups: [] } as unknown as import("../../shared/types").AgentChatModelCatalog);
+    const tagOf = (c: import("../../shared/types").AgentChatModelCatalog | null | undefined) => (c as { tag?: string } | null | undefined)?.tag;
+
+    let callCount = 0;
+    const resolvers: Array<(value: import("../../shared/types").AgentChatModelCatalog) => void> = [];
+    const win = window as unknown as { ade?: { personalChats?: { call?: unknown } } };
+    const prevAde = win.ade;
+    win.ade = { personalChats: { call: () => Promise.resolve({}) } };
+    const unregister = registerPersonalCatalogReader(scopeKey, () => {
+      callCount += 1;
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    });
+    try {
+      // 1) Initial unknown -> known account hydration is accepted.
+      const pInitial = fetchSharedRuntimeCatalog({ scopeKey, mode: "refresh-stale" });
+      publishAccountStatus(status("user-1"));
+      resolvers.shift()!(cat("hydrated-user-1"));
+      const rInitial = await pInitial;
+      expect(rInitial.status).toBe("ok");
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("hydrated-user-1");
+
+      // 2) Account change while a read is in flight: new account starts its own read (does not join)
+      //    and the late user-1 response is rejected without repopulating the bucket.
+      const pOld = fetchSharedRuntimeCatalog({ scopeKey, mode: "force" });
+      publishAccountStatus(status("user-2"));
+      expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+      const pNew = fetchSharedRuntimeCatalog({ scopeKey, mode: "force" });
+      expect(callCount).toBe(3);
+      resolvers.shift()!(cat("stale-user-1"));
+      expect((await pOld).status).toBe("error");
+      expect(catalogCache.getSharedRuntimeCatalog(scopeKey)).toBeNull();
+      resolvers.shift()!(cat("fresh-user-2"));
+      const rNew = await pNew;
+      expect(rNew.status).toBe("ok");
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("fresh-user-2");
+    } finally {
+      unregister();
+      win.ade = prevAde;
+    }
+  });
+
+  it("keeps forced catalog refreshes over later cached reads and concurrent provider refreshes, and preserves full descriptors and slash fallback on error", async () => {
+    vi.resetModules();
+    const { publishAccountStatus } = await import("../lib/account");
+    (await import("./accountScopedStorage")).accountScope();
+    publishAccountStatus(status("user-1"));
+
+    const catalogCache = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const modelCatalog = await import("../components/shared/ModelPicker/modelCatalog");
+    const { fetchSharedRuntimeCatalog } = await import("../components/shared/ModelPicker/sharedCatalogFetch");
+    const slashCache = await import("../lib/agentChatSlashCommandsCache");
+
+    const makeCatalog = (tag: string, groupKeys: string[], extraModels?: Array<{ id: string; displayName: string; isAvailable: boolean; groupKey?: string }>) => ({
+      tag,
+      stale: false,
+      groups: groupKeys.map((key) => ({
+        key,
+        label: key,
+        providers: [{
+          key,
+          displayName: key,
+          modelCount: extraModels ? extraModels.length : 1,
+          subsections: [{
+            key: `${key}-sub`,
+            label: key,
+            models: extraModels ?? [{ id: `${key}-model-${tag}`, displayName: `${key} ${tag}`, isAvailable: true, groupKey: key }],
+          }],
+        }],
+      })),
+    } as unknown as import("../../shared/types").AgentChatModelCatalog);
+    const tagOf = (c: import("../../shared/types").AgentChatModelCatalog | null | undefined) => (c as { tag?: string } | null | undefined)?.tag;
+
+    const scopeKey = catalogCache.personalChatCatalogScopeKey("machine-refresh-race");
+    const win = window as unknown as {
+      ade?: {
+        personalChats?: { call?: unknown };
+        agentChat?: { slashCommands?: unknown };
+      };
+    };
+    const prevAde = win.ade;
+    const pendingReads: Array<{ mode: string; refreshProvider?: string; resolve: (c: import("../../shared/types").AgentChatModelCatalog) => void }> = [];
+    const projectSlashReads: Array<{ resolve: (v: import("../../shared/types").AgentChatSlashCommand[]) => void; reject: (e: Error) => void }> = [];
+    win.ade = {
+      personalChats: { call: () => Promise.resolve({}) },
+      agentChat: {
+        slashCommands: () => new Promise((resolve, reject) => {
+          projectSlashReads.push({ resolve, reject });
+        }),
+      },
+    };
+    const unregister = modelCatalog.registerPersonalCatalogReader(scopeKey, (args) => (
+      new Promise((resolve) => {
+        pendingReads.push({ mode: args.mode ?? "cached", refreshProvider: args.refreshProvider, resolve });
+      })
+    ));
+
+    try {
+      // 1) Provider force refresh started first, then picker reopens with a fast cached read:
+      //    cached read lands first, force refresh must NOT be dropped and marks provider fresh.
+      const pForceCodex = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "codex" });
+      const pCached = fetchSharedRuntimeCatalog({ scopeKey, mode: "cached" });
+      expect(pendingReads).toHaveLength(2);
+      pendingReads[1]!.resolve(makeCatalog("cached-old", ["claude"]));
+      await pCached;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("cached-old");
+      expect(catalogCache.runtimeCatalogProviderIsFresh("codex", undefined, scopeKey)).toBe(false);
+
+      pendingReads[0]!.resolve(makeCatalog("codex-refreshed", ["codex", "claude"]));
+      const rCodex = await pForceCodex;
+      expect(rCodex.status).toBe("ok");
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("codex-refreshed");
+      expect(catalogCache.runtimeCatalogProviderIsFresh("codex", undefined, scopeKey)).toBe(true);
+
+      // 2) Two concurrent provider refreshes finishing out of order: neither drops the other.
+      const pRefCodex = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "codex" });
+      const pRefCopilot = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "copilot" });
+      pendingReads[3]!.resolve(makeCatalog("copilot-done", ["codex", "copilot"]));
+      await pRefCopilot;
+      expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, scopeKey)).toBe(true);
+      pendingReads[2]!.resolve(makeCatalog("codex-done", ["codex", "copilot"]));
+      await pRefCodex;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("codex-done");
+      expect(catalogCache.runtimeCatalogProviderIsFresh("codex", undefined, scopeKey)).toBe(true);
+
+      // 3) Full forced read (no refreshProvider) still blocks an older forced read,
+      //    and an older cached read still loses to a newer write.
+      const pOldForce = fetchSharedRuntimeCatalog({ scopeKey, mode: "force", refreshProvider: "codex" });
+      const pFullForce = fetchSharedRuntimeCatalog({ scopeKey, mode: "force" });
+      pendingReads[5]!.resolve(makeCatalog("full-fresh", ["codex", "claude"]));
+      await pFullForce;
+      pendingReads[4]!.resolve(makeCatalog("stale-codex-force", ["codex"]));
+      await pOldForce;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("full-fresh");
+
+      const pOldCached = fetchSharedRuntimeCatalog({ scopeKey, mode: "cached" });
+      const pNewRefresh = fetchSharedRuntimeCatalog({ scopeKey, mode: "refresh-stale" });
+      pendingReads[7]!.resolve(makeCatalog("newer-refresh", ["claude"]));
+      await pNewRefresh;
+      pendingReads[6]!.resolve(makeCatalog("older-cached", ["claude"]));
+      await pOldCached;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("newer-refresh");
+
+      // 3b) A refresh-stale provider answer is not dropped by a later quick cached read.
+      const pRefreshStale = fetchSharedRuntimeCatalog({ scopeKey, mode: "refresh-stale", refreshProvider: "codex" });
+      const pQuickCached = fetchSharedRuntimeCatalog({ scopeKey, mode: "cached" });
+      pendingReads[9]!.resolve(makeCatalog("quick-cached", ["claude"]));
+      await pQuickCached;
+      pendingReads[8]!.resolve(makeCatalog("refresh-stale-codex", ["codex", "claude"]));
+      await pRefreshStale;
+      expect(tagOf(catalogCache.getSharedRuntimeCatalog(scopeKey))).toBe("refresh-stale-codex");
+
+      // 3c) Cursor cross-source isolation + old-host protection (both overlapping orders, sequential, and cached).
+      const cursorScope = catalogCache.personalChatCatalogScopeKey("machine-cursor-race");
+      const cursorReads: Array<{
+        mode: string;
+        refreshProvider?: string;
+        cursorSource?: string;
+        resolve: (c: import("../../shared/types").AgentChatModelCatalog) => void;
+      }> = [];
+      const unregisterCursor = modelCatalog.registerPersonalCatalogReader(cursorScope, (args) => (
+        new Promise((resolve) => {
+          cursorReads.push({
+            mode: args.mode ?? "cached",
+            refreshProvider: args.refreshProvider,
+            cursorSource: args.cursorSource,
+            resolve,
+          });
+        })
+      ));
+      const makeCursorCatalog = (
+        tag: string,
+        cursorModels: Array<{ id: string; cursorAvailability: { sdk: boolean; cli: boolean } }>,
+        extraGroups: string[] = [],
+      ) => ({
+        tag,
+        stale: false,
+        groups: [
+          {
+            key: "cursor",
+            label: "Cursor",
+            providers: [{
+              key: "cursor",
+              displayName: "Cursor",
+              modelCount: cursorModels.length,
+              subsections: [{
+                key: "cursor-main",
+                label: "Cursor",
+                models: cursorModels.map((m) => ({
+                  id: m.id,
+                  displayName: m.id,
+                  isAvailable: true,
+                  groupKey: "cursor",
+                  cursorAvailability: m.cursorAvailability,
+                })),
+              }],
+            }],
+          },
+          ...extraGroups.map((key) => ({
+            key,
+            label: key,
+            providers: [{
+              key,
+              displayName: key,
+              modelCount: 1,
+              subsections: [{
+                key: `${key}-sub`,
+                label: key,
+                models: [{ id: `${key}-model-${tag}`, displayName: `${key} ${tag}`, isAvailable: true, groupKey: key }],
+              }],
+            }],
+          })),
+        ],
+      } as unknown as import("../../shared/types").AgentChatModelCatalog);
+      const cursorIdsIn = (c: import("../../shared/types").AgentChatModelCatalog | null) =>
+        (c?.groups ?? [])
+          .find((g) => g.key === "cursor")
+          ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models.map((m) => m.id))) ?? [];
+      try {
+        const sdkModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: true, cli: true } },
+          { id: "cursor/sdk-new", cursorAvailability: { sdk: true, cli: false } },
+        ];
+        const staleAllModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: true, cli: true } },
+          { id: "cursor/cli-only", cursorAvailability: { sdk: false, cli: true } },
+        ];
+        const cliModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: true, cli: true } },
+          { id: "cursor/cli-only", cursorAvailability: { sdk: false, cli: true } },
+        ];
+
+        // Old-host order A: slow copilot starts first, cursor:sdk finishes first, copilot returns stale cursor:all.
+        const pSlowCopilotA = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pSdkA = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[1]!.resolve(makeCursorCatalog("sdk-a", sdkModels));
+        await pSdkA;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+        cursorReads[0]!.resolve(makeCursorCatalog("copilot-old-host-a", staleAllModels, ["copilot"]));
+        await pSlowCopilotA;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        // Old-host order B: cursor:sdk starts first, copilot starts while sdk is in flight, sdk finishes first, copilot returns stale cursor:all.
+        const pSdkB = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        const pCopilotB = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        cursorReads[2]!.resolve(makeCursorCatalog("sdk-b", sdkModels));
+        await pSdkB;
+        cursorReads[3]!.resolve(makeCursorCatalog("copilot-old-host-b", staleAllModels, ["copilot"]));
+        await pCopilotB;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+
+        // Overlapping cursor:cli landing after cursor:sdk clears sdk freshness (never leaves missing chat-only rows marked fresh),
+        // and a subsequent mode:"cached" read does not falsely mark sdk fresh.
+        const pCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+        const pSdkC = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[5]!.resolve(makeCursorCatalog("sdk-c", sdkModels));
+        await pSdkC;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        cursorReads[4]!.resolve(makeCursorCatalog("cli-c", cliModels));
+        await pCli;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/cli-only"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+
+        const pCachedAfterCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "cached" });
+        cursorReads[6]!.resolve(makeCursorCatalog("cached-after-cli", cliModels));
+        await pCachedAfterCli;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(true);
+
+        // Old-host older full force finishing after newer cursor:sdk preserves sdk rows.
+        const pOldFull = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force" });
+        const pNewSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[8]!.resolve(makeCursorCatalog("sdk-d", sdkModels));
+        await pNewSdk;
+        cursorReads[7]!.resolve(makeCursorCatalog("old-full", staleAllModels, ["copilot"]));
+        await pOldFull;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+
+        // Older-host empty Cursor SDK omitting the Cursor group completely:
+        // - If overlapping slower unrelated refresh carries ONLY SDK-exclusive stale rows, nothing resurrects.
+        // - If it carries mixed dual + SDK-exclusive stale rows, SDK-exclusive rows drop and dual loses sdk:true
+        //   while verified CLI-capable rows survive without marking SDK fresh.
+        // - If an updated host returns surviving opposite-source (CLI) rows, the renderer retains them intact.
+        const sdkOnlyModels = [
+          { id: "cursor/sdk-new", cursorAvailability: { sdk: true, cli: false } },
+        ];
+        const survivingCliModels = [
+          { id: "cursor/shared", cursorAvailability: { sdk: false, cli: true } },
+          { id: "cursor/cli-only", cursorAvailability: { sdk: false, cli: true } },
+        ];
+        const pSlowUnrelatedSdkOnly = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptySdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[10]!.resolve(makeCatalog("empty-sdk-no-cursor-group", ["claude"]));
+        await pEmptySdk;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+        cursorReads[9]!.resolve(makeCursorCatalog("stale-copilot-sdk-only", sdkOnlyModels, ["copilot"]));
+        await pSlowUnrelatedSdkOnly;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+
+        // Updated host returning surviving CLI rows on a stalled unrelated refresh across empty SDK probe
+        // (and older host returning mixed stale all rows): surviving CLI rows retained, zero sdk:true rows.
+        const pSlowSurvivingCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptySdk2 = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[12]!.resolve(makeCatalog("empty-sdk-2", ["claude"]));
+        await pEmptySdk2;
+        cursorReads[11]!.resolve(makeCursorCatalog("updated-host-surviving-cli", survivingCliModels, ["copilot"]));
+        await pSlowSurvivingCli;
+        const survivingAfterSdk = (catalogCache.getSharedRuntimeCatalog(cursorScope)?.groups ?? [])
+          .find((g) => g.key === "cursor")
+          ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models)) ?? [];
+        expect(survivingAfterSdk.map((m) => m.id)).toEqual(["cursor/shared", "cursor/cli-only"]);
+        expect(survivingAfterSdk.every((m) => m.cursorAvailability?.cli === true && m.cursorAvailability?.sdk === false)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+
+        // Older host mixed stale dual + sdk-only after empty SDK probe: sdk-only dropped, dual stripped to cli-only.
+        const pSlowMixedOldHost = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptySdk3 = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[14]!.resolve(makeCatalog("empty-sdk-3", ["claude"]));
+        await pEmptySdk3;
+        cursorReads[13]!.resolve(makeCursorCatalog("old-host-mixed", sdkModels, ["copilot"]));
+        await pSlowMixedOldHost;
+        const strippedMixed = (catalogCache.getSharedRuntimeCatalog(cursorScope)?.groups ?? [])
+          .find((g) => g.key === "cursor")
+          ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models)) ?? [];
+        expect(strippedMixed.map((m) => m.id)).toEqual(["cursor/shared"]);
+        expect(strippedMixed[0]?.cursorAvailability).toEqual({ sdk: false, cli: true });
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+
+        // Empty unscoped Cursor refresh (`all`) empties BOTH sources: stale unrelated rows dropped completely.
+        const pSlowAfterEmptyAll = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pEmptyAll = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor" });
+        cursorReads[16]!.resolve(makeCatalog("empty-all", ["claude"]));
+        await pEmptyAll;
+        cursorReads[15]!.resolve(makeCursorCatalog("stale-after-empty-all", staleAllModels, ["copilot"]));
+        await pSlowAfterEmptyAll;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+
+        // Settings unscoped Cursor refresh overlapping single-source refresh (both orders) must
+        // conservatively avoid certifying the unprobed Cursor source from a dual-capable row.
+        const pUnscopedFirst = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor" });
+        const pSdkOverlap = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[18]!.resolve(makeCursorCatalog("sdk-overlap", sdkModels));
+        await pSdkOverlap;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+        cursorReads[17]!.resolve(makeCursorCatalog("unscoped-from-sdk", sdkModels));
+        await pUnscopedFirst;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        const pCliOverlap = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+        const pUnscopedSecond = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor" });
+        cursorReads[20]!.resolve(makeCursorCatalog("unscoped-from-cli", cliModels));
+        await pUnscopedSecond;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+        cursorReads[19]!.resolve(makeCursorCatalog("cli-overlap", cliModels));
+        await pCliOverlap;
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(true);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+
+        // Older unrelated response omitting Cursor (e.g. cold boot / older host / re-enable) finishing
+        // AFTER a newer successful SDK or CLI publication must NOT erase it (both start orders), while
+        // clearing Cursor freshness conservatively so a silent other-window disable revalidates next open.
+        const pOlderOmitSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        const pNewerSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[22]!.resolve(makeCursorCatalog("newer-sdk-before-omit", sdkModels));
+        await pNewerSdk;
+        cursorReads[21]!.resolve(makeCatalog("older-copilot-no-cursor", ["copilot"]));
+        await pOlderOmitSdk;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+
+        const pNewerCliFirst = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+        const pOverlappingOmitCli = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        cursorReads[23]!.resolve(makeCursorCatalog("newer-cli-before-omit", cliModels));
+        await pNewerCliFirst;
+        cursorReads[24]!.resolve(makeCatalog("overlapping-copilot-no-cursor", ["copilot"]));
+        await pOverlappingOmitCli;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/cli-only"]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        // Authoritative disablement in Settings invalidates the scope: pre-disable in-flight reads are
+        // dropped and the post-disable catalog cleanly removes Cursor with zero speculative restoration.
+        const pPreDisableUnrelated = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        catalogCache.invalidateRuntimeCatalogScope(cursorScope);
+        const pPostDisableRefresh = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force" });
+        cursorReads[26]!.resolve(makeCatalog("post-disable-catalog", ["claude", "copilot"]));
+        await pPostDisableRefresh;
+        cursorReads[25]!.resolve(makeCursorCatalog("pre-disable-copilot-stale", sdkModels, ["copilot"]));
+        await pPreDisableUnrelated;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "cli", cursorScope)).toBe(false);
+
+        // Non-overlapping other-window disablement (started after Cursor write finished) also drops Cursor immediately.
+        const pReenabledSdk = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+        cursorReads[27]!.resolve(makeCursorCatalog("reenabled-sdk", sdkModels));
+        await pReenabledSdk;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual(["cursor/shared", "cursor/sdk-new"]);
+        const pAfterOtherWindowDisable = fetchSharedRuntimeCatalog({ scopeKey: cursorScope, mode: "force", refreshProvider: "copilot" });
+        cursorReads[28]!.resolve(makeCatalog("other-window-disabled", ["copilot"]));
+        await pAfterOtherWindowDisable;
+        expect(cursorIdsIn(catalogCache.getSharedRuntimeCatalog(cursorScope))).toEqual([]);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("cursor", "sdk", cursorScope)).toBe(false);
+        expect(catalogCache.runtimeCatalogProviderIsFresh("copilot", undefined, cursorScope)).toBe(true);
+      } finally {
+        unregisterCursor();
+      }
+
+      // 4) Duplicate model IDs under a filtered picker must preserve the full unfiltered descriptor.
+      const dupCatalog = makeCatalog("dup", ["claude"], [
+        { id: "dup-model", displayName: "First Copy", isAvailable: true, groupKey: "claude" },
+        { id: "dup-model", displayName: "Second Copy", isAvailable: false, groupKey: "claude" },
+      ]);
+      const fullParse = modelCatalog.descriptorsFromAgentChatModelCatalog(dupCatalog, undefined, scopeKey);
+      expect(fullParse.models[0]?.displayName).toBe("Second Copy");
+      expect(catalogCache.peekRuntimeCatalogScopeDescriptors(scopeKey)?.get("dup-model")?.displayName).toBe("Second Copy");
+
+      const filteredAfterFull = modelCatalog.descriptorsFromAgentChatModelCatalog(
+        dupCatalog,
+        (m) => m.displayName === "First Copy",
+        scopeKey,
+      );
+      expect(filteredAfterFull.models.map((m) => m.displayName)).toEqual(["First Copy"]);
+      expect(filteredAfterFull.availableModelIds).toEqual(["dup-model"]);
+      expect(catalogCache.peekRuntimeCatalogScopeDescriptors(scopeKey)?.get("dup-model")?.displayName).toBe("Second Copy");
+
+      catalogCache.clearRuntimeCatalogScopeDescriptors();
+      const filteredFirst = modelCatalog.descriptorsFromAgentChatModelCatalog(
+        dupCatalog,
+        (m) => m.displayName === "First Copy",
+        scopeKey,
+      );
+      expect(filteredFirst.models.map((m) => m.displayName)).toEqual(["First Copy"]);
+      expect(filteredFirst.availableModelIds).toEqual(["dup-model"]);
+      expect(catalogCache.peekRuntimeCatalogScopeDescriptors(scopeKey)?.get("dup-model")?.displayName).toBe("Second Copy");
+
+      // 5) Project slash-command cache preserves last valid list on transient failure (expired for retry).
+      const pin = {
+        kind: "remote" as const,
+        key: "remote:t1:p1",
+        targetId: "t1",
+        runtimeName: "Mac Studio",
+        projectId: "p1",
+        rootPath: "/repo",
+        displayName: "repo",
+      };
+      const slashArgs = { sessionId: "sess-fallback", projectRoot: "/repo" };
+      const savedCmds = [{ name: "/review", description: "review" } as import("../../shared/types").AgentChatSlashCommand];
+      const p1 = slashCache.getAgentChatSlashCommandsCached(slashArgs, { pin, ttlMs: 1 });
+      projectSlashReads.shift()!.resolve(savedCmds);
+      expect(await p1).toEqual(savedCmds);
+      const p2 = slashCache.getAgentChatSlashCommandsCached(slashArgs, { pin, force: true });
+      projectSlashReads.shift()!.reject(new Error("offline"));
+      await expect(p2).rejects.toThrow("offline");
+      expect(slashCache.peekAgentChatSlashCommandsCache(slashArgs, pin)).toEqual(savedCmds);
+
+      // 6) Bound chat scope ownership: this computer's scopes survive account turnover, remote/cloud/guest scopes do not.
+      const { isThisComputersChatScope } = await import("../components/chat/agentChatApi");
+      const { THIS_MACHINE_ID } = await import("../../shared/machineIdentity");
+      const baseScope = { agentChat: {} as never, modelCatalogScopeKey: "personal:test" };
+      const localPin = { kind: "local" as const, key: "local:p1", projectId: "p1", rootPath: "/repo", displayName: "repo" };
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: { machineKey: THIS_MACHINE_ID, targetId: THIS_MACHINE_ID } }, pin)).toBe(true);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: { machineKey: "mac-2", targetId: "mac-2" } }, localPin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: null }, localPin)).toBe(true);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "personal", cloudMachine: null }, pin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: localPin }, pin)).toBe(true);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: pin }, localPin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "bot", home: null, cloudMachine: { machineKey: "cloud-1", targetId: "cloud-1" } }, localPin)).toBe(false);
+      expect(isThisComputersChatScope({ ...baseScope, kind: "lane_share_guest" }, localPin)).toBe(false);
+
+      // 7) Rejected older provider `refresh-stale` response preserves `stale: true`
+      //    for ModelPicker without rolling back the newer display catalog.
+      const staleOverlapScope = "personal:stale-overlap";
+      const sSerial = catalogCache.reserveRuntimeCatalogScope(staleOverlapScope);
+      const sInv = catalogCache.runtimeCatalogScopeInvalidationGeneration(staleOverlapScope);
+      const codexSeq = catalogCache.beginRuntimeCatalogRead(staleOverlapScope);
+      const copilotSeq = catalogCache.beginRuntimeCatalogRead(staleOverlapScope);
+      const copilotFresh = { ...makeCatalog("copilot-fresh", ["copilot"]), stale: false };
+      catalogCache.rememberRuntimeCatalog(copilotFresh, {
+        mode: "force",
+        refreshProvider: "copilot",
+        scopeKey: staleOverlapScope,
+        scopeSerial: sSerial,
+        invalidationGeneration: sInv,
+        readSeq: copilotSeq,
+      });
+      const codexStale = { ...makeCatalog("codex-old", ["codex"]), stale: true };
+      const returnedForCodex = catalogCache.rememberRuntimeCatalog(codexStale, {
+        mode: "refresh-stale",
+        refreshProvider: "codex",
+        scopeKey: staleOverlapScope,
+        scopeSerial: sSerial,
+        invalidationGeneration: sInv,
+        readSeq: codexSeq,
+      });
+      expect(returnedForCodex.stale).toBe(true);
+      expect(returnedForCodex.groups?.map((g) => g.key)).toEqual(["copilot"]);
+      expect(catalogCache.getSharedRuntimeCatalog(staleOverlapScope)?.stale).toBe(false);
+    } finally {
+      unregister();
+      win.ade = prevAde;
+    }
+  });
 });

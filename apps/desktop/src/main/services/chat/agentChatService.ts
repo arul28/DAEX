@@ -107690,11 +107690,47 @@ export function createAgentChatService(args: {
    * provider's discovery) publishes these, not the reads it made when it
    * started, so it cannot put back a list another build has since replaced.
    */
-  let providerModelReads = { generation: providerModelsGeneration(), models: new Map<string, AgentChatModelInfo[]>() };
+  type CursorModelReadRecord = {
+    models: AgentChatModelInfo[];
+    source: AgentChatCursorModelSource;
+  };
+  let providerModelReads = {
+    generation: providerModelsGeneration(),
+    models: new Map<string, AgentChatModelInfo[]>(),
+    latestCursor: null as CursorModelReadRecord | null,
+    activeCursorKeys: new Set<string>(),
+    cursorOpSeq: 0,
+    emptyCursorSourceSeq: new Map<"sdk" | "cli", number>(),
+  };
   let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
   const providerModelReadKey = (provider: ModelProviderGroup, cursorSource?: AgentChatCursorModelSource): string =>
     provider === "cursor" ? `cursor:${cursorSource ?? "all"}` : provider;
+  /** Drop models exclusive to `removedSource` and clear `removedSource` on dual-capable rows. */
+  const stripCursorSourceFromModels = (
+    models: AgentChatModelInfo[],
+    removedSource: "sdk" | "cli",
+  ): AgentChatModelInfo[] => {
+    const otherSource: "sdk" | "cli" = removedSource === "sdk" ? "cli" : "sdk";
+    const otherLabel = otherSource === "cli" ? " (Cursor CLI)" : " (Cursor chat)";
+    const retained: AgentChatModelInfo[] = [];
+    for (const model of models) {
+      if (model.cursorAvailability?.[otherSource] !== true) continue;
+      const description =
+        typeof model.description === "string" && model.description.endsWith(" (Cursor CLI + chat)")
+          ? `${model.description.slice(0, -" (Cursor CLI + chat)".length)}${otherLabel}`
+          : model.description;
+      retained.push({
+        ...model,
+        ...(description !== undefined ? { description } : {}),
+        cursorAvailability: {
+          sdk: otherSource === "sdk",
+          cli: otherSource === "cli",
+        },
+      });
+    }
+    return retained;
+  };
   // A newly applied model manifest can add, hide, or re-default models, so the
   // cached catalog is stale until the next rebuild — served once more while a
   // background refresh picks up the change, never rebuilt on the caller.
@@ -107767,9 +107803,18 @@ export function createAgentChatService(args: {
     refreshProvider: AgentChatModelCatalogRefreshProvider,
     refreshedAt: number,
     cursorSource?: AgentChatCursorModelSource,
+    catalog?: AgentChatModelCatalog,
   ): void => {
     if (refreshProvider === "cursor") {
       for (const source of cursorSourcesFor(cursorSource)) {
+        if (
+          cursorSource !== "sdk"
+          && cursorSource !== "cli"
+          && catalog
+          && !modelCatalogContainsRefreshProvider(catalog, "cursor", source)
+        ) {
+          continue;
+        }
         cursorCatalogSourceRefreshedAt.set(source, refreshedAt);
       }
       return;
@@ -108473,15 +108518,28 @@ export function createAgentChatService(args: {
     const modelsGenerationAtStart = providerModelsGeneration();
     const mode = catalogArgs?.mode ?? "refresh-stale";
     const refreshProvider = catalogArgs?.refreshProvider;
+    const requestedCursorSource: "sdk" | "cli" | undefined =
+      catalogArgs?.cursorSource === "sdk" || catalogArgs?.cursorSource === "cli"
+        ? catalogArgs.cursorSource
+        : undefined;
     if (mode === "cached" && modelCatalogCache) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale());
     }
     // Concurrent builds share discoveries only within the same sign-in.
     // Late replies from the previous login still write to their original map.
     if (providerModelReads.generation !== modelsGenerationAtStart) {
-      providerModelReads = { generation: modelsGenerationAtStart, models: new Map() };
+      providerModelReads = {
+        generation: modelsGenerationAtStart,
+        models: new Map(),
+        latestCursor: null,
+        activeCursorKeys: new Set(),
+        cursorOpSeq: 0,
+        emptyCursorSourceSeq: new Map(),
+      };
     }
-    const latestProviderModelReads = providerModelReads.models;
+    const currentReads = providerModelReads;
+    const latestProviderModelReads = currentReads.models;
+    const cursorBuildStartSeq = currentReads.cursorOpSeq;
 
     const activateAllDynamic = mode === "force" && !refreshProvider;
     // A rebuild of every provider follows a stale catalog, not a person asking
@@ -108545,7 +108603,129 @@ export function createAgentChatService(args: {
           }
         })();
         // Recorded as it lands, so the map holds the last read to complete.
-        latestProviderModelReads.set(providerModelReadKey(provider, catalogArgs?.cursorSource), read.models);
+        // Passive Cursor reads only seed a key before any active Cursor probe
+        // lands, so a slow passive read cannot overwrite an active probe; and
+        // active probes update `latestCursor` so unrelated provider refreshes
+        // (including explicit `cursorSource: "all"`) preserve the newest Cursor
+        // result without mixing sources. An empty probe from the other Cursor
+        // source (e.g. CLI not installed while SDK is active) never wipes the
+        // working source's cached models.
+        if (provider === "cursor") {
+          const cursorKey = providerModelReadKey("cursor", requestedCursorSource);
+          if (providerIsDisabled("cursor")) {
+            // Provider was disabled mid-flight: line 108600 omits the group and
+            // clears freshness, so do not poison `emptyCursorSourceSeq` with a
+            // skipped probe before a later re-enable.
+          } else if (shouldRefreshProvider("cursor")) {
+            const source: AgentChatCursorModelSource = requestedCursorSource ?? "all";
+            // Single-source probes read the other Cursor source passively from
+            // `cached-or-fallback`, so if an authoritative empty probe for the
+            // other source has landed (before or during this probe), strip that
+            // passive availability before storing or publishing. An `"all"`
+            // probe actively reads both sources, so strip a source only when an
+            // authoritative empty probe landed AFTER this build started.
+            let effectiveModels = read.models;
+            if (source === "cli") {
+              if (currentReads.emptyCursorSourceSeq.has("sdk")) {
+                effectiveModels = stripCursorSourceFromModels(effectiveModels, "sdk");
+              }
+            } else if (source === "sdk") {
+              if (currentReads.emptyCursorSourceSeq.has("cli")) {
+                effectiveModels = stripCursorSourceFromModels(effectiveModels, "cli");
+              }
+            } else {
+              for (const s of ["sdk", "cli"] as const) {
+                if ((currentReads.emptyCursorSourceSeq.get(s) ?? 0) > cursorBuildStartSeq) {
+                  effectiveModels = stripCursorSourceFromModels(effectiveModels, s);
+                }
+              }
+            }
+            latestProviderModelReads.set(cursorKey, effectiveModels);
+            currentReads.activeCursorKeys.add(cursorKey);
+            if (source === "all") {
+              const hasSdk = effectiveModels.some((model) => model.cursorAvailability?.sdk === true);
+              const hasCli = effectiveModels.some((model) => model.cursorAvailability?.cli === true);
+              if (hasSdk) {
+                currentReads.emptyCursorSourceSeq.delete("sdk");
+                latestProviderModelReads.set(
+                  "cursor:sdk",
+                  effectiveModels.filter((model) => model.cursorAvailability?.sdk === true),
+                );
+                currentReads.activeCursorKeys.add("cursor:sdk");
+              } else {
+                if (!currentReads.emptyCursorSourceSeq.has("sdk")) {
+                  currentReads.cursorOpSeq += 1;
+                  currentReads.emptyCursorSourceSeq.set("sdk", currentReads.cursorOpSeq);
+                }
+                latestProviderModelReads.set("cursor:sdk", []);
+                currentReads.activeCursorKeys.add("cursor:sdk");
+                const existingCli = latestProviderModelReads.get("cursor:cli");
+                if (existingCli) {
+                  latestProviderModelReads.set("cursor:cli", stripCursorSourceFromModels(existingCli, "sdk"));
+                }
+              }
+              if (hasCli) {
+                currentReads.emptyCursorSourceSeq.delete("cli");
+                latestProviderModelReads.set(
+                  "cursor:cli",
+                  effectiveModels.filter((model) => model.cursorAvailability?.cli === true),
+                );
+                currentReads.activeCursorKeys.add("cursor:cli");
+              } else {
+                if (!currentReads.emptyCursorSourceSeq.has("cli")) {
+                  currentReads.cursorOpSeq += 1;
+                  currentReads.emptyCursorSourceSeq.set("cli", currentReads.cursorOpSeq);
+                }
+                latestProviderModelReads.set("cursor:cli", []);
+                currentReads.activeCursorKeys.add("cursor:cli");
+                const existingSdk = latestProviderModelReads.get("cursor:sdk");
+                if (existingSdk) {
+                  latestProviderModelReads.set("cursor:sdk", stripCursorSourceFromModels(existingSdk, "cli"));
+                }
+              }
+              currentReads.latestCursor = hasSdk && hasCli
+                ? { models: effectiveModels, source: "all" }
+                : hasSdk
+                  ? { models: effectiveModels, source: "sdk" }
+                  : hasCli
+                    ? { models: effectiveModels, source: "cli" }
+                    : { models: [], source: "all" };
+            } else if (effectiveModels.length > 0) {
+              currentReads.emptyCursorSourceSeq.delete(source);
+              currentReads.latestCursor = { models: effectiveModels, source };
+            } else {
+              currentReads.cursorOpSeq += 1;
+              currentReads.emptyCursorSourceSeq.set(source, currentReads.cursorOpSeq);
+              const otherSource: "sdk" | "cli" = source === "sdk" ? "cli" : "sdk";
+              if (!currentReads.latestCursor || currentReads.latestCursor.source === source) {
+                currentReads.latestCursor = { models: [], source };
+              } else {
+                const retained = stripCursorSourceFromModels(currentReads.latestCursor.models, source);
+                currentReads.latestCursor = retained.length > 0
+                  ? { models: retained, source: otherSource }
+                  : { models: [], source };
+              }
+              const existingAll = latestProviderModelReads.get("cursor:all");
+              if (existingAll) {
+                latestProviderModelReads.set("cursor:all", stripCursorSourceFromModels(existingAll, source));
+                currentReads.activeCursorKeys.add("cursor:all");
+              }
+              const otherKey = providerModelReadKey("cursor", otherSource);
+              const existingOther = latestProviderModelReads.get(otherKey);
+              if (existingOther) {
+                latestProviderModelReads.set(otherKey, stripCursorSourceFromModels(existingOther, source));
+              }
+            }
+          } else if (!currentReads.activeCursorKeys.has(cursorKey)) {
+            let passiveModels = read.models;
+            for (const emptiedSource of currentReads.emptyCursorSourceSeq.keys()) {
+              passiveModels = stripCursorSourceFromModels(passiveModels, emptiedSource);
+            }
+            latestProviderModelReads.set(cursorKey, passiveModels);
+          }
+        } else {
+          latestProviderModelReads.set(providerModelReadKey(provider, requestedCursorSource), read.models);
+        }
         return { provider, models: read.models, copilotLive: read.copilotLive };
       }),
     );
@@ -108568,24 +108748,21 @@ export function createAgentChatService(args: {
 
     // Read after the inventory step, so this build's own probe of OpenCode or
     // Copilot does not mark the catalog it is building stale.
-    const inputsKeyAtBuild = modelCatalogInputsKey(modelsGenerationAtStart, effectiveConfig);
+    const openCodeInvGenAtBuild = openCodeInventoryGeneration(projectRoot);
+    const openCodeInstalledAtBuild = openCodeInstalledForCatalog();
     const copilotGenAtBuild = copilotModelCatalogGeneration();
 
     const descriptorInfo = new Map<string, { provider: ModelProviderGroup; info: AgentChatModelInfo }>();
     const descriptors: ModelDescriptor[] = [];
-    // Builds run side by side, and a Refresh waiting on a provider's discovery
-    // can finish after another build already read some provider again. So each
-    // provider publishes its last completed read across builds, and an ACP
-    // provider that listed models takes its rows again from the registry now:
-    // whichever build publishes last carries the newest lists for that login.
-    const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
-      latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
     // Qwen's settings are the one await left (they name its models), so they
     // are read first. Everything after is taken with no await before the
-    // publish below: the latest completed read of every provider and each
-    // listed ACP provider's rows from the registry, so a read or a discovery
-    // that lands while this build waited is what this build publishes.
-    const qwenConfiguredIds = readModelsByProvider.some(({ provider }) => provider === "qwen" && latestRead(provider).length)
+    // publish below: the latest completed read of every provider (including
+    // `currentReads.latestCursor`) and each listed ACP provider's rows from the
+    // registry, so a read or a discovery that lands while this build waited is
+    // what this build publishes.
+    const qwenConfiguredIds = readModelsByProvider.some(
+      ({ provider }) => provider === "qwen" && (latestProviderModelReads.get("qwen")?.length ?? 0) > 0,
+    )
       ? await mergeQwenSettingsModels().catch(() => [])
       : [];
     // No awaits from here through publication. A later login may already
@@ -108593,6 +108770,48 @@ export function createAgentChatService(args: {
     if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
       return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
     }
+    // Builds run side by side, and a Refresh waiting on a provider's discovery
+    // can finish after another build already read some provider again. Source-
+    // specific Cursor requests (`"sdk"` / `"cli"`) stay scoped to their own
+    // source; builds without a source-specific Cursor target (absent or
+    // explicit `"all"`) reuse the latest active Cursor probe so a slow
+    // unrelated refresh cannot roll Cursor back to an older passive snapshot.
+    const publishedCursorRead: CursorModelReadRecord = requestedCursorSource
+      ? {
+          models: latestProviderModelReads.get(providerModelReadKey("cursor", requestedCursorSource)) ?? [],
+          source: requestedCursorSource,
+        }
+      : currentReads.latestCursor
+        ?? {
+            models: latestProviderModelReads.get("cursor:all") ?? [],
+            source: "all",
+          };
+    const effectiveConfigAtPublish = projectConfigService.get().effective;
+    // Keep the fingerprint aligned with the providers this build actually read
+    // (plus Cursor when recovered from a mid-flight re-enable probe). If a
+    // provider was disabled at build start and re-enabled before publication
+    // without recorded models, keep it in the build's disabled set so the next
+    // `refresh-stale` sees the mismatch and rebuilds instead of serving an
+    // incomplete catalog as fresh.
+    const readProviderSet = new Set<ModelProviderGroup>(catalogProviders);
+    const effectiveDisabledAtBuild = new Set<string>(effectiveConfigAtPublish.ai?.disabledProviders ?? []);
+    for (const provider of (["claude", "codex", "cursor", "pi", "copilot", "grok", "droid", "muse", "kimi", "qwen", "devin", "antigravity"] as ModelProviderGroup[])) {
+      if (readProviderSet.has(provider)) continue;
+      if (provider === "cursor" && !providerIsDisabled("cursor") && publishedCursorRead.models.length > 0) {
+        continue;
+      }
+      effectiveDisabledAtBuild.add(provider);
+    }
+    const inputsKeyAtBuild = [
+      modelsGenerationAtStart,
+      openCodeInvGenAtBuild,
+      openCodeInstalledAtBuild ? "oc" : "-",
+      [...effectiveDisabledAtBuild].sort().join(","),
+    ].join("|");
+    const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
+      provider === "cursor"
+        ? publishedCursorRead.models
+        : latestProviderModelReads.get(providerModelReadKey(provider, requestedCursorSource)) ?? [];
     const modelsByProvider = readModelsByProvider.map(({ provider }) => {
       const models = latestRead(provider);
       if (!isAcpChatProvider(provider) || !models.length) return { provider, models };
@@ -108602,6 +108821,16 @@ export function createAgentChatService(args: {
         return { provider, models };
       }
     });
+    // If Cursor was disabled when this build started and re-enabled before
+    // publication (with an active Cursor probe already recorded), include the
+    // current Cursor rows so this build does not publish a stale missing group.
+    if (
+      !providerIsDisabled("cursor")
+      && publishedCursorRead.models.length > 0
+      && !modelsByProvider.some((entry) => entry.provider === "cursor")
+    ) {
+      modelsByProvider.push({ provider: "cursor", models: publishedCursorRead.models });
+    }
     for (const { provider, models } of modelsByProvider) {
       for (const info of models) {
         const descriptor =
@@ -108877,6 +109106,27 @@ export function createAgentChatService(args: {
     modelCatalogBuiltCopilotGen = copilotGenAtBuild;
     modelCatalogInputsChangedMemo = null;
     if (modelManifestGeneration === manifestGenerationAtStart) modelCatalogManifestStale = false;
+    // Publishing a single-source Cursor catalog drops rows exclusive to the
+    // other Cursor source, and an empty Cursor read removes its own source's
+    // rows: clear any freshness mark no longer backed by the published catalog.
+    if (publishedCursorRead.source === "sdk") {
+      cursorCatalogSourceRefreshedAt.delete("cli");
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "sdk")) {
+        cursorCatalogSourceRefreshedAt.delete("sdk");
+      }
+    } else if (publishedCursorRead.source === "cli") {
+      cursorCatalogSourceRefreshedAt.delete("sdk");
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "cli")) {
+        cursorCatalogSourceRefreshedAt.delete("cli");
+      }
+    } else {
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "sdk")) {
+        cursorCatalogSourceRefreshedAt.delete("sdk");
+      }
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "cli")) {
+        cursorCatalogSourceRefreshedAt.delete("cli");
+      }
+    }
     // Only mark providers fresh when this build actually probed them: a passive
     // `mode: "refresh-stale"` build with no `refreshProvider` never activates
     // dynamic providers (`activateAllDynamic` is false), so marking them fresh
@@ -108888,8 +109138,9 @@ export function createAgentChatService(args: {
       modelCatalogAskedAgents = true;
       const refreshedAt = Date.now();
       for (const provider of providersToMark) {
-        if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, catalogArgs?.cursorSource)) {
-          markModelCatalogProviderFresh(provider, refreshedAt, catalogArgs?.cursorSource);
+        const cursorSourceForFresh = provider === "cursor" ? publishedCursorRead.source : undefined;
+        if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, cursorSourceForFresh)) {
+          markModelCatalogProviderFresh(provider, refreshedAt, cursorSourceForFresh, catalog);
         }
       }
     }

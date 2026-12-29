@@ -1,5 +1,6 @@
 import React, { createContext, useContext } from "react";
 import type { AppNavigationTarget, ComputerUseArtifactView, OpenProjectBinding } from "../../../shared/types";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import type { AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 
 /**
@@ -130,6 +131,13 @@ export type ChatPaneScope = {
   /** While resting: the account says it works or waits for the person, so the open turn in the saved copy still runs. */
   busy?: boolean;
 };
+
+/** Whether the scope's chats are on this computer: they stay when the account changes. `bound` is the window's machine. */
+export function isThisComputersChatScope(scope: ChatPaneScope, bound: OpenProjectBinding | null): boolean {
+  if (scope.home) return scope.home.kind === "local";
+  if (scope.cloudMachine) return scope.cloudMachine.targetId === THIS_MACHINE_ID;
+  return scope.kind === "personal" && bound?.kind !== "remote";
+}
 
 const AgentChatApiContext = createContext<AgentChatApi | null>(null);
 const ChatPaneScopeContext = createContext<ChatPaneScope | null>(null);

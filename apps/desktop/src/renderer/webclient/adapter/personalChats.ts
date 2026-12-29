@@ -35,6 +35,18 @@ const LEGACY_PERSONAL_CHAT_SUBSCRIPTION_LIMIT = 8;
 const LEGACY_PERSONAL_CHAT_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 const LEGACY_BUFFERED_EVENTS_LIMIT = 2_000;
 const LEGACY_BUFFER_COMPACT_THRESHOLD = 1_000;
+const WEB_PERSONAL_CHAT_INITIAL_HISTORY_MAX_EVENTS = 512;
+// Keep the 128 KiB ceiling on personal `getEventHistory` so send/steer
+// delivery reconciliation (which omits `maxBytes`) sees 48-128 KiB of trailing
+// output, while opening reads explicitly pass 48 KiB (`boundedPositiveInteger`
+// honors smaller values).
+const WEB_PERSONAL_CHAT_HISTORY_MAX_BYTES = 128 * 1024;
+const WEB_PERSONAL_CHAT_HISTORY_PAGE_BYTES = 512 * 1024;
+
+function boundedPositiveInteger(value: unknown, maximum: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return maximum;
+  return Math.max(1, Math.min(maximum, Math.floor(value)));
+}
 
 /**
  * Legacy hosts without `personalChats.streamEvents` buffer live events via
@@ -216,15 +228,30 @@ export function createPersonalChatsNamespace(infra: AdapterInfra): AdeNamespace<
         || request.action === "modelCatalog"
         || request.action === "getEventHistory"
         || request.action === "getEventHistoryPage";
+      const callArgs = request.action === "getEventHistory"
+        ? {
+            ...args,
+            maxEvents: boundedPositiveInteger(args.maxEvents, WEB_PERSONAL_CHAT_INITIAL_HISTORY_MAX_EVENTS),
+            maxBytes: boundedPositiveInteger(args.maxBytes, WEB_PERSONAL_CHAT_HISTORY_MAX_BYTES),
+          }
+        : request.action === "getEventHistoryPage"
+          ? {
+              ...args,
+              maxBytes: WEB_PERSONAL_CHAT_HISTORY_PAGE_BYTES,
+            }
+          : args;
+      const bypassRetain = request.action === "getSummary"
+        || request.action === "getEventHistory"
+        || request.action === "getEventHistoryPage";
       // The read and mutation shapes are disjoint, so this branches instead of
       // building a union of the two.
       const result = await (isRead
-        ? commands.call<unknown>(action, args, {
+        ? commands.call<unknown>(action, callArgs, {
           fallback: fallbackFor(request.action),
           requireProject: false,
-          ...(request.action === "getSummary" ? { retainLastRead: false as const, joinInFlight: false as const } : {}),
+          ...(bypassRetain ? { retainLastRead: false as const, joinInFlight: false as const } : {}),
         })
-        : commands.call<unknown>(action, args, { ...mutation, requireProject: false }));
+        : commands.call<unknown>(action, callArgs, { ...mutation, requireProject: false }));
 
       // Modern hosts serve `personalChats.streamEvents` directly from host RPC
       // and never read or allocate the legacy client-side `buffered` fallback.

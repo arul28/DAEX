@@ -1012,6 +1012,56 @@ const LOCAL_SLASH_COMMANDS: SlashCommandEntry[] = [
   { command: "/clear", label: "Clear", description: "Clear chat history", source: "local" },
 ];
 
+type NormalizedSlashCommandBundle = {
+  effective: SlashCommandEntry[];
+  knownNames: Set<string>;
+  menuCommands: Array<{
+    name: string;
+    description: string;
+    argumentHint?: string;
+    source?: "sdk" | "local";
+    kind?: AgentChatSlashCommand["kind"];
+    origin?: AgentChatSlashCommand["origin"];
+    server?: string;
+  }>;
+};
+
+const normalizedSlashCommandsCache = new WeakMap<
+  readonly AgentChatSlashCommand[],
+  { withClear?: NormalizedSlashCommandBundle; withoutClear?: NormalizedSlashCommandBundle }
+>();
+
+/** Reuse normalized slash command lists & name sets across remounts when the cached array identity is unchanged. */
+function getNormalizedSlashCommands(
+  sdkCommands: AgentChatSlashCommand[],
+  includeLocalClear: boolean,
+): NormalizedSlashCommandBundle {
+  let slot = normalizedSlashCommandsCache.get(sdkCommands);
+  const cached = includeLocalClear ? slot?.withClear : slot?.withoutClear;
+  if (cached) return cached;
+  const effective = buildSlashCommands(sdkCommands, { includeLocalClear });
+  const knownNames = new Set(effective.map((cmd) => cmd.command.replace(/^\//, "").toLowerCase()));
+  const menuCommands = effective.map((c) => ({
+    name: c.command.replace(/^\//, ""),
+    description: c.description,
+    argumentHint: c.argumentHint,
+    source: c.source,
+    kind: c.kind,
+    origin: c.origin,
+    server: c.server,
+  }));
+  const bundle: NormalizedSlashCommandBundle = { effective, knownNames, menuCommands };
+  if (!slot) {
+    slot = {};
+    normalizedSlashCommandsCache.set(sdkCommands, slot);
+  }
+  if (includeLocalClear) slot.withClear = bundle;
+  else slot.withoutClear = bundle;
+  return bundle;
+}
+
+const EMPTY_MODEL_MENTION_OPTIONS: ReturnType<typeof composerModelSuggestionsFor> = [];
+
 /** Build the effective slash command list by merging SDK-provided commands with local ones. */
 function buildSlashCommands(
   sdkCommands: AgentChatSlashCommand[],
@@ -3932,19 +3982,21 @@ function AgentChatComposerImpl({
   }, [applyParallelSlotModelChange, prefetchForModel]);
   // The model picker's synced recents (desktop, iOS); the `@` menu leads with them.
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
+  const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
+  const needsModelMentions = modelMentionMenuOpen || draft.includes("@");
   const modelMentionOptions = useMemo(() => {
+    if (!needsModelMentions) return EMPTY_MODEL_MENTION_OPTIONS;
     ensureRuntimeCatalogDescriptors(modelCatalogScopeKey, true);
     return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey, modelsFromAccount);
     // runtimeCatalogTick is not read here: it changes when the runtime catalog
     // loads, which the descriptor lookups above read from module state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, runtimeCatalogTick]);
+  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, needsModelMentions, runtimeCatalogTick]);
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
   // quiet row. A read only: it never wakes a sleeping computer, whose saved
   // list answers instead. A list that may lack some models says so.
-  const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
   const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
   const readAccountModels = accountModels?.read;
@@ -4469,20 +4521,19 @@ function AgentChatComposerImpl({
   }, [closeCommandMenu, composerInputLocked]);
 
   const attachedPaths = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
-  const effectiveSlashCommands = useMemo(
-    () => buildSlashCommands(sdkSlashCommands, { includeLocalClear: typeof onClearEvents === "function" }),
-    [sdkSlashCommands, onClearEvents],
+  const includeLocalClearCommand = typeof onClearEvents === "function";
+  const normalizedSlashCommands = useMemo(
+    () => getNormalizedSlashCommands(sdkSlashCommands, includeLocalClearCommand),
+    [sdkSlashCommands, includeLocalClearCommand],
   );
+  const effectiveSlashCommands = normalizedSlashCommands.effective;
 
   // Confirmed chip tokens in the plain-textarea draft: `@path` tokens whose
   // path is actually attached and `/name` tokens matching a known command.
   // Rendered by a backdrop overlay behind the (then transparent-text)
   // textarea; derived purely from draft + attachments + commands so it
   // survives draft persistence/restore without extra state.
-  const knownSlashCommandNames = useMemo(
-    () => new Set(effectiveSlashCommands.map((cmd) => cmd.command.replace(/^\//, "").toLowerCase())),
-    [effectiveSlashCommands],
-  );
+  const knownSlashCommandNames = normalizedSlashCommands.knownNames;
   const plainComposerTokens = useMemo(() => {
     if (useRichComposer || !draft || (!draft.includes("@") && !draft.includes("/"))) {
       return EMPTY_PLAIN_COMPOSER_TOKENS;
@@ -9890,15 +9941,7 @@ function AgentChatComposerImpl({
     const currentDraft = getComposerDraft();
     onDraftChange(currentDraft.trim().length ? `${currentDraft.replace(/\s+$/, "")} ${name}` : name);
   });
-  const commandMenuSlashCommands = useMemo(() => effectiveSlashCommands.map((c) => ({
-    name: c.command.replace(/^\//, ""),
-    description: c.description,
-    argumentHint: c.argumentHint,
-    source: c.source,
-    kind: c.kind,
-    origin: c.origin,
-    server: c.server,
-  })), [effectiveSlashCommands]);
+  const commandMenuSlashCommands = normalizedSlashCommands.menuCommands;
   const issuePickerModals = useMemo(() => (
     <>
       {linearIssuePickerOpen ? (
@@ -10701,31 +10744,40 @@ function AgentChatComposerImpl({
         })()
 
   )), [dictating, sendBlocked, launchBlocked, sendBlockedReason, sendPressableWhileBlocked, activeSteerEnabled, activeTurnSendCapability, activeTurnSendMenuEnabled, backgroundJobCount, backgroundLaunchActionLabel, backgroundLaunchBusy, backgroundSendEnabled, childChatCount, cloudModeActiveForSend, cloudTargetLabel, composerInputLocked, draftHasText, draftInlineBlockedReason, draftInlineSteerHandler, effectiveActiveTurnSendMode, effectiveStopMode, onClearDraft, onInterrupt, onSendSteerInterrupt, onSendSteerNow, onSubmitInBackground, openComposerSchedule, parallelChatMode, scheduledSendContext, sendButtonTitleText, sendEnabled, sessionProvider, submitActiveTurnDraftLatest, submitComposerDraftLatest, turnActive, updateActiveTurnStopMode, withThreadComments]);
+  // Mount the command menu portal on first trigger so warm pane remounts don't
+  // pay for an invisible AnimatePresence portal and 3 debounced suggestion hooks
+  // while closed. First-keystroke `/`, `@`, or `#` mounts synchronously on that
+  // exact render; once opened, staying mounted keeps exit transitions intact.
+  const commandMenuEverOpenedRef = useRef(false);
+  if (commandMenuTrigger !== null) commandMenuEverOpenedRef.current = true;
+  const shouldRenderCommandMenu = commandMenuEverOpenedRef.current || commandMenuTrigger !== null;
   const commandMenu = useMemo(() => (
-    <ChatCommandMenu
-      ref={commandMenuRef}
-      trigger={commandMenuTrigger}
-      slashCommands={commandMenuSlashCommands}
-      onFileSearch={onSearchAttachments}
-      onMentionSearch={onSearchMentions}
-      onPrSearch={onSearchPullRequests}
-      modelOptions={modelMentionOptions}
-      modelsLoading={modelMentionsLoading}
-      modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
-      recentModelIds={modelRecents}
-      cloudOption={cloudEnabledForMention
-        ? cloudChipInfo.hostCloudOs === "linux"
-          ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
-          : cloudChipInfo.hostCloudOs === "mac"
-            ? { subtitle: "Linux · pick size" }
-            : { subtitle: cloudChipInfo.macAvailable ? "Linux or Mac · type and size" : "Linux · type and size" }
-        : null}
-      anchor={commandMenuAnchor}
-      onSelect={handleCommandMenuSelectLatest}
-      onClose={closeCommandMenu}
-      onNoMatches={dismissCommandMenuNoMatch}
-    />
-  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+    shouldRenderCommandMenu ? (
+      <ChatCommandMenu
+        ref={commandMenuRef}
+        trigger={commandMenuTrigger}
+        slashCommands={commandMenuSlashCommands}
+        onFileSearch={onSearchAttachments}
+        onMentionSearch={onSearchMentions}
+        onPrSearch={onSearchPullRequests}
+        modelOptions={modelMentionOptions}
+        modelsLoading={modelMentionsLoading}
+        modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
+        recentModelIds={modelRecents}
+        cloudOption={cloudEnabledForMention
+          ? cloudChipInfo.hostCloudOs === "linux"
+            ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
+            : cloudChipInfo.hostCloudOs === "mac"
+              ? { subtitle: "Linux · pick size" }
+              : { subtitle: cloudChipInfo.macAvailable ? "Linux or Mac · type and size" : "Linux · type and size" }
+          : null}
+        anchor={commandMenuAnchor}
+        onSelect={handleCommandMenuSelectLatest}
+        onClose={closeCommandMenu}
+        onNoMatches={dismissCommandMenuNoMatch}
+      />
+    ) : null
+  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests, shouldRenderCommandMenu]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {

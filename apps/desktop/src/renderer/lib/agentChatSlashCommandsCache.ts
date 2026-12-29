@@ -6,16 +6,22 @@ import type {
 import { cacheScopeKey } from "./tabBindingKey";
 import { createPendingSeedMap } from "./pendingSeedMap";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../state/accountScopedStorage";
 
 type CacheEntry = {
   value?: AgentChatSlashCommand[];
   promise?: Promise<AgentChatSlashCommand[]>;
   expiresAt: number;
+  appliedSeq?: number;
 };
 
 const DEFAULT_TTL_MS = 5_000;
 const slashCommandCache = new Map<string, CacheEntry>();
 const pendingSlashCommandSeeds = createPendingSeedMap();
+// Module-wide monotonic sequence independent of cache entry deletion, so a
+// failed forced refresh deleting an empty entry never lets a later retry reuse
+// a sequence number already held by an older pending initial read.
+let nextScopedSlashRequestSeq = 0;
 
 function cacheScope(args: AgentChatSlashCommandsArgs): string {
   const projectRoot = args.projectRoot?.trim() || "__active_project__";
@@ -69,9 +75,14 @@ export async function getAgentChatSlashCommandsCached(
     }
   }
   const cached = slashCommandCache.get(key);
+  const stamp = accountReadStamp();
 
   const promise = window.ade.agentChat.slashCommands(args, pin).then((value) => {
     const current = slashCommandCache.get(key);
+    if (!isAccountReadCurrent(stamp)) {
+      if (current?.promise === promise) slashCommandCache.delete(key);
+      return value;
+    }
     if (current?.promise === promise) {
       slashCommandCache.set(key, {
         value,
@@ -81,7 +92,16 @@ export async function getAgentChatSlashCommandsCached(
     return value;
   }).catch((error) => {
     const current = slashCommandCache.get(key);
-    if (current?.promise === promise) slashCommandCache.delete(key);
+    if (current?.promise === promise) {
+      if (current.value !== undefined && isAccountReadCurrent(stamp)) {
+        slashCommandCache.set(key, {
+          value: current.value,
+          expiresAt: 0,
+        });
+      } else {
+        slashCommandCache.delete(key);
+      }
+    }
     throw error;
   });
 
@@ -120,6 +140,72 @@ export function seedAgentChatSlashCommandsCache(
     value,
     expiresAt: Date.now() + ttlMs,
   });
+}
+
+export async function getScopedSlashCommandsCached(
+  scopeKey: string,
+  targetKey: string,
+  read: () => Promise<AgentChatSlashCommand[]>,
+  options?: { force?: boolean; ttlMs?: number },
+): Promise<AgentChatSlashCommand[]> {
+  const key = `scope:${scopeKey}:${targetKey}`;
+  const ttlMs = options?.ttlMs ?? 30_000;
+  const existing = slashCommandCache.get(key);
+  if (!options?.force && existing?.promise) return existing.promise;
+  if (!options?.force && existing?.value !== undefined && existing.expiresAt > Date.now()) {
+    return existing.value;
+  }
+  const reqSeq = ++nextScopedSlashRequestSeq;
+  const stamp = accountReadStamp();
+  const promise = read().then((value) => {
+    const current = slashCommandCache.get(key);
+    if (!isAccountReadCurrent(stamp)) {
+      if (current?.promise === promise) slashCommandCache.delete(key);
+      return value;
+    }
+    const appliedSeq = current?.appliedSeq ?? 0;
+    if (reqSeq < appliedSeq) {
+      if (current && current.promise === promise) {
+        slashCommandCache.set(key, { ...current, promise: undefined });
+      }
+      return value;
+    }
+    slashCommandCache.set(key, {
+      value,
+      promise: current?.promise === promise ? undefined : current?.promise,
+      expiresAt: Date.now() + ttlMs,
+      appliedSeq: reqSeq,
+    });
+    return value;
+  }).catch((error) => {
+    const current = slashCommandCache.get(key);
+    if (current?.promise === promise) {
+      if (current.value !== undefined && isAccountReadCurrent(stamp)) {
+        slashCommandCache.set(key, {
+          value: current.value,
+          expiresAt: 0,
+          appliedSeq: current.appliedSeq,
+        });
+      } else {
+        slashCommandCache.delete(key);
+      }
+    }
+    throw error;
+  });
+  slashCommandCache.set(key, {
+    value: existing?.value,
+    promise,
+    expiresAt: Date.now() + ttlMs,
+    appliedSeq: existing?.appliedSeq ?? 0,
+  });
+  return promise;
+}
+
+export function peekScopedSlashCommandsCache(
+  scopeKey: string,
+  targetKey: string,
+): AgentChatSlashCommand[] | undefined {
+  return slashCommandCache.get(`scope:${scopeKey}:${targetKey}`)?.value;
 }
 
 export function invalidateAgentChatSlashCommandsCache(args?: AgentChatSlashCommandsArgs): void {
