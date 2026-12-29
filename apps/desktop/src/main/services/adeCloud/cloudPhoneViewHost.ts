@@ -70,6 +70,8 @@ type View = {
   pressed: boolean;
   /** Active coalesced pointer-drag gesture synthesized from wheel events on NoMac's page. */
   wheelDrag: { x: number; y: number; timer: NodeJS.Timeout | null } | null;
+  /** Sub-pixel wheel deltas accumulated before reaching 1 px of movement (avoids phantom taps without dropping slow trackpad scrolls). */
+  wheelPending: { dx: number; dy: number; timer: NodeJS.Timeout | null } | null;
   /** Null until the page's canvas has been measured. */
   canvas: CanvasMeasure | null;
   /** When the canvas was first seen, and whether the page has drawn the phone in it. */
@@ -218,6 +220,7 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     for (const timer of view.timers) clearTimeout(timer);
     view.timers.clear();
     view.wheelDrag = null;
+    view.wheelPending = null;
   };
 
   const schedule = (view: View, run: () => void, delayMs: number): NodeJS.Timeout => {
@@ -404,6 +407,7 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       debuggerAttached: false,
       pressed: false,
       wheelDrag: null,
+      wheelPending: null,
       canvas: null,
       canvasSince: null,
       drew: false,
@@ -484,7 +488,18 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     }
   };
 
+  const clearWheelPending = (view: View): void => {
+    const pending = view.wheelPending;
+    if (!pending) return;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      view.timers.delete(pending.timer);
+    }
+    view.wheelPending = null;
+  };
+
   const endWheelDrag = (view: View): void => {
+    clearWheelPending(view);
     const drag = view.wheelDrag;
     if (!drag) return;
     if (drag.timer) {
@@ -521,12 +536,30 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       const clampX = (v: number) => Math.max(minX, Math.min(maxX, v));
       const clampY = (v: number) => Math.max(minY, Math.min(maxY, v));
       let drag = view.wheelDrag;
+      let deltaX = scrollArgs.deltaX;
+      let deltaY = scrollArgs.deltaY;
       if (!drag) {
         const start = { x: clampX(point.x), y: clampY(point.y) };
-        const nextX = clampX(start.x - scrollArgs.deltaX);
-        const nextY = clampY(start.y - scrollArgs.deltaY);
-        // Never begin a press when clamped/fractional deltas produce zero pixel movement (prevents phantom taps).
-        if (Math.round(nextX) === Math.round(start.x) && Math.round(nextY) === Math.round(start.y)) return;
+        const accX = (view.wheelPending?.dx ?? 0) + deltaX;
+        const accY = (view.wheelPending?.dy ?? 0) + deltaY;
+        const nextX = clampX(start.x - accX);
+        const nextY = clampY(start.y - accY);
+        // Never begin a press until accumulated movement changes at least 1 rounded pixel
+        // (preserves slow fractional trackpad scrolls while preventing stationary edge/sub-pixel taps).
+        if (Math.round(nextX) === Math.round(start.x) && Math.round(nextY) === Math.round(start.y)) {
+          clearWheelPending(view);
+          // Only retain sub-pixel remainder along axes not already clamped against an edge.
+          const keepX = (nextX > minX && nextX < maxX) ? accX : 0;
+          const keepY = (nextY > minY && nextY < maxY) ? accY : 0;
+          if (keepX !== 0 || keepY !== 0) {
+            const timer = schedule(view, () => { view.wheelPending = null; }, 80);
+            view.wheelPending = { dx: keepX, dy: keepY, timer };
+          }
+          return;
+        }
+        clearWheelPending(view);
+        deltaX = accX;
+        deltaY = accY;
         mouse(view, "begin", { x: Math.round(start.x), y: Math.round(start.y) });
         drag = { x: start.x, y: start.y, timer: null };
         view.wheelDrag = drag;
@@ -535,10 +568,10 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
         view.timers.delete(drag.timer);
         drag.timer = null;
       }
-      const nx = clampX(drag.x - scrollArgs.deltaX);
-      const ny = clampY(drag.y - scrollArgs.deltaY);
-      const hitX = scrollArgs.deltaX !== 0 && (nx <= minX || nx >= maxX);
-      const hitY = scrollArgs.deltaY !== 0 && (ny <= minY || ny >= maxY);
+      const nx = clampX(drag.x - deltaX);
+      const ny = clampY(drag.y - deltaY);
+      const hitX = deltaX !== 0 && (nx <= minX || nx >= maxX);
+      const hitY = deltaY !== 0 && (ny <= minY || ny >= maxY);
       if (hitX || hitY) {
         // Release cleanly at the edge and defer starting any new drag until the next wheel event
         // so an edge-reaching final event never leaves a stationary press that turns into a tap.

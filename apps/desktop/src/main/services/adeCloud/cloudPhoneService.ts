@@ -1109,7 +1109,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         let items: fs.Dirent[];
         try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
         for (const item of items) {
-          if (budget.left <= 0) return total;
+          if (budget.left <= 0) return MAX_FALLBACK_UNCOMPRESSED_BYTES + 1;
           budget.left -= 1;
           const full = path.join(dir, item.name);
           if (item.isDirectory()) total += dirBytes(full, budget);
