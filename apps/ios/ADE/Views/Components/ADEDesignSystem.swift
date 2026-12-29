@@ -1052,28 +1052,29 @@ final class ADEImageCache {
   /// An account left this phone: the pictures its screens loaded (people and
   /// repositories of its pull requests) go from memory and disk.
   func removeAll() {
-    wipeCount.withLock { $0 += 1 }
-    memoryCache.removeAllObjects()
-    decodedImageCache.removeAllObjects()
+    wipeCount.withLockUnchecked { count in
+      count += 1
+      memoryCache.removeAllObjects()
+      decodedImageCache.removeAllObjects()
+      let files = (try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
+      for file in files { try? fileManager.removeItem(at: file) }
+    }
+    // Outside that lock: `keepFace` takes the two in the other order.
     faces.withLockUnchecked { $0.drop() }
-    let files = (try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
-    for file in files { try? fileManager.removeItem(at: file) }
   }
 
   /// Moves on each `removeAll`: a read that began before it must not store after it.
   var wipes: Int { wipeCount.withLock { $0 } }
 
   /// `wipesAtStart` is `wipes` from before the read: an account that leaves
-  /// before or during this write keeps nothing here. False then.
+  /// meanwhile gets nothing kept here. False then. One lock with `removeAll`,
+  /// so a wipe comes before this write or after it, never during it.
   func store(_ data: Data, for key: String, wipesAtStart: Int) -> Bool {
-    guard wipes == wipesAtStart else { return false }
-    store(data, for: key)
-    guard wipes == wipesAtStart else {
-      memoryCache.removeObject(forKey: key as NSString)
-      try? fileManager.removeItem(at: cacheDirectory.appendingPathComponent(diskFilename(for: key)))
-      return false
+    wipeCount.withLockUnchecked { count in
+      guard count == wipesAtStart else { return false }
+      store(data, for: key)
+      return true
     }
-    return true
   }
 
   func store(_ data: Data, for key: String) {

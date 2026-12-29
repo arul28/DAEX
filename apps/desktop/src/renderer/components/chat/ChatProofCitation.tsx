@@ -471,13 +471,13 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   // the computer is awake, since only the computer plays it.
   const saved = useSavedChatProof(artifactId, fallback == null && owner == null);
   const savedShown = saved.status === "ready" && !(saved.proof.source === "video" && reach == null);
-  const state = useCitedProofArtifact(artifactId, !(owner != null || saved.status === "loading" || savedShown));
+  const own = useCitedProofArtifact(artifactId, !(owner != null || saved.status === "loading" || savedShown));
+  // Computers that sync copy the record to each other, but not the file: the file can be on the one that made it.
+  const state: CitedArtifactState = searchable && own.status === "ready" && isBrokenArtifact(own.artifact) ? { status: "missing" } : own;
   // Neither has it: a chat this one started may have made it, on another computer (a Lead's helper).
   const ownMissed = saved.status !== "ready" && (state.status === "missing" || state.status === "unreadable");
   const helper = useHelperSavedProof(artifactId, fallback == null && owner == null && ownMissed);
-  // Computers that sync copy the record to each other, but not the file: the file can be on the one that made it.
-  const fileMissing = state.status === "ready" && isBrokenArtifact(state.artifact);
-  if (owner && (state.status !== "ready" || fileMissing)) {
+  if (owner && state.status !== "ready") {
     return <ProofOnOtherComputer key={owner.pin.key} owner={owner} caption={caption} compact={compact} renderNonMedia={renderNonMedia} />;
   }
   if (fallback != null && state.status !== "ready") return <>{fallback}</>;
@@ -576,11 +576,9 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     return searchable ? <ProofOwnerSearching artifactId={artifactId}>{unreadable}</ProofOwnerSearching> : unreadable(null);
   }
   if (renderNonMedia && !isImageArtifact(state.artifact) && !isVideoArtifact(state.artifact)) {
-    const record = <>{renderNonMedia(state.artifact, null)}</>;
-    return fileMissing && searchable ? <ProofOwnerSearching artifactId={artifactId}>{() => record}</ProofOwnerSearching> : record;
+    return <>{renderNonMedia(state.artifact, null)}</>;
   }
-  const media = <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
-  return fileMissing && searchable ? <ProofOwnerSearching artifactId={artifactId}>{() => media}</ProofOwnerSearching> : media;
+  return <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
 }
 
 /** `![caption](ade-proof://<id>)` in an answer. */
