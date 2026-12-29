@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AgentChatApi } from "./agentChatApi";
 import { prepareDeviceHeldForSend } from "./deviceHeldSend";
-import { rememberAttachmentMachine, rememberDraftAttachmentSource } from "./draftAttachmentSources";
+import { attachmentMachine, forgetBrowserAttachment, rememberAttachmentMachine, rememberDraftAttachmentSource } from "./draftAttachmentSources";
+import { copyDraftAttachmentsToMachine } from "./draftAttachmentTransfer";
+import { personalAttachmentBinding } from "../personalChats/personalAttachmentMachine";
 import { holdAttachmentBytes, releaseHeldAttachments } from "./heldChatAttachments";
 import { SAVED_CHATS_MACHINE_PREFIX, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChatReads } from "../../state/cloudSavedChats";
@@ -46,6 +48,49 @@ describe("prepareDeviceHeldForSend", () => {
     heldPaths.push(path);
     return path;
   };
+
+  it("removing a copied browser file while another copy finishes leaves the original draft sendable", async () => {
+    const file = new File(["draft"], "shared.txt");
+    const attachment = { path: "/original/shared.txt", type: "file" as const };
+    const origin = { ...PIN, key: "local:/original", rootPath: "/original" };
+    rememberDraftAttachmentSource(attachment.path, { kind: "browser", file, filename: file.name });
+    rememberAttachmentMachine(attachment.path, origin);
+    let finish!: () => void;
+    let started!: () => void;
+    const uploading = new Promise<void>((resolve) => { started = resolve; });
+    const late = new Promise<void>((resolve) => { finish = resolve; });
+    const api = {
+      getAttachmentStagingMode: async () => ({ mode: "chunked", maxBytes: 1024 }),
+      stageBrowserAttachment: async ({ file: source }: { file: File }, pin: OpenProjectBinding) => {
+        if (source !== file) throw new Error("wrong draft file");
+        if (pin.rootPath === "/late") {
+          started();
+          await late;
+        }
+        return { path: `${pin.rootPath}/shared.txt`, mimeType: "text/plain", byteLength: file.size };
+      },
+    } as unknown as AgentChatApi;
+    const [copy] = await copyDraftAttachmentsToMachine({
+      attachments: [attachment], sourceBinding: origin, targetBinding: PIN, api,
+    });
+    let cancelled = false;
+    const pending = copyDraftAttachmentsToMachine({
+      attachments: [copy!], sourceBinding: PIN, targetBinding: { ...PIN, key: "local:/late", rootPath: "/late" },
+      api,
+      cancelled: () => cancelled,
+    });
+    await uploading;
+    cancelled = true;
+    forgetBrowserAttachment(copy!.path);
+    finish();
+    await expect(pending).rejects.toThrow();
+
+    const ready = await prepareDeviceHeldForSend({
+      api, sessionId: null, pin: { ...PIN, key: "local:/send", rootPath: "/send" },
+      attachments: [attachment], copySavedElsewhere: true, carriesComments: false, machineRests: false,
+    });
+    expect(ready.attachments).toEqual([{ path: "/send/shared.txt", type: "file" }]);
+  });
 
   it("a send whose second file fails sends nothing; its retry copies only that file and sends both machine paths in order", async () => {
     const first = hold("Zmlyc3Q=", "notes.txt");
@@ -171,6 +216,28 @@ describe("prepareDeviceHeldForSend", () => {
     await expect(draftSend(false)).resolves.toMatchObject({ attachments: box });
     expect(saveTempAttachment).not.toHaveBeenCalled();
     await expect(draftSend(true)).resolves.toMatchObject({ attachments: ready.attachments });
+  });
+
+  it("a personal draft's image is read on the machine it is on, not on the one the draft goes to", async () => {
+    // The same path names a different image on each machine.
+    const call = vi.fn(async (_request: unknown, target: { machineId: string }) => ({
+      result: { dataUrl: `data:image/png;base64,${target.machineId === "machine-1" ? "b25l" : "dHdv"}` },
+    }));
+    vi.stubGlobal("ade", { personalChats: { call } });
+    try {
+      const saveTempAttachment = vi.fn(async () => ({ path: "/on-machine-2/shot.png" }));
+      const target = personalAttachmentBinding("machine-2");
+      await expect(copyDraftAttachmentsToMachine({
+        attachments: [{ path: "/tmp/shot.png", type: "image" }],
+        sourceBinding: personalAttachmentBinding("machine-1"),
+        targetBinding: target,
+        api: { saveTempAttachment } as unknown as AgentChatApi,
+      })).resolves.toEqual([{ path: "/on-machine-2/shot.png", type: "image" }]);
+      expect(saveTempAttachment).toHaveBeenCalledWith({ data: "b25l", filename: "shot.png" }, target);
+      expect(attachmentMachine("/on-machine-2/shot.png")).toEqual(target);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("uses the woken computer for held comments and reconciles a send before its live feed attaches", async () => {

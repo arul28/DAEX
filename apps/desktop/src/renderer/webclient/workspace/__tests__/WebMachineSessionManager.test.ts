@@ -9,11 +9,17 @@ import type {
 } from "../../sync";
 import {
   applyProjectHostHello,
+  getProjectHostRecoveryState,
   recoverProjectHost,
   resetProjectHostRecoveryStore,
 } from "../../sync/projectHostRecoveryStore";
 import { holdMachineSlot } from "../../../lib/machineSlotHolds";
+import { createFederatedWebAdapter } from "../../adapter/federated";
 import { WEB_MACHINE_SESSION_LIMIT, WebMachineSessionManager } from "../WebMachineSessionManager";
+
+vi.mock("../../adapter/index", () => ({
+  createAdeWebAdapter: () => ({ ade: {}, bindProject() {}, replaceProject() {}, dispose() {} }),
+}));
 
 function environment(index: number): WebClientEnvironmentRecord {
   return {
@@ -115,6 +121,10 @@ class FakeSyncClient {
     return null;
   }
 
+  isRetryingDial(): boolean {
+    return false;
+  }
+
   getHostUpdating() {
     return this.hostUpdating;
   }
@@ -194,9 +204,23 @@ class FakeSyncClient {
   }
 }
 
+const sessionCleared = new Set<() => void>();
 const accountClient = {
   getAccessToken: vi.fn(async () => "token"),
+  getSnapshot: () => ({ machines: [] }),
+  onMachinesChanged: () => () => {},
+  onSessionCleared: (listener: () => void) => {
+    sessionCleared.add(listener);
+    return () => sessionCleared.delete(listener);
+  },
 } as unknown as BrowserAccountClient;
+
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -1032,5 +1056,163 @@ describe("WebMachineSessionManager", () => {
     expect(emits).toBe(5);
 
     unsubscribe();
+  });
+
+  describe("the choice of a Chats machine or a project", () => {
+    async function chatsRig() {
+      const clients = [new FakeSyncClient(), new FakeSyncClient()];
+      const [first, second] = clients;
+      const manager = new WebMachineSessionManager(first.asClient(), accountClient, () => second.asClient());
+      manager.replaceEnvironments([environment(1), environment(2)]);
+      const federated = createFederatedWebAdapter({
+        manager,
+        accountClient,
+        accountKey: "chats-choice",
+        fallbackClient: first.asClient(),
+      });
+      const pick = (targetId: string) => federated.activateChats(
+        async (choice) => (await manager.connectEnvironment(targetId, { choice })).targetId,
+      );
+      await pick("machine-1");
+      /** The second machine's next dial, held until the test answers it. */
+      const holdDial = () => {
+        const dial = deferred();
+        const connect = second.connect.getMockImplementation()!;
+        second.connect.mockImplementationOnce(async (envId) => { await dial.promise; await connect(envId); });
+        return dial;
+      };
+      const shown = () => [federated.getSelectedChatsTargetId(), manager.getActiveTargetId()];
+      return { manager, federated, second, pick, holdDial, shown };
+    }
+
+    it("stays with the newest one, whatever order the connects end in", async () => {
+      const { manager, federated, pick, holdDial, shown } = await chatsRig();
+
+      // Back to the connected machine before the slow one answers.
+      const slow = holdDial();
+      const replaced = pick("machine-2");
+      await expect(federated.activateChats("machine-1")).resolves.toBe(true);
+      slow.resolve();
+      await expect(replaced).resolves.toBe(false);
+      expect(shown()).toEqual(["machine-1", "machine-1"]);
+
+      // The newest choice reports its own failure and leaves the screen's machine active.
+      await manager.park("machine-2");
+      const failing = holdDial();
+      const failed = pick("machine-2");
+      failing.reject(new Error("unreachable"));
+      await expect(failed).rejects.toThrow("unreachable");
+      expect(shown()).toEqual(["machine-1", "machine-1"]);
+
+      // A connect that ends after the account's workspace closed binds nothing.
+      const late = holdDial();
+      const closed = pick("machine-2");
+      federated.dispose();
+      const protect = vi.spyOn(manager, "setProtectedTargetId");
+      late.resolve();
+      await expect(closed).resolves.toBe(false);
+      expect(protect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["Home", (rig: Awaited<ReturnType<typeof chatsRig>>) => rig.federated.activateHub()],
+      ["the end of the account's session", () => sessionCleared.forEach((listener) => listener())],
+    ])("never makes a machine active, or the one to dial at the next load, after %s replaced it", async (_name, replace) => {
+      const rig = await chatsRig();
+      const { manager, federated, second, pick, holdDial } = rig;
+      const remembered = manager.getLastActiveMachineKey();
+      const dial = holdDial();
+      const replaced = pick("machine-2");
+      await vi.waitFor(() => expect(second.connect).toHaveBeenCalled());
+      replace(rig);
+      dial.resolve();
+      await expect(replaced).resolves.toBe(false);
+      expect(federated.getSelectedChatsTargetId()).toBe("machine-1");
+      expect(manager.getActiveTargetId()).toBe("machine-1");
+      expect(manager.getLastActiveMachineKey()).toBe(remembered);
+    });
+
+    it.each([
+      ["Home", (rig: Awaited<ReturnType<typeof chatsRig>>) => rig.federated.activateHub()],
+      ["Cancel", (rig: Awaited<ReturnType<typeof chatsRig>>) => rig.federated.ade.remoteRuntime.cancelOpen!()],
+      ["the end of the account's session", () => sessionCleared.forEach((listener) => listener())],
+    ])("a project open that %s replaced switches no host project after its dial, and never takes the focus", async (_name, replace) => {
+      const rig = await chatsRig();
+      const { manager, federated, second, holdDial } = rig;
+      const remembered = manager.getLastActiveMachineKey();
+      const focus = () => [manager.getActiveTargetId(), manager.getLastActiveMachineKey(), federated.getActiveBinding()];
+
+      const dial = holdDial();
+      const replaced = federated.openProject("machine-2", "alternate-machine-2");
+      await vi.waitFor(() => expect(second.connect).toHaveBeenCalled());
+      replace(rig);
+      dial.resolve();
+      await expect(replaced).resolves.toMatchObject({ projectId: "alternate-machine-2" });
+      expect(second.switchProject).not.toHaveBeenCalled();
+      expect(focus()).toEqual(["machine-1", remembered, null]);
+      expect(manager.getSession("machine-2")).toMatchObject({ state: "live", activeProjectId: "project-machine-2" });
+
+      // A switch already sent to the host ends there, and still takes no focus.
+      const sent = deferred();
+      const answer = second.switchProject.getMockImplementation()!;
+      second.switchProject.mockImplementationOnce(async (projectId) => { await sent.promise; return await answer(projectId); });
+      const late = federated.openProject("machine-2", "alternate-machine-2");
+      await vi.waitFor(() => expect(second.switchProject).toHaveBeenCalledTimes(1));
+      replace(rig);
+      sent.resolve();
+      await late;
+      expect(focus()).toEqual(["machine-1", remembered, null]);
+      expect(manager.getSession("machine-2")?.activeProjectId).toBe("alternate-machine-2");
+      expect(second.disconnect).not.toHaveBeenCalled();
+
+      // The one that still counts takes both.
+      await federated.openProject("machine-2", "project-machine-2");
+      expect(second.switchProject).toHaveBeenLastCalledWith("project-machine-2");
+      expect(manager.getActiveTargetId()).toBe("machine-2");
+      expect(federated.getActiveBinding()?.projectId).toBe("project-machine-2");
+    });
+
+    it("a project open that was replaced before it started keeps a Disconnect pressed meanwhile", async () => {
+      const { manager, second } = await chatsRig();
+      await manager.disconnectByUser("machine-2");
+      await expect(manager.openProject("machine-2", "project-machine-2", { choice: { isCurrent: () => false } })).rejects.toThrow();
+      expect(second.connect).not.toHaveBeenCalled();
+      await expect(manager.connectEnvironment("machine-2", { background: true })).rejects.toThrow("You disconnected this computer");
+    });
+
+    it("keeps the repair prompt of a machine that reports it while it connects", async () => {
+      const { manager, second, pick } = await chatsRig();
+      const connect = second.connect.getMockImplementation()!;
+      second.connect.mockImplementationOnce(async (envId) => {
+        applyProjectHostHello(conflictSnapshot, second.asClient());
+        await connect(envId);
+      });
+      await pick("machine-2");
+      expect(getProjectHostRecoveryState().phase).toBe("takeover");
+      expect(manager.getActiveTargetId()).toBe("machine-2");
+    });
+
+    it.each([true, false])("moves to a connected machine while its projects still load, and keeps it when that read fails (background: %s)", async (background) => {
+      const { manager, federated, second, shown } = await chatsRig();
+      const catalog = deferred();
+      second.getProjectCatalog.mockImplementationOnce(async () => {
+        await catalog.promise;
+        return { projects: [] };
+      });
+      const connecting = manager.connectEnvironment("machine-2", { background });
+      await vi.waitFor(() => expect(manager.getSession("machine-2")?.state).toBe("live"));
+
+      await expect(federated.activateChats("machine-2")).resolves.toBe(true);
+      expect(shown()).toEqual(["machine-2", "machine-2"]);
+
+      catalog.reject(new Error("catalog read failed"));
+      await expect(connecting).rejects.toThrow("catalog read failed");
+      expect(shown()).toEqual(["machine-2", "machine-2"]);
+      expect(manager.getSession("machine-2")?.state).toBe("live");
+      expect(second.disconnect).not.toHaveBeenCalled();
+
+      // The next connect reads the projects that the failed read did not bring.
+      expect((await manager.connectEnvironment("machine-2")).projects).toHaveLength(2);
+    });
   });
 });

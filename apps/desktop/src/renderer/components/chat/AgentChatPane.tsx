@@ -343,7 +343,8 @@ import {
 import { savedProofOf, savedSummaryOf, saveChatPart, useSavedChatPart } from "../../state/chatActionsCache";
 import { ChatPaneRenderBoundary } from "./ChatRenderBoundary";
 import { ChatActionsToggleBadge } from "./ChatActionsToggleBadge";
-import { chatApiPin, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
+import { chatApiPin, chatAttachmentPin, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
 import { beginChatSendTiming, noteChatSendBubbleShown, noteChatSendTimingEvent, type ChatSendTimingHandle } from "./chatSendTiming";
 import {
   deliveredSendsFor,
@@ -2022,12 +2023,14 @@ export type AgentChatPaneComposerHandle = {
   /** The receiving end of `moveDraftTo`: false for not yet, "refused" for not at all. */
   takeDraft: (content: ComposerDraftContent) => boolean | "refused";
   focus: () => void;
+  /** The draft's first message is on its way: this pane must stay with its machine until it ends. */
+  isSendingDraft: () => boolean;
   /** Replace the draft. */
   setDraft: (text: string) => void;
   /** Add to the draft, on its own paragraph after anything already there. */
   insertDraft: (text: string) => void;
   /** Attach a file already staged in this chat's attachment store. */
-  addAttachment: (attachment: AgentChatFileRef) => void;
+  addAttachment: (attachment: AgentChatFileRef) => boolean | void;
   /** Attach files, as a drop on the composer does (with its staging, limits and messages). */
   attachFiles: (files: readonly File[]) => void;
   /** Add an element picked in the ADE Browser as context on the next message. */
@@ -5036,6 +5039,24 @@ type UnsentSendRestore = {
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
 };
 
+/** Whether a saved draft still is what a send took: nothing typed, added or removed since. */
+function storedDraftIsSent(saved: ComposerDraftStorageSnapshot | null, sent: UnsentSendRestore, owner: OpenProjectBinding | null): boolean {
+  if (!saved) return false;
+  // Moving or annotating an attachment preserves its id. The path or even
+  // just its machine can change while the old pane's create is in flight.
+  if (draftHasFiles(saved) && saved.attachmentOwnerBinding?.key !== owner?.key) return false;
+  const content = (draft: UnsentSendRestore) => JSON.stringify([
+    draft.text,
+    draft.attachmentDraftIds,
+    draft.attachments.map((file) => file.path),
+    draft.contextAttachments,
+    draft.iosContextItems,
+    draft.appControlContextItems,
+    draft.builtInBrowserContextItems,
+  ]);
+  return content(saved) === content(stripComposerDraftScreenshots({ ...saved, ...sent }));
+}
+
 /** Files alone are no words: each one's chip leaves its token (`[Image #1]`) in the text. */
 function hasTypedWords(text: string): boolean {
   return stripAttachmentTokens(text).trim().length > 0;
@@ -5909,8 +5930,8 @@ function AgentChatPaneContent({
   const composerHandleRef = hostComposerHandleRef ?? popupHost?.composerHandleRef;
   const popupDraftMoveRef = popupHost?.draftMoveRef;
   // The chat API this pane talks to. A ref so every callback below reads the
-  // current one without joining its dependency list; the scope a pane is given
-  // does not change over its life.
+  // current one without joining its dependency list. An idle personal draft
+  // can change machines without remounting the pane.
   const agentChatApiRef = useRef<AgentChatApi>(
     chatScope?.agentChat ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
   );
@@ -6520,15 +6541,14 @@ function AgentChatPaneContent({
     if (renumbered !== text) draftStore.set(renumbered);
   }, [draftStore, setAttachments]);
   /**
-   * Puts attachments at new paths in place (by old path), each keeping its
-   * draft id and its spot, so its chip and its token stay on it: a machine
-   * switch copied it, or an annotation was saved over it.
+   * Replace only the exact attachments copied for this machine switch,
+   * keeping each draft id, chip and token in its spot.
    */
-  const replaceAttachmentPaths = useCallback((moved: ReadonlyMap<string, AgentChatFileRef>) => {
+  const replaceAttachmentPaths = useCallback((moved: ReadonlyMap<AgentChatFileRef, AgentChatFileRef>) => {
     const current = attachmentsRef.current;
-    if (!current.some((attachment) => moved.has(attachment.path))) return;
+    if (!current.some((attachment) => moved.has(attachment))) return;
     setAttachmentsWithIds(
-      current.map((attachment) => moved.get(attachment.path) ?? attachment),
+      current.map((attachment) => moved.get(attachment) ?? attachment),
       attachmentDraftIdsRef.current,
     );
   }, [setAttachmentsWithIds]);
@@ -16395,22 +16415,34 @@ function AgentChatPaneContent({
     return suggestions;
   }, [selectedSessionId]);
 
-  const claimDraftAttachmentOwner = useCallback(() => {
-    if (!selectedSessionIdRef.current) {
-      draftAttachmentOwnerBindingRef.current = draftExecutionBindingRef.current;
+  const claimDraftAttachmentOwner = useCallback((options?: { checkOnly?: boolean; savedOn?: OpenProjectBinding | null }) => {
+    if (selectedSessionIdRef.current) return true;
+    // If a connection drops during an upload, the result still belongs
+    // to the machine that accepted it.
+    const scope = chatScopeRef.current;
+    const savedOn = options?.savedOn;
+    // A personal upload can finish after the picker moved. Keep the actual
+    // owner so the transfer can copy it before the new machine uses it.
+    const target = scope?.kind === "personal"
+      ? savedOn && personalAttachmentMachineId(savedOn) ? savedOn : scope.attachmentBinding ?? null
+      : draftExecutionBindingRef.current ?? savedOn ?? null;
+    // One owner is persisted for the entire draft. Only the transfer can
+    // change it while the previous machine's files are still in the list.
+    if (draftAttachmentOwnerBindingRef.current?.key !== target?.key
+      && attachmentsRef.current.some((file) => !isPortableDraftAttachment(file))) {
+      setError({ message: "Finish moving or remove the existing attachments, then try adding this again.", kind: "status" });
+      return false;
     }
+    if (!options?.checkOnly) draftAttachmentOwnerBindingRef.current = target;
+    return true;
   }, []);
 
   const addAttachment = useCallback((attachment: AgentChatFileRef) => {
-    // Device-held (`ade-held:`) and URL attachments don't live on `draftExecutionBinding`,
-    // so adding them must not overwrite an existing remote owner for earlier draft files.
-    if (attachment.type !== "image-url" && !isHeldAttachmentPath(attachment.path)) {
-      claimDraftAttachmentOwner();
-    }
-    setAttachments((prev) => {
-      if (prev.some((entry) => entry.path === attachment.path)) return prev;
-      return [...prev, attachment];
-    });
+    if (attachmentsRef.current.some((entry) => entry.path === attachment.path)) return true;
+    if (!isPortableDraftAttachment(attachment)
+      && !claimDraftAttachmentOwner({ savedOn: attachmentMachine(attachment.path) })) return false;
+    setAttachments((prev) => [...prev, attachment]);
+    return true;
   }, [claimDraftAttachmentOwner, setAttachments]);
 
   const saveContextScreenshot = useCallback(async (args: {
@@ -16418,17 +16450,30 @@ function AgentChatPaneContent({
     filename: string;
     surfaceLabel: string;
   }): Promise<{ path: string | null; cancelled: boolean }> => {
-    const attachmentOwnerBinding = selectedSessionIdRef.current
-      ? chatRuntimePinRef.current
-      : draftExecutionBindingRef.current;
+    if (!claimDraftAttachmentOwner({ checkOnly: true })) return { path: null, cancelled: true };
+    const account = accountReadStamp();
+    const draftKey = composerDraftStorageKeyRef.current;
+    const session = selectedSessionIdRef.current;
+    const composerBinding = () => chatScopeRef.current?.kind === "personal"
+      ? chatScopeRef.current.attachmentBinding ?? null
+      : selectedSessionIdRef.current ? chatRuntimePinRef.current : draftExecutionBindingRef.current;
+    const attachmentOwnerBinding = composerBinding();
     const holdScreenshotOnDevice = (!selectedSessionIdRef.current && adeCloudModeRef.current)
       || launchRunsOnAdeCloudRef.current;
     if (!selectedSessionIdRef.current && !holdScreenshotOnDevice && draftExecutionBindingRequiredRef.current && !attachmentOwnerBinding) {
       setError({ message: `Reconnect the selected machine project or choose another machine before adding ${args.surfaceLabel} context.`, kind: "status" });
       return { path: null, cancelled: true };
     }
+    const stillHere = () => {
+      if (!paneMountedRef.current || !isAccountReadCurrent(account)
+        || session !== selectedSessionIdRef.current || draftKey !== composerDraftStorageKeyRef.current) return false;
+      const currentBinding = composerBinding();
+      if (currentBinding?.key === attachmentOwnerBinding?.key) return true;
+      setError({ message: `The selected machine changed while saving ${args.surfaceLabel} context. Capture it again.`, kind: "status" });
+      return false;
+    };
     try {
-      const apiPin = chatApiPin(attachmentOwnerBinding, isBoundScopePaneRef.current);
+      const apiPin = chatAttachmentPin(attachmentOwnerBinding, chatScopeRef.current);
       const isRestingOrOffline = holdScreenshotOnDevice || isAccountAnsweredPin(apiPin) || chatComputerRestingRef.current;
       const rawBase64 = stripDataUrlPrefix(args.dataUrl);
       const heldPath = isRestingOrOffline
@@ -16445,23 +16490,23 @@ function AgentChatPaneContent({
             data: rawBase64,
             filename: args.filename,
           }, chatPin));
-      const currentBinding = selectedSessionIdRef.current
-        ? chatRuntimePinRef.current
-        : draftExecutionBindingRef.current;
-      if (currentBinding?.key !== attachmentOwnerBinding?.key) {
-        setError({ message: `The selected machine changed while saving ${args.surfaceLabel} context. Capture it again.`, kind: "status" });
+      if (!stillHere()) {
+        if (heldPath) releaseHeldAttachments([heldPath]);
         return { path: null, cancelled: true };
       }
-      addAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") });
+      if (!heldPath) rememberAttachmentMachine(saved.path, chatScopeRef.current?.attachmentBinding);
+      if (!addAttachment({ path: saved.path, type: inferAttachmentType(saved.path, "image/png") })) {
+        return { path: null, cancelled: true };
+      }
       return { path: saved.path, cancelled: false };
     } catch (error) {
+      if (!stillHere()) return { path: null, cancelled: true };
       setError(plainErrorText(error, `${BRAND.NAME} couldn't save the screenshot.`));
       return { path: null, cancelled: false };
     }
-  }, [addAttachment]);
+  }, [addAttachment, claimDraftAttachmentOwner]);
 
   const addIosElementContext = useCallback(async (item: IosElementContextItem) => {
-    claimDraftAttachmentOwner();
     const nextSurface = iosContextSurface(item);
     const replacedAttachmentPaths = iosElementContextItems
       .filter((entry) => iosContextSurface(entry) !== nextSurface)
@@ -16478,6 +16523,7 @@ function AgentChatPaneContent({
       if (saved.cancelled) return;
       attachmentPath = saved.path;
     }
+    if (!claimDraftAttachmentOwner()) return;
     const instanceId = createIosContextInstanceId(item);
     if (attachmentPath) {
       linkedIosAttachmentPathsRef.current.add(attachmentPath);
@@ -16505,7 +16551,6 @@ function AgentChatPaneContent({
   }, [claimDraftAttachmentOwner, iosElementContextItems, saveContextScreenshot, setAttachmentsRenumbered]);
 
   const addAppControlContext = useCallback(async (item: AppControlContextItem) => {
-    claimDraftAttachmentOwner();
     let attachmentPath = getAppControlContextAttachmentPath(item);
     if (item.screenshotDataUrl && !attachmentPath) {
       const saved = await saveContextScreenshot({
@@ -16516,6 +16561,7 @@ function AgentChatPaneContent({
       if (saved.cancelled) return;
       attachmentPath = saved.path;
     }
+    if (!claimDraftAttachmentOwner()) return;
     const instanceId = createAppControlContextInstanceId(item);
     if (attachmentPath) {
       linkedAppControlAttachmentPathsRef.current.add(attachmentPath);
@@ -16538,7 +16584,6 @@ function AgentChatPaneContent({
   const addBuiltInBrowserContext = useCallback(async (rawItem: unknown) => {
     const item = normalizeBuiltInBrowserContextItem(rawItem);
     if (!item) return;
-    claimDraftAttachmentOwner();
     let attachmentPath = getBuiltInBrowserContextAttachmentPath(item);
     if (item.screenshotDataUrl && !attachmentPath) {
       const saved = await saveContextScreenshot({
@@ -16550,6 +16595,7 @@ function AgentChatPaneContent({
       attachmentPath = saved.path;
     }
 
+    if (!claimDraftAttachmentOwner()) return;
     const instanceId = createBuiltInBrowserContextInstanceId(item);
     if (attachmentPath) {
       linkedBuiltInBrowserAttachmentPathsRef.current.add(attachmentPath);
@@ -16576,10 +16622,12 @@ function AgentChatPaneContent({
   const handleAddBuiltInBrowserContext = useLatestCallback((item: unknown) => {
     void addBuiltInBrowserContext(item);
   });
-  const composerMachine = () => effectiveRuntimeBinding(
-    selectedSessionIdRef.current ? chatRuntimePinRef.current : draftExecutionBindingRef.current,
-    projectBinding,
-  );
+  const composerMachine = () => chatScopeRef.current?.kind === "personal"
+    ? chatScopeRef.current.attachmentBinding ?? null
+    : effectiveRuntimeBinding(
+      selectedSessionIdRef.current ? chatRuntimePinRef.current : draftExecutionBindingRef.current,
+      projectBinding,
+    );
   const lateFilesToRef = useRef<{ to: AgentChatPaneComposerHandle; sourceKey: string } | null>(null);
   // The composer is then the question's answer field, and its text is the answer.
   const answersQuestion = pendingInput != null && isAskQuestionRequest(pendingInput.request) && pendingInput.request.questions.length > 0;
@@ -16670,7 +16718,9 @@ function AgentChatPaneContent({
       for (const path of files) if (!attachmentMachine(path)) rememberAttachmentMachine(path, content.machine);
     } else if (files.length) {
       // Until the copy completes, a new draft can persist only one file owner.
-      if (files.some((path) => !isSameMachine(attachmentMachine(path) ?? content.machine, content.machine))) {
+      if (!claimDraftAttachmentOwner({ checkOnly: true })) return "refused";
+      if (handleRoomForFiles(content.machine) === "none"
+        || files.some((path) => !isSameMachine(attachmentMachine(path) ?? content.machine, content.machine))) {
         setError({ message: "The prompt stayed in the other box because its files are on different computers.", kind: "status" });
         return "refused";
       }
@@ -16720,7 +16770,7 @@ function AgentChatPaneContent({
       }, new Set());
       if (content.attachments.length && !answersQuestion && carry.to.takeDraft(content) === true) return;
     }
-    addAttachment(attachment);
+    return addAttachment(attachment);
   });
   useImperativeHandle(composerHandleRef, () => {
     const ownsDraft = () => paneMountedRef.current && composerDraftStorageKeyRef.current === composerDraftStorageKeyValue;
@@ -16730,6 +16780,7 @@ function AgentChatPaneContent({
       roomForFiles: handleRoomForFiles,
       takeDraft: (content) => ownsDraft() ? handleTakeDraft(content) : "refused",
       focus: () => setComposerFocusRequest((current) => current + 1),
+      isSendingDraft: () => submitInFlightRef.current,
       setDraft: handleSetDraft,
       insertDraft: handleInsertDraft,
       addAttachment: handleAddAttachment,
@@ -17653,6 +17704,11 @@ function AgentChatPaneContent({
     composerDraftExternalReloadRef.current = null;
     // Another window saved this same draft: not a change of scope.
     const sameDraftReload = externalReload != null && hydratedDraftScopeRef.current === draftScope;
+    // Personal machines have separate model defaults but share one live
+    // draft. Re-reading its files here discards the in-flight and return
+    // copies keyed by those objects. An external edit still replaces them.
+    const keepLiveFiles = keepsOwnLaunchMemory && !selectedSessionId && externalReload == null
+      && hydratedDraftScopeRef.current === draftScope;
     hydratedDraftScopeRef.current = draftScope;
     if (prevDraftKeyRef.current !== undefined) {
       // All of the draft being left, not only its words: the composer still
@@ -17730,8 +17786,10 @@ function AgentChatPaneContent({
       setMentionLabels(orKeepEmptyRecord(saved.mentionLabels));
       setDraft(saved.text);
       updateSubmittedDraftTextEdit(saved.submittedDraftTextEdit);
-      draftAttachmentOwnerBindingRef.current = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
-      setAttachmentsWithIds(saved.attachments, saved.attachmentDraftIds);
+      if (!keepLiveFiles) {
+        draftAttachmentOwnerBindingRef.current = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
+        setAttachmentsWithIds(saved.attachments, saved.attachmentDraftIds);
+      }
       restoredComposerRef.current = saved.restoredFor
         ? {
           clientSendId: saved.restoredFor,
@@ -17791,9 +17849,11 @@ function AgentChatPaneContent({
     setMentionLabels(remembered?.mentionLabels ? orKeepEmptyRecord(remembered.mentionLabels) : keepEmptyRecord);
     setDraft(remembered?.text ?? "");
     updateSubmittedDraftTextEdit(null);
-    draftAttachmentOwnerBindingRef.current = remembered?.attachmentOwnerBinding ?? null;
+    if (!keepLiveFiles) {
+      draftAttachmentOwnerBindingRef.current = remembered?.attachmentOwnerBinding ?? null;
+      setAttachmentsWithIds(remembered?.attachments ?? [], remembered?.attachmentDraftIds ?? []);
+    }
     restoredComposerRef.current = null;
-    setAttachmentsWithIds(remembered?.attachments ?? [], remembered?.attachmentDraftIds ?? []);
     setContextAttachments(remembered?.contextAttachments?.length ? remembered.contextAttachments : keepEmptyArray);
     setIosElementContextItems(remembered?.iosContextItems?.length ? remembered.iosContextItems : keepEmptyArray);
     setAppControlContextItems(remembered?.appControlContextItems?.length ? remembered.appControlContextItems : keepEmptyArray);
@@ -22418,11 +22478,16 @@ function AgentChatPaneContent({
   }, [cancelQueuedSteer, selectedSessionId]);
 
   const homeHandoffSubmitSeqRef = useRef(0);
+  const personalSendBlockedRef = useRef(false);
   const submit = useCallback(async (
     activeTurnDispatchMode?: AgentChatDispatchSteerMode,
     homeCloud: HomeCloudLaunchOptions | null = null,
   ) => {
     homeHandoffSubmitSeqRef.current += 1;
+    const personalTargetAtEnter = !selectedSessionId && chatScopeRef.current?.kind === "personal"
+      ? chatScopeRef.current.attachmentBinding?.key
+      : undefined;
+    if (personalSendBlockedRef.current) return;
     // Logged only for a plain send to a chat (`chatSendTiming.ts`); other branches drop it.
     const sendTiming = beginChatSendTiming();
     if (queueSendUntilProjectOpens(activeTurnDispatchMode, homeCloud)) return;
@@ -22569,6 +22634,8 @@ function AgentChatPaneContent({
     // Reading a cold account can take long enough to edit the draft or
     // start a different send. Keep an intentional queue behind a live send.
     const sameDraft = () => !submitInFlightRef.current && !rootAppStoreApi.getState().projectTransition
+      && !personalSendBlockedRef.current
+      && (!personalTargetAtEnter || chatScopeRef.current?.attachmentBinding?.key === personalTargetAtEnter)
       && (!selectedSessionId || !sendingByChatRef.current.has(selectedSessionId) || (goingOut && !waitsForMore))
       && stripPendingAttachmentTokens(draftStore.get()) === draft && !composerAttachmentsOrContextChanged();
     const adsOffDraftKey = composerDraftStorageKeyRef.current;
@@ -23130,6 +23197,7 @@ function AgentChatPaneContent({
       ? sessionRoutePickRef.current
       : null;
     const attachmentDraftIdsAtSend = [...attachmentDraftIdsRef.current];
+    const attachmentOwnerAtEnter = draftAttachmentOwnerBindingRef.current;
     const compactFirstAtSend = compactFirst.sendRef.current;
     const proofTargetAtSend = cloudAdsProofRef.current;
     if (!selectedSessionId && onFreeModelAtSend && !(await confirmDraftConsent())) return;
@@ -23854,9 +23922,8 @@ function AgentChatPaneContent({
       const deviceHeld = await prepareDeviceHeldForSend({
         api: agentChatApiRef.current,
         sessionId: selectedSessionId,
-        // A draft's first send: a personal pane has no project binding, so its
-        // adapter's own pin (`chatApiPin`) names where held files go.
-        pin: selectedSessionId ? chatApiPinAtSend : chatApiPin(draftExecutionBindingRef.current, isBoundScopePaneRef.current),
+        // A personal pane has no project binding: its scope names the machine its files go to.
+        pin: chatAttachmentPin(selectedSessionId ? chatPinAtSend : draftExecutionBindingRef.current, chatScopeRef.current),
         attachments: attachmentsSnapshot,
         carriesComments: includeThreadComments && threadCommentsSessionAtSend != null,
         machineRests: chatComputerRestingAtSend,
@@ -24006,6 +24073,13 @@ function AgentChatPaneContent({
             surfaceProfile,
             workDraftKind: workDraftStorageKind,
           })) {
+            // Another pane has the draft since (the person moved on while this
+            // chat was created): only what this send took is removed.
+            if (!paneMountedRef.current && !storedDraftIsSent(
+              readComposerDraftSnapshot(key, initialNativeControls),
+              { ...unsentRestoreAtSend, attachments },
+              attachmentOwnerAtEnter,
+            )) continue;
             try { window.localStorage.removeItem(key); } catch { /* storage unavailable */ }
           }
           draftsPerSessionRef.current.delete(personalDraftKey);
@@ -24423,6 +24497,20 @@ function AgentChatPaneContent({
           // row (`useShownOutgoingMessages`).
           patchOutgoingMessage(handedOff.sessionId, sendId, { state: "sent", takenBackBy: "cancel" });
           bubbleStays = true;
+        }
+        if (!composerReleased && chatScope?.kind === "personal") {
+          // Create failed before this draft was cleared. Unmount flushed
+          // it already. A restore event would put A's files into B's box,
+          // even if the person deliberately emptied it there.
+          toastUnsentSend({
+            savedInDraft: storedDraftIsSent(
+              readComposerDraftSnapshot(draftStorageKeyAtSend, initialNativeControls),
+              { ...unsentRestoreAtSend, attachments },
+              attachmentOwnerAtEnter,
+            ),
+            error: submitError,
+          });
+          return null;
         }
         if (!arrivedAnyway && takenBack !== "cancel") {
           if (mayStillArrive) putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, handedOff?.clientSendId);
@@ -27779,11 +27867,19 @@ function AgentChatPaneContent({
   useLayoutEffect(() => {
     setModelCatalogScopeKey(chatScope?.modelCatalogScopeKey ?? composerModelCatalogScopeKey);
   }, [composerModelCatalogScopeKey, chatScope?.modelCatalogScopeKey]);
-  const draftAttachmentMachine = useMemo(() => ({
+  // A personal draft goes from machine to machine too, through each one's own API.
+  const personalDraft = chatScope?.kind === "personal" && !selectedSessionId && !lockSessionId;
+  const draftAttachmentMachine = useMemo(() => (chatScope ? {
+    id: chatScope.attachmentBinding?.key ?? "",
+    name: chatScope.machineName ?? "the other computer",
+    binding: chatScope.attachmentBinding ?? null,
+    api: chatScope.agentChat,
+  } : {
     id: selectedDraftMachineId,
     name: draftMachineDisplayName,
     binding: draftExecutionBinding,
   }), [
+    chatScope,
     draftExecutionBinding,
     draftMachineDisplayName,
     selectedDraftMachineId,
@@ -27811,13 +27907,16 @@ function AgentChatPaneContent({
   }, []);
   const {
     pending: draftAttachmentTransferPending,
+    pendingPaths: draftAttachmentPendingPaths,
     blockedReason: draftAttachmentTransferBlockedReason,
   } = useDraftAttachmentTransfer({
-    enabled: showDraftLaunchControls && !adeCloudMode,
+    enabled: personalDraft || (showDraftLaunchControls && !adeCloudMode),
     machine: draftAttachmentMachine,
     scopeKey: composerDraftStorageKeyValue,
-    scopeReady: draftMachineSelectionReconciled,
+    scopeReady: personalDraft || draftMachineSelectionReconciled,
     attachments,
+    attachmentsRef,
+    attachmentDraftIdsRef,
     setAttachments: setAttachmentsRenumbered,
     replaceAttachmentPaths,
     attachmentOwnerBindingRef: draftAttachmentOwnerBindingRef,
@@ -27829,11 +27928,16 @@ function AgentChatPaneContent({
     clearVisualContext: clearDraftVisualContext,
     setError,
   });
-  const draftAttachmentUnavailableReason = showDraftLaunchControls && !draftMachineSelectionReconciled
-    ? "Restoring this project's selected machine."
-    : showDraftLaunchControls && !adeCloudMode && !draftExecutionBinding
-      ? "Reconnect the selected machine project or choose another machine before attaching files."
-      : draftAttachmentTransferBlockedReason;
+  personalSendBlockedRef.current = personalDraft && Boolean(
+    sendBlockedReason || chatScope.attachmentBinding === null || draftAttachmentTransferPending || draftAttachmentTransferBlockedReason,
+  );
+  const draftAttachmentUnavailableReason = personalDraft && chatScope.attachmentBinding === null
+    ? "Connect to a computer before attaching files."
+    : showDraftLaunchControls && !draftMachineSelectionReconciled
+      ? "Restoring this project's selected machine."
+      : showDraftLaunchControls && !adeCloudMode && !draftExecutionBinding
+        ? "Reconnect the selected machine project or choose another machine before attaching files."
+        : draftAttachmentTransferBlockedReason;
   /**
    * The tools drive the composer's machine directly now that every
    * `iosSimulator.*` / `appControl.*` call carries a pin, so a machine that is
@@ -28038,13 +28142,13 @@ function AgentChatPaneContent({
       }
     },
     stagingTarget: () => ({
-      binding: activeComposerRuntimeBinding,
-      pin: chatApiPin(activeComposerRuntimeBinding, isBoundScopePaneRef.current),
+      binding: chatScope?.attachmentBinding ?? activeComposerRuntimeBinding,
+      pin: chatAttachmentPin(activeComposerRuntimeBinding, chatScope),
       holdOnDevice: chatComputerRestingRef.current && Boolean(selectedSessionIdRef.current),
       api: agentChatApiRef.current,
     }),
     reader: chatScope?.agentChat.getImageDataUrl ?? null,
-    scopeKey: companionStateKey,
+    scopeKey: composerDraftStorageKeyValue || companionStateKey,
     mountedRef: paneMountedRef,
   });
 
@@ -30432,7 +30536,8 @@ function AgentChatPaneContent({
             cursorRuntime={composerCloudRuntime}
             modelRuntimePin={activeComposerRuntimeBinding}
             attachmentPersistenceUnavailableReason={draftAttachmentUnavailableReason}
-            attachmentTransferPending={draftAttachmentTransferPending}
+            attachmentTransferPaths={draftAttachmentPendingPaths}
+            draftAttachmentOwner={personalDraft || (showDraftLaunchControls && !adeCloudMode) ? currentComposerDraftSnapshotBase.attachmentOwnerBinding : null}
             onUseThisComputer={draftMachineRecoveryAvailable
               ? chooseThisComputerForDraft
               : undefined}

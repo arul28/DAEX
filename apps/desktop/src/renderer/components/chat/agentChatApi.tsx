@@ -91,6 +91,11 @@ export type ChatPaneScope = {
    * otherwise the window's machine.
    */
   machineName?: string | null;
+  /**
+   * `personal` only: the machine the scope's files are on, by a name no other
+   * machine has (`personalAttachmentBinding`). Null while the machine is not known.
+   */
+  attachmentBinding?: OpenProjectBinding | null;
   /** Identifying ref of the scope's machine so bare cloud computers (Scouts, projectless cloud chats) resolve their cloud instance id. */
   cloudMachine?: AdeCloudMachineRef | null;
   /**

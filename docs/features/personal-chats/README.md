@@ -184,6 +184,27 @@ a **new** chat runs; nothing on the page moves the window's project tab. The
 Browser tab's docked chat runs on the window's machine, so "Open in the
 Browser tab" is offered only for that machine's chats.
 
+On web, `activateChats` records each selection at the click. Only the newest
+choice can activate a machine, even if the connections finish out of order.
+A live machine can become active while its project catalog is still loading.
+While a new connection is pending, Send is disabled for the draft. An open
+chat keeps its own destination. Opening Home or a project, cancelling or
+signing out supersedes the pending choice. A project switch already sent
+to the host may finish, but it cannot take focus after a newer choice.
+
+An unsent draft stays mounted across machine changes. The file owner in
+`ChatPaneScope.attachmentBinding` identifies the computer that holds the
+files. Use this binding only for files. `useDraftAttachmentTransfer` copies
+them to the new machine and blocks Send until they arrive. Pending uploads
+can finish on the original machine and transfer from there. If the new
+destination already owns other files in the draft, retry the late upload
+on that destination. Capture a new screenshot if the machine changes during
+a capture or crop.
+
+Once a first message is sending, its destination stays fixed. Switching
+computers opens a separate pane. The first chat joins the list when ready
+without replacing the new draft.
+
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per
 machine and starts a new one only after **New**. A new draft remembers the last

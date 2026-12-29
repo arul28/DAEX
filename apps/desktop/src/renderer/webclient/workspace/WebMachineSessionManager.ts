@@ -89,6 +89,10 @@ type SessionRecord = {
   lastProjectedSignature: string;
   projects: SyncMobileProjectSummary[];
   lastUsedAt: number;
+  /** Picked while its projects were still being read: a failed read then keeps the connection. */
+  picked: boolean;
+  /** That read failed: the next connect reads the projects again. */
+  catalogUnread: boolean;
   parked: boolean;
   /** A cloud computer that announced its rest; ends when it answers or a person connects it. */
   resting: boolean;
@@ -152,8 +156,16 @@ const FOREGROUND_WAKE_MIN_HIDDEN_MS = 10_000;
  * - `background` true: nobody asked for this machine (a repository tab
  *   opened and every computer with a copy joins it). It never parks another
  *   machine to make room, and it skips a machine the person disconnected.
+ * - `choice`: a pick that a newer one can replace (`WebMachineChoice`).
  */
-export type WebMachineConnectOptions = { activate?: boolean; background?: boolean };
+export type WebMachineConnectOptions = { activate?: boolean; background?: boolean; choice?: WebMachineChoice };
+
+/**
+ * A pick that a newer one can replace while its machine connects. Its connect
+ * never makes the machine active: `activateLiveSession` does, once the pick
+ * still counts. Until `endChoice`, the repair prompt speaks for its machine.
+ */
+export type WebMachineChoice = { isCurrent(): boolean };
 
 /** A computer pushes its catalog again with no change: every field of every project, in the same order. */
 function sameProjectCatalog(
@@ -171,13 +183,14 @@ function afterFlight<T>(flight: ConnectFlight | undefined, next: () => Promise<T
   return flight ? flight.promise.then(next, next) : next();
 }
 
-/** A background connect that did not run, and why. Not a failure of the machine. */
+/** A connect that did not run, and why. Not a failure of the machine. */
 export class WebMachineConnectSkipped extends Error {
-  constructor(readonly reason: "user_disconnected" | "no_room" | "asleep") {
+  constructor(readonly reason: "user_disconnected" | "no_room" | "asleep" | "replaced") {
     super({
       user_disconnected: "You disconnected this computer. Connect it again to see its work here.",
       no_room: `This browser already holds ${WEB_MACHINE_SESSION_LIMIT} computer connections.`,
       asleep: "This computer is asleep.",
+      replaced: "Something else was opened instead.",
     }[reason]);
     this.name = "WebMachineConnectSkipped";
   }
@@ -281,6 +294,10 @@ export class WebMachineSessionManager {
   ) => void | Promise<void>>();
   private activeTargetId: string | null = null;
   private protectedTargetId: string | null = null;
+  /** The newest pick on its way, and the client it waits for. */
+  private pendingChoice: { choice: WebMachineChoice; client: AdeSyncClient } | null = null;
+  /** Counts the picks of a connected machine: a connect asked for before the last one never replaces it. */
+  private picks = 0;
   private relayAccess: WebRelayAccess = { kind: "signed_out" };
   private updatedAt = Date.now();
   private emitPending = false;
@@ -585,24 +602,32 @@ export class WebMachineSessionManager {
     targetId: string,
     options: WebMachineConnectOptions,
   ): Promise<WebMachineSessionSnapshot> {
-    const activate = options.activate !== false && options.background !== true;
+    const { choice } = options;
     const background = options.background === true;
+    const activate = options.activate !== false && !background && !choice;
+    const picks = this.picks;
     if (background && this.userDisconnected.has(targetId)) {
       throw new WebMachineConnectSkipped("user_disconnected");
     }
     if (!background) this.endRest(this.sessions.get(targetId));
     const inFlight = this.environmentConnects.get(targetId);
+    if (choice) this.followChoice(choice, this.sessions.get(targetId)?.client);
     if (inFlight && !(inFlight.background && !background)) {
       const snapshot = await inFlight.promise;
       // The connect in flight may be a background one; this caller wants it on screen.
-      if (activate) this.activateSession(targetId);
+      if (activate && picks === this.picks) this.activateSession(targetId);
       return snapshot;
     }
     // A connect someone asked for never takes a background flight's answer
     // (that one may be skipped for room): it runs its own once that one ends.
     // It is registered before the wait, so a second request joins it instead
     // of dialing the same client again (a second dial cancels the first).
-    const connecting = afterFlight(inFlight, () => this.connectEnvironmentInternal(targetId, activate, background));
+    const connecting = afterFlight(inFlight, () => this.connectEnvironmentInternal(
+      targetId,
+      () => activate && picks === this.picks,
+      background,
+      choice,
+    ));
     this.environmentConnects.set(targetId, { promise: connecting, background });
     try {
       return await connecting;
@@ -611,6 +636,52 @@ export class WebMachineSessionManager {
         this.environmentConnects.delete(targetId);
       }
     }
+  }
+
+  /**
+   * Makes a machine that is connected now the active one, with no wait: not for
+   * a connect of it that still reads its project catalog, and not for admission.
+   * False when it is not connected; the caller connects it then.
+   */
+  activateLiveSession(targetId: string): boolean {
+    const session = this.sessions.get(targetId);
+    if (!session?.client || connectionState(session) !== "live") return false;
+    this.acceptUserConnect(targetId);
+    this.touch(session);
+    this.commitPick(session);
+    return true;
+  }
+
+  private commitPick(session: SessionRecord): void {
+    ++this.picks;
+    session.picked = true;
+    this.activateSession(session.targetId);
+  }
+
+  /** The pick is made or replaced: the repair prompt speaks for the active machine again. */
+  endChoice(choice: WebMachineChoice): void {
+    if (this.pendingChoice?.choice !== choice) return;
+    this.pendingChoice = null;
+    this.bindRecoveryToActiveSession();
+  }
+
+  private followChoice(choice: WebMachineChoice, client: AdeSyncClient | null | undefined): void {
+    if (!client || !choice.isCurrent()) return;
+    this.pendingChoice = { choice, client };
+    this.bindRecoveryToActiveSession();
+  }
+
+  /**
+   * The project read of a machine failed after someone picked it: its
+   * connection still works and is on screen, so it stays. False when it ended.
+   */
+  private keepPickedSession(session: SessionRecord): boolean {
+    const state = connectionState(session);
+    if (!session.picked || (state !== "live" && state !== "reconnecting")) return false;
+    session.catalogUnread = true;
+    session.lastStatus = session.client?.getStatus() ?? session.lastStatus;
+    this.emit();
+    return true;
   }
 
   private activateSession(targetId: string): void {
@@ -623,8 +694,10 @@ export class WebMachineSessionManager {
 
   private async connectEnvironmentInternal(
     targetId: string,
-    activate: boolean,
-    background = false,
+    /** The machine becomes the active one, and no newer pick replaced that. */
+    activates: () => boolean,
+    background: boolean,
+    choice?: WebMachineChoice,
   ): Promise<WebMachineSessionSnapshot> {
     const missingMachine = () => markExpected(new Error("That machine is no longer saved in this browser."), "environment");
     const requested = this.environments.get(targetId);
@@ -655,10 +728,11 @@ export class WebMachineSessionManager {
       if (!admitted.client) this.attachClient(admitted, this.takeClient());
       admitted.parked = false;
       this.touch(admitted);
-      if (activate) {
+      if (activates()) {
         this.activeTargetId = targetId;
         this.bindRecoveryToActiveSession();
       }
+      if (choice) this.followChoice(choice, admitted.client);
       this.emit();
       return { session: admitted, sessionClient: admitted.client, environment, previousActive };
     });
@@ -672,18 +746,23 @@ export class WebMachineSessionManager {
     let connecting = false;
     try {
       requireCurrent();
-      if (connectionState(session) === "live") return this.snapshotSession(session);
+      const live = connectionState(session) === "live";
+      if (live && !session.catalogUnread) return this.snapshotSession(session);
       if (!sessionClient) throw new Error("No browser machine session is available.");
-      connecting = true;
-      await sessionClient.connect(environment.envId, this.relayAccess);
-      connecting = false;
-      requireCurrent();
+      if (!live) {
+        session.picked = false;
+        connecting = true;
+        await sessionClient.connect(environment.envId, this.relayAccess);
+        connecting = false;
+        requireCurrent();
+      }
       const catalog = await sessionClient.getProjectCatalog();
       requireCurrent();
       session.projects = catalog.projects;
+      session.catalogUnread = false;
       session.lastStatus = sessionClient.getStatus();
       this.rememberCatalog(session);
-      if (activate && this.activeTargetId === targetId) this.markMachineActive(targetId);
+      if (activates() && this.activeTargetId === targetId) this.markMachineActive(targetId);
     } catch (error) {
       // Only connect's local storage miss is authoritative. A peer or a later
       // catalog failure cannot revoke browser trust, even with the same code.
@@ -701,14 +780,14 @@ export class WebMachineSessionManager {
           if (missing && current === environment) this.environments.delete(targetId);
           if (this.activeTargetId === targetId) restorePrevious();
           this.disposeSession(targetId);
-        } else {
+        } else if (connecting || !this.keepPickedSession(session)) {
           this.releaseClient(session);
           session.parked = false;
           if (this.activeTargetId === targetId) this.activeTargetId = null;
           this.bindRecoveryToActiveSession();
         }
         this.emit();
-      } else if (activate && this.activeTargetId === null && !this.sessions.has(targetId)
+      } else if (activates() && this.activeTargetId === null && !this.sessions.has(targetId)
         && !this.userDisconnected.has(targetId)) {
         // A directory replacement may have disposed this dial before it settled.
         restorePrevious();
@@ -727,6 +806,8 @@ export class WebMachineSessionManager {
     options: WebMachineConnectOptions = {},
   ): Promise<WebMachineSessionSnapshot> {
     const background = options.background === true;
+    const activate = options.activate !== false && !background && !options.choice;
+    const picks = this.picks;
     // At the click, as in `connectEnvironment`: a Disconnect pressed while this
     // waits behind a background connect is newer, and it wins.
     const savedEnvironment = background ? null : this.findAccountMachineEnvironment(machine);
@@ -735,12 +816,16 @@ export class WebMachineSessionManager {
     if (inFlight && !(inFlight.background && !background)) {
       const snapshot = await inFlight.promise;
       // The connect in flight may be a background one; this caller wants it on screen.
-      if (options.activate !== false && !background) this.activateSession(snapshot.targetId);
+      if (activate && picks === this.picks) this.activateSession(snapshot.targetId);
       return snapshot;
     }
     // As in `connectEnvironment`: a person's connect runs its own after a
     // background flight, registered before the wait so later requests join it.
-    const connecting = afterFlight(inFlight, () => this.connectAccountMachineInternal(machine, options));
+    const connecting = afterFlight(inFlight, () => this.connectAccountMachineInternal(
+      machine,
+      options,
+      () => activate && picks === this.picks,
+    ));
     this.accountMachineConnects.set(machine.machineKey, { promise: connecting, background });
     try {
       return await connecting;
@@ -754,9 +839,9 @@ export class WebMachineSessionManager {
   private async connectAccountMachineInternal(
     machine: AdeAccountMachine,
     options: WebMachineConnectOptions,
+    activates: () => boolean,
   ): Promise<WebMachineSessionSnapshot> {
     const background = options.background === true;
-    const activate = options.activate !== false && !background;
     const existingEnvironment = this.findAccountMachineEnvironment(machine);
     if (existingEnvironment) return await this.connectAcceptedEnvironment(existingEnvironment.envId, options);
 
@@ -768,7 +853,8 @@ export class WebMachineSessionManager {
       // machine the user is waiting on, and it arrives before this session
       // exists to activate. A background pairing leaves the screen's machine
       // armed.
-      if (activate) bindProjectHostRecoveryClient(taken);
+      if (activates()) bindProjectHostRecoveryClient(taken);
+      if (options.choice) this.followChoice(options.choice, taken);
       // Held for this pairing until it becomes a session or fails, so a second
       // pairing meanwhile sees no room instead of failing to take a client.
       this.pairingClients += 1;
@@ -800,6 +886,7 @@ export class WebMachineSessionManager {
       pairedSession = session;
       session.projects = (await client.getProjectCatalog()).projects;
       session.lastStatus = client.getStatus();
+      const activate = activates();
       if (activate) this.activeTargetId = environment.envId;
       this.bindRecoveryToActiveSession();
       this.rememberCatalog(session);
@@ -808,6 +895,9 @@ export class WebMachineSessionManager {
       this.emit();
       return this.snapshotSession(session);
     } catch (error) {
+      if (pairedSession && this.sessions.get(pairedSession.targetId) === pairedSession && this.keepPickedSession(pairedSession)) {
+        throw error;
+      }
       if (pairedSession) {
         pairedSession.lastStatus = client.getStatus();
         this.releaseClient(pairedSession);
@@ -823,13 +913,29 @@ export class WebMachineSessionManager {
     }
   }
 
+  /**
+   * With a `choice`, the machine becomes the active one only when the project is
+   * open and the choice still counts. A replaced choice dials nothing, or asks
+   * the connected host for no switch, and gets the project as it is known. A
+   * switch already sent to the host ends there.
+   */
   async openProject(
     targetId: string,
     projectId: string,
+    { choice }: { choice?: WebMachineChoice } = {},
   ): Promise<{ session: WebMachineSessionSnapshot; project: SyncMobileProjectSummary }> {
-    let session = await this.connectEnvironment(targetId);
+    const picks = this.picks;
+    if (choice && !choice.isCurrent()) {
+      // Before the connect: that would end a Disconnect the person pressed.
+      const known = this.getSession(targetId);
+      const knownProject = known?.projects.find((entry) => entry.id === projectId);
+      if (!known || !knownProject) throw new WebMachineConnectSkipped("replaced");
+      return { session: known, project: knownProject };
+    }
+    let session = await this.connectEnvironment(targetId, { choice });
     let project = session.projects.find((entry) => entry.id === projectId) ?? null;
     if (!project) throw new Error("That project is no longer available on this machine.");
+    if (choice && !choice.isCurrent()) return { session, project };
     const pendingSwitch = this.projectSwitchTargets.get(targetId)?.projectId;
     // Back to the open project while a switch away is on its way: ask for it
     // again, or that switch would win over the later choice.
@@ -869,11 +975,13 @@ export class WebMachineSessionManager {
       this.rememberCatalog(record);
       project = record.projects.find((entry) => entry.id === projectId) ?? project;
       this.touch(record);
-      this.activeTargetId = targetId;
+      if (!choice && picks === this.picks) this.activeTargetId = targetId;
       this.bindRecoveryToActiveSession();
       this.emit();
       session = this.snapshotSession(record);
     }
+    const opened = this.sessions.get(targetId);
+    if (opened && choice?.isCurrent()) this.commitPick(opened);
     return { session, project };
   }
 
@@ -1032,6 +1140,8 @@ export class WebMachineSessionManager {
       lastProjectedSignature: "",
       projects: [],
       lastUsedAt: Date.now(),
+      picked: false,
+      catalogUnread: false,
       parked: false,
       resting: false,
       restTimer: null,
@@ -1084,6 +1194,7 @@ export class WebMachineSessionManager {
       }),
       client.onProjectCatalog((payload) => {
         if (!isAttached()) return;
+        session.catalogUnread = false;
         if (sameProjectCatalog(session.projects, payload.projects)) {
           if (this.unsavedCatalogs.has(session)) this.rememberCatalog(session);
           return;
@@ -1131,6 +1242,7 @@ export class WebMachineSessionManager {
       .filter((session) => (
         session.targetId !== this.activeTargetId
         && session.targetId !== this.protectedTargetId
+        && !(session.client === this.pendingChoice?.client && this.pendingChoice?.choice.isCurrent())
         && session.targetId !== nextTargetId
         && !this.environmentConnects.has(session.targetId)
         && !isMachineSlotHeld(session.targetId)
@@ -1209,7 +1321,7 @@ export class WebMachineSessionManager {
     const client = this.activeTargetId
       ? this.sessions.get(this.activeTargetId)?.client ?? null
       : null;
-    bindProjectHostRecoveryClient(client);
+    bindProjectHostRecoveryClient(this.pendingChoice?.choice.isCurrent() ? this.pendingChoice.client : client);
     this.syncBackgroundReconnectFlags();
   }
 
@@ -1221,7 +1333,8 @@ export class WebMachineSessionManager {
     for (const session of this.sessions.values()) {
       const client = session.client;
       if (!client || typeof client.setBackgroundReconnect !== "function") continue;
-      const isForeground = session.targetId === this.activeTargetId || session.targetId === this.protectedTargetId;
+      const isForeground = session.targetId === this.activeTargetId || session.targetId === this.protectedTargetId
+        || client === this.pendingChoice?.client;
       client.setBackgroundReconnect(!isForeground);
     }
   }
@@ -1280,6 +1393,7 @@ export class WebMachineSessionManager {
   }
 
   private releaseUnusedClient(client: AdeSyncClient): void {
+    if (this.pendingChoice?.client === client) this.pendingChoice = null;
     client.disconnect();
     if (!this.availableClients.includes(client)) this.availableClients.push(client);
   }
