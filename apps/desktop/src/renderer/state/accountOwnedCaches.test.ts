@@ -918,7 +918,7 @@ describe("persisted lane cache of another machine's copy", () => {
       { rootAppStoreApi },
       { publishAccountStatus },
     ] = await Promise.all([
-      import("../components/chat/AgentChatPane"),
+      import("../components/chat/lockedSessionSummaryCache"),
       import("./cloudTranscriptDiskCache"),
       import("./appStore"),
       import("../lib/account"),
