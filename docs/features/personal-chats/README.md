@@ -192,6 +192,13 @@ chat keeps its own destination. Opening Home or a project, cancelling or
 signing out supersedes the pending choice. A project switch already sent
 to the host may finish, but it cannot take focus after a newer choice.
 
+Desktop keeps the selected computer through a disconnect or a restart.
+Until it reconnects, the draft keeps its attachments and selections. The
+picker lets the user explicitly choose another computer. A personal draft
+saved by an older version may name only the window's project as the file
+owner. Keep those files visible by name and require reattachment before
+previewing or sending them. A project pin cannot identify their computer.
+
 An unsent draft stays mounted across machine changes. The file owner in
 `ChatPaneScope.attachmentBinding` identifies the computer that holds the
 files. Use this binding only for files. `useDraftAttachmentTransfer` copies

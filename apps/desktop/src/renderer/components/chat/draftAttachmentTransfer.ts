@@ -318,9 +318,19 @@ export function useDraftAttachmentTransfer(args: {
   const interrupted = interruptedIds && attachmentDraftIdsRef.current.some((id) => interruptedIds.has(id));
   const [pendingPaths, setPendingPaths] = useState<ReadonlySet<string> | null>(null);
   const [transferFailure, setBlockedReason] = useState<string | null>(null);
+  const hasMachineOwnedDraftContent = attachments.some((attachment) => !isPortableDraftAttachment(attachment))
+    || visualContextCount > 0;
+  // Older personal drafts stored the window's project (or nothing), which
+  // cannot identify the machine that staged a file. Never read a guessed
+  // path, discard the chip, or send it on the newly selected computer.
+  const unknownPersonalOwner = enabled && scopeReady && hasMachineOwnedDraftContent
+    && Boolean(personalAttachmentMachineId(machine.binding))
+    && !personalAttachmentMachineId(attachmentOwnerBindingRef.current);
   const blockedReason = interrupted
     ? "The account changed. Remove the affected attachments and attach them again."
-    : transferFailure;
+    : unknownPersonalOwner
+      ? "This draft doesn’t say which computer holds its files. Remove and reattach the files or selections before sending."
+      : transferFailure;
 
   // Invalidate before a late promise can land between commit and passive
   // effects. A target that disappears while reconnecting also ends the run.
@@ -362,15 +372,17 @@ export function useDraftAttachmentTransfer(args: {
   useEffect(() => {
     if (!blockedReason) return;
     if (interrupted) setError(blockedReason);
+    else if (unknownPersonalOwner) setError({ kind: "hint", message: blockedReason });
     return () => setError((current) => current === blockedReason ? null : current);
-  }, [blockedReason, interrupted, setError]);
+  }, [blockedReason, interrupted, setError, unknownPersonalOwner]);
 
   useEffect(() => {
     const copies = copiesRef.current;
     for (const file of copies.keys()) {
       if (!attachments.includes(file)) copies.delete(file);
     }
-    if (interrupted) {
+    if (interrupted || unknownPersonalOwner) {
+      lastTransferAttemptRef.current = null;
       setPendingPaths(null);
       setBlockedReason(null);
       return;
@@ -390,8 +402,6 @@ export function useDraftAttachmentTransfer(args: {
       return;
     }
     const currentMachine = { ...machine, scopeKey };
-    const hasMachineOwnedDraftContent = attachments.some((attachment) => !isPortableDraftAttachment(attachment))
-      || visualContextCount > 0;
     let previousMachine = previousMachineRef.current;
     if (!previousMachine || previousMachine.scopeKey !== currentMachine.scopeKey) {
       copies.clear();
@@ -449,6 +459,9 @@ export function useDraftAttachmentTransfer(args: {
       && ownerBinding?.key !== currentMachine.binding.key
       && (lastTransferAttemptRef.current?.key !== transferAttemptKey || lastTransferAttemptRef.current.list !== attachments);
     previousMachineRef.current = currentMachine;
+    // A restored personal draft can first render without a connection. When
+    // its owner comes back, even files without a retained source stay put.
+    if (personalAttachmentMachineId(ownerBinding) && ownerBinding?.key === currentMachine.binding.key) return;
     if (!machineChanged && !restoredContentNeedsTransfer) return;
 
     const {
@@ -589,6 +602,7 @@ export function useDraftAttachmentTransfer(args: {
     clearVisualContext,
     enabled,
     getLinkedVisualAttachmentPaths,
+    hasMachineOwnedDraftContent,
     interrupted,
     machine,
     replaceAttachmentPaths,
@@ -596,6 +610,7 @@ export function useDraftAttachmentTransfer(args: {
     scopeKey,
     setAttachments,
     setError,
+    unknownPersonalOwner,
     visualContextCount,
   ]);
 

@@ -138,6 +138,7 @@ export function PersonalChatsPage({
     draftOptions,
     draftOptionId,
     draftMachineId,
+    draftMachineUnavailable,
     selectDraft,
     draftSwitchingTo,
     boundMachineId,
@@ -215,9 +216,11 @@ export function PersonalChatsPage({
   const selectedTarget = selectedId ? parseMachineScopedId(selectedId) : null;
   const selectedSessionId = selectedTarget?.id ?? null;
   const paneMachineId = selectedTarget?.machineId ?? draftMachineId;
+  const draftOffline = !selectedTarget && draftMachineUnavailable;
   const paneTargetKey = paneMachineId ? personalChatsMachineTargetKey(paneMachineId) : "web:pending";
   const { chatScope, catalog, availableModelIds, providerUnavailable } = usePersonalChatPaneScope(paneTargetKey, {
     machineId: paneMachineId,
+    enabled: !draftOffline,
     machineName: machines.find((machine) => machine.id === paneMachineId)?.name ?? null,
     onError: setError,
   });
@@ -687,6 +690,7 @@ export function PersonalChatsPage({
                 // An open chat goes to its own machine, whatever is picked for a new one.
                 sendBlockedReason={selectedSessionId ? null : draftSwitchingTo
                   ? `Connecting to ${draftSwitchingTo}…`
+                  : draftOffline ? "Reconnect or choose another computer before sending."
                   : paneMachineId ? null : "Connect to a computer before sending."}
                 composerHandleRef={composerRef}
                 emptyStateAccessory={(
