@@ -114377,21 +114377,16 @@ export function createAgentChatService(args: {
    * returns — new runtime branches here need no size handling of their own.
    */
   const collectSubagentTranscript = async (
-    {
-      sessionId,
-      agentId,
-      taskId,
-      laneId,
-      limit,
-      offset,
-    }: AgentChatSubagentTranscriptArgs,
+    input: AgentChatSubagentTranscriptArgs,
     signal?: AbortSignal,
   ): Promise<AgentChatSubagentTranscriptMessage[] | null> => {
-    const normalizedSessionId = sessionId.trim();
-    const normalizedAgentId = agentId.trim();
-    const normalizedTaskId = taskId?.trim() || null;
-    if (!normalizedSessionId.length) throw new AdeExpectedError("sessionId is required.", "user");
-    if (!normalizedAgentId.length) throw new AdeExpectedError("agentId is required.", "user");
+    // Generic action calls can omit the payload or send untyped IDs.
+    const normalizedSessionId = trimLine(input?.sessionId);
+    const normalizedAgentId = trimLine(input?.agentId);
+    if (!normalizedSessionId) throw new AdeExpectedError("sessionId is required.", "user");
+    if (!normalizedAgentId) throw new AdeExpectedError("agentId is required.", "user");
+    const normalizedTaskId = trimLine(input.taskId);
+    const { laneId, limit, offset } = input;
     const managed = managedSessions.get(normalizedSessionId);
     const runtimeKind = managed?.runtime?.kind ?? null;
     const offline = managed ? null : readPersistedState(normalizedSessionId);
@@ -114695,7 +114690,7 @@ export function createAgentChatService(args: {
     const laneFallback = managed?.laneWorktreePath
       ? { dir: managed.laneWorktreePath }
       : await resolveClaudeSessionLaneFallback(
-        laneId ?? pointer?.laneId ?? managed?.session.laneId ?? null,
+        trimLine(laneId) ?? pointer?.laneId ?? managed?.session.laneId ?? null,
       );
     const sdkMessages = await (await loadClaudeSdk()).getSubagentMessages(claudeSessionId, normalizedAgentId, {
       ...(laneFallback.dir ? { dir: laneFallback.dir } : {}),
