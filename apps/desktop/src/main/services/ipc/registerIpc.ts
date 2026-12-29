@@ -4024,9 +4024,6 @@ export function registerIpc({
     content: Buffer,
     filename: string,
   ): Promise<{ path: string }> => {
-    if (content.byteLength === 0) {
-      throw new Error("Temporary attachment data is empty.");
-    }
     if (content.byteLength > MAX_TEMP_ATTACHMENT_BYTES) {
       throw new Error(legacyAttachmentCapMessage("Temporary attachments"));
     }

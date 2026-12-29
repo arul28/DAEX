@@ -163,6 +163,37 @@ describe("draftService", () => {
     expect(listDrafts(db)).toEqual([]);
   });
 
+  it("preserves valid attachments when reading an older mixed row containing a legacy held path", () => {
+    db.run(
+      `
+        insert into prompt_stashes(
+          id, text, attachments_json, attachment_origin_site_id, provider, model_id, created_at
+        )
+        values (?, ?, ?, ?, null, null, ?)
+      `,
+      [
+        "legacy-mixed-held",
+        "older mixed draft",
+        JSON.stringify([
+          { path: "ade-held:legacy-1/stale.png", type: "image" },
+          localImage,
+          portableImage,
+        ]),
+        db.sync.getSiteId(),
+        "2026-07-28T12:00:00.000Z",
+      ],
+    );
+
+    expect(getDraft(db, "legacy-mixed-held")).toMatchObject({
+      id: "legacy-mixed-held",
+      attachments: [localImage, portableImage],
+      attachmentCount: 2,
+      attachmentsAvailable: true,
+    });
+    expect(listDraftAttachmentPaths(db)).toEqual(new Set([localImage.path]));
+    expect(claimDraft(db, "legacy-mixed-held")?.attachments).toEqual([localImage, portableImage]);
+  });
+
   it("preserves multi-image and duplicate attachment entries through save, list, protection, and claim", () => {
     const secondImage = { path: "/source/.daex/attachments/annotated.png", type: "image" as const };
     const created = createDraft(db, {

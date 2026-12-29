@@ -1681,7 +1681,7 @@ import {
   writeRootFullAccessAllowed,
   type RootFullAccessState,
 } from "./claudeRootFullAccess";
-import { canonicalizePosixPath, pathKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
+import { canonicalizePosixPath, isPathInside, pathKey, pathsEqual, sameSocketEndpoint } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, userProcessEnv } from "../shared/hostRuntimeEnv";
 import { isProviderDisabled } from "../../../shared/providerEnablement";
 import { isProviderOffHere } from "../ai/providerOffHere";
@@ -120590,33 +120590,53 @@ ${schedule.prompt}`
         ) {
           for (const filePath of listDraftAttachmentPaths(
             draftDb as Pick<AdeDb, "get" | "all" | "run"> & Partial<Pick<AdeDb, "sync">>,
+            { failClosedOnMissingSiteId: true },
           )) {
             protectedAttachmentPaths.add(pathKey(resolveProjectAttachmentPath(filePath)));
             protectedAttachmentPaths.add(canonicalAttachmentPathKey(filePath));
           }
         }
-        const cleanupDir = (dirPath: string) => {
-          if (!isAtOwnPlace(projectRoot, dirPath)) return;
+        const hasProtectedPaths = protectedAttachmentPaths.size > 0;
+        const directoryContainsProtectedPath = (dirPath: string): boolean => {
+          if (!hasProtectedPaths) return false;
+          const resolvedKey = pathKey(path.resolve(dirPath));
+          let canonicalKey: string | null = null;
+          for (const protectedKey of protectedAttachmentPaths) {
+            if (isPathInside(protectedKey, resolvedKey)) return true;
+            canonicalKey ??= canonicalAttachmentPathKey(dirPath);
+            if (isPathInside(protectedKey, canonicalKey)) return true;
+          }
+          return false;
+        };
+        const cleanupDir = (dirPath: string, verifyOwnPlace: boolean) => {
+          if (verifyOwnPlace && !isAtOwnPlace(projectRoot, dirPath)) return;
           const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
           for (const entry of fs.readdirSync(dirPath)) {
             try {
               const filePath = path.join(dirPath, entry);
-              if (
-                protectedAttachmentPaths.has(pathKey(path.resolve(filePath)))
-                || protectedAttachmentPaths.has(canonicalAttachmentPathKey(filePath))
-              ) continue;
-              const stat = fs.statSync(filePath);
-              if (stat.mtimeMs < cutoff) {
-                fs.rmSync(filePath, { recursive: true, force: true });
+              const lstat = fs.lstatSync(filePath);
+              if (lstat.mtimeMs >= cutoff) continue;
+              if (lstat.isDirectory() && !lstat.isSymbolicLink()) {
+                if (directoryContainsProtectedPath(filePath)) {
+                  cleanupDir(filePath, false);
+                  continue;
+                }
+              } else if (hasProtectedPaths) {
+                const resolvedKey = pathKey(path.resolve(filePath));
+                if (
+                  protectedAttachmentPaths.has(resolvedKey)
+                  || protectedAttachmentPaths.has(canonicalAttachmentPathKey(filePath))
+                ) continue;
               }
+              fs.rmSync(filePath, { recursive: true, force: true });
             } catch {
               // Best-effort cleanup only.
             }
           }
         };
 
-        cleanupDir(projectAttachmentsDir(projectRoot));
-        cleanupDir(path.join(resolveAdeLayout(projectRoot).tmpDir, "agent-chat-attachments"));
+        cleanupDir(projectAttachmentsDir(projectRoot), true);
+        cleanupDir(path.join(resolveAdeLayout(projectRoot).tmpDir, "agent-chat-attachments"), true);
       } catch { /* ignore */ }
     },
     setComputerUseArtifactBrokerService(svc: ComputerUseArtifactBrokerService) {

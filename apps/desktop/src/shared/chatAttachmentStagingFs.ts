@@ -273,7 +273,9 @@ export async function stageAttachmentBytes(args: {
   filename?: string | null;
   attachmentsDir: string;
 }): Promise<{ path: string }> {
-  if (args.content.byteLength === 0) {
+  const namedExtension = resolveStagedAttachmentExtension(args.filename, null);
+  const isImageOrDefaultExtension = !namedExtension || Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[namedExtension]);
+  if (args.content.byteLength === 0 && isImageOrDefaultExtension) {
     throw new Error("Temporary attachment data is empty.");
   }
   const baseDir = path.resolve(args.attachmentsDir);
@@ -289,8 +291,9 @@ export async function stageAttachmentBytes(args: {
       if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
     }
   }
-  const namedExtension = resolveStagedAttachmentExtension(args.filename, null);
-  const extension = resolveSniffedImageExtension(args.content, namedExtension)
+  const extension = (isImageOrDefaultExtension
+    ? resolveSniffedImageExtension(args.content, namedExtension)
+    : null)
     ?? (namedExtension || ".png");
   const destPath = stagedAttachmentDestPath(baseDir, extension);
   await fs.promises.writeFile(destPath, args.content);
