@@ -52,22 +52,21 @@ export function useAttachedTerminalShells(
   pinRef.current = runtimePin;
   const pinKey = runtimePin?.key ?? null;
   const firstReadRef = useRef<{ chatKey: string; dueAt: number } | null>(null);
-  const lastReadRef = useRef<{ chatKey: string; at: number } | null>(null);
-  const parkedAtRef = useRef<number | null>(pageShown ? null : Date.now());
-  const dirtyWhileParkedRef = useRef(false);
+  const lastReadRef = useRef<{
+    chatKey: string;
+    epoch: number;
+    panelCount: number | null;
+    refreshKey: unknown;
+    at: number;
+  } | null>(null);
+  const detachedWhileParkedRef = useRef(false);
   const active = enabled && Boolean(owner);
   const live = active && pageShown;
 
   const [epoch, setEpoch] = useState(0);
   useEffect(() => {
-    if (!pageShown) {
-      if (parkedAtRef.current == null) parkedAtRef.current = Date.now();
-      return;
-    }
-    const parkedAt = parkedAtRef.current;
-    parkedAtRef.current = null;
-    if (parkedAt != null && !isFreshSince(parkedAt)) {
-      dirtyWhileParkedRef.current = true;
+    if (!pageShown && lastReadRef.current != null) {
+      detachedWhileParkedRef.current = true;
     }
   }, [pageShown]);
 
@@ -99,21 +98,27 @@ export function useAttachedTerminalShells(
     const pin = pinRef.current;
     if (!terminal?.list || !pin) return undefined;
     const chatKey = `${pinKey}\u0000${owner}`;
-    if (
-      !dirtyWhileParkedRef.current
-      && epoch === 0
-      && lastReadRef.current?.chatKey === chatKey
-      && isFreshSince(lastReadRef.current.at)
-    ) {
+    const last = lastReadRef.current;
+    const explicitTriggerChanged = last != null && (
+      last.epoch !== epoch
+      || last.panelCount !== panelCount
+      || !Object.is(last.refreshKey, refreshKey)
+    );
+    const needsRead = !last
+      || last.chatKey !== chatKey
+      || explicitTriggerChanged
+      || detachedWhileParkedRef.current
+      || !isFreshSince(last.at);
+    if (!needsRead) {
       return undefined;
     }
     let cancelled = false;
     const readShells = () => {
-      dirtyWhileParkedRef.current = false;
       void terminal.list({ chatSessionId: owner, limit: 20 }, pin)
         .then((sessions) => {
           if (cancelled) return;
-          lastReadRef.current = { chatKey, at: Date.now() };
+          detachedWhileParkedRef.current = false;
+          lastReadRef.current = { chatKey, epoch, panelCount, refreshKey, at: Date.now() };
           setTitlesState({
             owner,
             titles: sessions

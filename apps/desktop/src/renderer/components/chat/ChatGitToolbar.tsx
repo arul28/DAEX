@@ -310,7 +310,12 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   const pageShown = useProjectPageShown();
   const pageShownRef = React.useRef(pageShown);
   pageShownRef.current = pageShown;
+  const projectRootRef = React.useRef(projectRoot);
+  projectRootRef.current = projectRoot;
+  const prListBindingKeyRef = React.useRef(prListBindingKey);
+  prListBindingKeyRef.current = prListBindingKey;
   const parkedAtRef = React.useRef<number | null>(pageShown ? null : Date.now());
+  const detachedSinceReadRef = React.useRef(false);
   const prReadPendingRef = React.useRef(false);
 
   const refreshPrRef = React.useRef(refreshPr);
@@ -332,20 +337,33 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
       return;
     }
     prReadPendingRef.current = false;
+    detachedSinceReadRef.current = false;
     void refreshPr();
   }, [refreshPr]);
 
   // When a parked surface comes back to the front, run any deferred read or
-  // revalidate if parked past the freshness window (zero work while parked).
+  // catch up once after `prs.onEvent` was detached while hidden (zero work
+  // while parked).
   useEffect(() => {
     if (!pageShown) {
       if (parkedAtRef.current == null) parkedAtRef.current = Date.now();
+      detachedSinceReadRef.current = true;
       return;
     }
     const parkedAt = parkedAtRef.current;
     parkedAtRef.current = null;
-    if (prReadPendingRef.current || (parkedAt != null && !isFreshSince(parkedAt))) {
+    const wasDetached = detachedSinceReadRef.current;
+    const expired = parkedAt != null && !isFreshSince(parkedAt);
+    if (prReadPendingRef.current || wasDetached || expired) {
       prReadPendingRef.current = false;
+      detachedSinceReadRef.current = false;
+      if (wasDetached || expired) {
+        invalidatePrListCache({
+          projectRoot: projectRootRef.current,
+          pin: runtimePinRef.current,
+          bindingKey: prListBindingKeyRef.current,
+        });
+      }
       void refreshPrRef.current();
     }
   }, [pageShown]);

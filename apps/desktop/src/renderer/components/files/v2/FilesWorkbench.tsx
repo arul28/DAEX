@@ -60,6 +60,7 @@ import {
 } from "./filesTreeCache";
 import { resolveViewerKind } from "./viewerRegistry";
 import { getCachedFileContent, invalidateFileContent, primeFileContent, sameFileContent } from "./useFileContent";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { forgetRecentFilesUnder, getRecentFiles, isNestedFilePath, pruneMissingRootRecentFiles, recordRecentFile } from "./recentFiles";
 import { EditorGroups } from "./EditorGroups";
 import { EditorSaveProvider } from "./EditorSaveProvider";
@@ -254,7 +255,7 @@ function FilesNoComputerState() {
 function FilesWorkbenchOnCopy({
   preferredLaneId,
   embedded,
-  active = true,
+  active: activeProp = true,
   externalOpenPath,
   externalOpenNonce,
   externalOpenLine,
@@ -267,6 +268,8 @@ function FilesWorkbenchOnCopy({
   baseCopy: OpenProjectBinding;
   baseRootPath: string;
 }) {
+  const pageShown = useProjectPageShown();
+  const active = activeProp && pageShown;
   /**
    * The machine this workbench is currently reading from, when that is NOT the
    * machine the project tab is bound to. Set by a navigation request that came
@@ -1298,8 +1301,15 @@ function FilesWorkbenchOnCopy({
   }, [active, files, isTabDirty, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, watchedWorkspaceIdsKey]);
 
   /* ---- Open file ---- */
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const groupsStateRef = useRef(groupsState);
+  groupsStateRef.current = groupsState;
+  const wasActiveRef = useRef(active);
+  const parkedRevalidateTabIdsRef = useRef<Set<string>>(new Set());
+
   const revalidateOpenedFile = useCallback(
-    async (revalidateWorkspaceId: string, path: string, painted: FileContent) => {
+    async (revalidateWorkspaceId: string, path: string, painted?: FileContent | null) => {
       // Never discard unsaved edits, and never overwrite the cached payload
       // behind them — this runs before the read so a dirty tab costs nothing.
       const tabId = editorTabId(revalidateWorkspaceId, path);
@@ -1314,14 +1324,42 @@ function FilesWorkbenchOnCopy({
         // the cache with a failure. The next explicit read surfaces the error.
         return;
       }
-      if (!isReadStillOwned(copyKey, readStamp)) return;
-      if (sameFileContent(painted, fresh)) return;
+      if (!isReadStillOwned(copyKey, readStamp) || filesRef.current !== files) return;
+      if (painted && sameFileContent(painted, fresh)) return;
       if (isTabDirty(tabId)) return; // Dirtied while we waited.
       primeFileContent(files, revalidateWorkspaceId, path, fresh);
+      if (!allOpenTabsRef.current.some((candidate) => candidate.id === tabId)) return;
       setReloadTokensByTabId((prev) => ({ ...prev, [tabId]: (prev[tabId] ?? 0) + 1 }));
     },
     [files, isTabDirty],
   );
+
+  // While parked, OS/file watchers are torn down so retained clean editors can
+  // miss external edits. Record open tabs on park and revalidate visible clean
+  // tabs on return (inactive clean tabs revalidate when activated).
+  useEffect(() => {
+    if (!active) {
+      if (wasActiveRef.current) {
+        for (const tab of allOpenTabsRef.current) {
+          parkedRevalidateTabIdsRef.current.add(tab.id);
+        }
+      }
+      wasActiveRef.current = false;
+      return;
+    }
+    if (wasActiveRef.current) return;
+    wasActiveRef.current = true;
+    const seen = new Set<string>();
+    for (const group of Object.values(groupsStateRef.current.groups)) {
+      const visibleTab = group.tabs.find((candidate) => candidate.id === group.activeTabId);
+      if (!visibleTab || seen.has(visibleTab.id)) continue;
+      seen.add(visibleTab.id);
+      if (!parkedRevalidateTabIdsRef.current.delete(visibleTab.id)) continue;
+      if (isTabDirty(visibleTab.id)) continue;
+      const painted = getCachedFileContent(files, visibleTab.workspaceId, visibleTab.path);
+      void revalidateOpenedFile(visibleTab.workspaceId, visibleTab.path, painted);
+    }
+  }, [active, files, isTabDirty, revalidateOpenedFile]);
 
   const openFile = useCallback(
     async (path: string, opts: { preview?: boolean; line?: number; column?: number } = {}) => {
@@ -1368,6 +1406,7 @@ function FilesWorkbenchOnCopy({
           preview: opts.preview ?? true,
           pinned: false,
         };
+        parkedRevalidateTabIdsRef.current.delete(tab.id);
         applyGroups((s) => openInGroup(s, s.activeGroupId, tab, { preview: opts.preview ?? true }));
         recordRecentFile(recentSessionKey, path);
       } catch (err) {
@@ -1385,8 +1424,12 @@ function FilesWorkbenchOnCopy({
         setWorkspaceId(tab.workspaceId);
         setSelectedNodePath(tab.path);
       }
+      if (tab && parkedRevalidateTabIdsRef.current.delete(tab.id) && !isTabDirty(tab.id)) {
+        const painted = getCachedFileContent(files, tab.workspaceId, tab.path);
+        void revalidateOpenedFile(tab.workspaceId, tab.path, painted);
+      }
     },
-    [allOpenTabs, applyGroups],
+    [allOpenTabs, applyGroups, files, isTabDirty, revalidateOpenedFile],
   );
 
   const openExternalPathRequest = useCallback(

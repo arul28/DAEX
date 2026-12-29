@@ -690,6 +690,7 @@ import { cloudKeptLaneSizeToAsk } from "../cloudLane/cloudLanesWithoutComputer";
 import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudAccountNow, useCloudAccount, useCloudAccountPhonePriced } from "../../state/cloudAccountStore";
 import { readCloudPhoneStatus, useCloudPhoneForAd, useCloudPhoneHeldBy } from "../../state/cloudPhoneLive";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { noteCloudAdsSent, noteCloudAdsSentInChat, type CloudAdsProofTarget } from "../../state/cloudAdsSent";
 import { useFollowLaneMoves } from "../cloudLane/useFollowLaneMoves";
 import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
@@ -5724,7 +5725,7 @@ function AgentChatPaneContent({
   popupHost,
   layoutVariant = "standard",
   isTileActive = true,
-  isTileVisible = isTileActive,
+  isTileVisible: isTileVisibleProp = isTileActive,
   preloadHistory = false,
   shouldAutofocusComposer = false,
   draftContextTargetId = null,
@@ -5921,6 +5922,8 @@ function AgentChatPaneContent({
   inlineDraftLayout?: boolean;
   ambientTurnContext?: () => string | null;
 }) {
+  const pageShown = useProjectPageShown();
+  const isTileVisible = isTileVisibleProp && pageShown;
   const onDraftLaunched = popupHost?.onDraftLaunched;
   const onParallelLaunched = popupHost?.onParallelLaunched;
   const popupDraftLayout = popupHost != null;
@@ -9618,23 +9621,30 @@ function AgentChatPaneContent({
   // that drives it names the chat that started it or made its latest call).
   // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a
   // phone that closed shortly before the reply finished ("Side chat v2").
-  const phonePriced = useCloudAccountPhonePriced(!sponsoredSlotHidden && renderedSessionId != null);
-  const heldPhoneId = useCloudPhoneHeldBy(sponsoredSlotHidden ? null : renderedSessionId, phonePriced);
-  const adPhoneId = useCloudPhoneForAd(sponsoredSlotHidden ? null : renderedSessionId, phonePriced);
+  const phonePriced = useCloudAccountPhonePriced(isTileVisible && !sponsoredSlotHidden && renderedSessionId != null);
+  const heldPhoneId = useCloudPhoneHeldBy(isTileVisible && !sponsoredSlotHidden ? renderedSessionId : null, phonePriced);
+  const adPhoneId = useCloudPhoneForAd(isTileVisible && !sponsoredSlotHidden ? renderedSessionId : null, phonePriced);
   // Only the brain that drives the phone names its chat. The chat reads the
   // phone through its own machine when it opens, when each turn ends, and
   // lightly while a turn runs if no phone is held yet (catches mid-turn Cloud
   // iPhone starts like "Side chat v2" so timed/reply cards fire right away).
   const renderedChatPinRef = useRef(renderedChatRuntimePin);
   renderedChatPinRef.current = renderedChatRuntimePin;
-  const phoneReadAtTurnEnd = phonePriced
+  const phonePollHiddenRef = useRef(!isTileVisible);
+  const phoneReadAtTurnEnd = isTileVisible
+    && phonePriced
     && renderedSessionId != null
     && !sponsoredSlotHidden
     && renderedChatPinKey != null
     // ADE Cloud as a machine has no brain to ask (a computer's own pin does).
     && !isAdeCloudBinding(renderedChatRuntimePin);
   useEffect(() => {
-    if (!phoneReadAtTurnEnd) return;
+    if (!phoneReadAtTurnEnd) {
+      if (!isTileVisible) phonePollHiddenRef.current = true;
+      return;
+    }
+    const returningFromHidden = phonePollHiddenRef.current;
+    phonePollHiddenRef.current = false;
     const readPhone = () => {
       void readCloudPhoneStatus(renderedChatPinRef.current).catch((error: unknown) => {
         console.warn("[chat] cloud phone status read failed", error);
@@ -9646,6 +9656,7 @@ function AgentChatPaneContent({
     }
     if (heldPhoneId != null) return;
     let live = true;
+    let firstTimer: number | null = null;
     let intervalId: number | null = null;
     const poll = () => {
       if (!live || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
@@ -9654,18 +9665,23 @@ function AgentChatPaneContent({
     const onVisibility = () => {
       if (live && typeof document !== "undefined" && document.visibilityState === "visible") readPhone();
     };
-    const firstTimer = window.setTimeout(() => {
+    if (returningFromHidden) {
       poll();
       intervalId = window.setInterval(poll, 25_000);
-    }, 12_000);
+    } else {
+      firstTimer = window.setTimeout(() => {
+        poll();
+        intervalId = window.setInterval(poll, 25_000);
+      }, 12_000);
+    }
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     return () => {
       live = false;
-      window.clearTimeout(firstTimer);
+      if (firstTimer != null) window.clearTimeout(firstTimer);
       if (intervalId != null) window.clearInterval(intervalId);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [phoneReadAtTurnEnd, renderedSessionId, renderedChatPinKey, turnActive, heldPhoneId]);
+  }, [isTileVisible, phoneReadAtTurnEnd, renderedSessionId, renderedChatPinKey, turnActive, heldPhoneId]);
   const cloudAdsProofRef = useRef<CloudAdsProofTarget>({ sessionId: null, instanceId: null, phoneId: null });
   cloudAdsProofRef.current = sponsoredSlotHidden
     ? { sessionId: null, instanceId: null, phoneId: null }
@@ -20589,7 +20605,7 @@ function AgentChatPaneContent({
     const watchFn = window.ade.ai.cursorCloudWatchMirror;
     // The mirror runs on the chat's machine.
     const watchPin = chatRuntimePinRef.current;
-    if (!sessionId || !agentId || subagentView || typeof watchFn !== "function" || !watchPin) return;
+    if (!isTileVisible || !sessionId || !agentId || subagentView || typeof watchFn !== "function" || !watchPin) return;
 
     let watching = false;
     const sync = () => {
@@ -20606,6 +20622,7 @@ function AgentChatPaneContent({
     };
   }, [
     chatRuntimePinKey,
+    isTileVisible,
     selectedSession?.cursorCloudAgentId,
     selectedSession?.sessionId,
     subagentView,
@@ -26711,7 +26728,7 @@ function AgentChatPaneContent({
   const newestSessionKey = `${sessions[0]?.sessionId ?? ""}:${sessions[0]?.modelId ?? ""}`;
   const launchDefaultsLoadedForKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (launchDefaultsBindingKey == null || lockSessionId) return undefined;
+    if (!isTileVisible || launchDefaultsBindingKey == null || lockSessionId) return undefined;
     let cancelled = false;
     // A new target machine starts from nothing: the previous machine's
     // defaults must never seed this one's draft, even when it cannot answer.
@@ -26765,7 +26782,7 @@ function AgentChatPaneContent({
       window.removeEventListener("focus", load);
       offAccount?.();
     };
-  }, [initialNativeControls, launchDefaultsBindingKey, lockSessionId, newestSessionKey]);
+  }, [initialNativeControls, isTileVisible, launchDefaultsBindingKey, lockSessionId, newestSessionKey]);
   /**
    * Catalog, auth, and model rows follow the machine that will RUN the turn —
    * the prompt-box picker or the chat's owner — not the global project tab.

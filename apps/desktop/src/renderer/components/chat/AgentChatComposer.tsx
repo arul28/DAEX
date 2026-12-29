@@ -1411,9 +1411,10 @@ function ComposerIdleSendButton({
   launchBlockedReason?: string | null;
 }) {
   const { caretRef, menuOpen, setMenuOpen } = useComposerSplitMenu("[data-idle-send-menu]");
+  const idleSendMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!menuOpen) return;
-    const first = document.querySelector<HTMLElement>("[data-idle-send-menu]")
+    const first = idleSendMenuRef.current
       ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
       ?? null;
     (first ?? caretRef.current)?.focus();
@@ -1505,6 +1506,7 @@ function ComposerIdleSendButton({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={idleSendMenuRef}
               data-idle-send-menu
               role="menu"
               aria-label="Send options"
@@ -1608,9 +1610,10 @@ function ComposerOverflowMenu({
   // at the prompt box edge and simply cannot be read. Every other composer
   // popover portals to the body for this reason; this one now does too.
   const { caretRef, menuOpen: open, setMenuOpen: setOpen } = useComposerSplitMenu("[data-composer-overflow-menu]");
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    const menu = document.querySelector<HTMLElement>("[data-composer-overflow-menu]");
+    const menu = overflowMenuRef.current;
     const preferred = menu?.querySelector<HTMLButtonElement>(
       '[role="menuitemcheckbox"][aria-checked="true"]:not(:disabled)',
     );
@@ -1705,6 +1708,7 @@ function ComposerOverflowMenu({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={overflowMenuRef}
               data-composer-overflow-menu
               role="menu"
               aria-label="More composer controls"
@@ -2113,8 +2117,21 @@ const COMPOSER_MENU_GAP = 8;
  * `PermissionModePicker` and `AnchoredMenu` do, so a box low in a DAEX window
  * keeps its menus above and a menu flipped below goes back once there is room.
  */
-function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttributes<HTMLDivElement> & { anchor: HTMLElement }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
+function ComposerFixedMenu({
+  anchor,
+  menuRef: externalMenuRef,
+  style,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLDivElement> & {
+  anchor: HTMLElement;
+  menuRef?: React.MutableRefObject<HTMLDivElement | null>;
+}) {
+  const internalMenuRef = useRef<HTMLDivElement | null>(null);
+  const setMenuNode = useCallback((node: HTMLDivElement | null) => {
+    internalMenuRef.current = node;
+    if (externalMenuRef) externalMenuRef.current = node;
+  }, [externalMenuRef]);
   const [below, setBelow] = useState(false);
   const [placement, setPlacement] = useState(0);
   useEffect(() => {
@@ -2125,7 +2142,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   // At each placement (its content drawn again, a resize) the anchor and the
   // menu's height are read where they are now.
   useLayoutEffect(() => {
-    const menu = menuRef.current;
+    const menu = internalMenuRef.current;
     if (!menu) return;
     const rect = anchor.getBoundingClientRect();
     const topIfAbove = rect.top - COMPOSER_MENU_GAP - menu.getBoundingClientRect().height;
@@ -2133,7 +2150,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   }, [anchor, children, placement]);
   return (
     <div
-      ref={menuRef}
+      ref={setMenuNode}
       {...rest}
       style={{
         ...fixedMenuAboveAnchorStyle(anchor.getBoundingClientRect(), { width: COMPOSER_COMPACT_MENU_WIDTH, align: "end", gap: COMPOSER_MENU_GAP, below }),
@@ -3753,6 +3770,7 @@ function AgentChatComposerImpl({
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const attachmentTrayRef = useRef<HTMLDivElement | null>(null);
+  const composerFooterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const richEditorRef = useRef<HTMLDivElement | null>(null);
   // Closes on every draft change; a plain `useState` rendered the composer a
@@ -11259,7 +11277,7 @@ function AgentChatComposerImpl({
           <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">{cardStopButton}</div>
         ) : undefined
       ) : (
-        <div className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
+        <div ref={composerFooterRef} className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
           {parallelLaunchPanel}
           <div className="flex min-w-0 items-center gap-1">
           {/* Left: permission + model controls */}
@@ -11286,16 +11304,22 @@ function AgentChatComposerImpl({
           /> : null}
 
           {scheduleRequest && scheduledSendContext ? (() => {
-            // Anchored to the send caret, so scheduling reads as a send mode
-            // rather than a separate panel appearing from nowhere.
-            const anchor = document.querySelector<HTMLButtonElement>(
-              '[data-testid="composer-send-mode-button"]',
-            )
-              // The idle send caret does not exist during a running turn, and
-              // the wrapper only exists in the empty-state hero. The dock is
-              // present in the active-chat surface the drafts list is used from.
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-dock]')
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-wrapper]');
+            // Anchored to this composer's own send caret (never a global query
+            // that could hit an earlier parked project surface).
+            const footer = composerFooterRef.current;
+            const editor = richEditorRef.current;
+            const textarea = textareaRef.current;
+            const composerContainer = footer?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? footer?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? footer;
+            const anchor = footer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer
+              ?? null;
             if (!anchor) return null;
             return (
               <ViewportOverlayPortal layer="popover">
