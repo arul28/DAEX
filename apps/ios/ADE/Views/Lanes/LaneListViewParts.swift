@@ -936,133 +936,153 @@ extension LanesTabView {
 
   @ViewBuilder
   func laneContextMenu(snapshot: LaneListSnapshot) -> some View {
-    // A tap opens the lane's newest saved chat: the lane page is here.
-    if laneComputerDeleted(snapshot.lane.id) {
+    let laneId = snapshot.lane.id
+    let pullRequest = model.pullRequests.first { $0.laneId == laneId }
+    let resting = laneRestsOnCloud(laneId, sync: syncService)
+    let laneLive = canRunLiveActions(for: laneId)
+    Section {
+      // A tap opens the lane's newest saved chat: the lane page is here.
+      if laneComputerDeleted(laneId) {
+        Button {
+          openLane(laneId)
+        } label: {
+          Label("Open lane", systemImage: "square.stack.3d.up")
+        }
+      }
+      if laneLive, !resting {
+        Button {
+          syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: laneId, startsChat: true)
+        } label: {
+          Label("Start chat in lane", systemImage: "plus.bubble")
+        }
+      }
       Button {
-        openLane(snapshot.lane.id)
+        toggleOpenLane(laneId)
       } label: {
-        Label("Open lane", systemImage: "square.stack.3d.up")
+        let isOpen = openLaneIds.contains(laneId)
+        Label(
+          isOpen ? "Remove from open lanes" : "Add to open lanes",
+          systemImage: isOpen ? "xmark.rectangle" : "rectangle.badge.plus"
+        )
+      }
+      Button {
+        togglePin(laneId)
+      } label: {
+        LanePinLabel(pinned: pinnedLaneIds.contains(laneId))
+      }
+      if let chip = laneMachineChips.chip(forLaneId: laneId) {
+        Button {
+          showOnlyMachine(ofLaneId: laneId)
+        } label: {
+          Label("Show only \(chip.name)", systemImage: "desktopcomputer")
+        }
       }
     }
-    if canRunLiveActions(for: snapshot.lane.id), !laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
-      Button {
-        syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: snapshot.lane.id, startsChat: true)
-      } label: {
-        Label("Start chat in lane", systemImage: "plus.bubble")
-      }
-    }
-    if let chip = laneMachineChips.chip(forLaneId: snapshot.lane.id) {
-      Button {
-        showOnlyMachine(ofLaneId: snapshot.lane.id)
-      } label: {
-        Label("Show only \(chip.name)", systemImage: "desktopcomputer")
-      }
-    }
-    manageLaneButton(snapshot)
-    shareLaneButton(snapshot)
-    // The branch list belongs to the workspace owner's primary lane.
-    if snapshot.lane.laneType == "primary", !isWorkRemoteLaneId(snapshot.lane.id), !primaryBranches.isEmpty {
-      ADEMenu {
-        ForEach(primaryBranches) { branch in
-          Button(branch.name) {
-            Task {
-              do {
-                try await syncService.checkoutPrimaryBranch(
-                  laneId: snapshot.lane.id,
-                  branchName: branch.name,
-                  mode: "existing",
-                  startPoint: nil,
-                  baseRef: nil,
-                  acknowledgeActiveWork: false
-                )
-                await reload(refreshRemote: true)
-                await refreshPrimaryBranches(force: true)
-              } catch {
-                ADEHaptics.error()
-                primaryBranchError = error.localizedDescription
+
+    Section {
+      manageLaneButton(snapshot)
+      shareLaneButton(snapshot)
+      // The branch list belongs to the workspace owner's primary lane.
+      if snapshot.lane.laneType == "primary", !isWorkRemoteLaneId(laneId), !primaryBranches.isEmpty {
+        ADEMenu {
+          ForEach(primaryBranches) { branch in
+            Button(branch.name) {
+              Task {
+                do {
+                  try await syncService.checkoutPrimaryBranch(
+                    laneId: laneId,
+                    branchName: branch.name,
+                    mode: "existing",
+                    startPoint: nil,
+                    baseRef: nil,
+                    acknowledgeActiveWork: false
+                  )
+                  await reload(refreshRemote: true)
+                  await refreshPrimaryBranches(force: true)
+                } catch {
+                  ADEHaptics.error()
+                  primaryBranchError = error.localizedDescription
+                }
               }
             }
+            .disabled(!laneLive)
           }
-          .disabled(!canRunLiveActions)
+        } label: {
+          Label("Switch primary branch", systemImage: "arrow.triangle.branch")
         }
-      } label: {
-        Label("Switch primary branch", systemImage: "arrow.triangle.branch")
       }
     }
-    Button {
-      toggleOpenLane(snapshot.lane.id)
-    } label: {
-      let isOpen = openLaneIds.contains(snapshot.lane.id)
-      Label(
-        isOpen ? "Remove from open lanes" : "Add to open lanes",
-        systemImage: isOpen ? "xmark.rectangle" : "rectangle.badge.plus"
-      )
-    }
-    Button {
-      togglePin(snapshot.lane.id)
-    } label: {
-      LanePinLabel(pinned: pinnedLaneIds.contains(snapshot.lane.id))
-    }
-    // Color runs on the lane's computer.
-    let resting = laneRestsOnCloud(snapshot.lane.id, sync: syncService)
+
+    // Appearance runs on the lane's computer.
     if !resting {
-      let laneLive = canRunLiveActions(for: snapshot.lane.id)
-      ADEMenu {
-        ForEach(LaneColorPalette.entries) { entry in
-          let used = LaneColorPalette.colorsInUse(amongLanes: laneSnapshots.map(\.lane), excluding: snapshot.lane.id)
-          let isTaken = used.contains(entry.hex.lowercased()) && snapshot.lane.color?.lowercased() != entry.hex.lowercased()
-          Button {
-            applyLaneColor(entry.hex, to: snapshot.lane.id)
-          } label: {
-            Label(entry.name, systemImage: snapshot.lane.color?.lowercased() == entry.hex.lowercased() ? "checkmark.circle.fill" : "circle.fill")
+      Section {
+        ADEMenu {
+          let used = LaneColorPalette.colorsInUse(amongLanes: laneSnapshots.map(\.lane), excluding: laneId)
+          ForEach(LaneColorPalette.entries) { entry in
+            let isTaken = used.contains(entry.hex.lowercased()) && snapshot.lane.color?.lowercased() != entry.hex.lowercased()
+            Button {
+              applyLaneColor(entry.hex, to: laneId)
+            } label: {
+              Label(entry.name, systemImage: snapshot.lane.color?.lowercased() == entry.hex.lowercased() ? "checkmark.circle.fill" : "circle.fill")
+            }
+            .disabled(isTaken || !laneLive)
           }
-          .disabled(isTaken || !laneLive)
+        } label: {
+          Label("Color", systemImage: "paintpalette")
         }
-      } label: {
-        Label("Color", systemImage: "paintpalette")
-      }
-      if laneLive {
-        LaneEmojiMenu(
-          lane: snapshot.lane,
-          onSet: { applyLaneEmoji($0, to: snapshot.lane.id) },
-          onAsk: { menuQuestion = .emoji(snapshot.lane) }
-        )
-        if syncService.canRenameBranch(of: snapshot.lane) {
-          Button {
-            Task { menuQuestion = await LaneBranchRenaming.ask(snapshot.lane, sync: syncService) }
-          } label: {
-            Label("Rename branch…", systemImage: "arrow.triangle.branch")
+        if laneLive {
+          LaneEmojiMenu(
+            lane: snapshot.lane,
+            onSet: { applyLaneEmoji($0, to: laneId) },
+            onAsk: { menuQuestion = .emoji(snapshot.lane) }
+          )
+          if syncService.canRenameBranch(of: snapshot.lane) {
+            Button {
+              Task { menuQuestion = await LaneBranchRenaming.ask(snapshot.lane, sync: syncService) }
+            } label: {
+              Label("Rename branch…", systemImage: "arrow.triangle.branch")
+            }
           }
         }
       }
     }
-    Button {
-      openLaneIds = [snapshot.lane.id]
-    } label: {
-      Label("Close others", systemImage: "rectangle.on.rectangle.slash")
+
+    Section {
+      LaneOpenInWebMenuItem(lane: snapshot.lane, pullRequest: pullRequest)
+      LaneCopyMenu(lane: snapshot.lane, pullRequest: pullRequest)
     }
-    if !manageableVisibleLaneIds.isEmpty {
+
+    Section {
       Button {
-        batchManageLaneIds = manageableVisibleLaneIds
-        batchManagePresented = true
+        openLaneIds = [laneId]
       } label: {
-        Label("Select all active visible lanes", systemImage: "checkmark.rectangle.stack")
+        Label("Close others", systemImage: "rectangle.on.rectangle.slash")
       }
-      .disabled(!canRunLiveActions)
-    }
-    if manageableVisibleLaneIds.count > 1 {
-      Button {
-        batchManageLaneIds = manageableVisibleLaneIds
-        batchManagePresented = true
-      } label: {
-        Label("Manage \(manageableVisibleLaneIds.count) visible lanes", systemImage: "square.grid.2x2")
+      if !manageableVisibleLaneIds.isEmpty {
+        Button {
+          batchManageLaneIds = manageableVisibleLaneIds
+          batchManagePresented = true
+        } label: {
+          Label("Select all active visible lanes", systemImage: "checkmark.rectangle.stack")
+        }
+        .disabled(!canRunLiveActions)
       }
-      .disabled(!canRunLiveActions)
+      if manageableVisibleLaneIds.count > 1 {
+        Button {
+          batchManageLaneIds = manageableVisibleLaneIds
+          batchManagePresented = true
+        } label: {
+          Label("Manage \(manageableVisibleLaneIds.count) visible lanes", systemImage: "square.grid.2x2")
+        }
+        .disabled(!canRunLiveActions)
+      }
     }
-    archiveOrRestoreButton(snapshot, archiveRole: .destructive)
-    let pullRequest = model.pullRequests.first { $0.laneId == snapshot.lane.id }
-    LaneOpenInWebMenuItem(lane: snapshot.lane, pullRequest: pullRequest)
-    LaneCopyMenu(lane: snapshot.lane, pullRequest: pullRequest)
+
+    if snapshot.lane.laneType != "primary" {
+      Section {
+        archiveOrRestoreButton(snapshot, archiveRole: .destructive)
+      }
+    }
   }
 
   func applyLaneEmoji(_ emoji: String?, to laneId: String) {

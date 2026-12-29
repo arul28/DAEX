@@ -6314,6 +6314,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// (`setSessionLead` promote/customize/demote) so a late `generateLeadAvatar`
   /// reply can never overwrite a newer mutation or resurrect a demoted Lead.
   private var leadMutationGenerationBySessionId: [String: UInt64] = [:]
+  /// In-flight Lead avatar generation previews, overlaid on session reads. Kept
+  /// in memory rather than written to SQLite, so an interrupted app exit never
+  /// leaves a persisted `generating` flag and the account/local baselines stay
+  /// untouched until the host answers.
+  private var pendingLeadGenerations: [String: SessionLeadConfig] = [:]
   /// Latest known chat summary keyed by session id. Populated by the Work
   /// list and chat detail screens so the LA reconcile can read `modelId`
   /// + a real `lastActivityAt` without round-tripping for each running chat.
@@ -14614,6 +14619,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       resetPendingSessionSettleStates()
       resetPendingAttentionClearStates()
       leadMutationGenerationBySessionId.removeAll()
+      pendingLeadGenerations.removeAll()
       resetChatEventState(clearHistory: true)
       resetTerminalSubscriptionState(clearHistory: true)
       clearPullRequestCaches()
@@ -14946,6 +14952,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     SyncRemoteWorkCopyProjects.shared.clear()
     LaneShareStatusStore.shared.clear()
     leadMutationGenerationBySessionId.removeAll()
+    pendingLeadGenerations.removeAll()
     forgetThreadComments()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
@@ -17363,7 +17370,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // Settle first, attention second. The two write disjoint column sets, and
     // the attention overlay keys off columns the settle overlay never rewrites,
     // so neither can read the other's guess as host state.
-    return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: accountSessionEdits.apply(to: sessions)))
+    let overlaid = pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: accountSessionEdits.apply(to: sessions)))
+    return pendingLeadGenerations.isEmpty ? overlaid : overlaid.map(applyPendingLeadGeneration)
   }
 
   /// The session in the workspace owner's open project (the local database).
@@ -17429,11 +17437,29 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let session = applySessionParentIdentityKey(to: row)
     guard !pendingSessionOverlaysAreEmpty else { return session }
     prunePendingSessionOverlays(against: [session])
-    return pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: accountSessionEdits.apply(to: session)))
+    let overlaid = pendingAttentionClearStates.apply(to: pendingSessionSettleStates.apply(to: accountSessionEdits.apply(to: session)))
+    return applyPendingLeadGeneration(to: overlaid)
+  }
+
+  private func applyPendingLeadGeneration(to session: TerminalSessionSummary) -> TerminalSessionSummary {
+    guard let lead = pendingLeadGenerations[session.id] else { return session }
+    var next = session
+    next.lead = lead
+    return next
+  }
+
+  @discardableResult
+  private func clearPendingLeadGeneration(sessionId: String, matching expected: SessionLeadConfig?) -> Bool {
+    guard let expected, pendingLeadGenerations[sessionId] == expected else { return false }
+    pendingLeadGenerations.removeValue(forKey: sessionId)
+    return true
   }
 
   private var pendingSessionOverlaysAreEmpty: Bool {
-    pendingSessionSettleStates.isEmpty && accountSessionEdits.isEmpty && pendingAttentionClearStates.isEmpty
+    pendingSessionSettleStates.isEmpty
+      && accountSessionEdits.isEmpty
+      && pendingAttentionClearStates.isEmpty
+      && pendingLeadGenerations.isEmpty
   }
 
   /// Replace the projection with what a full `work.listSessions` answer says.
@@ -18720,6 +18746,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
     leadMutationGenerationBySessionId[trimmedId] = (leadMutationGenerationBySessionId[trimmedId] ?? 0) &+ 1
+    pendingLeadGenerations.removeValue(forKey: trimmedId)
     let targetProjectId = projectKey ?? scope.projectId
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
     let baselineLocalRow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
@@ -18854,13 +18881,23 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       || supportsRemoteAction("work.generateLeadAvatar") else {
       throw sessionLifecycleUnsupportedError("Lead avatar generation")
     }
-    let startGeneration = leadMutationGenerationBySessionId[trimmedId] ?? 0
     var scope = chatCommandScope(for: trimmedId)
     if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
+    if let pending = pendingLeadGenerations[trimmedId] {
+      return pending
+    }
+    let startGeneration = (leadMutationGenerationBySessionId[trimmedId] ?? 0) &+ 1
+    leadMutationGenerationBySessionId[trimmedId] = startGeneration
     let targetProjectId = projectKey ?? scope.projectId
     // An absent prompt means "the one it had", so an empty one goes along too.
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
     let localRowBefore = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
+    let baselineRosterLead = rosterChat(
+      trimmedId,
+      machineKey: owner.machineKey,
+      projectId: owner.projectId,
+      rootPath: nil
+    )?.chat.lead
     // Distinguish "SQLite row absent" from "SQLite row exists with authoritative
     // CRDT `lead_json = NULL`" so a remotely demoted Lead never coalesces to a
     // stale `rosterChat.lead` and resurrects in `rosterProjects`. Made a Lead by
@@ -18868,8 +18905,35 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let baselineLead = syncEffectiveLeadForGeneration(
       localRowExists: localRowBefore != nil,
       localLead: localRowBefore.flatMap { accountSessionEdits.apply(to: $0).lead },
-      rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+      rosterLead: baselineRosterLead
     )
+    // Show the drawing ring on every Lead avatar at once, in memory only. The
+    // host sets the same flag; waiting for its roster round trip left the phone
+    // without the ring desktop draws optimistically. Keeping this transient
+    // preserves SQLite and the account overlay as independent rollback sources.
+    var startedLead: SessionLeadConfig?
+    if let baselineLead {
+      var started = baselineLead
+      let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+      started.avatar.prompt = prompt.isEmpty ? nil : String(prompt.prefix(200))
+      if !prompt.isEmpty { started.avatar.manuallyCustomized = true }
+      if let color = request.color {
+        started.avatar.color = normalizeLeadHexColor(color, fallback: started.avatar.color)
+      }
+      if let material = request.material { started.avatar.material = material }
+      started.avatar.generating = true
+      startedLead = started
+      pendingLeadGenerations[trimmedId] = started
+      let rosterPreview = applyLocalSessionLead(
+        sessionId: trimmedId,
+        lead: started,
+        to: owner,
+        ifStill: .some(baselineRosterLead)
+      )
+      if rosterPreview || owner.keepsPhoneRow {
+        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      }
+    }
     var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
     if let color = request.color {
       args["color"] = color
@@ -18877,17 +18941,38 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let material = request.material {
       args["material"] = material.rawValue
     }
-    let raw = try await sendCommand(
-      action: "work.generateLeadAvatar",
-      args: args,
-      targetProjectId: targetProjectId,
-      targetProjectRootPath: scope.rootPath
-    )
-    guard let decoded = decodeSessionLead(fromCommandResult: raw, action: "work.generateLeadAvatar") else {
-      syncChatLog.error("lead_generate_missing_payload session=\(trimmedId, privacy: .public)")
-      throw NSError(domain: "ADE", code: 50, userInfo: [
-        NSLocalizedDescriptionKey: "Couldn’t read the generated Lead avatar from the host. Try again.",
-      ])
+    let decoded: SessionLeadConfig
+    do {
+      let raw = try await sendCommand(
+        action: "work.generateLeadAvatar",
+        args: args,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: scope.rootPath
+      )
+      guard let made = decodeSessionLead(fromCommandResult: raw, action: "work.generateLeadAvatar") else {
+        syncChatLog.error("lead_generate_missing_payload session=\(trimmedId, privacy: .public)")
+        throw NSError(domain: "ADE", code: 50, userInfo: [
+          NSLocalizedDescriptionKey: "Couldn’t read the generated Lead avatar from the host. Try again.",
+        ])
+      }
+      decoded = made
+    } catch {
+      if (leadMutationGenerationBySessionId[trimmedId] ?? 0) == startGeneration {
+        let hadPreview = clearPendingLeadGeneration(sessionId: trimmedId, matching: startedLead)
+        var rosterRestored = false
+        if let startedLead {
+          rosterRestored = applyLocalSessionLead(
+            sessionId: trimmedId,
+            lead: baselineRosterLead,
+            to: owner,
+            ifStill: .some(startedLead)
+          )
+        }
+        if hadPreview || rosterRestored {
+          scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+        }
+      }
+      throw error
     }
     guard (leadMutationGenerationBySessionId[trimmedId] ?? 0) == startGeneration else {
       syncChatLog.info("lead_generate_persist_skipped_stale_generation session=\(trimmedId, privacy: .public)")
@@ -18900,10 +18985,39 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
     )
     guard let currentLead else {
+      let hadPreview = clearPendingLeadGeneration(sessionId: trimmedId, matching: startedLead)
+      var rosterChanged = false
+      if let startedLead {
+        rosterChanged = applyLocalSessionLead(
+          sessionId: trimmedId,
+          lead: nil,
+          to: owner,
+          ifStill: .some(startedLead)
+        )
+      }
+      if hadPreview || rosterChanged {
+        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      }
       syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")
       return decoded
     }
-    if currentLead != baselineLead && currentLead != decoded {
+    let expectedLead = startedLead ?? baselineLead
+    // Accept the pre-drawing baseline too: a roster snapshot already in flight
+    // when the optimistic `generating` preview landed can still carry it.
+    if currentLead != expectedLead && currentLead != baselineLead && currentLead != decoded {
+      let hadPreview = clearPendingLeadGeneration(sessionId: trimmedId, matching: startedLead)
+      var rosterChanged = false
+      if let startedLead {
+        rosterChanged = applyLocalSessionLead(
+          sessionId: trimmedId,
+          lead: currentLead,
+          to: owner,
+          ifStill: .some(startedLead)
+        )
+      }
+      if hadPreview || rosterChanged {
+        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      }
       syncChatLog.info("lead_generate_persist_skipped_remote_changed session=\(trimmedId, privacy: .public)")
       return decoded
     }
@@ -18937,10 +19051,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         to: owner,
         ifNonNil: true
       )
+    } else if let startedLead {
+      // SQLite cleanly rejected the write (the Lead was demoted): undo only the
+      // optimistic roster preview, never write `decoded` over the demotion.
+      rosterChanged = applyLocalSessionLead(
+        sessionId: trimmedId,
+        lead: baselineRosterLead,
+        to: owner,
+        ifStill: .some(startedLead)
+      )
     } else {
       rosterChanged = false
     }
-    if dbChanged || rosterChanged {
+    let clearedPreview = clearPendingLeadGeneration(sessionId: trimmedId, matching: startedLead)
+    if dbChanged || rosterChanged || clearedPreview {
       scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     } else if !dbFailed && localRowNow != nil && !dbChanged {
       syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")

@@ -623,17 +623,34 @@ struct LaneDeleteRowAssessment: Equatable {
   }
 }
 
-/// A delete's tick. `on` nil: what it stands for differs.
+/// A delete's tick, drawn as a clear 20pt rounded checkbox so a selection is
+/// unmistakable on a phone. `on` nil: what it stands for differs.
 struct LaneDeleteTick: View {
   let on: Bool?
-  /// Where only the button is red.
+  /// Where only the button is red. The box itself stays the selection accent.
   var quiet = false
 
   var body: some View {
-    Image(systemName: on == true ? "checkmark.square.fill" : (on == nil ? "minus.square.fill" : "square"))
-      .font(.callout.weight(.semibold))
-      .foregroundStyle(on == false ? ADEColor.textMuted : quiet ? ADEColor.textSecondary : ADEColor.danger)
-      .accessibilityHidden(true)
+    ZStack {
+      RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+        .fill(on == true ? ADEColor.accent : ADEColor.textPrimary.opacity(0.02))
+      RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+        .strokeBorder(
+          on == true ? Color.clear : ADEColor.textSecondary.opacity(0.72),
+          lineWidth: 1.5
+        )
+      if on == true {
+        Image(systemName: "checkmark")
+          .font(.system(size: 10.5, weight: .heavy))
+          .foregroundStyle(.white)
+      } else if on == nil {
+        Image(systemName: "minus")
+          .font(.system(size: 10, weight: .bold))
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+    }
+    .frame(width: 20, height: 20)
+    .accessibilityHidden(true)
   }
 }
 
@@ -672,7 +689,12 @@ struct LaneDeleteBranchBadge: View {
     } else if branch.otherLanesUnchecked == true {
       pill(text: "Usage unverified", icon: "exclamationmark.triangle.fill", foreground: ADEColor.warningText, background: ADEColor.warning.opacity(0.14))
     } else {
-      pill(text: "Only this lane", icon: nil, foreground: ADEColor.successText, background: ADEColor.success.opacity(0.13))
+      pill(
+        text: "Only this lane",
+        icon: nil,
+        foreground: ADEColor.textMuted,
+        background: ADEKit.track.opacity(0.8)
+      )
     }
   }
 
@@ -701,20 +723,30 @@ struct LaneDeleteOpenGithubLink: View {
 
   var body: some View {
     if let url = URL(string: urlString) {
-      Link(destination: url) {
-        HStack(spacing: 3) {
-          Text(compact ? "GitHub" : "Open on GitHub")
-            .font(.caption2.weight(.semibold))
+      if compact {
+        Link(destination: url) {
           Image(systemName: "arrow.up.right.square")
-            .font(.system(size: 10, weight: .semibold))
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .foregroundStyle(ADEColor.accentText)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(ADEColor.accent.opacity(0.10), in: Capsule())
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open \(branchName) on GitHub")
+      } else {
+        Link(destination: url) {
+          HStack(spacing: 4) {
+            Text("Open on GitHub")
+              .font(.caption.weight(.semibold))
+            Image(systemName: "arrow.up.right.square")
+              .font(.system(size: 11, weight: .semibold))
+          }
+          .foregroundStyle(ADEColor.accentText)
+          .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open \(branchName) on GitHub")
       }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Open \(branchName) on GitHub")
     }
   }
 }
@@ -1064,11 +1096,9 @@ struct LaneDeleteRiskCallout: View {
   }
 }
 
-/// Single-lane "What gets deleted" section (mirrors approved Desktop single-lane design):
-/// - Header bar with "What gets deleted" + "Select all" / "Unselect all"
-/// - Worktree folder row with bare icon (no disabled checkbox) + "Archive instead" action
-/// - Single branch: stacked explicit "Local branch" + "Delete branch on GitHub / DAEX" rows
-/// - Multi-branch or switched checkout: per-branch "Delete local" + "[GitHub/Cloud icon] Delete on GitHub / DAEX"
+/// Single-lane "What gets deleted" section. A quiet checklist: the worktree
+/// folder is always removed, and every branch decision is one clear checkbox
+/// row. Wording and grouping mirror the desktop single-lane delete dialog.
 struct LaneDeleteSingleTargetsView: View {
   let worktreePath: String
   let risk: LaneDeleteRisk
@@ -1109,9 +1139,12 @@ struct LaneDeleteSingleTargetsView: View {
     return true
   }
 
-  private var toggleableTargets: [(LaneDeleteBranchInfo, LaneDeleteExtraBranches.Scope)] {
+  /// Every branch checkbox that can be toggled individually, including ones
+  /// shared with another lane (selecting them is allowed; Select all skips
+  /// them, Clear all must still clear them).
+  private var editableTargets: [(LaneDeleteBranchInfo, LaneDeleteExtraBranches.Scope)] {
     var out: [(LaneDeleteBranchInfo, LaneDeleteExtraBranches.Scope)] = []
-    for branch in branches where branch.isProtected != true && branch.otherLaneNames.isEmpty {
+    for branch in branches where branch.isProtected != true {
       if branch.existsLocal != false {
         out.append((branch, .local))
       }
@@ -1122,76 +1155,65 @@ struct LaneDeleteSingleTargetsView: View {
     return out
   }
 
+  private var toggleableTargets: [(LaneDeleteBranchInfo, LaneDeleteExtraBranches.Scope)] {
+    editableTargets.filter { $0.0.otherLaneNames.isEmpty }
+  }
+
   private var allSelected: Bool {
     !toggleableTargets.isEmpty && toggleableTargets.allSatisfy { isSelected($0.0, scope: $0.1) }
   }
 
   private var someSelected: Bool {
-    toggleableTargets.contains { isSelected($0.0, scope: $0.1) }
+    editableTargets.contains { isSelected($0.0, scope: $0.1) }
   }
 
   var body: some View {
+    let clearAll = allSelected || (toggleableTargets.isEmpty && someSelected)
     VStack(alignment: .leading, spacing: 8) {
-      HStack {
+      HStack(alignment: .center, spacing: 8) {
         Text("What gets deleted")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
-        Spacer(minLength: 0)
-        if toggleableTargets.count > 1 {
+        Spacer(minLength: 8)
+        if editableTargets.count > 1 {
           Button {
-            let next = !allSelected
-            for (branch, scope) in toggleableTargets {
+            let next = !clearAll
+            for (branch, scope) in (next ? toggleableTargets : editableTargets) {
               setSelected(branch, scope: scope, on: next)
             }
           } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
               LaneDeleteTick(on: allSelected ? true : (someSelected ? nil : false), quiet: true)
-              Text(allSelected ? "Unselect all" : "Select all")
+              Text(clearAll ? "Clear all" : "Select all")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(ADEColor.textSecondary)
             }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .disabled(disabled)
+          .accessibilityLabel(clearAll ? "Clear all selected items" : "Select all items")
         }
       }
       .padding(.horizontal, 4)
+
+      Text("Tick what to remove. Anything left unticked stays.")
+        .font(.caption2)
+        .foregroundStyle(ADEColor.textMuted)
+        .padding(.horizontal, 4)
 
       VStack(spacing: 0) {
         worktreeRow
 
         if let branch = singleBranch {
           rule
-          singleBranchLocalRow(branch)
+          localBranchRow(branch)
           if remoteAvailable(for: branch) {
             rule
-            singleBranchRemoteRow(branch)
+            remoteBranchRow(branch)
           }
         } else if !branches.isEmpty {
-          if risk.branchMismatch == true, let rawChecked = risk.checkedOutBranchRef {
-            let expected = normalizedPrBranchName(risk.branchRef ?? fallbackBranch)
-            let actual = normalizedPrBranchName(rawChecked)
-            if !expected.isEmpty && !actual.isEmpty {
-              rule
-              HStack(spacing: 6) {
-                Image(systemName: "arrow.triangle.branch")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(ADEColor.warningText)
-                (Text("Switched from ")
-                  .foregroundStyle(ADEColor.textSecondary)
-                  + Text(expected).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary)
-                  + Text(" to ").foregroundStyle(ADEColor.textSecondary)
-                  + Text(actual).font(.caption.monospaced()).foregroundStyle(ADEColor.textPrimary))
-                  .font(.caption)
-                  .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-              }
-              .padding(.horizontal, 12)
-              .padding(.vertical, 9)
-              .background(ADEColor.warning.opacity(0.06))
-            }
-          }
-
           ForEach(branches) { branch in
             rule
             multiBranchRow(branch)
@@ -1206,131 +1228,73 @@ struct LaneDeleteSingleTargetsView: View {
     Rectangle().fill(ADEKit.rule).frame(height: 0.75)
   }
 
+  /// Always removed, so it has no checkbox: an icon, the path, and the way to
+  /// archive instead.
   private var worktreeRow: some View {
-    HStack(alignment: .center, spacing: 10) {
-      Image(systemName: "checkmark")
-        .font(.caption.weight(.bold))
-        .foregroundStyle(ADEColor.danger)
-        .frame(width: 18)
-        .accessibilityHidden(true)
-      Image(systemName: "folder")
-        .font(.subheadline)
-        .foregroundStyle(ADEColor.danger)
-        .frame(width: 18)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 2) {
-        Text("Worktree folder")
-          .font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(worktreePath.isEmpty ? "Removes the local working folder." : worktreePath)
-          .font(worktreePath.isEmpty ? .caption : .caption2.monospaced())
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .top, spacing: 11) {
+        Image(systemName: "folder")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 22, height: 22)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Worktree folder")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(worktreePath.isEmpty ? "Removes the local working folder" : worktreePath)
+            .font(worktreePath.isEmpty ? .caption2 : .caption2.monospaced())
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+      }
+      HStack(spacing: 8) {
+        Text("Always removed")
+          .font(.caption2.weight(.medium))
           .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-          .truncationMode(.middle)
+        Spacer(minLength: 8)
+        if let onSwitchToArchive {
+          Button("Archive instead", action: onSwitchToArchive)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
+            .buttonStyle(.plain)
+            .disabled(disabled)
+        }
       }
-      Spacer(minLength: 4)
-      if let onSwitchToArchive {
-        Button("Archive instead", action: onSwitchToArchive)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.accentText)
-          .buttonStyle(.plain)
-          .disabled(disabled)
-      }
+      .padding(.leading, 33)
     }
     .padding(.horizontal, 12)
-    .padding(.vertical, 11)
+    .padding(.vertical, 10)
   }
 
-  private func singleBranchLocalRow(_ branch: LaneDeleteBranchInfo) -> some View {
-    let localDisabled = disabled || branch.isProtected == true || branch.existsLocal == false
-    let localOn = isSelected(branch, scope: .local)
-    let hasRemote = remoteAvailable(for: branch)
-
-    return HStack(alignment: .center, spacing: 10) {
-      Button {
-        setSelected(branch, scope: .local, on: !localOn)
-      } label: {
-        HStack(alignment: .center, spacing: 10) {
-          if branch.isProtected == true {
-            Image(systemName: "lock.fill")
-              .font(.caption)
-              .foregroundStyle(ADEColor.textMuted)
-              .frame(width: 18)
-          } else {
-            LaneDeleteTick(on: localOn)
-              .frame(width: 18)
-              .opacity(localDisabled ? 0.45 : 1)
-          }
-          Image(systemName: "arrow.triangle.branch")
-            .font(.subheadline)
-            .foregroundStyle(localOn ? ADEColor.danger : ADEColor.textMuted)
-            .frame(width: 18)
+  /// One toggle row: a large rounded checkbox first, then the action and its
+  /// detail. The whole row toggles; trailing links stay outside the button.
+  private func toggleRow<Icon: View, Detail: View, Trailing: View>(
+    title: String,
+    on: Bool,
+    disabled: Bool,
+    @ViewBuilder icon: () -> Icon,
+    @ViewBuilder detail: () -> Detail,
+    @ViewBuilder trailing: () -> Trailing,
+    action: @escaping () -> Void,
+    accessibilityLabel: String? = nil
+  ) -> some View {
+    HStack(alignment: .center, spacing: 10) {
+      Button(action: action) {
+        HStack(alignment: .center, spacing: 11) {
+          LaneDeleteTick(on: on)
+            .opacity(disabled ? 0.45 : 1)
+          icon()
+            .foregroundStyle(on && !disabled ? ADEColor.danger : ADEColor.textSecondary)
+            .frame(width: 20)
             .accessibilityHidden(true)
           VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-              Text("Local branch")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(localDisabled ? ADEColor.textMuted : ADEColor.textPrimary)
-              LaneDeleteBranchBadge(branch: branch)
-            }
-            Text(branch.name + (!hostKind.isLocalOnly && branch.existsRemote == false ? " · local only" : ""))
-              .font(.caption2.monospaced())
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-              .truncationMode(.middle)
-          }
-          Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .disabled(localDisabled)
-      .accessibilityLabel("Local branch, \(branch.name)")
-      .accessibilityValue(localOn ? "On" : "Off")
-
-      if hostKind.isGithub, let url = branch.githubUrl, !hasRemote {
-        LaneDeleteOpenGithubLink(urlString: url, branchName: branch.name, compact: true)
-      }
-    }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 11)
-  }
-
-  private func singleBranchRemoteRow(_ branch: LaneDeleteBranchInfo) -> some View {
-    let remoteOn = isSelected(branch, scope: .remote)
-
-    return HStack(alignment: .center, spacing: 10) {
-      Button {
-        setSelected(branch, scope: .remote, on: !remoteOn)
-      } label: {
-        HStack(alignment: .center, spacing: 10) {
-          LaneDeleteTick(on: remoteOn)
-            .frame(width: 18)
-            .opacity(disabled ? 0.45 : 1)
-          LaneDeleteRemoteHostIcon(hostKind: hostKind, size: 15)
-            .foregroundStyle(remoteOn ? ADEColor.danger : ADEColor.textMuted)
-            .frame(width: 18)
-          VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-              Text(hostKind.remoteCheckLabel)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(1)
-              Text("Permanent")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(remoteOn ? ADEColor.dangerText : ADEColor.textMuted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                  (remoteOn ? ADEColor.danger.opacity(0.14) : ADEKit.track.opacity(0.8)),
-                  in: Capsule()
-                )
-            }
-            Text("origin/\(branch.name)")
-              .font(.caption2.monospaced())
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(1)
-              .truncationMode(.middle)
+            Text(title)
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(disabled ? ADEColor.textMuted : ADEColor.textPrimary)
+              .lineLimit(2)
+            detail()
           }
           Spacer(minLength: 0)
         }
@@ -1338,15 +1302,84 @@ struct LaneDeleteSingleTargetsView: View {
       }
       .buttonStyle(.plain)
       .disabled(disabled)
-      .accessibilityLabel("\(hostKind.remoteRowTitle), origin/\(branch.name)")
-      .accessibilityValue(remoteOn ? "On" : "Off")
-
-      if hostKind.isGithub, let url = branch.githubUrl {
-        LaneDeleteOpenGithubLink(urlString: url, branchName: branch.name, compact: true)
-      }
+      .accessibilityLabel(accessibilityLabel ?? title)
+      .accessibilityValue(on ? "On" : "Off")
+      trailing()
     }
     .padding(.horizontal, 12)
-    .padding(.vertical, 11)
+    .padding(.vertical, 10)
+  }
+
+  private func localBranchRow(_ branch: LaneDeleteBranchInfo) -> some View {
+    let localDisabled = disabled || branch.isProtected == true || branch.existsLocal == false
+    let localOn = isSelected(branch, scope: .local)
+    let label = branch.isProtected == true
+      ? "Delete local branch, \(branch.name), base branch kept safe"
+      : "Delete local branch, \(branch.name)"
+    return toggleRow(
+      title: "Delete local branch",
+      on: localOn,
+      disabled: localDisabled,
+      icon: {
+        Image(systemName: branch.isProtected == true ? "lock.fill" : "arrow.triangle.branch")
+          .font(.subheadline.weight(.medium))
+      },
+      detail: {
+        VStack(alignment: .leading, spacing: 4) {
+          Text(branch.name)
+            .font(.caption2.monospaced())
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          HStack(spacing: 6) {
+            LaneDeleteBranchBadge(branch: branch)
+            if !hostKind.isLocalOnly && branch.existsRemote == false {
+              Text("Local only")
+                .font(.caption2)
+                .foregroundStyle(ADEColor.textMuted)
+            }
+          }
+        }
+      },
+      trailing: {
+        if hostKind.isGithub, let url = branch.githubUrl, !remoteAvailable(for: branch) {
+          LaneDeleteOpenGithubLink(urlString: url, branchName: branch.name, compact: true)
+        }
+      },
+      action: { setSelected(branch, scope: .local, on: !localOn) },
+      accessibilityLabel: label
+    )
+  }
+
+  private func remoteBranchRow(_ branch: LaneDeleteBranchInfo) -> some View {
+    let remoteOn = isSelected(branch, scope: .remote)
+    return toggleRow(
+      title: hostKind.remoteRowTitle,
+      on: remoteOn,
+      disabled: disabled,
+      icon: {
+        LaneDeleteRemoteHostIcon(hostKind: hostKind, size: 15)
+      },
+      detail: {
+        HStack(spacing: 6) {
+          Text("origin/\(branch.name)")
+            .font(.caption2.monospaced())
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          Text("Permanent")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(remoteOn ? ADEColor.dangerText : ADEColor.textMuted)
+        }
+      },
+      trailing: {
+        if hostKind.isGithub, let url = branch.githubUrl {
+          LaneDeleteOpenGithubLink(urlString: url, branchName: branch.name, compact: true)
+        }
+      },
+      action: { setSelected(branch, scope: .remote, on: !remoteOn) },
+      accessibilityLabel: "\(hostKind.remoteRowTitle), origin/\(branch.name), Permanent"
+    )
   }
 
   private func multiBranchRow(_ branch: LaneDeleteBranchInfo) -> some View {
@@ -1354,92 +1387,114 @@ struct LaneDeleteSingleTargetsView: View {
     let localOn = isSelected(branch, scope: .local)
     let hasRemote = remoteAvailable(for: branch)
     let remoteOn = hasRemote && isSelected(branch, scope: .remote)
-    let anyOn = localOn || remoteOn
 
-    return VStack(alignment: .leading, spacing: 6) {
-      HStack(alignment: .center, spacing: 6) {
-        Image(systemName: "arrow.triangle.branch")
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(alignment: .top, spacing: 8) {
+        Image(systemName: branch.isProtected == true ? "lock.fill" : "arrow.triangle.branch")
           .font(.caption.weight(.semibold))
-          .foregroundStyle(anyOn ? ADEColor.danger : ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 20, height: 20)
           .accessibilityHidden(true)
-        Text(branch.name)
-          .font(.caption.monospaced().weight(.medium))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .truncationMode(.middle)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(branch.name)
+            .font(.caption.monospaced().weight(.medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          HStack(spacing: 5) {
+            if branch.isCheckedOut == true && risk.branchMismatch == true {
+              LaneDeleteSmallBadge(text: "Current", tint: ADEColor.workingText)
+            }
+            LaneDeleteBranchBadge(branch: branch)
+          }
+        }
         Spacer(minLength: 4)
         if hostKind.isGithub, let url = branch.githubUrl {
           LaneDeleteOpenGithubLink(urlString: url, branchName: branch.name, compact: true)
         }
       }
-
-      HStack(spacing: 6) {
-        if branch.isCheckedOut == true && risk.branchMismatch == true {
-          Text("Current")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(ADEColor.workingText)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(ADEColor.info.opacity(0.14), in: Capsule())
-        }
-        LaneDeleteBranchBadge(branch: branch)
-      }
-      .padding(.leading, 20)
+      .padding(.horizontal, 12)
+      .padding(.top, 10)
+      .padding(.bottom, 6)
 
       if branch.isProtected == true {
         Text("Base branch — kept safe")
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
-          .padding(.leading, 20)
+          .padding(.horizontal, 12)
+          .padding(.bottom, 10)
       } else {
-        HStack(spacing: 16) {
-          Button {
-            setSelected(branch, scope: .local, on: !localOn)
-          } label: {
-            HStack(spacing: 6) {
-              LaneDeleteTick(on: localOn)
-              Text("Delete local")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(localDisabled ? ADEColor.textMuted : ADEColor.textPrimary)
-            }
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .disabled(localDisabled)
-          .accessibilityLabel("Delete local branch \(branch.name)")
-          .accessibilityValue(localOn ? "On" : "Off")
-
+        VStack(spacing: 0) {
+          compactToggleRow(
+            title: "Delete local branch",
+            on: localOn,
+            disabled: localDisabled,
+            action: { setSelected(branch, scope: .local, on: !localOn) },
+            accessibilityLabel: "Delete local branch, \(branch.name)"
+          )
           if hasRemote {
-            Button {
-              setSelected(branch, scope: .remote, on: !remoteOn)
-            } label: {
-              HStack(spacing: 5) {
-                LaneDeleteTick(on: remoteOn)
-                LaneDeleteRemoteHostIcon(hostKind: hostKind, size: 12)
-                  .foregroundStyle(remoteOn ? ADEColor.danger : ADEColor.textSecondary)
-                Text(hostKind.remoteCheckLabel)
-                  .font(.caption.weight(.medium))
-                  .foregroundStyle(remoteOn ? ADEColor.dangerText : ADEColor.textPrimary)
-              }
-              .padding(.vertical, 3)
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(disabled)
-            .accessibilityLabel("\(hostKind.remoteCheckLabel), origin/\(branch.name)")
-            .accessibilityValue(remoteOn ? "On" : "Off")
+            Rectangle()
+              .fill(ADEKit.rule)
+              .frame(height: 0.75)
+              .padding(.leading, 44)
+            compactToggleRow(
+              title: hostKind.remoteRowTitle,
+              on: remoteOn,
+              disabled: disabled,
+              action: { setSelected(branch, scope: .remote, on: !remoteOn) },
+              accessibilityLabel: "\(hostKind.remoteRowTitle), origin/\(branch.name), Permanent"
+            )
           } else if !hostKind.isLocalOnly && branch.existsRemote == false {
-            Text("Local only")
-              .font(.caption)
+            Text("Local only — no remote branch to delete")
+              .font(.caption2)
               .foregroundStyle(ADEColor.textMuted)
+              .padding(.horizontal, 44)
+              .padding(.bottom, 9)
           }
         }
-        .padding(.leading, 20)
       }
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 10)
+  }
+
+  private func compactToggleRow(
+    title: String,
+    on: Bool,
+    disabled: Bool,
+    action: @escaping () -> Void,
+    accessibilityLabel: String? = nil
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 11) {
+        LaneDeleteTick(on: on)
+          .opacity(disabled ? 0.45 : 1)
+        Text(title)
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(disabled ? ADEColor.textMuted : ADEColor.textPrimary)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 9)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(disabled)
+    .accessibilityLabel(accessibilityLabel ?? title)
+    .accessibilityValue(on ? "On" : "Off")
+  }
+}
+
+/// A small neutral status pill outside the branch-usage badge.
+private struct LaneDeleteSmallBadge: View {
+  let text: String
+  let tint: Color
+
+  var body: some View {
+    Text(text)
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(tint)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2)
+      .background(tint.opacity(0.13), in: Capsule())
   }
 }
 

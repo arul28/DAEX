@@ -74,42 +74,40 @@ struct WorkSessionHandoffMenu: View {
   var body: some View {
     // A T3 Code copy has no agent to hand off.
     if isWorkAgentSession(session) && session.toolType != "t3-chat" && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
-      Section {
-        ADEMenu {
-          moveItems
-          if localHandoffAvailable {
-            Button {
-              onHandoff(session, .local)
-            } label: {
-              Label("Local handoff…", systemImage: "arrow.triangle.branch")
-            }
+      ADEMenu {
+        moveItems
+        if localHandoffAvailable {
+          Button {
+            onHandoff(session, .local)
+          } label: {
+            Label("Local handoff…", systemImage: "arrow.triangle.branch")
           }
-          if offersNewMove {
-            Button {
-              onHandoff(session, .remote)
-            } label: {
-              Label("Another machine…", systemImage: "desktopcomputer")
-            }
-          }
-          if autoHandoffAvailable {
-            Divider()
-            Button {
-              onHandoff(session, .auto)
-            } label: {
-              Label((autoHandoffRuleCount ?? 0) > 0 ? "Edit auto handoff…" : "Auto handoff…",
-                    systemImage: "arrow.left.arrow.right")
-            }
-            if (autoHandoffRuleCount ?? 0) > 0 {
-              Button(role: .destructive) {
-                onHandoff(session, .removeAuto)
-              } label: {
-                Label("Remove auto handoff", systemImage: "nosign")
-              }
-            }
-          }
-        } label: {
-          Label("Hand off", systemImage: "arrowshape.turn.up.right")
         }
+        if offersNewMove {
+          Button {
+            onHandoff(session, .remote)
+          } label: {
+            Label("Another machine…", systemImage: "desktopcomputer")
+          }
+        }
+        if autoHandoffAvailable {
+          Divider()
+          Button {
+            onHandoff(session, .auto)
+          } label: {
+            Label((autoHandoffRuleCount ?? 0) > 0 ? "Edit auto handoff…" : "Auto handoff…",
+                  systemImage: "arrow.left.arrow.right")
+          }
+          if (autoHandoffRuleCount ?? 0) > 0 {
+            Button(role: .destructive) {
+              onHandoff(session, .removeAuto)
+            } label: {
+              Label("Remove auto handoff", systemImage: "nosign")
+            }
+          }
+        }
+      } label: {
+        Label("Hand off", systemImage: "arrowshape.turn.up.right")
       }
     }
   }

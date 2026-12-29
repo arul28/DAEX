@@ -270,34 +270,6 @@ export function crewLeadIdOf<T extends SpawnNestingSession>(
   return null;
 }
 
-/**
- * Walk through parents that themselves nest until a session that stays
- * top-level or an ancestor matched by `shouldStopAt` (e.g. a DAEX Lead that
- * owns its own subtree even when quiet/nested). Cycles refuse to nest rather
- * than loop.
- *
- * Quiet-parent pull-up is applied to the immediate edge first, so a working
- * child of a pulled-up (now top-level) subagent nests under that subagent
- * instead of walking through it to the quiet grandparent.
- */
-function flattenToRootParentId(
-  sessionId: string,
-  nestUnderImmediate: ReadonlyMap<string, string>,
-  shouldStopAt?: (parentId: string) => boolean,
-): string | null {
-  let parentId = nestUnderImmediate.get(sessionId) ?? null;
-  if (!parentId) return null;
-  let stoppedAt: string | null = null;
-  const seen = new Set<string>([sessionId]);
-  while (parentId && nestUnderImmediate.has(parentId)) {
-    if (seen.has(parentId)) return null;
-    if (!stoppedAt && shouldStopAt?.(parentId)) stoppedAt = parentId;
-    seen.add(parentId);
-    parentId = nestUnderImmediate.get(parentId) ?? null;
-  }
-  return stoppedAt ?? parentId;
-}
-
 export function indexNestedSubagents<T extends SpawnNestingSession>(
   sessions: readonly T[],
   options?: {
@@ -386,28 +358,100 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   const depthOf = (sessionId: string): number => {
     const cached = depthById.get(sessionId);
     if (cached !== undefined) return cached;
-    let depth = 0;
+    const path: string[] = [];
+    const indexByNode = new Map<string, number>();
     let current = sessionId;
-    const seen = new Set<string>([sessionId]);
     while (true) {
+      const known = depthById.get(current);
+      if (known !== undefined) {
+        for (let index = path.length - 1, depth = known + 1; index >= 0; index -= 1, depth += 1) {
+          depthById.set(path[index]!, depth);
+        }
+        return depthById.get(sessionId)!;
+      }
+      if (indexByNode.has(current)) {
+        // Corrupted parent loop: match the exact traversal without caching a
+        // truncated chain.
+        for (const node of path) {
+          if (depthById.has(node)) continue;
+          let depth = 0;
+          let walk = node;
+          const seen = new Set<string>([node]);
+          while (true) {
+            const parentId = nestUnderImmediate.get(walk);
+            if (!parentId || seen.has(parentId)) break;
+            seen.add(parentId);
+            depth += 1;
+            if (isEffectiveLeadId(parentId)) break;
+            walk = parentId;
+          }
+          depthById.set(node, depth);
+        }
+        return depthById.get(sessionId)!;
+      }
+      indexByNode.set(current, path.length);
+      path.push(current);
       const parentId = nestUnderImmediate.get(current);
-      if (!parentId || seen.has(parentId)) break;
-      seen.add(parentId);
-      depth += 1;
-      if (isEffectiveLeadId(parentId)) break;
+      if (!parentId) {
+        for (let index = path.length - 1, depth = 0; index >= 0; index -= 1, depth += 1) {
+          depthById.set(path[index]!, depth);
+        }
+        return depthById.get(sessionId)!;
+      }
+      if (isEffectiveLeadId(parentId)) {
+        for (let index = path.length - 1, depth = 1; index >= 0; index -= 1, depth += 1) {
+          depthById.set(path[index]!, depth);
+        }
+        return depthById.get(sessionId)!;
+      }
       current = parentId;
     }
-    depthById.set(sessionId, depth);
-    return depth;
   };
   const candidateIds = [...nestUnderImmediate.keys()].sort((a, b) => depthOf(a) - depthOf(b));
+  const rootCache = new Map<string, string | null>();
+  const rootOf = (sessionId: string): string | null => {
+    const cached = rootCache.get(sessionId);
+    if (cached !== undefined) return cached;
+    const deferred: string[] = [];
+    const seen = new Set<string>();
+    let current = sessionId;
+    let result: string | null;
+    while (true) {
+      const known = rootCache.get(current);
+      if (known !== undefined) {
+        result = known;
+        break;
+      }
+      if (seen.has(current)) {
+        result = null;
+        break;
+      }
+      seen.add(current);
+      const parentId = nestUnderImmediate.get(current);
+      if (!parentId) {
+        result = null;
+        break;
+      }
+      if (!nestUnderImmediate.has(parentId) || isEffectiveLeadId(parentId)) {
+        rootCache.set(current, parentId);
+        result = parentId;
+        break;
+      }
+      deferred.push(current);
+      current = parentId;
+    }
+    for (const node of deferred) rootCache.set(node, result);
+    rootCache.set(sessionId, result);
+    return result;
+  };
   for (const sessionId of candidateIds) {
-    const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate, isEffectiveLeadId);
+    const rootParentId = rootOf(sessionId);
     if (!rootParentId) continue;
     const rootParent = lookupParent(rootParentId);
     const child = localById.get(sessionId);
     if (rootParent && child && isQuietParent(rootParent, nowMs) && isNotDone(child, nowMs)) {
       nestUnderImmediate.delete(sessionId);
+      rootCache.clear();
     }
   }
 
@@ -416,7 +460,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   const nestedChildToRootParentId = new Map<string, string>();
 
   for (const session of sessions) {
-    const rootParentId = flattenToRootParentId(session.id, nestUnderImmediate, isEffectiveLeadId);
+    const rootParentId = rootOf(session.id);
     if (!rootParentId) continue;
     if (!isParentVisible(rootParentId)) continue;
     nestedChildIds.add(session.id);
@@ -521,6 +565,7 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   for (const list of attachedShellsByParentId.values()) {
     for (const child of list) excludedTopLevelIds.add(child.id);
   }
+  const localSessionIds = new Set(sessions.map((session) => session.id));
   // A shell a chat on another machine runs here (`remote:<device>:<chat>`)
   // belongs to that chat, which lists it on its own machine. Its chat is never
   // a row of this machine's list, so it would otherwise stand alone in the
@@ -530,6 +575,21 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   for (const session of sessions) {
     if (parseForeignCallerSessionId(session.chatSessionId) || isHiddenFromWork(session)) {
       excludedTopLevelIds.add(session.id);
+      continue;
+    }
+    // A full Work page can contain a chat's idle or stopped shells but have
+    // no room for the settled chat until history loads. Keep those shells
+    // off the lane. A known owner hidden by a filter still releases its rows.
+    if (nestSubagents && session.toolType === "shell" && !excludedTopLevelIds.has(session.id)) {
+      const ownerId = attachedShellNestParentId(session);
+      if (
+        ownerId
+        && !options?.parentSessions?.has(ownerId)
+        && !localSessionIds.has(ownerId)
+        && !isNotDone(session, nowMs)
+      ) {
+        excludedTopLevelIds.add(session.id);
+      }
     }
   }
   return {

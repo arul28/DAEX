@@ -156,6 +156,7 @@ let workLaneEmojis: [(emoji: String, name: String)] = [
 struct LaneOpenInWebMenuItem: View {
   let lane: LaneSummary
   let pullRequest: PullRequestListItem?
+  var title = "Open in web"
 
   var body: some View {
     Button {
@@ -163,7 +164,7 @@ struct LaneOpenInWebMenuItem: View {
       guard let url = workWebClientURL(for: link) else { return }
       UIApplication.shared.open(url)
     } label: {
-      Label("Open in web", systemImage: "safari")
+      Label(title, systemImage: "safari")
     }
   }
 }
@@ -171,6 +172,7 @@ struct LaneOpenInWebMenuItem: View {
 struct LaneCopyMenu: View {
   let lane: LaneSummary
   let pullRequest: PullRequestListItem?
+  var title = "Copy"
 
   private var laneLink: String {
     SyncMenuSafePublisher.shared.service.laneLink(lane, pullRequest: pullRequest, form: .ade)
@@ -202,7 +204,7 @@ struct LaneCopyMenu: View {
       }
       if !lane.worktreePath.isEmpty { item("Path", "folder", lane.worktreePath) }
     } label: {
-      Label("Copy", systemImage: "doc.on.doc")
+      Label(title, systemImage: "doc.on.doc")
     }
   }
 

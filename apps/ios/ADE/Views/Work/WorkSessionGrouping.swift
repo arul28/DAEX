@@ -379,8 +379,7 @@ struct WorkRootSessionPresentation: Equatable {
       leadIds: leadSessions.map(\.id),
       groups: sessionGroups,
       buckets: workStreamGroups,
-      topLevelIds: topLevelDisplaySessionIds,
-      drawers: shellDrawerByParentId
+      topLevelIds: topLevelDisplaySessionIds
     )
   }
 
@@ -444,8 +443,7 @@ private func workListPlacesSignature(
   leadIds: [String],
   groups: [WorkSessionGroup],
   buckets: [WorkStreamGroupBucket],
-  topLevelIds: Set<String>,
-  drawers: [String: WorkShellDrawer]
+  topLevelIds: Set<String>
 ) -> Int {
   var hasher = Hasher()
   hasher.combine(leadIds)
@@ -456,7 +454,6 @@ private func workListPlacesSignature(
     hasher.combine(group.inWorkingShelf)
     for session in group.sessions where topLevelIds.contains(session.id) {
       hasher.combine(session.id)
-      hasher.combine(drawers[session.id]?.children.map(\.id))
     }
   }
   for bucket in buckets {
@@ -469,9 +466,6 @@ private func workListPlacesSignature(
     }
     hasher.combine(bucket.snoozedMembers.map(\.id))
     hasher.combine(bucket.settledMembers.map(\.id))
-    for member in bucket.members {
-      hasher.combine(drawers[member.id]?.children.map(\.id))
-    }
   }
   return hasher.finalize()
 }
@@ -889,7 +883,6 @@ func buildWorkRootSessionPresentation(
       mergedSessions: mergedSessions,
       displaySessions: displaySessions,
       topLevelDisplaySessionIds: topLevelDisplaySessionIds,
-      shellDrawerByParentId: shellDrawerByParentId,
       subagentMarkByParentId: subagentMarkByParentId,
       leadSessions: leadSessions,
       sessionGroups: sessionGroups,
@@ -911,7 +904,6 @@ private func workRootSessionPresentationRenderSignature(
   mergedSessions: [TerminalSessionSummary],
   displaySessions: [TerminalSessionSummary],
   topLevelDisplaySessionIds: Set<String>,
-  shellDrawerByParentId: [String: WorkShellDrawer],
   subagentMarkByParentId: [String: WorkNestedSubagentMark],
   leadSessions: [TerminalSessionSummary],
   sessionGroups: [WorkSessionGroup],
@@ -1071,13 +1063,6 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(group.name)
     hasher.combine(group.icon)
     hasher.combine(group.color)
-  }
-  for parentId in shellDrawerByParentId.keys.sorted() {
-    guard let group = shellDrawerByParentId[parentId] else { continue }
-    hasher.combine(parentId)
-    hasher.combine(group.collapsedSectionId)
-    hasher.combine(group.children.map(\.id))
-    hasher.combine(group.status)
   }
   for parentId in subagentMarkByParentId.keys.sorted() {
     hasher.combine(parentId)

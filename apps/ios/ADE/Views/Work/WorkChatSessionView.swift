@@ -694,6 +694,7 @@ struct WorkChatSummaryRenderContext: Equatable {
   let copilotAutoTierPending: Bool
   let spawnKind: AgentChatSpawnKind?
   let orchestrationParentSessionId: String?
+  let orchestrationParentReachable: Bool?
   let subagentTakeoverPromptShownAt: String?
   let parentTitle: String?
   /// The host's own count of what is still blocking this chat. The only thing
@@ -768,6 +769,7 @@ struct WorkChatSummaryRenderContext: Equatable {
       self.copilotAutoTierPending = false
       self.spawnKind = nil
       self.orchestrationParentSessionId = nil
+      self.orchestrationParentReachable = nil
       self.subagentTakeoverPromptShownAt = nil
       self.parentTitle = nil
       self.pendingInputItemId = nil
@@ -814,6 +816,7 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.copilotAutoTierPending = summary.copilotAutoTierPending == true
     self.spawnKind = summary.spawnKind
     self.orchestrationParentSessionId = summary.orchestrationParentSessionId
+    self.orchestrationParentReachable = summary.orchestrationParentReachable
     self.subagentTakeoverPromptShownAt = summary.subagentTakeoverPromptShownAt
     self.parentTitle = parentTitle
     self.pendingInputItemId = summary.pendingInputItemId
@@ -3123,6 +3126,7 @@ struct WorkChatSessionView: View, Equatable {
       hasher.combine(errorNoticeTitle)
       hasher.combine(chatSummaryContext.parentTitle)
       hasher.combine(chatSummaryContext.orchestrationParentSessionId)
+      hasher.combine(chatSummaryContext.orchestrationParentReachable)
       hasher.combine(chatSummaryContext.spawnKind)
       hasher.combine(onOpenParentSession != nil)
       hasher.combine(hostUnreachable)
@@ -4216,6 +4220,7 @@ struct WorkChatSessionView: View, Equatable {
       if chatSummaryContext.spawnKind == .subagent,
          let parentId = chatSummaryContext.orchestrationParentSessionId,
          !parentId.isEmpty,
+         chatSummaryContext.orchestrationParentReachable != false,
          chatSummaryContext.subagentTakeoverPromptShownAt == nil,
          onTakeOverSubagent != nil || onKeepReportingSubagent != nil {
         WorkSubagentTakeoverBanner(
@@ -4231,7 +4236,6 @@ struct WorkChatSessionView: View, Equatable {
             await runSessionAction { await onKeepReportingSubagent() }
           }
         )
-        .workChatGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
       }
 
       if ctoLive != nil {
@@ -7082,6 +7086,9 @@ struct WorkComposerStopButton: View {
   }
 }
 
+/// A subagent's chat still reports to its parent: take it over, or leave it.
+/// The prompt cards' solid card, sky and buttons, kept short because the
+/// prompt box stays usable under it (desktop `ChatSubagentTakeoverCard`).
 struct WorkSubagentTakeoverBanner: View {
   var subject = "chat"
   let parentTitle: String?
@@ -7092,51 +7099,55 @@ struct WorkSubagentTakeoverBanner: View {
 
   private var line: String {
     if let named = parentTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
-      return "This \(subject) reports back to \"\(named)\". Take it over?"
+      return "Reports to \"\(named)\""
     }
-    return "This \(subject) reports back to its parent. Take it over?"
+    return "Reports to its parent"
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("Take over this \(subject)?")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(line)
-        .font(.caption)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-      HStack(spacing: 8) {
-        Button {
-          Task { await onTakeOver() }
-        } label: {
-          Text("Take over")
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 12) {
+        TextingSky(image: "TextingSkyStrip")
+          .frame(width: 42, height: 42)
+          .overlay {
+            Image(systemName: "hand.raised.fill")
+              .font(.system(size: 18, weight: .semibold))
+              .foregroundStyle(.white)
+          }
+          .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .accessibilityHidden(true)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Take over this \(subject)?")
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+          Text(line)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(2)
         }
-        .buttonStyle(.borderedProminent)
-        .disabled(!takeOverEnabled)
-        Button {
-          Task { await onKeepReporting() }
-        } label: {
-          Text("Keep reporting")
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-        }
-        .buttonStyle(.bordered)
-        .disabled(!keepReportingEnabled)
-        Spacer(minLength: 0)
+      }
+      .accessibilityElement(children: .combine)
+
+      // Side by side where they fit: a large text size stacks them.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { actions }
+        VStack(spacing: 8) { actions }
       }
     }
-    .padding(10)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .fill(ADEColor.accent.opacity(0.08))
-    )
+    .workPromptCard(raised: false)
     .accessibilityElement(children: .contain)
+  }
+
+  @ViewBuilder
+  private var actions: some View {
+    Button("Take over") { Task { await onTakeOver() } }
+      .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: true))
+      .disabled(!takeOverEnabled)
+    Button("Keep reporting") { Task { await onKeepReporting() } }
+      .buttonStyle(WorkPromptButtonStyle(wide: true))
+      .disabled(!keepReportingEnabled)
   }
 }
 

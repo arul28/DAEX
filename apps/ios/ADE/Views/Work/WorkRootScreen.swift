@@ -4234,11 +4234,6 @@ struct WorkRootListScreen: View, Equatable {
   /// between groups, including a headerless singleton and the next grouped lane.
   private static let workGroupSectionSpacing: CGFloat = 16
 
-  /// Absolute leading indent of a nested child-shell block, measured from the
-  /// list's own 16pt margin. Held constant whether or not a lane rail is present
-  /// so a nested shell never reads as double-indented under the rail.
-  private static let workChildShellIndent: CGFloat = 39
-
   /// The `Lane ▸` submenu's wiring. Every entry is a command the Lanes tab
   /// already sends, so the two surfaces cannot disagree about what a lane action
   /// does. The two flags are per-command capability gates: a host that does not
@@ -4421,9 +4416,9 @@ struct WorkRootListScreen: View, Equatable {
     showsOlderSettled: Bool,
     notePlaces: WorkComputerNotePlaces
   ) -> some View {
-    ForEach(workListCells(rows)) { cell in
+    ForEach(rows) { session in
       workListCellView(
-        cell,
+        session,
         firstRowId: rows.first?.id,
         lastRowId: rows.last?.id,
         compact: false,
@@ -4497,8 +4492,8 @@ struct WorkRootListScreen: View, Equatable {
     if group.isHeaderless {
       let rows = workTopLevelSessions(in: group)
       Section {
-        ForEach(workListCells(rows)) { cell in
-          workListCellView(cell, lastRowId: rows.last?.id, showsLaneIdentity: true, notePlaces: notePlaces)
+        ForEach(rows) { session in
+          workListCellView(session, lastRowId: rows.last?.id, showsLaneIdentity: true, notePlaces: notePlaces)
         }
       }
       .id(group.listId)
@@ -4544,7 +4539,7 @@ struct WorkRootListScreen: View, Equatable {
       // header has to stay on screen or there is no way back into the group.
       if !collapsed {
         let rows = workTopLevelSessions(in: group)
-        ForEach(workListCells(rows)) { cell in
+        ForEach(rows) { session in
           // An expanded quiet lane holds only settled rows: the full card's
           // preview line and meta row are about work in flight, of which there is
           // none here.
@@ -4559,7 +4554,7 @@ struct WorkRootListScreen: View, Equatable {
           // so folding a shelf to compact would leave rows from different lanes
           // hard to tell apart at a glance.
           workListCellView(
-            cell,
+            session,
             firstRowId: rows.first?.id,
             lastRowId: rows.last?.id,
             compact: group.isQuiet && group.laneId != nil,
@@ -4622,41 +4617,37 @@ struct WorkRootListScreen: View, Equatable {
       if !collapsed {
         ForEach(workStreamListCells(bucket)) { cell in
           ListCell {
-            if let shells = cell.shells {
-              workShellsCell(cell, shells: shells, railColor: railColor)
-            } else {
-              WorkStreamGroupItemCell(
-                item: cell.item,
-                groupKey: bucket.canonicalKey,
-                railColor: railColor,
-                isFirst: cell.isFirst,
-                isLast: cell.isLast,
-                nextIsRow: cell.nextIsRow,
-                wide: duoLayout.isWide,
-                onToggleMarker: { marker in
-                  let filterKey = workAutoExpandFilterKey
-                  withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-                    if !filterKey.isEmpty {
-                      transientAutoExpand.toggle(marker, filterKey: filterKey)
-                    } else {
-                      toggleCollapsed(marker)
-                    }
+            WorkStreamGroupItemCell(
+              item: cell.item,
+              groupKey: bucket.canonicalKey,
+              railColor: railColor,
+              isFirst: cell.isFirst,
+              isLast: cell.isLast,
+              nextIsRow: cell.nextIsRow,
+              wide: duoLayout.isWide,
+              onToggleMarker: { marker in
+                let filterKey = workAutoExpandFilterKey
+                withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+                  if !filterKey.isEmpty {
+                    transientAutoExpand.toggle(marker, filterKey: filterKey)
+                  } else {
+                    toggleCollapsed(marker)
                   }
-                },
-                laneComputer: { workRowComputer(laneId: $0, carriesNote: false, namesLane: true) }
-              ) { session, layout in
-                workSessionRow(
-                  session,
-                  compact: layout.compact,
-                  showsLaneIdentity: layout.showsLane,
-                  railColor: railColor,
-                  isFirstInGroup: layout.isFirst,
-                  showsDivider: layout.showsDivider,
-                  clusterPosition: layout.cluster,
-                  isLastInGroup: layout.isLast,
-                  carriesNote: notePlaces.rows.contains(session.id)
-                )
-              }
+                }
+              },
+              laneComputer: { workRowComputer(laneId: $0, carriesNote: false, namesLane: true) }
+            ) { session, layout in
+              workSessionRow(
+                session,
+                compact: layout.compact,
+                showsLaneIdentity: layout.showsLane,
+                railColor: railColor,
+                isFirstInGroup: layout.isFirst,
+                showsDivider: layout.showsDivider,
+                clusterPosition: layout.cluster,
+                isLastInGroup: layout.isLast,
+                carriesNote: notePlaces.rows.contains(session.id)
+              )
             }
           }
           .workListCellTraits(insets: workGroupedRowInsets)
@@ -4694,18 +4685,8 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
-  /// A group's rows, each followed by the shells filed under it.
-  private func workListCells(_ rows: [TerminalSessionSummary]) -> [WorkListCell] {
-    let drawers = sessionPresentation.shellDrawerByParentId
-    guard !drawers.isEmpty else { return rows.map(WorkListCell.row) }
-    return rows.flatMap { session -> [WorkListCell] in
-      guard let shells = drawers[session.id] else { return [.row(session)] }
-      return [.row(session), .shells(shells, under: session.id)]
-    }
-  }
-
   private func workListCellView(
-    _ cell: WorkListCell,
+    _ session: TerminalSessionSummary,
     firstRowId: String? = nil,
     lastRowId: String?,
     compact: Bool = false,
@@ -4714,56 +4695,29 @@ struct WorkRootListScreen: View, Equatable {
     notePlaces: WorkComputerNotePlaces
   ) -> some View {
     ListCell {
-      switch cell {
-      case .row(let session):
-        workSessionRow(
-          session,
-          compact: compact,
-          showsLaneIdentity: showsLaneIdentity,
-          railColor: railColor,
-          isFirstInGroup: session.id == firstRowId,
-          showsDivider: session.id != lastRowId,
-          carriesNote: notePlaces.rows.contains(session.id)
-        )
-      case .shells(let shells, let parentId):
-        nestedChildDrawer(group: shells, railColor: railColor, showsDivider: parentId != lastRowId)
-      }
+      workSessionRow(
+        session,
+        compact: compact,
+        showsLaneIdentity: showsLaneIdentity,
+        railColor: railColor,
+        isFirstInGroup: session.id == firstRowId,
+        showsDivider: session.id != lastRowId,
+        carriesNote: notePlaces.rows.contains(session.id)
+      )
     }
     .workListCellTraits(insets: workGroupedRowInsets)
   }
 
   private func workStreamListCells(_ bucket: WorkStreamGroupBucket) -> [WorkStreamListCell] {
     let items = workStreamGroupItems(bucket)
-    let drawers = sessionPresentation.shellDrawerByParentId
-    return items.enumerated().flatMap { index, item -> [WorkStreamListCell] in
-      func cell(_ shells: WorkShellDrawer?) -> WorkStreamListCell {
-        WorkStreamListCell(
-          item: item,
-          shells: shells,
-          isFirst: index == 0,
-          isLast: index == items.count - 1,
-          nextIsRow: index + 1 < items.count && items[index + 1].isRow
-        )
-      }
-      guard case .row(let session, _, _, _) = item, let shells = drawers[session.id] else { return [cell(nil)] }
-      return [cell(nil), cell(shells)]
+    return items.enumerated().map { index, item in
+      WorkStreamListCell(
+        item: item,
+        isFirst: index == 0,
+        isLast: index == items.count - 1,
+        nextIsRow: index + 1 < items.count && items[index + 1].isRow
+      )
     }
-  }
-
-  /// The shells under a Workstream Group's row, with that row's edges.
-  @ViewBuilder
-  private func workShellsCell(_ cell: WorkStreamListCell, shells: WorkShellDrawer, railColor: Color) -> some View {
-    let cluster: WorkStreamClusterPosition? = {
-      guard case .row(_, _, _, let cluster) = cell.item else { return nil }
-      return cluster
-    }()
-    nestedChildDrawer(
-      group: shells,
-      railColor: railColor,
-      showsDivider: cell.nextIsRow && cluster != .last,
-      clusterPosition: cluster,
-      isLastInGroup: cell.isLast
-    )
   }
 
   private func workSessionRow(
@@ -4777,101 +4731,21 @@ struct WorkRootListScreen: View, Equatable {
     isLastInGroup: Bool? = nil,
     carriesNote: Bool = false
   ) -> some View {
-    // Only the shell drawer renders under a row, as a cell of its own
-    // (`WorkListCell`). Nested subagents live in the parent's Chat Info; the
-    // row itself carries their mark.
-    let shellDrawer = sessionPresentation.shellDrawerByParentId[session.id]
-    let isLastRowSegment = (isLastInGroup ?? !showsDivider) && shellDrawer == nil
-    // A drawer under the last row of a lane cluster carries the cluster's
-    // rounded bottom; the row above it stays square.
-    let rowClusterPosition: WorkStreamClusterPosition? = shellDrawer != nil && clusterPosition == .last
-      ? .middle
-      : clusterPosition
-    return steadySessionRow(
+    steadySessionRow(
       sessionListRow(session, compact: compact, showsLaneIdentity: showsLaneIdentity, carriesNote: carriesNote)
     )
     // Rows are flush: no card, no inter-row inset. Their own vertical padding
     // is the gap, a hairline marks the boundary, and zero `listRowInsets`
-    // keep the lane rail one unbroken line down the lane. The hairline goes
-    // under the shell drawer instead when there is one, so the drawer reads
-    // as part of its parent.
-    .workRowHairline(showsDivider && shellDrawer == nil)
-    .workStreamClusterSurface(rowClusterPosition)
+    // keep the lane rail one unbroken line down the lane.
+    .workRowHairline(showsDivider)
+    .workStreamClusterSurface(clusterPosition)
     .workLaneAccentRail(
       railColor,
       gutter: workEffectiveRailGutter(compact: compact),
       isFirst: isFirstInGroup,
-      isLast: isLastRowSegment
+      isLast: isLastInGroup ?? !showsDivider
     )
     .background(WorkListRowPlace(rowId: session.id, keeper: bookkeeping.places))
-  }
-
-  /// A chat's shell drawer starts COLLAPSED (`workIsNestedDrawerCollapsed`).
-  /// Collapsed, it is one thin mark under the card; opened, its rows render
-  /// below that line in the compact form.
-  @ViewBuilder
-  private func nestedChildDrawer(
-    group: WorkShellDrawer,
-    railColor: Color?,
-    showsDivider: Bool,
-    clusterPosition: WorkStreamClusterPosition? = nil,
-    isLastInGroup: Bool? = nil
-  ) -> some View {
-    let railGutter = workEffectiveRailGutter(compact: false)
-    let isLastSegment = isLastInGroup ?? !showsDivider
-    let leadingInset = Self.workChildShellIndent - 16 - (railColor == nil ? 0 : railGutter)
-    if workIsNestedDrawerCollapsed(sectionId: group.collapsedSectionId, collapsedSectionIds: collapsedSectionIds) {
-      let computer = workRowComputer(
-        laneId: group.children.first?.laneId ?? "",
-        carriesNote: false,
-        namesLane: false
-      )
-      WorkNestedDrawerMark(group: group) {
-        toggleNestedDrawer(group)
-      }
-      .opacity(computer.headerOpacity)
-      .padding(.leading, leadingInset)
-      .padding(.bottom, 4)
-      .workRowHairline(showsDivider)
-      .workStreamClusterSurface(clusterPosition)
-      .workLaneAccentRail(
-        railColor,
-        gutter: railGutter,
-        isFirst: false,
-        isLast: isLastSegment
-      )
-    } else {
-      WorkNestedSessionSection(
-        group: group,
-        onCollapse: { toggleNestedDrawer(group) }
-      ) {
-        ForEach(group.children) { child in
-          steadySessionRow(sessionListRow(
-            child,
-            compact: true,
-            // Drawn under its parent, which already names the lane.
-            showsLaneIdentity: false
-          ))
-          .id(child.id)
-        }
-      }
-      .padding(.leading, leadingInset)
-      .padding(.bottom, 6)
-      .workRowHairline(showsDivider)
-      .workStreamClusterSurface(clusterPosition)
-      .workLaneAccentRail(
-        railColor,
-        gutter: railGutter,
-        isFirst: false,
-        isLast: isLastSegment
-      )
-    }
-  }
-
-  private func toggleNestedDrawer(_ group: WorkShellDrawer) {
-    withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-      toggleCollapsed(workNestedDrawerOpenMarker(sectionId: group.collapsedSectionId))
-    }
   }
 
   private func steadySessionRow(_ row: WorkSessionListRow) -> some View {

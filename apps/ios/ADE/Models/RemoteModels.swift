@@ -2145,6 +2145,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var requestedCwd: String?
   // Spawn lineage
   var orchestrationParentSessionId: String? = nil
+  /// Whether the host still finds this chat's orchestration parent (false when
+  /// deleted or missing). Older hosts omit it, which means unknown (show the prompt).
+  var orchestrationParentReachable: Bool? = nil
   /// Agent chat that launched this chat when it has no orchestration parent. Passive attribution only.
   var launchedBySessionId: String? = nil
   var spawnKind: AgentChatSpawnKind? = nil
@@ -2273,6 +2276,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.threadId == rhs.threadId,
       lhs.requestedCwd == rhs.requestedCwd,
       lhs.orchestrationParentSessionId == rhs.orchestrationParentSessionId,
+      lhs.orchestrationParentReachable == rhs.orchestrationParentReachable,
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
       lhs.subagentTakeoverPromptShownAt == rhs.subagentTakeoverPromptShownAt,
