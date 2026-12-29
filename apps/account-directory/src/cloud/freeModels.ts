@@ -400,7 +400,9 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
   const before = await readFreeConsent(env, userId);
   const emailHash = consent === "granted" ? await accountEmailHash(env, userId) : null;
   const overUnasked = `(cloud_free_model_consent.consent = 'granted' and cloud_free_model_consent.terms_version = ${FREE_MODELS_UNASKED_VERSION})`;
-  const guard = consent === "declined" ? "" : ` where ${overUnasked}${before ? " or cloud_free_model_consent.decided_at = ?" : ""}`;
+  // The whole answer it read, not only its time: a no saved in the same millisecond is another answer.
+  const overRead = "(cloud_free_model_consent.decided_at = ? and cloud_free_model_consent.consent = ? and cloud_free_model_consent.terms_version = ?)";
+  const guard = consent === "declined" ? "" : ` where ${overUnasked}${before ? ` or ${overRead}` : ""}`;
   // A yes keeps the terms the app showed; one from an older app never lowers a newer yes. A no keeps none of it.
   const write = env.DB.prepare(`
     insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version) values (?, ?, ?, ?, ?, ?, ?, ?)
@@ -413,7 +415,7 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
     // A yes from a browser that sends Global Privacy Control is the person's own choice: it holds there.
     consent === "granted" && gpcOptsOut(who) ? 1 : 0,
     consent === "granted" ? statedTermsVersion(body.termsVersion) : CLOUD_FREE_MODELS_TERMS_VERSION,
-    ...(guard && before ? [before.decided_at] : []),
+    ...(guard && before ? [before.decided_at, before.consent, before.terms_version] : []),
   );
   const [saved] = consent === "declined" ? await env.DB.batch([write, clearFreeViewers(env, userId)]) : [await write.run()];
   if (saved?.meta?.changes) logCloud("cloud.free_models.consent", { consent });
@@ -711,12 +713,27 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     void keep(env.DB.prepare("update cloud_free_model_chats set last_at = max(last_at, ?) where user_id = ? and chat_id = ?")
       .bind(Date.now(), userId, chatId).run().catch(() => undefined));
   };
+  // Nothing more goes to Gravity or a provider for this call once the person says no, moves to where they must be
+  // asked, or turns tracking off, however long an earlier answer took.
+  const yesNow = async (): Promise<boolean> => {
+    const [answer, look] = await Promise.all([readFreeConsent(env, userId), readViewer()]);
+    return look != null && freeYesHolds(env, answer, { country: look.country, region: look.region, gpc: false })
+      && hashedEmailFor(look, answer.email_hash) != null;
+  };
+  const stopped = async (): Promise<Response | null> => {
+    try {
+      return await yesNow() ? null : refuse("free_models_consent");
+    } catch (error) {
+      reportCloudFailure("cloud.free_models.consent_unread", { message: error instanceof Error ? error.message : "unknown" });
+      return refuse("free_models_unavailable");
+    }
+  };
   /** Why DAEX's key had no room for this call. */
   const ownKey: { full: HoldRefusal | null } = { full: null };
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
     if (!(await mayUseOwnKey())) return null;
     const result = await callFallback({
-      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, count, keep,
+      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, stopped, count, keep,
       sessionId: await ownKeySessionId(userId, chatId),
       recordTokens: (usage) => recordUsage(env, userId, chatId, null, usage, Date.now()),
       onActivity: touchChat,
@@ -801,27 +818,25 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   let refused: UpstreamRefusal | null = null;
   // Uncovered, and every account's minute at Gravity has no room for a second call: busy, not failed.
   let minuteFull = false;
-  // Nothing more goes to Gravity for this call once the person says no, moves to where they must be asked, or
-  // turns tracking off, however long the first answer took.
-  const stillYes = async (): Promise<boolean> => {
-    const [answer, look] = await Promise.all([readFreeConsent(env, userId), readViewer()]);
-    return look != null && freeYesHolds(env, answer, { country: look.country, region: look.region, gpc: false })
-      && hashedEmailFor(look, answer.email_hash) != null;
-  };
+  const ended = await stopped();
+  if (ended) return ended;
   try {
     upstream = await askGravityModel();
     // No recent card request in the chat's session covers the call: the server asks for one, then Gravity once
     // more, under every account's minute at Gravity as any call.
     if (upstream.status === 403) {
       refused = await readRefusal(upstream);
-      if (isUncovered(refused) && !(await stillYes())) return refuse("free_models_consent");
       const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking, country: viewer.country };
       // The minute first: with no room for the second call, no card request goes for it either.
       if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
-      if (isUncovered(refused) && !minuteFull && (await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings }, now, waitUntil))) {
-        if (!(await stillYes())) return refuse("free_models_consent");
-        upstream = await askGravityModel();
-        refused = null;
+      if (isUncovered(refused) && !minuteFull) {
+        const covered = await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings, stillYes: yesNow }, now, waitUntil);
+        const endedSince = await stopped();
+        if (endedSince) return endedSince;
+        if (covered) {
+          upstream = await askGravityModel();
+          refused = null;
+        }
       }
     }
   } catch (error) {

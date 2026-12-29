@@ -5118,7 +5118,7 @@ describe("ADE Cloud server launcher", () => {
       expect(await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`, { modelId: DAEX })).toEqual([409, "free_models_consent"]); // the button named the DAEX model before the no
       harness.exec("delete from cloud_sponsored_testers where user_id = ?", OWNER);
       answered("granted");
-      expect(await moveRefusal("")).toEqual([409, "free_models_unavailable"]);
+      expect([await moveRefusal(""), await moveRefusal(`?${CLOUD_LAUNCH_ZEN_QUERY}=1`, { modelId: DAEX })]).toEqual([[409, "free_models_unavailable"], [409, "free_models_unavailable"]]);
       harness.insert("cloud_sponsored_testers", { user_id: OWNER, added_at: NOW });
       // A refused move changed nothing: the chat is still offered the way out.
       expect(await offered("")).toBe(DAEX);

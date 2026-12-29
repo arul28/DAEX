@@ -756,6 +756,31 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
       expect(answers()).toMatchObject([{ consent: "granted", email_hash: EMAIL_HASH }]);
     });
 
+    it("a no while a request is out stops what would follow it, whatever other ads allow", async () => {
+      Object.assign(env, { GRAVITY_ADS: "all" });
+      setSetting("gravity_ads", "all");
+      const card = (phase: Record<string, unknown>) => sendAsPerson("POST", CLOUD_PATHS.sponsoredAd, {
+        chatId: "chat-geo-1", turnId: "turn-1", freeModels: true, messages: [{ role: "user", content: "secret" }], device: DEVICE, ...phase,
+      }, TEXAS).then((res) => res.json());
+      expect(await seen(TEXAS)).toBe(true);
+      expect(await card({ phase: "send", displayNow: true })).toMatchObject({ ad: { title: "Neon" } });
+      expect(adCalls).toHaveLength(1);
+      db.exec("update cloud_sponsored_turns set ad_json = ? where turn_id = 'turn-1'", JSON.stringify({ impUrl: "https://api.trygravity.ai/ack?p=1" }));
+      // Gravity fails the chat's first call after the no: the message goes to no other provider.
+      gravity = () => {
+        db.exec("update cloud_free_model_consent set consent = 'declined', email_hash = null, terms_version = 1");
+        db.exec("delete from cloud_free_model_viewers");
+        return new Response("{}", { status: 500 });
+      };
+      expect(await errorCode(await chat())).toBe("free_models_consent");
+      expect([inferenceCalls.length, openRouterCalls.length]).toEqual([1, 0]);
+      // The no before any model call: no record says what the chat runs, only the app and the card's own row.
+      db.exec("delete from cloud_free_model_chats");
+      expect(await card({ turnId: "turn-2", phase: "send" })).toEqual({ ad: null, reason: "consent" });
+      expect(await (await sendAsPerson("POST", "/cloud/sponsored/feedback", { chatId: "chat-geo-1", turnId: "turn-1", sentiment: "thumbs_up" }, TEXAS)).json()).toEqual({ ok: true, recorded: false });
+      expect(adCalls).toHaveLength(1);
+    });
+
     it("Global Privacy Control on one device stops them starting on at the others, and the person is asked", async () => {
       expect(await shown(TEXAS, GPC)).toBeNull();
       expect([await shown(TEXAS), await seen(TEXAS)]).toEqual([null, false]);

@@ -123,7 +123,11 @@ export function useFreeModelViewer(chatId: string | null, enabled: boolean): voi
   const generation = freeModelViewerGeneration();
   useEffect(() => {
     if (!chatId || !enabled || !visible) return;
-    if (ended) void reportFreeModelChatSeen(chatId);
+    if (ended) {
+      // After a report still on its way from the last place, or that one could land last and stand.
+      const earlier = freeModelSeenSending.get(chatId);
+      void Promise.resolve(earlier).then(() => reportFreeModelChatSeen(chatId, true));
+    }
     if (consent !== "granted") return;
     const tell = () => {
       if (recentFreeModelLook(chatId, FREE_MODEL_SEEN_EVERY_MS)) return;

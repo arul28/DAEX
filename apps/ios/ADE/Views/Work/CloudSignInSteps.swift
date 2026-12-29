@@ -337,9 +337,13 @@ struct CloudSignInStepDetail: View {
   /// With ads already on, Apple's question is all a DAEX Free Model still needs, and no sheet of ours
   /// asks it. False: tracking stays off, which the gate sheet explains.
   private func trackingAllows(_ modelId: String) async -> Bool {
-    guard workIsAdeFreeModel(modelId), AccountCloudStore.shared.account?.freeModels?.granted == true else { return true }
+    guard workIsAdeFreeModel(modelId) else { return true }
     let sponsored = CloudSponsoredStore.shared
     sponsored.refreshTracking()
+    if sponsored.tracking == CloudSponsoredTracking.authorized { return true }
+    // Not read yet: whether ads are on decides who asks first, Apple or the sheet.
+    if AccountCloudStore.shared.account == nil { await AccountCloudStore.shared.refreshFreeModelsUsage(using: syncService) }
+    guard AccountCloudStore.shared.account?.freeModels?.granted == true else { return true }
     await sponsored.askTrackingOnce()
     return sponsored.tracking == CloudSponsoredTracking.authorized
   }

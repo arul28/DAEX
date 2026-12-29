@@ -1847,24 +1847,30 @@ struct WorkSessionDestinationContent: View {
   /// the active turn's model. Nil also where the account can't run it, the
   /// GitHub rule holds it (the line above the prompt box says so) or the chat
   /// reports to a parent: the server's or the computer's own refusal answers those.
+  /// Before the account is read, the model's own id says it is one.
   func freeModelForOutgoingSend(useSteer: Bool) -> String? {
-    guard let state = accountCloud.account?.freeModels, state.available, state.locked == nil else { return nil }
+    let state = accountCloud.account?.freeModels
+    if accountCloud.account != nil {
+      guard let state, state.available, state.locked == nil else { return nil }
+    }
     let summary = useSteer
       ? composerChatSummary
       : workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId))
     guard let summary,
           !workChatReportsToParent(spawnKind: summary.spawnKind, parentSessionId: summary.orchestrationParentSessionId)
     else { return nil }
-    return [summary.modelId ?? "", summary.model].first { state.lists($0) }
+    return [summary.modelId ?? "", summary.model].first { state?.lists($0) ?? workIsAdeFreeModel($0) }
   }
 
   /// The DAEX Free Model that stops an outgoing send until the person answers:
-  /// ads not agreed to, or tracking not allowed on this iPhone.
+  /// ads not agreed to, or tracking not allowed on this iPhone. Tracking alone decides before
+  /// the account is read: the server may know this chat from another device that allows it.
   func freeModelHoldingSend(useSteer: Bool) -> String? {
-    guard let modelId = freeModelForOutgoingSend(useSteer: useSteer), let state = accountCloud.account?.freeModels,
-          workFreeModelsSendStep(state, tracking: CloudSponsoredStore.shared.tracking, turningOn: false) != .send
-    else { return nil }
-    return modelId
+    guard let modelId = freeModelForOutgoingSend(useSteer: useSteer) else { return nil }
+    let tracking = CloudSponsoredStore.shared.tracking
+    let goes = accountCloud.account?.freeModels.map { workFreeModelsSendStep($0, tracking: tracking, turningOn: false) == .send }
+      ?? (tracking == CloudSponsoredTracking.authorized)
+    return goes ? nil : modelId
   }
 
   /// Asks what `modelId` needs (`NewChatCloudPick.askFreeModelsIfNeeded`).

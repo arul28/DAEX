@@ -1822,6 +1822,10 @@ the inference keys and handles consent and country checks
   never overridden. An unknown state or country is asked. Global Privacy
   Control over no answer, or over an unasked yes, saves an unasked no: no device
   starts them on after it, and the person is asked (`consent: null`).
+- **A no while a request is out** stops what would follow it: the answer is read
+  again right before each call to Gravity, a card request or the fallback. A
+  card request that says `freeModels: true`, and a thumbs up on a card asked
+  for such a chat, follow this answer even where no record of the chat is left.
 - **Sending and recovery.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing
   the sheet cancels the send. If the server still returns
@@ -3114,6 +3118,8 @@ and cloud automations send it with no computer. Routes:
   gate: DAEX Free Models when they can take the chat (409
   `free_models_consent` while there is no answer yet: the client asks, then
   calls again), Zen's model when they can't or the account said no to them.
+  `modelId` in the body is the model the button named: the chat starts on that
+  one or the call is refused, whatever the account's state became since.
   The first message, its files and its id
   stay, the computer stays, `chat.switchedFrom` keeps the first choice (a Retry
   that sends it again keeps the move), it runs once per launch, and an outside

@@ -171,6 +171,10 @@ export async function honorFreeGpc(env: CloudDb, userId: string, read: FreeConse
   return { ...read!, consent: "declined", email_hash: null, decided_at: now, country: who.country, region: who.region, gpc: 0 };
 }
 
+/** Whether the yes holds for this person now, read again: what a request that waited checks before it goes. */
+export const freeYesNow = async (env: SponsoredConsentEnv & CloudDb, userId: string, who: SponsoredRequester, now: number): Promise<boolean> =>
+  freeYesHolds(env, await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now), who);
+
 /** A chat the proxy served, with the last model call's usage. */
 export type FreeModelChatRow = { last_at: number; last_usage_json: string | null };
 

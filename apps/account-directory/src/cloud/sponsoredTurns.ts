@@ -62,6 +62,10 @@ const decodePrefetchReason = (reason: string | null): { prefetched: boolean; pre
   };
 };
 
+/** Whether the row says it was asked for a DAEX Free Models chat, before any model call of that chat could. */
+export const askedForFreeModels = (reason: string | null): boolean =>
+  reason === SEND_DEFERRED_TARGETS || decodePrefetchReason(reason).prefetchTargets?.free === true;
+
 export const IS_PREFETCHED_SQL = `(coalesce(reason, '') = '${PREFETCHED_AD}' or substr(coalesce(reason, ''), 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
 
 /** Reserved turn id used when a client pre-warms a finished chat before opening its transcript (`phase: "prefetch", turnId: "latest"`). */
