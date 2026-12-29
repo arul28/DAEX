@@ -39,7 +39,7 @@ import {
   type ProviderInstance,
   type ProviderInstanceProvider,
 } from "../../../../../shared/types/providerInstances";
-import { accountLimitRow, accountSignedOut } from "./accountPresentation";
+import { accountLimitRow, accountSignedOut, providerInstanceUsesOutsideLogin } from "./accountPresentation";
 import { AccountRouting } from "./ComputerAccountSettings";
 import { AccountCard, type CardState, type ClaudeAccountSettingPatch, type RowMenuAction } from "./AccountCard";
 import { useAccountSignInSheet } from "../AccountSignInSheet";
@@ -58,6 +58,11 @@ import { pageRemoveLoginTarget, removeLoginTargets, removeOwnLoginFlow, type Rem
 import { accountOfInstance, countedAccounts, linkedAccountTarget, ownComputersOf, signsInOnEach, type AccountCardRef, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
 import { useProviderComputers } from "../computers/providerComputers";
 import { RoutingSwitches, routingSwitchesShown } from "./routingSwitches";
+import { useAccountProviderKeys, useKeyPlace, type ProviderKeyState } from "../keys/useAccountProviderKeys";
+import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import { signInMachineWords } from "../signInSheetParts";
+import { AddApiKeyButton, ApiKeyAccountCard, ApiKeySuggestionCard, EnvironmentKeyCard, ExtraKeyCards, useApiKeySheet, useKeySuggestion } from "./ApiKeyAccountCard";
+import { keyChoice, outsideLogins, SMART_BALANCE_BLOCKS_KEY } from "./keyChoice";
 
 /**
  * An account in a sentence: its email, or "this account" when it has none.
@@ -116,6 +121,12 @@ export function useMachineAccounts(provider: ProviderInstanceProvider, readSnaps
   return { ...accounts, instances, snapshot };
 }
 
+/** The page's computer's API key for `provider`. This computer's is read through desktop IPC, so without a pin. */
+export function useMachineProviderKeys(provider: MachineFirstSettingsProvider, enabled = true): ProviderKeyState {
+  const { pin, isThisMachine } = useSettingsMachineScope();
+  return useAccountProviderKeys({ provider, pin: isThisMachine ? null : pin, place: useKeyPlace(), enabled });
+}
+
 type AccountsPanelProps = {
   provider: ProviderInstanceProvider;
   providerLabel: string;
@@ -140,9 +151,18 @@ export function ProviderAccountsPanel(props: AccountsPanelProps) {
   return <ProviderAccountsView {...props} accounts={accounts} />;
 }
 
-export function ProviderAccountsView({
+/** A machine-first page: its accounts, and the computer's API key beside them. */
+export function MachineAccountsView(props: AccountsPanelProps & {
+  accounts: ReturnType<typeof useMachineAccounts>;
+  keys: ProviderKeyState;
+  onSignInChanged?: () => void;
+}) {
+  return <ProviderAccountsView {...props} machineKeys={props.keys} />;
+}
+
+function ProviderAccountsView({
   accounts,
-  machineFirst = false,
+  machineKeys = null,
   onSignInChanged,
   provider,
   providerLabel,
@@ -153,10 +173,11 @@ export function ProviderAccountsView({
   focusInstanceId = null,
   onFocusHandled = null,
   routing = true,
-}: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineFirst?: boolean; onSignInChanged?: () => void }) {
+}: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineKeys?: ProviderKeyState | null; onSignInChanged?: () => void }) {
+  const machineFirst = machineKeys !== null;
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;
   // Accounts belong to the machine the Settings page is showing.
-  const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const { pin, isThisMachine, machineName, machineId } = useSettingsMachineScope();
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const place = useProvidersPlace();
@@ -204,6 +225,11 @@ export function ProviderAccountsView({
   const cards = machineFirst ? instances.filter(hasAccountCard) : instances;
   const loginCount = countProviderLogins(machineFirst ? cards.filter(providerInstanceHasAccount) : cards);
   const shown = routingSwitchesShown(provider, instances, settings);
+  const choice = machineKeys ? keyChoice(provider, instances, settings, machineKeys) : null;
+  const keyInUse = choice?.inUse === true;
+  const outside = machineFirst ? outsideLogins(instances).filter((instance) => !hasAccountCard(instance)) : [];
+  // The environment's keys by name; a login the registry found and the key list did not stands for itself.
+  const environmentKeys = machineKeys?.environment ?? [];
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
   /** A checked computer signs in right here when the login can't be copied to it. */
   const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
@@ -381,12 +407,28 @@ export function ProviderAccountsView({
       const api = pinnedProviderInstances(pinRef.current);
       if (!api) return;
       const smartBalanceActive = provider !== "codex" && settings.smartBalance;
-      if (!smartBalanceActive && instance.isDefault) return;
+      // Choosing the default account again also turns off "use the API key".
+      const change = !instance.isDefault || settings.preferApiKey === true;
+      if (!smartBalanceActive && !change) return;
       if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
-      if (!instance.isDefault) await run(() => api.setDefault({ id: instance.id }));
+      if (change) await run(() => api.setDefault({ id: instance.id }));
     },
-    [provider, run, saveSettings, settings.smartBalance],
+    [provider, run, saveSettings, settings.preferApiKey, settings.smartBalance],
   );
+
+  const [choosingKey, setChoosingKey] = useState(false);
+  /** New chats use the API key. */
+  const selectKey = async () => {
+    const api = pinnedProviderInstances(pinRef.current);
+    if (!api) return;
+    setChoosingKey(true);
+    await run(async () => {
+      const next = await api.setSettings({ provider, settings: { preferApiKey: true } });
+      // An older host accepts a setting it does not know and saves nothing.
+      if (next.preferApiKey !== true) throw new Error(`Update ${BRAND.NAME} on ${isThisMachine ? "this computer" : machineName} to use an API key for new chats.`);
+    });
+    setChoosingKey(false);
+  };
 
   /**
    * Bring a replaced login back. A copy of THIS account is the natural slot:
@@ -449,6 +491,9 @@ export function ProviderAccountsView({
     node.scrollIntoView({ block: "nearest" });
   }, [actionError, error]);
 
+  const suggestion = useKeySuggestion(machineKeys, provider, machineId);
+  const keySheet = useApiKeySheet(machineKeys, signInMachineWords(isThisMachine, machineName), () => onSignInChanged?.());
+
   // No bridge means no accounts to talk about. The page is still complete
   // without this panel, so it says nothing rather than apologising.
   if (bridgeMissing) {
@@ -479,7 +524,6 @@ export function ProviderAccountsView({
   // A card shows an account's usage; a saved key, a copy in the account alone and a sign-in that names nobody are slim rows.
   const elsewhereCards = elsewhere.filter((account) => account.kind === "account" && account.named && account.places.length > 0);
   const elsewhereRows = elsewhere.filter((account) => !elsewhereCards.includes(account));
-  const columns = balancedColumns(cards.length + elsewhereCards.length, gridWidth);
   const titles = where?.accounts.map((account) => account.title) ?? [];
   /** Usage is kept per email, so two accounts with one email have none to show apart. */
   const usageEmail = (title: string) => (title.includes("@") && titles.filter((entry) => entry === title).length === 1 ? title : null);
@@ -523,16 +567,28 @@ export function ProviderAccountsView({
     });
   };
 
+  const inCloudLane = machineKeys?.place.kind === "cloud-computer";
+  const keyHere = machineKeys?.saved?.here === true;
+  // A login set outside DAEX is what new chats use while its slot is the default and nothing else was chosen.
+  const outsideInUse = (instance: ProviderInstance | undefined) =>
+    Boolean(instance?.isDefault) && !keyInUse && !choice?.stopped && !choice?.smartBalance;
+  const outsideCount = outside.length + (outside.some((instance) => instance.apiKeyLogin) ? Math.max(0, environmentKeys.length - 1) : environmentKeys.length);
+  const keyCount = !machineKeys ? 0
+    : outsideCount + machineKeys.extra.length + (keyHere ? 1 : 0);
+
+  // Accounts have quotas to compare side by side. Keys have none, so they are rows below the grid.
+  const columns = balancedColumns(cards.length + elsewhereCards.length, gridWidth);
+
   // An empty default account's card has its own Sign in, for the same
   // account: the page's sign-in row would only say it twice while it shows.
   const defaultCard = instances.find((instance) => instance.isDefault);
-  const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard));
+  const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard) && !providerInstanceUsesOutsideLogin(defaultCard));
 
   return (
     <>
       <ProviderPanel
         title="Accounts"
-        count={where ? countedAccounts(where.accounts).length : loginCount}
+        count={where ? countedAccounts(where.accounts).length : machineFirst ? loginCount || undefined : loginCount}
         bodyStyle={{ gap: 12 }}
         lead={signIn}
         hideLeadWhenOpen={cardSignsIn}
@@ -545,6 +601,8 @@ export function ProviderAccountsView({
               note="The sign-in runs on the computer you pick. To put an account on more computers, use its list of computers."
               onPick={addOn}
             />
+            {/* DAEX Cloud's key is managed at the top of its tab, for every cloud computer at once. */}
+            {machineKeys && !inCloudLane ? <AddApiKeyButton keys={machineKeys} offered={suggestion.shown} onOpen={keySheet.open} /> : null}
           </>
         }
       >
@@ -557,7 +615,8 @@ export function ProviderAccountsView({
           </div>
         ) : null}
 
-        {machineFirst ? <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline /> : routing && shown.smartBalance ? (
+        {machineFirst ? <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} inline
+          apiKey={keyHere && choice?.usable ? { label: machineKeys!.saved!.label, inUse: keyInUse, onSelect: () => void selectKey() } : null} /> : routing && shown.smartBalance ? (
           <div
             style={{
               display: "flex",
@@ -582,6 +641,23 @@ export function ProviderAccountsView({
           </div>
         ) : null}
 
+        {choice?.stopped ? (
+          <Banner layout="inline" model={{
+            id: "provider-chosen-key-missing",
+            tone: "warning",
+            title: choice.rejected
+              ? "New chats are set to use an API key that was rejected."
+              : "New chats are set to use an API key that isn't on this computer.",
+            detail: choice.rejected ? "Test or replace the key, or choose an account below." : "Choose an account below, or add the key.",
+          }} />
+        ) : null}
+        {machineKeys?.error ? (
+          <Banner layout="inline" model={{
+            id: "provider-key-read", tone: "warning", title: machineKeys.error,
+            actions: [{ label: "Try again", variant: "secondary", onClick: () => void machineKeys.reload() }],
+          }} />
+        ) : null}
+
         {loading && instances.length === 0 ? (
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>
             <ArrowsClockwise size={12} className="animate-spin motion-reduce:animate-none" />
@@ -589,8 +665,12 @@ export function ProviderAccountsView({
           </div>
         ) : null}
 
+        {machineKeys && !cards.length && !keyCount && !loading && !machineKeys.loading && !machineKeys.error && !shownError && !settings.ownLoginRemoved ? (
+          <span className="text-xs text-muted-fg">Nothing signed in here yet. Add an account{inCloudLane ? "." : " or an API key."}</span>
+        ) : null}
         <div
           ref={gridRef}
+          className="ade-pv-acctgrid"
           style={{
             display: "grid",
             gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
@@ -599,11 +679,8 @@ export function ProviderAccountsView({
             alignItems: "stretch",
           }}
         >
-          {machineFirst && !cards.length && !loading && !shownError && !settings.ownLoginRemoved ? (
-            <span className="text-xs text-muted-fg">No accounts added on this computer.</span>
-          ) : null}
           {cards.map((instance) => {
-            const signedOut = signedOutById.get(instance.id) === true;
+            const signedOut = signedOutById.get(instance.id) === true && !providerInstanceUsesOutsideLogin(instance);
             const state: CardState = signedOut
               ? { kind: "signedOut" }
               : instance.sameLoginAs
@@ -614,7 +691,7 @@ export function ProviderAccountsView({
               ? null
               : settings.smartBalance && shown.smartBalance
                 ? (nextPickId === instance.id ? "Next chat" : null)
-                : instance.isDefault ? "New chats" : null;
+                : instance.isDefault && !keyInUse && !choice?.stopped ? "New chats" : null;
             const replaced = replacedNoticeIds.has(instance.id) ? instance.replacedAccount : undefined;
             const replacedNote = replaced ? (
               <Banner
@@ -656,7 +733,7 @@ export function ProviderAccountsView({
                 pin={pin}
                 state={state}
                 badge={badge}
-                selectable={usable && !(!(provider !== "codex" && settings.smartBalance) && instance.isDefault)}
+                selectable={usable && ((provider !== "codex" && settings.smartBalance) || !instance.isDefault || (machineFirst && settings.preferApiKey === true))}
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}
@@ -687,16 +764,44 @@ export function ProviderAccountsView({
               highlighted={highlighted?.kind === "account" && highlighted.id === account.id}
             />
           ))}
-          {settings.ownLoginRemoved ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 4px", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
-              <EyeSlash size={12} aria-hidden />
-              <span>A removed login is hidden</span>
-              <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
-                Use again
-              </button>
-            </div>
-          ) : null}
         </div>
+
+        {machineKeys && (keyCount || suggestion.shown) ? (
+          <div className="ade-pv-signcards">
+            <ApiKeyAccountCard keys={machineKeys} inUse={keyInUse} busy={choosingKey}
+              blockedReason={choice?.smartBalance ? SMART_BALANCE_BLOCKS_KEY : null}
+              onSelect={() => void selectKey()} onManage={keySheet.open} onReplace={keySheet.replace} />
+            {outside.map((instance) => {
+              const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
+              const inUse = outsideInUse(instance);
+              return (
+                <EnvironmentKeyCard key={instance.id} inUse={inUse}
+                  name={instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name}
+                  envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
+                  tail={row?.maskedTail ?? null}
+                  onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance ? null : () => void selectAccount(instance)}
+                  blockedReason={choice?.smartBalance ? "Turn off Smart balance to use this login for new chats." : null} />
+              );
+            })}
+            {environmentKeys.slice(outside.some((instance) => instance.apiKeyLogin) ? 1 : 0).map((row) => (
+              <EnvironmentKeyCard key={`${row.source}:${row.credentialId}:${row.envVar ?? ""}`} name={machineKeys.spec.name} envVar={row.envVar ?? null} tail={row.maskedTail ?? null} inUse={false} />
+            ))}
+            <ExtraKeyCards keys={machineKeys} placeName={signInMachineWords(isThisMachine, machineName)} onChanged={onSignInChanged} />
+            {suggestion.shown ? (
+              <ApiKeySuggestionCard keys={machineKeys} onDismiss={suggestion.dismiss} placeName={signInMachineWords(isThisMachine, machineName)}
+                onManage={keySheet.open} onAdded={onSignInChanged} />
+            ) : null}
+          </div>
+        ) : null}
+        {settings.ownLoginRemoved ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
+            <EyeSlash size={12} aria-hidden />
+            <span>A removed login is hidden</span>
+            <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
+              Use again
+            </button>
+          </div>
+        ) : null}
 
         {where ? (
           <AccountRows
@@ -710,6 +815,7 @@ export function ProviderAccountsView({
 
       {/* Outside the panel: a folded panel must still open its own sheet. */}
       {signInSheet.element}
+      {keySheet.element}
     </>
   );
 }

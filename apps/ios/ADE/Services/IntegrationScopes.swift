@@ -170,6 +170,39 @@ struct IntegrationWhereScope: Codable, Equatable, Hashable {
     }
   }
 
+  /// Adds one computer (or `DAEX Cloud` via `cloudKey`) to this scope without
+  /// widening any other restrictions.
+  func addingMachine(_ key: String) -> IntegrationWhereScope {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return self }
+    switch whereMode {
+    case .everywhere:
+      return self
+    case .only:
+      return IntegrationWhereScope(whereMode: .only, machines: machines + [trimmed])
+    case .except:
+      let remaining = machines.filter { $0 != trimmed }
+      return IntegrationWhereScope(whereMode: remaining.isEmpty ? .everywhere : .except, machines: remaining)
+    }
+  }
+
+  /// Concise summary for provider API key cards (e.g. "All computers",
+  /// "MacBook + DAEX Cloud", "Only MacBook").
+  func providerKeyWhereSummary(machines options: [IntegrationMachineOption]) -> String {
+    if isEverywhere { return "All computers" }
+    let namesByKey = Dictionary(uniqueKeysWithValues: options.map { ($0.key, $0.name) })
+    func resolveName(_ key: String) -> String {
+      if let known = namesByKey[key] { return known }
+      if key == Self.cloudKey { return Brand.cloudName }
+      return "Removed computer"
+    }
+    let keys = realMachineKeys
+    if whereMode == .only, keys.count == 2 {
+      return "\(resolveName(keys[0])) + \(resolveName(keys[1]))"
+    }
+    return summary(machines: options)
+  }
+
   private static func dedupe(_ list: [String]) -> [String] {
     var seen = Set<String>()
     var out: [String] = []
@@ -401,6 +434,38 @@ struct IntegrationMachineOption: Identifiable, Equatable, Hashable {
   }
 }
 
+extension IntegrationMachineOption {
+  /// One of the person's own computers, as the account directory lists it.
+  init(key: String, machine: AccountMachine) {
+    let subtitle: String = {
+      let plat = (machine.platform ?? "").lowercased()
+      if plat.contains("darwin") || plat.contains("mac") { return machine.online ? "Mac · Online" : "Mac" }
+      if plat.contains("win") { return machine.online ? "Windows · Online" : "Windows" }
+      if plat.contains("linux") { return machine.online ? "Linux · Online" : "Linux" }
+      return machine.online ? "Online" : "Computer"
+    }()
+    self.init(
+      key: key,
+      name: machine.displayName,
+      subtitle: subtitle,
+      symbol: machineDeviceSymbol(deviceType: machine.deviceType, platform: machine.platform),
+      isCloud: false,
+      online: machine.online,
+      keptSeparate: machine.keptSeparate == true,
+      deviceId: machine.deviceId
+    )
+  }
+}
+
+extension IntegrationWhereScope {
+  /// "All computers" never reaches a computer that is kept separate: only a
+  /// list that names it does, so adding it one tap at a time changes nothing.
+  func needsExplicitName(for machineKey: String?, in machines: [IntegrationMachineOption]) -> Bool {
+    guard whereMode != .only, let machineKey else { return false }
+    return machines.contains { $0.key == machineKey && $0.keptSeparate }
+  }
+}
+
 // MARK: - Account machine list for scope pickers
 
 @MainActor
@@ -416,23 +481,7 @@ func integrationMachineOptions(
     guard !settingsMachineIsCloud(machine, syncService: syncService) else { continue }
     let key = machine.machineKey.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty, seen.insert(key).inserted else { continue }
-    let symbol = machineDeviceSymbol(deviceType: machine.deviceType, platform: machine.platform)
-    let subtitle: String = {
-      let plat = (machine.platform ?? "").lowercased()
-      if plat.contains("darwin") || plat.contains("mac") { return machine.online ? "Mac · Online" : "Mac" }
-      if plat.contains("win") { return machine.online ? "Windows · Online" : "Windows" }
-      if plat.contains("linux") { return machine.online ? "Linux · Online" : "Linux" }
-      return machine.online ? "Online" : "Computer"
-    }()
-    own.append(IntegrationMachineOption(
-      key: key,
-      name: machine.displayName,
-      subtitle: subtitle,
-      symbol: symbol,
-      isCloud: false,
-      online: machine.online,
-      deviceId: machine.deviceId
-    ))
+    own.append(IntegrationMachineOption(key: key, machine: machine))
   }
   own.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
   own.append(IntegrationMachineOption(

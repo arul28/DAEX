@@ -20,6 +20,8 @@ import { RoutingSwitches, routingSwitchesShown } from "./routingSwitches";
 
 /** The select's value while Smart balance picks. */
 const BALANCED = "";
+/** Its value while new chats use the computer's API key. */
+const API_KEY = "api-key";
 
 export function ComputerAccountSettings({ provider }: { provider: ProviderInstanceProvider }) {
   const { pin } = useSettingsMachineScope();
@@ -28,11 +30,13 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
   return <AccountRouting provider={provider} accounts={accounts} snapshot={snapshot} />;
 }
 
-export function AccountRouting({ provider, accounts, snapshot, inline = false }: {
+export function AccountRouting({ provider, accounts, snapshot, inline = false, apiKey = null }: {
   provider: ProviderInstanceProvider;
   accounts: ProviderInstancesState;
   snapshot: UsageSnapshot | null;
   inline?: boolean;
+  /** The computer's API key, when new chats can use it. */
+  apiKey?: { label: string; inUse: boolean; onSelect: () => void } | null;
 }) {
   const { pin } = useSettingsMachineScope();
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } = accounts;
@@ -42,21 +46,27 @@ export function AccountRouting({ provider, accounts, snapshot, inline = false }:
     [instances, provider, snapshot],
   );
   if (bridgeMissing || (loading && !instances.length)) return null;
-  const showPick = usable.length > 1 || (inline && usable.length === 1);
   const shown = routingSwitchesShown(provider, inline ? instances.filter(providerInstanceHasAccount) : instances, settings);
-  if (!showPick && !shown.smartBalance) return null;
-
   const smartBalanceActive = provider !== "codex" && settings.smartBalance;
-  const current = smartBalanceActive ? BALANCED : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
+  const current = smartBalanceActive ? BALANCED
+    : apiKey?.inUse ? API_KEY
+      : settings.preferApiKey ? BALANCED
+        : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
   const options = [
     ...(current === BALANCED ? [{ value: BALANCED, label: smartBalanceActive ? "Smart balance picks" : "Choose an account" }] : []),
     ...usable.map((instance) => ({ value: instance.id, label: instance.nickname ?? providerAccountDisplayName(instance) })),
+    // Smart balance never picks the key, so it is no choice while that is on (its card says so).
+    ...(apiKey && !smartBalanceActive ? [{ value: API_KEY, label: apiKey.label }] : []),
   ];
+  // One account and no key is nothing to pick from.
+  const showPick = usable.length > 1 || (inline && usable.length === 1 && options.length > 1);
+  if (!showPick && !shown.smartBalance) return null;
 
   /** Picking an account means "use this one": Smart balance goes off first. */
   const pickAccount = async (id: string) => {
     const api = pinnedProviderInstances(pin);
     if (!api || !id || id === current) return;
+    if (id === API_KEY) return apiKey?.onSelect();
     try {
       // Smart balance still on would pick for new chats anyway: no switch without it off.
       if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;

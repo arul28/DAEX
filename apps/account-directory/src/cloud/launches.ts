@@ -292,7 +292,8 @@ export type LaunchRouteDeps = {
   codexTerminal?: boolean;
   antigravityRemote?: boolean;
   /** Whether the account currently has a saved Cloud OpenAI API key (for non-CLI chat model switch to Codex). */
-  hasSavedCodexKey?: () => Promise<boolean>;
+  hasSavedClaudeKey?: (explicit?: boolean) => Promise<boolean>;
+  hasSavedCodexKey?: (explicit?: boolean) => Promise<boolean>;
   /** The request's own `waitUntil`, for the step's events. */
   waitUntil?: CloudWaitUntil;
   /**
@@ -504,7 +505,9 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     const attachments = parseAttachments(raw?.attachments);
     if (typeof attachments === "string") return attachments;
     if (!prompt.trim() && attachments.length === 0) return "The first message is empty.";
+    if (raw?.credentialId != null && raw.credentialId !== "default") return "Choose a valid Cloud credential.";
     chat = {
+      ...((raw?.credentialId === "default" || raw?.preferApiKey === true) ? { credentialId: "default" as const } : {}),
       provider,
       modelId,
       ...(effort ? { effort } : {}),
@@ -1422,7 +1425,7 @@ export async function startServerLaunch(
 
   const existing = await readLaunch(env, launchId);
   // A Retry of a chat the person moved to a free model: the request the record holds is what runs.
-  if (options.restarted && existing) {
+  if ((options.restarted || options.retry) && existing) {
     const kept = keepFreeModelMove(existing, parsed);
     // The person watches the DAEX Free Model the Retry starts (`freeModels.ts`): its first note may be too old to claim.
     if (kept !== parsed && isAdeFreeModelId(kept.chat?.modelId) && options.request && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
@@ -1515,6 +1518,7 @@ export async function startServerLaunch(
         and json_valid(request_json) and json_extract(request_json, '$.checkoutMode') = 'primary' limit 1
     `).bind(userId, JSON.stringify(addresses), launchId).first()) return primaryBusy();
   }
+  if (options.retry || options.restarted) parsed = { ...parsed, disableAutomaticApiKey: true };
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
   // A default-size launch of a repository whose setup needed a bigger size starts there (the request keeps what was asked).
@@ -2840,8 +2844,18 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   // A Mac that reports is signed in, and the person's from here: its screen and apps go past its brain, so nothing
   // could say later that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
   const macUsedAt = isMacLaunch(row) ? now : null;
+  const selection = body.selectedKey;
+  if (selection !== undefined) {
+    const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+    if (!selection || typeof selection !== "object" || !("credentialId" in selection) || selection.credentialId !== "default"
+      || !("provider" in selection) || !stored?.chat || stored.chat.provider !== selection.provider
+      || !["claude", "codex", "antigravity"].includes(stored.chat.provider) || stored.continueChat || stored.disableAutomaticApiKey) {
+      return badRequest("Invalid Cloud key selection.");
+    }
+  }
   const report = env.DB.prepare(`
     update cloud_launches set
+      ${selection ? "request_json = json_set(request_json, '$.chat.credentialId', 'default')," : ""}
       state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
@@ -2850,6 +2864,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       sign_in_json = case when ? is not null then ? else sign_in_json end,
       updated_at = ?
     where launch_id = ? and instance_id = ? and state not in ('cancelled', 'retrying') and (state <> 'done' or ? = 'done')
+      ${selection ? "and request_json = ? and state not in ('failed', 'done')" : ""}
       and (? is null or lane_id = launch_id or lane_id = ?)
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
@@ -2859,7 +2874,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
     error !== undefined ? 1 : 0, error ?? null,
     state,
     state, signInJson,
-    now, row.launch_id, row.instance_id, state, primaryId, primaryId,
+    now, row.launch_id, row.instance_id, state, ...(selection ? [row.request_json] : []), primaryId, primaryId,
     JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
     JSON.stringify(STOPPED_ENDINGS), CLOUD_LAUNCH_OUT_OF_CREDITS, state,
   );
@@ -3290,11 +3305,16 @@ function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): Pa
     && parsed.cli.provider === prior.switchedFrom.provider && parsed.cli.modelId === prior.switchedFrom.modelId) {
     return { ...parsed, cli: { ...parsed.cli, provider: prior.provider, modelId: prior.modelId, switchedFrom: prior.switchedFrom } };
   }
+  if (stored?.chat?.credentialId === "default" && parsed.chat
+    && (stored.chat.messageId ?? existing.launch_id) === parsed.chat.messageId
+    && stored.chat.provider === parsed.chat.provider && stored.chat.modelId === parsed.chat.modelId) {
+    return { ...parsed, chat: { ...parsed.chat, credentialId: "default" } };
+  }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;
   if ((stored.chat.messageId ?? existing.launch_id) !== parsed.chat.messageId) return parsed;
   if (parsed.chat.provider !== moved.provider || parsed.chat.modelId !== moved.modelId) return parsed;
-  return { ...parsed, chat: { ...parsed.chat, provider: stored.chat.provider, modelId: stored.chat.modelId, effort: null, fast: false, switchedFrom: moved } };
+  return { ...parsed, chat: { ...parsed.chat, provider: stored.chat.provider, modelId: stored.chat.modelId, credentialId: stored.chat.credentialId, effort: null, fast: false, switchedFrom: moved } };
 }
 
 /**
@@ -3345,7 +3365,7 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
     ...stored!,
     // The first message, its attachments and its id stay as they are.
     // What it asked for first: a Retry that sends it again keeps the free model (`keepFreeModelMove`).
-    chat: { ...chat, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
+    chat: { ...chat, credentialId: undefined, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
   };
   const written = await env.DB.prepare(`
     update cloud_launches set request_json = ?, updated_at = ? where launch_id = ? and state = 'waiting_for_sign_in' and request_json = ?
@@ -3395,14 +3415,16 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (!stored || !chat || row.state !== "waiting_for_sign_in" || stored.continueChat != null) {
     return fail("launch_not_waiting", "This launch isn't waiting for a sign-in any more.", 409);
   }
-  if (!stored.cli && nextProvider === "claude") {
-    return fail("invalid_model", "Claude on DAEX Cloud runs as a CLI session. Start a new Claude CLI session or choose another model.", 400);
+  if (body.credentialId != null && body.credentialId !== "default") return fail("invalid_model", "Choose a valid Cloud credential.", 400);
+  const explicit = body.credentialId === "default" || body.preferApiKey === true;
+  if (!stored.cli && nextProvider === "claude" && !(await deps.hasSavedClaudeKey?.(explicit).catch(() => false))) {
+    return fail("invalid_model", "Claude needs an eligible Anthropic API key for this chat. Test or select a key, start a Claude CLI session, or choose another model.", 400);
   }
-  if (!stored.cli && nextProvider === "codex" && !(await deps.hasSavedCodexKey?.().catch(() => false))) {
+  if (!stored.cli && nextProvider === "codex" && !(await deps.hasSavedCodexKey?.(explicit).catch(() => false))) {
     return fail("invalid_model", "ChatGPT and Codex subscriptions on DAEX Cloud run as a CLI session. Start a new Codex CLI session, save an OpenAI API key, or choose another model.", 400);
   }
   if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
-  if (chat.provider === nextProvider && chat.modelId === nextModelId) {
+  if (chat.provider === nextProvider && chat.modelId === nextModelId && (!explicit || stored.chat?.credentialId === "default")) {
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
     return json(record);
@@ -3421,6 +3443,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     ...stored,
     chat: {
       ...stored.chat!,
+      credentialId: explicit ? "default" : undefined,
       provider: nextProvider,
       modelId: nextModelId,
       effort: null,

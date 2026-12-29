@@ -179,6 +179,35 @@ describe("per-account credential reads", () => {
     return { asked, spy };
   }
 
+  it("uses a methodless Google file login for connections and successful Antigravity verification", async () => {
+    setPlatform("linux");
+    vi.stubEnv("DBUS_SESSION_BUS_ADDRESS", "");
+    vi.stubEnv("XDG_RUNTIME_DIR", "");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-check-"));
+    vi.spyOn(os, "homedir").mockReturnValue(home);
+    const auth = await import("./antigravityAuth");
+    const acp = await import("./acpAuthProbe");
+    const { createProviderSignInCheck } = await import("./providerSignInCheck");
+    try {
+      fs.mkdirSync(auth.antigravityCliDir(), { recursive: true });
+      fs.writeFileSync(path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE), JSON.stringify({ id_token_email: "user@example.test" }));
+      const connections = await buildProviderConnections([
+        { cli: "antigravity", installed: true, authenticated: true, verified: false, path: "/pinned/agy" },
+      ]);
+      expect(connections.antigravity?.accountEmail).toBe("user@example.test");
+      const probe = vi.spyOn(acp, "probeAcpProviderAuth").mockResolvedValue({ state: "ready", message: null });
+      const checker = createProviderSignInCheck({
+        projectRoot: home, logger: { info: vi.fn(), warn: vi.fn() }, dropStatusCaches: vi.fn(),
+      } as never);
+      expect(await checker.verifyProviderSignIn("antigravity")).toMatchObject({ state: "signed-in", account: "user@example.test" });
+      expect(probe).toHaveBeenCalledOnce();
+      expect(mockState.spawn).not.toHaveBeenCalled();
+    } finally {
+      auth.invalidateAntigravityAuthCache();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("never touches the Keychain for a scoped background read", async () => {
     setPlatform("darwin");
     const configHome = path.join(os.tmpdir(), "ade-instance-claude-work");

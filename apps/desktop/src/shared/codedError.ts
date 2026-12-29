@@ -238,13 +238,18 @@ const UNSUPPORTED_ADE_ACTION_MESSAGE = new RegExp(
   "i",
 );
 
+/** Older provider actions refused otherwise valid providers with these exact sentences. */
+export function isLegacyProviderRefusalError(error: unknown): boolean {
+  return /^Choose Claude Code(?:, Codex or Antigravity)?\.?$/.test(parseCodedErrorMessage(error).message);
+}
+
 /** Mixed-version hosts still send the English sentence; current brains prefix a code. */
 export function isUnsupportedAdeActionError(error: unknown): boolean {
   const parsed = parseCodedErrorMessage(error);
-  if (parsed.code === ACTION_NOT_CALLABLE_CODE || parsed.code === ACTION_NOT_EXPOSED_CODE) {
+  if (parsed.code === ACTION_NOT_CALLABLE_CODE || parsed.code === ACTION_NOT_EXPOSED_CODE || parsed.code === "unsupported_action") {
     return true;
   }
-  return UNSUPPORTED_ADE_ACTION_MESSAGE.test(parsed.message);
+  return UNSUPPORTED_ADE_ACTION_MESSAGE.test(parsed.message) || isLegacyProviderRefusalError(error);
 }
 
 const UNKNOWN_ADE_ACTION_MESSAGE = new RegExp(String.raw`Unknown ${PRODUCT_NAME_PATTERN} action\b`, "i");

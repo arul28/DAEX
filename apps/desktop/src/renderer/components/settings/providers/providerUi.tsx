@@ -147,20 +147,8 @@ export function CopyReportButton({ report, label }: { report: string; label: str
     <button
       type="button"
       onClick={() => void copy(report)}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: 6,
-        height: 28,
-        width: "100%",
-        fontSize: 11,
-        fontFamily: SANS_FONT,
-        color: COLORS.textSecondary,
-        background: "transparent",
-        border: `1px solid ${COLORS.border}`,
-        cursor: "pointer",
-      }}
+      className="kit-btn"
+      data-size="sm"
     >
       {copied ? <CheckCircle size={12} weight="fill" /> : <Copy size={12} weight="bold" />}
       {copied ? "Copied" : label}

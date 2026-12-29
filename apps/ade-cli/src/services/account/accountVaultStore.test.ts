@@ -8,6 +8,7 @@ import {
   type AccountVaultRelay,
 } from "./accountVaultStore";
 import { PushRelayUnreachableError, PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
+import * as machine from "../sync/syncCloudRelayStore";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
 import { isAccountVaultItemUploaded } from "../../../../desktop/src/shared/types/accountVault";
 
@@ -944,6 +945,39 @@ describe("account vault store", () => {
       expect(keys).toEqual(sent);
       expect(restarted.get("all", "provider_key", "anthropic")).toBe(anthropic);
       expect(restarted.get("all", "provider_key", "openai")).toBe("still-newest");
+    });
+
+    it("withholds everywhere keys on a separate machine even on a pull from an older relay", async () => {
+      const scope = vi.spyOn(machine, "readRelayMachineScope").mockReturnValue({ machineKey: "this-machine", keptSeparate: true });
+      try {
+        const store = makeStore();
+        const where = { mode: "everywhere" as const, machines: [] };
+        expect(store.set("all", "provider_api_key", "openai", "local-write", { where })).toBe(true);
+        expect(store.get("all", "provider_api_key", "openai")).toBeNull();
+        const stamp = "2026-09-18T00:00:00.000Z";
+        relay.getAccountVault.mockResolvedValueOnce({
+          items: [{ ...item("anthropic", "remote-key", stamp), kind: "provider_api_key", keyRevision: "first-key", where, whereAt: stamp }],
+          cursor: null, truncated: false,
+        });
+        await store.sync();
+        expect(store.get("all", "provider_api_key", "anthropic")).toBeNull();
+        expect(store.list("all")).toContainEqual(expect.objectContaining({ key: "anthropic", readable: false, withheld: true, keyRevision: "first-key" }));
+        const only = { mode: "only" as const, machines: ["this-machine"] };
+        store.set("all", "provider_api_key", "openai", "explicit", { where: only });
+        expect(store.get("all", "provider_api_key", "openai")).toBe("explicit");
+      } finally {
+        scope.mockRestore();
+      }
+    });
+
+    it("keeps an excluded native key out of reads while its scoped upload is pending", async () => {
+      const store = makeStore();
+      const where = { mode: "only" as const, machines: [] };
+      expect(store.set("all", "provider_api_key", "anthropic", "test-key", { where })).toBe(true);
+      expect(store.get("all", "provider_api_key", "anthropic")).toBeNull();
+      expect(store.list("all")).toMatchObject([{ readable: false, withheld: true, where }]);
+      await store.sync();
+      expect(relay.putAccountVault.mock.calls[0][0]).toMatchObject([{ key: "anthropic", value: "test-key", where }]);
     });
 
     it("immediately clears a locally cached MCP secret when the account marks it withheld for this machine", async () => {

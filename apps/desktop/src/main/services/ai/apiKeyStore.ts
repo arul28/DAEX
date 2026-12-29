@@ -16,12 +16,14 @@ import {
 import {
   DEFAULT_API_CREDENTIAL_ID,
   isAntigravityKeyProvider,
+  providerKeyErrorName, providerKeyMetadataKey, readProviderKeySettings, type ProviderKeySettings,
   type ApiCredentialStoreArgs,
   type ApiCredentialSummary,
 } from "../../../shared/types/apiCredentials";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { isLocalMachineKeptSeparate, whereAllowsLocalMachine } from "../account/localMachineIdentity";
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
-import { ACCOUNT_VAULT_NO_REVISION } from "../../../shared/types/accountVault";
+import { ACCOUNT_VAULT_NO_REVISION, isAccountVaultItemUploaded } from "../../../shared/types/accountVault";
 import {
   describeVaultFailure,
   fireAndForgetVaultWrite,
@@ -379,6 +381,9 @@ function normalizeCredentialSummaries(value: unknown): ApiCredentialSummary[] {
         ? record.updatedAt
         : LEGACY_CREDENTIAL_TIMESTAMP,
     };
+    if (typeof record.keyVersion === "string" || typeof record.useWhenSignedOut === "boolean" || record.rejectedAt) {
+      Object.assign(summary, readProviderKeySettings(JSON.stringify(record)));
+    }
     if (typeof record.envVar === "string" && record.envVar.trim().length) summary.envVar = record.envVar.trim();
     if (typeof record.baseUrl === "string" && record.baseUrl.trim().length) summary.baseUrl = record.baseUrl.trim();
     if (record.protocol === "openai-compatible" || record.protocol === "openai-responses" || record.protocol === "anthropic") {
@@ -477,6 +482,9 @@ function buildCredentialSummary(
     createdAt: previous?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     maskedTail: maskCredentialKey(key),
+    ...(["anthropic", "openai", "antigravity-gemini"].includes(provider)
+      ? { keyVersion: randomBytes(16).toString("hex"), useWhenSignedOut: previous?.useWhenSignedOut !== false,
+          rejectedAt: null, rejectedReason: null } : {}),
   };
   const envVar = args.envVar?.trim();
   const baseUrl = args.baseUrl?.trim();
@@ -516,6 +524,13 @@ function ensureLegacyCredentialSummary(scope: ApiKeyScopeState, storageKey: stri
   writeApiCredentialIndex(scope, scope.summaries ?? []);
 }
 
+let keyGeneration = 0;
+
+/** A cached launch environment must never outlive a key rotation or revocation. */
+export function apiKeyGeneration(): number {
+  return keyGeneration;
+}
+
 /**
  * Keys an SDK host supplies from its own vault (`resolveSecret`), by storage
  * key. Held in this process's memory only: never written to the encrypted
@@ -535,6 +550,7 @@ export function setHostApiCredential(provider: string, credentialId: string, key
     throw new Error("A host credential needs a provider, a credential id and a key.");
   }
   const now = new Date().toISOString();
+  keyGeneration++;
   hostCredentials.set(storageKey, {
     key,
     summary: {
@@ -1138,6 +1154,7 @@ function purgeApiKeysMatching(
     .filter(([, value]) => predicate(value))
     .map(([credentialKey]) => credentialKey);
   if (!matched.length) return new Set();
+  keyGeneration++;
 
   const nextStore = { ...store };
   for (const credentialKey of matched) {
@@ -1206,6 +1223,7 @@ function persistEncryptedStore(scope: ApiKeyScopeState, nextStore: StoredKeys = 
 }
 
 export function initApiKeyStore(projectRoot: string, options: InitApiKeyStoreOptions = {}): void {
+  keyGeneration++;
   const layout = resolveAdeLayout(projectRoot);
   // Built from the factory rather than field by field, so a tenth field has one
   // place to be added and not three.
@@ -1223,6 +1241,7 @@ export function initApiKeyStore(projectRoot: string, options: InitApiKeyStoreOpt
   productAnalytics = options.analytics ?? null;
   cursorKeyOrigin = null;
   configureOpenCodeApiConnections({
+    isKeptSeparate: isLocalMachineKeptSeparate,
     getAccountVault: options.getAccountVault ?? null,
     getAccountUserId: options.getAccountUserId ?? null,
     logger: options.logger ?? null,
@@ -1328,8 +1347,12 @@ function storeApiCredentialIn(
   );
   upsertCredentialSummary(scope, summary);
 
-  const source = options.source === "account" ? "account" : "device";
   const currentUserId = getAccountUserId?.()?.trim() || null;
+  const mirroredNativeKey = scope === projectScope && !args.deviceOnly && currentUserId
+    && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini")
+    && resolveAccountVault("set", storageKey);
+  // A legacy save stays device-owned until its destination has been checked.
+  const source = options.source === "account" ? "account" : "device";
   const accountUserId = source === "account"
     ? options.accountUserId?.trim() || currentUserId
     : null;
@@ -1363,11 +1386,36 @@ function storeApiCredentialIn(
   if (normalizedCredentialId === DEFAULT_CREDENTIAL_ID && normalizedProvider === "cursor") {
     cursorKeyOrigin = "pasted";
   }
+  keyGeneration++;
   if (!args.deviceOnly) {
     fireAndForgetVaultWrite(
       { getAccountVault: getAccountVault ?? undefined, logger: vaultLogger, logEvent: "ai.api_key_vault_sync_failed", context: { provider: storageKey } },
       "set",
-      (vault) => vault.set("all", "provider_api_key", storageKey, normalizedKey),
+      async (vault) => {
+        if (!mirroredNativeKey || !currentUserId) return vault.set("all", "provider_api_key", storageKey, normalizedKey);
+        // A legacy save can replace an in-scope default. Fence retries and
+        // the companion metadata write against a newer save or a sign-out.
+        const current = () => getAccountUserId?.()?.trim() === currentUserId
+          && projectScope.summaries?.find(row => summaryStorageKey(row) === storageKey)?.keyVersion === summary.keyVersion;
+        const options = { expectedAccountUserId: currentUserId };
+        if (!current()) return { ok: true };
+        const rows = await vault.list("all");
+        if (!rows.ok || !current()) return rows.ok ? { ok: true } : rows;
+        const existing = rows.value.find(row => row.scope === "all" && row.kind === "provider_api_key"
+          && row.key === storageKey && !row.deleted);
+        if (existing?.withheld || !whereAllowsLocalMachine(existing?.where)) return { ok: true };
+        const written = await vault.set("all", "provider_api_key", storageKey, normalizedKey, {
+          ...options, ...(existing?.revision ? { expectedRevision: existing.revision } : {}),
+        });
+        if (!written.ok || !current()) return written;
+        setProvenance(projectScope, storageKey, { source: "account", accountUserId: currentUserId });
+        return vault.set("all", "integration", providerKeyMetadataKey(storageKey), JSON.stringify({
+          keyVersion: summary.keyVersion, useWhenSignedOut: summary.useWhenSignedOut,
+          label: summary.label.includes(normalizedKey) ? storageKey : summary.label,
+          maskedTail: normalizedKey.length > 4 ? summary.maskedTail : null,
+          rejectedAt: null, rejectedReason: null,
+        }), options);
+      },
     );
   }
   return storageKey;
@@ -1430,7 +1478,10 @@ function getApiCredentialKeyIn(
       setProvenance(scope, storageKey, deviceCredentialProvenance());
       return credentialValue;
     }
-    scope.missingCredentialProviders.add(storageKey);
+    // A failed read must remain retryable. A later migration-marker read can
+    // otherwise clear decryptionFailed and turn a locked store into "missing".
+    if (scope.decryptionFailed && isAntigravityKeyProvider(normalizedProvider)) return null;
+    if (!scope.decryptionFailed) scope.missingCredentialProviders.add(storageKey);
   }
   const allowLegacyKeychainFallback =
     normalizedCredentialId === DEFAULT_CREDENTIAL_ID
@@ -1451,7 +1502,7 @@ function getApiCredentialKeyIn(
       }
       return keychainValue;
     }
-    scope.missingMacosKeychainProviders.add(storageKey);
+    if (!scope.macosKeychainError) scope.missingMacosKeychainProviders.add(storageKey);
   }
   if (normalizedCredentialId === DEFAULT_CREDENTIAL_ID) {
     const envVar = ENV_KEY_PROVIDERS[normalizedProvider];
@@ -1472,9 +1523,16 @@ export function getApiKey(provider: string): string | null {
 }
 
 export function storeApiCredential(args: ApiCredentialStoreArgs): string {
-  const storageKey = storeApiCredentialIn(projectScope, args.credentialId === undefined && isAntigravityKeyProvider(args.provider)
-    ? { ...args, credentialId: DEFAULT_CREDENTIAL_ID }
-    : args);
+  // The vault carries only a secret, never its endpoint. Keep gateways
+  // outside the default slot (including legacy callers that pass "default")
+  // so neither automatic native launches nor account migration can pick it up.
+  if (args.baseUrl?.trim()) {
+    args = { ...args, deviceOnly: true,
+      credentialId: args.credentialId?.trim().toLowerCase() === DEFAULT_CREDENTIAL_ID ? undefined : args.credentialId };
+  } else if (args.credentialId === undefined && isAntigravityKeyProvider(args.provider)) {
+    args = { ...args, credentialId: DEFAULT_CREDENTIAL_ID };
+  }
+  const storageKey = storeApiCredentialIn(projectScope, args);
   captureApiCredentialAnalytics({
     analytics: productAnalytics,
     surface: "api",
@@ -1484,8 +1542,31 @@ export function storeApiCredential(args: ApiCredentialStoreArgs): string {
   return parseCredentialStorageKey(storageKey)?.credentialId ?? DEFAULT_CREDENTIAL_ID;
 }
 
+/** Synchronous compare-and-set. A late provider response cannot mutate a replacement. */
+export function updateLocalKeySettings(provider: string, credentialId: string, expected: string | undefined, settings: ProviderKeySettings): boolean {
+  ensureStore(projectScope);
+  const rows = projectScope.summaries ?? [];
+  const row = rows.find(entry => entry.provider === provider && entry.credentialId === credentialId);
+  if (!row || row.keyVersion !== expected || row.source !== "store") return false;
+  if (Object.entries(settings).every(([k, v]) => row[k as keyof ApiCredentialSummary] === v)) return true;
+  writeApiCredentialIndex(projectScope, rows.map(entry => entry === row ? { ...row, ...settings } : entry));
+  keyGeneration++;
+  return true;
+}
+
 export function getApiCredentialKey(provider: string, credentialId = DEFAULT_CREDENTIAL_ID): string | null {
   return getApiCredentialKeyIn(projectScope, provider, credentialId);
+}
+
+/** Presence only for passive machine summaries. Never initializes or reads a secret store. */
+export function peekDefaultApiCredentialPresent(provider: string): boolean | null {
+  const key = credentialStorageKey(provider);
+  if (hostCredentials.has(key)) return true;
+  const { cache, provenance, decryptionFailed, macosKeychainError } = projectScope;
+  if (!cache || decryptionFailed || macosKeychainError) return null;
+  const owner = provenance?.[key];
+  if (owner?.source === "account" && owner.accountUserId !== (getAccountUserId?.()?.trim() || null)) return false;
+  return Boolean(cache[key]);
 }
 
 export function listApiCredentials(provider?: string): ApiCredentialSummary[] {
@@ -1546,6 +1627,7 @@ function removeApiCredentialIn(
     }
     scope.cache = nextStore;
   }
+  keyGeneration++;
   deleteProvenance(scope, storageKey);
   removeCredentialLaunchHome(
     normalizedProvider,
@@ -1565,11 +1647,20 @@ function removeApiCredentialIn(
   return existed;
 }
 
-export function removeApiCredential(provider: string, credentialId = DEFAULT_CREDENTIAL_ID): void {
-  const removed = removeApiCredentialIn(projectScope, provider, credentialId);
+export function removeApiCredential(provider: string, credentialId = DEFAULT_CREDENTIAL_ID, options?: { notifyVault?: boolean }): boolean {
+  const removed = removeApiCredentialIn(projectScope, provider, credentialId, options);
   // Removing a credential that was never stored is a no-op, not a completed
   // removal: capturing it would inflate the funnel with phantom events.
-  if (!removed) return;
+  if (!removed) return false;
+  recordApiCredentialRemoved(provider);
+  return true;
+}
+
+export function warnProviderKeyFailure(reason: "probe_network" | "probe_store" | "remove_failed" | "metadata_unreadable", error: unknown) {
+  vaultLogger?.warn("ai.provider_key_failure", { reason, name: providerKeyErrorName(error) });
+}
+
+export function recordApiCredentialRemoved(provider: string): void {
   captureApiCredentialAnalytics({
     analytics: productAnalytics,
     surface: "api",
@@ -1611,12 +1702,31 @@ export function purgeAccountApiKeys(): void {
   purgeOpenCodeApiConnections(vaultLogger);
 }
 
+/** Fence multi-step key management against an account change. */
+export function providerKeyAccount() {
+  const account = currentProviderKeyAccount();
+  if (!account) throw new Error("Sign in to your account to manage shared keys.");
+  return account;
+}
+
+export function currentProviderKeyAccount() {
+  const userId = getAccountUserId?.()?.trim();
+  if (!userId) return null;
+  const vault = resolveAccountVault("list", "*");
+  if (!vault) throw new Error("The account vault is unavailable.");
+  return {
+    userId, vault,
+    checkOwner() {
+      if (getAccountUserId?.()?.trim() !== userId) throw new Error("The signed-in account changed.");
+    },
+  };
+}
+
 /**
- * Copy account-scoped provider keys into the local store without replacing a
- * value this machine already has. The vault list intentionally omits secret
- * values, so readable rows are fetched individually before they are stored.
+ * Reconcile account copies only. A scoped replacement explicitly made on
+ * this computer can also replace its former local default slot.
  */
-export async function hydrateApiKeysFromVault(): Promise<ApiKeyHydrationResult> {
+export async function hydrateApiKeysFromVault(options: { replacing?: string; managing?: string } = {}): Promise<ApiKeyHydrationResult> {
   const collisions: ApiKeyHydrationCollision[] = [];
   const accountUserId = getAccountUserId?.()?.trim() || null;
   if (!accountUserId) return { collisions };
@@ -1641,7 +1751,9 @@ export async function hydrateApiKeysFromVault(): Promise<ApiKeyHydrationResult> 
     if (!parsed) continue;
     const storageKey = credentialStorageKey(parsed.provider, parsed.credentialId);
 
-    if (item.deleted) {
+    if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
+    if (item.where && !isAccountVaultItemUploaded(item)) continue;
+    if (item.deleted || item.withheld || !whereAllowsLocalMachine(item.where)) {
       // Account deletion applies only to the account-owned copy; a device-only
       // credential with the same name belongs to this machine.
       ensureStore(projectScope);
@@ -1677,7 +1789,34 @@ export async function hydrateApiKeysFromVault(): Promise<ApiKeyHydrationResult> 
     if ((getAccountUserId?.()?.trim() || null) !== accountUserId) return { collisions };
 
     try {
-      if (getApiCredentialKey(parsed.provider, parsed.credentialId)) continue;
+      let settings: ProviderKeySettings | null = null;
+      if (["anthropic", "openai", "antigravity-gemini"].includes(storageKey)) {
+        const meta = await vault.get("all", "integration", providerKeyMetadataKey(storageKey));
+        if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
+        if (!meta.ok) continue;
+        const description = listed.value.find(row => row.scope === "all" && row.kind === "integration"
+          && row.key === providerKeyMetadataKey(storageKey) && !row.deleted);
+        settings = readProviderKeySettings(meta.value, item, description);
+      }
+      const syncSettings = () => {
+        if (!settings) return;
+        const local = getApiCredentialSummary(parsed.provider, parsed.credentialId);
+        updateLocalKeySettings(parsed.provider, parsed.credentialId, local?.keyVersion, settings);
+      };
+      const current = getApiCredentialKey(parsed.provider, parsed.credentialId);
+      if (current && storageKey !== options.replacing) {
+        const owner = ensureProvenance(projectScope, [])[storageKey];
+        if (current === value) {
+          // An older host mirrored this slot before it tracked account
+          // ownership. Only adopt a byte-for-byte match of a native default.
+          if (owner?.source !== "account" && storageKey === options.managing) {
+            setProvenance(projectScope, storageKey, { source: "account", accountUserId });
+          }
+          if (owner?.source === "account" || storageKey === options.managing) syncSettings();
+          continue;
+        }
+        if (owner?.source !== "account") continue;
+      }
       const caseInsensitiveCollision = findCaseInsensitiveCredentialCollision(
         projectScope,
         parsed.provider,
@@ -1704,6 +1843,7 @@ export async function hydrateApiKeysFromVault(): Promise<ApiKeyHydrationResult> 
         source: "account",
         accountUserId,
       });
+      syncSettings();
     } catch (error) {
       logVaultFailure("hydrate", storageKey, error);
     }
@@ -1865,11 +2005,14 @@ export function getCursorApiKeyOrigin(): "oauth" | "pasted" | null {
 export function getAllApiKeys(): Record<string, string> {
   ensureStore(projectScope);
   purgeForeignAccountApiKeys(projectScope);
+  // Older hosts could write a gateway directly to a default slot.
+  const gateways = new Set(projectScope.summaries?.filter(row => row.baseUrl).map(summaryStorageKey));
   return Object.fromEntries(
     Object.entries(ensureStore(projectScope))
       .map(([storageKey, key]) => {
         const parsed = parseCredentialStorageKey(storageKey);
-        return parsed?.credentialId === DEFAULT_CREDENTIAL_ID ? [parsed.provider, key] : null;
+        if (parsed?.credentialId !== DEFAULT_CREDENTIAL_ID || gateways.has(storageKey)) return null;
+        return [parsed.provider, key];
       })
       .filter((entry): entry is [string, string] => entry !== null),
   );

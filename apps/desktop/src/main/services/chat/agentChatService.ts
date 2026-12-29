@@ -249,6 +249,7 @@ import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
 import { readClaudeTeamBoard } from "./teamBoard/claudeTeamBoard";
 import { decodeTeamBoardCursor } from "./teamBoard/teamBoardTail";
 import { asksForDevinComputer } from "./acpHost/devinComputerUse";
+import { antigravityChatCliDir, copyAntigravityForkHistory, prepareAntigravityChatHome, removeAntigravityChatHome, sweepAntigravityChatHomes } from "./antigravityChatHome";
 import { antigravitySwarmMemberIds, readAntigravitySwarmBoard } from "./acpHost/acpDialects/antigravitySwarmBoard";
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
@@ -1765,7 +1766,8 @@ import {
   type ProviderRuntimeHealthProvider,
 } from "../ai/providerRuntimeHealth";
 import { requireSavedClaudeLogin, requireSavedCodexLogin } from "../providerAccounts/machineProviderLoginRunner";
-import { savedSignInPresent } from "../ai/providerConnectionStatus";
+import { savedSignInPresent, claudeRouteConfigured, stripAmbientClaudeKeysForSubscription, probeSavedCodexLogin, probeSavedClaudeLogin } from "../ai/providerConnectionStatus";
+import { codexCustomProviderRouteConfigured, codexCustomProviderRouteConfiguredSync, isNonOpenAiEndpointUrl } from "../ai/codexCustomProviderRoute";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { buildDeeplink, type BuildOptions, type DeeplinkOwnership, type DeeplinkTarget } from "../../../shared/deeplinks";
 import {
@@ -2608,10 +2610,9 @@ import {
   foldLegacyCursorFastConfigValue,
   legacyPermissionModeToCursorModeId,
 } from "../../../shared/cursorModes";
-import { getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
+import { providerKeyEligible, providerKeyErrorName } from "../../../shared/types/apiCredentials";
+import { apiKeyGeneration, getApiCredentialSummary, getApiKey } from "../ai/apiKeyStore";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
-import { probeSavedCodexLogin } from "../ai/providerConnectionStatus";
-import { readNativeCodexAccount } from "../usage/providerAccountIdentity";
 import {
   CALLER_MCP_CAPABLE_PROVIDERS,
   callerMcpServersToCodexConfig,
@@ -17322,7 +17323,7 @@ export function createAgentChatService(args: {
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
     if (!presetId && !credentialId) return null;
-    const cacheKey = `${managed.session.provider}\u0000${presetId}\u0000${credentialId}`;
+    const cacheKey = `${apiKeyGeneration()}\u0000${managed.session.provider}\u0000${presetId}\u0000${credentialId}`;
     const cached = sessionLaunchPlanCache.get(managed.session.id);
     // A plan whose token expired (an OpenCode OAuth login) is resolved again,
     // which reads the refreshed token and rewrites the proxy upstream with it.
@@ -17534,34 +17535,46 @@ export function createAgentChatService(args: {
       ? `ChatGPT and Codex subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Codex CLI session or switch this chat to another model.`
       : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
 
-  const resolveCloudStoredOpenAiCredential = async (instanceId?: string | null): Promise<string | null> => {
-    if (!isAdeCloudComputer()) return null;
-    const store = getMachineProviderInstanceStore();
-    const trimmedInstance = instanceId?.trim();
-    const target = trimmedInstance ? store.get(trimmedInstance) : store.getDefault("codex");
-    if (!target || target.provider !== "codex" || (trimmedInstance && target.id !== trimmedInstance)) return null;
-    if (target.id !== defaultProviderInstanceId("codex")) return null;
-    let savedKey: ReturnType<typeof getApiCredentialSummary>;
+  const newChatKeySummary = (vendor: string, credentialId: string = DEFAULT_API_CREDENTIAL_ID) => {
     try {
-      savedKey = getApiCredentialSummary("openai", DEFAULT_API_CREDENTIAL_ID);
-    } catch {
+      return getApiCredentialSummary(vendor, credentialId);
+    } catch (error) {
+      logger.debug("agent_chat.key_summary_unavailable", { reason: "store_error", name: providerKeyErrorName(error) });
+      // Embedded runtimes can run without a machine key store.
       return null;
     }
-    if (savedKey?.source !== "store") return null;
-    // A saved ChatGPT subscription on this Codex home takes precedence over the default key.
-    const probe = await probeSavedCodexLogin({ CODEX_HOME: target.configHome }).catch(() => "unreadable" as const);
-    if (probe !== "absent") {
-      const nativeAccount = await readNativeCodexAccount(target.configHome).catch(() => undefined);
-      if (nativeAccount === undefined || nativeAccount?.type === "chatgpt") return null;
+  };
+
+  // Choose once at creation. A stored key gets its own launch home and is
+  // persisted as a credential route, so a missing key cannot resume on OAuth.
+  const newChatKey = async (provider: ProviderInstanceProvider, laneRoot: string): Promise<string> => {
+    const store = getMachineProviderInstanceStore();
+    const settings = store.getProviderSettings(provider);
+    if (settings.smartBalance) return "";
+    const explicit = settings.preferApiKey === true;
+    const vendor = provider === "claude" ? "anthropic" : "openai";
+    const key = newChatKeySummary(vendor);
+    if (key?.source !== "store" || key.baseUrl) {
+      if (explicit) throw new AdeExpectedError("The selected API key is unavailable on this computer.", "user");
+      return "";
     }
-    const keyPlan = resolveLaunchBrain(
-      { provider: "codex", credentialId: DEFAULT_API_CREDENTIAL_ID },
-      { writeConfig: false },
-    );
-    if (keyPlan?.status === "ready" && keyPlan.provider === "codex" && !keyPlan.instanceId) {
-      return DEFAULT_API_CREDENTIAL_ID;
+    if (!providerKeyEligible(key, explicit)) {
+      if (explicit) throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
+      return "";
     }
-    return null;
+    if (explicit) return DEFAULT_API_CREDENTIAL_ID;
+    if (provider === "claude" && (await claudeRouteConfigured(process.env, laneRoot)
+      || (laneRoot !== projectRoot && await claudeRouteConfigured(process.env, projectRoot)))) return "";
+    if (provider === "codex" && (isNonOpenAiEndpointUrl(process.env.OPENAI_BASE_URL)
+      || await codexCustomProviderRouteConfigured(process.env))) return "";
+    const accounts = store.list(provider);
+    if (accounts.some(row => row.signedIn || row.environmentLogin || row.loginBroken)) return "";
+    const target = store.getDefault(provider);
+    if (target?.id !== defaultProviderInstanceId(provider)) return "";
+    const login = provider === "claude"
+      ? await probeSavedClaudeLogin()
+      : await probeSavedCodexLogin({ CODEX_HOME: target.configHome });
+    return login === "absent" ? DEFAULT_API_CREDENTIAL_ID : "";
   };
 
   const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null): string | null => {
@@ -17607,7 +17620,7 @@ export function createAgentChatService(args: {
         delete checkEnv.CODEX_API_KEY;
       }
       if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
-      if (await resolveCloudStoredOpenAiCredential(trimmedInstance)) return null;
+
     }
     return cloudSubscriptionRefusalMessage(provider);
   };
@@ -17661,20 +17674,6 @@ export function createAgentChatService(args: {
     );
     let presetId = managed.session.presetId?.trim() ?? "";
     let credentialId = managed.session.credentialId?.trim() ?? "";
-    if (!presetId && !credentialId && managed.session.provider === "codex" && isAdeCloudComputer()) {
-      const snapshot = captureRoute(presetId, credentialId);
-      const storedCredentialId = await resolveCloudStoredOpenAiCredential(snapshot.instanceId);
-      if (hasRouteChanged(snapshot)) {
-        if (managedSessions.get(managed.session.id) !== managed) return null;
-        if (attempt < 3) return launchRouteBlockReason(managed, metadata, attempt + 1);
-        presetId = managed.session.presetId?.trim() ?? "";
-        credentialId = managed.session.credentialId?.trim() ?? "";
-      } else if (storedCredentialId) {
-        credentialId = storedCredentialId;
-        managed.session.credentialId = storedCredentialId;
-        persistChatState(managed);
-      }
-    }
     const refusalSnapshot = captureRoute(presetId, credentialId);
     const refusal = await cloudSubscriptionRefusal(refusalSnapshot.provider, presetId, credentialId, refusalSnapshot.instanceId);
     if (hasRouteChanged(refusalSnapshot)) {
@@ -18163,7 +18162,20 @@ export function createAgentChatService(args: {
     // discovery and the Codex app-server all read the same brain.
     const presetPlan = resolveSessionLaunchPlan(managed);
     if (presetPlan) {
+      if (presetPlan.env.ANTHROPIC_BASE_URL === "") {
+        for (const name of Object.keys(env)) if (name.toUpperCase() === "ANTHROPIC_BASE_URL") delete env[name];
+      }
       Object.assign(env, presetPlan.env);
+    } else if (instance) {
+      // A broken subscription remains selected. Never silently change billing.
+      const subscription = Boolean(instance.signedIn || instance.loginBroken || instance.environmentLogin
+        || getMachineProviderInstanceStore().getProviderSettings(instance.provider).smartBalance);
+      if (instance.provider === "claude") {
+        stripAmbientClaudeKeysForSubscription(env, subscription, managed.laneWorktreePath, projectRoot);
+      } else if (subscription && !codexCustomProviderRouteConfiguredSync(env)) {
+        delete env.OPENAI_API_KEY;
+        delete env.CODEX_API_KEY;
+      }
     }
     // `ade chat activity` is executed by the agent's child CLI, so its runtime
     // selection must match this service even when the launcher environment or
@@ -19095,6 +19107,14 @@ export function createAgentChatService(args: {
   };
 
   const managedSessions = new Map<string, ManagedChatSession>();
+  if (db?.all && laneService.projectId) {
+    void sweepAntigravityChatHomes(resolveMachineAdeDir(), laneService.projectId, () => [
+      ...managedSessions.keys(),
+      ...db.all!<{ id: string }>("select id from terminal_sessions").map(row => row.id),
+    ]).catch((error: unknown) => {
+      logger.warn("agent_chat.antigravity_home_sweep_failed", { name: error instanceof Error ? error.name : "unknown" });
+    });
+  }
   const answeringDeviceCardIds = new Set<string>();
   /**
    * Draft warmups by the chat id the draft reserved (`prewarmDraft`). Kept out
@@ -50737,7 +50757,16 @@ export function createAgentChatService(args: {
     const modelToken = devinCloud
       ? devinCloud.version ?? DEVIN_CLOUD_DEFAULT_VERSION
       : acpModelTokenFor(managed.session);
+    const geminiKeyChat = managed.session.provider === "antigravity" && managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID;
+    if (geminiKeyChat) {
+      const { geminiLaunchKeyPolicy } = await import("../ai/antigravityAuth");
+      const key = geminiLaunchKeyPolicy(runtimeEnv, newChatKeySummary("antigravity-gemini"));
+      if (key?.source !== "cloud" && (key?.source !== "store" || key.rejectedAt)) {
+        throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
+      }
+    }
     const spawnPlan = dialect.buildSpawnPlan({
+      ...(geminiKeyChat ? { geminiKeyDir: prepareAntigravityChatHome(resolveMachineAdeDir(), managed.session.id, laneService.projectId) } : {}),
       binaryPath: executable.path,
       ...(executable.args?.length ? { binaryArgs: executable.args } : {}),
       ...(executable.files ? { binaryFiles: executable.files } : {}),
@@ -50971,6 +51000,7 @@ export function createAgentChatService(args: {
             markLaneGuidanceDelivered(managed, runtime.session.sessionId, runtime.session.systemPromptAppended);
           }
           runtime.backgroundWork = runtime.dialect.backgroundWork?.({
+            cliDir: spawnPlan.cliDir,
             sessionId: runtime.session.sessionId,
             emit: (events) => applyAcpBackgroundEvents(managed, runtime, events),
           }) ?? null;
@@ -65785,10 +65815,9 @@ export function createAgentChatService(args: {
       // launched from one of their shells inherits it (and the session env
       // copies the brain's). A user's choice belongs in their Claude settings
       // `env`, which the CLI reads itself.
-      const claudeQueryEnv: Record<string, string> = {
-        ...process.env as Record<string, string>,
-        ...opts.env as Record<string, string> | undefined,
-      };
+      // buildAgentRuntimeEnv already inherited the shell and removed ambient
+      // credentials for subscription chats. A second merge restores paid keys.
+      const claudeQueryEnv = { ...opts.env as Record<string, string> };
       delete claudeQueryEnv.ENABLE_TOOL_SEARCH;
       opts.env = stripHostRuntimeEnv(claudeQueryEnv);
     }
@@ -72762,6 +72791,7 @@ export function createAgentChatService(args: {
     const { createdAt: _createdAt, lastActivityAt: _lastActivityAt, ...session } = managed.session;
     return JSON.stringify({
       session,
+      keyGeneration: session.credentialId ? apiKeyGeneration() : undefined,
       cwd: managed.laneWorktreePath,
       promptSuggestionsEnabled: resolveChatConfig().promptSuggestionsEnabled,
     });
@@ -72908,6 +72938,7 @@ export function createAgentChatService(args: {
     presetId: requestedPresetId,
     presetSnapshot: requestedPresetSnapshot,
     credentialId: requestedCredentialId,
+    disableAutomaticApiKey,
     piProfileId: requestedPiProfileId,
     piProviderId: requestedPiProviderId,
     piModelId: requestedPiModelId,
@@ -73282,10 +73313,19 @@ export function createAgentChatService(args: {
     }
 
     let effectiveCredentialId = requestedCredentialId?.trim() ?? "";
-    if (isAdeCloudComputer() && (effectiveProvider === "claude" || effectiveProvider === "codex")) {
-      if (!trimmedPresetId && !effectiveCredentialId && effectiveProvider === "codex") {
-        const storedCredentialId = await resolveCloudStoredOpenAiCredential(requestedInstanceId);
-        if (storedCredentialId) effectiveCredentialId = storedCredentialId;
+    // Only a new interactive chat can adopt a billing route implicitly.
+    const mayPickKey = !disableAutomaticApiKey && !isUnattendedActor(runtimeActor) && !identityKey && !requestedBotId && !automationId && !automationRunId && !inheritedUnattended
+      && !recoveredFromSessionId && !requestedOrchestrationParentSessionId && !requestedLaunchedBySessionId
+      && !requestedAgentLaunched && !importedStartedAt && !importedLastActivityAt && !draftWarmSink
+      && !(normalizedIdempotencyKey && sessionService.get(sessionId));
+    if (mayPickKey && !trimmedPresetId && !effectiveCredentialId && !requestedInstanceId?.trim()
+      && isProviderInstanceProvider(effectiveProvider)) {
+      effectiveCredentialId = await newChatKey(effectiveProvider, launchContext.laneWorktreePath);
+    }
+    if (effectiveProvider === "claude" || effectiveProvider === "codex") {
+      if (effectiveCredentialId && !trimmedPresetId
+        && newChatKeySummary(effectiveProvider === "claude" ? "anthropic" : "openai", effectiveCredentialId)?.rejectedAt) {
+        throw new AdeExpectedError("Test or replace the rejected API key before using it.", "user");
       }
       const cloudRefusal = await cloudSubscriptionRefusal(effectiveProvider, trimmedPresetId, effectiveCredentialId, requestedInstanceId);
       if (cloudRefusal) throw new AdeExpectedError(cloudRefusal, "user");
@@ -73685,6 +73725,27 @@ export function createAgentChatService(args: {
     const normalizedTitle = typeof title === "string" ? title.trim() : "";
     const initialTitle = normalizedTitle || defaultChatSessionTitle(effectiveProvider);
 
+    if (effectiveProvider === "antigravity" && !trimmedPresetId
+      && (effectiveCredentialId || (mayPickKey && !isAdeCloudComputer()))) {
+      const { prepareAntigravityNewChat } = await import("../providerLogins/providerLoginApply");
+      const explicit = Boolean(effectiveCredentialId);
+      const { geminiLaunchKeyPolicy, readAntigravitySettings } = await import("../ai/antigravityAuth");
+      const key = geminiLaunchKeyPolicy(process.env, newChatKeySummary("antigravity-gemini"));
+      if (explicit && (effectiveCredentialId !== DEFAULT_API_CREDENTIAL_ID
+        || (key?.source !== "cloud" && (key?.source !== "store" || key.rejectedAt)))) {
+        throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
+      }
+      if (key && (key.source === "cloud" || await prepareAntigravityNewChat(explicit))) {
+        effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
+      } else if (explicit) {
+        throw new AdeExpectedError("The selected Gemini API key is unavailable.", "user");
+      }
+      const usingGemini = readAntigravitySettings().method === "gemini-api-key";
+      if (usingGemini && key?.rejectedAt) {
+        throw new AdeExpectedError("Test or replace the rejected Gemini API key before using it.", "user");
+      }
+    }
+
     // A draft warmup writes no row: the row is what lists show and sync sends.
     if (!draftWarmSink) {
       // Before the row exists, so no reader can find a half-made chat while
@@ -73751,13 +73812,13 @@ export function createAgentChatService(args: {
     const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
       ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
       : undefined;
-    const accountReservation = !requestedInstanceId?.trim()
+    const accountReservation = !effectiveCredentialId && !requestedInstanceId?.trim()
       && !(draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId)
       ? reserveNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick")
       : null;
     const selectedInstanceId = requestedInstanceId?.trim()
       ? explicitInstanceId
-      : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
+      : !effectiveCredentialId && draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
         ? draftWarmupAccount.instanceId
         : accountReservation?.instanceId;
 
@@ -74437,7 +74498,14 @@ export function createAgentChatService(args: {
         ? managed.runtime
         : await startPiRuntime(managed)),
     },
-    acp: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
+    acp: {
+      ensureRuntime: (managed) => ensureAcpSessionRuntime(managed),
+      copyAntigravityHistory: async (source, created, forkId) => {
+        if (source.session.credentialId === DEFAULT_API_CREDENTIAL_ID) {
+          await copyAntigravityForkHistory(resolveMachineAdeDir(), source.session.id, created.session.id, forkId, laneService.projectId);
+        }
+      },
+    },
   });
 
   /** A handoff's own words for a provider fork the table refused. */
@@ -74595,6 +74663,7 @@ export function createAgentChatService(args: {
     // The chat handoff brief, fed from the CLI (the same brief a moved CLI carries).
     const brief = cliHandoffBrief(row, context, targetDescriptor);
     const created = await createSessionInternal({
+      disableAutomaticApiKey: true,
       laneId: targetLaneId,
       workGroup: row.workGroup,
       ...(args.runtimeActor ? { runtimeActor: args.runtimeActor } : {}),
@@ -74977,6 +75046,7 @@ export function createAgentChatService(args: {
     }
     const inheritedAccess = ended && args.permissionMode ? undefined : managed.session;
     const created = await createSessionInternal({
+      disableAutomaticApiKey: true,
       laneId: targetLaneId,
       // An ungrouped source is not a choice to stay ungrouped: a replacement child can join its parent's group.
       workGroup: current.workGroup ?? undefined,
@@ -74985,7 +75055,9 @@ export function createAgentChatService(args: {
       provider: targetProvider,
       model: targetModel,
       modelId: targetDescriptor.id,
-      ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
+      ...(targetProvider === managed.session.provider && managed.session.credentialId
+        ? { credentialId: managed.session.credentialId }
+        : forkInstanceId ? { instanceId: forkInstanceId } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
       fastMode: handoffFastMode,
@@ -77558,6 +77630,7 @@ export function createAgentChatService(args: {
    * the history import skips the events it already has.
    */
   const restoreSavedCloudChat = async (restoreArgs: {
+    credentialId?: string;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -77600,6 +77673,8 @@ export function createAgentChatService(args: {
     const session = await createSessionInternal({
       sessionId,
       laneId: restoreArgs.laneId,
+      disableAutomaticApiKey: true,
+      credentialId: restoreArgs.credentialId,
       provider,
       model,
       modelId: descriptor.id,
@@ -78470,6 +78545,7 @@ export function createAgentChatService(args: {
         ? movedAccountInstance(targetProvider, route.account.email, route.account.accountId)
         : null;
       const session = await createSessionInternal({
+        disableAutomaticApiKey: true,
         laneId: destinationLane.id,
         provider: targetProvider,
         model: targetModel,
@@ -79941,6 +80017,7 @@ export function createAgentChatService(args: {
     let createdSessionId: string | null = null;
     try {
       const created = await createSessionInternal({
+        disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider: "claude",
         model: targetDescriptor
@@ -80111,6 +80188,7 @@ export function createAgentChatService(args: {
     };
     try {
       const created = await createSessionInternal({
+        disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider: "codex",
         model: targetDescriptor
@@ -80299,6 +80377,7 @@ export function createAgentChatService(args: {
     let placedRolloutPath: string | null = null;
     try {
       const reader = await createSession({
+        disableAutomaticApiKey: true,
         laneId: opts.laneId,
         provider: "codex",
         model: defaultCodexModel(),
@@ -80500,6 +80579,7 @@ export function createAgentChatService(args: {
     let createdSessionId: string | null = null;
     try {
       const created = await createSessionInternal({
+        disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider: options.targetProvider,
         ...automationOrigin(args),
@@ -80632,6 +80712,7 @@ export function createAgentChatService(args: {
     let createdSessionId: string | null = null;
     try {
       const created = await createSessionInternal({
+        disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider,
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
@@ -80720,6 +80801,7 @@ export function createAgentChatService(args: {
     let forkedId: string | null;
     try {
       const created = await createSession({
+        disableAutomaticApiKey: true,
         laneId: args.laneId,
         provider: "opencode",
         model: descriptor.isCliWrapped ? descriptor.providerModelId : descriptor.id,
@@ -109312,6 +109394,11 @@ export function createAgentChatService(args: {
     }
 
     sessionService.deleteSession(trimmedSessionId);
+    if ((deletedManaged?.session.provider ?? providerFromToolType(existing.toolType)) === "antigravity") {
+      await removeAntigravityChatHome(resolveMachineAdeDir(), trimmedSessionId, laneService.projectId).catch((error: unknown) => {
+        logger.warn("agent_chat.antigravity_home_cleanup_failed", { sessionId: trimmedSessionId, name: error instanceof Error ? error.name : "unknown" });
+      });
+    }
     getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
     if (shouldReleaseCloudRunners) releaseCloudRunnersOfEndedChat(trimmedSessionId, "deleted");
@@ -114105,7 +114192,8 @@ export function createAgentChatService(args: {
     if (!normalizedAgentId.length) throw new AdeExpectedError("agentId is required.", "user");
     const managed = managedSessions.get(normalizedSessionId);
     const runtimeKind = managed?.runtime?.kind ?? null;
-    const provider = managed?.session.provider ?? null;
+    const offline = managed ? null : readPersistedState(normalizedSessionId);
+    const provider = managed?.session.provider ?? (offline?.provider === "antigravity" ? offline.provider : null);
 
     const normalizedLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.min(Math.trunc(limit), 500)
@@ -114133,6 +114221,9 @@ export function createAgentChatService(args: {
     const acpDialect = provider && isAcpChatProvider(provider) ? acpDialectFor(provider) : null;
     const storedAcpTranscript = acpDialect?.storedSubagentTranscript;
     if (provider && storedAcpTranscript) {
+      const cliDir = provider === "antigravity"
+        ? antigravityChatCliDir(resolveMachineAdeDir(), normalizedSessionId, laneService.projectId, managed?.session.credentialId ?? offline?.credentialId)
+        : undefined;
       // Only a subagent this chat lists: the agent's folder holds every
       // conversation on this machine, other chats' included. Check live
       // in-memory state first so active polling avoids rescanning the parent log.
@@ -114149,11 +114240,11 @@ export function createAgentChatService(args: {
       // log once it finds the worker on the coordinator's roster too.
       if (provider === "antigravity") {
         const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
-        const members = coordinatorId ? await antigravitySwarmMemberIds(coordinatorId) : new Set<string>();
+        const members = coordinatorId ? await antigravitySwarmMemberIds(coordinatorId, cliDir) : new Set<string>();
         const memberId = requestedIds.find((id) => members.has(id));
         if (memberId) {
           const transcript = await storedAcpTranscript({
-            subagentId: memberId,
+            cliDir, subagentId: memberId,
             parentSessionId: coordinatorId,
             ...(signal ? { signal } : {}),
           });
@@ -114177,6 +114268,7 @@ export function createAgentChatService(args: {
         let transcript: AgentChatSubagentTranscriptMessage[];
         try {
           transcript = await storedAcpTranscript({
+            cliDir,
             subagentId: id,
             ...(parentAcpSessionId ? { parentSessionId: parentAcpSessionId } : {}),
             ...(signal ? { signal } : {}),
@@ -114497,6 +114589,7 @@ export function createAgentChatService(args: {
       // not known here, so there a worker's last step alone decides.
       const work = managed?.runtime?.kind === "acp" ? managed.runtime.backgroundWork : null;
       return readAntigravitySwarmBoard({
+        cliDir: antigravityChatCliDir(resolveMachineAdeDir(), normalizedSessionId, laneService.projectId, managed?.session.credentialId ?? persisted?.credentialId),
         coordinatorId,
         cursor: boardCursor,
         liveState: (conversationId) => work?.swarmWorkerState?.(conversationId) ?? null,

@@ -3701,7 +3701,8 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
-    hasSavedCodexKey: async () => hasSavedCloudSignInKey(env, request.headers.get("authorization"), "codex"),
+    hasSavedClaudeKey: async (explicit) => hasSavedCloudSignInKey(env, request.headers.get("authorization"), "claude", explicit),
+    hasSavedCodexKey: async (explicit) => hasSavedCloudSignInKey(env, request.headers.get("authorization"), "codex", explicit),
     wakeComputer: provider
       ? async (computer, options) => {
         const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {

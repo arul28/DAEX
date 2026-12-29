@@ -153,6 +153,7 @@ export type AccountVaultItem = {
   account?: VaultItemAccount;
   /** The computers the item is for, and when that last changed. Absent: every computer. */
   where?: WhereScope;
+  keyRevision?: string;
   whereAt?: string;
 };
 
@@ -176,7 +177,7 @@ const ACCOUNT_VAULT_ITEM_KINDS: ReadonlySet<string> = new Set<AccountVaultItemKi
  * ADE MCP's key on an older ADE never got it after updating. `where`: an
  * older ADE heard an item that is not for this computer as a removal.
  */
-export const ACCOUNT_VAULT_PULL_SCHEMA = `kinds:${[...ACCOUNT_VAULT_ITEM_KINDS].sort().join(",")};where`;
+export const ACCOUNT_VAULT_PULL_SCHEMA = `kinds:${[...ACCOUNT_VAULT_ITEM_KINDS].sort().join(",")};where;keyRevision`;
 
 export function isAccountVaultItemKind(value: unknown): value is AccountVaultItemKind {
   return typeof value === "string" && ACCOUNT_VAULT_ITEM_KINDS.has(value);
@@ -224,6 +225,7 @@ export function decodeAccountVaultItem(value: unknown): AccountVaultItem | null 
     refreshOwner,
     ...(value.deleted === true ? { deleted: true } : {}),
     ...(value.withheld === true ? { withheld: true as const, ...readVaultItemAccount(value.account) } : {}),
+    ...(typeof value.keyRevision === "string" ? { keyRevision: value.keyRevision } : {}),
     ...(where && whereAt ? { where, whereAt } : {}),
   };
 }

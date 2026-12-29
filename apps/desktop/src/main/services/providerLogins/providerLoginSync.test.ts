@@ -647,11 +647,9 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       expect(readAppliedState(computer.adeDir)?.applied.proxy).toBeUndefined();
     }
 
-    // Legacy vault rows from older clients are never applied to own or Cloud computers.
     relay.rows.set("all|provider_login|codex/123456789abc.base", {
       scope: "all", kind: "provider_login", key: "codex/123456789abc.base", updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: "device-a",
-      value: JSON.stringify({
-        v: 1, provider: "codex", slot: "base", class: "renewing",
+      value: JSON.stringify({ v: 1, provider: "codex", slot: "base", class: "renewing",
         origin: { machineKey: "machine-a", deviceId: "device-a", label: "a", platform: "linux" },
         account: { email: "base@example.test", id: "acct" }, capturedAt: Date.now(), renewedAt: null, expiresAt: Date.now() + 90 * HOUR,
         familyHash: "0123456789abcdef", contentHash: "fedcba9876543210",
@@ -661,21 +659,23 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await syncPasses([b, cloud], 2);
     expect([fs.existsSync(b.codexPath), fs.existsSync(cloud.codexPath)]).toEqual([false, false]);
 
-    // Saved OPENAI_API_KEY still applies on DAEX Cloud computers.
-    relay.rows.set("all|integration|cloud-key-codex", {
-      scope: "all", kind: "integration", key: "cloud-key-codex", value: JSON.stringify({ v: 1, token: "sk-proj-cloud-key" }),
-      updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: null,
+    const save = (kind: string, key: string, value: string) => relay.rows.set(`all|${kind}|${key}`, {
+      scope: "all", kind, key, value, updatedAt: new Date().toISOString(), writerDeviceId: "device-a", refreshOwner: null,
     });
+    save("integration", "cloud-key-codex", JSON.stringify({ v: 1, token: "sk-proj-cloud-key" }));
     await syncPasses([cloud, b], 2);
     expect(JSON.parse(fs.readFileSync(cloud.codexPath, "utf8"))).toMatchObject({ auth_mode: "apikey", OPENAI_API_KEY: "sk-proj-cloud-key" });
     expect(fs.existsSync(b.codexPath)).toBe(false);
     const saved = relay.rows.get("all|integration|cloud-key-codex")!;
-    saved.deleted = true;
-    saved.value = null;
-    saved.updatedAt = new Date(Date.now() + 1_000).toISOString();
+    Object.assign(saved, { deleted: true, value: null, updatedAt: new Date(Date.now() + 1_000).toISOString() });
     await syncPasses([cloud], 2);
     expect(fs.existsSync(cloud.codexPath)).toBe(false);
     expect(readAppliedState(cloud.adeDir)?.env.OPENAI_API_KEY).toBeUndefined();
+    save("provider_api_key", "openai", "rejected-computer-key");
+    save("integration", "native-key-summary-openai", JSON.stringify({ rejectedAt: "2026-12-01" }));
+    save("provider_api_key", "openai#ade-cloud", "separate-cloud-key");
+    await syncPasses([cloud], 2);
+    expect(JSON.parse(fs.readFileSync(cloud.codexPath, "utf8")).OPENAI_API_KEY).toBe("separate-cloud-key");
   });
 
   it("keeps the account a computer has when the one it should switch to can't sign in there", async () => {

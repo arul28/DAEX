@@ -74,10 +74,11 @@ export type CloudLaunchSwitchModelResult =
 /** `POST .../model` as a result, so the sign-in wait card can switch to ANY model/provider in place. */
 export async function launchSwitchModelVia(
   api: Pick<CloudApiClient, "launchSwitchModel">,
-  args: { launchId: string; provider: string; modelId: string },
+  args: { launchId: string; provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean },
 ): Promise<CloudLaunchSwitchModelResult> {
   try {
-    await api.launchSwitchModel(args.launchId, { provider: args.provider, modelId: args.modelId });
+    await api.launchSwitchModel(args.launchId, { provider: args.provider, modelId: args.modelId,
+      ...(args.credentialId === "default" || args.preferApiKey ? { credentialId: "default" as const } : {}) });
     return { ok: true };
   } catch (error) {
     if (error instanceof CloudApiError && error.status === 404) {

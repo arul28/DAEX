@@ -1630,6 +1630,10 @@ export type AntigravitySignInState = {
   expiresAt: string | null;
   /** The method the agent recorded on that machine, null before any sign-in. */
   recordedMethod: AntigravityAuthMethod | null;
+  /** A Google login with no recorded method uses oauth-personal. Absent on older hosts. */
+  effectiveMethod?: AntigravityAuthMethod | null;
+  accountEmail?: string | null;
+  accountEmailPending?: boolean;
   /** Disk check: a sign-in for `recordedMethod` exists (not verified against Google). */
   signedIn: boolean;
   /** The keyring did not answer. Do not infer a sign-out. */

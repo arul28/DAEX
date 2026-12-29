@@ -40570,6 +40570,8 @@ async function runServe(
       runtime.accountVaultStore?.sync(),
       runtime.accountSettingsStore?.sync?.(),
     ]);
+    const { hydrateApiKeysFromVault } = await import("../../desktop/src/main/services/ai/apiKeyStore");
+    await hydrateApiKeysFromVault();
     const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");
     const sync = providerLoginSync();
     await sync?.refreshAccess({ failureTtlMs: 0 });

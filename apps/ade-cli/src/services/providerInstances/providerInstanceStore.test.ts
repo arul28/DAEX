@@ -79,6 +79,25 @@ describe("providerInstanceStore", () => {
     expect(fs.existsSync(store.registryPath)).toBe(false);
   });
 
+  it("keeps key-only access separate from OAuth routing and never records the key", async () => {
+    const { store, homeDir } = makeStore({ env: { ANTHROPIC_API_KEY: "private-fixture" }, readAccount: undefined });
+    const codex = path.join(homeDir, ".codex");
+    fs.mkdirSync(codex, { recursive: true });
+    const auth = path.join(codex, "auth.json");
+    fs.writeFileSync(auth, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "private-fixture" }));
+    await store.refreshAccounts("codex");
+    for (const row of store.list()) expect(row).toMatchObject({ signedIn: false, apiKeyLogin: true });
+    expect(JSON.stringify(store.list())).not.toContain("private-fixture");
+    const both = makeStore({ env: { ANTHROPIC_API_KEY: "key", CLAUDE_CODE_OAUTH_TOKEN: "subscription" } });
+    expect(both.store.get("claude")?.environmentLogin).toBe(true);
+    expect(both.store.get("claude")?.apiKeyLogin).toBeUndefined();
+    fs.writeFileSync(auth, JSON.stringify({ tokens: { account_id: "workspace-id" } }));
+    await store.refreshAccounts("codex");
+    expect(store.get("codex")?.apiKeyLogin).toBeUndefined();
+    expect(store.get("codex")?.signedIn).toBe(true);
+    expect(fs.readFileSync(store.registryPath, "utf8")).not.toContain("private-fixture");
+  });
+
   it("resolves the default config home from the provider env var, not a frozen copy", () => {
     const root = makeRoot();
     const adeDir = path.join(root, ".ade");
@@ -326,6 +345,15 @@ describe("providerInstanceStore", () => {
     fs.writeFileSync(path.join(adeDir, "provider-instances.json"), "{not json", "utf8");
 
     expect(store.list().map((instance) => instance.id)).toEqual(["claude", "codex"]);
+  });
+
+  it.each(["claude", "codex"] as const)("keeps %s key selection on this computer until a subscription is selected", provider => {
+    const { store, adeDir } = makeStore();
+    store.setProviderSettings(provider, { preferApiKey: true });
+    const reopened = createProviderInstanceStore({ adeDir, env: {} });
+    expect(reopened.getProviderSettings(provider).preferApiKey).toBe(true);
+    reopened.setDefault(provider);
+    expect(reopened.getProviderSettings(provider).preferApiKey).toBeFalsy();
   });
 
   it("round-trips per-provider settings, defaults them off, and strips Smart Balance for Codex and Auto-start for all providers", () => {

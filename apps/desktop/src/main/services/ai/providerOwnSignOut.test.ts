@@ -231,6 +231,17 @@ describe("Antigravity local sign-out", () => {
     });
     const status = await sync.setOnComputer({ provider: "antigravity", on: false });
     expect(status.change).toMatchObject({ result: "failed", message: expect.stringMatching(/locked.*Unlock/) });
+    expect(status.providers.find(row => row.provider === "antigravity")?.ownLogin).toMatchObject({ authUnknown: true, signedIn: false });
+    fs.writeFileSync(path.join(dir, "antigravity-oauth-token-unified"), JSON.stringify({
+      id_token_email: "person@example.test", refresh_token: "never-export",
+    }));
+    command.mockClear();
+    const summary = await sync.status("antigravity");
+    expect(command).not.toHaveBeenCalled();
+    expect(summary.providers[0]?.ownLogin).toEqual({
+      signedIn: true, account: "person@example.test", effectiveMethod: "oauth-personal", authUnknown: false,
+    });
+    expect(JSON.stringify(summary)).not.toContain("never-export");
   });
 
   it.each([

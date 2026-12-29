@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { watchAntigravityTurnOutcome } from "./antigravityTurnOutcome";
+import { antigravityDialect } from "./antigravity";
 
 // A static `node:sqlite` import is rewritten by the test bundler into a missing
 // `sqlite` URL; load it at runtime, as readOnlySqlite.ts does.
@@ -47,9 +47,9 @@ async function outcomeFor(steps: Array<[type: number, text: string, status?: num
   const { dir, db } = makeSession(sessionId);
   try {
     addStep(db, 0, 14, "user turn");
-    const check = await watchAntigravityTurnOutcome({ sessionId }, dir);
+    const check = await antigravityDialect.turnOutcome!({ sessionId, cliDir: dir });
     steps.forEach(([type, text, status], index) => addStep(db, index + 1, type, text, status));
-    return await check({ stopReason: "end_turn" });
+    return await check!({ stopReason: "end_turn" });
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

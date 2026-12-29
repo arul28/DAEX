@@ -1,4 +1,7 @@
 import {
+  nativeKeyProvider, providerKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
+} from "../../../desktop/src/shared/types/apiCredentials";
+import {
   CLAUDE_PASS_VAULT_KIND,
   CLOUD_KEY_API_STORE_KIND,
   CLOUD_SIGN_INS,
@@ -26,6 +29,7 @@ import {
   callerRelayFetch,
   readVaultItem,
   readVaultKeyList,
+  writeVaultItem,
   type RelayEnv,
   type VaultKeyRecord,
 } from "./accountVault";
@@ -63,7 +67,7 @@ const VAULT_PAGES = 25;
 
 const unavailable = () => fail("unavailable", "DAEX can't reach your account's sign-ins right now. Try again soon.", 503);
 
-type VaultItem = { kind?: unknown; key?: unknown; value?: unknown; deleted?: unknown };
+type VaultItem = { where?: unknown; updatedAt?: string; keyRevision?: string; kind?: unknown; key?: unknown; value?: unknown; deleted?: unknown; withheld?: unknown };
 
 /** Every live item of the account-wide vault, or null when the vault didn't answer (or had more pages than `VAULT_PAGES`). */
 async function readItems(env: RelayEnv, authorization: string, options?: { forCloud?: boolean }): Promise<VaultItem[] | null> {
@@ -161,10 +165,12 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
-    const apiStoreKeys = new Set<string>();
+    const apiStoreKeys = new Set<string>(["anthropic"]);
+    for (const provider of ["anthropic", "openai", "antigravity-gemini"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
       const rows = cloudKeyApiStoreRows(spec.id);
       if (rows) {
+        signInKeys.add(providerKeyMetadataKey(rows.cloud));
         apiStoreKeys.add(rows.cloud);
         apiStoreKeys.add(rows.own);
       }
@@ -174,15 +180,15 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
       || (row.kind === CLOUD_KEY_API_STORE_KIND && apiStoreKeys.has(row.key)),
     );
     const carried = carriedKeysOf(listed.value);
-    const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row)));
+    const reads = await Promise.all(wanted.map((row) => readVaultItem(env, authorization, row, { forCloud: true })));
     if (reads.every((read) => read.ok)) {
       return { items: reads.flatMap((read) => (read.ok && read.value ? [read.value] : [])), carried };
     }
     if (reads.some((read) => !read.ok && read.reason === "failed")) return { items: null, carried };
-    const items = await readItems(env, authorization);
+    const items = await readItems(env, authorization, { forCloud: true });
     return { items, carried };
   }
-  const items = await readItems(env, authorization);
+  const items = await readItems(env, authorization, { forCloud: true });
   return { items, carried: items ? carriedKeysOf(items) : null };
 }
 
@@ -195,19 +201,48 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
   const carriedOn = carriedKeys && setting ? carriedOnOf(carriedKeys, setting) : null;
   const found = new Map<string, number | null>();
   const apiStoreFound = new Set<string>();
+  const withheld = new Set<string>();
   for (const item of items ?? []) {
     if (typeof item.key !== "string") continue;
-    if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
+    if (item.kind === CLOUD_KEY_API_STORE_KIND && item.withheld === true) {
+      withheld.add(item.key);
+    } else if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
       const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
       if (stored) found.set(item.key, stored.savedAt);
     } else if (item.kind === CLOUD_KEY_API_STORE_KIND && typeof item.value === "string" && item.value.trim().length > 0) {
       apiStoreFound.add(item.key);
     }
   }
+  let unreadable = false;
+  function eligibility(provider: string, saved: boolean) {
+    const native = nativeKeyProvider(provider);
+    if (!native) return {};
+    const primary = items?.find(item => item.kind === CLOUD_KEY_API_STORE_KIND && item.key === native);
+    const dedicated = items?.find(item => item.kind === CLOUD_KEY_API_STORE_KIND && item.key === native + "#ade-cloud");
+    const row = dedicated ?? primary;
+    const metadata = (name: string) => items?.find(item => item.kind === KEY_KIND && item.key === providerKeyMetadataKey(name));
+    // Older Cloud-only Gemini saves used the unsuffixed companion.
+    const meta = dedicated ? metadata(native + "#ade-cloud") ?? (!primary ? metadata(native) : undefined) : metadata(native);
+    try {
+      const settings = readProviderKeySettings(typeof meta?.value === "string" ? meta.value : null,
+        row, meta);
+      return {
+        ...settings,
+        eligibleForAutomaticUse: saved && providerKeyEligible(settings),
+        eligibleForExplicitUse: saved && providerKeyEligible(settings, true),
+      };
+    } catch {
+      unreadable = true;
+      return { eligibleForAutomaticUse: false, eligibleForExplicitUse: false };
+    }
+  }
   const signIns: CloudAccountSignIn[] = CLOUD_SIGN_INS.map((spec) => {
     const id: CloudAccountSignInId = spec.id;
     const keyOf = cloudSignInVaultKey(id);
     const rows = cloudKeyApiStoreRows(id);
+    // Match savedKeyToken on the computer. A unified scope exclusion
+    // revokes Cloud use even if a legacy mirror is still readable.
+    const excluded = (id === "codex" || id === "antigravity") && rows && withheld.has(rows.own);
     const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     return {
       id,
@@ -216,11 +251,16 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       method: spec.method,
       keyName: spec.keyName,
       keyUrl: spec.keyUrl,
-      saved: found.has(keyOf) || hasApiStoreRow,
-      savedAt: found.get(keyOf) ?? null,
+      saved: !excluded && (found.has(keyOf) || hasApiStoreRow),
+      ...eligibility(id, !excluded && (found.has(keyOf) || hasApiStoreRow)),
+      savedAt: excluded ? null : found.get(keyOf) ?? null,
     };
   });
-  return { signIns, unknown: items === null, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  if (apiStoreFound.has("anthropic")) signIns.push({
+    id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
+    keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
+  });
+  return { signIns, unknown: items === null || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */
@@ -259,20 +299,25 @@ async function deleteItem(env: RelayEnv, authorization: string, kind: string, ke
   }
 }
 
-/** One live item's value; null when absent; undefined when the vault didn't answer. A relay without the item route takes the full read. */
-async function readOneValue(
+/** Keep the revision and withholding decision when falling back to older relays. */
+async function readOneItem(
   env: RelayEnv,
   authorization: string,
   kind: string,
   key: string,
   options?: { forCloud?: boolean },
-): Promise<string | null | undefined> {
+): Promise<VaultItem | null | undefined> {
   const read = await readVaultItem(env, authorization, { scope: SCOPE, kind, key }, options);
-  if (read.ok) return read.value?.value ?? null;
+  if (read.ok) return read.value;
   if (read.reason === "failed") return undefined;
   const items = await readItems(env, authorization, options);
   if (!items) return undefined;
-  const item = items.find((row) => row.kind === kind && row.key === key);
+  return items.find(row => row.kind === kind && row.key === key && !row.deleted) ?? null;
+}
+
+async function readOneValue(...args: Parameters<typeof readOneItem>): Promise<string | null | undefined> {
+  const item = await readOneItem(...args);
+  if (item === undefined) return undefined;
   return typeof item?.value === "string" ? item.value : null;
 }
 
@@ -305,12 +350,34 @@ async function heldKeyOf(
 }
 
 /** Whether the account currently has a saved Cloud sign-in API key readable by DAEX Cloud computers for `id`. */
-export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: string | null, id: CloudSignInId): Promise<boolean> {
+export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: string | null, id: CloudSignInId | "claude", explicit = false): Promise<boolean> {
   if (!authorization) return false;
   const forCloud = { forCloud: true };
+  const native = nativeKeyProvider(id);
+  if (native) {
+    const [primary, dedicated] = await Promise.all([
+      readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native, forCloud),
+      id === "claude" ? null : readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native + "#ade-cloud", forCloud),
+    ]);
+    if (primary === undefined || primary?.withheld || dedicated === undefined || dedicated?.withheld) return false;
+    const row = dedicated ?? primary;
+    const metadata = (name: string) => readOneItem(env, authorization, KEY_KIND, providerKeyMetadataKey(name), forCloud);
+    let meta = await metadata(dedicated ? native + "#ade-cloud" : native);
+    if (dedicated && !primary && meta === null) meta = await metadata(native);
+    if (meta === undefined || meta?.withheld) return false;
+    try {
+      const settings = readProviderKeySettings(typeof meta?.value === "string" ? meta.value : null,
+        row, meta);
+      if (!providerKeyEligible(settings, explicit)) return false;
+    } catch {
+      return false;
+    }
+    if (typeof row?.value === "string" && row.value.trim()) return true;
+  }
+  if (id === "claude") return false;
+  const rows = cloudKeyApiStoreRows(id);
   const key = await heldKeyOf(env, authorization, id, forCloud);
   if (typeof key === "string" && key.trim().length > 0) return true;
-  const rows = cloudKeyApiStoreRows(id);
   if (!rows) return false;
   const store = apiStoreOf(env, authorization, forCloud);
   const cloudCopy = await store.read(rows.cloud);
@@ -355,6 +422,23 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
     if (!body) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
     const cleaned = cleanCloudCloudKey(body.key);
     if (!cleaned.ok) return fail("bad_request", cleaned.message, 400);
+    // Codex formerly mirrored the Cloud key into an empty default slot.
+    // Rotate that exact mirror in place. A different computer key stays
+    // untouched, as does a row whose scope is now managed by the user.
+    if (id === "codex") {
+      const held = await heldKeyOf(env, authorization, id);
+      if (held === undefined) return unavailable();
+      if (held && held !== cleaned.key) {
+        const own = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, "openai", { forCloud: true });
+        if (own === undefined) return unavailable();
+        if (own?.value === held && !own.where && own.updatedAt) {
+          const result = await writeVaultItem(env, authorization, {
+            scope: SCOPE, kind: CLOUD_KEY_API_STORE_KIND, key: "openai", value: cleaned.key, ifRevision: own.updatedAt,
+          }, WRITER);
+          if (result !== "ok") return unavailable();
+        }
+      }
+    }
     const landed = await writeItem(env, authorization, { kind: KEY_KIND, key: cloudSignInVaultKey(id), value: encodeCloudSignIn(cleaned.key, now) });
     // Saved but not in the one store: cloud computers would keep the older key.
     if (landed && !(await mirrorCloudKeyToApiStore(apiStoreOf(env, authorization), id, cleaned.key))) {
@@ -362,6 +446,34 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       return unavailable();
     }
     if (!landed) return unavailable();
+    const native = nativeKeyProvider(id);
+    if (native) {
+      const primary = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native);
+      if (primary === undefined) return unavailable();
+      // Reset only the companion of the key actually written. An independent
+      // computer key retains both its rejection and its billing preference.
+      const dedicated = await readOneItem(env, authorization, CLOUD_KEY_API_STORE_KIND, native + "#ade-cloud");
+      if (dedicated === undefined) return unavailable();
+      const row = dedicated ?? primary;
+      if (!row || row.value !== cleaned.key) return unavailable();
+      const key = providerKeyMetadataKey(dedicated ? native + "#ade-cloud" : native);
+      let prior = await readOneValue(env, authorization, KEY_KIND, key);
+      if (dedicated && !primary && prior === null) prior = await readOneValue(env, authorization, KEY_KIND, providerKeyMetadataKey(native));
+      if (prior === undefined) return unavailable();
+      let useWhenSignedOut = true;
+      try {
+        useWhenSignedOut = readProviderKeySettings(prior).useWhenSignedOut;
+      } catch {
+        logCloud("cloud.key_metadata_unreadable", { id });
+        useWhenSignedOut = false;
+      }
+      const value = JSON.stringify({
+        keyUpdatedAt: row.updatedAt, keyRevision: row.keyRevision, keyVersion: crypto.randomUUID(),
+        useWhenSignedOut, rejectedAt: null, rejectedReason: null,
+        label: id === "codex" ? "Codex" : "Antigravity", maskedTail: "••••" + cleaned.key.slice(-4),
+      });
+      if (!await writeItem(env, authorization, { kind: KEY_KIND, key, value })) return unavailable();
+    }
     logCloud("cloud.sign_in_saved", { id });
     return json(await statusOf(env, authorization));
   }
@@ -398,6 +510,14 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (!(await unmirrorCloudKeyFromApiStore(store, id, held))) {
         logCloud("cloud.cloud_key_unmirror_failed", { id });
         return unavailable();
+      }
+      const native = nativeKeyProvider(id);
+      const companions = native ? [native + "#ade-cloud"] : [];
+      if (native && await store.read(native) === null) companions.push(native);
+      for (const provider of companions) {
+        const name = providerKeyMetadataKey(provider);
+        const saved = await readOneValue(env, authorization, KEY_KIND, name);
+        if (saved === undefined || (saved !== null && !await deleteItem(env, authorization, KEY_KIND, name))) return unavailable();
       }
       if (!await deleteItem(env, authorization, KEY_KIND, cloudSignInVaultKey(id))) return unavailable();
     }

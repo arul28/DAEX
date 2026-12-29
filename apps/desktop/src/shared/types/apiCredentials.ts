@@ -1,3 +1,96 @@
+import type { WhereScope } from "../whereScope";
+
+/** The account-wide native key is always the default credential. */
+export type NativeKeyProvider = "anthropic" | "openai" | "antigravity-gemini";
+export type ProviderKeySettings = {
+  useWhenSignedOut: boolean;
+  keyVersion?: string;
+  rejectedAt?: string | null;
+  rejectedReason?: string | null;
+};
+
+export type ProviderKeyTestArgs = { provider: NativeKeyProvider; credentialId?: string };
+export type ProviderKeyTestResult =
+  | { ok: true; kind: "ok"; keyVersion: string }
+  | { ok: false; kind: "invalid" | "quota" | "network" | "error"; message: string; keyVersion?: string };
+
+export function nativeKeyProvider(provider: string): NativeKeyProvider | null {
+  if (provider === "claude") return "anthropic";
+  if (provider === "codex") return "openai";
+  return provider === "antigravity" ? "antigravity-gemini" : null;
+}
+
+/** Credential errors can contain secret values, including in provider-defined names. */
+export function providerKeyErrorName(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  switch (error.name) {
+    case "SyntaxError":
+    case "TypeError":
+    case "AbortError":
+    case "TimeoutError":
+      return error.name;
+    default:
+      return "Error";
+  }
+}
+
+export const providerKeyMetadataKey = (provider: string) => "native-key-summary-" + provider;
+export function readProviderKeySettings(
+  raw: string | null | undefined,
+  key?: { updatedAt?: string; keyRevision?: string } | null,
+  metadata?: { updatedAt?: string } | null,
+): ProviderKeySettings {
+  let value: unknown;
+  try {
+    value = raw ? JSON.parse(raw) : {};
+  } catch {
+    throw new Error("Unreadable API key settings.");
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Unreadable API key settings.");
+  const row = value as Record<string, unknown>;
+  // Old clients replace the secret without touching its companion row. Keep
+  // the billing preference, but never apply another revision's test result.
+  const revision = key?.keyRevision ?? key?.updatedAt;
+  const stale = key?.keyRevision && typeof row.keyRevision === "string"
+    ? row.keyRevision !== key.keyRevision
+    : key?.updatedAt && (typeof row.keyUpdatedAt === "string"
+      ? row.keyUpdatedAt !== key.updatedAt
+      : metadata?.updatedAt && Date.parse(metadata.updatedAt) < Date.parse(key.updatedAt));
+  const version = !stale && typeof row.keyVersion === "string" && row.keyVersion
+    ? row.keyVersion : revision ? "vault:" + revision : undefined;
+  return {
+    useWhenSignedOut: row.useWhenSignedOut !== false,
+    ...(version ? { keyVersion: version } : {}),
+    rejectedAt: !stale && typeof row.rejectedAt === "string" ? row.rejectedAt : null,
+    rejectedReason: !stale && typeof row.rejectedReason === "string" ? row.rejectedReason : null,
+  };
+}
+
+export function providerKeyEligible(settings: Partial<ProviderKeySettings>, explicit = false): boolean {
+  return !settings.rejectedAt && (explicit || settings.useWhenSignedOut !== false);
+}
+
+export type AccountProviderKeySummary = ProviderKeySettings & {
+  provider: NativeKeyProvider;
+  credentialId: "default";
+  label: string;
+  maskedTail: string | null;
+  where: WhereScope;
+  availableHere: boolean;
+  availableOnCloud: boolean;
+  /** A different device-only default is in use on this computer. */
+  localDiffers?: boolean;
+  /** Masked tail of that local default, never the credential. */
+  localKeyHint?: string | null;
+};
+export type AccountProviderKeyWhereArgs = {
+  useWhenSignedOut?: boolean;
+  provider: NativeKeyProvider;
+  credentialId?: "default";
+  where: WhereScope;
+};
+export type AccountProviderKeySaveArgs = AccountProviderKeyWhereArgs & { key: string; label?: string };
+
 /** The id used by the legacy one-key-per-provider store. */
 export const DEFAULT_API_CREDENTIAL_ID = "default";
 
@@ -11,7 +104,7 @@ export function isAntigravityKeyProvider(provider: string): boolean {
 }
 
 /** A non-secret description of one provider credential. */
-export type ApiCredentialSummary = {
+export type ApiCredentialSummary = Partial<ProviderKeySettings> & {
   provider: string;
   credentialId: string;
   label: string;
@@ -47,7 +140,11 @@ export type ApiCredentialGetArgs = {
   credentialId?: string;
 };
 
+export type ApiCredentialRemoveResult = { removed: boolean; credentialId: string };
+
 export type ApiCredentialRemoveArgs = {
+  /** Remove the account copy only. Explicit false confirms removal of a different device key too. */
+  accountOnly?: boolean;
   provider: string;
   credentialId?: string;
 };

@@ -1320,8 +1320,14 @@ import type {
 } from "../shared/types";
 import type {
   ApiCredentialGetArgs,
+  AccountProviderKeySummary,
+  AccountProviderKeySaveArgs,
+  AccountProviderKeyWhereArgs,
+  ProviderKeyTestArgs,
+  ProviderKeyTestResult,
   ApiCredentialListArgs,
   ApiCredentialRemoveArgs,
+  ApiCredentialRemoveResult,
   ApiCredentialStoreArgs,
   ApiCredentialSummary,
 } from "../shared/types/apiCredentials";
@@ -5069,15 +5075,18 @@ declare global {
         onDetailUpdated: (cb: (ev: ExternalSessionDetailUpdatedEvent) => void) => () => void;
       };
       /**
-       * Provider API keys, several per provider. Local IPC only, and never a
-       * read path for the secret — `get` answers with the same non-secret
-       * summary `list` does.
+       * Provider keys on the selected computer. Reads return summaries only.
+       * Connection tests run on that computer and never return the key.
        */
       apiCredentials: {
+        testConnection: (args: ProviderKeyTestArgs, pin?: OpenProjectBinding | null) => Promise<ProviderKeyTestResult>;
+        setWhere: (args: AccountProviderKeyWhereArgs, pin?: OpenProjectBinding | null) => Promise<AccountProviderKeySummary>;
+        saveAccount: (args: AccountProviderKeySaveArgs, pin?: OpenProjectBinding | null) => Promise<AccountProviderKeySummary>;
+        listAccount: (pin?: OpenProjectBinding | null) => Promise<AccountProviderKeySummary[]>;
         list: (args?: ApiCredentialListArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary[]>;
         get: (args: ApiCredentialGetArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary | null>;
         store: (args: ApiCredentialStoreArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary | null>;
-        remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null) => Promise<void>;
+        remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialRemoveResult>;
       };
       proxy?: {
         status: (pin?: OpenProjectBinding | null) => Promise<SubscriptionProxyStatus>;
@@ -5907,7 +5916,7 @@ declare global {
          */
         sendLaunchSignInCode?: (args: { instanceId: string; jobId: string; code: string }) => Promise<CloudRemoteSignInStatus>;
         launchFreeModel?: (args: { launchId: string; modelId?: string }) => Promise<CloudLaunchFreeModelResult>;
-        launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string }) => Promise<CloudLaunchSwitchModelResult>;
+        launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string; credentialId?: "default"; preferApiKey?: boolean }) => Promise<CloudLaunchSwitchModelResult>;
         /**
          * A message for an existing ADE Cloud chat whose computer is asleep
          * or gone, through the account's queue. Account-level, by the chat's

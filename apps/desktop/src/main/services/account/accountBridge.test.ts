@@ -671,6 +671,10 @@ it("reports only delegated account failures once without exposing arguments or c
   const routing = { getPool: () => ({ callActionForRoot }), getRootPath: () => "private-project" };
   const settings = createAccountSettingsSyncService(routing);
   const vault = createAccountVaultBridge(routing);
+  callActionForRoot.mockResolvedValueOnce({ result: [{
+    scope: "all", kind: "provider_api_key", key: "openai", updatedAt: "now", keyRevision: "revision", withheld: true,
+  }] });
+  expect(await vault.list("all")).toMatchObject({ ok: true, value: [{ keyRevision: "revision", value: null, withheld: true }] });
   const write = () => settings.set("private-scope", "private-key", "private-value");
   try {
     await write(); // Background project action is the host's responsibility.

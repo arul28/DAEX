@@ -81,3 +81,14 @@ export async function codexCustomProviderRouteConfigured(
     return false;
   }
 }
+
+/** Runtime environment assembly is synchronous. Use the same profile rules as the async preflight. */
+export function codexCustomProviderRouteConfiguredSync(env: NodeJS.ProcessEnv): boolean {
+  if (isNonOpenAiEndpointUrl(env.OPENAI_BASE_URL)) return true;
+  try {
+    return codexConfigTomlUsesCustomProvider(fs.readFileSync(path.join(codexConfigHome({ env }), "config.toml"), "utf8"), env);
+  } catch (error) {
+    // Preserve credentials if the selected route could not be read.
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}

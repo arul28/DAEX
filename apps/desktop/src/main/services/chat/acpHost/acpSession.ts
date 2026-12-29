@@ -1226,7 +1226,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         // the prompt is then never sent.
         turnPhase = "preparing";
         const outcomeCheck = dialect.turnOutcome
-          ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+          ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env, cliDir: args.spawnPlan.cliDir }).catch(() => null)
           : null;
         turnPhase = cancelRequested ? "idle" : "prompting";
         try {
@@ -1303,7 +1303,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             // Re-snapshot the session log baseline before sending the 404
             // `continue` prompt so we do not re-read the first prompt's error step.
             const resumedOutcomeCheck = dialect.turnOutcome
-              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env, cliDir: args.spawnPlan.cliDir }).catch(() => null)
               : null;
             permissionBridge.setTurnId(turnId);
             turnPhase = "prompting";

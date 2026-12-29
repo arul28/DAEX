@@ -196,6 +196,7 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // A saved harness preset the caller picked (the phone's Custom section). The
   // runtime resolves it against its own account-scoped list and machine stores;
   // an id that no longer names a preset fails the chat's turns, not the create.
+  if (value.disableAutomaticApiKey === true) parsed.disableAutomaticApiKey = true;
   if (asTrimmedString(value.credentialId)) parsed.credentialId = asTrimmedString(value.credentialId)!;
   if (asTrimmedString(value.presetId)) parsed.presetId = asTrimmedString(value.presetId)!;
   // The launching machine's copy of that preset, for a list not synced here yet.

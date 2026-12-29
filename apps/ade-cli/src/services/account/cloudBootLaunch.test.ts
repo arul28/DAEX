@@ -1151,6 +1151,39 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(refreshes).toHaveLength(0);
   });
 
+  it.each(["key", "model"])("stops a continued Cloud chat on a refused %s without delivering its message", async refusal => {
+    const request = { ...makeRequest(), chat: { ...makeRequest().chat, credentialId: "default" },
+      continueChat: { machineKey: "old", chatId: "chat-1" } };
+    const reports: CloudLaunchStagesUpdate[] = [];
+    const sendChatMessage = vi.fn();
+    const restore = vi.fn(async () => ({ sessionId: "chat-1", promptSent: false }));
+    const current = baseSnapshot({ kind: "lane", phase: "completed", sessionId: null, sessionCreated: false, agentStarted: false }) as never;
+    await runCloudBootLaunch({
+      launchId: LAUNCH, joinCode: null, instanceId: "1234567890", stateFile: path.join(dir, "cloud-launch.json"),
+      logger, account: signedInAccount, approveHeadless: null,
+      api: () => ({
+        launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => { reports.push(update); return {}; },
+      }) as unknown as CloudApiClient,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      providerReady: async (_provider, route) => {
+        expect(route?.credentialId).toBe("default");
+        expect(route?.useStoredKey).toBeUndefined();
+        return refusal === "key" ? { kind: "failed", error: "refused key" } : "ready";
+      },
+      continueChat: restore,
+      applyChatSettings: async () => { throw new Error("refused model"); },
+      sendChatMessage,
+      launches: async () => ({
+        start: async () => current, get: async () => current, cancelKeepingLane: async () => {}, subscribe: () => () => {},
+      }),
+    });
+    expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("refused " + refusal) });
+    expect(restore).toHaveBeenCalledTimes(refusal === "key" ? 0 : 1);
+    if (refusal === "model") expect(restore).toHaveBeenCalledWith("project-1", expect.objectContaining({ credentialId: "default" }));
+    expect(sendChatMessage).not.toHaveBeenCalled();
+  });
+
   it.each([
     { read: "cancelled", savedChat: false, stopped: [LAUNCH], restored: 0 },
     { read: "running", savedChat: false, stopped: [], restored: 0 },

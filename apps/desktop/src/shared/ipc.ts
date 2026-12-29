@@ -1217,10 +1217,13 @@ export const IPC = {
    * Multi-credential provider keys — several named keys per provider, each with
    * its own label, env var, endpoint, protocol and model list.
    *
-   * Deliberately local-IPC only, and deliberately never a read path for the
-   * secret: `get` answers with the same non-secret summary `list` does, so a
-   * compromised renderer cannot pull a key back out of the store.
+   * Local IPC and pinned runtime actions both return summaries only.
+   * The host tests connections without exposing the key to the renderer.
    */
+  apiCredentialsListAccount: "ade.apiCredentials.listAccount",
+  apiCredentialsSaveAccount: "ade.apiCredentials.saveAccount",
+  apiCredentialsTestConnection: "ade.apiCredentials.testConnection",
+  apiCredentialsSetWhere: "ade.apiCredentials.setWhere",
   apiCredentialsList: "ade.apiCredentials.list",
   apiCredentialsStore: "ade.apiCredentials.store",
   apiCredentialsRemove: "ade.apiCredentials.remove",

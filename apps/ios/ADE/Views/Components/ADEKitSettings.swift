@@ -340,6 +340,17 @@ struct ADESettingsRows<Content: View>: View {
   @ViewBuilder var content: () -> Content
 
   var body: some View {
+    ADESettingsDividedRows(content: content)
+      .adeKitCard(padding: nil)
+  }
+}
+
+/// Rows with hairlines between them and no panel of their own: the rows of
+/// `ADESettingsRows`, and those a fold inside one opens.
+struct ADESettingsDividedRows<Content: View>: View {
+  @ViewBuilder var content: () -> Content
+
+  var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       Group(subviews: content()) { subviews in
         ForEach(Array(subviews.enumerated()), id: \.element.id) { index, subview in
@@ -348,7 +359,50 @@ struct ADESettingsRows<Content: View>: View {
         }
       }
     }
-    .adeKitCard(padding: nil)
+  }
+}
+
+/// A fold that is one row of `ADESettingsRows`: a full-width header with the
+/// kit's quiet chevron, then its content edge to edge. The system style draws
+/// a bright chevron and insets the rows inside a second time.
+struct ADESettingsDisclosureStyle: DisclosureGroupStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    ADESettingsDisclosureBody(configuration: configuration)
+  }
+}
+
+private struct ADESettingsDisclosureBody: View {
+  let configuration: DisclosureGroupStyleConfiguration
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Button {
+        withAnimation(ADEMotion.animation(.snappy(duration: 0.22), reduceMotion: reduceMotion, scenePhase: scenePhase)) {
+          configuration.isExpanded.toggle()
+        }
+      } label: {
+        HStack(spacing: 12) {
+          configuration.label
+          Spacer(minLength: 8)
+          Image(systemName: "chevron.down")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .rotationEffect(.degrees(configuration.isExpanded ? 180 : 0))
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
+      if configuration.isExpanded {
+        ADESettingsHairline()
+        configuration.content
+      }
+    }
   }
 }
 
@@ -377,12 +431,16 @@ struct ADESettingsRow<Control: View>: View {
   /// squeeze a menu's label to "…". Off for a long value, which should give
   /// way to the title instead.
   var sizesControlFirst = true
+  /// 32 where the row shares a card with account rows, so their text lines up.
+  var symbolSize: CGFloat = 28
+  /// Nil lets a hint that must be read in full wrap as far as it needs.
+  var hintLineLimit: Int? = 3
   @ViewBuilder var control: () -> Control
 
   var body: some View {
     HStack(spacing: 12) {
       if let symbol {
-        ADESettingsIconTile(symbol: symbol, tint: tint, size: 28)
+        ADESettingsIconTile(symbol: symbol, tint: tint, size: symbolSize)
       }
       VStack(alignment: .leading, spacing: 2) {
         Text(title)
@@ -393,7 +451,7 @@ struct ADESettingsRow<Control: View>: View {
           Text(hint)
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(3)
+            .lineLimit(hintLineLimit)
             .fixedSize(horizontal: false, vertical: true)
         }
       }

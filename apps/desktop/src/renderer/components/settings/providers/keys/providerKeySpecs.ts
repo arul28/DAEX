@@ -257,14 +257,14 @@ const SPECS: Record<SettingsProviderId, ProviderKeySpec> = {
     // "Gemini API key" (`antigravityAuth.ts`); never exported otherwise.
     credentialProvider: "antigravity-gemini",
     keyEnvVar: "GEMINI_API_KEY",
-    keyHelp: "A Gemini Developer API key. Antigravity uses it when you connect with the Gemini API key method.",
+    keyHelp: "A Gemini Developer API key, from Google AI Studio.",
     endpoint: null,
     protocol: false,
     models: false,
     providerId: false,
     verifiable: false,
     legacyDefaultSlot: false,
-    note: "Google-account and Gemini Enterprise sign-ins need no key. Save a key here, then choose Gemini API key and Connect.",
+    note: "A Google account needs no key.",
   },
 };
 

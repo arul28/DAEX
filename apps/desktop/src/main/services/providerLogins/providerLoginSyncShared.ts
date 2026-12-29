@@ -365,6 +365,7 @@ export type VaultRow = {
   account?: ParsedLogin["account"];
   /** The computers it is for. Absent: the rule from before a person could choose. */
   where?: WhereScope;
+  keyRevision?: string;
   whereAt?: string;
 };
 
