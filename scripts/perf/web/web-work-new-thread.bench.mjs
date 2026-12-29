@@ -29,7 +29,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -281,6 +281,8 @@ async function startSyntheticSyncHost({ rttMs }) {
   const state = {
     rttMs,
     activeProjectId: FIXTURE_PROJECT_ID,
+    sessionEpoch: 0,
+    abortController: new AbortController(),
     arrivalLog: [],
     commandLog: [],
     subscribeLog: [],
@@ -308,7 +310,25 @@ async function startSyntheticSyncHost({ rttMs }) {
     state.completionWaiters = [];
   }
 
+  function abortableSleep(ms, signal) {
+    if (ms <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   function resetSessions({ emptyWork = false, rttMs: nextRtt = rttMs } = {}) {
+    state.sessionEpoch += 1;
+    state.abortController.abort();
+    state.abortController = new AbortController();
     clearPendingTimers();
     state.rttMs = nextRtt;
     state.activeProjectId = FIXTURE_PROJECT_ID;
@@ -673,9 +693,11 @@ async function startSyntheticSyncHost({ rttMs }) {
     state.pendingTimers.add(timer);
   }
 
-  async function executeCommand(ws, action, args) {
+  async function executeCommand(ws, action, args, signal) {
+    if (signal?.aborted) return null;
     const hostDelay = (HOST_WORK_DELAY_MS[action] ?? 15) + (state.extraDelayByAction.get(action) ?? 0);
-    if (hostDelay > 0) await sleep(hostDelay);
+    if (hostDelay > 0) await abortableSleep(hostDelay, signal);
+    if (signal?.aborted) return null;
 
     switch (action) {
       case "lanes.list":
@@ -944,16 +966,20 @@ async function startSyntheticSyncHost({ rttMs }) {
 
       if (env.type === "command") {
         const { commandId, action, args } = env.payload ?? {};
+        const epoch = state.sessionEpoch;
+        const signal = state.abortController.signal;
         const receivedAtMs = performance.now();
         // Record arrival IMMEDIATELY before semaphore queuing or host work
         recordArrival({ action, commandId, args: args ?? {}, receivedAtMs });
-        const runWork = () => executeCommand(ws, action, args ?? {});
+        const runWork = () => executeCommand(ws, action, args ?? {}, signal);
         try {
           const result = WRITE_ACTIONS.has(action)
             ? await runWork()
             : await readSemaphore.run(runWork);
+          if (signal.aborted || epoch !== state.sessionEpoch) return;
           const executedAtMs = performance.now();
-          if (halfRtt > 0) await sleep(halfRtt);
+          if (halfRtt > 0) await abortableSleep(halfRtt, signal);
+          if (signal.aborted || epoch !== state.sessionEpoch) return;
           sendEnvelope(ws, {
             type: "command_result",
             requestId: env.requestId,
@@ -962,8 +988,10 @@ async function startSyntheticSyncHost({ rttMs }) {
           });
           recordCompletion({ action, commandId, args: args ?? {}, receivedAtMs, executedAtMs, sentAtMs: performance.now(), ok: true });
         } catch (error) {
+          if (signal.aborted || epoch !== state.sessionEpoch) return;
           const executedAtMs = performance.now();
-          if (halfRtt > 0) await sleep(halfRtt);
+          if (halfRtt > 0) await abortableSleep(halfRtt, signal);
+          if (signal.aborted || epoch !== state.sessionEpoch) return;
           sendEnvelope(ws, {
             type: "command_result",
             requestId: env.requestId,
@@ -986,6 +1014,8 @@ async function startSyntheticSyncHost({ rttMs }) {
     waitForArrival,
     waitForHostAction,
     close: () => {
+      state.sessionEpoch += 1;
+      state.abortController.abort();
       cancelPendingWaiters();
       clearPendingTimers();
       return new Promise((r) => wss.close(r));
@@ -2931,6 +2961,9 @@ async function runBench() {
   } finally {
     if (receipts) receipts.clear();
     if (cdp) cdp.close();
+    if (process.platform === "win32" && proc.exitCode === null && proc.signalCode === null) {
+      spawnSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    }
     try { proc.kill("SIGTERM"); } catch {}
     await Promise.race([new Promise((r) => proc.once("exit", r)), sleep(2_000)]);
     try { proc.kill("SIGKILL"); } catch {}
