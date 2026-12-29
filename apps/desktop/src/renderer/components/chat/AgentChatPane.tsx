@@ -7563,7 +7563,14 @@ function AgentChatPaneContent({
    * closes before the last check puts each one's text and attachments in its
    * chat's saved draft.
    */
-  const sendsInDoubtRef = useRef<Map<string, UnsentSendRestore & { storageKey: string; clientSendId: string; arrived: () => boolean; takenBackBy: () => OutgoingMessage["takenBackBy"]; leavePane: () => void }>>(new Map());
+  const sendsInDoubtRef = useRef<Map<string, UnsentSendRestore & {
+    storageKey: string;
+    clientSendId: string;
+    accountChanged: () => boolean;
+    arrived: () => boolean;
+    takenBackBy: () => OutgoingMessage["takenBackBy"];
+    leavePane: () => void;
+  }>>(new Map());
   /**
    * A send's list update (the chat's recency and running state), held until
    * the frame with the bubble and the cleared composer is drawn. Anything that
@@ -17681,8 +17688,9 @@ function AgentChatPaneContent({
   useEffect(() => () => {
     const sendsInDoubt = sendsInDoubtRef.current;
     if (!sendsInDoubt.size) return;
-    flushPendingComposerDraftWrite();
-    for (const send of sendsInDoubt.values()) {
+    const currentSends = [...sendsInDoubt.values()].filter((send) => !send.accountChanged());
+    if (currentSends.length) flushPendingComposerDraftWrite();
+    for (const send of currentSends) {
       if (!send.arrived() && send.takenBackBy() !== "cancel") putUnsentSendInSavedDraft(send.storageKey, send, send.clientSendId);
       send.leavePane();
     }
@@ -23694,12 +23702,15 @@ function AgentChatPaneContent({
     // Only a send that was in doubt at Enter can be repeated by this one. One that fails while this waits
     // behind it is another message, also with the same words.
     const inDoubtAtEnter = new Set(selectedSessionId ? unconfirmedSendsFor(selectedSessionId).map(([, send]) => send.clientSendId) : []);
+    // A first status at startup still belongs to this send. A later account
+    // change stops dispatch and any delayed work, even on the same machine.
+    const accountChanged = () => personalDraftAtEnter != null && !isAccountReadCurrent(personalDraftAtEnter.account);
     // The box is empty from here on, and the message has not left this window
     // yet. When it does not go after all, its words return to its chat's box,
     // once, unless the person took them back with its X.
     let backInDraft = false;
     const putBackInDraft = () => {
-      if (backInDraft || takenBackBy() === "cancel") return;
+      if (accountChanged() || backInDraft || takenBackBy() === "cancel") return;
       backInDraft = true;
       flushPendingComposerDraftWrite();
       putUnsentSendInSavedDraft(draftStorageKeyAtSend, unsentRestoreAtSend, null, true);
@@ -23727,6 +23738,7 @@ function AgentChatPaneContent({
     const agentTookSteer = async (sessionId: string, steerId: string): Promise<boolean | null> => {
       for (const waitMs of [0, 2_000, 6_000]) {
         if (waitMs) await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+        if (accountChanged()) return null;
         if (steerReachedAgent(residentRows(sessionId), steerId)) return true;
         const snapshot = await withChatPin(sendPin(), (chatPin) => (
           agentChatApiRef.current.getEventHistory({ sessionId, maxEvents: 200 }, chatPin)
@@ -23740,6 +23752,7 @@ function AgentChatPaneContent({
     const takeOffQueue = async (sessionId: string, steerId: string, by: "cancel" | "stop"): Promise<boolean> => {
       if (!await cancelQueuedSteer(sessionId, steerId, sendPin())) return false;
       const agentHasIt = await agentTookSteer(sessionId, steerId);
+      if (accountChanged()) return false;
       if (agentHasIt) {
         if (by === "cancel") sayAgentHasIt(sessionId);
         return false;
@@ -23996,12 +24009,6 @@ function AgentChatPaneContent({
       sent: { ...unsentRestoreAtSend },
       files: new Set([personalDraftFiles(attachments, attachmentDraftIdsAtSend, attachmentOwnerAtEnter)]),
     } : null;
-    // A disconnect can recover in the same account. An account switch must
-    // stop a first send even if the new account has the same machine id.
-    // The first account status at startup is still this send's account.
-    // Use the same rule for dispatch and cleanup so hydration cannot leave
-    // an already accepted prompt sitting in the new chat box.
-    const accountChanged = () => firstSend != null && !isAccountReadCurrent(firstSend.account);
     try {
       if (accountChanged()) return null;
       if (firstSend) personalFirstSends.set(firstSend.storageKey, firstSend);
@@ -24296,6 +24303,7 @@ function AgentChatPaneContent({
         sessionId: listPatchSessionId,
         flush: runAfterNextPaint(() => {
           if (pendingSendListPatchRef.current === listPatch) pendingSendListPatchRef.current = null;
+          if (accountChanged()) return;
           touchSession(listPatchSessionId, submittedAt);
           if (sendHeld) return;
           patchSessionSummary(
@@ -24394,6 +24402,7 @@ function AgentChatPaneContent({
             // A turn may start first: then it joins that turn, as the person's own message.
             sentByUser: true,
           }, chatPin));
+          if (accountChanged()) return;
           sentAsTurn = true;
           sendTiming.mark("sendResolved");
           // The account's queue took it (an asleep ADE Cloud computer): its
@@ -24420,6 +24429,7 @@ function AgentChatPaneContent({
           // The answer confirms it: this message is not waiting to be retried.
           forgetUnconfirmedSend(identityKey, sendAttemptId);
         } catch (sendError) {
+          if (accountChanged()) return;
           // Race condition: the turn may have started between our state check
           // and the backend call. If so, automatically fall back to steer
           // instead of surfacing a confusing error to the user.
@@ -24433,6 +24443,7 @@ function AgentChatPaneContent({
               // dispatch, exactly like the direct steer branch below.
               steerResult = await steerMessage();
             } catch (steerError) {
+              if (accountChanged()) return;
               if (!isNoActiveTurnToSteerError(steerError) || !retryOnStaleSteer) throw steerError;
               setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: false }));
               await sendMessageOrSteerIfBusy(false);
@@ -24450,6 +24461,7 @@ function AgentChatPaneContent({
         try {
           steerResult = await steerMessage();
         } catch (steerError) {
+          if (accountChanged()) return null;
           if (!isNoActiveTurnToSteerError(steerError)) throw steerError;
           setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: false }));
           await sendMessageOrSteerIfBusy();
@@ -24497,6 +24509,7 @@ function AgentChatPaneContent({
             putBackInDraft();
           }
         } else if (steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) sayAgentHasIt(sessionId);
+        if (accountChanged()) return null;
       } else if (!heldElsewhere && steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) {
         const answered: Partial<OutgoingMessage> = {
           state: "sent",
@@ -24695,6 +24708,7 @@ function AgentChatPaneContent({
           storageKey: draftStorageKeyAtSend,
           ...unsentRestoreAtSend,
           clientSendId: pending.clientSendId,
+          accountChanged,
           arrived,
           takenBackBy,
           // One whose words are in the draft again, or not wanted, leaves the chat's queue once a pane shows
@@ -24708,7 +24722,12 @@ function AgentChatPaneContent({
         };
         sendsInDoubtRef.current.set(pending.clientSendId, inDoubt);
         // A retry of the same message has its own checks.
-        const checksEnded = () => !paneMountedRef.current || sendsInDoubtRef.current.get(pending.clientSendId) !== inDoubt;
+        const checksEnded = () => {
+          if (!paneMountedRef.current || sendsInDoubtRef.current.get(pending.clientSendId) !== inDoubt) return true;
+          if (!accountChanged()) return false;
+          sendsInDoubtRef.current.delete(pending.clientSendId);
+          return true;
+        };
         // One check pending at a time: 15s, 45s, then the last at 2 minutes.
         const checkDelays = [15_000, 30_000, 75_000];
         // The chat's machine, read when the send went out. While it cannot be
@@ -24867,6 +24886,7 @@ function AgentChatPaneContent({
         }
         : failedChatId ? { message, kind: "failure", sessionId: failedChatId } : message);
       await refreshSessions({ force: true }).catch(() => {});
+      if (accountChanged()) return null;
       if (
         CHAT_COULD_NOT_AUTHENTICATE.test(message)
         || /not authenticated/i.test(message)
