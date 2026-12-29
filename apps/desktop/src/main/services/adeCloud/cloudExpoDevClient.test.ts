@@ -5,6 +5,7 @@
  * The account server, the phone's own API and Expo's two CLIs are faked at
  * their boundaries. The service, the preview, the pack and the tunnel are real.
  */
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import net, { type AddressInfo } from "node:net";
@@ -40,7 +41,7 @@ http.createServer((request, response) => {
 /** The native code is native.txt here. */
 const FINGERPRINT = `
 const { createHash } = require("node:crypto"), fs = require("node:fs");
-exports.createFingerprintAsync = async (app) => ({ sources: [], hash: createHash("sha1").update(fs.readFileSync(app + "/node_modules/native.txt")).digest("hex") });
+exports.createFingerprintAsync = async (app) => (fs.writeFileSync(app + "/node_modules/ran.txt", ""), { sources: [], hash: createHash("sha1").update(fs.readFileSync(app + "/node_modules/native.txt")).digest("hex") });
 `;
 
 /** The phone's end of the tunnel: its own port, carried to this computer over a web socket. */
@@ -200,6 +201,8 @@ describe("an Expo app with native code on the cloud iPhone", () => {
   it("compiles once, opens on a phone that can't compile it, and keeps that build for JavaScript changes and other computers", async () => {
     const server = account();
     const phone = server.service();
+    // A second app in the repository: the one the preview chose is the one that compiles.
+    write("apps/example/package.json", JSON.stringify({ name: "example", dependencies: { expo: "~58.0.0" } }));
     const before = fs.readdirSync(root);
     const packageJson = fs.readFileSync(path.join(root, "package.json"), "utf8");
 
@@ -263,12 +266,25 @@ describe("an Expo app with native code on the cloud iPhone", () => {
     expect([server.count("build.start"), server.count("build.lookup")]).toEqual([3, lookups]);
   }, 60_000);
 
+  it("runs none of the project's code here and sends nothing when the person declines the build", async () => {
+    const server = account();
+    const service = server.service();
+    const no = async (): Promise<never> => { throw new Error("declined"); };
+    await expect(service.withStartApproval(no, () => service.launch({ root }))).rejects.toThrow("declined");
+    expect(fs.existsSync(path.join(root, "node_modules/ran.txt"))).toBe(false);
+    expect([server.count("build.upload_url"), server.count("build.start"), server.starts.length]).toEqual([0, 0, 0]);
+  }, 30_000);
+
   it("spends nothing on an app it can't preview: a committed ios/ without a dev client, --expo-go, or an older server", async () => {
     const server = account();
     await expect(server.service().expoPreview({ root, mode: "expo-go" })).rejects.toMatchObject({ code: "expo_needs_build" });
     const older = account({ installsByArtifact: false });
     await expect(older.service().expoPreview({ root })).rejects.toMatchObject({ code: "expo_needs_build", message: expect.stringContaining("--configuration Release") });
+    // What goes up counts, not what .gitignore says: a tracked ios/ goes up all the same.
     write("ios/Demo.xcodeproj/project.pbxproj", "// !$*UTF8*$!\n{}\n");
+    write(".gitignore", "node_modules\n/ios\n");
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    execFileSync("git", ["add", "-f", "ios"], { cwd: root });
     await expect(server.service().expoPreview({ root, mode: "build" })).rejects.toMatchObject({ code: "expo_dev_client_missing", message: expect.stringContaining("--configuration Release") });
     expect([...server.calls, ...server.starts, ...older.calls, ...older.starts]).toEqual([]);
   }, 30_000);

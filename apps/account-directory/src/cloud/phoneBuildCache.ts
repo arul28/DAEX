@@ -125,7 +125,7 @@ export async function recordBuild(env: CloudEnv, workspace: WorkspaceRow, row: P
         insert into cloud_phone_build_cache (user_id, cache_key, source_fingerprint, native_fingerprint, configuration, image, recipe_version, app_id, version_id, job, bundle_id, created_at, last_verified_at)
         select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_accounts where user_id = ? and deleted_at is null)
         on conflict (user_id, cache_key, source_fingerprint) do update set
-          native_fingerprint = excluded.native_fingerprint, app_id = excluded.app_id, version_id = excluded.version_id, job = excluded.job,
+          native_fingerprint = coalesce(excluded.native_fingerprint, cloud_phone_build_cache.native_fingerprint), app_id = excluded.app_id, version_id = excluded.version_id, job = excluded.job,
           bundle_id = excluded.bundle_id, created_at = excluded.created_at, last_verified_at = excluded.last_verified_at
       `).bind(userId, cacheKey, source, row.native_fingerprint, row.cache_configuration ?? "", row.cache_image ?? "", BUILD_RECIPE_VERSION,
         workspace.app_id, version, row.job, buildBundleId(build.body), now, now, userId),

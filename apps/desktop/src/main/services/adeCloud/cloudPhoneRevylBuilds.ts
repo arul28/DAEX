@@ -413,12 +413,16 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
   ): Promise<CloudPhoneBuilt | "phone_builds"> {
     const target = { slot: awake?.slot ?? slot, phoneId: awake?.phoneId };
     const run = async (): Promise<CloudPhoneBuilt | "phone_builds"> => {
-      const reading = input.nativeFingerprint?.().catch(() => null);
       await runner?.approve?.();
+      runner?.check?.();
       runner?.progress?.({ tool: "app_run", line: "Uploading the project" });
-      // Read before the pack: with the same source hash before and after it, it is the native code that goes up.
-      const native = await reading ?? null;
+      // After the approval: it runs the project's own `@expo/fingerprint` on this computer. Before the pack: with the same
+      // source hash before and after it, it is the native code that goes up.
+      const native = await input.nativeFingerprint?.().catch(() => null) ?? null;
+      runner?.check?.();
       const packed = await resolvePackedProject(input.project);
+      // A stop during the approval or the pack uploads nothing.
+      runner?.check?.();
       const planned = input.fingerprint;
       if (packed.fingerprint) input.fingerprint = packed.fingerprint;
       const key = await uploadSource(account, packed, input.builds, {}, target);

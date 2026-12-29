@@ -841,16 +841,18 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       return { installSkippedSameBuild };
     });
 
-  /** Puts a finished build of the account on the live phone, whoever runs it. A build that is gone is forgotten here, so the next command builds. */
+  /** A build that is gone is forgotten here, so the next command builds. */
+  function forgetBuild(version: string): CloudPhoneError {
+    for (const [key, last] of [...lastBuilds]) if (last.version === version) lastBuilds.delete(key);
+    return new CloudPhoneError("That build is no longer kept. Run the command again to build the app.", "build_not_found");
+  }
+
+  /** Puts a finished build of the account on the live phone, whoever runs it. */
   async function installBuild(phone: Held, version: string, check: () => void): Promise<{ bundleId: string | null }> {
     try {
       return await artifacts.install(phone, { kind: "simulator", versionId: version }, check);
     } catch (error) {
-      if (error instanceof CloudPhoneError && error.code === "build_not_found") {
-        for (const [key, last] of [...lastBuilds]) if (last.version === version) lastBuilds.delete(key);
-        throw new CloudPhoneError("That build is no longer kept. Run the command again to build the app.", error.code);
-      }
-      throw error;
+      throw error instanceof CloudPhoneError && error.code === "build_not_found" ? forgetBuild(version) : error;
     }
   }
 
@@ -1894,6 +1896,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 }
               };
               const start = await startOnce().catch(async (error: unknown) => {
+                if (error instanceof CloudProviderError && error.code === "build_not_found" && artifact?.kind === "simulator") throw forgetBuild(artifact.versionId);
                 // The account's running phone (started on another machine) lacks a need: the agent decides to stop it.
                 // With build tools in play the server's sentence already names both what builds and what's lacking.
                 if (!(error instanceof CloudProviderError) || error.code !== "phone_lacks" || !needs[0] || builds.length) throw error;
@@ -2818,7 +2821,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * cancels the build.
    */
   async function buildDevClient(
-    app: { root: string; appDir: string; slot: string; chatSessionId: string | null },
+    app: { root: string; appDir: string; hasDevClient: boolean; slot: string; chatSessionId: string | null },
     command: PhoneCommand,
     check: () => void,
   ): Promise<CloudDevClientBuild> {
@@ -2830,11 +2833,21 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         "expo_needs_build",
       );
     }
-    const built = projectBuild({ root: app.root, ...(sub ? { path: sub } : {}), configuration: "Debug" }, undefined, true);
+    const built = projectBuild({ root: app.root, path: sub || ".", configuration: "Debug" }, undefined, true);
     const prepared = await built.prepare(command.signal);
     const { input, reuse, cleanup } = prepared;
     try {
       check();
+      // The runner adds the package to its own copy and makes `ios/` there. It never changes one that goes up with the project.
+      const ios = `${sub ? `${sub.split(path.sep).join("/")}/` : ""}ios/`;
+      if (!app.hasDevClient && input.projectFiles?.files.some((file) => file.startsWith(ios) && /^[^/]+\.xcodeproj\//.test(file.slice(ios.length)))) {
+        throw new CloudPhoneError(
+          "This app has a committed ios/ folder without expo-dev-client, and DAEX does not change your native project. "
+          + "Run npx expo install expo-dev-client in the app folder and commit the change, or run "
+          + `${BRAND.CLI} apple launch --machine cloud --configuration Release${sub ? ` --path ${JSON.stringify(sub)}` : ""} to compile it without Fast Refresh.`,
+          "expo_dev_client_missing",
+        );
+      }
       const first = await buildBeforePhone(
         { builds: ["expo"], slot: app.slot, chatSessionId: app.chatSessionId, reuse, lookup: input, keepPhone: true },
         (driver, account, nearlyDone, awake, slot, run) => {
@@ -3238,7 +3251,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
             if (served) return { from: "server", sdkMajor: served.sdk_major, clientVersion: served.client_version, bundleIdentifier: served.bundle_id };
             return { from: "machine", ...await ensureExpoGoIosApp(sdkMajor, { logger: demoLogger }) };
           },
-          buildDevClient: (appDir, check) => buildDevClient({ root, appDir, slot, chatSessionId }, command, () => { command.check(); check(); }),
+          buildDevClient: (appDir, hasDevClient, check) => buildDevClient({ root, appDir, hasDevClient, slot, chatSessionId }, command, () => { command.check(); check(); }),
         });
         if (extraNeeds.length) {
           const finalHeld = heldFor(slot);
@@ -3791,6 +3804,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           const built = first.built;
           const { anyPhone } = first;
           const answer = await withPhone(chatSessionId, async (phone, driver) => {
+            // Again: a preview may have put its dev client there while this built.
+            devClientBySlot.delete(slot);
             if (driver.installBuilt) {
               return (await driver.installBuilt(phone, { version: built.version, seconds: first.reused ? null : built.seconds, reusedFingerprint: built.reusedFingerprint }, { ...(env ? { env } : {}), launch: true })).answer;
             }
@@ -3815,6 +3830,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           input.nomacPrefetch = createNomacPrefetch(input.root, input.projectFiles, alreadyReady, command.signal);
         }
         const answer = await withPhone(chatSessionId, (phone, driver) => {
+          devClientBySlot.delete(slot);
           // Only a phone tried by a tester's own pick gets here with an Expo app: its builds run Xcode alone.
           if (input.expo && !driver.buildOnRunner) return Promise.resolve(textAnswer(EXPO_NEEDS_RUNNER, true));
           return driver.run(phone, input);

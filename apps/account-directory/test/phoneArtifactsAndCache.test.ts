@@ -237,6 +237,9 @@ describe("Finished builds are used again", () => {
     // A clean build uses nothing that was kept.
     expect(revyl.recipes[3]).not.toHaveProperty("caches");
     expect(await lookup({ ...release, source_fingerprint: HEX("c") })).toMatchObject({ match: "source", version_id: next });
+    // A clean build of the one source on record for this native code leaves its shell findable.
+    await runBuild({ ...release, source_fingerprint: HEX("e"), native_fingerprint: HEX("f"), clean: true }, "66666666-6666-4666-8666-666666666666");
+    expect(await lookup({ ...release, source_fingerprint: HEX("d"), native_fingerprint: HEX("f") })).toEqual({ match: "shell" });
     // The runner refuses a longer step.
     for (const step of revyl.recipes.flatMap((recipe) => recipe.build_steps)) expect(new TextEncoder().encode(step.command).length).toBeLessThan(8192);
   });

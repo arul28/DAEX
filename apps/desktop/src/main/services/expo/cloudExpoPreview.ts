@@ -7,7 +7,7 @@ import { pathKey } from "../shared/pathCompare";
 import { ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
 import { createExpoMetroService, getFreePort, resolveExpoCliScript, type ExpoMetroServer } from "./expoMetroService";
 import { resolveExpoAppDir } from "./expoPreviewService";
-import { detectExpoProject, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
+import { detectExpoProject } from "./expoProjectDetect";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 export type CloudExpoPreviewArgs = {
@@ -47,7 +47,7 @@ export type CloudExpoPhone = {
   connect: (localPort: number, app: PreviewApp, stopped: () => void) => PreviewTunnel;
   expoGo: (sdkMajor: number | null) => Promise<CloudExpoGo>;
   /** The app's Debug build: one made before, or a new one on the build runner, which uses credits and asks first. `check` throws when the preview was stopped. */
-  buildDevClient: (appDir: string, check: () => void) => Promise<CloudDevClientBuild>;
+  buildDevClient: (appDir: string, hasDevClient: boolean, check: () => void) => Promise<CloudDevClientBuild>;
 };
 type Preview = {
   key: string;
@@ -69,22 +69,6 @@ class NeedsOwnBuildError extends CloudPhoneError {
   constructor(reason: string) {
     super(`${reason} Run daex expo preview --machine cloud --build to compile it with a dev client (the build uses credits).`, "expo_needs_build");
   }
-}
-
-/**
- * The runner adds expo-dev-client to its own copy of the project and makes
- * `ios/` there. It never changes a committed `ios/`, so an app that has one
- * must name the dev client itself. Said before anything is spent.
- */
-async function assertTakesDevClient(root: string, appDir: string, detection: ExpoProjectDetection): Promise<void> {
-  if (detection.hasExpoDevClient || !detection.hasIosDir || await isGeneratedNativeDir(appDir, "ios")) return;
-  const relative = path.relative(root, appDir);
-  throw new CloudPhoneError(
-    "This app has a committed ios/ folder without expo-dev-client, and DAEX does not change your native project. "
-    + "Run npx expo install expo-dev-client in the app folder and commit the change, or run "
-    + `daex apple launch --machine cloud --configuration Release${relative ? ` --path ${JSON.stringify(relative)}` : ""} to compile it without Fast Refresh.`,
-    "expo_dev_client_missing",
-  );
 }
 
 async function startPreview(metro: ExpoMetro, entry: Preview, appDir: string, sdkMajor: number | null, preview: PreviewApp, check: () => void) {
@@ -275,8 +259,7 @@ export function createCloudExpoPreview(logger: Logger) {
         return open(request, { route: "expo-go", app }, phone, checkPending);
       };
       const inOwnBuild = async (): Promise<PreviewResult> => {
-        await assertTakesDevClient(root, appDir, detection);
-        const build = await phone.buildDevClient(appDir, checkPending);
+        const build = await phone.buildDevClient(appDir, detection.hasExpoDevClient, checkPending);
         checkPending();
         return open(request, { route: "dev-build", build }, phone, checkPending);
       };
