@@ -219,10 +219,12 @@ before dispatch, including messages waiting behind a send in an existing
 chat. Pending personal messages leave the queue display when the account
 changes. A delayed save from the previous account cannot overwrite a new
 edit. A request already sent can still finish. When the first message is
-accepted, the window can clear the draft saved at dispatch and any unchanged
-copies it saved while reopening that draft. It also clears older compatibility
-copies that stayed unchanged during the send. A reply after an account change
-leaves the current account's composer alone.
+accepted, windows on the same account clear matching text, attachments and
+context, even if a second window reopened the draft. Identical text retyped
+in a different window can still match. Older compatibility copies must have
+a timestamp and remain unchanged during the send. After an account change,
+cleanup requires the exact saved record tracked by the submitting window
+and leaves the current account's composer alone.
 
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per
