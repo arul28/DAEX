@@ -906,6 +906,8 @@ struct CloudIphoneLiveViewer: View {
     var parts: [String] = []
     if status?.isReady == true {
       parts.append(controlling ? "Controlling" : (hold.isWaiting ? "Agent waiting" : "Watching"))
+      // The boot screen is gone once the picture is up: a job still running is said here.
+      if let build = status?.build { parts.append(cloudIphoneJobLabel(build.tool)) }
     } else if status?.isStarting == true || model.starting {
       parts.append("Starting…")
     } else {

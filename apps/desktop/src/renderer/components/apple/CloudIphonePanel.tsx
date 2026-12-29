@@ -351,7 +351,7 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
  */
 function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
   const live = useCloudPhoneLive();
-  const { phone, model, busy, run, refresh, pinRef, hidden, words, price } = control;
+  const { status, readAt, phone, model, busy, run, refresh, pinRef, hidden, words, price } = control;
   // A parked pane neither ticks nor reads.
   const { now, stopAt, warn } = useCloudPhoneIdleCountdown(live, !hidden, true);
   const [keeping, setKeeping] = useState(false);
@@ -397,10 +397,13 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
       />
     );
   }
-  const idlePart = stopAt != null ? ` · idle stop in ${formatPhoneSpan(stopAt - now, false)}` : "";
+  // The boot screen is gone once the picture is up: a job still running is said here.
+  const build = status?.build ?? null;
+  const buildPart = build ? `${cloudPhoneJobLabel(build.tool)} for ${formatPhoneSpan(now - readAt + build.seconds * 1_000, false)} · ` : "";
+  const idlePart = stopAt != null && !build ? ` · idle stop in ${formatPhoneSpan(stopAt - now, false)}` : "";
   return (
     <AppleDeviceNoticeStrip
-      sentence={`${model.label}${onFor}${minutesPart}${idlePart}`}
+      sentence={`${buildPart}${model.label}${onFor}${minutesPart}${idlePart}`}
       actionLabel={busy === "stop" ? "Stopping" : "Stop"}
       busy={busy === "stop"}
       onAction={() => void run("stop")}
