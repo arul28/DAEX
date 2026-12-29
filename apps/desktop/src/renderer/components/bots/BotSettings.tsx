@@ -322,6 +322,7 @@ function RestingPane({
                 useApiKey={bot.brain?.useApiKey}
                 catalogScopeKey={brain.catalogScopeKey}
                 disabled={brain.switchingModel || brain.loadingModels || brain.availableModelIds.length === 0}
+                keyDisabled={brain.switchingModel}
                 emptyLabel={brain.availableModelIds.length ? "Not chosen yet" : "No models listed"}
                 onChange={(next, effort, useKey) => {
                   setBrainError(null);

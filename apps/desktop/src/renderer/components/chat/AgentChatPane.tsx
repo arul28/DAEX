@@ -27918,7 +27918,7 @@ function AgentChatPaneContent({
   const cloudClaudeCli = Boolean(nativeCloudDraft && !pickedCloudKey && (draftKeyStatus !== "saved" || draftAccountId));
   const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
   const cloudClaudeBlock = !cloudClaudeCli ? null : cloudClaudePaused
-    ? "Choose a sign-in for Cloud Chat or switch to CLI." : "Checking saved API keys…";
+    ? "Choose how to continue above." : "Checking saved API keys…";
   cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
   useEffect(() => {
     setChosenCloudKey(current => current === keySheetScope ? current : null);
@@ -31049,12 +31049,18 @@ function AgentChatPaneContent({
   const ctoRecoversOnSend = continuityRecovery?.state === "required"
     && Boolean(continuityRecovery.supersededBySessionId)
     && isScoutContinuity;
-  const continuityRecoverySendBlockReason = continuityRecovery?.state === "required" && !ctoRecoversOnSend
+  // The provider change is committed just before dispatch. A lost thread on
+  // the old provider must not prevent that change from reaching the host.
+  const leavingLostProvider = continuityRecovery?.state === "required"
+    && !continuityRecovery.supersededBySessionId && modelSelectionDiffersFromSession
+    && selectedSessionId === renderedSessionId && Boolean(sessionProvider)
+    && sessionProvider !== continuityRecovery.provider;
+  const continuityRecoverySendBlockReason = continuityRecovery?.state === "required" && !ctoRecoversOnSend && !leavingLostProvider
     ? continuityRecovery.supersededBySessionId
       ? "This chat continues in a new chat. Send from there."
       : isScoutContinuity
         ? `This ${BRAND.BOT_NOUN} couldn't reconnect. Choose Try again or Start fresh chat in the card above.`
-        : "This chat couldn't reconnect. Choose Try again or Start a new chat in the card above."
+        : "This chat couldn't reconnect. Reconnect above or pick a model from another provider."
     : null;
   const continuityRecoveryChip = ctoRecoversOnSend ? (
     <StatusChip
@@ -31063,21 +31069,6 @@ function AgentChatPaneContent({
       label="Reconnects on send"
       tooltip={`Sending a message reconnects ${assistantLabel} in this chat.`}
       hide={{ id: "reconnects", content: continuityRecovery?.at ?? "" }}
-    />
-  ) : continuityRecoverySendBlockReason ? (
-    <StatusChip
-      tone="warning"
-      icon={<Warning size={10} weight="bold" />}
-      label="Send is off"
-      tooltip={continuityRecoverySendBlockReason}
-      detail={
-        continuityRecovery?.supersededBySessionId
-          ? "Moved to a new chat"
-          : isScoutContinuity
-            ? `Reconnect this ${BRAND.BOT_NOUN} first`
-            : "Reconnect this chat first"
-      }
-      testId="chat-continuity-send-blocked-chip"
     />
   ) : null;
   const takeoverBanner = composerSessionId
@@ -31473,9 +31464,10 @@ function AgentChatPaneContent({
             onJumpToThreadComment={requestThreadCommentFocus}
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
-            cloudChatMode={Boolean(cloudWorkChat || cloudChatDraft)}
-            cloudClaudeKeySaved={!["absent", "elsewhere", "rejected"].includes(pickerKeys.claude)}
-            cloudCodexKeySaved={!["absent", "elsewhere", "rejected"].includes(pickerKeys.codex)}
+            cloudChatMode={Boolean(cloudWorkChat || cloudChatDraft)
+              && ![pickerKeys.claude, pickerKeys.codex].some(status => status === "unknown" || status === "loading")}
+            cloudClaudeKeySaved={pickerKeys.claude === "saved" || pickerKeys.claude === "manual"}
+            cloudCodexKeySaved={pickerKeys.codex === "saved" || pickerKeys.codex === "manual"}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.

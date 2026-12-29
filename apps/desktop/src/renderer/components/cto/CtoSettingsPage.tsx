@@ -252,7 +252,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
     identity?.modelPreferences?.presetId?.trim() || identity?.modelPreferences?.credentialId?.trim(),
   );
   const usesStoredKey = identity?.modelPreferences?.credentialId === DEFAULT_API_CREDENTIAL_ID;
-  const unattended = Boolean(unattendedSubscriptionNotice(mainModelId));
+  const unattended = (props.signInHome === "cloud" || usesStoredKey) && Boolean(unattendedSubscriptionNotice(mainModelId));
   const runningOnBackup = Boolean(currentModelId && mainModelId && currentModelId !== mainModelId);
 
   // Copilot's context window for the main model (the row hides itself elsewhere).

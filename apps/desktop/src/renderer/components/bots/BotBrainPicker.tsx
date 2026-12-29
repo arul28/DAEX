@@ -78,6 +78,7 @@ export function BotBrainPicker({
   modelsFromAccount = false,
   catalogScopeKey,
   disabled = false,
+  keyDisabled = disabled,
   emptyLabel = "Its home picks",
   onChange,
 }: {
@@ -90,6 +91,8 @@ export function BotBrainPicker({
   modelsFromAccount?: boolean;
   catalogScopeKey?: string;
   disabled?: boolean;
+  /** A resting Scout can change the key for its saved model before the catalog loads. */
+  keyDisabled?: boolean;
   emptyLabel?: string;
   onChange: (modelId: string, reasoningEffort: string | null, useApiKey: boolean) => void;
 }) {
@@ -126,13 +129,15 @@ export function BotBrainPicker({
           onChange={(effort) => onChange(modelId, effort, useApiKey)}
         />
       ) : null}
-      <UnattendedSignIn
-        modelId={modelId}
-        home={signInHome}
-        selected={useApiKey}
-        disabled={disabled}
-        onChange={(useKey) => onChange(modelId, reasoningEffort, useKey)}
-      />
+      {signInHome === "cloud" || useApiKey ? (
+        <UnattendedSignIn
+          modelId={modelId}
+          home={signInHome}
+          selected={useApiKey}
+          disabled={keyDisabled}
+          onChange={(useKey) => onChange(modelId, reasoningEffort, useKey)}
+        />
+      ) : null}
     </span>
   );
 }

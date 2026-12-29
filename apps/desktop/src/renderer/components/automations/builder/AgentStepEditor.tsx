@@ -1,10 +1,11 @@
 import { useId, useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
 import { defaultUnattendedModelId as defaultModelId } from "../../../../shared/unattendedModel";
-import type { ModelConfig, ThinkingLevel } from "../../../../shared/types";
+import type { ModelConfig, OpenProjectBinding, ThinkingLevel } from "../../../../shared/types";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
+import { useAccountScope } from "../../../state/accountScopedStorage";
 import { useAppStore } from "../../../state/appStore";
-import { UnattendedSignIn } from "../../shared/UnattendedSignIn";
+import { AutomationKeyLine, UnattendedKeySheet, unattendedProviderOf, type UnattendedProvider } from "../../shared/UnattendedSignIn";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
 import { labelCls } from "../designTokens";
@@ -112,16 +113,28 @@ function AgentLimits({
 export function AgentStepEditor({
   step,
   triggerType,
+  runtimePin,
   onChange,
 }: {
   step: WorkflowStep;
   triggerType: string;
+  /** The computer the automation runs on. Without it, the window's own. */
+  runtimePin?: OpenProjectBinding | null;
   onChange: (next: WorkflowStep) => void;
 }) {
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
   const fieldId = useId();
 
-  const pin = useAppStore(state => state.projectBinding);
+  const tabPin = useAppStore(state => state.projectBinding);
+  const home = runtimePin ?? tabPin;
+  const credentialId = step.modelConfig?.credentialId;
+  const usesDefaultKey = credentialId === DEFAULT_API_CREDENTIAL_ID;
+  // A custom setup or a named key is its own route and needs nothing here.
+  const keyProvider = step.modelConfig?.presetId || (credentialId && !usesDefaultKey) ? null : unattendedProviderOf(modelId);
+  const usingKeyFor = usesDefaultKey ? keyProvider : null;
+  const [keySheet, setKeySheet] = useState<{ provider: UnattendedProvider; modelId: string; scope: string } | null>(null);
+  // An open sheet belongs to one account and computer: a key typed for one is never saved for another.
+  const keyScope = JSON.stringify([useAccountScope(), home?.key ?? null]);
   const setModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
     // A new selection replaces the previous route, even for the same model.
     const next: ModelConfig = {
@@ -131,6 +144,12 @@ export function AgentStepEditor({
       ...(selection?.credentialId ? { credentialId: selection.credentialId } : {}),
     };
     onChange({ ...step, modelConfig: next });
+  };
+  // Another model of the same provider stays on the key the person chose. Nothing else picks a key.
+  const pickModel = (nextId: string, selection?: Pick<ModelConfig, "credentialId" | "presetId">) => {
+    const keepsKey = !selection?.presetId && !selection?.credentialId
+      && usingKeyFor !== null && unattendedProviderOf(nextId) === usingKeyFor;
+    setModel(nextId, keepsKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : selection);
   };
   const setEffort = (effort: string | null) => {
     const next: ModelConfig = {
@@ -171,8 +190,9 @@ export function AgentStepEditor({
           <span className={labelCls}>Model</span>
           <ModelPicker
             value={modelId}
-            onChange={setModel}
+            onChange={pickModel}
             hidePermissionRail
+            unattendedKeys={{ home, usingKeyFor, onOpenKey: (provider, forModel) => setKeySheet({ provider, modelId: forModel, scope: keyScope }) }}
             className="flex min-w-0"
             triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
@@ -189,14 +209,25 @@ export function AgentStepEditor({
         <PermissionPicker step={step} onChange={onChange} />
       </div>
 
-      {!step.modelConfig?.presetId && (!step.modelConfig?.credentialId || step.modelConfig.credentialId === DEFAULT_API_CREDENTIAL_ID) && (
-        <UnattendedSignIn
-          modelId={modelId}
-          home={pin}
-          selected={Boolean(step.modelConfig?.credentialId)}
-          onChange={(useKey) => setModel(modelId, useKey ? { credentialId: DEFAULT_API_CREDENTIAL_ID } : undefined)}
+      {keyProvider ? (
+        <AutomationKeyLine
+          key={`${keyProvider}:${keyScope}`}
+          provider={keyProvider}
+          home={home}
+          selected={usesDefaultKey}
+          onUse={() => setModel(modelId, { credentialId: DEFAULT_API_CREDENTIAL_ID })}
+          onOpenKey={() => setKeySheet({ provider: keyProvider, modelId, scope: keyScope })}
         />
-      )}
+      ) : null}
+      {keySheet && home && keySheet.scope === keyScope ? (
+        <UnattendedKeySheet
+          provider={keySheet.provider}
+          home={home}
+          // The model the key was added for. The line under it then offers the key.
+          onSaved={() => { if (keySheet.modelId !== modelId) pickModel(keySheet.modelId); }}
+          onClose={() => setKeySheet(null)}
+        />
+      ) : null}
       <AgentLimits step={step} onChange={onChange} />
     </div>
   );

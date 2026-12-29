@@ -24,6 +24,7 @@ import {
   subProviderLabel,
 } from "./modelFacts";
 import { cn } from "../../ui/cn";
+import type { UnattendedKeyRow } from "../UnattendedSignIn";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { usePrefersReducedMotion } from "../../../hooks/usePrefersReducedMotion";
 
@@ -138,6 +139,11 @@ export type ModelListRowProps = {
   adeFreeNoBar?: boolean;
   /** Metered DAEX Free Model when the daily bar is 0% (e.g. `"Resets 7:00 PM"`): dimmed and non-selectable. */
   adeFreeExhaustedLine?: string | null;
+  /** An automation's picker: the API key this model needs there, and the row's one key button. */
+  keyRow?: UnattendedKeyRow | null;
+  /** Another row has a key button, so this one keeps its column. */
+  reservesKeySlot?: boolean;
+  onKeyAction?: (model: ModelDescriptor) => void;
 };
 
 export const ModelListRow = memo(function ModelListRow({
@@ -174,6 +180,9 @@ export const ModelListRow = memo(function ModelListRow({
   lockedDimmed = false,
   adeFreeNoBar = false,
   adeFreeExhaustedLine = null,
+  keyRow = null,
+  reservesKeySlot = false,
+  onKeyAction,
 }: ModelListRowProps) {
   const onSignIn = useMemo(
     () => (onSignInForModel ? () => onSignInForModel(model) : undefined),
@@ -379,7 +388,7 @@ export const ModelListRow = memo(function ModelListRow({
           aria-disabled={!isAvailable || meteredExhausted || (Boolean(lockedLine) && lockedDimmed) || undefined}
           aria-selected={isActive}
           aria-current={isFocused ? "true" : undefined}
-          aria-label={`${model.displayName}${cloudCliOnly ? ", CLI only on Cloud" : ""}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
+          aria-label={`${model.displayName}${cloudCliOnly ? ", CLI only on Cloud" : ""}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${keyRow ? `, ${keyRow.note}` : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
             // This label replaces the descendants' accessible names, so the
             // badge beside the chip is otherwise invisible to a screen reader —
             // and "the server gave you a different tier" is exactly the kind of
@@ -513,6 +522,11 @@ export const ModelListRow = memo(function ModelListRow({
                   </>
                 ) : null}
               </span>
+            ) : keyRow ? (
+              <span className="block truncate text-[11px] font-normal leading-snug text-muted-fg/60" data-model-picker-key-note="true">
+                <span className={keyRow.required ? "text-amber-200/90 [[data-theme=light]_&]:text-amber-800" : undefined}>{keyRow.note}</span>
+                {details ? ` · ${details}` : null}
+              </span>
             ) : details ? (
               <span
                 className="block truncate text-[11px] font-normal leading-snug text-muted-fg/60"
@@ -544,6 +558,25 @@ export const ModelListRow = memo(function ModelListRow({
             </button>
           ) : reservesSignInSlot ? (
             <span aria-hidden className="w-6 shrink-0 @[236px]/row:w-[56px]" />
+          ) : null}
+
+          {keyRow?.action && isAvailable && onKeyAction ? (
+            <button
+              type="button"
+              tabIndex={isFocused ? 0 : -1}
+              data-model-picker-key-action="true"
+              aria-label={`${keyRow.action} for ${model.displayName}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onKeyAction(model);
+              }}
+              className="kit-btn w-[68px] shrink-0 justify-center self-center"
+              data-size="sm"
+            >
+              {keyRow.action}
+            </button>
+          ) : reservesKeySlot ? (
+            <span aria-hidden className="w-[68px] shrink-0" />
           ) : null}
 
           {/* A fixed column, so the capabilities line up down the list. A

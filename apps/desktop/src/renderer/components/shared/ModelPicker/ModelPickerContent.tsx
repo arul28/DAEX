@@ -29,7 +29,9 @@ import {
   MODEL_PICKER_PROVIDER_ORDER,
   type ProviderGroupKey,
 } from "../../../../shared/modelCatalog";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
 import { cn } from "../../ui/cn";
+import { unattendedKeyRow, unattendedProviderOf, useUnattendedKey, type UnattendedKeyPolicy } from "../UnattendedSignIn";
 import { MenuSettingsFooter } from "../../ui/MenuSettingsFooter";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
 import { cursorProviderAvailable } from "../../../lib/platform";
@@ -328,6 +330,8 @@ export type ModelPickerContentProps = {
    */
   modelsFromAccount?: boolean;
   accountModels?: AccountModelsSource | null;
+  /** An automation's picker: Claude and Codex rows say they need an API key, with the button for it. */
+  unattendedKeys?: UnattendedKeyPolicy | null;
 };
 
 /** What a resting DAEX Cloud computer's picker needs beside its model ids. */
@@ -409,6 +413,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   adeFreeUsage = null,
   modelsFromAccount = false,
   accountModels = null,
+  unattendedKeys = null,
 }: ModelPickerContentProps) {
   // hidePermissionRail is currently a forward-compat hook (see prop docs).
   // Reference it so unused-var lint stays quiet, and so future code paths
@@ -1093,6 +1098,36 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     },
     [expandedModels, onSelect, recordUsage],
   );
+
+  // A row that already carries its own credential, and every Custom setup, is
+  // its own route: only a native Claude or Codex row would use a subscription.
+  const claudeKey = useUnattendedKey("claude", unattendedKeys?.home ?? null, unattendedKeys !== null);
+  const codexKey = useUnattendedKey("codex", unattendedKeys?.home ?? null, unattendedKeys !== null);
+  const claudeKeyRow = unattendedKeys ? unattendedKeyRow(claudeKey, unattendedKeys.usingKeyFor === "claude") : null;
+  const codexKeyRow = unattendedKeys ? unattendedKeyRow(codexKey, unattendedKeys.usingKeyFor === "codex") : null;
+  const keyRowFor = (m: ModelDescriptor) => {
+    if (m.credentialId) return null;
+    if (!unattendedKeys) {
+      if (!cloudChatMode) return null;
+      const provider = resolveProviderGroupForModel(m);
+      const saved = provider === "claude" ? cloudClaudeKeySaved : provider === "codex" && cloudCodexKeySaved;
+      return saved ? { note: "API usage billed separately", required: false, action: "Use key", usesKey: true } : null;
+    }
+    const provider = unattendedProviderOf(m.id);
+    return provider === "claude" ? claudeKeyRow : provider === "codex" ? codexKeyRow : null;
+  };
+  const listReservesKey = (cloudChatMode || unattendedKeys !== null) && visibleModels.some((m) => Boolean(keyRowFor(m)?.action));
+  const rowKeyAction = useLatestCallback((model: ModelDescriptor) => {
+    if (keyRowFor(model)?.usesKey) {
+      recordUsage(model.id);
+      onSelect(model.id, { fastMode: false, credentialId: DEFAULT_API_CREDENTIAL_ID });
+      return;
+    }
+    const provider = unattendedProviderOf(model.id);
+    if (!provider || !unattendedKeys) return;
+    onRequestClose();
+    unattendedKeys.onOpenKey(provider, model.id);
+  });
 
   /**
    * Arrow keys on the harnesses tab.
@@ -1782,7 +1817,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         isActive={isActive}
                         isFocused={isFocused}
                         isAvailable={isAvailableForUse(m)}
-                        needsSignIn={modelNeedsSignIn(m)}
+                        needsSignIn={!keyRowFor(m) && modelNeedsSignIn(m)}
                         reservesSignInSlot={listReservesSignIn}
                         reservesSpeedSlot={listReservesSpeed}
                         onSelect={rowSelect}
@@ -1790,6 +1825,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         index={virtualRow.index}
                         onFocus={rowFocus}
                         onCopyId={handleCopyId}
+                        {...(unattendedKeys || cloudChatMode ? { keyRow: keyRowFor(m), reservesKeySlot: listReservesKey, onKeyAction: rowKeyAction } : {})}
                         fastModeOn={!serviceTierMode && fastMode && isActive}
                         fastTier={isActive ? fastTier : null}
                         ultrafastEnabled={ultrafastEnabled}

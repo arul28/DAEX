@@ -21,6 +21,7 @@ import { Z_LAYERS } from "../../ui/zLayers";
 import { ModelPickerContent, type ModelPickerSelection } from "./ModelPickerContent";
 import type { UnsupportedProviderNotice } from "./ModelPickerEmptyState";
 import type { AuthStatus, ModelPickerOpenTarget } from "./ModelPickerRail";
+import type { UnattendedKeyPolicy } from "../UnattendedSignIn";
 export type { ModelPickerOpenTarget };
 import {
   createUnknownModelPlaceholder,
@@ -254,6 +255,8 @@ export type ModelPickerProps = {
   modelsFromAccount?: boolean;
   /** Where those models come from, for a resting computer (`useRestingChatModels`). */
   accountModels?: AccountModelsSource | null;
+  /** Automations only: Claude and Codex rows say they need an API key and offer it. A key is used only by its own button. */
+  unattendedKeys?: UnattendedKeyPolicy | null;
   className?: string;
   triggerClassName?: string;
   /** Optional custom trigger element rendered inside Radix `Popover.Trigger asChild`. */
@@ -330,6 +333,7 @@ export const ModelPicker = memo(function ModelPicker({
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
+  unattendedKeys = null,
   className,
   triggerClassName,
   trigger,
@@ -926,6 +930,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(adeFreeState?.usage && (switchToChat || (adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked)) ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
+                {...(unattendedKeys ? { unattendedKeys } : {})}
               />
             ) : null}
           </Popover.Content>

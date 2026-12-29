@@ -4669,6 +4669,7 @@ function renderEvent(
           turnActive={Boolean(options?.sessionTurnActive)}
           isScout={options?.isScoutContinuity === true}
           onRecoverContinuity={options?.onRecoverContinuity}
+          onSwitchModel={options?.isScoutContinuity ? undefined : options?.onChooseProviderFailureModel}
         />
       );
     }

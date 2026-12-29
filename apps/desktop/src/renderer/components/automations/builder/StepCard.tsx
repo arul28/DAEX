@@ -191,7 +191,7 @@ export function StepCard({
 
       <div className="space-y-3 p-3">
         {step.kind === "agent-session" ? (
-          <AgentStepEditor step={step} triggerType={triggerType} onChange={onChange} />
+          <AgentStepEditor step={step} triggerType={triggerType} runtimePin={runtimePin} onChange={onChange} />
         ) : null}
 
         {isNotify && step.adeAction ? (

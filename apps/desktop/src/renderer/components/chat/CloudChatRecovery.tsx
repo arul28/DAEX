@@ -1,10 +1,20 @@
-import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowRight, ArrowsLeftRight, CircleNotch, Key, Laptop, TerminalWindow, WarningCircle } from "@phosphor-icons/react";
+import { useEffect, useId, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Popover from "@radix-ui/react-popover";
+import { ArrowsLeftRight, ArrowSquareOut, CaretDown, CircleNotch, Key, Laptop, Question, TerminalWindow, UserSwitch, WarningCircle } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isImeComposing } from "../../lib/imeComposition";
+import { openExternalUrl } from "../../lib/openExternal";
 import { useStreamerMode } from "../../lib/streamerMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
+import { cn } from "../ui/cn";
 import { NoticeCloseButton } from "../ui/notice";
+import { MENU_CONTENT_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
+import { usePortalContainer } from "../ui/portalContainer";
+import { SmartTooltip } from "../ui/SmartTooltip";
+import { Z_LAYERS } from "../ui/zLayers";
+import { providerColor } from "../usage/providerColors";
+import "./providerSignInSlot.css";
 import "./cloudChatRecovery.css";
 
 export type CloudChatRecoveryProvider = "codex" | "claude";
@@ -20,6 +30,7 @@ export type CloudChatRecoveryProps = {
   /** Other accounts of this provider. Shown only with `onAccount`. */
   accounts?: CloudChatRecoveryAccount[];
   onAccount?: (id: string) => void;
+  /** Opens the CLI choices (resume, fork or handoff). It starts nothing by itself. */
   onCli?: () => void;
   onKey?: () => void;
   onLocal?: () => void;
@@ -31,275 +42,328 @@ export type CloudChatRecoveryProps = {
 };
 
 const PROVIDERS = {
-  codex: { name: "Codex", cli: "Codex CLI", maker: "OpenAI", key: "OpenAI API key", plans: "ChatGPT plans" },
-  claude: { name: "Claude", cli: "Claude Code CLI", maker: "Anthropic", key: "Anthropic API key", plans: "Claude plans" },
+  codex: { name: "Codex", cli: "Codex CLI", maker: "OpenAI", plan: "ChatGPT" },
+  claude: { name: "Claude", cli: "Claude Code CLI", maker: "Anthropic", plan: "Claude" },
 } as const;
-type ProviderWords = (typeof PROVIDERS)[CloudChatRecoveryProvider];
 
-type WayId = "cli" | "key" | "local" | "model";
-/** `note`: what a small button can't say by itself, under the buttons. */
-type Way = { id: WayId; label: string; hint: string; note?: string; icon: ReactNode; opensDialog?: boolean; run: () => void };
-
-/** The best way out first. At a limit the CLI comes last: on the same account it has the same limit. */
-const WAY_ORDER: Record<CloudChatRecoveryReason, readonly WayId[]> = {
-  "cli-only": ["cli", "key", "local", "model"],
-  rejected: ["cli", "key", "local", "model"],
-  "sign-in": ["cli", "key", "local", "model"],
-  limit: ["model", "key", "local", "cli"],
-};
-
-/** Without a `keyAction` the card can't tell an account from an API key, so the words name both. */
-function headline(reason: CloudChatRecoveryReason, words: ProviderWords, keyAction: CloudChatRecoveryKeyAction | undefined): { title: string; body: string } {
-  const onKeyNow = keyAction === "replace" || keyAction === "review";
-  const credential = onKeyNow ? "API key" : keyAction ? "account" : "account or API key";
-  switch (reason) {
-    case "cli-only":
-      return {
-        title: `${words.plans} run in ${words.cli} on ${BRAND.CLOUD_NAME}`,
-        body: `To stay in Chat, use an API key or choose another model.`,
-      };
-    case "rejected":
-      return onKeyNow
-        ? { title: `${words.maker} rejected the API key`, body: "Fix the key, or continue another way." }
-        : { title: `${words.maker} didn't accept this chat's ${credential}`, body: "Choose another way to continue." };
-    case "sign-in":
-      return onKeyNow
-        ? { title: `${words.name} needs a working API key`, body: "Fix the key, or continue another way." }
-        : { title: `${words.name} isn't signed in for this chat`, body: "Choose how to continue." };
-    case "limit":
-      return {
-        title: `${words.name} usage limit reached`,
-        body: `This chat's ${credential} has no usage left right now.`,
-      };
-  }
+/** The same words for a new draft and an open chat. They never bring up an API key. */
+function cliOnlyWords(provider: CloudChatRecoveryProvider): { title: string; why: string } {
+  const { plan, cli } = PROVIDERS[provider];
+  return {
+    title: `${plan} sign-in runs in ${cli} on ${BRAND.CLOUD_NAME}`,
+    why: "Your plan works there, not in Chat.",
+  };
 }
 
-function keyWords(action: CloudChatRecoveryKeyAction | undefined, words: ProviderWords): { label: string; hint: string } {
-  const billing = `${words.maker} bills API keys for what you use, apart from your plan.`;
-  switch (action) {
-    case "manage":
-      return { label: `Manage ${words.key}`, hint: billing };
-    case "add":
-      return { label: `Add ${words.key}`, hint: billing };
-    case "enable":
-      return { label: `Manage ${words.key}`, hint: `This key isn't enabled for ${BRAND.CLOUD_NAME}. ${billing}` };
-    case "replace":
-      return { label: `Replace ${words.key}`, hint: "Swap in a key that works." };
-    case "review":
-      return { label: `Manage ${words.key}`, hint: "Test or replace the saved key." };
-    default:
-      return { label: `Use ${words.key}`, hint: billing };
-  }
-}
+const keyBilling = (provider: CloudChatRecoveryProvider) => `${PROVIDERS[provider].maker} bills API use separately from your plan.`;
+
+/** `hint`: what a small button can't say by itself. */
+export type CloudWay = { id: string; label: string; hint: string; icon: ReactNode; opensDialog?: boolean; run: () => void };
 
 /**
- * Above the prompt box of a DAEX Cloud chat that can't go on as it is: what
- * stopped it, then each way to continue that the caller can run. The best way
- * for the reason is the wide row; the rest are buttons under it. When another
- * account can take over, the accounts are the wide rows instead.
- *
- * It only draws and calls back. The caller says what is possible (a way
- * without a callback does not show), places it, and removes it.
+ * The one strip for a DAEX Cloud chat that can't go on as it is: a tab on the
+ * prompt box like the other composer strips. What stopped it and why, then the
+ * ways to continue, best first. Few ways sit on the sentence's own line.
  */
-export function CloudChatRecovery({
-  provider,
-  reason,
-  keyAction,
-  accounts = [],
-  onAccount,
-  onCli,
-  onKey,
-  onLocal,
-  onSwitchModel,
-  onDismiss,
-  busy = false,
-  error = null,
-}: CloudChatRecoveryProps) {
+export function CloudWaysStrip({
+  provider, title, why, help, ways, accounts, busy = false, error, onDismiss, testId, dataAttributes,
+}: {
+  provider: CloudChatRecoveryProvider;
+  title: string;
+  /** One short sentence. A narrow box hides it. */
+  why: string;
+  /** Behind the question mark. */
+  help?: ReactNode;
+  ways: CloudWay[];
+  accounts?: { rows: CloudChatRecoveryAccount[]; onPick: (id: string) => void };
+  busy?: boolean;
+  error?: string | null;
+  onDismiss?: () => void;
+  testId: string;
+  dataAttributes?: Record<`data-${string}`, string>;
+}) {
   const id = useId();
   const streamerMode = useStreamerMode();
+  const portalContainer = usePortalContainer();
+  const [explaining, setExplaining] = useState(false);
   // The way that was pressed keeps the spinner while the caller is busy.
   const [pressed, setPressed] = useState<string | null>(null);
   useEffect(() => {
     if (!busy) setPressed(null);
   }, [busy]);
-
-  const words = PROVIDERS[provider];
-  const onKeyNow = keyAction === "replace" || keyAction === "review";
-  const { title, body } = headline(reason, words, keyAction);
   const press = (key: string, run: () => void) => {
     if (busy) return;
     setPressed(key);
     run();
   };
 
-  const ways: Partial<Record<WayId, Way>> = {
-    model: {
-      id: "model",
-      label: "Switch model",
-      hint: `Opens the model picker.${reason === "limit" ? " Other providers have their own limits." : ""}`,
-      icon: <ArrowsLeftRight weight="bold" />,
-      opensDialog: true,
-      run: onSwitchModel,
-    },
-  };
-  if (onCli) {
-    const sameLimit = reason === "limit" && !onKeyNow ? " The same account has the same limit there." : "";
-    ways.cli = {
-      id: "cli",
-      label: `Continue this thread in ${words.cli}`,
-      hint: `Opens a new CLI in this lane with recent messages and a link back here.${sameLimit}`,
-      note: `${words.cli} opens as a new CLI in this lane with recent messages and a link back here.${sameLimit}`,
-      icon: <TerminalWindow weight="bold" />,
-      opensDialog: true,
-      run: onCli,
-    };
-  }
-  if (onKey) {
-    const key = keyWords(keyAction, words);
-    ways.key = { id: "key", ...key, opensDialog: keyAction !== "use", note: onKeyNow ? undefined : key.hint, icon: <Key weight="bold" />, run: onKey };
-  }
-  if (onLocal) {
-    ways.local = {
-      id: "local",
-      label: "Move chat to a local computer…",
-      hint: "Choose one of your own computers.",
-      icon: <Laptop weight="bold" />,
-      opensDialog: true,
-      run: onLocal,
-    };
-  }
-
-  // A chat on an API key that failed is fixed at the key.
-  const order = onKeyNow && (reason === "rejected" || reason === "sign-in")
-    ? (["key", "cli", "local", "model"] as const)
-    : WAY_ORDER[reason];
-  const shown = order.flatMap((way) => ways[way] ?? []);
-  const accountRows = onAccount ? accounts : [];
-  const accountsLead = reason !== "cli-only" && accountRows.some((account) => !account.disabledReason);
-  const lead = accountsLead ? null : shown[0] ?? null;
-  const rest = shown.filter((way) => way !== lead);
-  const notes = rest.filter((way) => way.note);
-
-  const accountList = onAccount && accountRows.length > 0 ? (
-    <div className="ade-ccr-accounts" role="group" aria-labelledby={`${id}-accounts`}>
-      <p id={`${id}-accounts`} className="ade-ccr-label">{accountsLead ? "Continue with another account" : "Other accounts"}</p>
-      <ul>
-        {accountRows.map((account, index) => {
-          const key = `account:${account.id}`;
-          const off = Boolean(account.disabledReason);
-          const name = streamerMode ? `Account ${index + 1}` : account.label;
-          return (
-            <li key={account.id}>
-              <button
-                type="button"
-                className="ade-ccr-account"
-                aria-disabled={busy || off || undefined}
-                data-off={off || undefined}
-                onClick={() => { if (!off) press(key, () => onAccount(account.id)); }}
-              >
-                <span className="ade-ccr-account-name" title={name}>{name}</span>
-                {account.disabledReason
-                  ? <span className="ade-ccr-account-reason" title={account.disabledReason}>{account.disabledReason}</span>
-                  : <WayMark busy={busy && pressed === key} />}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  ) : null;
+  const rows = (accounts?.rows ?? []).map((account, index) => ({
+    ...account, name: streamerMode ? `Account ${index + 1}` : account.label,
+  }));
+  const only = rows.length === 1 && !rows[0]!.disabledReason ? rows[0]! : null;
+  const accountLeads = rows.some((row) => !row.disabledReason);
+  const accountIcon = busy && pressed === "account"
+    ? <CircleNotch weight="bold" className="ade-cws-spin" aria-hidden /> : <UserSwitch aria-hidden />;
+  const accountControl = !accounts || rows.length === 0 ? null : only ? (
+    <button type="button" className="ade-psi-action" data-primary aria-disabled={busy || undefined} title={only.name}
+      onClick={() => press("account", () => accounts.onPick(only.id))}>
+      {accountIcon}<span className="ade-cws-account">Use {only.name}</span>
+    </button>
+  ) : (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild disabled={busy}>
+        <button type="button" className="ade-psi-action" data-primary={accountLeads || undefined}>
+          {accountIcon}Switch account<CaretDown aria-hidden />
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal container={portalContainer ?? undefined}>
+        <DropdownMenu.Content side="top" align="start" sideOffset={6} collisionPadding={10}
+          style={{ zIndex: Z_LAYERS.dialogPopover }} className={MENU_CONTENT_CLASS}>
+          {rows.map((row) => (
+            <DropdownMenu.Item key={row.id} disabled={Boolean(row.disabledReason)} className="ade-cws-item"
+              onSelect={() => press("account", () => accounts.onPick(row.id))}>
+              <span className="ade-cws-item-name">{row.name}</span>
+              {row.disabledReason ? <span className="ade-cws-item-why">{row.disabledReason}</span> : null}
+            </DropdownMenu.Item>
+          ))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
 
   return (
     <section
-      className="ade-ccr"
+      className="ade-psi-strip ade-cws"
+      style={{ "--psi-accent": providerColor(provider) } as CSSProperties}
       aria-labelledby={`${id}-title`}
       aria-busy={busy || undefined}
-      data-provider={provider}
-      data-reason={reason}
-      data-testid="cloud-chat-recovery"
+      data-testid={testId}
+      {...dataAttributes}
       onKeyDown={onDismiss ? (event: KeyboardEvent<HTMLElement>) => {
-        if (event.key !== "Escape" || isImeComposing(event)) return;
+        // An open menu or explanation closes first: its keys bubble here through the portal.
+        if (event.key !== "Escape" || isImeComposing(event) || event.defaultPrevented
+          || !event.currentTarget.contains(event.target as Node)) return;
         event.preventDefault();
         event.stopPropagation();
         onDismiss();
       } : undefined}
     >
-      <div className="ade-ccr-in">
-        <header className="ade-ccr-head">
-          <span className="ade-ccr-mark" aria-hidden><ProviderLogo family={provider} size={20} /></span>
-          <div className="ade-ccr-words" role="status">
-            <p id={`${id}-title`} className="ade-ccr-title">{title}</p>
-            <p className="ade-ccr-body">{body}</p>
-          </div>
-          {onDismiss ? <NoticeCloseButton onClick={() => onDismiss()} label="Dismiss" size={26} /> : null}
-        </header>
-
-        {accountsLead ? accountList : null}
-        {lead ? (
-          <button
-            type="button"
-            className="ade-ccr-lead"
-            data-testid={`cloud-chat-recovery-${lead.id}`}
-            aria-label={lead.label}
-            aria-describedby={`${id}-lead`}
-            aria-haspopup={lead.opensDialog ? "dialog" : undefined}
-            aria-disabled={busy || undefined}
-            onClick={() => press(lead.id, lead.run)}
-          >
-            <span className="ade-ccr-lead-icon" aria-hidden>{lead.icon}</span>
-            <span className="ade-ccr-lead-words">
-              <span className="ade-ccr-lead-label">{lead.label}</span>
-              <span id={`${id}-lead`} className="ade-ccr-lead-hint">{lead.hint}</span>
-            </span>
-            <WayMark busy={busy && pressed === lead.id} filled />
-          </button>
-        ) : null}
-        {accountsLead ? null : accountList}
-
-        {rest.length > 0 ? (
-          <div className="ade-ccr-rest">
-            {rest.map((way) => (
+      <div className="ade-cws-in" data-few={ways.length + (accountControl ? 1 : 0) <= 2 || undefined}>
+        <span className="ade-psi-logo ade-cws-logo" aria-hidden><ProviderLogo family={provider} size={13} /></span>
+        <div className="ade-cws-words">
+          <p role="status">
+            <span id={`${id}-title`} className="ade-cws-title">{title}</span>
+            <span className="ade-cws-why"> · {why}</span>
+          </p>
+          {help ? (
+            <Popover.Root open={explaining} onOpenChange={setExplaining}>
+              <Popover.Trigger asChild>
+                <button type="button" aria-label="Why, and what each choice does" className="ade-psi-dismiss ade-cws-help"><Question size={13} /></button>
+              </Popover.Trigger>
+              <Popover.Portal container={portalContainer ?? undefined}>
+                <Popover.Content side="top" sideOffset={6} collisionPadding={10} style={{ zIndex: Z_LAYERS.dialogPopover }}
+                  className={cn(POPOVER_SURFACE_CLASS, "max-w-80 p-3 text-xs leading-relaxed text-fg")}>
+                  {help}
+                  <ul className="ade-cws-hints">
+                    {ways.map((way) => <li key={way.id}><strong>{way.label}</strong> {way.hint}</li>)}
+                  </ul>
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          ) : null}
+        </div>
+        <div className="ade-cws-ways">
+          {accountControl}
+          {ways.map((way, index) => (
+            <SmartTooltip key={way.id} content={{ label: way.label, description: way.hint }} wrapperClassName="flex shrink-0">
               <button
-                key={way.id}
                 type="button"
-                className="kit-btn ade-ccr-way"
-                data-testid={`cloud-chat-recovery-${way.id}`}
-                aria-describedby={way.note ? `${id}-${way.id}` : undefined}
+                className="ade-psi-action"
+                data-primary={(index === 0 && !accountLeads) || undefined}
+                data-testid={`${testId}-${way.id}`}
+                aria-describedby={`${id}-${way.id}`}
                 aria-haspopup={way.opensDialog ? "dialog" : undefined}
                 aria-disabled={busy || undefined}
                 onClick={() => press(way.id, way.run)}
               >
-                <span className="ade-ccr-way-icon" aria-hidden>
-                  {busy && pressed === way.id ? <CircleNotch weight="bold" className="ade-ccr-spin" /> : way.icon}
-                </span>
-                <span className="ade-ccr-way-label">{way.label}</span>
+                {busy && pressed === way.id ? <CircleNotch weight="bold" className="ade-cws-spin" aria-hidden /> : way.icon}
+                {way.label}
+                <span id={`${id}-${way.id}`} hidden>{way.hint}</span>
               </button>
-            ))}
-          </div>
-        ) : null}
-        {notes.length > 0 ? (
-          <div className="ade-ccr-notes">
-            {notes.map((way) => (
-              <p key={way.id} id={`${id}-${way.id}`}>{way.note}</p>
-            ))}
-          </div>
-        ) : null}
-        {error ? (
-          <p role="alert" className="ade-ccr-error">
-            <WarningCircle weight="fill" aria-hidden />
-            <span>{error}</span>
-          </p>
-        ) : null}
+            </SmartTooltip>
+          ))}
+        </div>
+        {onDismiss ? <span className="ade-cws-close"><NoticeCloseButton onClick={onDismiss} label="Dismiss" size={24} /></span> : null}
+        {error ? <p role="alert" className="ade-cws-error"><WarningCircle weight="fill" aria-hidden /><span>{error}</span></p> : null}
       </div>
     </section>
   );
 }
 
-/** The end of a wide row: where it goes, or that it is on its way. */
-function WayMark({ busy, filled = false }: { busy: boolean; filled?: boolean }) {
+function CliOnlyHelp({ provider }: { provider: CloudChatRecoveryProvider }) {
+  const { plan, cli } = PROVIDERS[provider];
   return (
-    <span className="ade-ccr-go" data-filled={filled || undefined} aria-hidden>
-      {busy ? <CircleNotch weight="bold" className="ade-ccr-spin" /> : <ArrowRight weight="bold" />}
-    </span>
+    <>
+      <p>Your {plan} plan works in {cli} on {BRAND.CLOUD_NAME}. Chat on {BRAND.CLOUD_NAME} can’t use that sign-in, so it needs one of these.</p>
+      {provider === "claude" ? (
+        <button type="button" className="mt-1 flex items-center gap-1 font-medium text-accent hover:underline"
+          onClick={() => void openExternalUrl("https://code.claude.com/docs/en/legal-and-compliance")}>
+          Anthropic’s sign-in rules <ArrowSquareOut size={12} />
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+function recoveryWords(
+  provider: CloudChatRecoveryProvider,
+  reason: CloudChatRecoveryReason,
+  onKeyNow: boolean,
+): { title: string; why: string } {
+  const { name, maker } = PROVIDERS[provider];
+  switch (reason) {
+    case "cli-only":
+      return cliOnlyWords(provider);
+    case "rejected":
+      return onKeyNow
+        ? { title: `${maker} rejected the API key`, why: "Test or replace it, or continue another way." }
+        : { title: `${maker} didn’t accept this chat’s sign-in`, why: "Choose another way to continue." };
+    case "sign-in":
+      return onKeyNow
+        ? { title: "This chat’s API key isn’t working", why: "Test or replace it, or continue another way." }
+        : { title: `${name} isn’t signed in for this chat`, why: "Choose how to continue." };
+    case "limit":
+      return { title: `${name} usage limit reached`, why: "No usage left right now." };
+  }
+}
+
+const KEY_LABEL: Record<CloudChatRecoveryKeyAction, string> = {
+  add: "Add API key",
+  use: "Use API key",
+  enable: "Manage API key",
+  replace: "Replace API key",
+  review: "Manage API key",
+  manage: "Manage API key",
+};
+
+/**
+ * An open DAEX Cloud chat that can't go on as it is, above its prompt box.
+ *
+ * It only draws and calls back. The caller says what is possible (a way
+ * without a callback does not show), places it, and removes it.
+ */
+export function CloudChatRecovery({
+  provider, reason, keyAction, accounts, onAccount, onCli, onKey, onLocal, onSwitchModel, onDismiss, busy = false, error = null,
+}: CloudChatRecoveryProps) {
+  const { cli } = PROVIDERS[provider];
+  const onKeyNow = keyAction === "replace" || keyAction === "review";
+  const cliWay: CloudWay | null = onCli ? {
+    id: "cli",
+    label: "Open CLI options",
+    hint: `Choose how ${cli} continues: resume or fork this chat, or hand off recent messages to a new session.${reason === "limit" && !onKeyNow ? " The same account has the same limit there." : ""}`,
+    icon: <TerminalWindow aria-hidden />,
+    opensDialog: true,
+    run: onCli,
+  } : null;
+  const keyWay: CloudWay | null = onKey ? {
+    id: "key",
+    label: KEY_LABEL[keyAction ?? "use"],
+    hint: `${keyAction === "enable" ? `Your saved key isn’t on for ${BRAND.CLOUD_NAME}. ` : ""}${keyBilling(provider)}`,
+    icon: <Key aria-hidden />,
+    opensDialog: keyAction !== undefined && keyAction !== "use",
+    run: onKey,
+  } : null;
+  const localWay: CloudWay | null = onLocal ? {
+    id: "local",
+    label: "Move to my computer",
+    hint: "Choose one of your own computers to continue on.",
+    icon: <Laptop aria-hidden />,
+    opensDialog: true,
+    run: onLocal,
+  } : null;
+  const modelWay: CloudWay = {
+    id: "model",
+    label: "Switch model",
+    hint: reason === "limit" ? "Other providers have their own limits." : "Stay in this chat with another model.",
+    icon: <ArrowsLeftRight aria-hidden />,
+    opensDialog: true,
+    run: onSwitchModel,
+  };
+  // At a limit the CLI comes last: the same account has the same limit there.
+  // A chat on an API key that failed is fixed at the key.
+  const ways = (reason === "limit" ? [modelWay, keyWay, localWay, cliWay]
+    : onKeyNow && reason !== "cli-only" ? [keyWay, cliWay, localWay, modelWay]
+    : [cliWay, keyWay, localWay, modelWay]).filter((way) => way !== null);
+
+  return (
+    <CloudWaysStrip
+      {...recoveryWords(provider, reason, onKeyNow)}
+      provider={provider}
+      help={reason === "cli-only" ? <CliOnlyHelp provider={provider} /> : undefined}
+      ways={ways}
+      accounts={onAccount && accounts ? { rows: accounts, onPick: onAccount } : undefined}
+      busy={busy}
+      error={error}
+      onDismiss={onDismiss}
+      testId="cloud-chat-recovery"
+      dataAttributes={{ "data-provider": provider, "data-reason": reason }}
+    />
+  );
+}
+
+/** A new DAEX Cloud chat on a plan sign-in, before anything is sent. */
+export function CloudDraftSignInStrip({ provider, paused, keyStatus, onCli, onOffload, onSwitchModel, onKey }: {
+  provider: CloudChatRecoveryProvider;
+  paused: boolean;
+  keyStatus?: import("../../lib/readCloudKeys").CloudKeyStatus;
+  onCli: () => void;
+  onOffload: () => void;
+  onSwitchModel: () => void;
+  onKey?: () => void;
+}) {
+  const { plan, cli, maker } = PROVIDERS[provider];
+  const hasKey = keyStatus === "manual" || keyStatus === "saved";
+  const rejected = keyStatus === "rejected";
+  const cliWay: CloudWay | null = paused ? {
+    id: "cli",
+    label: "Switch to CLI",
+    hint: `Start this in ${cli} on ${BRAND.CLOUD_NAME} with your ${plan} plan.`,
+    icon: <TerminalWindow aria-hidden />,
+    run: onCli,
+  } : null;
+  const keyWay: CloudWay | null = onKey ? {
+    id: "key",
+    label: hasKey ? "Use API key" : keyStatus === "absent" ? "Add API key" : "Manage API key",
+    hint: `${keyStatus === "elsewhere" ? `Your saved key isn’t on for ${BRAND.CLOUD_NAME}. ` : keyStatus === "unknown" ? "Couldn’t check for a saved key. " : ""}${keyBilling(provider)}`,
+    icon: <Key aria-hidden />,
+    opensDialog: !hasKey,
+    run: onKey,
+  } : null;
+  const rest: CloudWay[] = [{
+    id: "local",
+    label: "Run locally + Cloud",
+    hint: `Chat on this computer and send work to ${BRAND.CLOUD_NAME}.`,
+    icon: <Laptop aria-hidden />,
+    run: onOffload,
+  }, {
+    id: "model",
+    label: "Switch model",
+    hint: `Stay in Chat on ${BRAND.CLOUD_NAME} with another model.`,
+    icon: <ArrowsLeftRight aria-hidden />,
+    opensDialog: true,
+    run: onSwitchModel,
+  }];
+  const words = rejected
+    ? { title: `${maker} rejected the saved API key`, why: "Test or replace it, or continue another way." }
+    : cliOnlyWords(provider);
+  return (
+    <CloudWaysStrip
+      {...words}
+      provider={provider}
+      help={<CliOnlyHelp provider={provider} />}
+      ways={[...(rejected ? [keyWay, cliWay] : [cliWay, keyWay]), ...rest].filter((way) => way !== null)}
+      testId={`${provider}-cloud-cli`}
+      dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
+    />
   );
 }
