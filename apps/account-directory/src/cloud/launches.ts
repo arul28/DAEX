@@ -3311,8 +3311,9 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
   if (body.origin === "mcp") return fail("outside_agent", "Only you can choose this for your chat.", 403);
   const stored = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
   const asked = shortString(body.modelId, 200);
-  // Another device moved the chat first, to the other free model than this button named: never told as this one's.
-  const movedElsewhere = (modelId: string) => asked != null && isAdeFreeModelId(asked) !== isAdeFreeModelId(modelId);
+  // Another device moved the chat first, to a free model this button didn't name: never told as this one's.
+  const canonical = (modelId: string) => adeFreeModelById(modelId)?.id ?? modelId;
+  const movedElsewhere = (modelId: string) => asked != null && canonical(asked) !== canonical(modelId);
   const elsewhere = () => fail("launch_not_waiting", "This chat already started on another free model.", 409);
   // Already on a free model (this call ran before): the same answer again.
   if (row.kind === "chat" && stored?.chat && isFreeModelId(stored.chat.modelId)) {

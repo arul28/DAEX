@@ -1383,7 +1383,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (free) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
     const answer = await askGravity(env, request, { ...ask, kind: "card" }, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
     // Counted as a turn's own request is (below): a turn that runs for hours asks only here.
-    await saveTurn(env, userId, chatId, key, now, answer, { withIt: noFillOf(answer) });
+    await saveTurn(env, userId, chatId, key, now, answer, { freeModels: free != null, withIt: noFillOf(answer) });
     return json({ ...answer, key } satisfies CloudSponsoredAdAnswer);
   }
   // One request per turn: the ask at the reply's end after the one at the send, a reload or a
@@ -1764,7 +1764,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // real ad a later request of it got, which sets the streak back (`askGravity`). A second request adds none.
   const withIt = cardRequest ? noFillOf(answer) : undefined;
   // Its claim was taken over meanwhile (`claimRetry`, a stale claim): the turn's kept answer, never a second card.
-  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, deferredSendTargets: atSend && free != null && !free.verifiedChat, prefetchTargets, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
+  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, deferredSendTargets: atSend && free != null && !free.verifiedChat, prefetchTargets, freeModels: free != null || body.freeModels === true, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
   return drawn(answer);
 }
 
@@ -2153,10 +2153,9 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
     returning ad_json, reason, session_chat_id
   `).bind(sentiment, userId, chatId, turnId, now - TURN_TTL_MS).first<{ ad_json: string; reason: string | null; session_chat_id: string | null }>();
   if (!row) return answer(false);
-  // Read last, right before it goes: a card of a chat these models ever served, or asked for one before its first
-  // model call, goes nowhere without their yes, also when the gate above no longer counts the chat as theirs.
-  const theirs = free != null || askedForFreeModels(row.reason) || await readFreeModelChat(env, userId, chatId, 0) != null;
-  if (theirs && !(await freeYesNow(env, userId, who, now))) return answer(false);
+  // Read last, right before it goes: a card asked for one of their chats goes nowhere without their yes, also when
+  // the gate above no longer counts the chat as theirs (a no deletes what it reads).
+  if ((free || askedForFreeModels(row.reason)) && !(await freeYesNow(env, userId, who, now))) return answer(false);
   let ad: CloudSponsoredAd | null = null;
   try { ad = JSON.parse(row.ad_json) as CloudSponsoredAd; } catch { /* a row this server wrote: never unreadable */ }
   const impUrl = [ad?.impUrl, ad?.gravity?.impUrl].find((url) => isGravityUrl(url));

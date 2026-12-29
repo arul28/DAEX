@@ -779,6 +779,9 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
       expect(await card({ turnId: "turn-2", phase: "send" })).toEqual({ ad: null, reason: "consent" });
       expect(await (await sendAsPerson("POST", "/cloud/sponsored/feedback", { chatId: "chat-geo-1", turnId: "turn-1", sentiment: "thumbs_up" }, TEXAS)).json()).toEqual({ ok: true, recorded: false });
       expect(adCalls).toHaveLength(1);
+      // The same chat's ordinary card follows the ordinary answer.
+      db.exec("update cloud_sponsored_turns set reason = null, feedback = null where turn_id = 'turn-1'");
+      expect(await (await sendAsPerson("POST", "/cloud/sponsored/feedback", { chatId: "chat-geo-1", turnId: "turn-1", sentiment: "thumbs_up" }, TEXAS)).json()).toEqual({ ok: true, recorded: true });
     });
 
     it("Global Privacy Control on one device stops them starting on at the others, and the person is asked", async () => {

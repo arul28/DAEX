@@ -1861,12 +1861,13 @@ struct WorkSessionDestinationContent: View {
   }
 
   /// The DAEX Free Model that stops an outgoing send until the person answers:
-  /// ads not agreed to, or tracking not allowed on this iPhone. Tracking alone decides before
-  /// the account is read: the server may know this chat from another device that allows it.
+  /// ads not agreed to, tracking not allowed on this iPhone, or a place they don't run in. The
+  /// server may know this chat from another device where all of that holds, so the phone decides.
+  /// Before the account is read, tracking alone does.
   func freeModelHoldingSend(useSteer: Bool) -> String? {
     guard let modelId = freeModelForOutgoingSend(useSteer: useSteer) else { return nil }
     let tracking = CloudSponsoredStore.shared.tracking
-    let goes = accountCloud.account?.freeModels.map { workFreeModelsSendStep($0, tracking: tracking, turningOn: false) == .send }
+    let goes = accountCloud.account?.freeModels.map { $0.available && workFreeModelsSendStep($0, tracking: tracking, turningOn: false) == .send }
       ?? (tracking == CloudSponsoredTracking.authorized)
     return goes ? nil : modelId
   }
