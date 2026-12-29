@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import path from "node:path";
 import { findInstanceHoldingNewestClaudeThread, findInstanceHoldingThread, moveProviderThread } from "./providerThreadMove";
 
@@ -30,6 +31,11 @@ function writeClaudeThread(threadId: string, body: string): string {
   const filePath = path.join(projectDir, `${threadId}.jsonl`);
   fs.writeFileSync(filePath, body, "utf8");
   return filePath;
+}
+
+function rolloutText(id: string, text: string) {
+  return JSON.stringify({ type: "session_meta", payload: { id } }) + "\n"
+    + JSON.stringify({ type: "response_item", payload: { text } }) + "\n";
 }
 
 describe("moveProviderThread", () => {
@@ -99,7 +105,7 @@ describe("moveProviderThread", () => {
     const rolloutDir = path.join(fromHome, "sessions", "2026", "10", "01");
     fs.mkdirSync(rolloutDir, { recursive: true });
     const rolloutName = `rollout-2026-10-01T00-00-00-${threadId}.jsonl`;
-    fs.writeFileSync(path.join(rolloutDir, rolloutName), "codex rollout\n", "utf8");
+    fs.writeFileSync(path.join(rolloutDir, rolloutName), rolloutText(threadId, "codex rollout"), "utf8");
 
     const result = await moveProviderThread({
       provider: "codex",
@@ -110,7 +116,7 @@ describe("moveProviderThread", () => {
 
     const targetPath = path.join(toHome, "sessions", "2026", "10", "01", rolloutName);
     expect(result).toEqual({ ok: true, targetPath, targetExisted: false });
-    expect(fs.readFileSync(targetPath, "utf8")).toBe("codex rollout\n");
+    expect(fs.readFileSync(targetPath, "utf8")).toBe(rolloutText(threadId, "codex rollout"));
   });
 
   it("reports a Codex rollout that is not in the source home", async () => {
@@ -263,13 +269,14 @@ describe("findInstanceHoldingThread", () => {
     fs.mkdirSync(sourceDir, { recursive: true });
     fs.writeFileSync(
       path.join(sourceDir, `rollout-2026-10-01T00-00-00-${threadId}.jsonl`),
-      "older source\n",
+      rolloutText(threadId, "older source"),
       "utf8",
     );
     const targetDir = path.join(toHome, "sessions", "2026", "10", "01");
     fs.mkdirSync(targetDir, { recursive: true });
     const compressed = path.join(targetDir, `rollout-2026-10-01T00-00-00-${threadId}.jsonl.zst`);
-    fs.writeFileSync(compressed, "newer compressed copy", "utf8");
+    const original = zstdCompressSync(rolloutText(threadId, "newer compressed copy"));
+    fs.writeFileSync(compressed, original);
     const future = new Date(Date.now() + 60_000);
     fs.utimesSync(compressed, future, future);
 
@@ -281,8 +288,33 @@ describe("findInstanceHoldingThread", () => {
     });
 
     expect(result).toMatchObject({ ok: true, targetPath: compressed, skipped: "destination_newer" });
-    expect(fs.readFileSync(compressed, "utf8")).toBe("newer compressed copy");
+    expect(fs.readFileSync(compressed)).toEqual(original);
     expect(fs.existsSync(path.join(targetDir, `rollout-2026-10-01T00-00-00-${threadId}.jsonl`))).toBe(false);
+  });
+
+  it("extends a standalone Codex archive but refuses conflicting, truncated and legacy copies", async () => {
+    const threadId = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0044";
+    const relative = path.join("sessions", "2026", "10", "01", `rollout-2026-10-01T00-00-00-${threadId}.jsonl`);
+    const source = path.join(fromHome, relative);
+    const target = path.join(toHome, relative) + ".zst";
+    for (const file of [source, target]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    const header = JSON.stringify({ type: "session_meta", ordinal: 0, payload: { id: threadId, history_mode: "paginated" } }) + "\n";
+    const item = (ordinal: number, text: string) => JSON.stringify({ type: "response_item", ordinal, payload: { text } }) + "\n";
+    const prefix = header + item(1, "🌊".repeat(60_000));
+    const complete = prefix + item(3, "new reply");
+    const copy = async (history: string) => {
+      fs.writeFileSync(source, history);
+      fs.utimesSync(target, 1, 1);
+      return moveProviderThread({ provider: "codex", threadId, fromConfigHome: fromHome, toConfigHome: toHome });
+    };
+    fs.writeFileSync(target, zstdCompressSync(prefix));
+    expect(await copy(complete)).toMatchObject({ ok: true, targetPath: target });
+    expect(await copy(prefix)).toMatchObject({ ok: true, targetPath: target });
+    for (const conflicting of [complete.slice(0, -1), prefix + item(3, "other reply"), rolloutText(threadId, "legacy")]) {
+      expect(await copy(conflicting)).toMatchObject({ ok: false, reason: "copy_failed" });
+    }
+    expect(zstdDecompressSync(fs.readFileSync(target)).toString()).toBe(complete);
+    expect(fs.existsSync(path.join(toHome, relative))).toBe(false);
   });
 
   it("keeps the old compressed copy until the replacement is written", async () => {
@@ -292,12 +324,12 @@ describe("findInstanceHoldingThread", () => {
     const plainTarget = path.join(toHome, "sessions", "2026", "10", "01", `rollout-2026-10-01T00-00-00-${threadId}.jsonl`);
     fs.writeFileSync(
       path.join(sourceDir, `rollout-2026-10-01T00-00-00-${threadId}.jsonl`),
-      "newer source\n",
+      rolloutText(threadId, "newer source"),
       "utf8",
     );
     fs.mkdirSync(path.dirname(plainTarget), { recursive: true });
     const compressed = plainTarget.replace(/\.jsonl$/, ".jsonl.zst");
-    fs.writeFileSync(compressed, "older compressed copy", "utf8");
+    fs.writeFileSync(compressed, zstdCompressSync(rolloutText(threadId, "older compressed copy")));
     const past = new Date(Date.now() - 60_000);
     fs.utimesSync(compressed, past, past);
 
@@ -311,6 +343,6 @@ describe("findInstanceHoldingThread", () => {
     // A pre-existing copy (even under the compacted suffix) means this move did
     // not create the target, so a scratch-copy caller must leave it alone.
     expect(result).toMatchObject({ ok: true, targetExisted: true });
-    expect(fs.readFileSync(plainTarget, "utf8")).toBe("newer source\n");
+    expect(fs.readFileSync(plainTarget, "utf8")).toBe(rolloutText(threadId, "newer source"));
     expect(fs.existsSync(compressed)).toBe(false);
   });

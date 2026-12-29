@@ -3235,8 +3235,13 @@ never changed). Other providers have one identity per machine.
 - A new launch can name its account (composer `⋯` → Account; `daex chat create
   --instance <id>`).
 - **Switching a chat's account** (`chat.switchAccount`, `daex chat
-  switch-account`) copies the thread file to the other home
-  (`moveChatToAccount`); refused mid-turn and for saved keys or custom providers.
+  switch-account`) copies the thread to the chosen account on this computer.
+  The switch affects only this chat. It requires an idle turn and an account
+  login. A saved key or custom provider needs its own route.
+  For a Codex fork, DAEX includes the earlier conversation up to each fork
+  point. On return, only new turns are added to the original file so other
+  forks can still read it. If DAEX cannot verify the history, the chat stays
+  on its current account.
 - A Claude resume never quietly starts blank: a missing thread is copied from
   the account with the newest copy (`ensureClaudeThreadInSessionHome`), else
   continuity recovery.

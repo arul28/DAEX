@@ -6736,9 +6736,12 @@ describe("ADE Cloud without a computer", () => {
       const body = (await response.json()) as { uploadId?: string; error?: { code?: string } };
       return { status: response.status, uploadId: body.uploadId ?? null, code: body.error?.code ?? null };
     };
-    const commit = async (parts: number, uploadId?: string) => (await harness.send(OWNER, "POST", `${capsule}/commit`, { instanceId: INSTANCE, uploadId, parts, provider: "claude", transportKind: "claude-jsonl", sessionKind: "chat", laneId: LANE })).status;
-    const readParts = async () => {
-      const manifest = (await (await harness.send(OWNER, "GET", capsule)).json()) as { parts?: number };
+    const commit = async (parts: number, uploadId?: string) => (await harness.send(OWNER, "POST", `${capsule}/commit`, {
+      instanceId: INSTANCE, uploadId, parts, provider: "codex", transportKind: "codex-rollout", sessionKind: "cli", laneId: LANE, codexCliVerified: true,
+    })).status;
+    const readParts = async (verified = false) => {
+      const manifest = (await (await harness.send(OWNER, "GET", capsule)).json()) as { parts?: number; codexCliVerified?: boolean };
+      expect(manifest.codexCliVerified === true).toBe(verified);
       const parts: unknown[] = [];
       for (let part = 1; part <= (manifest.parts ?? 0); part += 1) {
         const response = await harness.send(OWNER, "GET", `${capsule}/parts/${part}`);
@@ -6746,19 +6749,16 @@ describe("ADE Cloud without a computer", () => {
       }
       return parts;
     };
-
-    // Two saves at once: B's part 1 replaces A's upload, so A's later part and commit are refused, never mixed into B's.
+    // B replaces A. Only B's parts get the confirmation, never C's or E's legacy writes below.
     const a = await putPart(1, "a 1");
     const b = await putPart(1, "b 1");
     expect([a.status, b.status, a.uploadId !== b.uploadId]).toEqual([200, 200, true]);
     expect((await putPart(2, "a 2", a.uploadId!)).code).toBe("capsule_replaced");
     expect(await commit(2, a.uploadId!)).toBe(409);
     expect((await putPart(2, "b 2", b.uploadId!)).status).toBe(200);
-    expect([await commit(2, b.uploadId!), await readParts()]).toEqual([200, ["b 1", "b 2"]]);
-    // The same commit again answers the capsule; nothing of A's upload is left.
+    expect([await commit(2, b.uploadId!), await readParts(true)]).toEqual([200, ["b 1", "b 2"]]);
     expect(await commit(2, b.uploadId!)).toBe(200);
     expect((await harness.env.CLOUD_CHATS!.list({ prefix: "capsules/" })).objects).toHaveLength(2);
-
     // A new part 1 read C as pending, then C committed before the part 1 replaced it: C stays readable.
     const c = await putPart(1, "c 1");
     let landed = false;

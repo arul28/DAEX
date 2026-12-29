@@ -4374,6 +4374,63 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("checks a paginated CLI against the inherited turns it packed and preserves the original byte offsets on return", async () => {
+      installCleanCrossMachineGitFixture();
+      const home = path.join(tmpHomeRoot, "codex-cli-history");
+      process.env.CODEX_HOME = home;
+      let restarting = false;
+      const { service, sessionService } = createService({ ptyService: { isCliResumePending: () => restarting } });
+      const sessionId = "cli-paginated";
+      const parent = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001";
+      const thread = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0002";
+      const dir = path.join(home, "sessions", "2026", "12", "29");
+      fs.mkdirSync(dir, { recursive: true });
+      const parentPath = path.join(dir, "rollout-2026-12-29T01-00-00-" + parent + ".jsonl");
+      const childPath = path.join(dir, "rollout-2026-12-29T02-00-00-" + thread + ".jsonl");
+      const prefix = JSON.stringify({ type: "session_meta", ordinal: 0, payload: { id: parent, history_mode: "paginated" } })
+        + '\n{"ordinal":1,"type":"response_item","payload":{"text":"Shared"}}\n';
+      const original = JSON.stringify({ type: "session_meta", ordinal: 2, payload: {
+        id: thread, history_mode: "paginated", cwd: "/original",
+        history_base: { thread_id: parent, end_ordinal_exclusive: 2, end_byte_offset: Buffer.byteLength(prefix) },
+      } }) + '\n{"ordinal":3,"type":"response_item","payload":{"text":"Here"}}\n';
+      fs.writeFileSync(parentPath, prefix);
+      fs.writeFileSync(childPath, original);
+      sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex" });
+      sessionService.end({ sessionId, status: "completed" });
+      mockState.sessions.get(sessionId)!.resumeMetadata = { provider: "codex", targetId: thread };
+      const prepared = await service.prepareCrossMachineHandoff({
+        sourceSessionId: sessionId, handoffId: "cli-handoff-paged", mode: "fork", targetModelId: "openai/gpt-5.4",
+      });
+      const validate = () => service.validateCrossMachineSource({ sourceSessionId: sessionId, ...prepared });
+      restarting = true;
+      await expect(validate()).rejects.toThrow(/restarting/);
+      restarting = false;
+      const conversation = prepared.capsule.cli!.conversation!;
+      const packed = gunzipFromBase64(conversation.mainFile.contentBase64Gzip);
+      expect(packed.toString()).toContain("Shared");
+      expect(conversation.codexPaginated).toBe(true);
+      await expect(service.preflightSavedCloudCli("codex", undefined, prepared.capsule)).resolves.toBeUndefined();
+      for (const content of [original, packed.toString() + '{"ordinal":4,', packed.toString().replace('"Shared"', '"Divergent"')]) {
+        const older = structuredClone(prepared.capsule);
+        const copy = older.cli!.conversation!;
+        delete copy.codexPaginated;
+        copy.mainFile = { name: path.basename(childPath), ...gzipForkContent(content) };
+        await expect(service.preflightSavedCloudCli("codex", undefined, older)).rejects.toThrow(/history|turns/);
+        if (content === original) {
+          const capsuleFingerprint = createHash("sha256").update(stableStringify(older)).digest("hex");
+          await expect(service.acceptCrossMachineHandoff({ capsule: older, capsuleFingerprint })).rejects.toThrow(/more history/);
+        }
+        expect(fs.readFileSync(childPath, "utf8")).toBe(original);
+      }
+      fs.appendFileSync(parentPath, '{"ordinal":2,"type":"response_item","payload":{"text":"Unrelated"}}\n');
+      await expect(validate()).resolves.toBeUndefined();
+      const suffix = Buffer.from('{"ordinal":4,"type":"response_item","payload":{"text":"Away"}}\n');
+      const { placeCliConversation } = await import("./cliCrossMachineMove");
+      await placeCliConversation({ conversation, mainContent: Buffer.concat([packed, suffix]), sideFiles: [], targetCwd: "/return", configHome: home });
+      expect(fs.readFileSync(childPath, "utf8")).toBe(original + suffix.toString());
+      await expect(validate()).rejects.toThrow(/changed after the move/);
+    });
+
     it("moves a tracked CLI's schedule once and refuses new work on the old machine", async () => {
       installCleanCrossMachineGitFixture();
       const { db, values } = handoffDb();
@@ -4410,39 +4467,17 @@ describe("createAgentChatService", () => {
       const capsuleFingerprint = createHash("sha256").update(stableStringify(invalid)).digest("hex");
       await expect(destination.service.acceptCrossMachineHandoff({ capsule: invalid, capsuleFingerprint })).rejects.toThrow(/time zone/i);
       seedContinuedCrossMachineMove(values, sessionId, accepted.session.id);
+      expect(source.service.getCliMoveLock(sessionId)?.targetSessionId).toBe(accepted.session.id);
       await expect(source.service.createScheduledWork(job)).rejects.toMatchObject({ name: "MovedAwayChatError" });
+      const inFlight = values.get(`agent-chat-cross-machine-move:v1:${sessionId}`) as { record: { state: string } };
+      inFlight.record.state = "sending";
+      expect(() => source.service.getCliMoveLock(sessionId)).toThrow(/moving to MacBook/);
       source.service.forceDisposeAll();
       destination.service.forceDisposeAll();
     });
 
-    it("carries scheduled work on a single move and cancels only recreated jobs", async () => {
-      installCleanCrossMachineGitFixture();
-      const scheduled = [
-        { id: "carry-one", kind: "wakeup", prompt: "Carry this wake", status: "scheduled", fireAt: Date.parse("2026-07-10T13:00:00.000Z") },
-        { id: "stay-here", kind: "cron", prompt: "Keep this cron", status: "scheduled", cron: "0 * * * *" },
-        { id: "carry-paused", kind: "wakeup", prompt: "Carry this paused wake", status: "paused", fireAt: Date.parse("2026-07-10T14:00:00.000Z"), pausedFlag: true },
-      ];
-      const scheduler = {
-        start: vi.fn(async () => {}),
-        dispose: vi.fn(),
-        upsert: vi.fn(async () => ({ id: "schedule-new" })),
-        list: vi.fn(() => scheduled),
-        isSessionPaused: vi.fn(() => false),
-        waitingForResume: vi.fn(() => []),
-        takeUntoldWaiting: vi.fn(() => []),
-        isGlobalPaused: vi.fn(() => false),
-        nextWakeAt: vi.fn(() => null),
-        refreshGlobalPause: vi.fn(async () => {}),
-        setSessionPaused: vi.fn(async () => {}),
-        cancel: vi.fn(async (_id: string) => null),
-        markFired: vi.fn(async () => null),
-        setSchedulePaused: vi.fn(async () => null),
-        claimNativeFire: vi.fn(() => null),
-        recordTurnStarted: vi.fn(async () => {}),
-        recordTurnFinished: vi.fn(async () => {}),
-      };
+    function carriedWorkTransport(recreated: { scheduledWorkIds?: string[]; prWatchIds?: string[] }) {
       const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
-      const { db, values } = handoffDb();
       const machine = { machineKey: "machine-b", name: "Mac mini" };
       const transport = {
         listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
@@ -4470,12 +4505,42 @@ describe("createAgentChatService", () => {
               session: { id: "chat-destination", laneId: "lane-destination", provider: "droid", model: "droid/custom" },
               reusedLane: false,
               reusedSession: false,
-              // This destination recreated only these two; the cron remains on the source.
-              scheduledWorkIds: ["carry-one", "carry-paused"],
+              ...recreated,
             },
           };
         },
       };
+      return { accepted, transport };
+    }
+
+    it("carries scheduled work on a single move and cancels only recreated jobs", async () => {
+      installCleanCrossMachineGitFixture();
+      const scheduled = [
+        { id: "carry-one", kind: "wakeup", prompt: "Carry this wake", status: "scheduled", fireAt: Date.parse("2026-07-10T13:00:00.000Z") },
+        { id: "stay-here", kind: "cron", prompt: "Keep this cron", status: "scheduled", cron: "0 * * * *" },
+        { id: "carry-paused", kind: "wakeup", prompt: "Carry this paused wake", status: "paused", fireAt: Date.parse("2026-07-10T14:00:00.000Z"), pausedFlag: true },
+      ];
+      const scheduler = {
+        start: vi.fn(async () => {}),
+        dispose: vi.fn(),
+        upsert: vi.fn(async () => ({ id: "schedule-new" })),
+        list: vi.fn(() => scheduled),
+        isSessionPaused: vi.fn(() => false),
+        waitingForResume: vi.fn(() => []),
+        takeUntoldWaiting: vi.fn(() => []),
+        isGlobalPaused: vi.fn(() => false),
+        nextWakeAt: vi.fn(() => null),
+        refreshGlobalPause: vi.fn(async () => {}),
+        setSessionPaused: vi.fn(async () => {}),
+        cancel: vi.fn(async (_id: string) => null),
+        markFired: vi.fn(async () => null),
+        setSchedulePaused: vi.fn(async () => null),
+        claimNativeFire: vi.fn(() => null),
+        recordTurnStarted: vi.fn(async () => {}),
+        recordTurnFinished: vi.fn(async () => {}),
+      };
+      const { db, values } = handoffDb();
+      const { accepted, transport } = carriedWorkTransport({ scheduledWorkIds: ["carry-one", "carry-paused"] });
       const { service } = createService({
         db,
         getLocalMachineKey: () => "machine-a",
@@ -4540,41 +4605,8 @@ describe("createAgentChatService", () => {
         ]),
         stopMovedChatWatches: vi.fn((_sessionId: string, _watchIds: readonly string[]) => ({ keptPrNumbers: [9] })),
       };
-      const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
       const { db, values } = handoffDb();
-      const machine = { machineKey: "machine-b", name: "Mac mini" };
-      const transport = {
-        listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
-        callAction: async (input: { action: string; args: Record<string, unknown> }) => {
-          if (input.action === "preflightCrossMachineDestination") {
-            return {
-              machine,
-              result: {
-                providerAuthorized: true,
-                modelAvailable: true,
-                remoteBranchHeadSha: HANDOFF_TEST_SHA,
-                existingLaneId: null,
-                blockingErrors: [],
-                warnings: [],
-              },
-            };
-          }
-          const { capsule } = input.args as { capsule: AgentChatCrossMachineHandoffCapsule };
-          accepted.push(capsule);
-          return {
-            machine,
-            result: {
-              handoffId: capsule.handoffId,
-              laneId: "lane-destination",
-              session: { id: "chat-destination", laneId: "lane-destination", provider: "droid", model: "droid/custom" },
-              reusedLane: false,
-              reusedSession: false,
-              // This destination could watch only PR #7.
-              prWatchIds: ["watch-ship"],
-            },
-          };
-        },
-      };
+      const { accepted, transport } = carriedWorkTransport({ prWatchIds: ["watch-ship"] });
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
         db,

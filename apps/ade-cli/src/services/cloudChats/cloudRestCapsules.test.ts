@@ -38,8 +38,9 @@ describe("splitCapsule", () => {
 });
 
 describe("createCloudRestSave capsules", () => {
-  /** One Claude chat or CLI on an open project; the account server keeps what it is sent. */
+  /** One chat or CLI on an open project. The account server keeps what it is sent. */
   const setup = (forkTransport: Record<string, unknown> = { provider: "claude", kind: "claude-jsonl", nativeSessionId: "native-1", mainFile: { name: "native-1.jsonl", contentBase64Gzip: gzipSync("hi").toString("base64"), uncompressedBytes: 2 } }, cli?: { endOffset: number; available: boolean; blank?: boolean }) => {
+    const provider = forkTransport.provider === "codex" ? "codex" : "claude";
     const chat = { lastActivityAt: "2026-11-20T10:00:00.000Z" };
     let idle = true;
     let onPrepare = () => {};
@@ -60,16 +61,16 @@ describe("createCloudRestSave capsules", () => {
       return {
         capsule: {
           version: 1,
-          source: { provider: "claude", sessionId: args.sourceSessionId },
+          source: { provider, sessionId: args.sourceSessionId },
           ...(cli
-            ? { cli: { toolType: "claude", continuation: cli.available ? "resume" : "fresh", conversation: cli.available ? forkTransport : undefined } }
+            ? { cli: { toolType: provider, continuation: cli.available ? "resume" : "fresh", conversation: cli.available ? forkTransport : undefined } }
             : { forkTransport }),
           transcriptEnvelopes: { contentBase64Gzip: transcript, uncompressedBytes: 2, truncated: false },
         },
       };
     });
     const session = () => ({
-      id: "chat-1", toolType: cli ? "claude" : "claude-chat", laneId: "lane-1", tracked: true,
+      id: "chat-1", toolType: cli ? provider : "claude-chat", laneId: "lane-1", tracked: true,
       transcriptPath: cli ? "cli.log" : null, status: "completed", startedAt: chat.lastActivityAt, lastActivityAt: chat.lastActivityAt,
     });
     const runtime = {
@@ -99,7 +100,7 @@ describe("createCloudRestSave capsules", () => {
       }),
       commitCapsule: vi.fn(async (_machine: string, _chat: string, body: Record<string, unknown>) => {
         commits.push(body);
-        return {};
+        return { codexCliVerified: body.codexCliVerified === true };
       }),
       putEventWakes: async () => null,
     } as unknown as CloudApiClient;
@@ -140,9 +141,12 @@ describe("createCloudRestSave capsules", () => {
     };
   };
 
-  it("pairs CLI screen and history after the terminal advances and only the screen upload succeeds", async () => {
+  it.each(["claude", "codex"])("pairs the %s CLI screen and history even when only the screen upload succeeds", async (provider) => {
     const cli = { endOffset: 0, available: false, blank: false };
-    const rest = setup(undefined, cli);
+    const rest = setup(provider === "codex" ? {
+      provider, kind: "codex-rollout", nativeSessionId: "native-1",
+      mainFile: { name: "rollout-native-1.jsonl", contentBase64Gzip: gzipSync("hi").toString("base64"), uncompressedBytes: 2 },
+    } : undefined, cli);
     const screen = () => vi.mocked(rest.api.putSessionCopy).mock.calls.at(-1)?.[2].row.cliHistoryRevision;
     const history = () => JSON.parse(gunzipSync(rest.uploaded.at(-1)!.bytes).toString("utf8")).cliHistoryRevision;
     // A blank, never-used terminal publishes no screen. Its first real
@@ -159,6 +163,25 @@ describe("createCloudRestSave capsules", () => {
     expect((await rest.idleSave()).capsules).toBe(1);
     expect(rest.saved.splice(0)).toEqual([false, true]);
     expect(history()).toBe(first);
+
+    // On upgrade an unchanged Codex save might still name its parent on
+    // disk. The computer must stay until an independent copy is saved.
+    const stateFile = path.join(rest.adeHome, "cloud", "rest-save.json");
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    state.capsules["chat-1"] = `redacted-1|cli|${first}`;
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    cli.available = false;
+    expect((await rest.idleSave()).capsules).toBe(0);
+    expect(rest.saved.splice(0)).toEqual(provider === "codex" ? [false] : [false, true]);
+    cli.available = true;
+    if (provider === "codex") {
+      vi.mocked(rest.api.commitCapsule).mockResolvedValueOnce({} as never);
+      expect((await rest.idleSave()).capsules).toBe(0);
+      expect(rest.saved.splice(0)).toEqual([false]);
+    }
+    expect((await rest.idleSave()).capsules).toBe(provider === "codex" ? 1 : 0);
+    expect((await rest.idleSave()).capsules).toBe(0);
+    expect(rest.saved.splice(0)).toEqual([false, true, false, true]);
     cli.endOffset++;
     cli.available = false;
     expect((await rest.idleSave()).capsules).toBe(0);

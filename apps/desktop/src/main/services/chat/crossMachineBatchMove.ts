@@ -561,6 +561,11 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
       if (preflight.blockingErrors.length) {
         throw new Error(`Chat '${chat.title ?? chat.sessionId}': ${preflight.blockingErrors.join(" ")}`);
       }
+      // Batches import lanes before stopping individual CLIs and reading
+      // their final histories. The destination must support either format.
+      if (mode === "fork" && chat.provider === "codex" && preflight.codexPaginatedSupport !== 1) {
+        throw new Error(`Update ${BRAND.NAME} on ${machine.name} to move Codex history with this group, or move with briefs.`);
+      }
       chosenModes.set(chat.sessionId, { mode, fallbackReason });
     }
 

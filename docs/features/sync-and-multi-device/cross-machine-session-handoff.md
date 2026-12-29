@@ -244,8 +244,25 @@ offer a brief.
 
 - **Claude:** session JSONL and sidecars; the destination assigns a new UUID and
   rewrites `sessionId` and `cwd`.
-- **Codex:** the rollout JSONL installed under `CODEX_HOME/sessions/…`, then
-  `thread/fork` with `excludeTurns: true` (`.jsonl.zst` falls back to brief).
+- **Codex** uses a temporary snapshot and `thread/fork` for legacy history.
+  A paginated fork may depend on several earlier files. The source reads only
+  the turns up to each fork point from the same account and sends one complete
+  history. The destination stores a Chat copy under a new thread ID and asks
+  Codex to confirm it can find the copy. A CLI move retains the thread ID.
+  On return, DAEX keeps the original file's existing bytes and adds only new
+  turns so other forks can still read their earlier history. If a required
+  parent file is missing or inconsistent, Chat can replay its saved transcript.
+  A native CLI move stops.
+
+  Older destinations need a DAEX update to receive paginated history. Group
+  moves check support for all Codex sessions moving with full history before
+  importing any lane. A brief remains available on older computers.
+
+  Cloud refreshes older Codex saves even without another turn. When moving
+  a kept lane, an updated destination checks that the saved Codex CLI can
+  resume without its parents and matches any local history before releasing
+  the sleeping computer. Cloud cleanup also requires a current save that
+  [confirms the CLI history](../ade-cloud/README.md).
 - **OpenCode:** `session.export` → `session.import`, `session.fork`,
   `session.move`.
 

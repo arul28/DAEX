@@ -645,6 +645,11 @@ export async function findCodexRolloutPathBySessionIdAsync(
   return lookupCodexRollout(sessionId, codexHomeDir(args));
 }
 
+/** A move must distinguish an empty destination from a search with no safe winner. */
+export async function findCodexRolloutForTransfer(threadId: string, home: string, createdAt: number | null) {
+  return lookupCodexRollout(threadId, home, { createdAt });
+}
+
 async function lookupCodexRollout(
   sessionId: string,
   home: string,
@@ -661,7 +666,7 @@ async function lookupCodexRollout(
     try {
       return await fs.promises.readdir(directory, { withFileTypes: true });
     } catch (error) {
-      if (resume) throw error;
+      if (resume && !(directory === sessionsDir && (error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
       return [];
     }
   };
@@ -710,8 +715,30 @@ async function lookupCodexRollout(
   matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
   // An incomplete search or a tie has no safe winner. Let the caller
   // recover from the transcript instead of reviving an arbitrary copy.
-  if (resume && (scannedEntries > 10_000 || (matches.length > 1 && matches[0]!.mtimeMs === matches[1]!.mtimeMs))) return null;
+  if (resume && (scannedEntries > 10_000 || (matches.length > 1 && matches[0]!.mtimeMs === matches[1]!.mtimeMs))) {
+    throw new Error("DAEX couldn't determine which Codex history is current. The conversation was left in place.");
+  }
   return matches[0]?.filePath ?? null;
+}
+
+/** Bounded even for a large compressed archive. */
+export async function readCodexPrefix(file: string, size: number, max = 512 * 1024): Promise<string | null> {
+  let prefix: string;
+  if (file.endsWith(".zst")) {
+    const decompressed = await readZstdPrefix(file, size, max, max);
+    if (!decompressed) return null;
+    prefix = decompressed.text;
+  } else {
+    const handle = await fs.promises.open(file, "r");
+    try {
+      const buffer = Buffer.alloc(Math.min(max, size));
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      prefix = buffer.toString("utf8", 0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+  return prefix;
 }
 
 export function codexRolloutStartsWithThread(prefix: string, threadId: string): boolean {
@@ -739,23 +766,8 @@ export async function verifiedCodexResumePath(
     // Accept a symlinked config home, never a file or folder redirected out of it.
     const relative = path.relative(codexHome, file);
     if (!stat.isFile() || !relative.startsWith(`sessions${path.sep}`) || path.join(root, relative) !== actual) return null;
-    const max = 512 * 1024;
-    let prefix: string;
-    if (actual.endsWith(".zst")) {
-      const decompressed = await readZstdPrefix(actual, stat.size, max, max);
-      if (!decompressed) return null;
-      prefix = decompressed.text;
-    } else {
-      const handle = await fs.promises.open(actual, "r");
-      try {
-        const buffer = Buffer.alloc(Math.min(max, stat.size));
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        prefix = buffer.toString("utf8", 0, bytesRead);
-      } finally {
-        await handle.close();
-      }
-    }
-    return codexRolloutStartsWithThread(prefix, threadId) ? actual : null;
+    const prefix = await readCodexPrefix(actual, stat.size);
+    return prefix && codexRolloutStartsWithThread(prefix, threadId) ? actual : null;
   } catch {
     // An unreadable or concurrently removed rollout is never a resume target.
     return null;

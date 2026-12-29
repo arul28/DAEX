@@ -12,6 +12,7 @@ import {
   idleCleanupWhen,
   idleHeldKindOf,
   CLOUD_SAVE_CHATS_LEFT_SENTENCE,
+  CLOUD_SAVE_CODEX_CLI_SENTENCE,
   CLOUD_SAVE_FILES_LEFT_SENTENCE,
   idleHeldReasonNow,
   idleHeldWords,
@@ -306,7 +307,8 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
     && emailed >= lastEmailDue - EMAIL_SLACK_MS && now - emailed >= rule.afterLastEmailMs;
   // A held computer whose lanes aren't saved cannot be deleted yet: never send false delete warnings while unsaved.
   const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current"
-    || held.reason === CLOUD_SAVE_FILES_LEFT_SENTENCE || held.reason === CLOUD_SAVE_CHATS_LEFT_SENTENCE);
+    || held.reason === CLOUD_SAVE_FILES_LEFT_SENTENCE || held.reason === CLOUD_SAVE_CHATS_LEFT_SENTENCE
+    || held.reason === CLOUD_SAVE_CODEX_CLI_SENTENCE);
   const needsWarning = !unsaved && !announced && now >= targetDeletesAt - rule.leadMs;
   const needsEmail = !unsaved && announced && now >= emailRetryAt && (!held || now >= held.retryAt - rule.leadMs)
     && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));

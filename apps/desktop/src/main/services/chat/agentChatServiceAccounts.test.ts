@@ -3,6 +3,7 @@ import {
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createService,
+  detectAllAuth,
   fs,
   mockState,
   path,
@@ -83,10 +84,12 @@ describe("switchAccount", () => {
     }
   });
 
+  // Received in 2026, long after the creation date encoded by the UUID.
+  const threadIdToSwitch = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0033";
   function writeCodexRollout(configHome: string, threadId: string): string {
     const relative = path.join("sessions", "2026", "10", "05", `rollout-2026-10-05T00-00-00-${threadId}.jsonl`);
     fs.mkdirSync(path.dirname(path.join(configHome, relative)), { recursive: true });
-    fs.writeFileSync(path.join(configHome, relative), '{"type":"session_meta"}\n', "utf8");
+    fs.writeFileSync(path.join(configHome, relative), JSON.stringify({ type: "session_meta", payload: { id: threadId } }) + "\n");
     return relative;
   }
 
@@ -104,27 +107,60 @@ describe("switchAccount", () => {
       modelId: "openai/gpt-5.5",
       instanceId: work.id,
     });
-    chat.threadId = "thread-to-switch";
-    const rollout = writeCodexRollout(work.configHome, "thread-to-switch");
+    chat.threadId = threadIdToSwitch;
+    const rollout = writeCodexRollout(work.configHome, threadIdToSwitch);
     return { service, chat, work, personal, rollout, events, onAccountSwitched };
   }
 
-  it("moves an idle chat to another account in place, keeping its thread", async () => {
+  it("moves a fork between accounts in place without exposing later turns or breaking its descendants", async () => {
     const { service, chat, work, personal, rollout, events, onAccountSwitched } = await codexChatOnWorkAccount();
     await signIn("codex", personal.configHome, "personal@example.com");
-
+    const parent = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0022";
+    const parentPath = path.join(work.configHome, writeCodexRollout(work.configHome, parent));
+    const prefix = JSON.stringify({ type: "session_meta", ordinal: 0, payload: { id: parent, history_mode: "paginated" } })
+      + '\n{"ordinal":1,"type":"response_item","payload":{"text":"Inherited"}}\n';
+    const child = JSON.stringify({ type: "session_meta", ordinal: 2, payload: {
+      id: chat.threadId, history_mode: "paginated",
+      history_base: { thread_id: parent, end_ordinal_exclusive: 2, end_byte_offset: Buffer.byteLength(prefix) },
+    } }) + '\n{"ordinal":3,"type":"response_item","payload":{"text":"Branch"}}\n';
+    fs.writeFileSync(path.join(work.configHome, rollout), child);
+    fs.unlinkSync(parentPath);
+    const refused = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
+    expect(refused.ok).toBe(false);
+    expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(work.id);
+    expect(fs.existsSync(path.join(personal.configHome, rollout))).toBe(false);
+    fs.writeFileSync(parentPath, prefix + '{"ordinal":2,"type":"response_item","payload":{"text":"Private later turn"}}\n');
+    // An earlier version copied just the leaf and made it look newer.
+    const unverified = path.join(personal.configHome, writeCodexRollout(personal.configHome, threadIdToSwitch));
+    fs.writeFileSync(unverified, child);
+    const future = new Date(Date.now() + 60_000);
+    fs.utimesSync(unverified, future, future);
+    await expect(service.switchAccount({ sessionId: chat.id, instanceId: personal.id })).resolves.toMatchObject({ ok: false });
+    expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(work.id);
+    expect(fs.readFileSync(unverified, "utf8")).toBe(child);
+    fs.unlinkSync(unverified);
     const result = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id });
 
     expect(result).toEqual({ ok: true, instanceId: personal.id });
     expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(personal.id);
     // The new account can resume the same thread id; the old one keeps its copy.
-    expect(fs.existsSync(path.join(personal.configHome, rollout))).toBe(true);
-    expect(fs.existsSync(path.join(work.configHome, rollout))).toBe(true);
+    const copied = fs.readFileSync(path.join(personal.configHome, rollout), "utf8");
+    expect(copied).toContain("Inherited");
+    expect(copied).toContain("Branch");
+    expect(copied).not.toMatch(/history_base|Private later turn/);
+    expect(fs.readFileSync(path.join(work.configHome, rollout), "utf8")).toBe(child);
     expect(events).toContainEqual(expect.objectContaining({
       sessionId: chat.id,
       event: expect.objectContaining({ type: "session_meta_updated", instanceId: personal.id }),
     }));
     expect(onAccountSwitched).toHaveBeenCalledTimes(1);
+    const added = '{"ordinal":4,"type":"response_item","payload":{"text":"Added while away"}}\n';
+    fs.appendFileSync(path.join(personal.configHome, rollout), added);
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(work.configHome, rollout), past, past);
+    await signIn("codex", work.configHome, "work@example.com");
+    await expect(service.switchAccount({ sessionId: chat.id, instanceId: work.id })).resolves.toMatchObject({ ok: true });
+    expect(fs.readFileSync(path.join(work.configHome, rollout), "utf8")).toBe(child + added);
   });
 
   // Only an explicit switch may move this thread, even if the default holds a stale copy.
@@ -138,10 +174,11 @@ describe("switchAccount", () => {
     const store = getMachineProviderInstanceStore();
     const target = toDefault ? store.getDefault("codex") : personal;
     await signIn("codex", target.configHome, toDefault ? "default@example.com" : "personal@example.com");
-    fs.writeFileSync(path.join(work.configHome, rollout), "the real conversation\n", "utf8");
+    fs.appendFileSync(path.join(work.configHome, rollout), '{"type":"response_item","payload":{"text":"the real conversation"}}\n');
+    const newest = fs.readFileSync(path.join(work.configHome, rollout), "utf8");
     const staleCopy = path.join(store.getDefault("codex").configHome, rollout);
     fs.mkdirSync(path.dirname(staleCopy), { recursive: true });
-    fs.writeFileSync(staleCopy, "a copy from days earlier\n", "utf8");
+    fs.writeFileSync(staleCopy, newest.slice(0, newest.indexOf("\n") + 1), "utf8");
     const daysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
     fs.utimesSync(staleCopy, daysAgo, daysAgo);
     store.remove(work.id);
@@ -156,9 +193,9 @@ describe("switchAccount", () => {
 
     expect(result).toEqual({ ok: true, instanceId: target.id });
     expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(target.id);
-    expect(fs.readFileSync(path.join(target.configHome, rollout), "utf8")).toBe("the real conversation\n");
+    expect(fs.readFileSync(path.join(target.configHome, rollout), "utf8")).toBe(newest);
     // The switch keeps the thread pointer, so the next turn resumes that copy.
-    expect(readPersistedChatState(chat.id).threadId).toBe("thread-to-switch");
+    expect(readPersistedChatState(chat.id).threadId).toBe(threadIdToSwitch);
   });
 
   it.each([
@@ -226,4 +263,61 @@ describe("switchAccount", () => {
     expect(fs.existsSync(path.join(personal.configHome, sourceThread))).toBe(true);
     expect((await service.getSessionSummary(fork.session.id))?.instanceId).toBe(personal.id);
   });
+});
+
+it("restores a paginated Codex fork after its parents disappear, excluding later turns on each branch", async () => {
+  const home = path.join(tmpHomeRoot, "codex-paged");
+  process.env.CODEX_HOME = home;
+  vi.mocked(detectAllAuth).mockResolvedValue([
+    { type: "cli-subscription", cli: "codex", path: "/usr/local/bin/codex", authenticated: true, verified: true },
+  ] as any);
+  const { service } = createService();
+  const chat = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5" });
+  const root = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0011";
+  const parent = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0022";
+  const leaf = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0033";
+  chat.threadId = leaf;
+  const dir = path.join(home, "sessions", "2026", "12", "29");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = (id: string) => path.join(dir, "rollout-2026-12-29T00-00-00-" + id + ".jsonl");
+  const message = (ordinal: number, text: string) =>
+    JSON.stringify({ ordinal, type: "response_item", payload: { text } }) + "\n";
+  const header = (ordinal: number, id: string, from?: string, prefix = "") => JSON.stringify({
+    ordinal, type: "session_meta", payload: {
+      id, session_id: id, cwd: "/old/home", history_mode: "paginated",
+      ...(from ? { history_base: { thread_id: from, end_ordinal_exclusive: ordinal, end_byte_offset: Buffer.byteLength(prefix) } } : {}),
+    },
+  }) + "\n";
+  const initial = header(0, root) + message(1, "First 🐢");
+  const branch = header(2, parent, root, initial) + message(3, "Second");
+  fs.writeFileSync(file(parent), branch + message(4, "Unrelated branch"));
+  fs.writeFileSync(file(leaf), header(4, leaf, parent, branch) + message(5, "Third"));
+  const request = { sourceSessionId: chat.id, handoffId: "paged-history", targetModelId: "openai/gpt-5.5" };
+  // A missing or mismatched ancestor must leave Chat on its existing
+  // transcript replay path, never a native copy with turns missing.
+  const fallback = await service.prepareCloudRestCapsule(request);
+  expect(fallback.capsule.forkTransport).toBeUndefined();
+  fs.writeFileSync(file(root), initial.replace('"ordinal":1', '"ordinal":9'));
+  const mismatched = await service.prepareCloudRestCapsule(request);
+  expect(mismatched.capsule.forkTransport).toBeUndefined();
+  fs.writeFileSync(file(root), initial + message(2, "Unrelated parent"));
+  const { capsule } = await service.prepareCloudRestCapsule(request);
+  expect(capsule.forkTransport?.kind).toBe("codex-rollout");
+  fs.unlinkSync(file(root));
+  fs.unlinkSync(file(parent));
+  const stale = header(0, leaf) + message(1, "Stale here");
+  fs.writeFileSync(file(leaf), stale);
+  const restore = { sessionId: "restored-independent", laneId: "lane-1", modelId: request.targetModelId, title: null, envelopes: [], capsule };
+  const restored = await service.restoreSavedCloudChat(restore);
+  expect(restored.restoredWith).toBe("capsule");
+  const id = String(readPersistedChatState(restore.sessionId).threadId);
+  expect(id).not.toBe(leaf);
+  const { verifiedCodexResumePath } = await import("../externalSessions/discoverCodex");
+  const placed = await verifiedCodexResumePath(id, home, null);
+  const [first, ...body] = fs.readFileSync(placed!, "utf8").split("\n");
+  expect(JSON.parse(first)).toMatchObject({ ordinal: 0, payload: { id, session_id: id, forked_from_id: leaf, history_mode: "paginated" } });
+  expect(JSON.parse(first).payload.history_base).toBeUndefined();
+  expect(body.join("\n")).toBe(message(1, "First 🐢") + message(3, "Second") + message(5, "Third"));
+  expect(fs.readFileSync(file(leaf), "utf8")).toBe(stale);
+  expect(mockState.codexRequestPayloads.some(({ method }) => method === "turn/start")).toBe(false);
 });

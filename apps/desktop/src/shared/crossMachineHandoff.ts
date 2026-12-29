@@ -479,6 +479,7 @@ export function decodeCrossMachineDestinationPreflightResult(
     ...(record.batchMoveSupport === 1 ? { batchMoveSupport: 1 } : {}),
     ...(record.issueLinkSupport === 1 ? { issueLinkSupport: 1 } : {}),
     ...(record.cliMoveSupport === 1 ? { cliMoveSupport: 1 } : {}),
+    ...(record.codexPaginatedSupport === 1 ? { codexPaginatedSupport: 1 } : {}),
     ...(record.heldMessageSupport === 1 ? { heldMessageSupport: 1 } : {}),
   };
 }

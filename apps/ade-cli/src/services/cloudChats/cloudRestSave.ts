@@ -137,12 +137,12 @@ const GIT_TIMEOUT_MS = 15_000;
 const CAPSULE_PREPARE_MIN_MS = 2_000;
 const STATE_FILE = "rest-save.json";
 /**
- * Leads every capsule mark. A capsule saved under an older mark (before its
- * history was redacted) is sent again once, so the account keeps no
- * unredacted copy.
+ * Repack once when the saved format changes, even without new turns.
+ * All providers redact history. Codex paginated forks also need their
+ * parent turns before the original computer can go away.
  */
-const CAPSULE_MARK_VERSION = "redacted-1";
-const cliCapsuleMark = (revision: string) => `${CAPSULE_MARK_VERSION}|cli|${revision}`;
+const capsuleMarkVersion = (provider: string) => provider === "codex" ? "codex-independent-2" : "redacted-1";
+const cliCapsuleMark = (provider: string, revision: string) => `${capsuleMarkVersion(provider)}|cli|${revision}`;
 
 export type CloudRestSaveOptions = {
   /**
@@ -1168,8 +1168,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   // Live and rest saves use the same redaction, size limits, lineage, deletion
   // checks and upload marks. A live save only reads the requested session.
   const sessionWriter = (api: CloudApiClient, machineKey: string, state: RestSaveState) => {
-    // A null revision means an apparently untouched CLI with no screen.
-    const result = { complete: true, uploads: 0, cliRevisions: new Map<string, string | null>() };
+    // A null mark means an apparently untouched CLI with no screen.
+    const result = { complete: true, uploads: 0, cliCapsuleMarks: new Map<string, string | null>() };
     const projectKeyOf = new Map<AdeRuntime, string | null>();
     const projectKey = (runtime: AdeRuntime): string | null => {
       if (!projectKeyOf.has(runtime)) {
@@ -1255,7 +1255,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowParentChatId = row.orchestrationParentSessionId?.trim() || null;
         const cliRoute = isCli ? cliSessionRoute(row) : undefined;
         const revision = isCli ? cliHistoryRevision(row, window?.endOffset) : undefined;
-        if (revision) result.cliRevisions.set(row.id, revision);
+        if (revision) result.cliCapsuleMarks.set(row.id, cliCapsuleMark(row.toolType!, revision));
         const workGroup = redactedWorkGroup(row.workGroup, redactSecrets);
         const statusNote = row.statusNote ? redactSecrets(row.statusNote) : null;
         const set = JSON.stringify({
@@ -1319,7 +1319,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // Keep the last useful screen. A blank one cannot acknowledge
             // the new history, even if the capsule upload succeeded.
             if (previousMark === undefined && window?.endOffset === 0 && !row.resumeMetadata?.targetId) {
-              result.cliRevisions.set(row.id, null);
+              result.cliCapsuleMarks.set(row.id, null);
             } else {
               result.complete = false;
             }
@@ -1631,13 +1631,13 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
                 return;
               }
               modelId = summary.modelId ?? summary.model;
-              mark = `${CAPSULE_MARK_VERSION}|${summary.lastActivityAt ?? ""}|${modelId}`;
+              mark = `${capsuleMarkVersion(provider)}|${summary.lastActivityAt ?? ""}|${modelId}`;
             } else {
               provider = row.toolType === "codex" ? "codex" : "claude";
               modelId = "";
               revision = cliHistoryRevision(row, runtime.ptyService?.getTranscriptWindow(row.id)?.endOffset);
               if (!revision) return;
-              mark = cliCapsuleMark(revision);
+              mark = cliCapsuleMark(provider, revision);
             }
             if (state.capsules[row.id] === mark) return;
             // The preparation can't be stopped once it runs, so it starts only with time left, and the
@@ -1714,9 +1714,11 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               if (index === 0) uploadId = put.uploadId ?? null;
             }
             if (timeLeft() <= 0) throw new Error("The save ran out of time before this capsule was committed.");
-            await api.commitCapsule(machineKey, row.id, {
+            const verifyCli = !isChat && provider === "codex" && transportKind === "codex-rollout";
+            const committed = await api.commitCapsule(machineKey, row.id, {
               instanceId,
               ...(uploadId ? { uploadId } : {}),
+              ...(verifyCli ? { codexCliVerified: true } : {}),
               parts: parts.length,
               bytes: bytes.byteLength,
               provider,
@@ -1724,6 +1726,13 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               laneId: row.laneId ?? null,
               sessionKind: isChat ? "chat" : "cli",
             }, { timeoutMs: timeLeft() });
+            // An older server may accept the bytes without recording the
+            // confirmation. Retry even if the terminal screen never changes.
+            if (verifyCli && !committed?.codexCliVerified) {
+              copiesSaved = false;
+              report.skipped += 1;
+              return;
+            }
             state.capsules[row.id] = mark;
             report.capsules += 1;
           } catch (error) {
@@ -1850,9 +1859,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     // Never authorize deletion after the terminal advanced between the two
     // uploads, or when the first screen has no usable history yet. A CLI
     // can discover its native id during preparation, after we listed it.
-    for (const [id, revision] of result.cliRevisions) {
-      const expected = revision === null ? undefined : cliCapsuleMark(revision);
-      if (state.capsules[id] !== expected) copiesSaved = false;
+    for (const [id, mark] of result.cliCapsuleMarks) {
+      if (state.capsules[id] !== (mark ?? undefined)) copiesSaved = false;
     }
     // A terminal gone from the list no longer needs its mark.
     const kept = new Set(terminals.map(({ row }) => row.id));

@@ -230,7 +230,7 @@ func cloudIgnoredFilesList(_ ignored: CloudPhoneAccount.IdleCleanup.IgnoredFiles
 /// server's contract). The server decides the kind; a missing or unknown one
 /// reads as `open_once`. Nil for an entry that isn't held.
 struct CloudIdleHeldWords: Equatable {
-  static let kinds: Set<String> = ["too_large", "account_full", "staged_only", "submodule", "no_commit", "fix_named", "stop_agent", "none", "open_once"]
+  static let kinds: Set<String> = ["too_large", "account_full", "staged_only", "submodule", "no_commit", "fix_named", "stop_agent", "codex_cli", "none", "open_once"]
   static let confirmLabel = "Delete computer"
 
   let kind: String
@@ -292,17 +292,19 @@ struct CloudIdleHeldWords: Equatable {
 
     let lost = list ?? (ignored == nil || missedLanes ? "such as .env" : nil)
     confirmTitle = "Delete \(subject) without saving its work?"
+    let warning = kind == "codex_cli" ? " Deleting this computer may permanently erase part of a Codex CLI conversation." : ""
     if laneName != nil {
       let branch = entry.branch.flatMap { nonEmptyTrimmed($0) } ?? "the lane's branch"
-      confirmBody = "You permanently lose changes you haven't pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay."
+      confirmBody = "You permanently lose changes you haven't pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). "
+        + (kind == "codex_cli" ? "The lane and its saved chats stay." : "The lane and its chats stay.") + warning
     } else {
-      confirmBody = "You permanently lose any unpushed work\(lost.map { ", with files git ignores (\($0))" } ?? "")."
+      confirmBody = "You permanently lose any unpushed work\(lost.map { ", with files git ignores (\($0))" } ?? "")." + warning
     }
   }
 
   /// The toast after "Delete anyway" worked.
   var deletedTitle: String { "Deleted \(subject)." }
-  var deletedDetail: String? { hasLane ? "The lane and its chats stay. Your next message makes a new computer." : nil }
+  var deletedDetail: String? { hasLane ? "The lane and its saved chats stay. Your next message makes a new computer." : nil }
 
   private static func action(_ kind: String, hasLane: Bool) -> String {
     switch kind {
@@ -313,6 +315,7 @@ struct CloudIdleHeldWords: Equatable {
     case "no_commit": return "Open the lane and make its first commit, or delete it anyway."
     case "fix_named": return "Open the lane and fix what Why? names, or delete it anyway."
     case "stop_agent": return "Open the lane and stop its agent, or delete it anyway."
+    case "codex_cli": return "Update \(Brand.name) and open the computer to finish saving Codex CLI history."
     case "none": return "Delete it anyway, or keep it."
     default:
       return hasLane

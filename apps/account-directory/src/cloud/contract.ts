@@ -1199,6 +1199,7 @@ export type CloudIdleHeldKind =
   | "no_commit"
   | "fix_named"
   | "open_once"
+  | "codex_cli"
   | "stop_agent"
   | "none";
 
@@ -2017,6 +2018,7 @@ export const CLOUD_SAVE_ADE_TOO_OLD_SENTENCE = `This computer's ${BRAND.NAME} is
 // The save worked, but doesn't say that it has everything (`deleteGate.ts`).
 export const CLOUD_SAVE_FILES_LEFT_SENTENCE = `The last save doesn't include the files that Git ignores, such as .env. ${BRAND.NAME} saves them after it updates, the next time this is used and rests.`;
 export const CLOUD_SAVE_CHATS_LEFT_SENTENCE = `The last save doesn't include every chat. ${BRAND.NAME} saves them the next time this is used and rests.`;
+export const CLOUD_SAVE_CODEX_CLI_SENTENCE = `Part of a Codex CLI conversation may still be on this computer. Update ${BRAND.NAME}, wake the computer and let it save again. If the CLI is archived, restore it first.`;
 export const CLOUD_SAVE_UNREACHABLE_SENTENCE = `${BRAND.CLOUD_NAME} couldn't reach the computer to check its saved work.`;
 
 /**
@@ -2041,7 +2043,7 @@ const knownSentencesNow = (): ReadonlyArray<readonly [RegExp, string]> => (known
   CLOUD_BACKUP_NOT_SAVED_SENTENCE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_TOO_LARGE_SENTENCE, CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
   CLOUD_BACKUP_STAGED_ONLY_SENTENCE, CLOUD_BACKUP_SUBMODULE_SENTENCE, CLOUD_BACKUP_NO_COMMIT_SENTENCE, CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE,
   CLOUD_BACKUP_MISSING_FOLDER_SENTENCE, CLOUD_BACKUP_SAVE_STOPPED_SENTENCE, CLOUD_BACKUP_UNTIL_THEN_SUFFIX, CLOUD_SAVE_PREPARE_FAILED_SENTENCE,
-  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE, CLOUD_SAVE_FILES_LEFT_SENTENCE, CLOUD_SAVE_CHATS_LEFT_SENTENCE,
+  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE, CLOUD_SAVE_FILES_LEFT_SENTENCE, CLOUD_SAVE_CHATS_LEFT_SENTENCE, CLOUD_SAVE_CODEX_CLI_SENTENCE,
 ].map((sentence) => [new RegExp(underEitherName(sentence), "g"), sentence] as const));
 
 /** A stored reason in today's words: each sentence DAEX stored under the old name reads with the current one. */
@@ -2061,6 +2063,7 @@ const idleHeldMarksNow = (): ReadonlyArray<readonly [string, CloudIdleHeldKind]>
   [`${BRAND.NAME} couldn't reach GitHub to check this lane's work.`, "none"],
   [CLOUD_BACKUP_TOO_LARGE_SENTENCE, "too_large"],
   [CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE, "account_full"],
+  [CLOUD_SAVE_CODEX_CLI_SENTENCE, "codex_cli"],
   [CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "staged_only"],
   [CLOUD_BACKUP_SUBMODULE_SENTENCE, "submodule"],
   [CLOUD_BACKUP_NO_COMMIT_SENTENCE, "no_commit"],
@@ -2097,6 +2100,7 @@ function idleHeldAction(kind: CloudIdleHeldKind, hasLane: boolean): string {
     case "no_commit": return "Open the lane and make its first commit, or delete it anyway.";
     case "fix_named": return "Open the lane and fix what Why? names, or delete it anyway.";
     case "stop_agent": return "Open the lane and stop its agent, or delete it anyway.";
+    case "codex_cli": return `Update ${BRAND.NAME} and open the computer to finish saving Codex CLI history.`;
     case "none": return "Delete it anyway, or keep it.";
     case "open_once": return hasLane ? `Open the lane once so ${BRAND.NAME} can save its work, or delete it anyway.` : `Use it once so ${BRAND.NAME} can save its work, or delete it anyway.`;
   }
@@ -2154,10 +2158,12 @@ export function idleHeldWords(
   ];
   const branch = entry.branch?.trim() || null;
   const lost = !ignored || (!list && ignored.incomplete) ? "such as .env" : list;
-  const body = laneName
+  const historyAtRisk = kind === "codex_cli";
+  const body = (laneName
     ? `You permanently lose changes you haven't pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
-      + "The lane and its chats stay."
-    : `You permanently lose any unpushed work${lost ? `, with files git ignores (${lost})` : ""}.`;
+      + (historyAtRisk ? "The lane and its saved chats stay." : "The lane and its chats stay.")
+    : `You permanently lose any unpushed work${lost ? `, with files git ignores (${lost})` : ""}.`)
+    + (historyAtRisk ? " Deleting this computer may permanently erase part of a Codex CLI conversation." : "");
   return {
     title: `${BRAND.NAME} didn't delete ${subject} because it couldn't save its work.`,
     action: idleHeldAction(kind, laneName != null),
@@ -3626,6 +3632,8 @@ export type CloudCapsuleCommit = {
   transportKind: string;
   laneId: string | null;
   sessionKind: "chat" | "cli";
+  /** This particular Codex CLI upload includes all inherited turns. */
+  codexCliVerified?: boolean;
 };
 
 export type CloudCapsuleManifest = Omit<CloudCapsuleCommit, "instanceId" | "uploadId"> & { machineKey: string; chatId: string; createdAt: number };

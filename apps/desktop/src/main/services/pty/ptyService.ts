@@ -11939,6 +11939,12 @@ export function createPtyService({
             err: spawnHelperRepair.error,
           });
         }
+        // A move can begin while an ended CLI is resolving its provider.
+        // Recheck the source before spawning. The destination's own move
+        // launch has a beforeLaunch hook and restores its original row.
+        if (existingSession && !internal.beforeLaunch && movedAwayCliLock?.(sessionId)) {
+          throw markExpected(ptySendPreDeliveryError("This CLI continues on another machine."), "user");
+        }
         const ptyLib = loadPty();
         // Only Claude CLI running as root with Full access needs the sandbox flag.
         const spawnEnv = isClaudeTrackedCliToolType(toolTypeHint) && claudeRootRuleApplies(launchEnv) && rootFullAccessAllowed()
@@ -14859,6 +14865,11 @@ export function createPtyService({
     hasLivePty(sessionId: string): boolean {
       if (!sessionId) return false;
       return liveEntryBySessionId(sessionId) != null;
+    },
+
+    /** A hosted resume can have spawned but still be waiting for its first ready message. */
+    isCliResumePending(sessionId: string): boolean {
+      return resumeRuntimeFlights.has(sessionId) || relaunchingCliSessions.has(sessionId);
     },
 
     /**

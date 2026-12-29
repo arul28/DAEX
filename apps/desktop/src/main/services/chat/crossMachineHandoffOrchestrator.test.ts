@@ -259,63 +259,33 @@ function createHarness(options: { permissionLevel?: string; turnActive?: boolean
 }
 
 function createBatchHarness() {
+  let supportsPaginated = false;
+  const baseChat = {
+    parentSessionId: null,
+    spawnKind: "subagent" as const,
+    isWorkChat: true,
+    turnActive: false,
+    awaitingInput: false,
+    permissionLevel: "full-auto",
+    provider: "claude",
+    model: "anthropic/claude-opus-5-5",
+    modelId: "anthropic/claude-opus-5-5",
+  };
   const chats = [
     {
+      ...baseChat,
       sessionId: "chat-child",
       laneId: "lane-child",
       parentSessionId: "chat-parent",
       spawnKind: "peer" as const,
-      isWorkChat: true,
-      turnActive: false,
-      awaitingInput: false,
-      permissionLevel: "full-auto",
-      provider: "claude",
-      model: "anthropic/claude-opus-5-5",
-      modelId: "anthropic/claude-opus-5-5",
+      provider: "codex",
+      model: "openai/gpt-5.5",
+      modelId: "openai/gpt-5.5",
       title: "Child task",
     },
-    {
-      sessionId: "chat-other",
-      laneId: "lane-other",
-      parentSessionId: null,
-      spawnKind: "subagent" as const,
-      isWorkChat: true,
-      turnActive: false,
-      awaitingInput: false,
-      permissionLevel: "full-auto",
-      provider: "claude",
-      model: "anthropic/claude-opus-5-5",
-      modelId: "anthropic/claude-opus-5-5",
-      title: "Other task",
-    },
-    {
-      sessionId: "chat-parent",
-      laneId: "lane-child",
-      parentSessionId: null,
-      spawnKind: "subagent" as const,
-      isWorkChat: true,
-      turnActive: false,
-      awaitingInput: false,
-      permissionLevel: "full-auto",
-      provider: "claude",
-      model: "anthropic/claude-opus-5-5",
-      modelId: "anthropic/claude-opus-5-5",
-      title: "Parent task",
-    },
-    {
-      sessionId: "chat-away",
-      laneId: "lane-other",
-      parentSessionId: null,
-      spawnKind: "subagent" as const,
-      isWorkChat: true,
-      turnActive: false,
-      awaitingInput: false,
-      permissionLevel: "full-auto",
-      provider: "claude",
-      model: "anthropic/claude-opus-5-5",
-      modelId: "anthropic/claude-opus-5-5",
-      title: "Already moved task",
-    },
+    { ...baseChat, sessionId: "chat-other", laneId: "lane-other", title: "Other task" },
+    { ...baseChat, sessionId: "chat-parent", laneId: "lane-child", title: "Parent task" },
+    { ...baseChat, sessionId: "chat-away", laneId: "lane-other", title: "Already moved task" },
   ];
   const lanes = [
     { laneId: "lane-child", name: "Child lane", branchRef: "feature/child" },
@@ -361,6 +331,7 @@ function createBatchHarness() {
             result: {
               ...READY_PREFLIGHT,
               batchMoveSupport: 1,
+              ...(supportsPaginated ? { codexPaginatedSupport: 1 } : {}),
               gitBundleSupport: true,
               forkHandoffSupport: { supported: true },
             },
@@ -485,7 +456,7 @@ function createBatchHarness() {
           source: {
             machineName: "MacBook",
             sessionId: sourceChat.sessionId,
-            provider: "claude",
+            provider: sourceChat.provider,
             model: sourceChat.model,
             title: sourceChat.title,
             laneName: sourceLane.name,
@@ -521,6 +492,7 @@ function createBatchHarness() {
     orchestrator,
     accepted,
     laneImportCalls,
+    upgradeReceiver: () => { supportsPaginated = true; },
     record: (batchId: string) => persistedBatches.get(batchId) ?? null,
     markChatContinuedElsewhere: (sessionId: string) => persistedMoves.set(sessionId, {
       record: {
@@ -556,12 +528,17 @@ describe("cross-machine move orchestrator", () => {
   it("resumes batch trees in dependency order while an unknown branch leaves unrelated work moving", async () => {
     const h = createBatchHarness();
     h.markChatContinuedElsewhere("chat-away");
-    const started = await h.orchestrator.startBatch({
+    const start = () => h.orchestrator.startBatch({
       machine: "Mac Studio",
       allWorkOnThisMachine: true,
       mode: "fork",
       includeChanges: false,
     }, { requestedBy: "user" });
+    await expect(start()).rejects.toThrow(/Codex history/);
+    expect(h.laneImportCalls).toHaveLength(0);
+    expect(h.accepted).toHaveLength(0);
+    h.upgradeReceiver();
+    const started = await start();
 
     const partial = await h.waitFor(started.batchId, (record) => record.state === "partial");
     const stateById = Object.fromEntries(partial.items.map((item) => [item.id, item.state]));

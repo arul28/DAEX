@@ -1168,6 +1168,15 @@ for the current branch tips.
   finishes and all Git copies stay. Staged versions are handled separately.
   Eligible ignored files go to the 30-day undo when cleanup runs. Shared
   main-folder files stay while a sibling needs them.
+- **Codex CLI history before removal.** Earlier saves could copy a fork
+  without the files it needed to resume. When a computer holds a saved
+  Codex CLI and its conversations must be kept, cleanup checks each
+  committed upload, including archived sessions. A complete save names
+  its own upload in `cloud_fork_capsules.codex_cli_verified_key` (migration
+  0174). An older server cannot confirm it, so the computer retries next
+  time. For an older save, update DAEX, wake the computer, restore any
+  archived CLI and let it save again. Chat has a separate transcript
+  it can replay.
 - **One gate decides every delete of a computer** (`deleteThroughGate`,
   `cloud/deleteGate.ts`, whose header lists every proof it takes). First the
   claim, then the proof, read by the gate itself, then the delete. A computer

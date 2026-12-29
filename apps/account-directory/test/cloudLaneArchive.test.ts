@@ -9,6 +9,7 @@ import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackup
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { CloudProviderError, type CloudEvent, type CloudProvider } from "../src/cloud/provider";
 import { deleteComputerAsAsked } from "../src/cloud/routes";
+import { deleteSessionCopy } from "../src/cloud/sessionCopies";
 import { goneFromProviderStatements, ownedComputer, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -73,6 +74,12 @@ beforeEach(() => {
 
 it("frees an archived lane's computer once it rests with everything saved, and keeps the lane as archived", async () => {
   failedLaunch();
+  // The additional proof only applies to a Codex CLI on the computer being freed.
+  exec(`insert into cloud_fork_capsules
+    (user_id, machine_key, chat_id, instance_id, provider, session_kind, r2_key, committed_at, created_at, updated_at) values
+    ('user-1', 'key-a', 'chat', 'abcde12345', 'codex', 'chat', 'chat', 1, 1, 1),
+    ('user-1', 'key-a', 'term', 'abcde12345', 'claude', 'cli', 'term', 1, 1, 1),
+    ('user-1', 'other', 'other', 'otherbox', 'codex', 'cli', 'other', 1, 1, 1)`);
   await report(REPORT, NOW - 5);
   await tick();
   expect(deleted).toEqual([]);
@@ -128,8 +135,38 @@ it("archives a sleeping lane at once, and its computer goes only when its last s
     await tick();
     expect(deleted, why).toEqual([]);
   }
+  // A pre-upgrade save can have all the files and a Codex CLI copy that
+  // still needs its parents on disk. A previous good report cannot vouch for it.
+  exec(`insert into cloud_fork_capsules
+    (user_id, machine_key, chat_id, instance_id, provider, session_kind, r2_key, committed_at, created_at, updated_at)
+    values ('user-1', 'old-key', 'fork', 'abcde12345', 'codex', 'cli', 'fork', 1, 1, 1)`);
+  await report(REPORT, null);
+  await rest(REPORT);
+  expect(await archive("lane-1", true)).toBe(200);
+  expect(stays).toContain("Codex CLI");
+  expect(deleted).toEqual([]);
+  // An archived CLI can be skipped at the next save. Neither the new
+  // report nor confirmation for a replaced upload can cover this one.
+  exec("update cloud_fork_capsules set codex_cli_verified_key='previous' where chat_id='fork'");
   await report(NEXT_REPORT, null);
   await rest(NEXT_REPORT);
+  expect(await archive("lane-1", true)).toBe(200);
+  expect(stays).toContain("Codex CLI");
+  expect(deleted).toEqual([]);
+  // A newly registered machine key can replace its own older save. An
+  // unverified second CLI still holds this computer after removing just its screen.
+  exec(`insert into cloud_fork_capsules
+    (user_id, machine_key, chat_id, instance_id, provider, session_kind, r2_key, codex_cli_verified_key, committed_at, created_at, updated_at)
+    values ('user-1', 'key-a', 'fork', 'abcde12345', 'codex', 'cli', 'current', 'current', 2, 2, 2),
+           ('user-1', 'key-a', 'second', 'abcde12345', 'codex', 'cli', 'older', null, 2, 2, 2)`);
+  exec(`insert into cloud_session_copies (user_id, machine_key, session_id, instance_id, lane_id, kind, r2_key, updated_at)
+    values ('user-1', 'key-a', 'second', 'abcde12345', 'lane-1', 'cli', 'screen', 2)`);
+  expect(await archive("lane-1", true)).toBe(200);
+  expect(stays).toContain("Codex CLI");
+  expect(await deleteSessionCopy(env, "user-1", "key-a", "second")).toBe(true);
+  expect(await archive("lane-1", true)).toBe(200);
+  expect(stays).toContain("Codex CLI");
+  exec("update cloud_fork_capsules set codex_cli_verified_key=r2_key where chat_id='second'");
   expect(await archive("lane-1", true)).toBe(200);
   expect([deleted, stays]).toEqual([["abcde12345"], undefined]);
   expect((await kept()).map(([laneId, at]) => [laneId, at != null])).toEqual([["lane-1", true]]);

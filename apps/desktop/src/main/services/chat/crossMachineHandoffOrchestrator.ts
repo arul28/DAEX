@@ -1058,7 +1058,15 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         ...(prepared.capsule.cli ? { cliToolType: prepared.capsule.cli.toolType } : {}),
       },
     };
-    let preflight = await callPreflight(transport, input);
+    const history = prepared.capsule.cli?.conversation ?? prepared.capsule.forkTransport;
+    const checkDestination = async () => {
+      const result = await callPreflight(transport, input);
+      if (!result.blockingErrors.length && history?.codexPaginated && result.codexPaginatedSupport !== 1) {
+        throw new Error(`Update ${BRAND.NAME} on ${persisted.record.targetMachineName} to move this Codex history, or send a brief.`);
+      }
+      return result;
+    };
+    let preflight = await checkDestination();
     // A clean lane there that is only behind is safe to fast-forward: the
     // destination re-checks everything and only ever runs `merge --ff-only`.
     if (!preflight.blockingErrors.length && preflight.laneFastForward && !prepared.capsule.gitBundle && !prepared.capsule.batchMove) {
@@ -1069,7 +1077,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         args: { laneId: preflight.laneFastForward.laneId, expectedHead: prepared.capsule.source.headSha },
         timeoutMs: PREFLIGHT_TIMEOUT_MS,
       });
-      preflight = await callPreflight(transport, input);
+      preflight = await checkDestination();
     }
     // An older destination would accept the capsule and drop the changes, so
     // the absence of an explicit `true` refuses rather than degrades.

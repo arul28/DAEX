@@ -113,6 +113,23 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await box.ids()).toEqual(["child", "grandchild", "main", "peer", "stray"]);
   });
 
+  it("retires a CLI's saved history and abandoned upload only on confirmation, even after the screen was removed", async () => {
+    const box = await sleepingComputer();
+    box.exec(`insert into cloud_fork_capsules
+      (user_id, machine_key, chat_id, instance_id, session_kind, provider, r2_key, pending_r2_key, committed_at, created_at, updated_at)
+      values ('user-1', 'mk-1', 'cli-old', 'inst1', 'cli', 'codex', 'committed/', 'pending/', 1, 1, 2)`);
+    box.exec(`insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, updated_at)
+      values ('user-1', 'mk-1', 'cli-old', ?, ?)`, NOW, NOW);
+    const parts = ["committed/part/1", "pending/part/1", "new/part/1"];
+    for (const key of parts) box.r2.store.set(key, new Uint8Array(1));
+    const confirm = (updatedAt: number) => box.call("POST", "/applied", { applied: [{ sessionId: "cli-old", updatedAt }] });
+    await confirm(NOW - 1);
+    expect(parts.map(key => box.r2.store.has(key))).toEqual([true, true, true]);
+    await confirm(NOW);
+    expect(parts.map(key => box.r2.store.has(key))).toEqual([false, false, true]);
+    expect(await box.env.DB.prepare("select 1 from cloud_fork_capsules where chat_id = 'cli-old'").first()).toBeNull();
+  });
+
   it("keeps a deleted chat hidden until its computer answers for that exact change, then removes its copies", async () => {
     const box = await sleepingComputer();
     await box.call("POST", "", { sessionIds: ["main"], edit: { title: "Renamed" } });

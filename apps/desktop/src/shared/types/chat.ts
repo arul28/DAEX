@@ -6456,6 +6456,8 @@ export type AgentChatCrossMachineForkTransport = {
   /** Source provider session/thread id the destination forks from. */
   nativeSessionId: string;
   kind: "claude-jsonl" | "codex-rollout" | "opencode-export" | "droid-jsonl";
+  /** Codex paginated history requires an independent copy on the destination. */
+  codexPaginated?: true;
   mainFile: {
     name: string;
     contentBase64Gzip: string;
@@ -6581,6 +6583,8 @@ export type AgentChatCrossMachineDestinationPreflightResult = {
    * source refuses a CLI move unless this is 1.
    */
   cliMoveSupport?: 1;
+  /** Can install independent Codex history and preserve fork offsets on return. */
+  codexPaginatedSupport?: 1;
   /** Imports structured issue links and PR settings before launch. */
   issueLinkSupport?: 1;
   /**

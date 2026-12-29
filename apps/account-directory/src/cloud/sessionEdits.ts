@@ -13,6 +13,7 @@ import type { CloudWaitUntil } from "./analytics";
 import { deleteSavedChat, isoTimeOf, leadStaysOpen, patchChatSummary, savedLeadIds, unavailable, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
+import { deleteCapsule } from "./forkCapsules";
 import type { CloudProvider } from "./provider";
 import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, borrowedNotReleased, chatsOnOwnMachines, releaseBorrowedComputersForChats, type RunnerReleaseRuntime } from "./runnerComputers";
 import { userKeys, type UserKeys } from "./seal";
@@ -98,6 +99,12 @@ async function withSubagents(env: CloudEnv, userId: string, chatId: string, now:
 
 async function deleteCopies(env: CloudEnv, userId: string, machineKey: string, sessionId: string): Promise<boolean> {
   const chat = await deleteSavedChat(env, userId, machineKey, sessionId, { followMove: false });
+  // Only a confirmed session deletion retires a CLI's committed history
+  // and any abandoned upload. Removing just its saved screen must leave
+  // both the conversation and the computer's cleanup hold intact.
+  if (!chat && !await deleteCapsule(env, userId, machineKey, sessionId, { onlyCli: true })) {
+    throw new Error("The CLI history changed while deleting the session. Try again.");
+  }
   const session = await deleteSessionCopy(env, userId, machineKey, sessionId);
   return chat || session;
 }
@@ -107,7 +114,8 @@ async function copyKeys(env: CloudEnv, userId: string, sessionId: string): Promi
   const rows = (await env.DB.prepare(`
     select machine_key from cloud_chat_copies where user_id = ? and chat_id = ?
     union select machine_key from cloud_session_copies where user_id = ? and session_id = ?
-  `).bind(userId, sessionId, userId, sessionId).all<{ machine_key: string }>()).results ?? [];
+    union select machine_key from cloud_fork_capsules where user_id = ? and chat_id = ? and session_kind = 'cli'
+  `).bind(userId, sessionId, userId, sessionId, userId, sessionId).all<{ machine_key: string }>()).results ?? [];
   return rows.map((row) => row.machine_key);
 }
 

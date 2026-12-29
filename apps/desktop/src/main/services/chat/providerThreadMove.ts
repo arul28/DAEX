@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { findCodexRolloutPathBySessionId, findCodexRolloutPathBySessionIdAsync } from "../externalSessions/discoverCodex";
-import { findCodexThreadRolloutPath, findCodexThreadRolloutPaths, uuidV7TimestampMs } from "./codexSubagentUsage";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
+import { findCodexRolloutForTransfer, findCodexRolloutPathBySessionId, readCodexPrefix } from "../externalSessions/discoverCodex";
+import { findCodexThreadRolloutPath, uuidV7TimestampMs } from "./codexSubagentUsage";
+import { CODEX_HEADER_MAX, codexHistoryHeader, extendCodexRollout, nextCodexOrdinal, portableCodexRollout, publishCodexRollout } from "./codexPortableRollout";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 
 /**
@@ -20,8 +24,8 @@ import { isPathInside, pathsEqual } from "../shared/pathCompare";
  * same thread id. The source stays in place, so the old account can still
  * resume it later.
  *
- * The target is replaced when it exists: a chat that moved away and back
- * carries an older copy there, and the source is the newer one.
+ * A paginated Codex fork may reference earlier files by byte offset. Carry
+ * just the inherited turns and preserve the exact local prefix on return.
  */
 export type ProviderThreadMoveArgs = {
   provider: "claude" | "codex";
@@ -215,6 +219,12 @@ export async function moveNewestProviderThread<T extends { configHome: string }>
       { configHome: to },
       ...args.homes.filter((home) => !pathsEqual(path.resolve(home.configHome), to)),
     ]);
+    if (newest && pathsEqual(path.resolve(newest.home.configHome), to)) {
+      // An older switch may have copied just the leaf. Its fresh timestamp
+      // does not mean this account can actually resume it.
+      if (args.provider === "codex") await verifyAccountRollout(newest.filePath, to, args.threadId);
+      return { ok: true, targetPath: newest.filePath, targetExisted: true, source: null };
+    }
   } catch (error) {
     return { ok: false, reason: "copy_failed", message: error instanceof Error ? error.message : String(error) };
   }
@@ -226,9 +236,6 @@ export async function moveNewestProviderThread<T extends { configHome: string }>
       message: `${providerName} thread ${args.threadId} is not in any account folder on this computer.`,
     };
   }
-  if (pathsEqual(path.resolve(newest.home.configHome), to)) {
-    return { ok: true, targetPath: newest.filePath, targetExisted: true, source: null };
-  }
   const moved = await moveProviderThread({
     provider: args.provider,
     threadId: args.threadId,
@@ -239,23 +246,9 @@ export async function moveNewestProviderThread<T extends { configHome: string }>
   return moved.ok ? { ...moved, source: newest.home as T } : moved;
 }
 
-/**
- * A Codex rollout by thread id in one home. A v7 id names its creation day,
- * so only that day folder (and its neighbours) is listed; an older id needs
- * the full history walk. When one home holds more than one copy (a `.jsonl`
- * beside a `.jsonl.zst`), the newest one: a move must not copy the older.
- */
-async function findCodexRollout(configHome: string, threadId: string): Promise<string | null> {
-  const id = threadId.trim();
-  if (uuidV7TimestampMs(id) == null) return await findCodexRolloutPathBySessionIdAsync(id, { env: { CODEX_HOME: configHome } });
-  const candidates = findCodexThreadRolloutPaths(configHome, id);
-  if (candidates.length <= 1) return candidates[0] ?? null;
-  let newest: { filePath: string; mtimeMs: number } | null = null;
-  for (const filePath of candidates) {
-    const stat = await fs.promises.stat(filePath).catch(() => null);
-    if (stat && (!newest || stat.mtimeMs > newest.mtimeMs)) newest = { filePath, mtimeMs: stat.mtimeMs };
-  }
-  return newest?.filePath ?? null;
+// A CLI restored later can live weeks after its UUID's creation date.
+function findCodexRollout(configHome: string, threadId: string) {
+  return findCodexRolloutForTransfer(threadId, configHome, uuidV7TimestampMs(threadId));
 }
 
 async function moveClaudeThread(args: ProviderThreadMoveArgs): Promise<ProviderThreadMoveResult> {
@@ -296,6 +289,98 @@ async function moveClaudeThread(args: ProviderThreadMoveArgs): Promise<ProviderT
   return { ok: true, targetPath, targetExisted };
 }
 
+// A local switch has no sync envelope. Bound the two in-memory histories,
+// leaving the existing file copy path intact for ordinary standalone files.
+const LOCAL_FORK_BYTES = 128 * 1024 * 1024;
+
+async function inspectRollout(file: string, id: string) {
+  const stat = await fs.promises.lstat(file);
+  if (!stat.isFile()) throw new Error("The Codex conversation isn't a regular file.");
+  const prefix = await readCodexPrefix(file, stat.size, CODEX_HEADER_MAX + 1);
+  if (!prefix) throw new Error("The Codex conversation couldn't be read.");
+  const header = codexHistoryHeader(Buffer.from(prefix), id).header;
+  // Legacy rollouts have no external dependencies. Even a very large
+  // compressed legacy archive can go straight through copyFile.
+  if (header.payload.history_mode !== "paginated") return null;
+  return { file, stat, dependent: Boolean(header.payload.history_base) };
+}
+
+type Paginated = NonNullable<Awaited<ReturnType<typeof inspectRollout>>>;
+
+async function readAccountRollout({ file, stat }: Paginated, home: string, id: string) {
+  if (stat.size > LOCAL_FORK_BYTES) throw new Error("This Codex fork is too large to copy safely. Continue on the original account.");
+  const bytes = await fs.promises.readFile(file);
+  if (bytes.length !== stat.size) throw new Error("The Codex conversation changed during the switch. Try again.");
+  const original = file.endsWith(".zst")
+    ? await promisify(zlib.zstdDecompress)(bytes, { maxOutputLength: LOCAL_FORK_BYTES })
+    : bytes;
+  const { content } = await portableCodexRollout(original, id, home, LOCAL_FORK_BYTES);
+  return { original, content };
+}
+
+// Standalone threads need no flattening. Compare and check one record at a
+// time, including in compressed archives larger than the fork memory budget.
+async function* standaloneRecords(file: string, id: string) {
+  const stream = fs.createReadStream(file);
+  const input = file.endsWith(".zst") ? stream.compose(zlib.createZstdDecompress()) : stream;
+  let ordinal: number | undefined;
+  const fragments: Buffer[] = [];
+  let pending = 0;
+  for await (const chunk of input) {
+    let start = 0;
+    while (start < chunk.length) {
+      const end = chunk.indexOf(10, start);
+      if (end === -1) {
+        fragments.push(chunk.subarray(start));
+        pending += chunk.length - start;
+        if (pending > LOCAL_FORK_BYTES) throw new Error("A Codex history record is too large to check.");
+        break;
+      }
+      const part = chunk.subarray(start, end + 1);
+      const line: Buffer = pending ? Buffer.concat([...fragments, part]) : part;
+      fragments.length = pending = 0;
+      if (ordinal == null) {
+        const { header } = codexHistoryHeader(line, id);
+        if (header.payload.history_base || header.ordinal !== 0) throw new Error("The Codex history changed during the switch.");
+        ordinal = 0;
+      } else ordinal = nextCodexOrdinal(line, 0, line.length - 1, ordinal);
+      yield line;
+      start = end + 1;
+    }
+  }
+  if (pending || ordinal == null) throw new Error("The Codex conversation is incomplete. Try again when its turn ends.");
+}
+
+async function verifyAccountRollout(file: string, home: string, id: string) {
+  const source = await inspectRollout(file, id);
+  if (source?.dependent) await readAccountRollout(source, home, id);
+  else if (source) for await (const _line of standaloneRecords(file, id)) { /* validate to the last record */ }
+}
+
+async function copyStandalone(source: Paginated, target: string, before: fs.Stats | null, id: string) {
+  const local = before ? standaloneRecords(target, id) : null;
+  let extendsLocal = false;
+  try {
+    for await (const line of standaloneRecords(source.file, id)) {
+      const prior = await local?.next();
+      if (!prior || prior.done) extendsLocal = true;
+      else if (!line.equals(prior.value)) throw new Error("The two accounts have different Codex histories. Both were kept.");
+    }
+    if (!extendsLocal && local) for await (const _line of local) { /* check the newer local suffix */ }
+  } finally {
+    await local?.return(undefined);
+  }
+  if (!extendsLocal) return;
+  await publishCodexRollout(target, async (staging) => {
+    if (source.file.endsWith(".zst") === target.endsWith(".zst")) {
+      await fs.promises.copyFile(source.file, staging, fs.constants.COPYFILE_EXCL);
+    } else {
+      const codec = target.endsWith(".zst") ? zlib.createZstdCompress() : zlib.createZstdDecompress();
+      await pipeline(fs.createReadStream(source.file), codec, fs.createWriteStream(staging, { flags: "wx", mode: 0o600 }));
+    }
+  }, before, source);
+}
+
 async function moveCodexThread(args: ProviderThreadMoveArgs): Promise<ProviderThreadMoveResult> {
   const sourcePath = await findCodexRollout(args.fromConfigHome, args.threadId);
   if (!sourcePath) {
@@ -312,12 +397,32 @@ async function moveCodexThread(args: ProviderThreadMoveArgs): Promise<ProviderTh
   const existingTarget = await findCodexRollout(args.toConfigHome, args.threadId);
   const comparisonPath = existingTarget ?? targetPath;
   if (await destinationIsNewer(sourcePath, comparisonPath)) {
+    await verifyAccountRollout(comparisonPath, args.toConfigHome, args.threadId);
     return { ok: true, targetPath: comparisonPath, targetExisted: true, skipped: "destination_newer" };
   }
   // Any copy already there counts as "existed": a caller that only wanted a
   // scratch copy must not delete the refreshed one afterwards.
   const targetExisted = existingTarget != null || fs.existsSync(targetPath);
+  const before = targetExisted ? await fs.promises.lstat(comparisonPath) : null;
+  const sourceInfo = await inspectRollout(sourcePath, args.threadId);
+  const priorInfo = before ? await inspectRollout(comparisonPath, args.threadId) : null;
+  if (before && Boolean(sourceInfo) !== Boolean(priorInfo)) throw new Error("The two accounts have different Codex histories. Both were kept.");
+  if (sourceInfo) {
+    if (!sourceInfo.dependent && !priorInfo?.dependent) {
+      await copyStandalone(sourceInfo, comparisonPath, before, args.threadId);
+      return { ok: true, targetPath: comparisonPath, targetExisted };
+    }
+    const source = await readAccountRollout(sourceInfo, args.fromConfigHome, args.threadId);
+    const prior = priorInfo ? await readAccountRollout(priorInfo, args.toConfigHome, args.threadId) : null;
+    const next = prior ? extendCodexRollout(args.threadId, prior.original, prior.content, source.content) : source.content;
+    if (next) {
+      const data = comparisonPath.endsWith(".zst") ? await promisify(zlib.zstdCompress)(next) : next;
+      await publishCodexRollout(comparisonPath, data, before, sourceInfo);
+    }
+    return { ok: true, targetPath: comparisonPath, targetExisted };
+  }
   if (!await copyFileReplacing(sourcePath, targetPath, comparisonPath)) {
+    await verifyAccountRollout(comparisonPath, args.toConfigHome, args.threadId);
     return { ok: true, targetPath: comparisonPath, targetExisted: true, skipped: "destination_newer" };
   }
   if (existingTarget && !pathsEqual(existingTarget, targetPath)) {

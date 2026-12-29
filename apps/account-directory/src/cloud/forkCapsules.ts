@@ -59,6 +59,7 @@ type CapsuleRow = {
   parts: number;
   bytes: number;
   r2_key: string;
+  codex_cli_verified_key: string | null;
   committed_at: number | null;
   created_at: number;
   updated_at: number;
@@ -113,6 +114,7 @@ function manifestOf(row: CapsuleRow): CloudCapsuleManifest {
     transportKind: row.transport_kind ?? "transcript",
     laneId: row.lane_id,
     sessionKind: row.session_kind === "cli" ? "cli" : "chat",
+    ...(row.codex_cli_verified_key === row.r2_key ? { codexCliVerified: true } : {}),
     createdAt: row.committed_at ?? row.created_at,
   };
 }
@@ -246,6 +248,9 @@ async function handleCommit(request: Request, env: CloudEnv, bucket: R2Bucket, u
     return row.committed_at != null ? json(manifestOf(row)) : notFound();
   }
   const pending = row.pending_r2_key!;
+  // Only a named commit binds the computer's assurance to these exact parts.
+  const verifiedKey = named && sessionKind === "cli" && provider === "codex" && transportKind === "codex-rollout"
+    && body.codexCliVerified === true ? pending : null;
   if (parts !== row.pending_parts) return fail("capsule_incomplete", "Some parts of this saved session copy are missing. Upload it again from part 1.", 409);
   // The sizes in R2 are the truth, not the count the computer sent. Check parts in bounded parallel
   // while reading the account's current byte total.
@@ -278,10 +283,10 @@ async function handleCommit(request: Request, env: CloudEnv, bucket: R2Bucket, u
     ...(replacedParts ? [sweepStatement(env, userId, replacedParts, now, { sql: `exists (select 1 from cloud_fork_capsules where ${commitWhere})`, binds: commitBinds })] : []),
     env.DB.prepare(`
       update cloud_fork_capsules set provider = ?, transport_kind = ?, lane_id = ?, session_kind = ?, bytes = ?, committed_at = ?, updated_at = ?,
-        r2_key = pending_r2_key, parts = pending_parts, instance_id = coalesce(pending_instance_id, instance_id),
+        r2_key = pending_r2_key, codex_cli_verified_key = ?, parts = pending_parts, instance_id = coalesce(pending_instance_id, instance_id),
         pending_r2_key = null, pending_parts = 0, pending_bytes = 0, pending_instance_id = null
       where ${commitWhere}
-    `).bind(provider, transportKind, laneId, sessionKind, total, now, now, ...commitBinds),
+    `).bind(provider, transportKind, laneId, sessionKind, total, now, now, verifiedKey, ...commitBinds),
   ]);
   if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) return fail("capsule_incomplete", "This saved session copy changed while it was committed. Upload it again from part 1.", 409);
   // The capsule it replaced: its parts go only now. Parts past the count are from an older, longer upload.
@@ -300,6 +305,7 @@ async function handleCommit(request: Request, env: CloudEnv, bucket: R2Bucket, u
     transport_kind: transportKind,
     session_kind: sessionKind,
     r2_key: pending,
+    codex_cli_verified_key: verifiedKey,
     parts,
     bytes: total,
     committed_at: now,
@@ -343,11 +349,13 @@ async function handleReadPart(env: CloudEnv, bucket: R2Bucket, userId: string, m
  * deleted upload counts nothing and removes its own object. A sweep that
  * fails is finished by the tick (`sweepLeftovers`).
  */
-export async function deleteCapsule(env: CloudEnv, userId: string, machineKey: string, chatId: string): Promise<boolean> {
+export async function deleteCapsule(env: CloudEnv, userId: string, machineKey: string, chatId: string, options?: { onlyCli: true }): Promise<boolean> {
   // Twice at most: an upload that started or committed between the read and the delete reads again.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  // A CLI deletion acknowledges a particular edit. Leave a concurrent
+  // replacement alone until the computer confirms the edit again.
+  for (let attempt = 0; attempt < (options?.onlyCli ? 1 : 2); attempt += 1) {
     const row = await readRow(env, userId, machineKey, chatId);
-    if (!row) return true;
+    if (!row || (options?.onlyCli && row.session_kind !== "cli")) return true;
     const targets = [partsOf(row.r2_key), ...(row.pending_r2_key && row.pending_r2_key !== row.r2_key ? [partsOf(row.pending_r2_key)] : [])];
     const now = Date.now();
     const still = rowStill(row);
@@ -360,7 +368,7 @@ export async function deleteCapsule(env: CloudEnv, userId: string, machineKey: s
     await sweep(env, targets);
     return true;
   }
-  // Uploads replaced the row both times: it is still there.
+  // A concurrent upload replaced the observed row.
   logCloud("cloud.capsule_delete_changed", { userId, machineKey });
   return false;
 }
