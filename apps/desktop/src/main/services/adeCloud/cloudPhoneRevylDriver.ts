@@ -38,11 +38,16 @@ const command = (): Command => ({ first: true });
 /** `wait` and `gone` read the screen this often, for at most this long. */
 const WAIT_POLL_MS = 700;
 const WAIT_LIMIT_S = 30;
-/** After an app launches, its first screen is read after this. */
-const LAUNCH_SETTLE_MS = 1_500;
-/** Reads of a just-launched app's screen before its empty answer is shown as it is. */
-const LAUNCH_SETTLE_READS = 4;
+/** Progressive waits before reading a just-launched app's first screen (most apps render within 300ms). */
+const LAUNCH_SETTLE_DELAYS_MS = [300, 600, 1_000, 1_500] as const;
+/** Post-`act` settle delay after taps/interactions (skipped after `wait`/`gone` or failures). */
+const POST_ACT_SETTLE_MS = 150;
 const LOG_LINES = 200;
+
+function jitteredBackoffMs(attempt: number, baseMs = 250, maxMs = 1_000): number {
+  const raw = Math.min(maxMs, baseMs * Math.pow(2, attempt));
+  return Math.max(50, Math.round(raw * (0.8 + Math.random() * 0.4)));
+}
 const ASYNC_INSTALL_TIMEOUT_MS = 10 * 60_000;
 const ASYNC_INSTALL_POLL_BASE_MS = 500;
 const ASYNC_INSTALL_POLL_MAX_MS = 2_000;
@@ -81,6 +86,61 @@ const ORIENTATIONS = new Set(["portrait", "landscape"]);
 /** A Duo's postures as Revyl folds them; it has no half-open book. */
 const FOLDS: Readonly<Record<string, "folded" | "unfolded">> = { closed: "folded", open: "unfolded" };
 
+const PNG_IHDR_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const BLANK_DARK_THRESHOLD = 16;
+const BLANK_SAMPLE_STEP = 4;
+const BLANK_DARK_SHARE = 0.995;
+
+/** Reads width/height from a PNG IHDR chunk without decoding pixels, or null if malformed. */
+function pngIhdrDimensions(png: Buffer): { width: number; height: number } | null {
+  if (png.length < 24 || !png.subarray(0, 8).equals(PNG_IHDR_SIGNATURE)) return null;
+  if (png.toString("ascii", 12, 16) !== "IHDR") return null;
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/**
+ * Turns a legacy portrait-shaped landscape PNG upright (a quarter counterclockwise),
+ * writing with fast `{ deflateLevel: 1, filterType: 1 }` and checking blankness in the
+ * same pixel pass so callers skip a second PNG decode. Already-upright PNGs (including
+ * Revyl's upright landscape frames and open-Duo `landscape` portrait-shaped `2007x2853`
+ * frames where `landscape` is false) return immediately via a 24-byte IHDR check.
+ */
+function uprightScreenshotWithBlank(png: Buffer, landscape: boolean): { bytes: Buffer; blank?: boolean } {
+  if (!landscape) return { bytes: png };
+  const ihdr = pngIhdrDimensions(png);
+  if (ihdr && ihdr.width >= ihdr.height) return { bytes: png };
+  const source = PNG.sync.read(png);
+  if (source.width >= source.height) return { bytes: png };
+  const { width, height, data } = source;
+  const out = new PNG({ width: height, height: width });
+  let sampled = 0;
+  let dark = 0;
+  // Out (x, y) is source (width - 1 - y, x).
+  for (let y = 0; y < width; y += 1) {
+    const from = width - 1 - y;
+    const sampleRow = y % BLANK_SAMPLE_STEP === 0;
+    for (let x = 0; x < height; x += 1) {
+      const src = (x * width + from) * 4;
+      const dst = (y * height + x) * 4;
+      const r = data[src]!;
+      const g = data[src + 1]!;
+      const b = data[src + 2]!;
+      out.data[dst] = r;
+      out.data[dst + 1] = g;
+      out.data[dst + 2] = b;
+      out.data[dst + 3] = data[src + 3]!;
+      if (sampleRow && x % BLANK_SAMPLE_STEP === 0) {
+        sampled += 1;
+        if (r < BLANK_DARK_THRESHOLD && g < BLANK_DARK_THRESHOLD && b < BLANK_DARK_THRESHOLD) dark += 1;
+      }
+    }
+  }
+  const bytes = PNG.sync.write(out, { deflateLevel: 1, filterType: 1 });
+  return { bytes, blank: sampled > 0 && dark / sampled >= BLANK_DARK_SHARE };
+}
+
 /**
  * A screenshot of a landscape phone that came back as its portrait frame with
  * the page turned inside it (Revyl's, seen 2026-12-03: 1206x2622 for an
@@ -88,24 +148,7 @@ const FOLDS: Readonly<Record<string, "folded" | "unfolded">> = { closed: "folded
  * so the frame turns a quarter counterclockwise. Any other picture is as it is.
  */
 export function uprightScreenshot(png: Buffer, landscape: boolean): Buffer {
-  if (!landscape) return png;
-  const source = PNG.sync.read(png);
-  if (source.width >= source.height) return png;
-  const { width, height, data } = source;
-  const out = new PNG({ width: height, height: width });
-  // Out (x, y) is source (width - 1 - y, x).
-  for (let y = 0; y < width; y += 1) {
-    const from = width - 1 - y;
-    for (let x = 0; x < height; x += 1) {
-      const src = (x * width + from) * 4;
-      const dst = (y * height + x) * 4;
-      out.data[dst] = data[src]!;
-      out.data[dst + 1] = data[src + 1]!;
-      out.data[dst + 2] = data[src + 2]!;
-      out.data[dst + 3] = data[src + 3]!;
-    }
-  }
-  return PNG.sync.write(out);
+  return uprightScreenshotWithBlank(png, landscape).bytes;
 }
 /** `perf` samples for this long by default. */
 const PERF_SECONDS = 5;
@@ -190,6 +233,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const hardDeadline = options.deadlineMs;
     const waitLimitMs = options.maxWaitMs !== undefined ? Math.min(CONNECT_WAIT_MS, Math.max(0, options.maxWaitMs)) : CONNECT_WAIT_MS;
     const by = hardDeadline !== undefined ? Math.min(hardDeadline, Date.now() + waitLimitMs) : Date.now() + waitLimitMs;
+    let retryAttempt = 0;
     for (;;) {
       if (hardDeadline !== undefined && Date.now() >= hardDeadline) {
         return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
@@ -238,7 +282,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       // tried again only for a read: a tap or a build may have happened before the 502.
       const isSafeRead = SAFE_TO_REPEAT.has(action) || action.startsWith("proxy.install_status/");
       const connecting = (raw.status === 409 && code === "phone_starting") || (isSafeRead && (raw.status === 502 || raw.status === 503));
-      const sleepMs = Math.min(1_000, Math.max(0, by - Date.now()));
+      const sleepMs = Math.min(jitteredBackoffMs(retryAttempt++, 250, 1_000), Math.max(0, by - Date.now()));
       if (connecting && sleepMs > 0) {
         await sleep(sleepMs);
         continue;
@@ -312,7 +356,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     return screen;
   }
 
-  async function screenshotPng(phone: CloudPhoneHeld, cmd?: Command): Promise<Buffer> {
+  async function screenshotPng(phone: CloudPhoneHeld, cmd?: Command): Promise<{ bytes: Buffer; blank?: boolean }> {
     const raw = await call(phone, "proxy.screenshot", undefined, { cmd });
     if (raw.status >= 400) throw new CloudPhoneError(`Taking a screenshot: ${refusalOf(raw).message || `the phone answered ${raw.status}`}.`, refusalOf(raw).code);
     const body = raw.type?.includes("json") ? parseJson(raw) : null;
@@ -320,13 +364,14 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const encoded = body ? [body.screenshot, body.image, body.data, body.png].find((value): value is string => typeof value === "string") : null;
     const bytes = encoded ? Buffer.from(encoded.replace(/^data:image\/\w+;base64,/, ""), "base64") : raw.body;
     if (bytes.length < 8 || bytes.readUInt32BE(0) !== 0x89504e47) throw new CloudPhoneError("The cloud iPhone did not answer with a screenshot.", "no_screenshot");
-    // Landscape (the screen's size now): the picture upright, as the screen's points are.
+    // Open-Duo `landscape` (`fold === "open" && rotated`) is portrait-shaped (`669x951` / `2007x2853`): never rotate it.
     const size = await screenSize(phone).catch(() => null) ?? phone.points;
+    const expectWide = Boolean(size && size.width > size.height) && !(phone.fold === "open" && phone.rotated);
     try {
-      return uprightScreenshot(bytes, Boolean(size && size.width > size.height));
+      return uprightScreenshotWithBlank(bytes, expectWide);
     } catch (error) {
       ctx.logger?.warn?.("cloud_phone.screenshot_turn_failed", { error: error instanceof Error ? error.message : String(error) });
-      return bytes;
+      return { bytes };
     }
   }
 
@@ -485,16 +530,17 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * and install all over again on a new one).
    */
   async function settledScreen(phone: CloudPhoneHeld): Promise<string> {
-    for (let read = 1; ; read += 1) {
-      await sleep(LAUNCH_SETTLE_MS);
+    for (let read = 0; read < LAUNCH_SETTLE_DELAYS_MS.length; read += 1) {
+      await sleep(LAUNCH_SETTLE_DELAYS_MS[read]!);
       try {
         const screen = await readScreen(phone);
-        if (screen.elements.length || read >= LAUNCH_SETTLE_READS) return screenText(screen);
+        if (screen.elements.length || read >= LAUNCH_SETTLE_DELAYS_MS.length - 1) return screenText(screen);
       } catch (error) {
         if (error instanceof CloudPhoneGoneError) return "The cloud iPhone stopped right after the launch.";
         return `The screen couldn't be read just now (${error instanceof Error ? withoutPhoneProviderNames(error.message) : "no answer"}). Run daex apple snapshot to look again.`;
       }
     }
+    return "";
   }
 
   const FAILED_INSTALL_STATES = new Set(["failed", "error", "cancelled", "canceled", "timed_out", "timeout"]);
@@ -682,7 +728,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async keepAlive(phone) {
-      const raw = await call(phone, "proxy.hierarchy", undefined, { cmd: command() }).catch((error: unknown) => {
+      const raw = await call(phone, "proxy.health", undefined, { cmd: command() }).catch((error: unknown) => {
         if (error instanceof CloudPhoneGoneError) return null;
         throw error;
       });
@@ -694,7 +740,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     async look(phone, input) {
       const screen = await readScreen(phone, command(), input.full === true);
       const answer = textAnswer(screenText(screen, input.find));
-      if (input.screenshot) answer.images.push({ mimeType: "image/png", data: (await screenshotPng(phone)).toString("base64") });
+      if (input.screenshot) answer.images.push({ mimeType: "image/png", data: (await screenshotPng(phone)).bytes.toString("base64") });
       return answer;
     },
 
@@ -718,13 +764,18 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         ? `${done} step${done === 1 ? "" : "s"} done in ${seconds} s.`
         : `Stopped at step ${failedAt + 1} of ${steps.length} (${done} done in ${seconds} s).`);
       // What the steps left on the screen, so a `snapshot` after is rarely needed.
-      await sleep(400);
+      // Skip post-act sleep after `wait`/`gone` (already settled) or failures; brief 150ms after taps/interactions.
+      const lastVerb = stepWords((steps[failedAt ?? steps.length - 1] ?? "").trim())[0]?.word.toLowerCase() ?? "";
+      if (failedAt == null && lastVerb !== "wait" && lastVerb !== "gone") {
+        await sleep(POST_ACT_SETTLE_MS);
+      }
       const after = await readScreen(phone).then((screen) => screenText(screen)).catch(() => null);
       return textAnswer([...lines, ...(after ? ["", after] : [])].join("\n"), failedAt != null);
     },
 
     async screenshot(phone) {
-      return { bytes: await screenshotPng(phone, command()), link: "" };
+      const shot = await screenshotPng(phone, command());
+      return { bytes: shot.bytes, link: "", ...(shot.blank !== undefined ? { blank: shot.blank } : {}) };
     },
 
     async run(phone, input) {
@@ -824,11 +875,11 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         case "orientation": {
           const turn = (value ?? "").toLowerCase();
           if (!ORIENTATIONS.has(turn)) return textAnswer("orientation is portrait or landscape.", true);
-          // An open Duo's inner screen is landscape already; turning it too is a pose no read here can place.
-          if (phone.fold === "open" && turn === "landscape") return textAnswer("An open iPhone Duo's inner screen is landscape already. To rotate, daex apple fold closed first.", true);
           const turned = await act(phone, "set_orientation", { orientation: turn }, command());
-          // The screen's width and height swap: the next gesture (and screenshot) reads them again.
+          // The screen's width and height swap (including open-Duo portrait 951x669 <-> landscape 669x951):
+          // clear cached points & panel so `screenSize` re-reads `proxy.health` instead of trusting a lagging root frame.
           phone.points = null;
+          phone.panel = undefined;
           if (!turned) phone.rotated = turn === "landscape";
           return done(turned, `The phone is ${turn}`);
         }

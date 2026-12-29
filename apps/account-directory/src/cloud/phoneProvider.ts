@@ -58,6 +58,9 @@ export const isoMs = (value: unknown): number | null => {
 /** A provider's code as a Sentry event name part: its own closed codes, or `http_<status>`. */
 export const sentryCode = (code: string): string => code.replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "unknown";
 
+/** A rejected post-start session must still be saved for billing and stop retries. */
+export type PhoneStarted = { session: PhoneSession; reused: boolean; rejection?: Response };
+
 export type PhoneProviderServer = {
   /** It may start new phones here: its key set (and for Revyl, its switch on: `revylEnabled`). */
   canStart(env: CloudEnv): boolean;
@@ -92,8 +95,9 @@ export type PhoneProviderServer = {
       recovering?: boolean;
       appPackage?: string;
       buildVersion?: string;
+      initialLocale?: string;
     },
-  ): Promise<{ session: PhoneSession; reused: boolean } | Response>;
+  ): Promise<PhoneStarted | Response>;
   /** Extends a running phone session by `minutes` (NoMac's `/extend`); absent when the server owns the time limit directly. */
   extend?(env: CloudEnv, userId: string, phoneId: string, minutes: number, idempotencyKey?: string): Promise<{ ok: true; session?: PhoneSession | null } | { ok: false; atLongest?: boolean; status: number; code: string }>;
   /** One phone as the provider answers it now, or null when it can't be read. */
@@ -110,7 +114,18 @@ export type PhoneProviderServer = {
   /** A view link for the live phone. */
   view(env: CloudEnv, input: { userId: string; phone: { id: string; ref: string | null }; label: string | null; control: boolean; origin: string; now: number }): Promise<CloudPhoneView | Response>;
   /** `POST /cloud/phone/call` for a provider with no per-phone token (Revyl); absent: the phone takes its calls directly. */
-  call?: (env: CloudEnv, userId: string, phone: { id: string; ref: string | null }, body: Record<string, unknown>, now: number) => Promise<Response>;
+  call?: (
+    env: CloudEnv,
+    userId: string,
+    phone: {
+      id: string;
+      ref: string | null;
+      workspace?: { user_id: string; external_id: string; app_id: string | null } | null;
+      recordingRef?: string | null;
+    },
+    body: Record<string, unknown>,
+    now: number,
+  ) => Promise<Response>;
   /**
    * What its builds use: the Xcode and iOS SDK, and whether a build runs
    * before any phone starts (on build runners of its own, so a failed build

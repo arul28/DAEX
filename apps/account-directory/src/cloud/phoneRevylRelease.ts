@@ -19,6 +19,7 @@ import {
   claimBuild,
   deleteReleaseSecret,
   expoPackagesCommand,
+  isSourceOf,
   parseSourceBuild,
   projectSteps,
   revylBuildWorkspace,
@@ -29,7 +30,7 @@ import {
   type RevylBuildEnd,
   type RevylBuildInput,
 } from "./phoneRevylBuild";
-import { UUID, callParts, stringArg, workspaceJson, type WorkspaceRow } from "./phoneRevylWorkspace";
+import { UUID, callParts, knownWorkspace, stringArg, workspaceJson, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /** What one release is, on top of a build's choices: chosen by the brain's arguments only, never a command it sends. */
@@ -283,13 +284,19 @@ export async function routeRevylRelease(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { timeoutSeconds, authorization, onEnded }: { timeoutSeconds: number; authorization: string | null; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
+  { timeoutSeconds, phoneStopAt, mayBuild, authorization, onEnded }: {
+    timeoutSeconds?: number;
+    phoneStopAt?: number;
+    mayBuild?: () => Promise<{ refusal: Response; maxSeconds?: undefined; phoneStopAt?: undefined } | { refusal: null; maxSeconds: number; phoneStopAt?: number }>;
+    authorization: string | null;
+    onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
+  },
 ): Promise<Response> {
   const { args } = callParts(body);
-  const place = await revylBuildWorkspace(env, userId, now);
-  if (place instanceof Response) return place;
-  const { workspace, app } = place;
-  const build = await parseSourceBuild(env, app, args);
+  // Validate source and release choices before free-plan settlement or unverified network counting.
+  const known = await knownWorkspace(env, userId);
+  const knownApp = known?.app_id ?? null;
+  const build = await parseSourceBuild(env, knownApp, args);
   if (build instanceof Response) return build;
   const choices = releaseChoicesOf(args, now);
   if (choices instanceof Response) return choices;
@@ -298,11 +305,32 @@ export async function routeRevylRelease(
   if (releaseSteps(input(releaseSecretName(crypto.randomUUID()))).some(({ command }) => new TextEncoder().encode(command).length > REVYL_STEP_COMMAND_MAX)) {
     return fail("bad_request", "The folder, scheme or bundle id is too long for a cloud release build.", 400);
   }
+  let resolvedTimeout = timeoutSeconds;
+  let resolvedPhoneStopAt = phoneStopAt;
+  if (mayBuild) {
+    const allowed = await mayBuild();
+    if (allowed.refusal) return allowed.refusal;
+    resolvedTimeout = allowed.maxSeconds;
+    resolvedPhoneStopAt = allowed.phoneStopAt;
+  }
+  let workspace: WorkspaceRow;
+  let app: string;
+  if (known && knownApp) {
+    workspace = known;
+    app = knownApp;
+  } else {
+    const place = await revylBuildWorkspace(env, userId, now);
+    if (place instanceof Response) return place;
+    ({ workspace, app } = place);
+    if (!isSourceOf(build.sourceKey, app)) {
+      return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
+    }
+  }
   const key = await appStoreKeyOf(env, authorization);
   if (key instanceof Response) return key;
   const value = releaseSecretValue(key);
   if (!value) return fail("appstore_key_invalid", "The App Store Connect key on this account can't be read as one. Connect it again with daex integrations connect appstore.", 409);
-  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
+  const claim = await claimBuild(env, workspace, null, now, onEnded, resolvedTimeout, resolvedPhoneStopAt);
   if (!claim) return buildRunning();
   await sweepReleaseSecrets(env, workspace);
   const secret = releaseSecretName(claim);
@@ -318,7 +346,7 @@ export async function routeRevylRelease(
     return fail("phone_unavailable", "The release couldn't start right now. Try again in a moment.", 502);
   }
   await env.DB.prepare("update cloud_phone_builds set secret_ref = ? where id = ?").bind(secretId, claim).run();
-  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey, { timeoutSeconds });
+  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey, { timeoutSeconds: resolvedTimeout });
   const { answer } = started;
   if (started.refused) {
     // Nothing runs, so the key leaves at once with the claim. A delete that failed ends the claim instead, so the

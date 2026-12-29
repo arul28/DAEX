@@ -1548,6 +1548,8 @@ export const IPC = {
   cloudPhoneViewFrame: "ade.cloudPhoneView.frame",
   /** A view's lifecycle (`CloudPhoneViewStateEvent`), to the renderer that opened it. */
   cloudPhoneViewState: "ade.cloudPhoneView.state",
+  /** Cloud iPhone lifecycle/build status changed on this brain; re-read immediately instead of waiting for poll cadence. */
+  cloudPhoneStatusChanged: "ade.cloudPhone.statusChanged",
 
   /**
    * The account settings store, reached through the brain's `account_settings`

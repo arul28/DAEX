@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { crc32, gunzipSync, inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject, planProject, prepareNomacDeltaSync } from "./cloudPhonePack";
+import { appDigest, cacheKeyOf, canTrustStatCache, classifyProjectEntry, cloudPhoneCanonicalRepoName, cloudPhoneProjectName, detectCleanGitRemote, detectUnambiguousScheme, packApp, packAppZip, packProject, planProject, prepareNomacDeltaSync } from "./cloudPhonePack";
 
 /** One archive member: its type (`file` or `link`), mode bits, bytes, or a link's target. */
 type Member = { type: "file" | "link"; mode: number; data: Buffer; link: string };
@@ -327,6 +327,243 @@ describe("packApp: what goes up runs on the phone", () => {
     fs.writeFileSync(path.join(repo, "NewFile.swift"), "struct NewFile {}\n");
     expect(await detectCleanGitRemote(repo)).toBeNull();
   });
+
+  it("scopes mutable workspace names per worktree while sharing canonical repo cache keys and pre-resolves unambiguous .xcscheme", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-lanes-"));
+    dirs.push(dir);
+    const mainRepo = path.join(dir, "main-checkout");
+    const laneWorktree = path.join(dir, "lane-worktree-abc");
+    fs.mkdirSync(path.join(mainRepo, "Demo.xcodeproj", "xcshareddata", "xcschemes"), { recursive: true });
+    fs.writeFileSync(path.join(mainRepo, "Demo.xcodeproj", "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+    fs.writeFileSync(
+      path.join(mainRepo, "Demo.xcodeproj", "xcshareddata", "xcschemes", "Demo.xcscheme"),
+      "<Scheme><LaunchAction><BuildableProductRunnable><BuildableReference BuildableName=\"Demo.app\"/></BuildableProductRunnable></LaunchAction></Scheme>",
+    );
+    fs.writeFileSync(
+      path.join(mainRepo, "Demo.xcodeproj", "xcshareddata", "xcschemes", "DemoTests.xcscheme"),
+      "<Scheme><TestAction/></Scheme>",
+    );
+    git(mainRepo, "init", "-q");
+    git(mainRepo, "config", "user.email", "test@example.com");
+    git(mainRepo, "config", "user.name", "Test");
+    git(mainRepo, "add", "-A");
+    git(mainRepo, "commit", "-q", "-m", "init");
+    git(mainRepo, "worktree", "add", "-q", "-b", "lane-b", laneWorktree);
+
+    // Mutable workspace names stay scoped per worktree root to prevent cross-branch collisions (#9).
+    expect(cloudPhoneProjectName(mainRepo)).not.toBe(cloudPhoneProjectName(laneWorktree));
+    // Content-addressed dependency cache keys & delta projectId share canonical repo identity across worktrees.
+    expect(cloudPhoneCanonicalRepoName(mainRepo)).toBe(cloudPhoneCanonicalRepoName(laneWorktree));
+    expect(cacheKeyOf(cloudPhoneCanonicalRepoName(mainRepo), undefined)).toBe(cacheKeyOf(cloudPhoneCanonicalRepoName(laneWorktree), undefined));
+    expect((await prepareNomacDeltaSync(mainRepo)).projectId).toBe((await prepareNomacDeltaSync(laneWorktree)).projectId);
+
+    // With origin remote: canonical cache name matches normalized remote across worktrees while workspace names stay distinct.
+    git(mainRepo, "remote", "add", "origin", "git@github.com:example/demo.git");
+    expect(cloudPhoneProjectName(mainRepo)).not.toBe(cloudPhoneProjectName(laneWorktree));
+    expect(cloudPhoneCanonicalRepoName(mainRepo)).toBe(cloudPhoneCanonicalRepoName(laneWorktree));
+    expect(cloudPhoneCanonicalRepoName(mainRepo)).toMatch(/^demo-[0-9a-f]{12}$/);
+
+    // Local scheme pre-resolution picks the single runnable `.app` scheme and ignores test-only schemes & Expo apps.
+    const plan = await planProject(mainRepo);
+    const prepared = await plan.prepare!();
+    expect(prepared.scheme).toBe("Demo");
+    expect(detectUnambiguousScheme(mainRepo, prepared.projectFiles.files, undefined, true)).toBeUndefined();
+  });
+
+  it("detectUnambiguousScheme rejects invalid charsets, non-runnable single schemes, and duplicate names across projects", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-scheme-"));
+    dirs.push(dir);
+    const write = (rel: string, content: string) => {
+      const full = path.join(dir, ...rel.split("/"));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    const runnableXml = "<Scheme><LaunchAction><BuildableProductRunnable><BuildableReference BuildableName=\"Demo.app\"/></BuildableProductRunnable></LaunchAction></Scheme>";
+    const extensionXml = "<Scheme><LaunchAction><BuildableProductRunnable><BuildableReference BuildableName=\"Widget.appex\"/></BuildableProductRunnable></LaunchAction></Scheme>";
+    const testXml = "<Scheme><TestAction/></Scheme>";
+
+    // Single test-only scheme must NOT be picked.
+    write("OnlyTest.xcodeproj/xcshareddata/xcschemes/DemoTests.xcscheme", testXml);
+    expect(detectUnambiguousScheme(dir, ["OnlyTest.xcodeproj/xcshareddata/xcschemes/DemoTests.xcscheme"], undefined, false)).toBeUndefined();
+
+    // Single extension-only scheme (.appex) must NOT be picked.
+    write("OnlyExt.xcodeproj/xcshareddata/xcschemes/Widget.xcscheme", extensionXml);
+    expect(detectUnambiguousScheme(dir, ["OnlyExt.xcodeproj/xcshareddata/xcschemes/Widget.xcscheme"], undefined, false)).toBeUndefined();
+
+    // Disallowed characters outside server SCHEME charset must be rejected.
+    write("BadChar.xcodeproj/xcshareddata/xcschemes/Demo$Bad.xcscheme", runnableXml);
+    expect(detectUnambiguousScheme(dir, ["BadChar.xcodeproj/xcshareddata/xcschemes/Demo$Bad.xcscheme"], undefined, false)).toBeUndefined();
+
+    // Duplicate scheme names across multiple projects must return undefined.
+    write("AppA.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme", runnableXml);
+    write("AppB.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme", runnableXml);
+    expect(
+      detectUnambiguousScheme(
+        dir,
+        ["AppA.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme", "AppB.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme"],
+        undefined,
+        false,
+      ),
+    ).toBeUndefined();
+
+    // Single valid runnable `.app` scheme succeeds.
+    expect(detectUnambiguousScheme(dir, ["AppA.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme"], undefined, false)).toBe("Shared");
+
+    // When `--path` explicitly names an `.xcworkspace`, ignore unrelated sibling `.xcodeproj` schemes
+    // and only resolve schemes defined directly inside the selected workspace.
+    write("Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme", runnableXml);
+    write("App.xcworkspace/contents.xcworkspacedata", "<Workspace/>");
+    expect(
+      detectUnambiguousScheme(
+        dir,
+        ["App.xcworkspace/contents.xcworkspacedata", "Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme"],
+        "App.xcworkspace",
+        false,
+      ),
+    ).toBeUndefined();
+    write("App.xcworkspace/xcshareddata/xcschemes/App.xcscheme", runnableXml);
+    expect(
+      detectUnambiguousScheme(
+        dir,
+        [
+          "App.xcworkspace/contents.xcworkspacedata",
+          "App.xcworkspace/xcshareddata/xcschemes/App.xcscheme",
+          "Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme",
+        ],
+        "App.xcworkspace",
+        false,
+      ),
+    ).toBe("App");
+  });
+
+  it("guards stat caches against racy mtimes and Windows ctime, refreshes PreparedProject metadata on instability, and clears rejected packTar", async () => {
+    // Unit-check racy-mtime and Windows ctime rules directly.
+    const now = 1_700_000_010_500;
+    const oldStat = { size: 10, mtimeMs: now - 5_000, ctimeMs: now - 5_000, ino: 42, dev: 7 };
+    expect(canTrustStatCache(oldStat, oldStat, now, now, "linux")).toBe(true);
+    expect(canTrustStatCache(oldStat, oldStat, now, now, "win32")).toBe(false);
+    const racyStat = { size: 10, mtimeMs: now - 500, ctimeMs: now - 500, ino: 42, dev: 7 };
+    expect(canTrustStatCache(racyStat, racyStat, now, now, "linux")).toBe(false);
+    const coarseStat = { size: 10, mtimeMs: 1_700_000_008_000, ctimeMs: 1_700_000_008_000, ino: 42, dev: 7 };
+    expect(canTrustStatCache(coarseStat, coarseStat, 1_700_000_010_500, 1_700_000_010_500, "linux")).toBe(false);
+
+    // End-to-end: same-length same-mtime edit + new .metal/lockfile triggers instability re-enumeration and updates metadata.
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-rehash-"));
+    dirs.push(repo);
+    fs.mkdirSync(path.join(repo, "App.xcodeproj"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "App.xcodeproj", "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+    const mainSwift = path.join(repo, "Main.swift");
+    fs.writeFileSync(mainSwift, "let version = 1\n");
+    const origStat = fs.lstatSync(mainSwift);
+
+    const plan = await planProject(repo);
+    const prepared = await plan.prepare!();
+    const initialFingerprint = prepared.fingerprint;
+    expect(prepared.metal).toBe(false);
+    expect(prepared.lockfiles).toEqual([]);
+    expect(prepared.count).toBe(2);
+
+    // Rejected/aborted packTar must NOT poison subsequent packTar() retries on the same PreparedProject.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(prepared.packTar(aborted.signal)).rejects.toMatchObject({ code: "phone_stopped" });
+
+    // Edit with identical byte length & restored mtime (simulating coarse-FS same-mtime write) + add metal & lockfile.
+    fs.writeFileSync(mainSwift, "let version = 2\n");
+    fs.utimesSync(mainSwift, origStat.atime, origStat.mtime);
+    fs.writeFileSync(path.join(repo, "Shader.metal"), "kernel void k() {}\n");
+    fs.writeFileSync(path.join(repo, "Podfile.lock"), "PODS:\n");
+
+    const packed = await prepared.packTar();
+    dirs.push(packed.file);
+    expect(packed.fingerprint).not.toBe(initialFingerprint);
+    expect(prepared.fingerprint).toBe(packed.fingerprint);
+    expect(prepared.count).toBe(4);
+    expect(prepared.metal).toBe(true);
+    expect(prepared.lockfiles).toContain("Podfile.lock");
+    expect(prepared.projectFiles.files).toContain("Shader.metal");
+    const members = membersOf(packed.file);
+    expect(members.get("Main.swift")?.data.toString("utf8")).toBe("let version = 2\n");
+
+    // Adding ONLY a new file between `plan.prepare()` and lazy `packTar()` (without touching existing files)
+    // must relist, include the new file in the archive, and refresh fingerprint + metadata.
+    const repo2 = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-added-only-"));
+    dirs.push(repo2);
+    fs.mkdirSync(path.join(repo2, "App.xcodeproj"), { recursive: true });
+    fs.writeFileSync(path.join(repo2, "App.xcodeproj", "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+    fs.writeFileSync(path.join(repo2, "Main.swift"), "let stable = 1\n");
+    const plan2 = await planProject(repo2);
+    const prepared2 = await plan2.prepare!();
+    const fp2 = prepared2.fingerprint;
+    expect(prepared2.count).toBe(2);
+    expect(prepared2.metal).toBe(false);
+    fs.writeFileSync(path.join(repo2, "Added.metal"), "kernel void added() {}\n");
+    const packed2 = await prepared2.packTar();
+    dirs.push(packed2.file);
+    expect(packed2.fingerprint).not.toBe(fp2);
+    expect(prepared2.fingerprint).toBe(packed2.fingerprint);
+    expect(prepared2.count).toBe(3);
+    expect(prepared2.metal).toBe(true);
+    expect(prepared2.projectFiles.files).toContain("Added.metal");
+    expect(membersOf(packed2.file).get("Added.metal")?.data.toString("utf8")).toBe("kernel void added() {}\n");
+  }, 30_000);
+
+  it("prepareNomacDeltaSync validateFresh detects racy same-length edits, additions, and deletions", async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-delta-fresh-"));
+    dirs.push(repo);
+    const fileA = path.join(repo, "A.swift");
+    fs.writeFileSync(fileA, "let x = 1\n");
+    const origStat = fs.lstatSync(fileA);
+
+    const plan = await prepareNomacDeltaSync(repo);
+    expect(await plan.validateFresh!()).toBe(true);
+
+    // Same-length, restored-mtime edit must be caught.
+    fs.writeFileSync(fileA, "let x = 2\n");
+    fs.utimesSync(fileA, origStat.atime, origStat.mtime);
+    expect(await plan.validateFresh!()).toBe(false);
+
+    // Re-plan, then add a file -> must be caught.
+    const plan2 = await prepareNomacDeltaSync(repo);
+    expect(await plan2.validateFresh!()).toBe(true);
+    const fileB = path.join(repo, "B.swift");
+    fs.writeFileSync(fileB, "let y = 1\n");
+    expect(await plan2.validateFresh!()).toBe(false);
+
+    // Re-plan, then delete a file -> must be caught.
+    const plan3 = await prepareNomacDeltaSync(repo);
+    expect(await plan3.validateFresh!()).toBe(true);
+    fs.rmSync(fileB);
+    expect(await plan3.validateFresh!()).toBe(false);
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")("rejects ancestor directory swapped to a symlink before POSIX LF packing", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-ancestor-swap-"));
+    dirs.push(dir);
+    const repo = path.join(dir, "repo");
+    const outside = path.join(dir, "outside");
+    fs.mkdirSync(path.join(repo, "App.xcodeproj"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(repo, "App.xcodeproj", "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+    fs.writeFileSync(path.join(repo, "sub", "run.sh"), "#!/bin/sh\r\necho safe\r\n");
+    fs.writeFileSync(path.join(outside, "run.sh"), "TOP SECRET\r\n");
+    git(repo, "init", "-q");
+    git(repo, "config", "core.autocrlf", "true");
+    git(repo, "config", "user.email", "test@example.com");
+    git(repo, "config", "user.name", "Test");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "init");
+    fs.writeFileSync(path.join(repo, "sub", "run.sh"), "#!/bin/sh\r\necho safe\r\n");
+
+    const plan = await planProject(repo);
+    const prepared = await plan.prepare!();
+    // Swap ancestor directory `sub` to a symlink pointing outside before packTar runs.
+    fs.rmSync(path.join(repo, "sub"), { recursive: true, force: true });
+    fs.symlinkSync(outside, path.join(repo, "sub"));
+
+    await expect(prepared.packTar()).rejects.toThrow(/symlinked directory/i);
+  }, 30_000);
 });
 
 describe("planProject: vanished sources, cleanup, and target drift", () => {
@@ -357,13 +594,13 @@ describe("planProject: vanished sources, cleanup, and target drift", () => {
     git(dir, "add", "-A");
     const plan = await planProject(dir, requested);
     const archives: string[] = [];
-    const read = fs.createReadStream;
-    vi.spyOn(fs, "createReadStream").mockImplementation((file, options) => {
+    const write = fs.createWriteStream;
+    vi.spyOn(fs, "createWriteStream").mockImplementation((file, options) => {
       if (typeof file === "string" && /^ade-cloud-phone-[\da-f-]+\.tar\.gz$/.test(path.basename(file))) {
         archives.push(file);
         cleanup.push(file);
       }
-      return read(file, options);
+      return write(file, options);
     });
     return { dir, bundle, definition, note, keep, plan, archives };
   }

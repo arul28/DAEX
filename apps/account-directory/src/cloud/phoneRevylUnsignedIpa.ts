@@ -18,6 +18,7 @@ import {
   buildCaches,
   buildRunning,
   claimBuild,
+  isSourceOf,
   parseSourceBuild,
   projectSteps,
   revylBuildWorkspace,
@@ -27,7 +28,7 @@ import {
   type RevylBuildEnd,
   type RevylBuildInput,
 } from "./phoneRevylBuild";
-import { UUID, callParts, knownWorkspace, stringArg, workspaceApp, workspaceJson } from "./phoneRevylWorkspace";
+import { UUID, callParts, knownWorkspace, stringArg, workspaceApp, workspaceJson, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { logCloud, type CloudEnv } from "./store";
 
 /** Revyl's longest step command (`RecipeStep.command` in its API). */
@@ -107,16 +108,18 @@ export async function routeRevylUnsignedIpa(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { timeoutSeconds, onEnded }: {
-    timeoutSeconds: number;
+  { timeoutSeconds, phoneStopAt, mayBuild, onEnded }: {
+    timeoutSeconds?: number;
+    phoneStopAt?: number;
+    mayBuild?: () => Promise<{ refusal: Response; maxSeconds?: undefined; phoneStopAt?: undefined } | { refusal: null; maxSeconds: number; phoneStopAt?: number }>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
   const { args } = callParts(body);
-  const place = await revylBuildWorkspace(env, userId, now);
-  if (place instanceof Response) return place;
-  const { workspace, app } = place;
-  const build = await parseSourceBuild(env, app, args);
+  // Validate source and build arguments before free-plan settlement or unverified network counting.
+  const known = await knownWorkspace(env, userId);
+  const knownApp = known?.app_id ?? null;
+  const build = await parseSourceBuild(env, knownApp, args);
   if (build instanceof Response) return build;
   if (build.prebuilt) {
     return fail("bad_request", "Unsigned .ipa builds compile from project source; omit prebuilt.", 400);
@@ -128,11 +131,32 @@ export async function routeRevylUnsignedIpa(
   if (new TextEncoder().encode(unsignedIpaCommand(input)).length > REVYL_STEP_COMMAND_MAX) {
     return fail("bad_request", "The folder or scheme path is too long for a cloud unsigned .ipa build.", 400);
   }
-  const claim = await claimBuild(env, workspace, null, now, onEnded, timeoutSeconds);
+  let resolvedTimeout = timeoutSeconds;
+  let resolvedPhoneStopAt = phoneStopAt;
+  if (mayBuild) {
+    const allowed = await mayBuild();
+    if (allowed.refusal) return allowed.refusal;
+    resolvedTimeout = allowed.maxSeconds;
+    resolvedPhoneStopAt = allowed.phoneStopAt;
+  }
+  let workspace: WorkspaceRow;
+  let app: string;
+  if (known && knownApp) {
+    workspace = known;
+    app = knownApp;
+  } else {
+    const place = await revylBuildWorkspace(env, userId, now);
+    if (place instanceof Response) return place;
+    ({ workspace, app } = place);
+    if (!isSourceOf(build.sourceKey, app)) {
+      return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
+    }
+  }
+  const claim = await claimBuild(env, workspace, null, now, onEnded, resolvedTimeout, resolvedPhoneStopAt);
   if (!claim) return buildRunning();
   const started = await startOnRunner(env, workspace, claim, revylUnsignedIpaRecipe(app, input), build.sourceKey, {
     clean: build.clean,
-    timeoutSeconds,
+    timeoutSeconds: resolvedTimeout,
   });
   if (started.refused) await unclaimBuild(env, claim);
   const { answer } = started;

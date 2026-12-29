@@ -68,6 +68,9 @@ type View = {
   pressed: boolean;
   /** Null until the page's canvas has been measured. */
   canvas: CanvasMeasure | null;
+  /** Throttle canvas measurement triggered from `handlePaint` when `!canvas`. */
+  lastMeasureAt: number;
+  measureInFlight: boolean;
   /** The last frame sent, for the sampled-hash dedupe. */
   lastFrame: { width: number; height: number; samples: Uint8Array } | null;
   lastSentAt: number;
@@ -120,7 +123,9 @@ const OFFSCREEN_FPS = 30;
  * so an idle phone costs a few paints a second instead of 30.
  */
 const UNCHANGED_BEFORE_IDLE = 60;
-const IDLE_FPS = 4;
+const IDLE_FPS = 1;
+/** Minimum interval between paint-triggered canvas measurements while `!view.canvas`. */
+const MEASURE_RETRY_MIN_MS = 100;
 /** One 30 Hz tick. A paint that lands a hair early is skipped once, then the cadence catches up. */
 const FRAME_INTERVAL_MS = 1_000 / OFFSCREEN_FPS;
 /** The page moves its phone up when the viewer takes control; re-measure after that. */
@@ -137,8 +142,8 @@ const END_POLL_MS = 5_000;
  * with small noise that must not count as a change.
  */
 const HASH_STRIDE = 31;
-/** A still picture is sent again this often anyway, so a change too small for the hash shows within a second. */
-const KEYFRAME_MS = 1_000;
+/** A still picture is sent again this often anyway, so idle 3D phones burn minimal CPU while slow drift still refreshes. */
+const KEYFRAME_MS = 10_000;
 /** A sampled byte moved by more than this is a real change, not decoding noise. */
 const NOISE_LEVEL = 24;
 /** More than this many moved samples is a changed picture (a caret, a tap highlight). */
@@ -263,6 +268,17 @@ function samePicture(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
+function rectsIntersect(a: Rectangle, b: Rectangle): boolean {
+  return a.width > 0
+    && a.height > 0
+    && b.width > 0
+    && b.height > 0
+    && a.x < b.x + b.width
+    && a.x + a.width > b.x
+    && a.y < b.y + b.height
+    && a.y + a.height > b.y;
+}
+
 /** The crop in the painted image's pixels, clamped so `NativeImage.crop` never throws. */
 function cropFor(measure: CanvasMeasure, imageSize: { width: number; height: number }): Rectangle | null {
   const scaleX = imageSize.width / measure.viewportWidth;
@@ -356,15 +372,20 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
   };
 
   const measureCanvas = (view: View): void => {
-    if (view.closed || view.window.isDestroyed()) return;
+    if (view.closed || view.window.isDestroyed() || view.measureInFlight) return;
+    view.lastMeasureAt = Date.now();
+    view.measureInFlight = true;
     void view.window.webContents
       .executeJavaScript(MEASURE_CANVAS_JS, false)
       .then((raw: unknown) => {
         const measure = readMeasure(raw);
-        // A page that has not drawn its canvas yet is measured by the next poll.
+        // A page that has not drawn its canvas yet is measured by the next paint/poll.
         if (measure) view.canvas = measure;
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        view.measureInFlight = false;
+      });
   };
 
   const pollEnded = (view: View): void => {
@@ -413,7 +434,7 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     view.window.webContents.setFrameRate(OFFSCREEN_FPS);
   };
 
-  const handlePaint = (view: View, image: NativeImage): void => {
+  const handlePaint = (view: View, dirty: Rectangle, image: NativeImage): void => {
     if (view.closed || view.state === "ended" || view.hidden) return;
     if (view.sender.isDestroyed()) {
       // The window that asked for this picture is gone: nothing to stream to.
@@ -421,10 +442,35 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       return;
     }
     const now = Date.now();
+    if (!view.canvas) {
+      if (!view.measureInFlight && now - view.lastMeasureAt >= MEASURE_RETRY_MIN_MS) {
+        measureCanvas(view);
+      }
+      return;
+    }
     if (now - view.lastSentAt < FRAME_INTERVAL_MS) return;
-    if (!view.canvas) return;
-    const rect = cropFor(view.canvas, image.getSize());
+    if (!dirty || dirty.width <= 0 || dirty.height <= 0) return;
+
+    const imageSize = image.getSize();
+    const rect = cropFor(view.canvas, imageSize);
     if (!rect) return;
+
+    // Skip `crop`/`toBitmap` when the dirty region lies completely outside the canvas
+    // (once the first frame has been delivered and we're within the keyframe window).
+    const keyframeDue = !view.firstFrameSent || now - view.lastSentAt >= KEYFRAME_MS;
+    if (!keyframeDue) {
+      const scaled = imageSize.width !== view.canvas.viewportWidth || imageSize.height !== view.canvas.viewportHeight;
+      const touchesCanvas = rectsIntersect(dirty, rect)
+        || (scaled && rectsIntersect(dirty, { x: Math.floor(view.canvas.x), y: Math.floor(view.canvas.y), width: Math.ceil(view.canvas.width), height: Math.ceil(view.canvas.height) }));
+      if (!touchesCanvas) {
+        view.unchanged += 1;
+        if (!view.slowed && view.unchanged >= UNCHANGED_BEFORE_IDLE) {
+          view.slowed = true;
+          view.window.webContents.setFrameRate(IDLE_FPS);
+        }
+        return;
+      }
+    }
 
     let cropped: NativeImage;
     try {
@@ -526,6 +572,8 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
       debuggerAttached: false,
       pressed: false,
       canvas: null,
+      lastMeasureAt: 0,
+      measureInFlight: false,
       lastFrame: null,
       lastSentAt: 0,
       firstFrameSent: false,
@@ -554,8 +602,8 @@ export function createCloudPhoneViewHost(args: { logger: Logger }): CloudPhoneVi
     contents.on("will-redirect", (event, next) => {
       if (!isControlPage(next)) event.preventDefault();
     });
-    contents.on("paint", (_details, _dirty, image) => handlePaint(view, image));
-    contents.on("did-finish-load", () => {
+    contents.on("paint", (_details, dirty, image) => handlePaint(view, dirty, image));
+    contents.on("dom-ready", () => {
       measureCanvas(view);
       takeControl(view);
     });

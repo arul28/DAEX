@@ -2956,6 +2956,13 @@ async function startFreshPeriod(
     where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
       and ${accountExistsSql}
   `).bind(...phonePeriod, ...accountGuardBinds));
+  // Cross-period live phones stop billing once `period_start` advances; mark them due immediately
+  // so the 1-minute tick (`stopPhonesDue`) and Revyl calls stop them instead of letting them run unbilled.
+  statements.push(env.DB.prepare(`
+    update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?)
+    where user_id = ? and state = 'live' and credits = 1 and created_at < ?
+      and ${accountExistsSql}
+  `).bind(now, now, account.user_id, next.start, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}

@@ -83,9 +83,10 @@ export type CloudPhoneViewStateEvent = {
 export type CloudPhoneViewPreloadApi = {
   open: (args: CloudPhoneViewOpenArgs) => Promise<CloudPhoneViewOpenResult>;
   close: (args: CloudPhoneViewCloseArgs) => Promise<void>;
-  input: (args: CloudPhoneViewInputArgs) => Promise<void>;
-  scroll: (args: CloudPhoneViewScrollArgs) => Promise<void>;
-  key: (args: CloudPhoneViewKeyArgs) => Promise<void>;
+  /** High-frequency input is fire-and-forget: no round trip, no await. */
+  input: (args: CloudPhoneViewInputArgs) => void;
+  scroll: (args: CloudPhoneViewScrollArgs) => void;
+  key: (args: CloudPhoneViewKeyArgs) => void;
   home: (args: CloudPhoneViewHomeArgs) => Promise<void>;
   setHidden: (args: CloudPhoneViewSetHiddenArgs) => Promise<void>;
   /** Each new frame this desktop paints, in any view. Returns its unsubscribe. */

@@ -42,7 +42,7 @@ import {
 import { ACCOUNT_DELETED_MESSAGE } from "./deletedAccount";
 import { fail } from "./http";
 import { NOMAC_PHONE } from "./phoneNomac";
-import type { PhoneProviderServer, PhoneSession } from "./phoneProvider";
+import type { PhoneProviderServer, PhoneStarted } from "./phoneProvider";
 import { REVYL_MICROS_PER_SECOND, REVYL_PHONE } from "./phoneRevyl";
 import { REVYL_BUILD_MAX_SECONDS } from "./phoneRevylBuild";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
@@ -108,24 +108,33 @@ export const deviceBuildLimitMicros = (priceUsd: number): number => revylLimitMi
  * each for what it ran (a running one until now, never past a build's
  * longest), at the same rate.
  */
-export async function revylSpentMicros(env: Pick<CloudEnv, "DB">, userId: string, periodStart: number, now: number): Promise<number> {
+async function revylUsage(env: Pick<CloudEnv, "DB">, userId: string, periodStart: number, now: number) {
+  // One snapshot: a build finishing between two reads must never drop both its spend and its reservation.
   const row = await env.DB.prepare(`
     select
-      (select coalesce(sum(max(cost_micros, max(0, (case when state = 'live' then ? else coalesce(ended_at, updated_at) end) - created_at) / 1000 * ?)), 0)
-        from cloud_phones where user_id = ? and provider = 'revyl' and created_at >= ?)
-      + (select coalesce(sum(case when ended_at is null then min(?, max(0, ? - started_at) / 1000) else seconds end), 0) * ?
-        from cloud_phone_builds where user_id = ? and provider = 'revyl' and started_at >= ?) as spent
-  `).bind(now, REVYL_MICROS_PER_SECOND, userId, periodStart, REVYL_BUILD_MAX_SECONDS, now, REVYL_MICROS_PER_SECOND, userId, periodStart).first<{ spent: number }>();
-  return Math.max(0, Number(row?.spent ?? 0) || 0);
+      (select coalesce(sum(max(cost_micros, max(0, (case when state = 'live' then ?1 else coalesce(ended_at, updated_at) end) - created_at) / 1000 * ?2)), 0)
+        from cloud_phones where user_id = ?3 and provider = 'revyl' and created_at >= ?4)
+      + (select coalesce(sum(case when ended_at is null then min(?5, max(0, ?1 - started_at) / 1000) else seconds end), 0) * ?2
+        from cloud_phone_builds where user_id = ?3 and provider = 'revyl' and started_at >= ?4) as spent,
+      (select coalesce(sum(max(0, min(?5, case when seconds > 0 then seconds else ?5 end) - max(0, ?1 - started_at) / 1000)), 0)
+        from cloud_phone_builds where user_id = ?3 and provider = 'revyl' and ended_at is null) as reserved,
+      (select count(*) from cloud_phones where user_id = ?3 and provider = 'revyl' and state = 'live') as phones
+  `).bind(now, REVYL_MICROS_PER_SECOND, userId, periodStart, REVYL_BUILD_MAX_SECONDS)
+    .first<{ spent: number; reserved: number; phones: number }>();
+  if (!row) throw new Error("Missing Revyl allowance snapshot");
+  return row;
 }
 
-/** When a running Revyl phone uses up what the limit leaves after `spentMicros` (its own time so far included). */
-export const revylLimitEndsAt = (limitMicros: number, spentMicros: number, now: number): number =>
-  now + Math.max(0, Math.floor((limitMicros - spentMicros) / REVYL_MICROS_PER_SECOND)) * 1000;
+export async function revylSpentMicros(env: Pick<CloudEnv, "DB">, userId: string, periodStart: number, now: number): Promise<number> {
+  return (await revylUsage(env, userId, periodStart, now)).spent;
+}
 
-/** Whole minutes of Revyl phone a limit leaves after what was spent. */
-export const revylMinutesLeft = (limitMicros: number, spentMicros: number): number =>
-  Math.max(0, Math.floor((limitMicros - spentMicros) / (REVYL_MICROS_PER_SECOND * 60)));
+/** Uncommitted seconds, and the share available to one additional phone or runner. */
+export async function revylBudget(env: Pick<CloudEnv, "DB">, userId: string, periodStart: number, now: number, limitMicros: number) {
+  const { spent, reserved, phones } = await revylUsage(env, userId, periodStart, now);
+  const seconds = Math.max(0, Math.floor((limitMicros - spent) / REVYL_MICROS_PER_SECOND) - reserved);
+  return { seconds, reserved, phones, share: Math.floor(seconds / (phones + 1)) };
+}
 
 /** The provider a tester picked (`cloud_phone_beta.provider`), or null: the fixed order. */
 export const pickedProviderOf = (provider: string | null | undefined): CloudPhoneProvider | null => (isCloudPhoneProvider(provider) ? provider : null);
@@ -357,7 +366,7 @@ export async function startOnRoute(
   input: StartInput & { rateMilli?: number | null },
   options: { priorUnsure?: { provider: CloudPhoneProvider; slot: string } | null; existingReservation?: StartReservationRow | null } = {},
 ): Promise<
-  { started: { session: PhoneSession; reused: boolean }; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover"; reservation: StartReservationRow } | Response
+  { started: PhoneStarted; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover"; reservation: StartReservationRow } | Response
 > {
   const answer = await startAlongRoute(env, route, userId, input, options);
   // A phone with no fallback left: a refusal (never a lost answer, which may hide a phone) reads as busy.
@@ -375,7 +384,7 @@ async function startAlongRoute(
   input: StartInput & { rateMilli?: number | null },
   options: { priorUnsure?: { provider: CloudPhoneProvider; slot: string } | null; existingReservation?: StartReservationRow | null } = {},
 ): Promise<
-  { started: { session: PhoneSession; reused: boolean }; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover"; reservation: StartReservationRow } | Response
+  { started: PhoneStarted; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover"; reservation: StartReservationRow } | Response
 > {
   let refused: Response | null = null;
   const freshThreshold = input.now - UNSURE_START_MS;
@@ -653,34 +662,46 @@ const buildWords = (needs: readonly CloudPhoneBuildNeed[]): string => needs.map(
 export function routeForBuilds(
   env: CloudEnv,
   route: PhoneRoute,
-  { builds, gapped, needs, free, drives, strict = false }: {
+  { builds, gapped, needs, device, free, revylOpen = route.busy !== "paid", drives, strict = false }: {
     builds: readonly CloudPhoneBuildNeed[];
     gapped: ReadonlySet<CloudPhoneProvider>;
     needs: readonly CloudPhoneAbility[];
+    device?: CloudPhoneDevice;
     free: boolean;
+    revylOpen?: boolean;
     drives: (provider: CloudPhoneProvider) => boolean;
     strict?: boolean;
   },
 ): PhoneRoute | Response {
   if (!builds.length || !gapped.size || (route.reason === "choice" && strict)) return route;
-  // Abilities too: with a gap in play the order is picked by what can do the whole start, so the answer names what's missing.
-  const order = route.order.filter((provider) => !gapped.has(provider) && cloudPhoneLacks(provider, needs).length === 0);
+  // Abilities and device too: with a gap in play the order is picked by what can do the whole start, so the answer names what's missing.
+  const order = route.order.filter((provider) => !gapped.has(provider) && canDo(provider, needs, device));
   if (order.length) return { ...route, order };
   const what = buildWords(builds);
   const elsewhere = PROVIDER_ORDER.filter((provider) => !gapped.has(provider) && PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
-  const elsewhereCapable = elsewhere.filter((provider) => cloudPhoneLacks(provider, needs).length === 0);
+  const elsewhereCapable = elsewhere.filter((provider) => canDo(provider, needs, device));
   // Soft preference fallback: if the tester's picked provider lacks this build tool (e.g. Expo on NoMac),
-  // fall back to an available provider that can build it (honoring Free plan gating).
+  // fall back to an available provider that can build it (honoring Free plan gating and Revyl period limits).
   if (route.reason === "choice" && !strict && elsewhereCapable.length) {
-    if (!free) return { ...route, order: elsewhereCapable, reason: "need", busy: elsewhereCapable.includes("nomac") ? route.busy : null };
-    if (elsewhereCapable.includes("nomac")) return { ...route, order: ["nomac"], reason: "need" };
+    if (!free) {
+      const open = elsewhereCapable.filter((provider) => provider !== "revyl" || revylOpen);
+      if (open.length) return { ...route, order: open, reason: "need", busy: open.includes("nomac") ? route.busy : null };
+    } else if (elsewhereCapable.includes("nomac")) {
+      return { ...route, order: ["nomac"], reason: "need" };
+    }
   }
   if (elsewhere.length && free && elsewhereCapable.length) {
     return fail("phone_needs_paid", `This app needs a cloud iPhone that can ${what}, and right now only the paid plans' iPhones can. Pick a plan in Settings › DAEX Cloud, or build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 402);
   }
+  if (!free && elsewhereCapable.length && !revylOpen && elsewhereCapable.every((provider) => provider === "revyl")) {
+    return fail("phone_busy", `The DAEX Cloud iPhone that can ${what} is busy for this account right now. Try again later.`, 503);
+  }
   const lacking = elsewhere.length && elsewhere.every((provider) => cloudPhoneLacks(provider, needs).length > 0) ? cloudPhoneLacks(elsewhere[0]!, needs) : [];
   if (lacking.length) {
     return fail("phone_lacks", `The DAEX Cloud iPhone can't ${what} and ${abilityWords(lacking)} at once right now. Leave out what needs the second, or build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 409);
+  }
+  if (device && elsewhere.length && elsewhere.every((provider) => !CLOUD_PHONE_PROVIDER_DEVICES[provider].includes(device))) {
+    return fail("phone_lacks", `The DAEX Cloud iPhone can't ${what} on an ${device} right now. Leave out the device model, or build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 409);
   }
   return fail("phone_build_unavailable", `The DAEX Cloud iPhone can't ${what} right now. Build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 409);
 }

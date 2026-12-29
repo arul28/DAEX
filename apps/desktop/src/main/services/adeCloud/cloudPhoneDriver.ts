@@ -20,11 +20,13 @@ import {
   type CloudPhoneFold,
   type CloudPhoneMinutes,
   type CloudPhoneProvider,
+  type CloudPhoneSummary,
 } from "../../../../../account-directory/src/cloud/contract";
 import { isPathInside } from "../shared/pathCompare";
 import { markExpected } from "../../../shared/expectedError";
 import type { CloudProvider } from "./cloudProvider";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
+import type { NomacProjectSyncPlan, ProjectFiles } from "./cloudPhonePack";
 
 export const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
 export const STOREKIT_FILENAME_PATTERN = /^[A-Za-z0-9._ -]{1,120}\.storekit$/i;
@@ -221,6 +223,8 @@ export type CloudPhoneHeld = {
    * without app context; `undefined` when reused from another brain/session).
    */
   startedAppContext?: { appPackage?: string; buildVersion?: string } | null;
+  /** Last known server summary for this phone (avoids redundant `phoneState` round-trip right after `ensure()`). */
+  summary?: CloudPhoneSummary;
 } & (
   /** NoMac: a token for this phone alone, and NoMac's REST base it calls. */
   | { provider: "nomac"; token: string; apiBase: string }
@@ -299,8 +303,18 @@ export type CloudPhoneDriverContext = {
 /** What a running build last said (`CloudPhoneStatusView.build`). */
 export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: string | null; logLink: string | null };
 
+export type CloudPhoneNomacPrefetch = {
+  gitRemote: () => Promise<{ url: string; ref: string } | null>;
+  deltaPlan: () => Promise<NomacProjectSyncPlan | null>;
+};
+
 export type CloudPhoneRunInput = {
-  project: CloudPhonePacked;
+  /** Packed project tarball, or a lazy thunk that packs `.tar.gz` only when an archive upload is actually needed. */
+  project: CloudPhonePacked | (() => Promise<CloudPhonePacked>);
+  /** Pre-enumerated project file listing (avoids redundant `git ls-files` walks during NoMac git/delta sync). */
+  projectFiles?: ProjectFiles;
+  /** Pre-started NoMac git/delta sync preparation overlapped with phone boot. */
+  nomacPrefetch?: CloudPhoneNomacPrefetch;
   /** Local project root when available (enables incremental delta sync and `/sync/git` fast paths). */
   root?: string;
   /** The workspace folder the project unpacks into, the same each time. */
@@ -385,8 +399,8 @@ export type CloudPhoneDriver = {
   cancelRunningJob?(phone: CloudPhoneHeld): Promise<boolean>;
   /** Steps in `look`'s words. */
   act(phone: CloudPhoneHeld, steps: string[]): Promise<CloudPhoneToolAnswer>;
-  /** A full-size PNG of the screen, and the provider's link to it (empty when there is none). */
-  screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string }>;
+  /** A full-size PNG of the screen, and the provider's link to it (empty when there is none). `blank`: known from a same-pass rotation decode when available. */
+  screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string; blank?: boolean }>;
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
   run(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<CloudPhoneToolAnswer>;
   /** Installs a Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
@@ -484,6 +498,11 @@ export async function removePackedFile(file: string, logger: CloudPhoneDriverCon
   await fs.promises.rm(file, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
     logger?.warn?.(event, { error: error instanceof Error ? error.message : String(error) });
   });
+}
+
+/** Materializes `CloudPhoneRunInput.project` only when an archive upload is actually required. */
+export async function resolvePackedProject(project: CloudPhoneRunInput["project"]): Promise<CloudPhonePacked> {
+  return typeof project === "function" ? await project() : project;
 }
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

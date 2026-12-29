@@ -37,8 +37,8 @@ const REQUEST_TIMEOUT_MS = 20_000;
  * the time limit stops a phone first; the cap is the backstop.
  */
 const NOMAC_MICROS_PER_MINUTE = 15_000;
-/** The visitor signature inside a view link lives far shorter than the link (NoMac's own ceiling is 15 min). */
-const VISITOR_SECONDS = 600;
+/** The visitor signature inside a view link lives up to NoMac's 15-minute ceiling (fewer viewer reloads). */
+const VISITOR_SECONDS = 900;
 /** NoMac's signature on a webhook older than this is refused. */
 const WEBHOOK_TOLERANCE_SECONDS = 300;
 

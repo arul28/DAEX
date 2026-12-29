@@ -5096,6 +5096,7 @@ declare global {
         keepAlive: (pin?: OpenProjectBinding | null) => Promise<{ ok: boolean }>;
         screenshot: (args: { chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<{ artifactId: string | null }>;
         record: (args: { action: "start" | "stop"; chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<{ failed: boolean; text: string; artifactId: string | null }>;
+        onStatusChanged?: (cb: (event: { slot?: string }) => void) => () => void;
       };
       /**
        * The account's provider sign-ins for ADE Cloud (P5). `status` reads (any

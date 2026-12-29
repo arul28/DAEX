@@ -44,8 +44,8 @@ import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallback
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
 import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPartStore } from "../chat/chatAttachmentParts";
 import { createHash } from "node:crypto";
-import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
-export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
+import { cloudCardChatLocator, cloudPhone, isCloudPhoneUserFocused, noteCloudPhoneHolderMayHaveMoved, noteCloudPhoneStatusChanged, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
+export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, setCloudPhoneUserFocused, watchCloudPhoneHolder, watchCloudPhoneStatus, type CloudCardChatTarget } from "./cloudChatHooks";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { assertOwnStatusReport } from "./ownStatusReport";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
@@ -5711,12 +5711,15 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
     logger: runtime.logger,
     // Never quietly auto-extend past an active daily spend cap, scoped to the phone's owning project when known.
     allowAutoExtend: (phone) => allowCloudPhoneAutoExtend(phone),
+    isUserActive: () => isCloudPhoneUserFocused(),
     // Any provider's chat shows it; a terminal session (a CLI agent) is not a chat and is skipped.
     notifyChat: (chatSessionId, message) => {
       // The service catches and logs a failed notice.
       (cloudPhoneChatRuntimes.get(chatSessionId) ?? runtime).agentChatService?.recordSystemNotice({ sessionId: chatSessionId, message });
     },
   });
+  cloudPhone.service.setUserFocused(isCloudPhoneUserFocused());
+  cloudPhone.service.onStatusChanged((slot) => noteCloudPhoneStatusChanged(slot));
   process.once("exit", disposeCloudPhoneService);
   return cloudPhone.service;
 }
