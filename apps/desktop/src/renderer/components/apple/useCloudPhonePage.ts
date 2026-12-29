@@ -29,6 +29,12 @@ export type CloudPhonePage = {
   home: () => void;
 };
 
+/** Every view on its way out. The next open waits for them, in this pane or in one mounted after it. */
+let closing: Promise<unknown> = Promise.resolve();
+function waitForClose(leaving: Promise<void>): void {
+  closing = Promise.all([closing, leaving]);
+}
+
 async function posterFromPng(dataUrl: string): Promise<HTMLCanvasElement | null> {
   const image = new Image();
   image.src = dataUrl;
@@ -79,8 +85,6 @@ export function useCloudPhonePage({ url, renewals, wantedSurface, family, points
   const urlRef = useRef(url);
   urlRef.current = url;
   const mountedRef = useRef(true);
-  /** The last view's close, which the next open waits for. */
-  const closingRef = useRef<Promise<void>>(Promise.resolve());
   const feed = useMemo(createDeviceGpuFrames, []);
 
   // Declared before the view's own effect: its cleanup asks whether this one ran.
@@ -134,7 +138,7 @@ export function useCloudPhonePage({ url, renewals, wantedSurface, family, points
     // A picture already up stays up; otherwise the pane shows its loading card.
     if (stateRef.current !== "live") setState("loading");
     setMessage(null);
-    const opening = closingRef.current
+    const opening = closing
       .then(() => cancelled ? null : api.open({ url, surface, deviceFamily: family, pointSize: { width: pointWidth, height: pointHeight } }))
       .then(async (result) => {
         if (!result) return;
@@ -178,22 +182,22 @@ export function useCloudPhonePage({ url, renewals, wantedSurface, family, points
       }
       feed.clear();
       setPixelSize(null);
-      const closing = opened;
-      if (!closing) {
+      const leaving = opened;
+      if (!leaving) {
         // Still opening: it closes itself once it has, and the next open waits for that.
-        closingRef.current = opening;
+        waitForClose(opening);
         return;
       }
-      closingRef.current = (async () => {
+      waitForClose((async () => {
         try {
-          const still = !last && wanted ? await api.still({ viewId: closing }) : null;
+          const still = !last && wanted ? await api.still({ viewId: leaving }) : null;
           const drawn = still ? await posterFromPng(still) : null;
           if (drawn && mountedRef.current && urlRef.current !== null) setPoster(drawn);
         } catch {
           // No still: the new view comes up over black.
         }
-        await api.close({ viewId: closing }).catch(() => {});
-      })();
+        await api.close({ viewId: leaving }).catch(() => {});
+      })());
     };
   }, [family, feed, pointHeight, pointWidth, renewals, surface, url]);
 
