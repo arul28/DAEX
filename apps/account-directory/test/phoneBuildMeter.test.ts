@@ -121,6 +121,7 @@ describe("Simulator builds use credits by the second", () => {
     { name: "a cancelled build charges what it ran", end: "cancelled", ran: 90, charged: 750 },
     { name: "a build cancelled in the queue charges nothing", end: "cancelled", ran: 0, charged: 0 },
     { name: "a build that failed with no run time, and was never seen running, charges nothing", end: "failed", ran: null, charged: 0 },
+    { name: "a build that worked with no run time, and was never seen running, charges no queue time", end: "success", ran: null, charged: 0 },
   ])("$name", async ({ end, ran, charged }) => {
     seed("pro");
     await start();
@@ -179,7 +180,7 @@ describe("Simulator builds use credits by the second", () => {
     expect(account().used_milli).toBe(100_000);
   });
 
-  it("a build that runs through the period's turn charges the ending period, never the new one", async () => {
+  it("a build that runs through the period's turn charges each period its own part", async () => {
     const periodEnd = Date.UTC(2026, 11, 1);
     seed("free", { period_start: Date.UTC(2026, 10, 1), period_end: periodEnd });
     clock = periodEnd - 2 * MINUTE;
@@ -188,15 +189,15 @@ describe("Simulator builds use credits by the second", () => {
     await status();
     clock += 3 * MINUTE;
     await loadAccount(harness.env, OWNER, clock);
-    // The turn charged the ending period its three minutes; the new one starts at nothing and stays there.
+    // The turn charged the ending period its three minutes; the new one starts at nothing.
     expect(account().period_end).toBeGreaterThan(periodEnd);
     expect(build()).toMatchObject({ credited_milli: 1500 });
     clock += MINUTE;
     ended(240);
     await status();
     await harness.tick();
-    expect(account().used_milli).toBe(0);
-    expect(build()).toMatchObject({ metered_seconds: 240 });
+    expect(account().used_milli).toBe(500);
+    expect(build()).toMatchObject({ metered_seconds: 240, credited_milli: 2000 });
   });
 
   it("two starts at once make one build, and a phone that changed the account's credits meanwhile is counted", async () => {

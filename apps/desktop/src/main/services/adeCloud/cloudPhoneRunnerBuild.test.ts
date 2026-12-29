@@ -103,9 +103,9 @@ describe("simulator builds on a build runner", () => {
     }
   });
 
-  it("one yes covers a launch's build and its phone, but no later build", async () => {
+  it("one yes covers a launch's build and its phone, but no later build, also while that phone runs", async () => {
     const server = accountServer();
-    const approve = vi.fn(async () => undefined);
+    const approve = vi.fn(async (_args?: unknown) => undefined);
     const phone = agentPhone(server.client, approve);
     try {
       await phone.launch(agentArgs());
@@ -113,11 +113,17 @@ describe("simulator builds on a build runner", () => {
       expect(server.starts).toHaveLength(1);
       expect(approve).toHaveBeenCalledTimes(1);
 
-      // The next command, with that phone gone, asks again for a new build.
-      await phone.stop(agentArgs());
+      // The next command's build is charged beside the phone that runs, so it asks again.
       fs.writeFileSync(path.join(root, "App.swift"), "let step = 2\n");
       await phone.build(agentArgs());
       expect(approve).toHaveBeenCalledTimes(2);
+      expect(approve).toHaveBeenLastCalledWith(expect.objectContaining({ build: true }));
+
+      // And with that phone gone.
+      await phone.stop(agentArgs());
+      fs.writeFileSync(path.join(root, "App.swift"), "let step = 3\n");
+      await phone.build(agentArgs());
+      expect(approve).toHaveBeenCalledTimes(3);
     } finally {
       disposeCloudPhoneService();
     }

@@ -699,7 +699,7 @@ export type BuildClaim = {
   /** The account was on free rules at the start. */
   free: boolean;
   /** A build that uses credits (`simulator`): its full rate a minute (null: one credit), and the account's state its time was counted from. */
-  credits?: { rateMilli: number | null; allowanceGen: number; phoneStopAt?: number };
+  credits?: { rateMilli: number | null; allowanceGen: number; phoneStopAt?: number; phoneCapAt?: number };
   phoneId?: string | null;
   slot?: string | null;
   chatId?: string | null;
@@ -712,8 +712,10 @@ export type BuildClaim = {
  * an answered one names its job. A build that uses credits is claimed only
  * while the account is as its time was counted (`phone_allowance_gen`): a
  * phone that started or got more time meanwhile answers `stale`, and the
- * caller counts again. The same write holds the live phones to the credits
- * the build leaves them. Answers the claim's id, `running` while another
+ * caller counts again. The same write holds the live phones to what the build
+ * leaves them: to their credits (`stop_at`, counted again as credits change),
+ * and to their part of the person's daily cap (`requested_stop_at`, which only
+ * an extension moves). Answers the claim's id, `running` while another
  * build runs, or `stale`.
  */
 export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, claim: BuildClaim, now: number, onEnded: OnBuildEnded): Promise<{ id: string } | "running" | "stale"> {
@@ -734,6 +736,10 @@ export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, claim: 
       ...(credits?.phoneStopAt == null ? [] : [
         env.DB.prepare(`update cloud_phones set stop_at = ? where user_id = ? and state = 'live' and credits = 1 and (stop_at is null or stop_at > ?) and ${mine}`)
           .bind(credits.phoneStopAt, userId, credits.phoneStopAt, id),
+      ]),
+      ...(credits?.phoneCapAt == null ? [] : [
+        env.DB.prepare(`update cloud_phones set requested_stop_at = ? where user_id = ? and state = 'live' and credits = 1 and (requested_stop_at is null or requested_stop_at > ?) and ${mine}`)
+          .bind(credits.phoneCapAt, userId, credits.phoneCapAt, id),
       ]),
       // The chat it runs for, as a phone's: its ad card and its use count there.
       ...(credits && claim.chatId ? [
@@ -885,7 +891,7 @@ export async function revylBuildWorkspace(env: CloudEnv, userId: string, now: nu
 /** What `build.start` may use: its granted seconds and price, and the account's state they were counted from. */
 export type SimulatorBuildGrant =
   | { refusal: Response }
-  | { refusal: null; maxSeconds: number; rateMilli: number | null; allowanceGen: number; free: boolean; phoneStopAt?: number };
+  | { refusal: null; maxSeconds: number; rateMilli: number | null; allowanceGen: number; free: boolean; phoneStopAt?: number; phoneCapAt?: number };
 
 /** What `build.release` and `build.unsigned_ipa` may use of the monthly allowance. */
 export type DeviceBuildGrant = { refusal: Response } | { refusal: null; maxSeconds: number; free: boolean };
@@ -997,7 +1003,7 @@ export async function routeRevylBuild(
       kind: "simulator",
       reservedSeconds: maxSeconds,
       free: allowed.free,
-      credits: { rateMilli: allowed.rateMilli, allowanceGen: allowed.allowanceGen, phoneStopAt: allowed.phoneStopAt },
+      credits: { rateMilli: allowed.rateMilli, allowanceGen: allowed.allowanceGen, phoneStopAt: allowed.phoneStopAt, phoneCapAt: allowed.phoneCapAt },
       phoneId,
       slot,
       chatId: buildChatOf(body),

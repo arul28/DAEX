@@ -168,12 +168,16 @@ credits when that switch is on. Out of credits with extra off, a start answers
     longest time in one write, guarded by `phone_allowance_gen`. The time is
     what the credits, the daily cap and the unverified quota allow beside the
     live phones, at most 1,800 s. Under 60 s, the start is refused before Revyl
-    is asked. `reserved_seconds` is that hold and is never charged;
+    is asked. The claim also holds each live phone to its part of the daily cap
+    (`requested_stop_at`); only an extension, checked against the cap, moves
+    that end. `reserved_seconds` is that hold and is never charged;
     `metered_seconds` is what the build ran.
   - *Settlement:* each status read, a cancel, the end, the minute tick
     (`reconcileBuild`), the period's turn and account deletion settle the
     build. Each one adds only what `credited_milli` lacks, so a repeat adds
-    nothing. A row from before migration 0169 has no `kind` and never charges.
+    nothing. A build that runs through the period's turn charges its time so
+    far to the period that ends, and the rest to the new one. When Revyl names
+    no run time and nobody saw the build run, it charges nothing. A row from before migration 0169 has no `kind` and never charges.
   - *Ads:* the build is a target of its own (`phone:build:<id>`), so a chat's
     ads lower its price before any phone exists.
   - *Consent:* `build.start` needs `buildCredits: true` in its body. A DAEX
@@ -184,7 +188,8 @@ credits when that switch is on. Out of credits with extra off, a start answers
 - **Agents:** a person starts it freely within credits. An agent's start asks the
   person on a card, a full-auto chat's too, unless a saved always-allow rule for
   the iPhone covers it. A build on a runner asks the same way before it uploads, and that one
-  yes also covers the phone that the same command starts. An automation starts it without asking; plan-mode chats never. The RPC server
+  yes also covers the phone that the same command starts. A phone that runs is no yes
+  to a build beside it. An automation starts it without asking; plan-mode chats never. The RPC server
   stamps the caller on `CLOUD_PHONE_SPEND_ACTIONS`; `cloudPhoneAgentGuard` in
   `registry.ts` checks it.
 - **What agents read:** `daex cloud status` carries `credits`, `iphone` (access,

@@ -61,7 +61,9 @@ export const abilityWords = (abilities: readonly CloudPhoneAbility[]): string =>
 /**
  * Why a start went where it did (logs, PostHog): see `CloudPhoneEvent.route`.
  * `busy`: a refusal of the whole route is told as the busy answer: a free
- * plan's, which has no fallback when NoMac has no room.
+ * plan's, which has no fallback when NoMac has no room. An empty `order` is
+ * only a Free start NoMac could do but can't take now: `routeForBuilds` gives
+ * it a provider when NoMac can't build the app, or answers busy.
  */
 export type PhoneRoute = { order: CloudPhoneProvider[]; reason: "choice" | "default" | "need"; busy: "free" | null };
 
@@ -98,7 +100,7 @@ export function routeOf(
     return { order: [picked], reason: "choice", busy: null };
   }
   const order = (free ? PROVIDER_ORDER.slice(0, 1) : PROVIDER_ORDER).filter((provider) => PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
-  if (!order.length) return free ? phoneBusy() : unavailable();
+  if (!order.length && !free) return unavailable();
   return { order, reason: "default", busy: free ? "free" : null };
 }
 
@@ -106,8 +108,13 @@ export function routeOf(
 const canDo = (provider: CloudPhoneProvider, needs: readonly CloudPhoneAbility[], device: CloudPhoneDevice | undefined): boolean =>
   cloudPhoneLacks(provider, needs).length === 0 && (!device || CLOUD_PHONE_PROVIDER_DEVICES[provider].includes(device));
 
-/** Of the providers that can do a start, the ones this plan uses: a Free start NoMac can do stays NoMac's, room or not. */
-const planOrder = (capable: CloudPhoneProvider[], free: boolean): CloudPhoneProvider[] => (free && capable.includes("nomac") ? ["nomac"] : capable);
+/**
+ * Of the providers that can do a start, the ones this plan uses. A Free start
+ * NoMac could do (`nomacCould`) stays NoMac's, up or not: none is left when it
+ * can't start phones now, and the start is told as busy.
+ */
+const planOrder = (capable: CloudPhoneProvider[], free: boolean, nomacCould: boolean): CloudPhoneProvider[] =>
+  (free && nomacCould ? capable.filter((provider) => provider === "nomac") : capable);
 
 /**
  * What else to try when a cloud iPhone can't do an ability, after "Meanwhile":
@@ -173,13 +180,15 @@ export function routeForNeeds(
   }
   const startable = PROVIDER_ORDER.filter((provider) => PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
   const capable = startable.filter((provider) => canDo(provider, needs, device));
-  if (!capable.length) {
+  const nomacCould = canDo("nomac", needs, device);
+  if (!capable.length && !(free && nomacCould)) {
     // No one phone does it all: each part on its own phone.
     const parts = startable.map((provider) => cloudPhoneLacks(provider, needs)).filter((lacking) => lacking.length);
     const lacking = parts.length ? parts.reduce((least, next) => (next.length < least.length ? next : least)) : needs;
     return fail("phone_lacks", `No DAEX Cloud iPhone can ${asked} at once. Do it in two goes: leave out what needs ${abilityWords(lacking)}, and do that on its own phone (daex apple stop, then run it again). ${insteadWords(lacking)}`, 409);
   }
-  const order = planOrder(capable, free);
+  const order = planOrder(capable, free, nomacCould);
+  if (!order.length) return { order, reason: "default", busy: "free" };
   // A start that goes past the preferred/default provider for a need: a refusal there is the provider's own answer, never the busy one.
   return { order, reason: order[0] === route.order[0] ? route.reason : "need", busy: order.includes("nomac") ? route.busy : null };
 }
@@ -554,15 +563,17 @@ export function routeForBuilds(
     strict?: boolean;
   },
 ): PhoneRoute | Response {
-  if (!builds.length || !gapped.size || (route.reason === "choice" && strict)) return route;
+  if (!builds.length || !gapped.size || (route.reason === "choice" && strict)) return route.order.length ? route : phoneBusy();
   // Abilities and device too: with a gap in play the order is picked by what can do the whole start, so the answer names what's missing.
   const order = route.order.filter((provider) => !gapped.has(provider) && canDo(provider, needs, device));
   if (order.length) return { ...route, order };
   const what = buildWords(builds);
   const elsewhere = PROVIDER_ORDER.filter((provider) => !gapped.has(provider) && PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
   // Past the route: a tester's pick or a Free plan's first provider that can't build this.
-  const open = planOrder(elsewhere.filter((provider) => canDo(provider, needs, device)), free);
+  const nomacCould = !gapped.has("nomac") && canDo("nomac", needs, device);
+  const open = planOrder(elsewhere.filter((provider) => canDo(provider, needs, device)), free, nomacCould);
   if (open.length) return { ...route, order: open, reason: "need", busy: open.includes("nomac") ? route.busy : null };
+  if (free && nomacCould) return phoneBusy();
   const lacking = elsewhere.length && elsewhere.every((provider) => cloudPhoneLacks(provider, needs).length > 0) ? cloudPhoneLacks(elsewhere[0]!, needs) : [];
   if (lacking.length) {
     return fail("phone_lacks", `The DAEX Cloud iPhone can't ${what} and ${abilityWords(lacking)} at once right now. Leave out what needs the second, or build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 409);

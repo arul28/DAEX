@@ -2,7 +2,7 @@ import { runInNewContext } from "node:vm";
 import { phoneViewerPage } from "../src/cloud/phoneViewerPage";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_PHONE_ABILITIES } from "../src/cloud/contract";
-import { stopPhonesDue } from "../src/cloud/phones";
+import { enforcePhoneAllowance, stopPhonesDue } from "../src/cloud/phones";
 import { revylRecipe, revylToolchainOf } from "../src/cloud/phoneRevylBuild";
 import { unsignedIpaCommand } from "../src/cloud/phoneRevylUnsignedIpa";
 import { loadAccount } from "../src/cloud/store";
@@ -312,6 +312,22 @@ describe("Every plan has every ability", () => {
     expect(await started.json()).toMatchObject({ provider: "revyl" });
     expect(paths).toContain("/execution/start_device");
   });
+
+  it.each([
+    { name: "a need NoMac can't do runs on Revyl", body: { needs: ["shake"] }, status: 200 },
+    { name: "an app NoMac can't build runs on Revyl", body: { builds: ["expo"] }, status: 200 },
+    { name: "a start NoMac could do is busy, never Revyl's", body: { device: "iphone" }, status: 503 },
+  ])("a free plan's start while NoMac can't start phones: $name", async ({ body, status }) => {
+    seedPhoneTester("auto", "on", { free: true });
+    delete harness.env.NOMAC_API_KEY;
+    const paths = revylNetwork((path) => Response.json(path.endsWith("/active") ? { sessions: [] } : { ...phoneDetails(), session_id: "rev_1" }));
+    const started = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], ...body });
+    expect(started.status).toBe(status);
+    if (status === 503) {
+      expect(await errorCode(started)).toBe("phone_busy");
+      expect(paths).toEqual([]);
+    }
+  });
 });
 
 describe("Revyl session admission and views", () => {
@@ -440,6 +456,19 @@ describe("Credits of phones and builds together", () => {
     revylNetwork((path) => Response.json(path.endsWith("/active") ? { sessions: [] } : { ...phoneDetails(), session_id: "rev_1" }));
     expect((await startPhone()).status).toBe(200);
     expect(harness.row("select stop_at from cloud_phones where state = 'live'")).toEqual({ stop_at: clock + 120_000 });
+  });
+
+  it("keeps a phone and a build beside it within the daily cap after the credits are counted again", async () => {
+    seedCreditSecondsLeft(6 * 3600);
+    revylNetwork((path) => Response.json(path.endsWith("/active") ? { sessions: [] } : path.endsWith("/remote") ? { build_job_id: BUILD_JOB } : { ...phoneDetails(), session_id: "rev_1" }));
+    const capped = { ...revylOnly, dailyCapMinutes: 40 };
+    expect((await harness.send(OWNER, "POST", "/cloud/phone", capped)).status).toBe(200);
+    const stopAt = () => (harness.row("select stop_at from cloud_phones where state = 'live'") as { stop_at: number }).stop_at;
+    expect(stopAt()).toBe(clock + 40 * 60_000);
+    expect((await buildCall("build.start", source, capped)).status).toBe(200);
+    expect(harness.row("select reserved_seconds from cloud_phone_builds")).toEqual({ reserved_seconds: 20 * 60 });
+    await enforcePhoneAllowance(harness.env, OWNER, clock);
+    expect(stopAt()).toBe(clock + 20 * 60_000);
   });
 
   it("rejects malformed source, path and size before settling a free computer or counting the network", async () => {

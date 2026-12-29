@@ -97,7 +97,7 @@ import { knownWorkspace } from "./phoneRevylWorkspace";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
-import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, deviceBuildLimitMicros, encodeUnsureStart, heldToUnsureStart, nextAbilities, pickedProviderOf, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
+import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, deviceBuildLimitMicros, encodeUnsureStart, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -1831,11 +1831,17 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
       if (extended.session) await savePhone(env, userId, extended.session, now, { slot });
     }
 
+    // A build claimed meanwhile may have held this phone to its part of the daily cap (`claimBuild`): that end stays.
     const [commitRes] = await env.DB.batch([
       env.DB.prepare(`
         update cloud_phones
         set max_end_at = ?,
-            requested_stop_at = ?,
+            requested_stop_at = case
+              when exists (select 1 from cloud_accounts where user_id = ? and coalesce(phone_allowance_gen, 0) = ?)
+                or not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null and credits = 1)
+                then ?
+              else min(coalesce(requested_stop_at, ?), ?)
+            end,
             stop_at = case
               when exists (select 1 from cloud_accounts where user_id = ? and coalesce(phone_allowance_gen, 0) = ?)
                 then ?
@@ -1850,7 +1856,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
             updated_at = ?
         where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
           and extend_claim = ? and coalesce(extend_version, 0) = ?
-      `).bind(nextMaxEndAt, nextStopAt, userId, snapshotGen, nextStopAt, nextStopAt, nextStopAt, now, live.session.id, userId, now, phoneRow.extend_version),
+      `).bind(nextMaxEndAt, userId, snapshotGen, userId, nextStopAt, nextStopAt, nextStopAt, userId, snapshotGen, nextStopAt, nextStopAt, nextStopAt, now, live.session.id, userId, now, phoneRow.extend_version),
       env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ?").bind(userId),
     ]);
     if ((commitRes?.meta?.changes ?? 0) !== 1) {
@@ -2013,6 +2019,7 @@ async function startPhone(
     // Whether a new phone could: said now, not after a stop.
     const next = routeOfStart(env, picked, free, drives, { needs, strict });
     if (next instanceof Response) return next;
+    if (!next.order.length) return phoneBusy();
     return fail("phone_lacks", `Your running DAEX Cloud iPhone can't ${abilityWords(lacked)}. Stop it (daex apple stop), then run the command again: a new one that can starts.`, 409);
   }
   if (session && device && session.device && session.device !== device) {
@@ -2668,7 +2675,7 @@ async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd
 /**
  * Whether a simulator build may run on a runner now, and the time it is
  * granted: what the account's credits still pay for, shared with the phones
- * that are up (`phoneStopAt` holds them to their part), within the daily cap
+ * that are up (`phoneStopAt` and, for the cap, `phoneCapAt` hold them to their part), within the daily cap
  * the brain sent and never past a build's longest. Always checks the pause,
  * the free plan's gates, the credits and, once per start, the network's
  * unverified limit. `again`: the account changed since, so its time is counted
@@ -2722,6 +2729,7 @@ async function buildAllowance(
   const phoneMilli = phones.reduce((sum, row) => sum + phoneRateOf(row), 0);
   const buildMilli = phoneRateOf({ rate_milli: context.startRateMilli });
   let phoneStopAt = Infinity;
+  let phoneCapAt: number | undefined;
   if (!extraActiveForLimits(account)) {
     const leftMilli = Math.max(0, includedMilliOf(account) - context.liveUsedMilli) + Math.max(0, earnedLeftForLimits(account, context.liveUsedMilli));
     grant.maxSeconds = Math.min(grant.maxSeconds, Math.floor((leftMilli * 60) / (phoneMilli + buildMilli)));
@@ -2734,7 +2742,7 @@ async function buildAllowance(
     if (grant.maxSeconds < BUILD_MIN_SECONDS) {
       return { refusal: fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402) };
     }
-    if (phones.length) phoneStopAt = now + Math.floor((leftSeconds - grant.maxSeconds) / phones.length) * 1000;
+    if (phones.length) phoneStopAt = phoneCapAt = now + Math.floor((leftSeconds - grant.maxSeconds) / phones.length) * 1000;
   }
   if (phones.length && !extraActiveForLimits(account)) {
     const leftMilli = Math.max(0, includedMilliOf(account) - context.liveUsedMilli) + Math.max(0, earnedLeftForLimits(account, context.liveUsedMilli));
@@ -2744,7 +2752,7 @@ async function buildAllowance(
     const network = await unverifiedLimit(env, startRequest, account, "cloud_create", now, waitUntil);
     if (network.refusal) return { refusal: network.refusal };
   }
-  return { ...grant, ...(Number.isFinite(phoneStopAt) ? { phoneStopAt } : {}) };
+  return { ...grant, ...(Number.isFinite(phoneStopAt) ? { phoneStopAt } : {}), ...(phoneCapAt == null ? {} : { phoneCapAt }) };
 }
 
 /** A build with less than a minute of credits left. */

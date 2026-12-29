@@ -217,7 +217,9 @@ and `daex apple status --text`).
    call (`act 'tap "Sign In"' 'fill #email a@b.c' 'tap "Continue"'`).
 6. **Metal shaders & prebuilt `.app`s.** Projects with `.metal` shaders build
    and test like any other. An app built elsewhere goes on with
-   `daex apple install --app <path>`, at no build credits.
+   `daex apple install --app <path>`. That normally uses no build credits. If
+   the direct upload fails, a short cloud build registers the app: it uses
+   credits and asks first.
 7. **Cloud TestFlight release (Free & paid, no Mac, no credits):**
    `daex apple release --upload --machine cloud` builds an Xcode or Expo app
    (usually under 30 min; monthly build limit shared with install links — wait,

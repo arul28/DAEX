@@ -139,9 +139,6 @@ export const openBuildsRead = (db: CloudEnv["DB"], userId: string): D1PreparedSt
 /** Revyl's words for a build still waiting for a runner. Any other word, before its end, is one that runs. */
 const NOT_RUNNING_YET = new Set(["", "queued", "pending", "waiting", "created", "scheduled", "unknown"]);
 
-/** Revyl's words for a build that worked. */
-const BUILD_WORKED = new Set(["success", "succeeded", "completed"]);
-
 /** Revyl's own count of a build's run time in seconds, or null when it gave none. A null or a missing one is never a zero. */
 function confirmedSeconds(status: Record<string, unknown> | null): number | null {
   const ms = status?.duration_ms;
@@ -158,9 +155,8 @@ function chargedSecondsAtEnd(row: PhoneBuildRow, status: Record<string, unknown>
   if (confirmed != null) return Math.min(most, Math.max(row.metered_seconds, confirmed));
   if (outcome === "gone" || outcome === "lapsed" || outcome === "refused" || outcome === "reused") return row.metered_seconds;
   if (row.run_started_at != null) return Math.min(most, Math.max(row.metered_seconds, secondsSince(row.run_started_at, now)));
-  // Never seen running, and Revyl names no time. One that worked did run. Any other may have ended while it still waited
-  // for a runner, which is free.
-  return BUILD_WORKED.has(outcome) ? most : row.metered_seconds;
+  // Never seen running, and Revyl names no time: how much of it was the wait for a runner, which is free, nobody knows.
+  return row.metered_seconds;
 }
 
 type SpendRow = Pick<PhoneBuildRow, "started_at" | "ended_at" | "seconds" | "metered_seconds" | "run_started_at" | "reserved_seconds">;
@@ -215,8 +211,9 @@ async function buildSpendStatements(env: CloudEnv, row: PhoneBuildRow, now: numb
  * when it ended, the credits those seconds add past what was charged already
  * and its cost on the unverified count, in one batch. Safe to repeat and to
  * race: the seconds and the charge only grow, and only one write ends it.
- * Credits follow the phones' period rule: a build from before the turn was
- * charged by the turn (`startFreshPeriod`). Answers whether it ended here.
+ * A build that runs through a period's turn was charged its time so far by the
+ * turn (`startFreshPeriod`); the rest counts in the new period, since it runs
+ * on. Answers whether it ended here.
  */
 async function writeMeter(env: CloudEnv, row: PhoneBuildRow, next: { metered: number; runStartedAt: number | null; end: PhoneBuildOutcome | null }, now: number): Promise<boolean> {
   const { end } = next;
@@ -227,7 +224,7 @@ async function writeMeter(env: CloudEnv, row: PhoneBuildRow, next: { metered: nu
     ...(end ? { ended_at: now, seconds: end.costSeconds } : {}),
   };
   const charge = phoneChargeSql("metered_seconds");
-  const added = `(select max(0, ${charge} - credited_milli) from cloud_phone_builds where id = ? and credits = 1 and started_at >= cloud_accounts.period_start)`;
+  const added = `(select max(0, ${charge} - credited_milli) from cloud_phone_builds where id = ? and credits = 1)`;
   const spend = await buildSpendStatements(env, after, now);
   const [saved, , , ...rest] = await env.DB.batch([
     env.DB.prepare(`update cloud_phone_builds set metered_seconds = max(metered_seconds, ?), run_started_at = coalesce(run_started_at, ?)
