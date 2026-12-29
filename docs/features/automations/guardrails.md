@@ -7,7 +7,8 @@ project; the renderer edits and shows them.
 
 ## Unattended Claude and Codex runs
 
-Standalone unattended Automations and always-on Scouts require a route that
+Scouts on a personal computer use the same sign-in as interactive chats.
+Standalone automations, their descendants and Cloud Scouts require a route that
 does not use a Claude or ChatGPT/Codex subscription. `unattendedClaude.ts`
 (`unattendedSubscriptionRefusal` / `unattendedSubscriptionTurnRefusal`,
 returning `UNATTENDED_CLAUDE_NOTICE` or `UNATTENDED_CODEX_NOTICE`) checks the

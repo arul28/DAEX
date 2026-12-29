@@ -2400,6 +2400,14 @@ function phoneLaneSummary(lane: LaneSummary): PhoneLaneSummary {
  * rather than passed through as whatever the peer sent.
  */
 function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatLaunchCliArgs {
+  let nativeChat: AgentChatLaunchCliArgs["nativeChat"];
+  if (value.nativeChat !== undefined) {
+    const route = value.nativeChat;
+    if (!isRecord(route) || (route.mode !== "resume" && route.mode !== "fork") || value.kickoffPrompt !== "") {
+      throw new Error("A native CLI launch needs a chat and no prompt.");
+    }
+    nativeChat = { sessionId: requireString(route.sessionId, "Choose a chat."), mode: route.mode };
+  }
   const model = asTrimmedString(value.model);
   const reasoningEffort = asTrimmedString(value.reasoningEffort);
   const permissionMode = asTrimmedString(value.permissionMode);
@@ -2413,7 +2421,7 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): AgentChatL
     // None named: a DAEX Cloud computer has one lane for it (`laneForNewWork`); any other asks for one.
     laneId: asTrimmedString(value.laneId) ?? "",
     provider: requireString(value.provider, "chat.launchCli requires provider.") as AgentChatLaunchCliArgs["provider"],
-    kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt."),
+    ...(nativeChat ? { nativeChat, kickoffPrompt: "" } : { kickoffPrompt: requireString(value.kickoffPrompt, "chat.launchCli requires kickoffPrompt.") }),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(fastMode !== undefined ? { fastMode } : {}),
@@ -6187,6 +6195,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("chat.launchCli", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const agentChatService = args.agentChatService;
     return launchAgentChatCli(parseAgentChatLaunchCliArgs(payload), {
+      resolveNativeChat: agentChatService?.resolveNativeCliChat,
       ...trustedCliOpening(context),
       laneService: args.laneService,
       ptyService: args.ptyService,

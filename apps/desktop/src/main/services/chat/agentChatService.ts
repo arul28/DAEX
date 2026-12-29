@@ -2420,7 +2420,7 @@ import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
 import { hasClaudeOAuthToken, unattendedSubscriptionRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { createChatSpendCapGate, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
+import { createChatSpendCapGate, isLocalScoutChat, isUnattendedSession, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
 import { usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
@@ -35682,6 +35682,7 @@ export function createAgentChatService(args: {
 
   /** The spend cap's check before a turn starts (`chatSpendCapGate.ts`). */
   const spendCap = createChatSpendCapGate<ManagedChatSession>({
+    localScoutChats: !isAdeCloudComputer(),
     lookupParent: lookupChatAncestor,
     check: spendCapGate,
     logger,
@@ -105508,8 +105509,13 @@ export function createAgentChatService(args: {
           && desiredOnAuto
           && desiredAutoTier !== (managed.session.copilotAutoTier ?? null);
         // A failed reconcile keeps the flag (on disk too): the next try still keeps the carried chain.
-        let reconciled = true;
-        if (!onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
+        // A passive identity refresh must not tear down a recovery in progress.
+        // Keep the stored key until the next ensure. Explicit picks still go
+        // through the competing-change guard and report that they didn't apply.
+        const deferKeyRemoval = credentialDiffers && !desiredCredentialId && !explicitModel
+          && !modelDiffers && !presetDiffers && continuityRecoveryInFlight.has(managed.session.id);
+        let reconciled = !deferKeyRemoval;
+        if (!deferKeyRemoval && !onFallback && (modelDiffers || presetDiffers || credentialDiffers || reasoningDiffers || contextTierDiffers || autoTierDiffers)) {
           try {
             const clearingCredential = credentialDiffers && !desiredCredentialId && Boolean(managed.session.credentialId);
             const clearingPresetWithoutModel = presetDiffers && !desiredPresetId && !desiredModelId;
@@ -105907,7 +105913,7 @@ export function createAgentChatService(args: {
         const refusal = await cloudSubscriptionRefusal(provider, presetId ?? "", credentialId ?? "", target.instanceId);
         if (refusal) return refusal;
       }
-      if (!isUnattendedSession(managed.session, lookupChatAncestor)) return null;
+      if (isLocalScoutChat(managed.session, !isAdeCloudComputer()) || !isUnattendedSession(managed.session, lookupChatAncestor)) return null;
       const plan = presetId || credentialId ? resolveLaunchBrain({ provider, presetId, credentialId }, { writeConfig: false }) : null;
       if (plan?.status === "unsupported") return plan.unsupported;
       const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;
@@ -119874,6 +119880,33 @@ ${schedule.prompt}`
     recoverExternalChatSession,
     repairRecoveredMessages,
     launchHeadless,
+    resolveNativeCliChat: ({ sessionId, provider, laneId, instanceId, mode }: {
+      sessionId: string; provider: string; laneId: string; instanceId: string; mode: "resume" | "fork";
+    }): string => {
+      assertChatNotMovedAway(sessionId, "turn_recovery");
+      assertChatNotMovingAway(sessionId, "turn_recovery");
+      const managed = ensureManagedSession(sessionId);
+      const chat = managed.session;
+      if ((provider !== "claude" && provider !== "codex") || chat.provider !== provider || chat.laneId !== laneId
+        || (chat.instanceId || provider) !== instanceId || chat.credentialId || chat.presetId || managed.deleted
+        || chat.identityKey || chat.automationId || chat.automationRunId || chat.orchestrationParentSessionId
+        || chat.launchedBySessionId || (chat.surface ?? "work") !== "work" || isChatBusyForWake(sessionId)
+        || hasOpenQuestion(managed) || managed.awaitingInputAtLoad || continuityRecoveryInFlight.has(sessionId)
+        || chat.continuityRecovery?.state === "required") {
+        throw new Error("Resume or fork an idle Work chat on its original computer and account.");
+      }
+      const id = savedProviderThread(managed)?.ref;
+      const home = cliMoveConfigHome(provider, instanceId);
+      if (!home || !id || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+        || !(provider === "claude"
+          ? fs.existsSync(path.join(home, "projects", claudeProjectSlugForCwd(managed.laneWorktreePath), id + ".jsonl"))
+          : findCodexRolloutPathBySessionId(id, { logger, env: { CODEX_HOME: home } }))) {
+        throw new Error("This account has no saved CLI history for the chat. Choose Handoff instead.");
+      }
+      // Drop the idle in-memory copy before the CLI appends to this thread.
+      if (mode === "resume" && managed.runtime) teardownRuntime(managed, "pool_compaction");
+      return id;
+    },
     /** The account a new CLI session starts on when none is named; see `pickNewSessionAccount`. */
     pickNewCliSessionAccount: (provider: string, modelId?: string | null) =>
       pickNewSessionAccount(provider, modelId, "cli.account_balance_pick"),

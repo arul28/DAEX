@@ -1480,6 +1480,7 @@ function buildChatDomainService(
         : null;
       try {
         const result = await launchAgentChatCli(args, {
+          resolveNativeChat: agentChatService.resolveNativeCliChat,
           openingSubmit: parseSessionInputOrigin(args.inputOrigin) ? { origin: "desktop" } : undefined,
           laneService: requireService(
             runtime.laneService,

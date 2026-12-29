@@ -9,10 +9,11 @@ import { unattendedSubscriptionRefusal } from "../bots/unattendedClaude";
 import { createChatSpendCapGate, type RefusedSend } from "./chatSpendCapGate";
 
 describe("unattended Claude and Codex turns without a spend cap", () => {
-  function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv, laneWorktreePath?: string, codexConfigToml?: string) {
+  function setup(env: NodeJS.ProcessEnv = {}, launchEnv?: NodeJS.ProcessEnv, laneWorktreePath?: string, codexConfigToml?: string, localScoutChats = false) {
     const events: AgentChatEvent[] = [];
     const gate = createChatSpendCapGate({
       check: null,
+      localScoutChats,
       logger: { info: vi.fn(), warn: vi.fn() },
       env: {
         CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "absent-claude-config"),
@@ -35,6 +36,16 @@ describe("unattended Claude and Codex turns without a spend cap", () => {
     }, sent);
     return { turn, events };
   }
+
+  it("lets local Scout chats use their sign-in while keeping automated work gated", async () => {
+    const { turn } = setup({}, undefined, undefined, undefined, true);
+    for (const provider of ["claude", "codex"] as const) {
+      const scout = { provider, identityKey: "cto" } as const;
+      expect(await turn(scout)).toBeNull();
+      expect(await turn({ ...scout, automationId: "rule" })).toBeTruthy();
+      expect(await turn({ ...scout, inheritedUnattended: true })).toBeTruthy();
+    }
+  });
 
   it("refuses standalone and Cloud automation runs and Scout retries before the provider starts", async () => {
     const { turn, events } = setup();

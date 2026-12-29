@@ -319,6 +319,34 @@ describe("launchAgentChatCli attached issue ids", () => {
       fs.rmSync(adeRoot, { recursive: true, force: true });
     });
 
+    it("uses the provider's original history without submitting a prompt, and keeps fork identity separate", async () => {
+      const id = "ad4c1a33-be8d-4431-bdaa-1a86c7c06286";
+      for (const provider of ["codex", "claude"] as const) {
+        const instanceId = provider === "claude" ? "acct-work" : "codex";
+        for (const mode of ["resume", "fork"] as const) {
+          const deps = { ...makeDeps(), resolveNativeChat: vi.fn(() => id) };
+          const nativeChat = { sessionId: "source", mode };
+          const result = await launchAgentChatCli(makeArgs({ provider, instanceId, nativeChat, kickoffPrompt: "" }), deps);
+          expect(deps.resolveNativeChat).toHaveBeenCalledWith({ ...nativeChat, provider, instanceId, laneId: "lane-1" });
+          const created = deps.create.mock.calls[0]![0] as PtyCreateArgs;
+          expect(created.firstPrompt).toBe("");
+          expect(created.initialInput).toBeUndefined();
+          expect(created.args).toContain(id);
+          expect(created.args).toContain(provider === "claude" ? "--resume" : mode);
+          if (provider === "claude") expect(created.args?.includes("--fork-session")).toBe(mode === "fork");
+          expect(created.resumeMetadata?.targetId).toBe(mode === "resume" ? id : provider === "claude" ? result.sessionId : null);
+        }
+      }
+    });
+
+    it("does not start a fresh CLI when native history is missing", async () => {
+      const deps = { ...makeDeps(), resolveNativeChat: () => { throw new Error("Missing history"); } };
+      await expect(launchAgentChatCli(makeArgs({
+        provider: "claude", instanceId: "acct-work", nativeChat: { sessionId: "source", mode: "resume" }, kickoffPrompt: "",
+      }), deps)).rejects.toThrow("Missing history");
+      expect(deps.create).not.toHaveBeenCalled();
+    });
+
     it("checks unattended Codex launches against the account selected for the CLI", async () => {
       const account = getMachineProviderInstanceStore().create({ provider: "codex", label: "Work" }).instance;
       const deps = { ...makeDeps(), pickAccount: () => account.id };

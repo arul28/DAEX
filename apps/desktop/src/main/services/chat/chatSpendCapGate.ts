@@ -56,7 +56,16 @@ export type ChatSpendCapCheck = (args: {
   billing: SpendCapBilling;
 }) => Promise<SpendCapDecision>;
 
+/** A Scout chat on an owned computer uses the normal chat sign-in. A
+ * standalone automation (including work inherited from one) never does. */
+export function isLocalScoutChat(session: Lineage, local: boolean): boolean {
+  return local && session.identityKey === "cto" && session.surface !== "automation"
+    && !session.automationRunId && !session.automationId && !session.inheritedUnattended
+    && !session.orchestrationParentSessionId && !session.launchedBySessionId;
+}
+
 export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
+  localScoutChats?: boolean;
   lookupParent?: (id: string) => Lineage | null | undefined;
   check: ChatSpendCapCheck | null | undefined;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
@@ -175,7 +184,7 @@ export function createChatSpendCapGate<M extends { session: GateSession; laneWor
         : session.provider === "codex"
           ? "codex"
           : null;
-      if (unattendedProvider && isUnattendedSession(session, deps.lookupParent)) {
+      if (unattendedProvider && !isLocalScoutChat(session, deps.localScoutChats === true) && isUnattendedSession(session, deps.lookupParent)) {
         const plan = deps.resolveLaunchPlan(managed);
         const instance = deps.lookupInstance(unattendedProvider, plan?.instanceId ?? session.instanceId ?? null);
         const refusal = await unattendedSubscriptionTurnRefusal(unattendedProvider, {

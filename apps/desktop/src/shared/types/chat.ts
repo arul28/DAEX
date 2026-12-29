@@ -5721,6 +5721,8 @@ export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs, "automationId" | 
   musePermissionMode?: AgentChatMusePermissionMode | null;
   /** Devin's own terminal mode; wins over `permissionMode` (the word cannot carry Ask). */
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
+  /** Native history is resolved on the owning computer. No prompt is sent. */
+  nativeChat?: { sessionId: string; mode: "resume" | "fork" };
   /** Prompt submitted to the CLI agent once it starts. */
   kickoffPrompt: string;
   /** Linear issues to attach to the new session before spawn. */

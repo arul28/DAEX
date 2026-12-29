@@ -555,6 +555,24 @@ describe("explicit provider-thread continuity recovery", () => {
     return session;
   }
 
+  it("resolves a native CLI launch only in the original lane and account with the saved rollout present", async () => {
+    const session = await createPersistedCodexThread();
+    const threadId = "01234567-89ab-7def-8123-456789abcdef";
+    writePersistedChatState(session.id, { ...readPersistedChatState(session.id), threadId });
+    const { service } = createService();
+    const source = { sessionId: session.id, laneId: "lane-1", instanceId: "codex", provider: "codex", mode: "fork" } as const;
+    try {
+      expect(() => service.resolveNativeCliChat(source)).toThrow(/history/);
+      writeCodexRolloutFixture(threadId);
+      expect(() => service.resolveNativeCliChat({ ...source, instanceId: "other" })).toThrow(/original/);
+      expect(() => service.resolveNativeCliChat({ ...source, laneId: "other" })).toThrow(/original/);
+      expect(service.resolveNativeCliChat(source)).toBe(threadId);
+      expect(service.resolveNativeCliChat({ ...source, mode: "resume" })).toBe(threadId);
+    } finally {
+      service.forceDisposeAll();
+    }
+  });
+
   it("preserves the pointer and emits a failed turn plus recovery notice when resume reports not found", async () => {
     const session = await createPersistedCodexThread();
     // The provider claims the thread is gone but local history still exists,

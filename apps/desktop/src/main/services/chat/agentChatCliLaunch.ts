@@ -2,6 +2,8 @@ import { assertCliModelAllowed } from "../../../shared/adeFreeModels";
 import { randomUUID } from "node:crypto";
 import {
   buildCliIdentityResumeMetadata,
+  buildClaudeForkLaunchCommand,
+  buildTrackedCliResumeLaunchCommand,
   buildTrackedCliLaunchCommand,
   isLaunchProfile,
   LAUNCH_PROFILE_TITLE,
@@ -36,6 +38,7 @@ type LoggerForCliLaunch = {
 
 export type AgentChatCliLaunchDeps = {
   laneService: LaneServiceForCliLaunch;
+  resolveNativeChat?: (source: { sessionId: string; provider: string; instanceId: string; laneId: string; mode: "resume" | "fork" }) => string;
   ptyService: PtyServiceForCliLaunch;
   openingSubmit?: import("../../../shared/sessionInputOrigin").CliOpeningSubmit;
   /** Canonical project root for MCP scoping (falls back to the primary lane's worktree). */
@@ -108,7 +111,15 @@ export async function launchAgentChatCli(
   await awaitCliProviderLogin(providerKey, { event: "agentChat.launchCli.provider_login", logger: deps.logger });
   const kickoffPrompt =
     typeof arg?.kickoffPrompt === "string" ? arg.kickoffPrompt : "";
-  if (!kickoffPrompt.trim().length) {
+  const native = arg.nativeChat;
+  if (native !== undefined) {
+    if (!native || !deps.resolveNativeChat || arg.runtimeActor || arg.presetId || arg.credentialId
+      || arg.automationId || arg.automationRunId || !arg.instanceId?.trim() || kickoffPrompt
+      || (provider !== "claude" && provider !== "codex") || typeof native.sessionId !== "string" || !native.sessionId.trim()
+      || (native.mode !== "resume" && native.mode !== "fork")) {
+      throw new Error("Choose an idle chat and its original account to resume or fork in CLI.");
+    }
+  } else if (!kickoffPrompt.trim().length) {
     throw new Error("agentChat.launchCli requires a kickoff prompt.");
   }
 
@@ -117,7 +128,7 @@ export async function launchAgentChatCli(
   // The terminal session id is the Linear link key. For Claude, reuse it as
   // the CLI `--session-id` so resume stays consistent.
   const sessionId = randomUUID();
-  const permissionMode = arg.permissionMode ?? "full-auto";
+  const permissionMode = arg.permissionMode ?? (native ? "plan" : "full-auto");
   // A provider's own mode, when the caller picked one the word cannot carry
   // (Droid AGI, Devin Ask). Raw action args are checked here, not trusted.
   const nativeModes = trackedCliNativeModes(provider, arg);
@@ -203,20 +214,7 @@ export async function launchAgentChatCli(
     (presetTarget?.harness ?? providerKey) as HarnessPresetBody,
     presetTarget?.reasoningTiers,
   ) ?? null;
-  const launch = buildTrackedCliLaunchCommand({
-    provider,
-    permissionMode,
-    ...nativeModes,
-    sessionActivityReportingEnabled: deps.sessionActivityReportingEnabled,
-    ...(provider === "claude" ? { sessionId } : {}),
-    model: trackedPreset?.model || arg.model || null,
-    reasoningEffort,
-    ...((provider === "codex" || provider === "claude" || provider === "opencode") && (arg.fastMode ?? arg.codexFastMode) !== undefined
-      ? { fastMode: arg.fastMode ?? arg.codexFastMode }
-      : {}),
-    ...(provider === "codex" && arg.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
-    initialPrompt: kickoffPrompt,
-    laneWorktreePath: worktreePath,
+  const common = {
     ...(provider === "codex" ? { codexComputerUse: await resolveCodexComputerUseMcpConfig() } : {}),
     // The user's own MCP servers: the machine login's when this account's
     // config home lacks them, and `npx` ones without npm's launcher.
@@ -228,31 +226,17 @@ export async function launchAgentChatCli(
       instance,
       presetEnv: presetPlan?.env ?? null,
     }),
-    // Handing a chat to a CLI must not also hand it to a different account.
-    // Resolution (including the silent fallback for a removed account) lives in
-    // `resolveProviderInstanceForLaunch`, so this path cannot drift from the
-    // one the PTY service and the sync surface use.
     instance,
-    // A harness preset for a tracked CLI. The gate is locked: on a harness
-    // whose CLI cannot take a key from outside, ADE launches the NATIVE CLI
-    // rather than a half-configured one — the preset is dropped with a reason,
-    // not silently ignored and not turned into a launch failure.
-    ...(presetPlan ? { preset: presetPlan } : {}),
-    machineGuidance: cloudMacCliGuidance(),
-  });
-  // Keep the already-materialized command/env intact (notably Codex Computer
-  // Use settings); the structured metadata is the durable identity seam that
-  // resume and reattach re-resolve on the machine that owns the lane.
-  // Passive lineage: a bound agent that launched this CLI is recorded as its
-  // launcher. This launch takes no orchestration parent (the field is not on
-  // launchCli), so the launcher is always recorded here. The CTO and the user's
-  // clients are not agent launchers and record nothing.
-  const launchedBySessionId = arg.runtimeActor?.kind === "agent"
-    ? arg.runtimeActor.chatSessionId?.trim() || null
-    : null;
+  };
+  // Resolve after all asynchronous setup. The owning chat service checks the
+  // actual account, lane, idle state and history, never a client-supplied UUID.
+  const nativeId = native ? deps.resolveNativeChat!({
+    sessionId: native.sessionId, provider, laneId, instanceId: namedInstanceId, mode: native.mode,
+  }) : null;
+  if (native && !nativeId) throw new Error("The original session is unavailable. Choose Handoff instead.");
   const resumeMetadata = buildCliIdentityResumeMetadata({
     provider,
-    targetId: provider === "claude" ? sessionId : null,
+    targetId: native?.mode === "resume" ? nativeId : provider === "claude" ? sessionId : null,
     permissionMode,
     ...nativeModes,
     model: trackedPreset?.model || arg.model || null,
@@ -264,6 +248,38 @@ export async function launchAgentChatCli(
     ...(arg.credentialId ? { credentialId: arg.credentialId } : {}),
   });
 
+  if (native && !resumeMetadata) throw new Error("The original account is unavailable.");
+  const source = native && nativeId && resumeMetadata ? { ...resumeMetadata, targetId: nativeId } : null;
+  const launch = source
+    ? (native?.mode === "fork" && provider === "claude"
+      ? buildClaudeForkLaunchCommand(source, sessionId, common, { platform: process.platform })
+      : buildTrackedCliResumeLaunchCommand(source, common, { platform: process.platform, fork: native?.mode === "fork" }))
+    : buildTrackedCliLaunchCommand({
+        ...common,
+        provider,
+        permissionMode,
+        ...nativeModes,
+        sessionActivityReportingEnabled: deps.sessionActivityReportingEnabled,
+        ...(provider === "claude" ? { sessionId } : {}),
+        model: trackedPreset?.model || arg.model || null,
+        reasoningEffort,
+        ...((provider === "codex" || provider === "claude" || provider === "opencode") && (arg.fastMode ?? arg.codexFastMode) !== undefined
+          ? { fastMode: arg.fastMode ?? arg.codexFastMode }
+          : {}),
+        ...(provider === "codex" && arg.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
+        initialPrompt: kickoffPrompt,
+        laneWorktreePath: worktreePath,
+        // A harness preset for a tracked CLI. The gate is locked: on a harness
+        // whose CLI cannot take a key from outside, ADE launches the NATIVE CLI
+        // rather than a half-configured one — the preset is dropped with a reason,
+        // not silently ignored and not turned into a launch failure.
+        ...(presetPlan ? { preset: presetPlan } : {}),
+        machineGuidance: cloudMacCliGuidance(),
+      });
+
+  const launchedBySessionId = arg.runtimeActor?.kind === "agent"
+    ? arg.runtimeActor.chatSessionId?.trim() || null
+    : null;
   const result = await deps.ptyService.create({
     sessionId,
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
