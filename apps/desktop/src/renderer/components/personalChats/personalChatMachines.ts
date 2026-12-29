@@ -30,7 +30,12 @@ import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot, withMachineTimeout } from "../../state/projectMachines";
 import { useThisMachineKey } from "../../state/useRepositoryCopies";
 import { useAccountScope } from "../../state/accountScopedStorage";
-import { personalDraftMachineStorageKey } from "../chat/personalDraftIsolation";
+import {
+  consumeUnknownPersonalDraftMachine,
+  peekUnknownPersonalDraftMachine,
+  personalDraftMachineStorageKey,
+  rememberUnknownPersonalDraftMachine,
+} from "../chat/personalDraftIsolation";
 import { useWebChatsMachines } from "../../webclient/workspace/useWebChatsMachines";
 import { createPersonalAgentChatApi, personalCallResult, type PersonalChatsBridge } from "./personalAgentChatApi";
 import { BRAND } from "../../../shared/brand";
@@ -116,7 +121,9 @@ export type PersonalChatMachinesState = {
 };
 
 function readStoredDraftMachine(storageKey: string | null): string {
-  if (!storageKey) return THIS_MACHINE_ID;
+  const earlyPick = peekUnknownPersonalDraftMachine();
+  if (!storageKey) return earlyPick || THIS_MACHINE_ID;
+  if (earlyPick) return earlyPick;
   try {
     return window.localStorage.getItem(storageKey)?.trim() || THIS_MACHINE_ID;
   } catch {
@@ -125,7 +132,10 @@ function readStoredDraftMachine(storageKey: string | null): string {
 }
 
 function storeDraftMachine(storageKey: string | null, machineId: string): void {
-  if (!storageKey) return;
+  if (!storageKey) {
+    rememberUnknownPersonalDraftMachine(machineId);
+    return;
+  }
   try {
     window.localStorage.setItem(storageKey, machineId);
   } catch {
@@ -149,10 +159,20 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
     value: readStoredDraftMachine(draftMachineKey),
   }));
   // Resolve synchronously when the account scope changes so the selected
-  // machine matches the hydrated draft on the very first render.
+  // machine matches the hydrated draft on the very first render (including
+  // adopting an early pick made before the first account identity resolved).
   const storedDraft = storedDraftState.key === draftMachineKey
     ? storedDraftState.value
     : readStoredDraftMachine(draftMachineKey);
+  useEffect(() => {
+    if (draftMachineKey) {
+      const earlyPick = consumeUnknownPersonalDraftMachine();
+      if (earlyPick) storeDraftMachine(draftMachineKey, earlyPick);
+    }
+    if (storedDraftState.key !== draftMachineKey) {
+      setStoredDraftState({ key: draftMachineKey, value: storedDraft });
+    }
+  }, [draftMachineKey, storedDraft, storedDraftState.key]);
   const cloudIndex = useAdeCloudLaneComputers();
   const thisMachineKey = useThisMachineKey(!webMachines);
 

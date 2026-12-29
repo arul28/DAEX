@@ -222,9 +222,10 @@ changes. A delayed save from the previous account cannot overwrite a new
 edit. A request already sent can still finish. When the first message is
 accepted, windows on the same account clear matching text, attachments and
 context, even if a second window reopened the draft. Identical text retyped
-in a different window can still match. Older compatibility copies must have
-a timestamp and remain unchanged during the send. After an account change, cleanup requires the exact saved record tracked by
-the submitting window and leaves the current account's composer alone.
+in a different window can still match. Owner-scoped personal drafts use a single
+`work-start` key (no compatibility mirror keys). After an account change,
+cleanup requires the exact saved record tracked by the submitting window and
+leaves the current account's composer alone.
 
 Unsent personal New Chat (`personal:draft`) and Browser dock
 (`personal:browser-dock-draft`) drafts, along with desktop's remembered
@@ -239,7 +240,15 @@ account owner in renderer `localStorage` (`personalDraftIsolation.ts`):
 - **Signed-out** desktop sessions use an isolated `personal:signed-out`
   bucket; signed-out web sessions keep no persistent storage key.
 - **Unknown or loading** identities (`accountScope() === undefined`) never
-  read from or write to storage and cannot adopt another owner's data.
+  read from or write to storage and cannot adopt another owner's or unowned
+  legacy data. Edits, attachments, and early machine picks made before the
+  first identity resolves stay in window-local memory only (surviving leaving
+  and returning to Chats while still unknown). When the first identity
+  resolves, window-local input merges with that first owner's stored draft via
+  unsent-merge semantics (`draftWithUnsent`) and never merges across different
+  known accounts. Keyless first sends started while unknown bind to the
+  resolved owner key (or clear/restore window-local memory) on ACK/rejection
+  without replaying sends or crossing accounts.
 - **Unowned legacy keys** (`personal` root with `personal:draft` or
   `personal:browser-dock-draft` across `work-start`, `chat`, and `cli`, plus
   unscoped `ade.chats.draftMachine.v1`) remain intact in `localStorage` and
@@ -247,9 +256,10 @@ account owner in renderer `localStorage` (`personalDraftIsolation.ts`):
   draft presence.
 - **Sign-out and account switches** cancel pending debounce timers, flush an
   unsaved edit only to the outgoing owner's own key, clear live composer state
-  and in-memory draft caches synchronously, and ignore cross-account `storage`
-  and unsent-restore events. Saved Work drafts (`prompt_stashes`) and host
-  storage are unchanged.
+  and in-memory draft caches synchronously, remount the personal composer input
+  so native undo (`Ctrl+Z`) cannot resurrect the previous account's text, and
+  ignore cross-account `storage` and unsent-restore events. Saved Work drafts
+  (`prompt_stashes`) and host storage are unchanged.
 
 The Chats tab is machine-level: `personalChatsTabOpen` (session-only) holds its
 existence, the route its active state. The page reopens the last open chat per

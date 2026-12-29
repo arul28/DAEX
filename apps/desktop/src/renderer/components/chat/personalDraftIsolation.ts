@@ -1,6 +1,13 @@
 import { COMPOSER_DRAFT_STORAGE_KEY_PREFIX } from "../../lib/storedComposerDraft";
 import { isWebClientMode } from "../../lib/webClientMode";
-import { accountScope, type AccountScope } from "../../state/accountScopedStorage";
+import {
+  accountReadStamp,
+  accountScope,
+  isAccountReadCurrent,
+  onAccountScopeChange,
+  type AccountReadStamp,
+  type AccountScope,
+} from "../../state/accountScopedStorage";
 
 /** Storage root used by unowned legacy personal drafts (and existing personal chats). */
 export const PERSONAL_COMPOSER_DRAFT_ROOT = "personal";
@@ -25,6 +32,24 @@ export type PersonalDraftOwner = `${typeof ACCOUNT_OWNER_PREFIX}${string}` | typ
 
 export type ParsedPersonalDraftKeyOwner = PersonalDraftOwner | "legacy-unowned" | null;
 
+/** Shared composer-draft `localStorage` key builder reused across Work and personal drafts. */
+export function buildComposerDraftStorageKey(scope: {
+  projectRoot: string | null | undefined;
+  companionStateKey: string;
+  surfaceProfile: string;
+  workDraftKind: string;
+}): string {
+  const scopeRoot = scope.projectRoot?.trim();
+  if (!scopeRoot) return "";
+  return [
+    COMPOSER_DRAFT_STORAGE_KEY_PREFIX,
+    scopeRoot,
+    scope.companionStateKey,
+    scope.surfaceProfile,
+    scope.workDraftKind,
+  ].map(encodeURIComponent).join(":");
+}
+
 export function resolvePersonalDraftOwner(
   scope: AccountScope,
   webClient: boolean = isWebClientMode(),
@@ -46,13 +71,10 @@ export function isUnsentPersonalDraftCompanionKey(companionStateKey: string | nu
 }
 
 /**
- * Primary storage key for an unsent personal New Chat or Browser dock draft.
- * Returns `""` when the owner is unknown/loading (or signed out on web), so no
- * storage read or write can occur without a confirmed owner.
- *
- * Owner-scoped personal drafts use only the single `work-start` primary key —
- * no `:chat` / `:cli` compatibility mirror keys are read or written, and
- * unowned legacy `personal` keys are never read, written, or deleted.
+ * Single primary storage key (`work-start`) for an unsent personal New Chat or
+ * Browser dock draft. Returns `""` when the owner is unknown/loading (or signed
+ * out on web). Owner-scoped personal drafts never create `:chat`/`:cli` mirror
+ * keys and never read, write, or delete unowned legacy `personal` keys.
  */
 export function personalDraftStorageKey(scope: {
   owner: PersonalDraftOwner | null;
@@ -61,13 +83,12 @@ export function personalDraftStorageKey(scope: {
   workDraftKind?: string;
 }): string {
   if (!scope.owner) return "";
-  return [
-    COMPOSER_DRAFT_STORAGE_KEY_PREFIX,
-    personalDraftStorageRoot(scope.owner),
-    scope.companionStateKey,
-    scope.surfaceProfile,
-    scope.workDraftKind ?? "work-start",
-  ].map(encodeURIComponent).join(":");
+  return buildComposerDraftStorageKey({
+    projectRoot: personalDraftStorageRoot(scope.owner),
+    companionStateKey: scope.companionStateKey,
+    surfaceProfile: scope.surfaceProfile,
+    workDraftKind: scope.workDraftKind ?? "work-start",
+  });
 }
 
 function decodeKeySegment(segment: string | undefined): string | null {
@@ -105,8 +126,7 @@ export function parsePersonalDraftOwnerFromStorageKey(storageKey: string): Parse
 /** True when `storageKey` is a legacy unowned unsent personal New Chat or Browser dock draft key. */
 export function isLegacyUnownedPersonalDraftStorageKey(storageKey: string): boolean {
   if (parsePersonalDraftOwnerFromStorageKey(storageKey) !== "legacy-unowned") return false;
-  const companion = decodeKeySegment(storageKey.split(":")[2]);
-  return isUnsentPersonalDraftCompanionKey(companion);
+  return isUnsentPersonalDraftCompanionKey(decodeKeySegment(storageKey.split(":")[2]));
 }
 
 /** True when `storageKey` belongs to an unsent personal draft (owned or legacy) and should never seed session presence. */
@@ -114,8 +134,7 @@ export function isPersonalDraftPresenceStorageKey(storageKey: string): boolean {
   const owner = parsePersonalDraftOwnerFromStorageKey(storageKey);
   if (owner === null) return false;
   if (owner !== "legacy-unowned") return true;
-  const companion = decodeKeySegment(storageKey.split(":")[2]);
-  return isUnsentPersonalDraftCompanionKey(companion);
+  return isUnsentPersonalDraftCompanionKey(decodeKeySegment(storageKey.split(":")[2]));
 }
 
 export function personalDraftStorageKeyMatchesOwner(
@@ -156,8 +175,7 @@ export function shouldFlushPendingPersonalDraftForOutgoingScope(args: {
 }): boolean {
   if (args.previousScope === undefined || !args.storageKey) return false;
   const outgoingOwner = resolvePersonalDraftOwner(args.previousScope, args.webClient);
-  if (!outgoingOwner) return false;
-  if (args.pendingOwner !== outgoingOwner) return false;
+  if (!outgoingOwner || args.pendingOwner !== outgoingOwner) return false;
   if (!personalDraftStorageKeyMatchesOwner(args.storageKey, outgoingOwner)) return false;
   return args.pendingAccountScope === args.previousScope || args.pendingAccountScope === undefined;
 }
@@ -177,8 +195,8 @@ export function personalDraftMachineStorageKey(
 
 /**
  * Guard for reading a composer draft from `localStorage`.
- * - Legacy unowned unsent personal draft keys are never read (stay intact, never adopted).
- * - Owner-scoped personal draft keys reject payloads stamped with a different `draftOwner`.
+ * - Legacy unowned unsent personal draft keys are never read.
+ * - Owner-scoped personal draft keys reject payloads stamped with another `draftOwner`.
  * - Non-personal (Work / session) keys pass through unchanged.
  */
 export function canReadComposerDraftStorageKey(
@@ -216,8 +234,7 @@ export function prepareComposerDraftWrite(
 /**
  * Guard for cross-window `storage` events and same-window unsent-restore
  * events targeting an unsent personal draft. Checks both the pane's current
- * key set and the live synchronous `accountScope()`, closing the window
- * between `publishAccountStatus` and React's re-render.
+ * key set and live `accountScope()`.
  */
 export function canAcceptPersonalDraftWindowEvent(
   storageKey: string | null | undefined,
@@ -246,18 +263,17 @@ export function canRestoreUnsentPersonalDraftToKey(
 }
 
 /**
- * Retires the exact saved personal draft records captured at first-send
- * dispatch once the host ACKs the message.
+ * Retires the exact saved personal draft record captured at first-send
+ * dispatch once the host ACKs the message (single `work-start` key per owner,
+ * no compatibility mirror keys).
  * - On the same account, matching drafts (including another window's reopen of
  *   the same unedited content) are removed.
  * - After an account change, only the exact byte-for-byte record captured at
- *   dispatch for the submitting owner's own key may be removed, never another
- *   owner's draft.
+ *   dispatch for the submitting owner's own key may be removed.
  */
 export function retirePersonalFirstSendStorage(args: {
   storageKey: string;
   saved: ReadonlyMap<string, string | null>;
-  primaryTimeAtDispatch?: number;
   accountChanged: boolean;
   storage: Pick<Storage, "getItem" | "removeItem">;
   inspect: (raw: string) => { updatedAtMs: number; matchesSent: boolean } | null;
@@ -270,14 +286,7 @@ export function retirePersonalFirstSendStorage(args: {
       const current = args.storage.getItem(key);
       if (current == null || (current !== raw && args.accountChanged)) continue;
       const inspected = args.inspect(current);
-      if (!inspected) continue;
-      const olderMirror = current === raw
-        && key !== args.storageKey
-        && retiredPrimaryAt != null
-        && inspected.updatedAtMs > 0
-        && inspected.updatedAtMs < retiredPrimaryAt
-        && inspected.updatedAtMs < (args.primaryTimeAtDispatch ?? 0);
-      if (!olderMirror && !inspected.matchesSent) continue;
+      if (!inspected?.matchesSent) continue;
       if (args.storage.getItem(key) !== current) continue;
       args.storage.removeItem(key);
       removedKeys.push(key);
@@ -287,4 +296,70 @@ export function retirePersonalFirstSendStorage(args: {
     }
   }
   return { retiredPrimaryAt, removedKeys };
+}
+
+// ---------------------------------------------------------------------------
+// Window-local memory used ONLY while `accountScope() === undefined` (before
+// the first account identity resolves). Never written to `localStorage`,
+// adopted ONLY on first resolution (`isAccountReadCurrent`), and cleared
+// immediately on any switch between known accounts.
+// ---------------------------------------------------------------------------
+
+type UnknownWindowEntry<T> = { value: T; account: AccountReadStamp };
+
+const unknownPersonalDrafts = new Map<string, UnknownWindowEntry<unknown>>();
+let unknownDraftMachinePick: UnknownWindowEntry<string> | null = null;
+
+onAccountScopeChange(() => {
+  unknownPersonalDrafts.clear();
+  unknownDraftMachinePick = null;
+});
+
+/** Keeps an unsent personal draft in window memory while the account is unknown. */
+export function rememberUnknownPersonalDraft<T>(companionKey: string, value: T): void {
+  if (accountScope() !== undefined || !companionKey) return;
+  unknownPersonalDrafts.set(companionKey, { value, account: accountReadStamp() });
+}
+
+/** Reads an unknown-startup draft while still unknown or during the first identity resolution. */
+export function peekUnknownPersonalDraft<T>(companionKey: string): T | null {
+  const entry = unknownPersonalDrafts.get(companionKey);
+  if (!entry) return null;
+  if (!isAccountReadCurrent(entry.account)) {
+    unknownPersonalDrafts.delete(companionKey);
+    return null;
+  }
+  return entry.value as T;
+}
+
+/** Takes and removes the unknown-startup draft once the first identity resolves. */
+export function consumeUnknownPersonalDraft<T>(companionKey: string): T | null {
+  const value = peekUnknownPersonalDraft<T>(companionKey);
+  unknownPersonalDrafts.delete(companionKey);
+  return value;
+}
+
+export function clearUnknownPersonalDraft(companionKey: string): void {
+  unknownPersonalDrafts.delete(companionKey);
+}
+
+/** Keeps an early desktop draft machine pick in window memory while the account is unknown. */
+export function rememberUnknownPersonalDraftMachine(machineId: string): void {
+  if (accountScope() !== undefined || !machineId.trim()) return;
+  unknownDraftMachinePick = { value: machineId.trim(), account: accountReadStamp() };
+}
+
+export function peekUnknownPersonalDraftMachine(): string | null {
+  if (!unknownDraftMachinePick) return null;
+  if (!isAccountReadCurrent(unknownDraftMachinePick.account)) {
+    unknownDraftMachinePick = null;
+    return null;
+  }
+  return unknownDraftMachinePick.value;
+}
+
+export function consumeUnknownPersonalDraftMachine(): string | null {
+  const value = peekUnknownPersonalDraftMachine();
+  unknownDraftMachinePick = null;
+  return value;
 }

@@ -266,6 +266,8 @@ export function useDraftAttachmentTransfer(args: {
   };
   scopeKey: string;
   scopeReady: boolean;
+  /** True when the caller isolates and clears draft attachments per account owner (unsent personal drafts). */
+  isolatedByAccount?: boolean;
   attachments: AgentChatFileRef[];
   attachmentsRef: MutableRefObject<AgentChatFileRef[]>;
   attachmentDraftIdsRef: MutableRefObject<string[]>;
@@ -295,6 +297,7 @@ export function useDraftAttachmentTransfer(args: {
     machine,
     scopeKey,
     scopeReady,
+    isolatedByAccount = false,
     attachments,
     attachmentsRef,
     attachmentDraftIdsRef,
@@ -344,9 +347,6 @@ export function useDraftAttachmentTransfer(args: {
 
   useLayoutEffect(() => {
     const copies = copiesRef.current;
-    // A new draft scope (including an owner-scoped personal draft returning
-    // after A -> B -> A) starts without stale interruption marks from another scope.
-    setInterruptedIds(null);
     return () => copies.clear();
   }, [scopeKey]);
 
@@ -357,20 +357,25 @@ export function useDraftAttachmentTransfer(args: {
     // also be between attempts (reconnecting or switched to Cloud).
     // A completed return to this computer leaves only local files. Cached
     // routes still need to go, but those files can stay in the draft.
-    const owner = attachmentOwnerBindingRef.current;
-    const personalId = personalAttachmentMachineId(owner);
-    if (owner?.kind === "remote" || (personalId && personalId !== THIS_MACHINE_ID)
-      || (copies.size && (!owner || owner.key !== machine.binding?.key))) {
-      const ids = attachmentDraftIdsRef.current.filter((_, index) => {
-        const file = attachmentsRef.current[index];
-        return file && !isPortableDraftAttachment(file);
-      });
-      if (ids.length) setInterruptedIds((previous) => new Set([...(previous ?? []), ...ids]));
+    // Unsent personal drafts (`isolatedByAccount`) clear live attachments and
+    // switch to per-owner storage keys on account change, so they cancel active
+    // copies here without poisoning that owner's restored draft on return.
+    if (!isolatedByAccount) {
+      const owner = attachmentOwnerBindingRef.current;
+      const personalId = personalAttachmentMachineId(owner);
+      if (owner?.kind === "remote" || (personalId && personalId !== THIS_MACHINE_ID)
+        || (copies.size && (!owner || owner.key !== machine.binding?.key))) {
+        const ids = attachmentDraftIdsRef.current.filter((_, index) => {
+          const file = attachmentsRef.current[index];
+          return file && !isPortableDraftAttachment(file);
+        });
+        if (ids.length) setInterruptedIds((previous) => new Set([...(previous ?? []), ...ids]));
+      }
     }
     copies.clear();
     lastTransferAttemptRef.current = null;
     setPendingPaths(null);
-  }), [attachmentDraftIdsRef, attachmentOwnerBindingRef, attachmentsRef, machine.binding?.key]);
+  }), [attachmentDraftIdsRef, attachmentOwnerBindingRef, attachmentsRef, isolatedByAccount, machine.binding?.key]);
 
   useEffect(() => {
     if (!blockedReason) return;
