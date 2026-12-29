@@ -29,6 +29,7 @@ import {
   releaseAllRetainedChatSessions,
   retainChatSession,
 } from "./chatSessionRetention";
+import { subscribeWhenChatApiReady } from "./chatEventSubscription";
 import { publishAccountStatus } from "../../lib/account";
 import { nextChatReadSequence } from "../../lib/agentChatSessionListCache";
 import { getAiStatusCached, invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
@@ -538,6 +539,83 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       vi.advanceTimersByTime(1_000);
       expect(forgotten).toEqual(["timed-out"]);
       expect(adoptRetainedSession("timed-out")).toBe(false);
+    } finally {
+      releaseAllRetainedChatSessions();
+      configureChatSessionRetention(null);
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses a hidden chat's reads only while a live feed follows that copy of it", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    configureChatSessionRetention({ subscribe: () => () => undefined, appendEvents: () => undefined });
+    const otherPin: OpenProjectBinding = { ...REMOTE_PIN, key: "remote:target-1:project-2" };
+    const read = async (pin = REMOTE_PIN) => {
+      const openBundle = async () => ({ history: HISTORY, summary: { sessionId: "sess-hid", title: "seen" } as AgentChatSessionSummary, threadComments: [] });
+      await readBundle({ api: { openBundle, getEventHistory: vi.fn(async () => HISTORY) }, sessionId: "sess-hid", chatPin: pin, connectionMark: "conn-1" });
+    };
+    const kept = async (pin = REMOTE_PIN) => [
+      (await consumePendingOpenBundleSummary("sess-hid", pin, { connectionMark: "conn-1" })).hit,
+      (await consumePendingOpenBundleThreadComments("sess-hid", pin, { connectionMark: "conn-1" })).hit,
+    ];
+    const detach = vi.fn();
+    const onEvent = vi.fn(() => detach);
+    let api: { onEvent: () => () => void } | null = { onEvent };
+    const hide = () => {
+      const forget = () => invalidateRecentChatHistoryEvents(REMOTE_PIN.key, "sess-hid");
+      return retainChatSession("sess-hid", {
+        feedKey: REMOTE_PIN.key,
+        onEvicted: forget,
+        subscribe: () => subscribeWhenChatApiReady(() => api as never, (ready) => (ready as unknown as { onEvent: () => () => void }).onEvent(), forget),
+      });
+    };
+    try {
+      // Followed the whole time, and taken back for the same copy.
+      await read();
+      hide();
+      expect(await kept()).toEqual([true, true]);
+      expect(adoptRetainedSession("sess-hid", REMOTE_PIN.key)).toBe(true);
+      expect(await kept()).toEqual([true, true]);
+      expect(detach).toHaveBeenCalledTimes(1);
+
+      // Taken back by a pane on another copy: only the copy nobody follows now is forgotten.
+      await read(otherPin);
+      hide();
+      adoptRetainedSession("sess-hid", otherPin.key);
+      expect(await kept()).toEqual([false, false]);
+      expect(await kept(otherPin)).toEqual([true, true]);
+
+      // The feed throws as it starts.
+      await read();
+      onEvent.mockImplementationOnce(() => { throw new Error("no feed"); });
+      expect(hide()).toBe(false);
+      expect(await kept()).toEqual([false, false]);
+      expect(adoptRetainedSession("sess-hid", REMOTE_PIN.key)).toBe(false);
+
+      // No chat API yet: forgotten at once, and again when a retry attaches.
+      await read();
+      api = null;
+      hide();
+      expect(await kept()).toEqual([false, false]);
+      await read();
+      api = { onEvent };
+      onEvent.mockClear();
+      detach.mockClear();
+      vi.advanceTimersByTime(100);
+      expect(onEvent).toHaveBeenCalledTimes(1);
+      expect(await kept()).toEqual([false, false]);
+      adoptRetainedSession("sess-hid", REMOTE_PIN.key);
+      expect(detach).toHaveBeenCalledTimes(1);
+
+      // Taken back before the retry: it never attaches.
+      api = null;
+      hide();
+      adoptRetainedSession("sess-hid", REMOTE_PIN.key);
+      api = { onEvent };
+      vi.advanceTimersByTime(60_000);
+      expect(onEvent).toHaveBeenCalledTimes(1);
     } finally {
       releaseAllRetainedChatSessions();
       configureChatSessionRetention(null);

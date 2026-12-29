@@ -14416,7 +14416,7 @@ function AgentChatPaneContent({
     // A hidden preload can stop at the cached view. Leave the move for
     // the visible pane to reconcile against the destination machine.
     if (isTileVisible) historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
-    const adopted = isTileVisible && adoptRetainedSession(readableSessionId);
+    const adopted = isTileVisible && adoptRetainedSession(readableSessionId, chatRuntimePinRef.current?.key ?? null);
     if (moved || previous.sessionId !== readableSessionId) historyReadDueRef.current = true;
     // Someone reading far up keeps their place when only the focus or the summary changed.
     // The way back to the latest messages reads them again.
@@ -14813,6 +14813,8 @@ function AgentChatPaneContent({
     onReservedSessionId: () => syncScopedChatStreamLeaseRef.current(),
   });
 
+  /** The machine copy this pane's own live feed is attached to; null while it is not. */
+  const liveFeedKeyRef = useRef<string | null>(null);
   // Subscription handoff. While this pane is visible it owns the only
   // `agentChat.onEvent` subscription; when it hides or unmounts the retention
   // module opens its own so the remote event pump keeps polling and the
@@ -14824,14 +14826,19 @@ function AgentChatPaneContent({
     // A routing dependency can change while the pane stays visible. Its prior
     // cleanup briefly hands the old binding to retention; adopt it immediately
     // so the visible pane never leaves a second, stale subscription behind.
-    adoptRetainedSession(selectedSessionId);
+    adoptRetainedSession(selectedSessionId, chatRuntimePin?.key ?? null);
     // Capture the concrete outgoing machine, so retention stays on it after
     // the window switches elsewhere. No known machine: nothing to follow.
     const retainedBinding = chatRuntimePin;
     return () => {
-      const forgetOpenReads = () => invalidateRecentChatHistoryEvents(retainedBinding?.key, selectedSessionId);
+      const forgetOpenReads = () => {
+        if (retainedBinding) invalidateRecentChatHistoryEvents(retainedBinding.key, selectedSessionId);
+      };
+      // What was read while this pane's own feed was off can already be old.
+      if (liveFeedKeyRef.current !== retainedBinding?.key) forgetOpenReads();
       retainChatSession(selectedSessionId, {
-        // Nothing follows the chat any more: a quick return reads it again.
+        feedKey: retainedBinding?.key,
+        // Nothing follows the chat there: a quick return reads it again.
         onEvicted: forgetOpenReads,
         subscribe: (listener) => {
           if (!retainedBinding) return () => undefined;
@@ -14858,6 +14865,7 @@ function AgentChatPaneContent({
               // The view kept meanwhile may miss rows: the return reads the chat, whatever its age.
               onResync: forgetOpenReads,
             }),
+            forgetOpenReads,
           );
           return () => {
             commentFeed.stop();
@@ -15606,14 +15614,21 @@ function AgentChatPaneContent({
       : subscribedPin
         ? (listener) => subscribeWhenChatApiReady(
             () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-            (api) => api.onEvent(listener, subscribedPin, {
-              mode: "lifecycle",
-              onResync: () => {
-                // A comment update can be among what the feed missed.
-                if (selectedSessionIdRef.current) clearCachedBundledThreadComments(selectedSessionIdRef.current, subscribedPin);
-                onChatFeedResync();
-              },
-            }),
+            (api) => {
+              const detach = api.onEvent(listener, subscribedPin, {
+                mode: "lifecycle",
+                onResync: () => {
+                  // A comment update can be among what the feed missed.
+                  if (selectedSessionIdRef.current) clearCachedBundledThreadComments(selectedSessionIdRef.current, subscribedPin);
+                  onChatFeedResync();
+                },
+              });
+              liveFeedKeyRef.current = subscribedPin.key;
+              return detach;
+            },
+            () => {
+              if (selectedSessionIdRef.current) invalidateRecentChatHistoryEvents(subscribedPin.key, selectedSessionIdRef.current);
+            },
           )
         : null;
     if (!subscribe) return undefined;
@@ -16056,6 +16071,7 @@ function AgentChatPaneContent({
     });
     return () => {
       commentFeed.stop();
+      liveFeedKeyRef.current = null;
       unsubscribe();
     };
   }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePinKey, clearPromptSuggestionForSession, dropTakenBackMessages, isRemoteChat, isTileVisible, loadHistory, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);

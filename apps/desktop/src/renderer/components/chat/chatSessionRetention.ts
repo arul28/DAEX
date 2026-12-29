@@ -90,7 +90,9 @@ export type ChatSessionRetentionHost = {
 
 type RetainedChatSession = {
   unsubscribe: () => void;
-  /** Told when the feed ends and no pane takes it over (`adoptRetainedSession`), so its caller stops trusting short-lived copies the feed kept current. */
+  /** The machine copy of the chat this feed follows (its pin's key); null when no machine is known. */
+  feedKey: string | null;
+  /** Told when nothing follows the chat on that machine any more, so its caller stops trusting short-lived copies the feed kept current. */
   onEvicted?: () => void;
   /** `window.setTimeout` handle for the TTL, or null once it has fired. */
   ttlHandle: number | null;
@@ -207,20 +209,30 @@ function endRetainedFeed(sessionId: string): RetainedChatSession | null {
 
 /**
  * Hand a hidden/unmounting pane's session over to the module subscription.
- * Returns true when the session is (or already was) retained.
+ * Returns true when the session is (or already was) retained. `onEvicted` also
+ * runs at once when no feed for `feedKey` comes of it.
  */
 export function retainChatSession(
   sessionId: string | null | undefined,
   options?: {
     ttlMs?: number;
     subscribe?: ChatSessionRetentionHost["subscribe"];
+    feedKey?: string | null;
     onEvicted?: () => void;
   },
 ): boolean {
   const host = retentionHost;
-  if (!host || !sessionId) return false;
+  const feedKey = options?.feedKey ?? null;
+  if (!host || !sessionId) {
+    options?.onEvicted?.();
+    return false;
+  }
   // Already live — re-retaining must not stack a second subscription.
-  if (retainedChatSessions.has(sessionId)) return true;
+  const live = retainedChatSessions.get(sessionId);
+  if (live) {
+    if (live.feedKey !== feedKey) options?.onEvicted?.();
+    return true;
+  }
 
   while (retainedChatSessions.size >= MAX_RETAINED_CHAT_SESSIONS) {
     const oldest = retainedChatSessions.keys().next().value;
@@ -232,6 +244,7 @@ export function retainChatSession(
   // closes over `sessionId` and this entry only — no pane state.
   const entry: RetainedChatSession = {
     unsubscribe: () => undefined,
+    feedKey,
     onEvicted: options?.onEvicted,
     ttlHandle: null,
     pending: [],
@@ -263,6 +276,7 @@ export function retainChatSession(
       }, CHAT_SESSION_RETENTION_FLUSH_MS);
     });
   } catch {
+    options?.onEvicted?.();
     return false;
   }
 
@@ -289,10 +303,15 @@ export function retainChatSession(
  * caller its cached view already contains the events that arrived while hidden
  * — so it should fire its ONE reconcile fetch promptly instead of the slower
  * "restored from a possibly-stale cache" second refresh.
+ *
+ * `feedKey` names the machine copy the pane follows. When the feed followed
+ * another one, nothing takes that one over, so its caller is told.
  */
-export function adoptRetainedSession(sessionId: string | null | undefined): boolean {
+export function adoptRetainedSession(sessionId: string | null | undefined, feedKey: string | null = null): boolean {
   if (!sessionId) return false;
-  return endRetainedFeed(sessionId) !== null;
+  const ended = endRetainedFeed(sessionId);
+  if (ended && ended.feedKey !== feedKey) ended.onEvicted?.();
+  return ended !== null;
 }
 
 /** Release everything (used by tests and by a full renderer teardown). */
