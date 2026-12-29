@@ -1111,7 +1111,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (!cloudChatMode) return null;
       const provider = resolveProviderGroupForModel(m);
       const saved = provider === "claude" ? cloudClaudeKeySaved : provider === "codex" && cloudCodexKeySaved;
-      return saved ? { note: "API usage billed separately", required: false, action: "Use key", usesKey: true } : null;
+      return saved ? { note: "API billed separately", required: false, action: "Use key", usesKey: true } : null;
     }
     const provider = unattendedProviderOf(m.id);
     return provider === "claude" ? claudeKeyRow : provider === "codex" ? codexKeyRow : null;
