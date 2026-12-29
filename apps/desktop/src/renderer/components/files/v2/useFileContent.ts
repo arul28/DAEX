@@ -303,7 +303,7 @@ export function primeFileContent(
 
 // Mounted hooks subscribe so a save or background revalidation reaches them
 // without issuing a duplicate `readFile` round trip.
-const savedTextListeners = new Set<(key: string, text: string) => void>();
+const savedTextListeners = new Set<(key: string, text: string, fallbackContent?: FileContent) => void>();
 const revalidatedContentListeners = new Set<(key: string, content: FileContent, revision: number, forceRefresh: boolean) => void>();
 let savedTextVersionSeq = 0;
 const lastSavedByKey = new Map<string, { version: number; text: string }>();
@@ -565,6 +565,7 @@ export function updateCachedFileContentText(
   const key = cacheKey(scope, workspaceId, path);
   savedTextVersionSeq += 1;
   const order = getOrCreateOrderState(key);
+  const deferred = order.deferredFallback;
   fileOrderSeq += 1;
   order.floorSeq = Math.max(order.floorSeq, fileOrderSeq);
   order.deferredFallback = null;
@@ -577,10 +578,18 @@ export function updateCachedFileContentText(
     lastSavedByKey.delete(oldest);
   }
   const existing = cache.get(key);
+  let fallbackContent: FileContent | undefined;
   if (existing && contentAcceptsTextUpdate(existing.content)) {
-    primeFileContent(scope, workspaceId, path, withSavedText(existing.content, text));
+    fallbackContent = withSavedText(existing.content, text);
+    primeFileContent(scope, workspaceId, path, fallbackContent);
+  } else if (
+    deferred
+    && contentAcceptsTextUpdate(deferred.content)
+    && isReadStillOwned(deferred.scopeKey, deferred.stamp)
+  ) {
+    fallbackContent = withSavedText(deferred.content, text);
   }
-  for (const listener of savedTextListeners) listener(key, text);
+  for (const listener of savedTextListeners) listener(key, text, fallbackContent);
 }
 
 export type FileContentState =
@@ -693,13 +702,17 @@ export function useFileContent(
   useEffect(() => {
     if (!path) return;
     const key = cacheKey(scopeKey, workspaceId, path);
-    const onSavedText = (updatedKey: string, text: string) => {
+    const onSavedText = (updatedKey: string, text: string, fallbackContent?: FileContent) => {
       if (updatedKey !== key) return;
-      setState((prev) => (
-        prev.status === "ready" && prev.key === key && contentAcceptsTextUpdate(prev.content)
-          ? { ...prev, content: withSavedText(prev.content, text) }
-          : prev
-      ));
+      setState((prev) => {
+        if (prev.status === "ready" && prev.key === key && contentAcceptsTextUpdate(prev.content)) {
+          return { ...prev, content: withSavedText(prev.content, text) };
+        }
+        if (prev.status === "loading" && prev.key === key && prev.epoch === accountReadEpoch && fallbackContent) {
+          return { status: "ready", content: fallbackContent, revision: nextFileContentRevision(), key, epoch: accountReadEpoch };
+        }
+        return prev;
+      });
     };
     const onRevalidatedContent = (updatedKey: string, content: FileContent, revision: number, forceRefresh: boolean) => {
       if (updatedKey !== key) return;

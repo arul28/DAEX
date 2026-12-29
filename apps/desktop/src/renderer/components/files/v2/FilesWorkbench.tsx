@@ -1386,6 +1386,8 @@ function FilesWorkbenchOnCopy({
   const reconnectSeqRef = useRef(0);
   const lastReconnectAtMsRef = useRef(0);
   const reconnectRetryConsumedForSeqRef = useRef<Map<string, number>>(new Map());
+  const reconnectAttemptedSeqByTabRef = useRef<Map<string, number>>(new Map());
+  const lastHandledReconnectRetrySeqRef = useRef(0);
   const postFailureReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [reconnectRetrySeq, setReconnectRetrySeq] = useState(0);
 
@@ -1546,6 +1548,8 @@ function FilesWorkbenchOnCopy({
       }
       parkedRevalidateTabIdsRef.current?.delete(tabId);
       displayedOnParkIdsRef.current.delete(tabId);
+      reconnectAttemptedSeqByTabRef.current.delete(tabId);
+      reconnectRetryConsumedForSeqRef.current.delete(tabId);
       // Applies to cache + mounted `useFileContent` subscribers in place with
       // atomic save-generation, content-epoch, and start-time ticket ordering.
       applyRevalidatedFileContent(
@@ -1574,6 +1578,8 @@ function FilesWorkbenchOnCopy({
 
   useEffect(() => {
     const pending = parkedRevalidateTabIdsRef.current!;
+    const isReconnectRetry = reconnectRetrySeq !== lastHandledReconnectRetrySeqRef.current;
+    lastHandledReconnectRetrySeqRef.current = reconnectRetrySeq;
     if (!active) {
       if (wasActiveRef.current) {
         for (const tab of allOpenTabsRef.current) {
@@ -1585,6 +1591,8 @@ function FilesWorkbenchOnCopy({
         }
         workbenchEpochRef.current += 1;
         inFlightRevalidateTabIdsRef.current.clear();
+        reconnectAttemptedSeqByTabRef.current.clear();
+        reconnectRetryConsumedForSeqRef.current.clear();
         if (postFailureReconnectTimerRef.current) {
           clearTimeout(postFailureReconnectTimerRef.current);
           postFailureReconnectTimerRef.current = null;
@@ -1607,6 +1615,9 @@ function FilesWorkbenchOnCopy({
         continue;
       }
       if (inFlightRevalidateTabIdsRef.current.has(visibleTab.id)) continue;
+      if (isReconnectRetry && reconnectAttemptedSeqByTabRef.current.get(visibleTab.id) === reconnectSeqRef.current) {
+        continue;
+      }
       const painted = getCachedFileContent(files, visibleTab.workspaceId, visibleTab.path);
       const wasDisplayedBeforePark = displayedOnParkIdsRef.current.has(visibleTab.id);
       // If not cached AND not already mounted in ViewerHost before parking,
@@ -1616,6 +1627,9 @@ function FilesWorkbenchOnCopy({
       if (!painted && !wasDisplayedBeforePark) {
         pending.delete(visibleTab.id);
         continue;
+      }
+      if (isReconnectRetry) {
+        reconnectAttemptedSeqByTabRef.current.set(visibleTab.id, reconnectSeqRef.current);
       }
       void revalidateOpenedFile(visibleTab.workspaceId, visibleTab.path, painted, { retryOnError: true });
     }
