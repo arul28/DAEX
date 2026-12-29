@@ -9,6 +9,9 @@ export type DraftDetailPanelProps = {
   /** The edited prompt, owned by the parent so a re-render keeps the caret. */
   text: string;
   onTextChange: (value: string) => void;
+  conflict: boolean;
+  onRefresh?: (() => void) | undefined;
+  onDiscard: () => void;
   busy: boolean;
   /** The machine whose runtime holds this row's images. */
   composerMachineBinding: OpenProjectBinding | null;
@@ -33,6 +36,9 @@ export function DraftDetailPanel({
   entry,
   text,
   onTextChange,
+  conflict,
+  onRefresh,
+  onDiscard,
   busy,
   composerMachineBinding: _composerMachineBinding,
   onBack,
@@ -44,6 +50,7 @@ export function DraftDetailPanel({
   onSchedule,
 }: DraftDetailPanelProps) {
   const scheduled = isScheduledEntry(entry);
+  const dirty = conflict || Boolean(onRefresh) || text !== entry.text;
   const attachmentsUnavailable = draftAttachmentsUnavailable(entry);
 
   return (
@@ -76,6 +83,13 @@ export function DraftDetailPanel({
                   rows={Math.min(12, Math.max(4, text.split("\n").length + 1))}
                   className="mt-1.5 w-full resize-none rounded-xl border border-fg/[0.09] bg-black/25 px-2.5 py-2 font-sans text-[11.5px] leading-5 text-fg/85 outline-none focus:border-violet-400/40"
                 />
+                {conflict || onRefresh ? (
+                  <p className="mt-2 text-xs text-amber-200">
+                    {onRefresh
+                      ? "Refresh to check the saved version. Your edit is still here."
+                      : "The original draft changed or was removed. Save your edit as a new, unscheduled draft."}
+                  </p>
+                ) : null}
                 {draftAttachmentCount(entry) > 0 ? (
                   <div className="mt-2 flex items-center gap-1.5 font-mono text-[9.5px] text-muted-fg/45">
                     <Image size={11} aria-hidden />
@@ -119,59 +133,72 @@ export function DraftDetailPanel({
               <div className="flex flex-wrap items-center gap-1.5 border-t border-fg/[0.06] px-3 py-2.5">
                 <button
                   type="button"
-                  disabled={busy || text === entry.text}
+                  disabled={busy || !dirty}
                   className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/70 transition-colors hover:bg-fg/[0.05] disabled:cursor-not-allowed disabled:opacity-35"
-                  onClick={() => onSaveEdit(entry, text)}
+                  onClick={() => onRefresh ? onRefresh() : onSaveEdit(entry, text)}
                 >
                   <PencilSimple size={12} aria-hidden />
-                  Save
+                  {onRefresh ? "Refresh" : conflict ? "Save as new draft" : "Save"}
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/60 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:cursor-not-allowed disabled:opacity-35"
-                  onClick={() => onDuplicate(entry)}
-                >
-                  <CopySimple size={12} aria-hidden />
-                  Duplicate
-                </button>
-                {onSchedule ? (
+                {dirty ? (
                   <button
                     type="button"
                     disabled={busy}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/70 transition-colors hover:bg-violet-500/[0.10] hover:text-violet-100/85 disabled:cursor-not-allowed disabled:opacity-35"
-                    onClick={() => onSchedule(entry)}
+                    className="rounded-lg px-2.5 py-1.5 text-[11px] text-fg/70 hover:bg-fg/[0.05]"
+                    onClick={onDiscard}
                   >
-                    <CalendarBlank size={12} aria-hidden />
-                    {scheduled ? "Reschedule" : "Schedule send"}
+                    Discard edit
                   </button>
-                ) : null}
-                {scheduled && isPendingSchedule(entry) ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/70 transition-colors hover:bg-emerald-500/[0.10] hover:text-emerald-100/85 disabled:cursor-not-allowed disabled:opacity-35"
-                    onClick={() => onSendNow(entry)}
-                  >
-                    <PaperPlaneTilt size={12} aria-hidden />
-                    Send now
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  // A draft whose images live on another machine cannot be
-                  // attached; a live button that only ever errors is worse than
-                  // an inert one with the reason already on screen.
-                  disabled={busy || attachmentsUnavailable}
-                  title={attachmentsUnavailable
-                    ? "These images live on the machine where this draft was made."
-                    : undefined}
-                  className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-violet-500/85 px-2.5 py-1.5 font-sans text-[11px] font-semibold text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
-                  onClick={() => onAttach(entry)}
-                >
-                  <ArrowUUpLeft size={12} aria-hidden />
-                  Attach to composer
-                </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/60 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:cursor-not-allowed disabled:opacity-35"
+                      onClick={() => onDuplicate(entry)}
+                    >
+                      <CopySimple size={12} aria-hidden />
+                      Duplicate
+                    </button>
+                    {onSchedule ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/70 transition-colors hover:bg-violet-500/[0.10] hover:text-violet-100/85 disabled:cursor-not-allowed disabled:opacity-35"
+                        onClick={() => onSchedule(entry)}
+                      >
+                        <CalendarBlank size={12} aria-hidden />
+                        {scheduled ? "Reschedule" : "Schedule send"}
+                      </button>
+                    ) : null}
+                    {scheduled && isPendingSchedule(entry) ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-sans text-[11px] text-fg/70 transition-colors hover:bg-emerald-500/[0.10] hover:text-emerald-100/85 disabled:cursor-not-allowed disabled:opacity-35"
+                        onClick={() => onSendNow(entry)}
+                      >
+                        <PaperPlaneTilt size={12} aria-hidden />
+                        Send now
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      // A draft whose images live on another machine cannot be
+                      // attached; a live button that only ever errors is worse than
+                      // an inert one with the reason already on screen.
+                      disabled={busy || attachmentsUnavailable}
+                      title={attachmentsUnavailable
+                        ? "These images live on the machine where this draft was made."
+                        : undefined}
+                      className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-violet-500/85 px-2.5 py-1.5 font-sans text-[11px] font-semibold text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
+                      onClick={() => onAttach(entry)}
+                    >
+                      <ArrowUUpLeft size={12} aria-hidden />
+                      Attach to composer
+                    </button>
+                  </>
+                )}
               </div>
             </div>
   );

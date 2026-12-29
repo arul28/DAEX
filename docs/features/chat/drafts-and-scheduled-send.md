@@ -109,6 +109,10 @@ before trying again.
 Even a temporary hold advances the draft version. After **Send now** the
 panel reloads the list so reopening the draft uses the current version.
 If you edited the text, the panel keeps your edit and its original version.
+If the saved draft changes or disappears, reopening it in the same composer
+keeps your text. **Save as new draft** makes an unscheduled copy. **Discard
+edit** drops only your local edit. Edits stay in memory until the composer
+closes or you switch projects or accounts.
 
 ## Scheduler
 
