@@ -11,7 +11,11 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { describe, expect, it, vi } from "vitest";
+import type { ModelDescriptor } from "../../../shared/modelRegistry";
+import { detectAllAuth } from "../ai/authDetector";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
+import * as pinnedTools from "../ai/pinnedProviderTools";
+import * as cursorDiscovery from "./cursorModelsDiscovery";
 import { clearCursorCliModelsCache } from "./cursorModelsDiscovery";
 import {
   beginRuntimeCatalogRead,
@@ -19,6 +23,7 @@ import {
   rememberRuntimeCatalog,
   reserveRuntimeCatalogScope,
   resetModelPickerRuntimeCatalogForTests,
+  runtimeCatalogProviderIsFresh,
 } from "../../../renderer/components/shared/ModelPicker/runtimeCatalogCache";
 
 describe("Cursor approval cards", () => {
@@ -571,6 +576,239 @@ describe("Cursor approval cards", () => {
       releaseExplicitAll?.();
       vi.mocked(loadQwenUserSettings).mockResolvedValue(emptyQwen);
       service.forceDisposeAll();
+    }
+  });
+
+  it("never resurrects removed Cursor models or obsolete dual flags after empty SDK/CLI probes across all/SDK/CLI -> empty -> unrelated", async () => {
+    process.env.CURSOR_API_KEY = "crsr_test";
+    clearCursorCliModelsCache();
+    resetModelPickerRuntimeCatalogForTests();
+    const makeDesc = (id: string, sdk: boolean, cli: boolean): ModelDescriptor => ({
+      id,
+      shortId: id,
+      displayName: id,
+      family: "cursor",
+      providerRoute: "cursor",
+      providerModelId: id.replace(/^cursor\//, ""),
+      capabilities: { tools: true, vision: false, reasoning: true, streaming: true },
+      cursorAvailability: { sdk, cli },
+    } as ModelDescriptor);
+    const cursorModelsOf = (catalog: Awaited<ReturnType<ReturnType<typeof createService>["service"]["getModelCatalog"]>> | null) =>
+      catalog?.groups
+        ?.find((group) => group.key === "cursor")
+        ?.providers.flatMap((p) => p.subsections.flatMap((s) => s.models)) ?? [];
+
+    let sdkState: ModelDescriptor[] = [];
+    let cliState: ModelDescriptor[] = [];
+    const prevAuthMock = vi.mocked(detectAllAuth).getMockImplementation();
+    vi.mocked(detectAllAuth).mockResolvedValue([
+      { type: "cli-subscription", cli: "cursor", authenticated: true } as never,
+    ]);
+    const pinnedSpy = vi.spyOn(pinnedTools, "resolvePinnedCursorAgentCli").mockReturnValue({ command: "/fake/cursor-agent" } as never);
+    const sdkSpy = vi.spyOn(cursorDiscovery, "discoverCursorSdkModelDescriptors").mockImplementation(async () => [...sdkState]);
+    const cliSpy = vi.spyOn(cursorDiscovery, "discoverCursorCliModelDescriptors").mockImplementation(async () => [...cliState]);
+    vi.mocked(probeOpenCodeProviderInventory).mockResolvedValue({ modelIds: [], providers: [], descriptors: [], error: null });
+
+    try {
+      // 1) all -> empty SDK -> unrelated: drops sdk-only, strips sdk:true from dual, retains CLI rows without marking sdk fresh
+      {
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        const { service } = createService();
+        const scopeKey = "empty-probe|all-empty-sdk";
+        const scopeSerial = reserveRuntimeCatalogScope(scopeKey);
+        try {
+          const allCat = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+          rememberRuntimeCatalog(allCat, { mode: "force", refreshProvider: "cursor", scopeKey, scopeSerial, readSeq: beginRuntimeCatalogRead(scopeKey) });
+          expect(cursorModelsOf(allCat).map((m) => m.id).sort()).toEqual(["cursor/cli-only", "cursor/dual", "cursor/sdk-only"]);
+
+          sdkState = [];
+          const emptySdk = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+          rememberRuntimeCatalog(emptySdk, { mode: "force", refreshProvider: "cursor", cursorSource: "sdk", scopeKey, scopeSerial, readSeq: beginRuntimeCatalogRead(scopeKey) });
+          expect(cursorModelsOf(emptySdk)).toEqual([]);
+          expect(runtimeCatalogProviderIsFresh("cursor", "sdk", scopeKey)).toBe(false);
+
+          const unrelated = await service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          rememberRuntimeCatalog(unrelated, { mode: "force", refreshProvider: "opencode", scopeKey, scopeSerial, readSeq: beginRuntimeCatalogRead(scopeKey) });
+          const models = cursorModelsOf(unrelated);
+          expect(models.some((m) => m.id === "cursor/sdk-only")).toBe(false);
+          expect(models.some((m) => m.cursorAvailability?.sdk === true)).toBe(false);
+          expect(models.map((m) => m.id).sort()).toEqual(["cursor/cli-only", "cursor/dual"]);
+          expect(models.every((m) => m.cursorAvailability?.cli === true && m.cursorAvailability?.sdk === false)).toBe(true);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(true);
+          expect(runtimeCatalogProviderIsFresh("cursor", "sdk", scopeKey)).toBe(false);
+        } finally {
+          service.forceDisposeAll();
+        }
+      }
+
+      // 2) SDK -> empty SDK -> unrelated: identical source emptied must not resurrect any Cursor rows (even dual-capable)
+      {
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        const { service } = createService();
+        try {
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+          sdkState = [];
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "sdk" });
+          const unrelated = await service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          expect(cursorModelsOf(unrelated)).toEqual([]);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "sdk" })).stale).toBe(true);
+        } finally {
+          service.forceDisposeAll();
+        }
+      }
+
+      // 3) all -> empty CLI -> unrelated: drops cli-only, strips cli:true from dual, retains SDK rows without marking cli fresh
+      {
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        const { service } = createService();
+        try {
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+          cliState = [];
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+          const unrelated = await service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          const models = cursorModelsOf(unrelated);
+          expect(models.some((m) => m.id === "cursor/cli-only")).toBe(false);
+          expect(models.some((m) => m.cursorAvailability?.cli === true)).toBe(false);
+          expect(models.map((m) => m.id).sort()).toEqual(["cursor/dual", "cursor/sdk-only"]);
+          expect(models.every((m) => m.cursorAvailability?.sdk === true && m.cursorAvailability?.cli === false)).toBe(true);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "cli" })).stale).toBe(true);
+        } finally {
+          service.forceDisposeAll();
+        }
+      }
+
+      // 4) CLI -> empty CLI -> unrelated: identical source emptied must not resurrect any Cursor rows
+      {
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+        const { service } = createService();
+        try {
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+          cliState = [];
+          await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: "cli" });
+          const unrelated = await service.getModelCatalog({ mode: "force", refreshProvider: "opencode" });
+          expect(cursorModelsOf(unrelated)).toEqual([]);
+          expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: "cli" })).stale).toBe(true);
+        } finally {
+          service.forceDisposeAll();
+        }
+      }
+
+      // 5) Settings unscoped Cursor refresh overlapping single-source refresh (both orders) on real host + client:
+      //    never falsely certifies the unprobed Cursor source via a dual-capable model.
+      for (const source of ["sdk", "cli"] as const) {
+        const other: "sdk" | "cli" = source === "sdk" ? "cli" : "sdk";
+        sdkState = [makeDesc("cursor/sdk-only", true, false), makeDesc("cursor/dual", true, true)];
+        cliState = [makeDesc("cursor/cli-only", false, true), makeDesc("cursor/dual", true, true)];
+
+        // Order A: unscoped's `cursor:all` probe finishes, then unscoped stalls on `mergeQwenSettingsModels`
+        // while single-source `source` completes (replacing `latestCursor` with `source`-only rows),
+        // then unscoped publishes. Neither host nor client may mark `other` fresh.
+        {
+          // Flush any fire-and-forget background refresh-stale builds from prior sub-cases.
+          await new Promise((r) => setImmediate(r));
+          const { service } = createService();
+          const scopeKey = `unscoped-overlap-a|${source}`;
+          const scopeSerial = reserveRuntimeCatalogScope(scopeKey);
+          const emptyQwen = { authenticated: false, models: [], defaultModelId: null, selectedType: null, baseUrlOrigin: null };
+          let started!: () => void;
+          let release!: () => void;
+          const probing = new Promise<void>((r) => { started = r; });
+          const blocked = new Promise<void>((r) => { release = r; });
+          // Stall specifically on `pUnscoped`'s post-probe `mergeQwenSettingsModels()` call
+          // (2nd call on this service after all providers finished) so `singleCat` never joins
+          // `availableModelsRequests.get("qwen:passive:all")`.
+          let qCalls = 0;
+          vi.mocked(loadQwenUserSettings).mockImplementation(async () => {
+            qCalls += 1;
+            if (qCalls === 2) {
+              vi.mocked(loadQwenUserSettings).mockResolvedValue(emptyQwen);
+              started();
+              await blocked;
+            }
+            return emptyQwen;
+          });
+          try {
+            const seqUnscoped = beginRuntimeCatalogRead(scopeKey);
+            const pUnscoped = service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+            await probing;
+
+            const seqSingle = beginRuntimeCatalogRead(scopeKey);
+            const singleCat = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: source });
+            rememberRuntimeCatalog(singleCat, { mode: "force", refreshProvider: "cursor", cursorSource: source, scopeKey, scopeSerial, readSeq: seqSingle });
+            release();
+            const unscopedCat = await pUnscoped;
+            rememberRuntimeCatalog(unscopedCat, { mode: "force", refreshProvider: "cursor", scopeKey, scopeSerial, readSeq: seqUnscoped });
+
+            expect(cursorModelsOf(unscopedCat).some((m) => m.id === `cursor/${other}-only`)).toBe(false);
+            expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: source })).stale).toBe(false);
+            expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: other })).stale).toBe(true);
+            expect(runtimeCatalogProviderIsFresh("cursor", other, scopeKey)).toBe(false);
+          } finally {
+            release?.();
+            vi.mocked(loadQwenUserSettings).mockResolvedValue(emptyQwen);
+            service.forceDisposeAll();
+            await new Promise((r) => setImmediate(r));
+          }
+        }
+
+        // Order B: single-source starts first (stalls on its first live probe), unscoped completes first, then single-source completes.
+        {
+          const { service } = createService();
+          const scopeKey = `unscoped-overlap-b|${source}`;
+          const scopeSerial = reserveRuntimeCatalogScope(scopeKey);
+          let startedB!: () => void;
+          let releaseB!: () => void;
+          const probingB = new Promise<void>((r) => { startedB = r; });
+          const blockedB = new Promise<void>((r) => { releaseB = r; });
+          let gatedOnceB = false;
+          const gateProbe = async (mode?: string) => {
+            if (!gatedOnceB && mode === "probe") {
+              gatedOnceB = true;
+              startedB();
+              await blockedB;
+            }
+            return source === "cli" ? [...cliState] : [...sdkState];
+          };
+          if (source === "cli") {
+            cliSpy.mockImplementation(async (_arg, opts) => gateProbe(opts?.mode));
+          } else {
+            sdkSpy.mockImplementation(async (_arg, opts) => gateProbe(opts?.mode));
+          }
+          try {
+            const seqSingleB = beginRuntimeCatalogRead(scopeKey);
+            const pSingleB = service.getModelCatalog({ mode: "force", refreshProvider: "cursor", cursorSource: source });
+            await probingB;
+
+            const seqUnscopedB = beginRuntimeCatalogRead(scopeKey);
+            const unscopedCatB = await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
+            rememberRuntimeCatalog(unscopedCatB, { mode: "force", refreshProvider: "cursor", scopeKey, scopeSerial, readSeq: seqUnscopedB });
+            expect(runtimeCatalogProviderIsFresh("cursor", other, scopeKey)).toBe(false);
+
+            releaseB();
+            const singleCatB = await pSingleB;
+            rememberRuntimeCatalog(singleCatB, { mode: "force", refreshProvider: "cursor", cursorSource: source, scopeKey, scopeSerial, readSeq: seqSingleB });
+            expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: source })).stale).toBe(false);
+            expect((await service.getModelCatalog({ mode: "refresh-stale", refreshProvider: "cursor", cursorSource: other })).stale).toBe(true);
+            expect(runtimeCatalogProviderIsFresh("cursor", source, scopeKey)).toBe(true);
+            expect(runtimeCatalogProviderIsFresh("cursor", other, scopeKey)).toBe(false);
+          } finally {
+            releaseB?.();
+            sdkSpy.mockImplementation(async () => [...sdkState]);
+            cliSpy.mockImplementation(async () => [...cliState]);
+            service.forceDisposeAll();
+          }
+        }
+      }
+    } finally {
+      pinnedSpy.mockRestore();
+      sdkSpy.mockRestore();
+      cliSpy.mockRestore();
+      if (prevAuthMock) vi.mocked(detectAllAuth).mockImplementation(prevAuthMock);
+      else vi.mocked(detectAllAuth).mockResolvedValue([]);
     }
   });
 });

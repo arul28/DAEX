@@ -107704,6 +107704,25 @@ export function createAgentChatService(args: {
   /** One entry per read that lists different models: Cursor's differ by source. */
   const providerModelReadKey = (provider: ModelProviderGroup, cursorSource?: AgentChatCursorModelSource): string =>
     provider === "cursor" ? `cursor:${cursorSource ?? "all"}` : provider;
+  /** Drop models exclusive to `removedSource` and clear `removedSource` on dual-capable rows. */
+  const stripCursorSourceFromModels = (
+    models: AgentChatModelInfo[],
+    removedSource: "sdk" | "cli",
+  ): AgentChatModelInfo[] => {
+    const otherSource: "sdk" | "cli" = removedSource === "sdk" ? "cli" : "sdk";
+    const retained: AgentChatModelInfo[] = [];
+    for (const model of models) {
+      if (model.cursorAvailability?.[otherSource] !== true) continue;
+      retained.push({
+        ...model,
+        cursorAvailability: {
+          sdk: otherSource === "sdk",
+          cli: otherSource === "cli",
+        },
+      });
+    }
+    return retained;
+  };
   // A newly applied model manifest can add, hide, or re-default models, so the
   // cached catalog is stale until the next rebuild — served once more while a
   // background refresh picks up the change, never rebuilt on the caller.
@@ -108586,13 +108605,34 @@ export function createAgentChatService(args: {
             latestProviderModelReads.set(cursorKey, read.models);
             currentReads.activeCursorKeys.add(cursorKey);
             const source: AgentChatCursorModelSource = requestedCursorSource ?? "all";
-            if (
-              read.models.length > 0
-              || !currentReads.latestCursor
-              || currentReads.latestCursor.source === source
-              || source === "all"
-            ) {
+            if (read.models.length > 0) {
               currentReads.latestCursor = { models: read.models, source };
+            } else if (source === "all") {
+              currentReads.latestCursor = { models: [], source: "all" };
+              latestProviderModelReads.set("cursor:sdk", []);
+              latestProviderModelReads.set("cursor:cli", []);
+              currentReads.activeCursorKeys.add("cursor:sdk");
+              currentReads.activeCursorKeys.add("cursor:cli");
+            } else {
+              const otherSource: "sdk" | "cli" = source === "sdk" ? "cli" : "sdk";
+              if (!currentReads.latestCursor || currentReads.latestCursor.source === source) {
+                currentReads.latestCursor = { models: [], source };
+              } else {
+                const retained = stripCursorSourceFromModels(currentReads.latestCursor.models, source);
+                currentReads.latestCursor = retained.length > 0
+                  ? { models: retained, source: otherSource }
+                  : { models: [], source };
+              }
+              const existingAll = latestProviderModelReads.get("cursor:all");
+              if (existingAll) {
+                latestProviderModelReads.set("cursor:all", stripCursorSourceFromModels(existingAll, source));
+                currentReads.activeCursorKeys.add("cursor:all");
+              }
+              const otherKey = providerModelReadKey("cursor", otherSource);
+              const existingOther = latestProviderModelReads.get(otherKey);
+              if (existingOther) {
+                latestProviderModelReads.set(otherKey, stripCursorSourceFromModels(existingOther, source));
+              }
             }
           } else if (!currentReads.activeCursorKeys.has(cursorKey)) {
             latestProviderModelReads.set(cursorKey, read.models);
@@ -108948,12 +108988,25 @@ export function createAgentChatService(args: {
     modelCatalogInputsChangedMemo = null;
     if (modelManifestGeneration === manifestGenerationAtStart) modelCatalogManifestStale = false;
     // Publishing a single-source Cursor catalog drops rows exclusive to the
-    // other Cursor source, so clear the other source's freshness mark rather
-    // than leaving it marked fresh against a catalog missing its exclusive rows.
+    // other Cursor source, and an empty Cursor read removes its own source's
+    // rows: clear any freshness mark no longer backed by the published catalog.
     if (publishedCursorRead.source === "sdk") {
       cursorCatalogSourceRefreshedAt.delete("cli");
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "sdk")) {
+        cursorCatalogSourceRefreshedAt.delete("sdk");
+      }
     } else if (publishedCursorRead.source === "cli") {
       cursorCatalogSourceRefreshedAt.delete("sdk");
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "cli")) {
+        cursorCatalogSourceRefreshedAt.delete("cli");
+      }
+    } else {
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "sdk")) {
+        cursorCatalogSourceRefreshedAt.delete("sdk");
+      }
+      if (!modelCatalogContainsRefreshProvider(catalog, "cursor", "cli")) {
+        cursorCatalogSourceRefreshedAt.delete("cli");
+      }
     }
     // Only mark providers fresh when this build actually probed them: a passive
     // `mode: "refresh-stale"` build with no `refreshProvider` never activates

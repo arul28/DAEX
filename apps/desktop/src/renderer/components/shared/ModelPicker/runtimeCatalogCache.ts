@@ -504,17 +504,19 @@ export function runtimeCatalogProviderIsFresh(
   return Boolean(refreshedAt && Date.now() - refreshedAt <= runtimeCatalogRefreshTtlMs(provider));
 }
 
-function replaceCatalogCursorGroup(
+function syncCatalogCursorGroup(
   catalog: AgentChatModelCatalog,
-  cursorGroup: NonNullable<AgentChatModelCatalog["groups"]>[number],
+  cursorGroup: NonNullable<AgentChatModelCatalog["groups"]>[number] | undefined,
 ): AgentChatModelCatalog {
   const groups = catalog.groups ?? [];
   const idx = groups.findIndex((group) => group.key === "cursor");
-  if (idx >= 0 && groups[idx] === cursorGroup) return catalog;
-  const nextGroups = idx >= 0
-    ? [...groups.slice(0, idx), cursorGroup, ...groups.slice(idx + 1)]
-    : [...groups, cursorGroup];
-  return { ...catalog, groups: nextGroups };
+  // Never re-add Cursor into a catalog that omitted it (e.g. provider disabled).
+  if (idx < 0) return catalog;
+  if (!cursorGroup) {
+    return { ...catalog, groups: [...groups.slice(0, idx), ...groups.slice(idx + 1)] };
+  }
+  if (groups[idx] === cursorGroup) return catalog;
+  return { ...catalog, groups: [...groups.slice(0, idx), cursorGroup, ...groups.slice(idx + 1)] };
 }
 
 export function rememberRuntimeCatalog(
@@ -590,9 +592,7 @@ export function rememberRuntimeCatalog(
       : args.readSeq <= scope.cursorWriteFenceSeq);
   if (preserveNewerCursor && scope.catalog) {
     const existingCursorGroup = (scope.catalog.groups ?? []).find((group) => group.key === "cursor");
-    if (existingCursorGroup) {
-      nextCatalog = replaceCatalogCursorGroup(catalog, existingCursorGroup);
-    }
+    nextCatalog = syncCatalogCursorGroup(catalog, existingCursorGroup);
   }
 
   scope.catalog = nextCatalog;
@@ -621,14 +621,24 @@ export function rememberRuntimeCatalog(
   // invalidation was about, so only a fresh answer clears the mark.
   if (args.mode !== "cached" && nextCatalog.stale !== true) scope.invalidated = false;
   const cursorFlavor = args.refreshProvider === "cursor" ? args.cursorSource : undefined;
-  // A single-source Cursor catalog drops rows exclusive to the other source, so
-  // never leave the other Cursor source marked fresh against it.
+  // A single-source Cursor catalog drops rows exclusive to the other source,
+  // an unscoped Cursor refresh cannot prove both sources were probed without
+  // wire provenance (dual-capable rows match both), and any catalog missing a
+  // source's rows (empty probe or disabled provider) drops that source's TTL.
   if (isCursorRefresh) {
     if (cursorFlavor === "sdk") {
       scope.cursorSourceRefreshedAt.delete("cli");
     } else if (cursorFlavor === "cli") {
       scope.cursorSourceRefreshedAt.delete("sdk");
+    } else {
+      scope.cursorSourceRefreshedAt.clear();
     }
+  }
+  if (!catalogContainsRefreshProvider(nextCatalog, "cursor", "sdk")) {
+    scope.cursorSourceRefreshedAt.delete("sdk");
+  }
+  if (!catalogContainsRefreshProvider(nextCatalog, "cursor", "cli")) {
+    scope.cursorSourceRefreshedAt.delete("cli");
   }
   if (nextCatalog.stale === true) {
     // A provider-scoped stale answer (e.g. Copilot failed to probe live) drops
@@ -650,11 +660,14 @@ export function rememberRuntimeCatalog(
   // Cached catalogs can include ADE's static rows or a single-source Cursor
   // list without proving which Cursor source was probed, and a force response
   // marked `stale: true` means the host could not probe live. Only a non-stale
-  // active answer for a provider may start its live-inventory TTL.
+  // active answer for a provider may start its live-inventory TTL; for Cursor,
+  // require an explicit `cursorFlavor` so an unscoped refresh overlapping a
+  // single-source probe never certifies both sources from a dual-capable row.
   if (
     args.refreshProvider
     && args.mode !== "cached"
     && nextCatalog.stale !== true
+    && (args.refreshProvider !== "cursor" || cursorFlavor !== undefined)
     && shouldMarkRefreshProviderFresh(nextCatalog, args.refreshProvider, cursorFlavor)
   ) {
     markRuntimeCatalogProviderFresh(scopeKey, args.refreshProvider, Date.now(), cursorFlavor);
