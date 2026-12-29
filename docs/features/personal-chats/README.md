@@ -246,9 +246,11 @@ account owner in renderer `localStorage` (`personalDraftIsolation.ts`):
   and returning to Chats while still unknown). When the first identity
   resolves, window-local input merges with that first owner's stored draft via
   unsent-merge semantics (`draftWithUnsent`) and never merges across different
-  known accounts. Keyless first sends started while unknown bind to the
-  resolved owner key (or clear/restore window-local memory) on ACK/rejection
-  without replaying sends or crossing accounts.
+  known accounts. Keyless first sends started while unknown stay out of
+  first-identity hydration and clear window-local memory once released; on ACK
+  they never claim or retire a `localStorage` key (protecting preexisting or
+  other-window identical text), and on rejection they restore once at the right
+  destination without replaying sends or crossing accounts.
 - **Unowned legacy keys** (`personal` root with `personal:draft` or
   `personal:browser-dock-draft` across `work-start`, `chat`, and `cli`, plus
   unscoped `ade.chats.draftMachine.v1`) remain intact in `localStorage` and

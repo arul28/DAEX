@@ -5074,6 +5074,17 @@ type PersonalFirstSend = {
 function personalFirstSendMapKey(storageKey: string, companionStateKey: string): string {
   return storageKey || `unknown:${companionStateKey}`;
 }
+function clearPersonalFirstSendForDraft(storageKey: string, companionStateKey: string): void {
+  const keys = storageKey
+    ? [storageKey, personalFirstSendMapKey("", companionStateKey)]
+    : [personalFirstSendMapKey("", companionStateKey)];
+  for (const key of keys) {
+    const send = personalFirstSends.get(key);
+    if (!send || send.companionStateKey !== companionStateKey) continue;
+    if (!isAccountReadCurrent(send.account)) continue;
+    personalFirstSends.delete(key);
+  }
+}
 /** What a box still shows of a draft that was sent, and that no save may bring back. */
 type RetiredPersonalDraft = Pick<PersonalFirstSend, "storageKey" | "sent" | "files">;
 const personalFirstSends = new Map<string, PersonalFirstSend>();
@@ -6491,7 +6502,7 @@ function AgentChatPaneContent({
     // A replacement at the same path can inherit its predecessor's id below.
     if ((personalFirstSends.size || retiredPersonalDraftRef.current)
       && next.length && next.some((file, i) => current[i] !== file)) {
-      personalFirstSends.delete(personalFirstSendMapKey(composerDraftStorageKeyRef.current, personalDraftKeyRef.current));
+      clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
     }
     attachmentDraftIdsRef.current = reconcileDraftAttachmentIds(
@@ -6506,7 +6517,7 @@ function AgentChatPaneContent({
   const setAttachmentsWithIds = useCallback((
     next: AgentChatFileRef[],
     ids: readonly string[],
-    source?: "transfer" | "account-reset",
+    source?: "transfer" | "account-reset" | "hydrate",
   ) => {
     // Clearing what is already clear keeps the state (and the pane) as it is.
     if (next.length === 0 && attachmentsRef.current.length === 0) {
@@ -6514,14 +6525,16 @@ function AgentChatPaneContent({
       publishAttachmentDraftIds([]);
       return;
     }
-    // Hydration starts with no files. Once loaded, only a machine transfer
-    // (or an account-reset clear) may replace them without invalidating an
-    // in-flight personal first-send's retirement record.
+    // Hydration starts with no files (or loads the resolved owner's saved
+    // files). Only deliberate user edits — not transfers, hydration, or
+    // account-reset clears — invalidate an in-flight personal first-send's
+    // retirement record.
     if ((personalFirstSends.size || retiredPersonalDraftRef.current)
       && source !== "transfer"
       && source !== "account-reset"
+      && source !== "hydrate"
       && attachmentsRef.current.some((file, i) => next[i] !== file)) {
-      personalFirstSends.delete(personalFirstSendMapKey(composerDraftStorageKeyRef.current, personalDraftKeyRef.current));
+      clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
     }
     attachmentsRef.current = next;
@@ -6643,7 +6656,10 @@ function AgentChatPaneContent({
     if (!current.some((attachment) => moved.has(attachment))) return;
     const next = current.map((attachment) => moved.get(attachment) ?? attachment);
     const ids = attachmentDraftIdsRef.current;
-    const send = personalFirstSends.get(personalFirstSendMapKey(composerDraftStorageKeyRef.current, personalDraftKeyRef.current));
+    const send = (composerDraftStorageKeyRef.current
+      ? personalFirstSends.get(composerDraftStorageKeyRef.current)
+      : undefined)
+      ?? personalFirstSends.get(personalFirstSendMapKey("", personalDraftKeyRef.current));
     const target = chatScopeRef.current?.attachmentBinding;
     if (send && target && isAccountReadCurrent(send.account)
       && send.files.has(personalDraftFiles(current, ids, draftAttachmentOwnerBindingRef.current))) {
@@ -8537,7 +8553,7 @@ function AgentChatPaneContent({
     // Typing the same prompt again makes a new draft, even if its final text matches.
     if (!fromBox && value !== draftStore.get()) {
       notePersonalDraftEdit();
-      personalFirstSends.delete(personalFirstSendMapKey(composerDraftStorageKeyRef.current, personalDraftKeyRef.current));
+      clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
     }
     // Words that a put-back brought stay the send's own when only the box rewrote them.
@@ -18068,11 +18084,23 @@ function AgentChatPaneContent({
     // Before the first account identity resolves (`accountScopeValue === undefined`),
     // unsent personal input lives only in window memory. Once the first identity
     // arrives, merge that window-local input with that first owner's stored draft
-    // via `draftWithUnsent` (never across different known accounts).
+    // via `draftWithUnsent` (never across different known accounts), EXCEPT when
+    // the window-local draft is already an in-flight keyless first send (which
+    // belongs to its send lifecycle and restores once only if the send fails).
+    const peekedUnknownPersonalDraft = isUnsentPersonalDraft
+      ? peekUnknownPersonalDraft<ComposerDraftStorageSnapshot>(companionStateKey)
+      : null;
+    const inFlightUnknownFirstSend = isUnsentPersonalDraft
+      ? personalFirstSends.get(personalFirstSendMapKey("", companionStateKey)) ?? null
+      : null;
+    const unknownIsInFlightFirstSend = inFlightUnknownFirstSend != null
+      && isAccountReadCurrent(inFlightUnknownFirstSend.account)
+      && peekedUnknownPersonalDraft != null
+      && storedDraftIsSent(peekedUnknownPersonalDraft, inFlightUnknownFirstSend.sent, inFlightUnknownFirstSend.files);
     const unknownPersonalDraft = isUnsentPersonalDraft
       ? (accountScopeValue === undefined
-        ? peekUnknownPersonalDraft<ComposerDraftStorageSnapshot>(companionStateKey)
-        : consumeUnknownPersonalDraft<ComposerDraftStorageSnapshot>(companionStateKey))
+        ? peekedUnknownPersonalDraft
+        : (unknownIsInFlightFirstSend ? null : consumeUnknownPersonalDraft<ComposerDraftStorageSnapshot>(companionStateKey)))
       : null;
     const unknownHasContent = unknownPersonalDraft != null && draftHasContent(unknownPersonalDraft);
     const mergedFirstIdentityDraft = isUnsentPersonalDraft && accountScopeValue !== undefined && unknownHasContent
@@ -18125,7 +18153,7 @@ function AgentChatPaneContent({
       updateSubmittedDraftTextEdit(saved.submittedDraftTextEdit);
       if (!keepLiveFiles) {
         draftAttachmentOwnerBindingRef.current = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
-        setAttachmentsWithIds(saved.attachments, saved.attachmentDraftIds);
+        setAttachmentsWithIds(saved.attachments, saved.attachmentDraftIds, "hydrate");
       }
       restoredComposerRef.current = saved.restoredFor
         ? {
@@ -18188,7 +18216,7 @@ function AgentChatPaneContent({
     updateSubmittedDraftTextEdit(null);
     if (!keepLiveFiles) {
       draftAttachmentOwnerBindingRef.current = remembered?.attachmentOwnerBinding ?? null;
-      setAttachmentsWithIds(remembered?.attachments ?? [], remembered?.attachmentDraftIds ?? []);
+      setAttachmentsWithIds(remembered?.attachments ?? [], remembered?.attachmentDraftIds ?? [], "hydrate");
     }
     restoredComposerRef.current = null;
     setContextAttachments(remembered?.contextAttachments?.length ? remembered.contextAttachments : keepEmptyArray);
@@ -24137,7 +24165,10 @@ function AgentChatPaneContent({
     const putSendBackInComposer = (inDoubt = false): NonNullable<ChatNotice["unsent"]>["putBack"] => {
       const textBefore = draftStore.get();
       const contextBefore = latestComposerDraftSnapshotRef.current?.snapshot.contextAttachments ?? [];
-      const joins = composerReleased && (!inDoubt || !hasTypedWords(textBefore));
+      const boxReplacedByFirstIdentity = !draftStorageKeyAtSend
+        && firstSend != null
+        && Boolean(composerDraftStorageKeyRef.current);
+      const joins = (composerReleased || boxReplacedByFirstIdentity) && (!inDoubt || !hasTypedWords(textBefore));
       const joinsDraft = joins && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0 || contextBefore.length > 0);
       if (joinsDraft) {
         mergeRestoredIntoComposer({
@@ -24559,7 +24590,24 @@ function AgentChatPaneContent({
 
       if (deferComposerClear) {
         composerReleased = true;
+        if (firstSend) {
+          const pendingUnknown = peekUnknownPersonalDraft<ComposerDraftStorageSnapshot>(firstSend.companionStateKey);
+          if (pendingUnknown && storedDraftIsSent(pendingUnknown, firstSend.sent, firstSend.files)) {
+            clearUnknownPersonalDraft(firstSend.companionStateKey);
+          }
+        }
         if (!firstSend || (paneMountedRef.current && !accountChanged())) {
+          if (firstSend && justCreatedSession) {
+            if (composerDraftWriteTimerRef.current != null) {
+              window.clearTimeout(composerDraftWriteTimerRef.current);
+              composerDraftWriteTimerRef.current = null;
+            }
+            if (pendingComposerDraftWriteRef.current?.companionStateKey === firstSend.companionStateKey) {
+              pendingComposerDraftWriteRef.current = null;
+            }
+            composerDraftHydratingRef.current = true;
+            composerDraftHydratingTextRef.current = "";
+          }
           lastUserDraftTextRef.current = "";
           setDraft("");
           draftsPerSessionRef.current.delete(sessionId);
@@ -24677,10 +24725,12 @@ function AgentChatPaneContent({
         reportsFreeModelLook = false;
         await noteFreeModelChatSend(sessionId);
       };
-      // Personal drafts share a storage key across sign-ins. If the reply
-      // arrives after sign-out, only the exact record present at dispatch, or
-      // this window's own save of that same unedited draft over it, can belong
-      // to this send (`PersonalFirstSend.saved`).
+      // Unsent personal drafts are isolated per account owner, so after an
+      // account change a late ACK can only retire the submitting owner's exact
+      // record present at dispatch (or this window's own unedited save over
+      // it, tracked in `PersonalFirstSend.saved`), never a later edit or
+      // another account's draft. Keyless sends started before the first
+      // identity resolved never claim or retire a `localStorage` key.
       /**
        * Asked right before the call that sends the message. Until then a window that closes puts the
        * words back in the chat's draft; from here on the chat has them. False: they already went back.
@@ -24690,29 +24740,10 @@ function AgentChatPaneContent({
       const leavesWindowNow = (): boolean => {
         if (accountChanged() || backInDraft || takenBackBy()) return false;
         if (firstSend) {
-          // A keyless first send started while `accountScope` was unknown may
-          // have its first identity resolved by dispatch time: bind it now.
-          if (!firstSend.storageKey) {
-            const resolvedKey = personalDraftStorageKey({
-              owner: resolvePersonalDraftOwner(accountScope(), isWebClientMode()),
-              companionStateKey: firstSend.companionStateKey,
-              surfaceProfile: firstSend.surfaceProfile,
-              workDraftKind: firstSend.workDraftKind,
-            });
-            if (resolvedKey) {
-              const oldKey = personalFirstSendMapKey("", firstSend.companionStateKey);
-              if (personalFirstSends.get(oldKey) === firstSend) {
-                personalFirstSends.delete(oldKey);
-                firstSend.storageKey = resolvedKey;
-                personalFirstSends.set(resolvedKey, firstSend);
-              }
-            }
-          }
           firstSend.saved = new Map();
-          const keysToTrack = firstSend.storageKey ? [firstSend.storageKey] : [];
-          for (const key of keysToTrack) {
+          if (firstSend.storageKey) {
             try {
-              firstSend.saved.set(key, window.localStorage.getItem(key));
+              firstSend.saved.set(firstSend.storageKey, window.localStorage.getItem(firstSend.storageKey));
             } catch { /* unavailable storage cannot be retired */ }
           }
         }
@@ -24859,24 +24890,14 @@ function AgentChatPaneContent({
       const retireFirstDraft = (send: PersonalFirstSend) => {
         const mapKey = personalFirstSendMapKey(send.storageKey, send.companionStateKey);
         if (!send.saved || personalFirstSends.get(mapKey) !== send) return;
-        const resolvedAfterDispatchKey = !send.storageKey && !accountChanged()
-          ? personalDraftStorageKey({
-            owner: resolvePersonalDraftOwner(accountScope(), isWebClientMode()),
-            companionStateKey: send.companionStateKey,
-            surfaceProfile: send.surfaceProfile,
-            workDraftKind: send.workDraftKind,
-          })
-          : "";
-        const targetKey = send.storageKey || resolvedAfterDispatchKey;
-        const targetSaved = send.storageKey
-          ? send.saved
-          : resolvedAfterDispatchKey
-            ? new Map<string, string | null>([[resolvedAfterDispatchKey, window.localStorage.getItem(resolvedAfterDispatchKey)]])
-            : send.saved;
-        const { retiredPrimaryAt: retiredAt } = targetKey
+        // Only retire a `localStorage` key when this submission actually owned
+        // and tracked it at dispatch. Keyless sends started while identity was
+        // unknown never read or retire a resolved owner's `localStorage` key on
+        // ACK (avoiding deletion of preexisting or other-window identical text).
+        const { retiredPrimaryAt: retiredAt } = send.storageKey
           ? retirePersonalFirstSendStorage({
-            storageKey: targetKey,
-            saved: targetSaved,
+            storageKey: send.storageKey,
+            saved: send.saved,
             accountChanged: accountChanged(),
             storage: window.localStorage,
             inspect: (raw) => {
@@ -24896,9 +24917,8 @@ function AgentChatPaneContent({
         } else if (retiredAt == null) return;
         // A local pane failing to clear cannot turn an accepted message into
         // an apparent send failure and invite a duplicate retry.
-        const effectiveSend = targetKey && !send.storageKey ? { ...send, storageKey: targetKey } : send;
         for (const onSent of personalDraftSentListeners) {
-          try { onSent(effectiveSend); } catch (error) {
+          try { onSent(send); } catch (error) {
             captureError(error, { level: "warning", handled: true, fingerprint: ["personal-chat", "clear-sent-draft"] });
           }
         }
@@ -25070,10 +25090,21 @@ function AgentChatPaneContent({
           bubbleStays = true;
         }
         if (!composerReleased && firstSend) {
-          // Create failed before this draft was cleared. Unmount flushed
-          // it already. A restore event would put A's files into B's box,
-          // even if the person deliberately emptied it there.
+          // Create failed before this draft was cleared. For keyed sends,
+          // unmount already flushed to storage. For a keyless send whose owner
+          // resolved while create() was out, restore once into the resolved
+          // owner's draft (joining any preexisting work) and clear unknown
+          // memory so it cannot merge a second time.
           const targetKey = resolveKeyForUnsentRestore();
+          if (!draftStorageKeyAtSend && targetKey) {
+            const pendingUnknown = peekUnknownPersonalDraft<ComposerDraftStorageSnapshot>(firstSend.companionStateKey);
+            if (pendingUnknown && storedDraftIsSent(pendingUnknown, firstSend.sent, firstSend.files)) {
+              clearUnknownPersonalDraft(firstSend.companionStateKey);
+            }
+            const kept = putUnsentSendInSavedDraft(targetKey, unsentRestoreAtSend, undefined, true);
+            toastUnsentSend({ savedInDraft: kept, error: submitError });
+            return null;
+          }
           const savedSnap = targetKey
             ? readComposerDraftSnapshot(targetKey, initialNativeControls)
             : peekUnknownPersonalDraft<ComposerDraftStorageSnapshot>(firstSend.companionStateKey);
@@ -25283,6 +25314,12 @@ function AgentChatPaneContent({
       if (includeThreadComments && threadCommentsSessionAtSend && !arrivedAnyway) {
         sendingComments?.restore();
         void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
+      }
+      if (firstSend && !draftStorageKeyAtSend && effectiveKeyForSend) {
+        const pendingUnknown = peekUnknownPersonalDraft<ComposerDraftStorageSnapshot>(firstSend.companionStateKey);
+        if (pendingUnknown && storedDraftIsSent(pendingUnknown, firstSend.sent, firstSend.files)) {
+          clearUnknownPersonalDraft(firstSend.companionStateKey);
+        }
       }
       if (!submittingChatOpen && !arrivedAnyway) {
         keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
