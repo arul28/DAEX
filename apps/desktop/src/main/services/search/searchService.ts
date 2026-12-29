@@ -53,7 +53,7 @@ import {
 import { laneCandidate, resolveSearchLane, searchFileWorkspace } from "./searchLanes";
 import { hydrateFtsSnippets } from "./searchSnippets";
 import { chunkTerminalTranscript, sanitizeIndexedText } from "./terminalChunking";
-import { retrySqliteBusy } from "../state/sqliteErrors";
+import { isSqliteBusyOrLockedError, retrySqliteBusy } from "../state/sqliteErrors";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 
 /**
@@ -422,7 +422,7 @@ export function createSearchService(deps: SearchServiceDeps) {
 
   const yieldLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-  const drainDueEntries = async (): Promise<void> => {
+  const drainDueEntries = async (duringBackfill = false): Promise<void> => {
     try {
       // Drain in passes: each pass takes the currently-due entries.
       for (;;) {
@@ -438,6 +438,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           try {
             await processSource(entry);
           } catch (error) {
+            if (duringBackfill && isSqliteBusyOrLockedError(error)) throw error;
             logger?.warn("search.index_source_failed", {
               sourceKind: entry.sourceKind,
               id: entry.id,
@@ -454,7 +455,7 @@ export function createSearchService(deps: SearchServiceDeps) {
   };
 
   const processQueue = (): Promise<void> => {
-    workChain = workChain.then(drainDueEntries);
+    workChain = workChain.then(() => drainDueEntries());
     return workChain;
   };
 
@@ -585,6 +586,21 @@ export function createSearchService(deps: SearchServiceDeps) {
       throw error;
     }
   };
+
+  // Scope the zero timeout to synchronous work, including a cold open.
+  // Other users of this connection keep their usual timeout across awaits.
+  const tryIndexWithoutWaiting = <T,>(work: () => T): T => {
+    const db = ensureDb(0).db;
+    db.exec("PRAGMA busy_timeout = 0");
+    try {
+      return work();
+    } finally {
+      db.exec(`PRAGMA busy_timeout = ${SEARCH_INDEX_BUSY_MS}`);
+    }
+  };
+
+  const ingestionTransaction = (work: () => void): void =>
+    tryIndexWithoutWaiting(() => withTransaction(work));
 
   // ---------------------------------------------------------------------
   // Source processors
@@ -873,7 +889,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       const metaDocId = `${prefix}:${session.id}:meta`;
       const metaFields = sessionMetaFields(session, kind, baseLink);
 
-      let source = getSource(sourceId);
+      let source = tryIndexWithoutWaiting(() => getSource(sourceId));
       const priorState = parseSessionSourceState(source.state);
       let metaDirty = priorState?.metaHash !== metaFields.metaHash;
       let metaTimestampDirty = !metaDirty && priorState?.metaUpdatedAt !== metaFields.updatedAt;
@@ -883,7 +899,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       const sameArchive = filePath?.endsWith(".gz") === true && priorState?.path === filePath;
       if (history !== priorHistory && source.cursor > 0 && !sameArchive) {
         // The transcript was rewritten: the cursor is no place in it any more. An archive never is.
-        withTransaction(() => {
+        ingestionTransaction(() => {
           deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
         });
         source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
@@ -923,7 +939,7 @@ export function createSearchService(deps: SearchServiceDeps) {
         const nextState = serializeSessionSourceState(nextStateObj);
         const sourceChanged = !source.exists || source.state !== nextState;
         if (!metaDirty && !metaTimestampDirty && !sourceChanged) return;
-        withTransaction(() => {
+        ingestionTransaction(() => {
           syncMetaInTx();
           putSourceIfChanged(source, sourceId, sourceKind, source.cursor, source.docSeq, nextState);
         });
@@ -949,7 +965,7 @@ export function createSearchService(deps: SearchServiceDeps) {
         const canonicalPriorPath = priorState?.path?.endsWith(".gz") ? priorState.path.slice(0, -3) : priorState?.path;
         if (canonicalPriorPath && canonicalPriorPath !== canonicalFilePath) {
           // Transcript moved (durable file appeared) — reindex from scratch.
-          withTransaction(() => {
+          ingestionTransaction(() => {
             deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
           });
           source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
@@ -1028,7 +1044,7 @@ export function createSearchService(deps: SearchServiceDeps) {
             const doneState = serializeSessionSourceState(
               withMetaFields({ path: filePath, mtimeMs: stat.mtimeMs, compressedSize: stat.size })
             );
-            withTransaction(() => {
+            ingestionTransaction(() => {
               syncMetaInTx();
               putSourceIfChanged(source, sourceId, sourceKind, source.cursor, source.docSeq, doneState);
             });
@@ -1056,7 +1072,7 @@ export function createSearchService(deps: SearchServiceDeps) {
 
       if (stat.size < source.cursor) {
         // Truncated/rewritten (e.g. storage compaction) — reindex from scratch.
-        withTransaction(() => {
+        ingestionTransaction(() => {
           deleteDocsWhere("session_id = ? AND kind = ? AND doc_id NOT LIKE '%:meta'", [session.id, kind]);
         });
         source = { exists: source.exists, cursor: 0, docSeq: 0, state: null };
@@ -1106,7 +1122,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // emits a meta change, which re-enqueues the session; its source cursor
     // went with the docs, so it is indexed again from the start.
     if (!session || session.archivedAt) {
-      removeSessionDocs(sessionId);
+      tryIndexWithoutWaiting(() => removeSessionDocs(sessionId));
       return;
     }
     if (!isChatSession(session)) return;
@@ -1126,7 +1142,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       let docSeq = current.docSeq;
       const nextCursor = current.cursor + buf.length;
       const nextState = serializeSessionSourceState(nextStateObj);
-      withTransaction(() => {
+      ingestionTransaction(() => {
         ctx.syncMetaInTx();
         for (const envelope of envelopes) {
           const seq = docSeq;
@@ -1188,7 +1204,7 @@ export function createSearchService(deps: SearchServiceDeps) {
             const current = ctx.getSource();
             const nextCursor = current.cursor + buf.length;
             const midState = serializeSessionSourceState(ctx.withMetaFields({ path: ctx.filePath }));
-            withTransaction(() => {
+            ingestionTransaction(() => {
               ctx.syncMetaInTx();
               putSource(sourceId, "chat-session", nextCursor, current.docSeq, midState);
             });
@@ -1231,7 +1247,7 @@ export function createSearchService(deps: SearchServiceDeps) {
         if (lastNewline < 0 && readEnd < fileSize) {
           // A single record over MAX_CHAT_RECORD_BYTES; skip past it defensively.
           const nextState = serializeSessionSourceState(ctx.withMetaFields({ path: ctx.filePath }));
-          withTransaction(() => {
+          ingestionTransaction(() => {
             ctx.syncMetaInTx();
             putSource(sourceId, "chat-session", readEnd, current.docSeq, nextState);
           });
@@ -1270,7 +1286,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     // emits a meta change, which re-enqueues the session; its source cursor
     // went with the docs, so it is indexed again from the start.
     if (!session || session.archivedAt) {
-      removeSessionDocs(sessionId);
+      tryIndexWithoutWaiting(() => removeSessionDocs(sessionId));
       return;
     }
     // A session with a chat transcript is a chat even when its toolType is a
@@ -1293,7 +1309,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       let docSeq = current.docSeq;
       const nextCursor = current.cursor + consumedBytes;
       const nextState = serializeSessionSourceState(nextStateObj);
-      withTransaction(() => {
+      ingestionTransaction(() => {
         ctx.syncMetaInTx();
         for (const chunk of chunks) {
           const seq = docSeq;
@@ -1355,18 +1371,6 @@ export function createSearchService(deps: SearchServiceDeps) {
     });
   };
 
-  // Scope the zero timeout to synchronous work, including a cold open.
-  // Other users of this connection keep their usual timeout across awaits.
-  const tryPrIndex = (work: () => void): void => {
-    const db = ensureDb(0).db;
-    db.exec("PRAGMA busy_timeout = 0");
-    try {
-      work();
-    } finally {
-      db.exec(`PRAGMA busy_timeout = ${SEARCH_INDEX_BUSY_MS}`);
-    }
-  };
-
   /**
    * Re-write the chat meta docs whose PR terms just changed. The terms are read
    * by `upsertSessionMetaDoc`, which otherwise runs only when the chat itself
@@ -1385,7 +1389,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       const link = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
       const metaFields = sessionMetaFields(session, "chat", link);
       const sourceId = `chat:${session.id}`;
-      tryPrIndex(() => {
+      tryIndexWithoutWaiting(() => {
         const source = getSource(sourceId);
         const priorState = parseSessionSourceState(source.state);
         const nextState = serializeSessionSourceState({
@@ -1457,7 +1461,7 @@ export function createSearchService(deps: SearchServiceDeps) {
       if (disposed) return;
       const summaries = await prSummariesForPass(prs);
       try {
-        tryPrIndex(() => indexRows(summaries));
+        tryIndexWithoutWaiting(() => indexRows(summaries));
       } catch (error) {
         prSummariesPass = null;
         throw error;
@@ -1537,7 +1541,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     const lanes = await lanesPass;
     const lane = lanes.find((entry) => entry.id === laneId);
     if (!lane) {
-      withTransaction(() => {
+      ingestionTransaction(() => {
         deleteDocsWhere("lane_id = ? AND kind IN ('commit', 'branch')", [laneId]);
         run("DELETE FROM sources WHERE source_id = ?", [`lanegit:${laneId}`]);
       });
@@ -1616,8 +1620,8 @@ export function createSearchService(deps: SearchServiceDeps) {
     // brain start re-queues every lane), and rewriting them is ~500
     // statements and a commit for the primary lane, all on the event loop.
     const fingerprint = createHash("sha1").update(JSON.stringify(docs)).digest("base64");
-    if (getSource(`lanegit:${laneId}`).state === fingerprint) return;
-    withTransaction(() => {
+    if (tryIndexWithoutWaiting(() => getSource(`lanegit:${laneId}`)).state === fingerprint) return;
+    ingestionTransaction(() => {
       deleteDocsWhere("lane_id = ? AND kind IN ('commit', 'branch')", [laneId]);
       for (const doc of docs) upsertDoc(doc);
       putSource(`lanegit:${laneId}`, "lane-git", 0, 0, fingerprint);
@@ -1625,20 +1629,22 @@ export function createSearchService(deps: SearchServiceDeps) {
   };
 
   const processSource = async (entry: QueueEntry): Promise<void> => {
-    switch (entry.sourceKind) {
-      case "chat-session":
-        return processChatSession(entry.id);
-      case "terminal-session":
-        return processTerminalSession(entry.id);
-      case "pr":
-        return processPr(entry.id);
-      case "pr-sweep":
-        return processPrSweep();
-      case "lane-git":
-        return processLaneGit(entry.id);
-      case "palette-snapshot":
-        return refreshPaletteSnapshot();
-    }
+    // PR processors own their retry so each attempt can refresh the snapshot.
+    if (entry.sourceKind === "pr") return processPr(entry.id);
+    if (entry.sourceKind === "pr-sweep") return processPrSweep();
+    return retrySqliteBusy(async () => {
+      if (disposed) return;
+      switch (entry.sourceKind) {
+        case "chat-session":
+          return processChatSession(entry.id);
+        case "terminal-session":
+          return processTerminalSession(entry.id);
+        case "lane-git":
+          return processLaneGit(entry.id);
+        case "palette-snapshot":
+          return refreshPaletteSnapshot();
+      }
+    });
   };
 
   const removeSessionDocs = (sessionId: string): void => {
@@ -1654,23 +1660,61 @@ export function createSearchService(deps: SearchServiceDeps) {
   // Backfill
   // ---------------------------------------------------------------------
 
+  const retryBackfillStep = (work: () => void): Promise<void> =>
+    retrySqliteBusy(() => {
+      if (!disposed) tryIndexWithoutWaiting(work);
+    });
+
+  const indexedSessionIds = async (): Promise<Set<string>> => {
+    const ids = new Set<string>();
+    // DISTINCT visits every transcript chunk, even with a covering index.
+    // Seek past each session in docs_session_idx and yield between batches.
+    let cursor: string | null = null;
+    let done = false;
+    while (!disposed && !done) {
+      await retryBackfillStep(() => {
+        for (let i = 0; i < 64; i++) {
+          const row: { session_id: string } | null = cursor === null
+            ? getRow("SELECT session_id FROM docs WHERE session_id IS NOT NULL ORDER BY session_id LIMIT 1")
+            : getRow("SELECT session_id FROM docs WHERE session_id > ? ORDER BY session_id LIMIT 1", [cursor]);
+          if (!row) {
+            done = true;
+            return;
+          }
+          cursor = row.session_id;
+          ids.add(row.session_id);
+        }
+      });
+      if (!done && !disposed) await yieldLoop();
+    }
+    return ids;
+  };
+
   const startBackfill = (): void => {
     if (backfillStarted || disposed) return;
     backfillStarted = true;
-    void (async () => {
+    // Serialize the snapshot and cleanup with ingestion and rebuilds. A new
+    // session indexed during a yield would otherwise look like a deletion.
+    workChain = workChain.then(async () => {
       try {
+        if (disposed) return;
+        // A peer can index new sessions while list() is pending. Only delete
+        // IDs already in the index before taking the live session snapshot.
+        const missing = await indexedSessionIds();
+        if (disposed) return;
         const sessions = await deps.sessions.list();
-        const liveIds = new Set(sessions.map((session) => session.id));
-        // Reconcile deletions that happened while we were not running.
-        const staleSessions = all<{ session_id: string }>(
-          "SELECT DISTINCT session_id FROM docs WHERE session_id IS NOT NULL"
-        );
-        for (const row of staleSessions) {
-          if (!liveIds.has(row.session_id)) removeSessionDocs(row.session_id);
+        if (disposed) return;
+        for (const session of sessions) missing.delete(session.id);
+        for (const id of missing) {
+          if (disposed) return;
+          await retryBackfillStep(() => removeSessionDocs(id));
+          await yieldLoop();
         }
         for (const session of sessions) {
+          if (disposed) return;
           if (session.archivedAt) {
-            removeSessionDocs(session.id);
+            await retryBackfillStep(() => removeSessionDocs(session.id));
+            await yieldLoop();
             continue;
           }
           if (isChatSession(session)) enqueue("chat-session", session.id, 0);
@@ -1684,10 +1728,13 @@ export function createSearchService(deps: SearchServiceDeps) {
             if (!lane.archivedAt) enqueue("lane-git", lane.id, 0);
           }
         }
-        await processQueue();
-        backfillComplete = true;
-        run("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfillComplete', '1')");
-        logger?.info("search.backfill_complete", { docCount: countDocs() });
+        // Already on workChain. Queuing another drain here would wait on ourselves.
+        await drainDueEntries(true);
+        await retryBackfillStep(() => {
+          run("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfillComplete', '1')");
+          backfillComplete = true;
+          logger?.info("search.backfill_complete", { docCount: countDocs() });
+        });
       } catch (error) {
         logger?.warn("search.backfill_failed", {
           error: error instanceof Error ? error.message : String(error)
@@ -1700,7 +1747,7 @@ export function createSearchService(deps: SearchServiceDeps) {
           retry.unref?.();
         }
       }
-    })();
+    });
   };
 
   const countDocs = (): number => {
@@ -1933,8 +1980,8 @@ export function createSearchService(deps: SearchServiceDeps) {
       failedSources.delete(kind);
       const key = `${kind}:snapshot`;
       const fingerprint = createHash("sha1").update(JSON.stringify(rows)).digest("base64");
-      if (getSource(key).state === fingerprint) return;
-      withTransaction(() => {
+      if (tryIndexWithoutWaiting(() => getSource(key)).state === fingerprint) return;
+      ingestionTransaction(() => {
         deleteDocsWhere("kind = ?", [kind]);
         for (const row of rows) {
           upsertDoc({

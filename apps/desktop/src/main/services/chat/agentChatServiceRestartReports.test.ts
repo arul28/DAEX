@@ -421,6 +421,54 @@ describe("a restart that cuts off a managed subagent", () => {
   }
 
   describe("opening a cold chat before the startup pass", () => {
+    it.each(["cold", "foreground open", "read failure"])("repairs cold orphans without blocking on history: %s", async (scenario) => {
+      const { service } = createService();
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const createChild = () => service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      const named = await createChild();
+      const other = await createChild();
+      await flushAllQueuedTranscriptWrites();
+      service.forceDisposeAll();
+      mockState.sessions.delete(parent.id);
+      installRealTranscriptParser();
+      for (const child of [named, other]) {
+        writeTestTranscriptEnvelopes(child.id, [{
+          sessionId: child.id, timestamp: new Date().toISOString(), sequence: 1,
+          event: { type: "done", status: "completed", turnId: "reported" },
+        }]);
+      }
+      const restarted = createService();
+      let locked = scenario === "read failure";
+      let opened = false;
+      const observed = await observeHydration(named.id, async (attempt) => {
+        if (locked) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        if (scenario === "foreground open" && attempt === 1) {
+          await restarted.service.getChatTranscript({ sessionId: named.id });
+          opened = true;
+        }
+      });
+      try {
+        if (locked) {
+          await restarted.service.listSessions(undefined, { sessionIds: [named.id] });
+          expect(readPersistedChatState(named.id)).toMatchObject({
+            spawnKind: "subagent", orchestrationParentSessionId: parent.id,
+          });
+          locked = false;
+        }
+        const rows = await restarted.service.listSessions(undefined, { sessionIds: [named.id] });
+        expect(rows).toMatchObject([{ sessionId: named.id, spawnKind: "peer" }]);
+        expect(readPersistedChatState(other.id).spawnKind).toBe("peer");
+        expect(opened).toBe(scenario === "foreground open");
+        expect(observed.blockingReads()).toBe(0);
+        expect(vi.mocked(transcript.readTranscriptFileSync).mock.calls.some(([, id]) => id === other.id)).toBe(false);
+      } finally {
+        restarted.service.forceDisposeAll();
+      }
+    });
+
     it("repairs a detached turn exactly once for concurrent history readers", async () => {
       const run = await cutOff();
       await run.stop(run.before);
