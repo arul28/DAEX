@@ -26,10 +26,8 @@ export function outsideInferenceCountries(env: GravityEnv, country: string | nul
 /**
  * The account's answer to the ADE Free Models sheet. `gpc` 1: a yes given
  * from a US browser that sends Global Privacy Control (it holds there).
- * `source`: the person's own (`answer`); the yes saved at their first use
- * where these models start on (`auto`), which holds only there; or the no a
- * browser's Global Privacy Control made for a person who never answered
- * (`gpc`): nothing starts on after it, and they are asked.
+ * `terms_version`: the terms the person's own answer was given for, or
+ * `FREE_MODELS_UNASKED_VERSION` for a row nobody was asked for.
  */
 export type FreeConsentRow = {
   consent: CloudSponsoredConsent;
@@ -39,12 +37,11 @@ export type FreeConsentRow = {
   region: string | null;
   gpc: number;
   terms_version: number;
-  source: "answer" | "auto" | "gpc";
 };
 
 /** The stored answer, whatever terms it was given for. */
 export async function readFreeConsent(env: CloudDb, userId: string): Promise<FreeConsentRow | null> {
-  return env.DB.prepare("select consent, email_hash, decided_at, country, region, gpc, terms_version, source from cloud_free_model_consent where user_id = ?")
+  return env.DB.prepare("select consent, email_hash, decided_at, country, region, gpc, terms_version from cloud_free_model_consent where user_id = ?")
     .bind(userId).first<FreeConsentRow>();
 }
 
@@ -54,6 +51,16 @@ export async function readFreeConsent(env: CloudDb, userId: string): Promise<Fre
  * person is asked again.
  */
 export const FREE_MODELS_OLDEST_ANSWER_VERSION = 1;
+
+/**
+ * The terms version of a row saved with nobody asked, since no terms were
+ * shown. A yes is the one saved at the person's first use where these models
+ * start on, and holds only there. A no is the one a browser's Global Privacy
+ * Control made for a person who never answered: nothing starts on after it,
+ * and they are asked. A server from before these rows reads either as no
+ * answer and asks, so a rollback never takes one for the person's own yes.
+ */
+export const FREE_MODELS_UNASKED_VERSION = 0;
 
 /**
  * The first terms version that names other model providers: only a yes at or
@@ -75,9 +82,12 @@ export function statedTermsVersion(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 ? Math.min(value, CLOUD_FREE_MODELS_TERMS_VERSION) : LEGACY_SHEET_TERMS_VERSION;
 }
 
-/** Whether the account's yes was given for terms that name other model providers. */
+/** Whether the row was saved with nobody asked (`FREE_MODELS_UNASKED_VERSION`). */
+const unasked = (row: FreeConsentRow): boolean => row.terms_version === FREE_MODELS_UNASKED_VERSION;
+
+/** Whether the account's yes covers other model providers: its terms name them, or it was saved with nobody asked (the Privacy page names them). */
 export const yesNamesOtherProviders = (row: FreeConsentRow): boolean =>
-  row.consent === "granted" && row.terms_version >= FREE_MODELS_OTHER_PROVIDERS_VERSION;
+  row.consent === "granted" && (unasked(row) || row.terms_version >= FREE_MODELS_OTHER_PROVIDERS_VERSION);
 
 const current = (row: FreeConsentRow | null): row is FreeConsentRow => row != null && row.terms_version >= FREE_MODELS_OLDEST_ANSWER_VERSION;
 
@@ -86,16 +96,20 @@ const gpcOverrides = (row: FreeConsentRow | null, who: SponsoredRequester): bool
   gpcOptsOut(who) && row?.consent === "granted" && !row.gpc;
 
 /** Whether a yes is stored, wherever it holds: `freeYesHolds` decides that for a place. */
-export const storedFreeYes = (row: FreeConsentRow | null): row is FreeConsentRow => current(row) && row.consent === "granted";
+export const storedFreeYes = (row: FreeConsentRow | null): row is FreeConsentRow =>
+  row?.consent === "granted" && (unasked(row) || current(row));
+
+/** `storedFreeYes` in SQL, for a write that must only land while the yes is still there. */
+export const FREE_YES_STORED_SQL = `consent = 'granted' and (terms_version = ${FREE_MODELS_UNASKED_VERSION} or terms_version >= ${FREE_MODELS_OLDEST_ANSWER_VERSION})`;
 
 /**
  * Whether the account's yes lets these models run and their cards go to
  * Gravity for this person now. Their own yes does anywhere; the one saved
- * without asking (`auto`) only where these models start on, so a person who
+ * without asking only where these models start on, so a person who
  * travels to California or the UK is asked there.
  */
 export const freeYesHolds = (env: SponsoredConsentEnv, row: FreeConsentRow | null, who: SponsoredRequester): row is FreeConsentRow =>
-  storedFreeYes(row) && (row.source !== "auto" || startsOnFor(env, who)) && !gpcOverrides(row, who);
+  storedFreeYes(row) && (!unasked(row) || startsOnFor(env, who)) && !gpcOverrides(row, who);
 
 /**
  * Whether these models start on for this person with nobody asked: they never
@@ -114,8 +128,7 @@ export const freeStartsOn = (env: SponsoredConsentEnv, row: FreeConsentRow | nul
  */
 export function shownFreeConsent(env: SponsoredConsentEnv, row: FreeConsentRow | null, who: SponsoredRequester): CloudSponsoredConsent | null {
   if (freeStartsOn(env, row, who)) return "granted";
-  if (!current(row)) return null;
-  if (row.consent === "declined") return row.source === "gpc" ? null : "declined";
+  if (current(row) && row.consent === "declined") return "declined";
   return freeYesHolds(env, row, who) ? "granted" : null;
 }
 
@@ -128,27 +141,26 @@ export const clearFreeViewers = (env: CloudDb, userId: string): D1PreparedStatem
  * given from such a browser (`gpcOverrides`) it is a no, with the viewer rows
  * cleared in the same transaction, saved only over the answer it read. Over
  * no answer it is kept too, or another device of the same person would start
- * these models on. Where the person never answered themselves it is a `gpc`
- * no, so they are still asked. Returns the answer as it now is.
+ * these models on. Where the person never answered themselves the no says so
+ * (`FREE_MODELS_UNASKED_VERSION`), and they are still asked. Returns the answer as it now is.
  */
 export async function honorFreeGpc(env: CloudDb, userId: string, read: FreeConsentRow | null, who: SponsoredRequester, now: number): Promise<FreeConsentRow | null> {
   if (read == null && gpcOptsOut(who)) {
     const saved = await env.DB.prepare(`
-      insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version, source)
-      values (?, 'declined', null, ?, ?, ?, 0, ?, 'gpc') on conflict (user_id) do nothing
-    `).bind(userId, now, who.country, who.region, CLOUD_FREE_MODELS_TERMS_VERSION).run();
+      insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version)
+      values (?, 'declined', null, ?, ?, ?, 0, ?) on conflict (user_id) do nothing
+    `).bind(userId, now, who.country, who.region, FREE_MODELS_UNASKED_VERSION).run();
     if (saved.meta?.changes) logCloud("cloud.free_models.consent", { consent: "declined", source: "gpc" });
     const latest = await readFreeConsent(env, userId);
     // An answer saved meanwhile, on another screen: the signal reads that one.
     return saved.meta?.changes || latest == null ? latest : honorFreeGpc(env, userId, latest, who, now);
   }
   if (!gpcOverrides(read, who)) return read;
-  const source = read!.source === "auto" ? "gpc" : read!.source;
   const [saved] = await env.DB.batch([
     env.DB.prepare(`
-      update cloud_free_model_consent set consent = 'declined', email_hash = null, decided_at = ?, country = ?, region = ?, gpc = 0, source = ?
+      update cloud_free_model_consent set consent = 'declined', email_hash = null, decided_at = ?, country = ?, region = ?, gpc = 0
       where user_id = ? and consent = 'granted' and decided_at = ?
-    `).bind(now, who.country, who.region, source, userId, read!.decided_at),
+    `).bind(now, who.country, who.region, userId, read!.decided_at),
     env.DB.prepare(`
       delete from cloud_free_model_viewers where user_id = ?
         and exists (select 1 from cloud_free_model_consent where user_id = ? and consent = 'declined' and decided_at = ?)
@@ -156,7 +168,7 @@ export async function honorFreeGpc(env: CloudDb, userId: string, read: FreeConse
   ]);
   if (!saved?.meta?.changes) return readFreeConsent(env, userId);
   logCloud("cloud.free_models.consent", { consent: "declined", source: "gpc" });
-  return { ...read!, consent: "declined", email_hash: null, decided_at: now, country: who.country, region: who.region, gpc: 0, source };
+  return { ...read!, consent: "declined", email_hash: null, decided_at: now, country: who.country, region: who.region, gpc: 0 };
 }
 
 /** A chat the proxy served, with the last model call's usage. */

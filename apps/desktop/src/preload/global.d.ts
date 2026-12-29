@@ -5908,7 +5908,7 @@ declare global {
          * window's machine. `state: "failed"` with `reason` when refused.
          */
         sendLaunchSignInCode?: (args: { instanceId: string; jobId: string; code: string }) => Promise<CloudRemoteSignInStatus>;
-        launchFreeModel?: (args: { launchId: string }) => Promise<CloudLaunchFreeModelResult>;
+        launchFreeModel?: (args: { launchId: string; modelId?: string }) => Promise<CloudLaunchFreeModelResult>;
         launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string }) => Promise<CloudLaunchSwitchModelResult>;
         /**
          * A message for an existing ADE Cloud chat whose computer is asleep

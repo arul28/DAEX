@@ -1812,12 +1812,15 @@ the inference keys and handles consent and country checks
   reads `consent: granted`, so no app, older ones included, asks at Send. A
   read saves nothing. The person's first use (`/seen`, or a launch they sent)
   saves the yes with the hashed email Gravity needs (`startFreeModels`), with
-  `source` `auto` in `cloud_free_model_consent`; an email that can't be read
-  saves nothing, and the next use tries again. That yes holds only where the
+  `terms_version` 0 (`FREE_MODELS_UNASKED_VERSION`, no terms were shown) in
+  `cloud_free_model_consent`; an email that can't be read saves nothing, and
+  the next use tries again. A server from before this reads such a row as no
+  answer and asks, so a rollback is safe. That yes holds only where the
   models start on: in California or the UK the same person is asked, and their
-  first look from there drops the viewer rows, so a running chat stops. A no is
+  first look from there drops the viewer rows, so a running chat stops: an app
+  sends one look for an open chat even while `consent` is null. A no is
   never overridden. An unknown state or country is asked. Global Privacy
-  Control over no answer, or over an `auto` yes, saves a `gpc` no: no device
+  Control over no answer, or over an unasked yes, saves an unasked no: no device
   starts them on after it, and the person is asked (`consent: null`).
 - **Sending and recovery.** Before a Free Model send,
   the composer checks the account and asks for consent if needed. Closing

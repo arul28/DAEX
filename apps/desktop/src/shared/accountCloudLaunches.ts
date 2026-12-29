@@ -55,10 +55,10 @@ export type CloudLaunchFreeModelResult =
   | { ok: true }
   | { ok: false; code: "free_models_consent" | "free_models_unavailable" | "launch_not_waiting" | "failed"; message: string };
 
-/** `POST .../free-model` as a result, so the card can ask for the Free Models yes and call again. */
-export async function launchFreeModelVia(api: Pick<CloudApiClient, "launchFreeModel">, launchId: string): Promise<CloudLaunchFreeModelResult> {
+/** `POST .../free-model` as a result, so the card can ask for the Free Models yes and call again. `modelId`: the free model the button named. */
+export async function launchFreeModelVia(api: Pick<CloudApiClient, "launchFreeModel">, launchId: string, modelId?: string): Promise<CloudLaunchFreeModelResult> {
   try {
-    await api.launchFreeModel(launchId);
+    await api.launchFreeModel(launchId, modelId);
     return { ok: true };
   } catch (error) {
     const code = error instanceof CloudApiError ? error.code : null;

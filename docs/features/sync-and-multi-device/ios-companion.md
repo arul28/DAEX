@@ -250,6 +250,7 @@ The phone sends `mobileChatSlimV1`; the host applies
   - Agreed, or in a place where nobody is asked: it goes. Gravity needs the
     hashed email, which Apple lets the app send only with tracking allowed, so
     the first such send shows Apple's own prompt, with no DAEX sheet before it.
+    A cloud launch that moves to one from its sign-in step asks the same way.
     With tracking off, `WorkTrackingOffRecoverySheet` offers Settings, OpenCode
     Zen for this message, or the person's own plan.
   - A yes is needed: the gate sheet (`workCloudFreeModelsAsk`). **Agree** saves

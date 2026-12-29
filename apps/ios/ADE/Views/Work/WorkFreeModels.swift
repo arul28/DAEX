@@ -1255,12 +1255,19 @@ struct WorkFreeModelsConsentSheet: View {
     guard !busy else { return }
     busy = true
     error = nil
+    let generation = AccountCloudStore.shared.generation
     Task { @MainActor in
       // Apple's question first, while the line that explains it is still on screen (once;
       // nothing if already answered): if the user denies tracking, do NOT save consent
       // and launch a doomed chat — let the parent gate switch straight to the recovery sheet.
       await CloudSponsoredStore.shared.askTrackingOnce()
       if CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
+        busy = false
+        return
+      }
+      // Another account signed in while Apple's question was up: its answer is its own.
+      guard generation == AccountCloudStore.shared.generation else {
+        error = "You signed in to another account. Try again."
         busy = false
         return
       }

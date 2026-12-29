@@ -35,8 +35,9 @@ import {
 } from "./gravity";
 import {
   clearFreeViewers,
-  FREE_MODELS_OLDEST_ANSWER_VERSION,
   FREE_MODELS_OTHER_PROVIDERS_VERSION,
+  FREE_MODELS_UNASKED_VERSION,
+  FREE_YES_STORED_SQL,
   LAUNCH_CLAIM_MS,
   freeStartsOn,
   freeYesHolds,
@@ -339,6 +340,14 @@ async function startFreeModels(env: GravityEnv, userId: string, who: SponsoredRe
   // A browser's Global Privacy Control from the US opts the whole account out (and clears every record).
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
   if (!freeStartsOn(env, consent, who)) {
+    // A yes whose email couldn't be read when it was saved: read now, or every call stays refused.
+    if (freeYesHolds(env, consent, who) && !consent.email_hash) {
+      const emailHash = await accountEmailHash(env, userId);
+      if (!emailHash) return consent;
+      await env.DB.prepare("update cloud_free_model_consent set email_hash = ? where user_id = ? and consent = 'granted' and decided_at = ? and email_hash is null")
+        .bind(emailHash, userId, consent.decided_at).run();
+      return readFreeConsent(env, userId);
+    }
     // A yes nobody was asked for, and the person is now where they must be: their open chats' records still
     // name the old place, and a running turn would keep going on them for hours.
     if (storedFreeYes(consent) && !freeYesHolds(env, consent, who)) await clearFreeViewers(env, userId).run();
@@ -347,9 +356,9 @@ async function startFreeModels(env: GravityEnv, userId: string, who: SponsoredRe
   const emailHash = await accountEmailHash(env, userId);
   if (!emailHash) return null;
   const saved = await env.DB.prepare(`
-    insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version, source)
-    values (?, 'granted', ?, ?, ?, ?, 0, ?, 'auto') on conflict (user_id) do nothing
-  `).bind(userId, emailHash, now, who.country, who.region, CLOUD_FREE_MODELS_TERMS_VERSION).run();
+    insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version)
+    values (?, 'granted', ?, ?, ?, ?, 0, ?) on conflict (user_id) do nothing
+  `).bind(userId, emailHash, now, who.country, who.region, FREE_MODELS_UNASKED_VERSION).run();
   if (saved.meta?.changes) logCloud("cloud.free_models.consent", { consent: "granted", source: "auto" });
   return readFreeConsent(env, userId);
 }
@@ -359,8 +368,8 @@ async function startFreeModels(env: GravityEnv, userId: string, who: SponsoredRe
  * of the account's email now (Gravity needs it on every call) and the terms
  * it was given for; a no keeps nothing of it, and where the person watched
  * from goes in the same transaction. A yes saves only over the answer it
- * read: a no saved meanwhile, on another screen while the email was read,
- * holds. A no saves while the switch is off too.
+ * read, or over one saved meanwhile with nobody asked: a no saved meanwhile,
+ * on another screen while the email was read, holds. A no saves while the switch is off too.
  */
 async function handleConsent(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
@@ -390,14 +399,14 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
   }
   const before = await readFreeConsent(env, userId);
   const emailHash = consent === "granted" ? await accountEmailHash(env, userId) : null;
-  const guard = consent === "declined" ? "" : before ? " where cloud_free_model_consent.decided_at = ?" : " where 0";
-  // A yes keeps the terms the app showed; one from an older app never lowers the person's newer yes (one saved
-  // without asking showed them no terms, so it never raises theirs). A no keeps none of it.
+  const overUnasked = `(cloud_free_model_consent.consent = 'granted' and cloud_free_model_consent.terms_version = ${FREE_MODELS_UNASKED_VERSION})`;
+  const guard = consent === "declined" ? "" : ` where ${overUnasked}${before ? " or cloud_free_model_consent.decided_at = ?" : ""}`;
+  // A yes keeps the terms the app showed; one from an older app never lowers a newer yes. A no keeps none of it.
   const write = env.DB.prepare(`
-    insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version, source) values (?, ?, ?, ?, ?, ?, ?, ?, 'answer')
+    insert into cloud_free_model_consent (user_id, consent, email_hash, decided_at, country, region, gpc, terms_version) values (?, ?, ?, ?, ?, ?, ?, ?)
     on conflict (user_id) do update set consent = excluded.consent, email_hash = excluded.email_hash, decided_at = excluded.decided_at,
-      country = excluded.country, region = excluded.region, gpc = excluded.gpc, source = excluded.source,
-      terms_version = case when excluded.consent = 'granted' and cloud_free_model_consent.consent = 'granted' and cloud_free_model_consent.source = 'answer'
+      country = excluded.country, region = excluded.region, gpc = excluded.gpc,
+      terms_version = case when excluded.consent = 'granted' and cloud_free_model_consent.consent = 'granted'
         then max(cloud_free_model_consent.terms_version, excluded.terms_version) else excluded.terms_version end${guard}
   `).bind(
     userId, consent, emailHash, now, who.country, who.region,
@@ -453,17 +462,18 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   }
   if (!freeYesHolds(env, await startFreeModels(env, userId, who, now), who)) return json({ ok: false });
   // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
-  await env.DB.prepare(`
+  const looked = await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at)
     select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-    where exists (select 1 from cloud_free_model_consent where user_id = ? and consent = 'granted' and terms_version >= ?)
+    where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
     on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, device_type = excluded.device_type,
       os = excluded.os, os_version = excluded.os_version, tracking = excluded.tracking, country = excluded.country,
       region = excluded.region, seen_at = excluded.seen_at
   `).bind(
     userId, chatId, ip, clientUa(request, device), device.type, device.os, device.osVersion ?? null, device.tracking ?? null, who.country, who.region, now,
-    userId, FREE_MODELS_OLDEST_ANSWER_VERSION,
+    userId,
   ).run();
+  if (!looked.meta?.changes) return json({ ok: false });
   // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
   const account = await loadAccount(env, userId, now);
   await settleForFreeModels(env, account, { now, waitUntil: waitUntilOr(waitUntil) });
@@ -791,16 +801,25 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   let refused: UpstreamRefusal | null = null;
   // Uncovered, and every account's minute at Gravity has no room for a second call: busy, not failed.
   let minuteFull = false;
+  // Nothing more goes to Gravity for this call once the person says no, moves to where they must be asked, or
+  // turns tracking off, however long the first answer took.
+  const stillYes = async (): Promise<boolean> => {
+    const [answer, look] = await Promise.all([readFreeConsent(env, userId), readViewer()]);
+    return look != null && freeYesHolds(env, answer, { country: look.country, region: look.region, gpc: false })
+      && hashedEmailFor(look, answer.email_hash) != null;
+  };
   try {
     upstream = await askGravityModel();
     // No recent card request in the chat's session covers the call: the server asks for one, then Gravity once
     // more, under every account's minute at Gravity as any call.
     if (upstream.status === 403) {
       refused = await readRefusal(upstream);
+      if (isUncovered(refused) && !(await stillYes())) return refuse("free_models_consent");
       const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking, country: viewer.country };
       // The minute first: with no room for the second call, no card request goes for it either.
       if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
       if (isUncovered(refused) && !minuteFull && (await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings }, now, waitUntil))) {
+        if (!(await stillYes())) return refuse("free_models_consent");
         upstream = await askGravityModel();
         refused = null;
       }
@@ -906,12 +925,12 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
   await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, os, tracking, country, region, seen_at)
     select ?, ?, ?, ?, ?, null, ?, ?, ?
-    where exists (select 1 from cloud_free_model_consent where user_id = ? and consent = 'granted' and terms_version >= ?)
+    where exists (select 1 from cloud_free_model_consent where user_id = ? and ${FREE_YES_STORED_SQL})
     on conflict (user_id, chat_id) do update set ip = excluded.ip, ua = excluded.ua, os = excluded.os, tracking = null,
       country = excluded.country, region = excluded.region, seen_at = excluded.seen_at
   `).bind(
     userId, `${LAUNCH_VIEWER_PREFIX}${launchId}`, ip, iPhoneApp ? `${IOS_APP_UA_PREFIX}launch` : ua, iPhoneApp ? "ios" : null, who.country, who.region, now,
-    userId, FREE_MODELS_OLDEST_ANSWER_VERSION,
+    userId,
   ).run();
 }
 

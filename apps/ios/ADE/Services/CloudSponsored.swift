@@ -831,6 +831,9 @@ func cloudSaveFreeModelsConsent(_ consent: String, termsVersion: Int?) async -> 
   guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else {
     return .failure(CloudSponsoredSaveFailure(message: "Sign in to \(Brand.name), then try again."))
   }
+  guard generation == AccountCloudStore.shared.generation else {
+    return .failure(CloudSponsoredSaveFailure(message: "You signed in to another account. Try again."))
+  }
   do {
     let state = try await client.setFreeModelsConsent(consent, termsVersion: termsVersion)
     guard generation == AccountCloudStore.shared.generation else {

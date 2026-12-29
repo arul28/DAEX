@@ -5160,6 +5160,7 @@ struct WorkChatSessionView: View, Equatable {
           instanceId: sponsoredChatInstanceId,
           slot: sponsoredSlot,
           freeModelsChatId: sponsoredChatFreeModels == nil ? nil : session.id,
+          unansweredFreeModelsChatId: freeModelAdsNeedYes ? session.id : nil,
           chatId: sponsoredChatShowsCards ? session.id : nil,
           holdsPhone: sponsoredChatHoldsPhone,
           sentTurn: sponsoredSentTurn,

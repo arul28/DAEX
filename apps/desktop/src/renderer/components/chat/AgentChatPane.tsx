@@ -31252,6 +31252,7 @@ function AgentChatPaneContent({
                         onRetryProviderFailure={listRetryProviderFailure}
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
+                        retriesOnAdeFreeModel={isAdeFreeModelId(modelId)}
                         onChooseProviderFailureModel={handleListChooseProviderFailureModel}
                         onOpenModelPicker={handleListOpenModelPicker}
                         onSwitchFreeModel={listSwitchFreeModel}

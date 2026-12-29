@@ -132,10 +132,10 @@ export function CloudSignInModelSwitcher({
       // the exact server-default free model (never silently launch a different model).
       const matchesLegacyFreeDefault = Boolean(freeModelId && trimmed === freeModelId);
       if ((!answer || (!answer.ok && answer.code === "unsupported")) && matchesLegacyFreeDefault && freeCall) {
-        let freeAnswer = await freeCall({ launchId });
+        let freeAnswer = await freeCall({ launchId, modelId: trimmed });
         if (!freeAnswer.ok && freeAnswer.code === "free_models_consent") {
           if (!(await agreed())) return;
-          freeAnswer = await freeCall({ launchId });
+          freeAnswer = await freeCall({ launchId, modelId: trimmed });
         }
         if (!freeAnswer.ok) {
           setError(freeAnswer.message);

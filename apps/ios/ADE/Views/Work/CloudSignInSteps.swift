@@ -315,6 +315,13 @@ struct CloudSignInStepDetail: View {
     freeModelError = nil
     Task {
       defer { if token == attempt { freeModelBusy = false } }
+      guard await trackingAllows(choice.modelId) else {
+        guard token == attempt else { return }
+        consentChoice = choice
+        consentOpen = true
+        return
+      }
+      guard token == attempt else { return }
       do {
         try await launches.switchModel(launchId, provider: choice.provider, modelId: choice.modelId, label: choice.label, using: syncService)
       } catch CloudServerClient.Failure.refused(let code, _, _) where code == "free_models_consent" && !afterConsent {
@@ -325,6 +332,16 @@ struct CloudSignInStepDetail: View {
         if token == attempt { freeModelError = cloudServerFailureMessage(error) }
       }
     }
+  }
+
+  /// With ads already on, Apple's question is all a DAEX Free Model still needs, and no sheet of ours
+  /// asks it. False: tracking stays off, which the gate sheet explains.
+  private func trackingAllows(_ modelId: String) async -> Bool {
+    guard workIsAdeFreeModel(modelId), AccountCloudStore.shared.account?.freeModels?.granted == true else { return true }
+    let sponsored = CloudSponsoredStore.shared
+    sponsored.refreshTracking()
+    await sponsored.askTrackingOnce()
+    return sponsored.tracking == CloudSponsoredTracking.authorized
   }
 
   private var terminalStep: some View {
@@ -442,6 +459,11 @@ struct CloudSignInStepDetail: View {
     let token = attempt
     Task {
       defer { if token == attempt { freeModelBusy = false } }
+      guard await trackingAllows(freeModel.modelId) else {
+        if token == attempt { consentOpen = true }
+        return
+      }
+      guard token == attempt else { return }
       let answer = await launches.startOnFreeModel(launchId, freeModel: freeModel, using: syncService)
       guard token == attempt else { return }
       switch answer {

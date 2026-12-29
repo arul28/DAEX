@@ -2129,7 +2129,8 @@ async function handleFeedback(request: Request, env: GravityEnv, userId: string,
   // A DAEX Free Models chat's card follows that answer (`freeModelAdGate`), any other card the sponsored one. A US
   // browser's Global Privacy Control is saved as the account's no here too, as on every other ads route.
   const free = await freeModelAdGate(env, userId, chatId, who, now);
-  if (!free || "reason" in free) {
+  if (free && "reason" in free) return answer(false);
+  if (!free) {
     const account = await loadAccount(env, userId, now);
     if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
     const consent = await honorGpc(env, account, await readConsent(env, userId), who, now);

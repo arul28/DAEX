@@ -325,6 +325,7 @@ function CloudSignInWayOuts({
         {freeModel ? (
           <FreeModelWayOut
             launchId={launchId}
+            modelId={adsDeclined ? null : freeModel.modelId}
             label={adsDeclined ? "Start with a free model instead" : words.freeModelButton!}
             emphasize={nudge}
             onError={setFreeModelError}
@@ -365,12 +366,15 @@ function CloudSignInWayOuts({
  */
 function FreeModelWayOut({
   launchId,
+  modelId,
   label,
   emphasize,
   onError,
   onMoved,
 }: {
   launchId: string;
+  /** The free model `label` names, so no other one starts; null when it names none. */
+  modelId: string | null;
   label: string;
   emphasize: boolean;
   onError: (message: string | null) => void;
@@ -385,7 +389,8 @@ function FreeModelWayOut({
     try {
       const call = window.ade?.cloud?.launchFreeModel;
       if (!call) throw new Error("This app can't do that yet. Update it and try again.");
-      let answer = await call({ launchId });
+      const args = modelId ? { launchId, modelId } : { launchId };
+      let answer = await call(args);
       // The account hasn't answered for DAEX Free Models yet: ask once, then try once more.
       // A no moves nothing by itself: this button then offers the free model without ads (`adsDeclined`),
       // which the server starts on the next press. A sheet closed with no answer saves nothing.
@@ -393,7 +398,7 @@ function FreeModelWayOut({
         const consent = await askAdeFreeModelsConsentAnswer();
         if (consent === "declined") toastFreeModelsAdsOff("Start with a free model without ads, or turn ads on.");
         if (consent !== "granted") return;
-        answer = await call({ launchId });
+        answer = await call(args);
       }
       if (!answer.ok) {
         onError(answer.message);

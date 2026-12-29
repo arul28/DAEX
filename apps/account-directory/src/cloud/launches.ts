@@ -3301,7 +3301,9 @@ function keepFreeModelMove(existing: LaunchRow, parsed: ParsedLaunchRequest): Pa
  * (`ZEN_SWITCH_MODEL`, the one the step's `freeModel` then names) when they
  * can't or the account said no to them. Any other client gets 409
  * `free_models_unavailable` when they can't and `free_models_consent` after a
- * no. Once per launch: a later call answers the record as it is.
+ * no. `modelId` in the body is the free model the button named: the chat never
+ * starts on another one because the account's answer changed since. Once per
+ * launch: a later call answers the record as it is.
  */
 async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps): Promise<Response> {
   const body = (await readJson(request)) ?? {};
@@ -3316,12 +3318,14 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
   }
   if (!canSwitchToFreeModel(row, stored)) return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);
   const gate: FreeModelGate = deps.freeModelGate ? await deps.freeModelGate() : { kind: "unavailable", message: "DAEX Free Models aren't available right now." };
-  // No answer yet: the client asks, then calls again. A client that doesn't know Zen's free model is asked after a no too.
-  if (gate.kind === "consent" || (gate.kind === "declined" && !deps.zenFreeModel)) return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
+  const asked = shortString(body.modelId, 200);
+  // No answer yet: the client asks, then calls again. A client that doesn't know Zen's free model, or whose button
+  // named a DAEX one before the no, is asked after a no too.
+  if (gate.kind === "consent" || (gate.kind === "declined" && (!deps.zenFreeModel || isAdeFreeModelId(asked)))) return fail("free_models_consent", "Turn on DAEX Free Models first.", 409);
   // A client that doesn't know Zen's free model has no free way out when DAEX Free Models can't take it.
   if (gate.kind === "unavailable" && !deps.zenFreeModel) return fail("free_models_unavailable", gate.message, 409);
   // DAEX Free Models with the yes; else Zen's free model, which needs no yes.
-  const toDaex = gate.kind === "ok";
+  const toDaex = gate.kind === "ok" && !(deps.zenFreeModel && asked === ZEN_SWITCH_MODEL.modelId);
   const toModelId = toDaex ? SWITCH_FREE_MODEL.id : ZEN_SWITCH_MODEL.modelId;
   const chat = stored!.chat!;
   const next: CloudServerLaunchRequest = {
