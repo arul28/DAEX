@@ -148,6 +148,7 @@ import {
   CLOUD_MENTIONS_PART_QUERY,
   CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER,
+  CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY,
   CLOUD_LAUNCH_CODEX_TERMINAL_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   cloudBotCopyPath,
@@ -509,6 +510,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     }
   }
 
+  const signInQuery = `${CLOUD_LAUNCH_CODEX_TERMINAL_QUERY}=1&${CLOUD_LAUNCH_ANTIGRAVITY_REMOTE_QUERY}=1`;
   const knownFreeModels = `${CLOUD_KNOWN_FREE_MODELS_QUERY}=${encodeURIComponent(KNOWN_ADE_FREE_MODEL_ALIASES)}`;
   const launchPath = (launchId: string) => `${CLOUD_PATHS.launches}/${encodeURIComponent(launchId)}`;
   /**
@@ -517,9 +519,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
    * (`CLOUD_LAUNCH_ZEN_QUERY`); the server offers it only then. It also
    * names the DAEX Free Models this client runs: a computer is handed only those.
    */
-  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, `${CLOUD_LAUNCH_CODEX_TERMINAL_QUERY}=1`, knownFreeModels].join("&")}`;
+  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, signInQuery, knownFreeModels].join("&")}`;
   /** A queued message can wait on a launch's sign-in step, so its calls name the same skill. */
-  const chatMessagesUrl = (machineKey: string, chatId: string) => `${cloudChatMessagesPath(machineKey, chatId)}?${CLOUD_LAUNCH_CODEX_TERMINAL_QUERY}=1`;
+  const chatMessagesUrl = (machineKey: string, chatId: string, messageId?: string) => `${cloudChatMessagesPath(machineKey, chatId, messageId)}?${signInQuery}`;
   const instancePath = (instanceId: string) => `${CLOUD_PATHS.instances}/${encodeURIComponent(instanceId)}`;
   const automationPath = (ruleId: string) => `${CLOUD_PATHS.automations}/${encodeURIComponent(ruleId)}`;
 
@@ -984,7 +986,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       message: CloudChatWakeMessageRequest,
       options?: { timeoutMs?: number },
     ) =>
-      request<CloudChatMessageAddResult>("POST", cloudChatWakeMessagePath(machineKey, chatId), {
+      request<CloudChatMessageAddResult>("POST", `${cloudChatWakeMessagePath(machineKey, chatId)}?${signInQuery}`, {
         body: message,
         timeoutMs: options?.timeoutMs ?? LIFECYCLE_TIMEOUT_MS,
       }),
@@ -993,7 +995,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       orNullOn404(async () => (await request<{ messages: CloudChatQueuedMessage[] }>("GET", chatMessagesUrl(machineKey, chatId))).messages),
     /** Takes a queued message back; 409 `message_taken` once the computer has it. */
     cancelChatMessage: (machineKey: string, chatId: string, messageId: string) =>
-      request<CloudChatQueuedMessage>("DELETE", cloudChatMessagesPath(machineKey, chatId, messageId)),
+      request<CloudChatQueuedMessage>("DELETE", chatMessagesUrl(machineKey, chatId, messageId)),
 
     /* ---- A project's computers ---- */
     previewProjectComputers: (origin: string) =>

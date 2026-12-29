@@ -6,6 +6,7 @@ import { BRAND } from "./brand";
 export type CloudSignInId =
   | "claude"
   | "codex"
+  | "antigravity"
   | "cursor"
   | "droid"
   | "grok"
@@ -44,6 +45,16 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     // A ChatGPT sign-in can't be copied: each machine refreshes it, and
     // OpenAI then refuses the copies ("refresh token was already used").
     note: "Billed to your OpenAI API account. A ChatGPT sign-in can't be shared between machines, so sign in on the machine to use your plan.",
+  },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    providers: ["antigravity"],
+    method: "key",
+    env: "GEMINI_API_KEY",
+    keyName: "Gemini API key",
+    keyUrl: "https://aistudio.google.com/apikey",
+    note: "Billed to your Gemini API account. Google account sign-ins stay on each computer and take priority.",
   },
   {
     id: "cursor",
@@ -187,6 +198,7 @@ export const CLOUD_KEY_API_STORE_KIND = "provider_api_key";
  */
 export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
   codex: "openai",
+  antigravity: "antigravity-gemini",
   cursor: "cursor",
   grok: "xai",
   openrouter: "openrouter",

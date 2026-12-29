@@ -1,0 +1,87 @@
+import { describe, expect, it, vi } from "vitest";
+import { CLOUD_SIGN_IN_CODE_REFUSED } from "../../../../account-directory/src/cloud/contract";
+import type { AntigravitySignInState } from "../../../../desktop/src/shared/types/config";
+import { createRemoteProviderSignIn } from "./remoteProviderSignIn";
+
+const url = "https://accounts.google.com/o/oauth2/auth";
+const flowId = "google-flow";
+const jobId = "a_" + flowId;
+function fixture() {
+  const flow: AntigravitySignInState = {
+    flowId, method: "oauth-personal", phase: "waiting", authorizationUrl: url,
+    acceptsCallbackUrl: true, licensePickerUrl: null, recordedMethod: null,
+    signedIn: false, message: null, expiresAt: null, agentPlatform: { project: null, location: null },
+  };
+  const runner = {
+    startAntigravitySignIn: vi.fn(async () => ({ ...flow, phase: "starting" as const, authorizationUrl: null })),
+    getAntigravitySignInState: vi.fn(async () => flow),
+    completeAntigravitySignIn: vi.fn(async () => ({ ...flow, acceptsCallbackUrl: false })),
+    cancelAntigravitySignIn: vi.fn(async () => flow),
+  };
+  const sleep = vi.fn(async (_ms: number) => {});
+  const remote = createRemoteProviderSignIn({
+    agentClis: async () => { throw new Error("Unexpected generic runner"); },
+    antigravity: async () => runner, sleep,
+  });
+  return { remote, flow, runner, sleep };
+}
+
+describe("Antigravity remote sign-in", () => {
+  it("waits for the paste link, isolates jobs across replacements and cancels by flow id", async () => {
+    const { remote, runner, flow } = fixture();
+    expect(await remote.start("antigravity", { timeoutMs: 120_000 })).toMatchObject({
+      jobId, state: "running", url, userCode: null, needsPastedCode: true,
+    });
+    expect(runner.startAntigravitySignIn).toHaveBeenCalledWith({ method: "oauth-personal", transport: "paste", timeoutMs: 120_000 });
+    flow.phase = "cancelled";
+    flow.message = "Cancelled";
+    expect(await remote.status(jobId)).toMatchObject({ state: "failed", reason: "Cancelled" });
+    flow.flowId = "replacement";
+    flow.phase = "waiting";
+    for (const result of [await remote.status(jobId), await remote.submitCode(jobId, "old-code")]) {
+      expect(result).toMatchObject({ state: "failed", url: null, needsPastedCode: false, reason: expect.stringMatching(/no longer running/) });
+    }
+    expect(runner.completeAntigravitySignIn).not.toHaveBeenCalled();
+    await remote.cancel(jobId);
+    expect(runner.cancelAntigravitySignIn).toHaveBeenCalledWith({ flowId });
+  });
+
+  it("waits after stdin delivery until verification before acknowledging a code", async () => {
+    const { remote, runner, flow, sleep } = fixture();
+    sleep.mockImplementationOnce(async () => { flow.acceptsCallbackUrl = false; })
+      .mockImplementationOnce(async () => { flow.phase = "verifying"; });
+    expect(await remote.submitCode(jobId, " GoogleCode1234 ")).toMatchObject({
+      state: "verifying", verdict: "accepted", codeSent: true, needsPastedCode: false,
+    });
+    expect(runner.completeAntigravitySignIn).toHaveBeenCalledWith({ flowId, callbackUrl: "GoogleCode1234" });
+    flow.phase = "succeeded";
+    expect(await remote.status(jobId)).toMatchObject({ state: "done", url: null });
+  });
+
+  it("returns a refusal for validation, expiry or Google rejection without echoing the code", async () => {
+    const { remote, runner, flow, sleep } = fixture();
+    const refused = { state: "failed", verdict: "refused", reason: CLOUD_SIGN_IN_CODE_REFUSED };
+    runner.completeAntigravitySignIn.mockRejectedValueOnce(new Error("Paste the code."))
+      .mockRejectedValueOnce(new Error("Google sign-in expired."));
+    expect(await remote.submitCode(jobId, "bad")).toMatchObject(refused);
+    expect(await remote.submitCode(jobId, "old")).toMatchObject(refused);
+    sleep.mockImplementationOnce(async () => {
+      flow.phase = "failed";
+      flow.message = "Google did not accept that code.";
+    });
+    expect(await remote.submitCode(jobId, "GoogleCode1234")).toMatchObject(refused);
+  });
+
+  it("leaves a slow code pending at the verdict deadline", async () => {
+    const { remote, flow, sleep } = fixture();
+    let now = 1_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      sleep.mockImplementation(async ms => { now += ms; flow.acceptsCallbackUrl = false; });
+      expect(await remote.submitCode(jobId, "GoogleCode1234")).toMatchObject({ state: "running", codeSent: true, verdict: null });
+      expect(now).toBe(7_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});

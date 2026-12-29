@@ -23,6 +23,7 @@ import {
   isAgentCliLoginProvider,
   type AgentCliLoginStartArgs,
 } from "../../../../desktop/src/shared/types/agentCliLogin";
+import type { AntigravitySignInState } from "../../../../desktop/src/shared/types/config";
 import type { ProviderLoginState } from "../../../../desktop/src/shared/types/providerInstances";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -43,7 +44,11 @@ type Runner = {
   cancel?: (loginId: string) => unknown;
 };
 
+type AntigravityRunner = Pick<typeof import("../../../../desktop/src/main/services/ai/antigravitySignIn"),
+  "startAntigravitySignIn" | "getAntigravitySignInState" | "completeAntigravitySignIn" | "cancelAntigravitySignIn">;
+
 export type RemoteProviderSignInDeps = {
+  antigravity: () => Promise<AntigravityRunner>;
   /** The agent CLIs with their own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi). */
   agentClis: () => Promise<Runner & { start: (args: AgentCliLoginStartArgs) => Promise<RunnerStatus> }>;
   sleep?: (ms: number) => Promise<void>;
@@ -59,6 +64,63 @@ const VERDICT_POLL_MS = 500;
 const MAX_REMOTE_TIMEOUT_MS = 30 * 60_000;
 
 const AGENT_CLI = "c_";
+const ANTIGRAVITY = "a_";
+
+// Recognize only definitive validation, expiry and provider refusals. A
+// transport error (including a process exit code) says nothing about the code.
+function googleCodeRefused(message: string): boolean {
+  return /paste the code|not an Antigravity sign-in code|sign-in expired|not approved|invalid_grant|did not accept that code|(?:invalid|expired|refused) code|code (?:is |was )?(?:invalid|expired|refused)/i.test(message);
+}
+
+function googleAnswer(jobId: string, flow: AntigravitySignInState): CloudRemoteSignInStatus {
+  const stale = !flow.flowId || jobId !== ANTIGRAVITY + flow.flowId || flow.phase === "idle";
+  const state: CloudRemoteSignInState = stale || flow.phase === "failed" || flow.phase === "cancelled" ? "failed"
+    : flow.phase === "succeeded" ? "done" : flow.phase === "verifying" ? "verifying" : "running";
+  const waiting = !stale && flow.phase === "waiting";
+  const refused = !stale && flow.phase === "failed" && googleCodeRefused(flow.message ?? "");
+  return {
+    jobId, state, userCode: null,
+    url: waiting ? flow.authorizationUrl : null,
+    needsPastedCode: waiting && flow.acceptsCallbackUrl,
+    reason: stale ? "This Antigravity sign-in is no longer running. Start it again."
+      : state === "failed" ? flow.message ?? "Antigravity sign-in stopped." : null,
+    ...(refused ? { verdict: "refused" as const, reason: CLOUD_SIGN_IN_CODE_REFUSED } : {}),
+    ...((waiting && !flow.acceptsCallbackUrl) || state === "verifying" ? { codeSent: true } : {}),
+  };
+}
+
+async function submitGoogleCode(
+  runner: AntigravityRunner, jobId: string, code: string, sleep: (ms: number) => Promise<void>,
+): Promise<CloudRemoteSignInStatus> {
+  const flowId = jobId.slice(ANTIGRAVITY.length);
+  const refused: CloudRemoteSignInStatus = {
+    jobId, state: "failed", verdict: "refused", reason: CLOUD_SIGN_IN_CODE_REFUSED,
+    url: null, userCode: null, needsPastedCode: false, codeSent: true,
+  };
+  let flow = await runner.getAntigravitySignInState();
+  if (flow.flowId !== flowId) return googleAnswer(jobId, flow);
+  if (flow.phase === "waiting" && flow.acceptsCallbackUrl) {
+    try {
+      flow = await runner.completeAntigravitySignIn({ flowId, callbackUrl: code });
+    } catch (error) {
+      // Validation rejects before writing to stdin. Never echo the submitted value.
+      if (error instanceof Error && googleCodeRefused(error.message)) return refused;
+      flow = await runner.getAntigravitySignInState();
+      if (flow.flowId === flowId && flow.acceptsCallbackUrl) throw error;
+    }
+  }
+  // stdin accepted the write, but Google has not necessarily accepted the code.
+  const until = Date.now() + VERDICT_WAIT_MS;
+  while (flow.flowId === flowId && flow.phase === "waiting" && !flow.acceptsCallbackUrl && Date.now() < until) {
+    await sleep(VERDICT_POLL_MS);
+    flow = await runner.getAntigravitySignInState();
+  }
+  const answer = googleAnswer(jobId, flow);
+  if (flow.flowId !== flowId) return answer;
+  if (answer.state === "done" || answer.state === "verifying") return { ...answer, verdict: "accepted", codeSent: true };
+  if (answer.verdict === "refused") return refused;
+  return { ...answer, verdict: null };
+}
 
 /** A runner's state as the phone and the web read it. */
 const ANSWER_STATE: Record<ProviderLoginState, CloudRemoteSignInState> = {
@@ -110,6 +172,20 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
       const row = cloudRemoteSignInOf(provider);
       if (!row) throw new Error(`${BRAND.NAME} doesn't know the provider "${provider}".`);
       if (!cloudRemoteSignInRuns(row)) throw new Error(cloudRemoteSignInRefusal(row));
+      if (row.provider === "antigravity") {
+        const runner = await deps.antigravity();
+        let flow = await runner.startAntigravitySignIn({ method: "oauth-personal", transport: "paste", timeoutMs: timeoutOf(options) });
+        if (!flow.flowId) throw new Error("Antigravity could not start sign-in.");
+        const flowId = flow.flowId;
+        const jobId = ANTIGRAVITY + flowId;
+        const until = Date.now() + FIRST_LINK_WAIT_MS;
+        while (flow.flowId === flowId && Date.now() < until
+          && (flow.phase === "starting" || (flow.phase === "waiting" && !flow.authorizationUrl))) {
+          await sleep(FIRST_LINK_POLL_MS);
+          flow = await runner.getAntigravitySignInState();
+        }
+        return googleAnswer(jobId, flow);
+      }
       if (!isAgentCliLoginProvider(row.provider)) throw new Error(`${BRAND.NAME} can't run ${row.label}'s sign-in for another screen.`);
       const timeoutMs = timeoutOf(options);
       const runner = await deps.agentClis();
@@ -125,6 +201,10 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
     },
 
     async status(jobId: string): Promise<CloudRemoteSignInStatus> {
+      if (jobId.trim().startsWith(ANTIGRAVITY)) {
+        const flow = await (await deps.antigravity()).getAntigravitySignInState();
+        return googleAnswer(jobId.trim(), flow);
+      }
       const { runner, loginId } = await runnerOf(jobId);
       return withCodeSent(answerOf(jobId, runner.status(loginId)));
     },
@@ -137,8 +217,9 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
      */
     async submitCode(jobId: string, code: string): Promise<CloudRemoteSignInStatus> {
       const trimmed = code.trim();
-      if (!trimmed) throw new Error("Paste the code the sign-in page showed.");
       const id = jobId.trim();
+      if (id.startsWith(ANTIGRAVITY)) return submitGoogleCode(await deps.antigravity(), id, trimmed, sleep);
+      if (!trimmed) throw new Error("Paste the code the sign-in page showed.");
       const { runner, loginId } = await runnerOf(id);
       const before = runner.status(loginId);
       let raw = runner.submitCode(loginId, trimmed);
@@ -162,6 +243,10 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
     /** Stops a sign-in a launch's wait started (the wait ended). */
     async cancel(jobId: string): Promise<void> {
       const id = jobId.trim();
+      if (id.startsWith(ANTIGRAVITY)) {
+        await (await deps.antigravity()).cancelAntigravitySignIn({ flowId: id.slice(ANTIGRAVITY.length) });
+        return;
+      }
       codeSentOn.delete(id);
       const { runner, loginId } = await runnerOf(id);
       await runner.cancel?.(loginId);

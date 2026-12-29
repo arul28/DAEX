@@ -1601,7 +1601,7 @@ export function isAntigravitySignInRunning(state: { phase: AntigravitySignInPhas
  * One machine's Antigravity sign-in, as the `ai.antigravitySignIn*` actions
  * report it. The sign-in runs on the machine that owns the provider row; a
  * client elsewhere opens `authorizationUrl` in any browser and pastes the
- * 127.0.0.1 page it lands on back as `callbackUrl`.
+ * one-time code or the Antigravity callback address as `callbackUrl`.
  */
 export type AntigravitySignInState = {
   /** The owning machine's pin. Older runtimes offered all four methods. */
@@ -1626,10 +1626,16 @@ export type AntigravitySignInState = {
   recordedMethod: AntigravityAuthMethod | null;
   /** Disk check: a sign-in for `recordedMethod` exists (not verified against Google). */
   signedIn: boolean;
+  /** The keyring did not answer. Do not infer a sign-out. */
+  authUnknown?: boolean;
   agentPlatform: AntigravityAgentPlatformConfig;
 };
 
 export type AntigravitySignInStartArgs = {
+  /** Google account only. Remote callers always use paste. */
+  transport?: "browser-loopback" | "paste";
+  /** Five minutes by default, bounded to one through fifteen minutes. */
+  timeoutMs?: number;
   method: AntigravityAuthMethod;
   /** Agent Platform only. Empty strings clear the saved value. */
   agentPlatform?: { project?: string | null; location?: string | null; apiKey?: string | null };

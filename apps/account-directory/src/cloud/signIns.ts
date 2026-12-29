@@ -57,7 +57,7 @@ function statusAnswer(stdout: string, jobId: string): Response {
 }
 
 function statusOf(result: Record<string, unknown>, jobId: string): CloudRemoteSignInStatus | null {
-  const state = result.state === "pending" || result.state === "done" || result.state === "failed" ? result.state as CloudRemoteSignInState : null;
+  const state = result.state === "pending" || result.state === "running" || result.state === "verifying" || result.state === "done" || result.state === "failed" ? result.state as CloudRemoteSignInState : null;
   if (!state) return null;
   const verdict = result.verdict === "refused" || result.verdict === "accepted" ? result.verdict : null;
   return {

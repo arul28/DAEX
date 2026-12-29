@@ -9426,13 +9426,13 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return updateProviderMachineSettings({ patch });
   }, "runtime");
   register("ai.verifyProviderSignIn", claudeController, async payload => {
-    const provider = payload.provider === "claude" || payload.provider === "codex" ? payload.provider : null;
-    if (!provider) throw new Error("Choose Claude Code or Codex.");
+    const provider = payload.provider;
+    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
     return requireService(args.aiIntegrationService, "AI integration service not available.").verifyProviderSignIn(provider);
   }, "runtime");
   register("ai.getProviderContextInventory", claudeController, async payload => {
-    const provider = payload.provider === "claude" || payload.provider === "codex" ? payload.provider : null;
-    if (!provider) throw new Error("Choose Claude Code or Codex.");
+    const provider = payload.provider;
+    if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") throw new Error("Choose Claude Code, Codex or Antigravity.");
     const { getProviderContextInventory } = await import("../../../../desktop/src/main/services/ai/providerContextInventory");
     return getProviderContextInventory({
       projectRoot: requireProjectRoot(args, "ai.getProviderContextInventory"),
@@ -9488,7 +9488,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     return state;
   }, "runtime");
   register("ai.antigravitySignInStart", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
-    (await antigravitySignIn()).startAntigravitySignIn(payload as unknown as AntigravitySignInStartArgs), "runtime");
+    (await antigravitySignIn()).startAntigravitySignIn({ ...payload, transport: "paste" } as AntigravitySignInStartArgs), "runtime");
   register("ai.antigravitySignInComplete", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     (await antigravitySignIn()).completeAntigravitySignIn({
       flowId: requireString(payload.flowId, "ai.antigravitySignInComplete requires flowId."),

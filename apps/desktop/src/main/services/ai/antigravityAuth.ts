@@ -3,8 +3,7 @@
  *
  * The agy CLI (`agy acp` for chats, the TUI for terminals) keeps its state in
  * `<home>/.gemini/antigravity-cli/` whatever GEMINI_HOME says. The CLI writes
- * there; ADE writes one value only, on the person's own Google sign-in
- * (`pointAntigravitySettingsAtGoogle`):
+ * there. DAEX can change auth.type for a Cloud key or Google sign-in.
  *
  *   settings.json             the CLI's settings (the recorded sign-in
  *                             method, when it keeps one)
@@ -36,6 +35,7 @@ import {
   type AntigravityAgentPlatformConfig,
 } from "../../../shared/types/config";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey } from "./apiKeyStore";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { windowsPowerShellCommand } from "../shared/processExecution";
@@ -229,7 +229,8 @@ export function storedAntigravityAgentPlatformKey(): string | null {
  * variable removed, then only the chosen method's put back. `null` method
  * (nothing recorded yet) passes no credential at all.
  *
- * - Gemini API key: GEMINI_API_KEY from ADE's key store, else the machine's.
+ * - Gemini API key: DAEX Cloud injects the selected vault key, which may
+ *   differ from the default key. Own computers prefer their stored key.
  * - Agent Platform: GOOGLE_API_KEY from ADE's key store, else the machine's
  *   ADC variables, then ADE's saved project/location for whatever is unset.
  * - Google account / Gemini Enterprise: nothing; the agent uses its own token.
@@ -252,7 +253,8 @@ export function antigravityCredentialEnv(
     return null;
   };
   if (method === "gemini-api-key") {
-    const key = storedAntigravityGeminiKey() ?? ambient("GEMINI_API_KEY");
+    const selected = ambient("GEMINI_API_KEY");
+    const key = isAdeCloudComputer(baseEnv) && selected ? selected : storedAntigravityGeminiKey() ?? selected;
     if (key) env.GEMINI_API_KEY = key;
   } else if (method === "agent-platform") {
     const key = storedAntigravityAgentPlatformKey();
@@ -390,6 +392,7 @@ export function hasAntigravityKeyringProbe(
 export function probeAntigravityKeyringStatus(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  { freshAbsence = false }: { freshAbsence?: boolean } = {},
 ): Promise<AntigravityKeyringStatus> {
   const probe = keyringPresenceProbe(platform, env);
   const key = platform === "linux" ? `linux:${env.DBUS_SESSION_BUS_ADDRESS?.trim() || env.XDG_RUNTIME_DIR}` : platform;
@@ -397,7 +400,7 @@ export function probeAntigravityKeyringStatus(
     keyringCache = null;
     return Promise.resolve("unavailable");
   }
-  if (keyringCache?.key === key && Date.now() < keyringCache.until) return Promise.resolve(keyringCache.status);
+  if (keyringCache?.key === key && Date.now() < keyringCache.until && !(freshAbsence && keyringCache.status === "absent")) return Promise.resolve(keyringCache.status);
   if (keyringInFlight?.key === key) return keyringInFlight.result;
   const generation = keyringGeneration;
   const result: Promise<AntigravityKeyringStatus> = execFileAuto(probe.command, probe.args, { timeoutMs: 2_000, maxBuffer: 512 * 1024, env })
@@ -560,9 +563,8 @@ const KEY_METHOD_SETTING = /("auth"\s*:\s*\{[^{}]*?"type"\s*:\s*")(gemini-api-ke
  * After a Google-account sign-in: when agy's settings still name a key method
  * from an earlier sign-in, agy ignores the new login and answers
  * "Authentication required" (verified 1.5.6; `agy acp --login` leaves the
- * setting as it was). The person's own Google sign-in is the one time ADE
- * writes agy's settings, and it changes only that value to `oauth-personal`;
- * every other byte of the file stays.
+ * setting as it was). DAEX changes only that value to `oauth-personal`
+ * on Google sign-in. Every other byte of the file stays.
  *
  * - "unchanged": no settings file, or it names no key method.
  * - "switched": the value now reads `oauth-personal`.

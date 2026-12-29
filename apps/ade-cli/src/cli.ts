@@ -40508,6 +40508,7 @@ async function runServe(
   // sign-in --remote`): the agent-CLI login runner lives here, in the brain,
   // so it outlives the short command ADE's server runs over exec.
   const remoteProviderSignIn = embedded ? null : createRemoteProviderSignIn({
+    antigravity: () => import("../../desktop/src/main/services/ai/antigravitySignIn"),
     agentClis: async () => {
       const runner = (await import("../../desktop/src/main/services/ai/machineAgentCliLoginRunner")).getMachineAgentCliLoginRunner();
       return {

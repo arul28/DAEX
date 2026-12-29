@@ -5,7 +5,6 @@ import {
   CLOUD_SIGN_IN_KEY_KIND,
   CLOUD_SIGN_IN_VAULT_SCOPE,
   LEGACY_CLAUDE_SIGN_IN_KEY,
-  ANTIGRAVITY_LOGIN_CARRY_RETIRED,
   CLAUDE_PASS_RETIRED,
   isRetiredClaudeSignIn,
   cleanCloudCloudKey,
@@ -320,8 +319,7 @@ export async function hasSavedCloudSignInKey(env: RelayEnv, authorization: strin
   return typeof ownCopy === "string" && ownCopy.trim().length > 0;
 }
 
-function signInIdOf(raw: string | undefined): CloudAccountSignInId | "antigravity" | null {
-  if (raw === "antigravity") return raw; // Legacy login cleanup only. No Cloud key.
+function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
   if (raw === "claude") return raw; // DELETE still purges old items. PUT must return 410.
   return CLOUD_SIGN_INS.find((spec) => spec.id === raw)?.id ?? null;
 }
@@ -332,7 +330,6 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
   if (!authorization) return fail("unauthorized", "Sign in to DAEX to use DAEX Cloud.", 401);
   const rest = path.split("/").slice(3);
   const id = rest.length === 1 ? signInIdOf(rest[0]) : null;
-  if (request.method === "PUT" && id === "antigravity") return fail("bad_request", ANTIGRAVITY_LOGIN_CARRY_RETIRED, 410);
   if (request.method === "PUT" && id === "claude") return fail("bad_request", CLAUDE_PASS_RETIRED, 410);
   if (!callerRelayFetch(env, authorization)) return unavailable();
   if (rest.length === 0) {
@@ -351,9 +348,6 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (!await deleteItem(env, authorization, PROVIDER_LOGIN_KIND, item.key)) return unavailable();
       removedLegacyLogins = true;
     }
-  }
-  if (id === "antigravity") {
-    return request.method === "DELETE" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   }
 
   if (request.method === "PUT") {

@@ -1,0 +1,150 @@
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as auth from "./antigravityAuth";
+import {
+  cancelAntigravitySignIn, completeAntigravitySignIn, disposeAntigravitySignIn,
+  getAntigravitySignInState, startAntigravitySignIn,
+} from "./antigravitySignIn";
+
+// No CLI, browser, account store or keyring access. Only the CLI settings are real.
+const fake = vi.hoisted(() => ({
+  spawn: vi.fn(), kill: vi.fn(() => ({ unref() {} })), probe: vi.fn(), changed: vi.fn(),
+}));
+vi.mock("node:child_process", async importOriginal => ({
+  ...await importOriginal<typeof import("node:child_process")>(), spawn: fake.spawn,
+}));
+vi.mock("../shared/utils", async importOriginal => ({
+  ...await importOriginal<typeof import("../shared/utils")>(), terminateChildProcessTree: fake.kill,
+}));
+vi.mock("./pinnedProviderTools", () => ({
+  requirePinnedProviderExecutable: async () => ({ path: "/fixture/agy", args: ["wrapper"] }),
+}));
+vi.mock("../chat/acpHost/acpConnection", () => ({
+  AcpRpcError: class extends Error {},
+  createAcpConnection: () => ({ onExit() {}, dispose() {} }),
+  initializeAcpConnection: async () => ({ agentCapabilities: {} }),
+}));
+vi.mock("../chat/acpHost/acpProbeSession", () => ({ openAcpProbeSession: fake.probe }));
+vi.mock("../providerLogins/providerLoginSync", () => ({ providerLoginSync: () => ({ onLocalSignIn: vi.fn() }) }));
+vi.mock("./providerLoginChanged", () => ({ noteProviderLoginChanged: fake.changed }));
+
+const link = "https://accounts.google.com/o/oauth2/v2/auth?state=test&response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback";
+const childProcess = () => Object.assign(new EventEmitter(), {
+  stdin: Object.assign(new EventEmitter(), { write: vi.fn() }),
+  stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, signalCode: null,
+});
+
+describe("Antigravity Google sign-in", () => {
+  let child: ReturnType<typeof childProcess>;
+  let home: string;
+  let settings: string;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-login-"));
+    vi.spyOn(os, "homedir").mockReturnValue(home);
+    vi.spyOn(os, "tmpdir").mockReturnValue(home);
+    vi.spyOn(auth, "inspectAntigravityCredentials").mockResolvedValue({ method: null, authenticated: false, verified: false, authUnknown: true });
+    fs.mkdirSync(auth.antigravityCliDir(), { recursive: true });
+    settings = path.join(auth.antigravityCliDir(), "settings.json");
+    child = childProcess();
+    fake.spawn.mockReturnValue(child);
+    vi.stubEnv("BROWSER", "custom-browser");
+    vi.stubEnv("DISPLAY", ":1");
+    vi.stubEnv("WAYLAND_DISPLAY", "wayland-0");
+    vi.stubEnv("GEMINI_API_KEY", "test-key");
+    vi.stubEnv("ANTIGRAVITY_HARNESS_PATH", "old-harness");
+  });
+  afterEach(() => {
+    disposeAntigravitySignIn();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  async function start(transport: "browser-loopback" | "paste", timeoutMs?: number) {
+    const state = await startAntigravitySignIn({ method: "oauth-personal", transport, timeoutMs });
+    await vi.waitFor(() => expect(fake.spawn).toHaveBeenCalledOnce());
+    return { flowId: state.flowId!, args: fake.spawn.mock.calls[0]![1], env: fake.spawn.mock.calls[0]![2].env as NodeJS.ProcessEnv };
+  }
+
+  it("lets agy own loopback and verifies on exit without a paste, switching only auth.type", async () => {
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" }, theme: "dark" }));
+    const { args, env } = await start("browser-loopback");
+    expect(args).toEqual(["wrapper", "login"]);
+    expect(env).toMatchObject({ BROWSER: "custom-browser", DISPLAY: ":1", WAYLAND_DISPLAY: "wayland-0", TEMP: env.TMPDIR, TMP: env.TMPDIR });
+    expect(env.GEMINI_API_KEY).toBeUndefined();
+    expect(env.ANTIGRAVITY_HARNESS_PATH).toBeUndefined();
+    expect(await getAntigravitySignInState()).toMatchObject({ phase: "waiting", acceptsCallbackUrl: false, authorizationUrl: null, authUnknown: true });
+    child.emit("exit", 0, null);
+    await vi.waitFor(() => expect(fake.changed).toHaveBeenCalledWith("antigravity"));
+    expect((await getAntigravitySignInState()).phase).toBe("succeeded");
+    expect(fake.probe).toHaveBeenCalledOnce();
+    expect(JSON.parse(fs.readFileSync(settings, "utf8"))).toEqual({ auth: { type: "oauth-personal" }, theme: "dark" });
+    expect(child.stdin.write).not.toHaveBeenCalled();
+  });
+
+  it("stops only the child tree and removes scratch on cancel", async () => {
+    const token = path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE);
+    fs.writeFileSync(token, "previous-login");
+    const { flowId, env } = await start("browser-loopback");
+    expect(fs.existsSync(env.TMPDIR!)).toBe(true);
+    expect((await cancelAntigravitySignIn({ flowId })).phase).toBe("cancelled");
+    child.emit("exit", 0, null);
+    await vi.waitFor(() => expect(fs.existsSync(env.TMPDIR!)).toBe(false));
+    expect(fake.kill).toHaveBeenCalledWith(child, null, 1_500);
+    expect(fake.spawn).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(token, "utf8")).toBe("previous-login");
+    expect(fake.probe).not.toHaveBeenCalled();
+  });
+
+  it("reports an overriding model provider without editing it", async () => {
+    const raw = JSON.stringify({ modelProvider: "gemini" });
+    fs.writeFileSync(settings, raw);
+    await start("browser-loopback");
+    child.emit("exit", 0, null);
+    await vi.waitFor(async () => expect(await getAntigravitySignInState()).toMatchObject({ phase: "failed", message: expect.stringMatching(/modelProvider/) }));
+    expect(fs.readFileSync(settings, "utf8")).toBe(raw);
+    expect(fake.probe).not.toHaveBeenCalled();
+  });
+
+  it.each(["Could not open a browser", "listen: address already in use", "--no-browser", link])("ends a loopback fallback promptly (%#)", async output => {
+    await start("browser-loopback");
+    child.stderr.emit("data", Buffer.from(output));
+    await vi.waitFor(async () => expect(await getAntigravitySignInState()).toMatchObject({ phase: "failed", authorizationUrl: null, message: expect.stringMatching(/pasted code/) }));
+    expect(fake.kill).toHaveBeenCalledOnce();
+  });
+
+  it.each([[1, 60_000], [undefined, 300_000], [1_800_000, 900_000]])("bounds the login deadline (%#)", async (requested, expected) => {
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    await start("browser-loopback", requested);
+    expect(Date.parse((await getAntigravitySignInState()).expiresAt!) - now).toBe(expected);
+  });
+
+  it("forces paste on Cloud, scans a split URL and sends a matching code only once", async () => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "abcdefghij");
+    const { flowId, args, env } = await start("browser-loopback");
+    expect(args).toEqual(["wrapper", "acp", "--login"]);
+    expect(env.BROWSER).not.toBe("custom-browser");
+    child.stdout.emit("data", Buffer.from(link.slice(0, 20)));
+    child.stdout.emit("data", Buffer.from(link.slice(20) + "\n"));
+    expect(await getAntigravitySignInState()).toMatchObject({ phase: "waiting", authorizationUrl: link, acceptsCallbackUrl: true });
+    await expect(completeAntigravitySignIn({ flowId, callbackUrl: "https://antigravity.google/oauth-callback?state=wrong&code=GoogleCode123" })).rejects.toThrow();
+    expect(await completeAntigravitySignIn({ flowId, callbackUrl: "GoogleCode123" })).toMatchObject({ acceptsCallbackUrl: false });
+    await expect(completeAntigravitySignIn({ flowId, callbackUrl: "GoogleCode123" })).rejects.toThrow();
+    expect(child.stdin.write).toHaveBeenCalledOnce();
+    expect(child.stdin.write).toHaveBeenCalledWith("GoogleCode123\n");
+    child.emit("exit", 0, null);
+    await vi.waitFor(() => expect(fake.changed).toHaveBeenCalledWith("antigravity"));
+  });
+
+  it("never accepts a zero exit before a paste", async () => {
+    await start("paste");
+    child.emit("exit", 0, null);
+    await vi.waitFor(async () => expect((await getAntigravitySignInState()).phase).toBe("failed"));
+    expect(fake.probe).not.toHaveBeenCalled();
+  });
+});

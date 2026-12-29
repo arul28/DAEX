@@ -108,7 +108,7 @@ describe("waitForSignIn: waits for initial provider-login sync before showing a 
   });
 });
 
-describe("Codex Cloud boot sign-in wait contracts", () => {
+describe("Cloud boot sign-in wait contracts", () => {
   let dir: string;
   beforeEach(() => {
     resetSharedProviderInstanceStoresForTests();
@@ -118,6 +118,41 @@ describe("Codex Cloud boot sign-in wait contracts", () => {
     resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("requires a matching agy method or Google login before starting native Cloud Chat", async () => {
+    const auth = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
+    const spawn = await import("../../../../desktop/src/main/services/shared/offThreadSpawn");
+    vi.spyOn(os, "homedir").mockReturnValue(dir);
+    vi.spyOn(spawn, "execFileAuto").mockResolvedValue({ exitCode: process.platform === "win32" ? 0 : 44, timedOut: false, stdout: "", stderr: "", error: null });
+    auth.invalidateAntigravityAuthCache();
+    const ready = createProviderReady(async () => [], { HOME: dir, GEMINI_API_KEY: "test-key" });
+    const settings = path.join(auth.antigravityCliDir(), "settings.json");
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    expect(await ready("antigravity", { cli: false })).toBe("missing");
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
+    expect(await ready("antigravity", { cli: false })).toBe("ready");
+    expect(auth.pointAntigravitySettingsAtGoogle()).toBe("switched");
+    expect(await ready("antigravity")).toBe("missing");
+    fs.writeFileSync(path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE), "native");
+    expect(await ready("antigravity")).toBe("ready");
+    auth.invalidateAntigravityAuthCache();
+  });
+
+  it("does not cancel an Antigravity probe when the CLI has just persisted its token", async () => {
+    const job = { jobId: "a_12345678", url: "https://accounts.google.com/", needsPastedCode: true, userCode: null, reason: null };
+    let polls = 0;
+    const show = vi.fn(async () => true);
+    const result = await waitForSignIn({
+      logger, providerReady: async () => polls ? "ready" : "missing",
+      remoteSignIn: {
+        start: async () => ({ ...job, state: "running" }),
+        status: async () => ({ ...job, needsPastedCode: false, state: ++polls === 1 ? "verifying" : "done" }),
+      },
+    }, "antigravity", { show, logMeta: {}, route: { cli: false } }, async () => {});
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({ kind: "url_paste", signInId: "antigravity", jobId: job.jobId }));
+    expect(polls).toBe(2);
+    expect(result).toEqual({ kind: "ready", waited: true });
   });
 
   it("isolates a real named secondary Codex account from ambient OPENAI_API_KEY in both CLI and SDK chat modes", async () => {

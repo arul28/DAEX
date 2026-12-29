@@ -9,7 +9,7 @@ import { createProviderLoginSync } from "../providerLogins/providerLoginSync";
 import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import {
   antigravityCliDir, antigravityKeyringReadsQuietly, inspectAntigravityCredentials, invalidateAntigravityAuthCache,
-  peekAntigravityKeyringPresent, probeAntigravityKeyringStatus,
+  peekAntigravityKeyringPresent, pointAntigravitySettingsAtGoogle, probeAntigravityKeyringStatus,
 } from "./antigravityAuth";
 import { signOutOfOwnLogin } from "./providerOwnSignOut";
 
@@ -38,6 +38,68 @@ describe("Antigravity local sign-out", () => {
     vi.restoreAllMocks();
     invalidateAntigravityAuthCache();
     fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  function cloudKeyFixture() {
+    const adeDir = path.join(home, "daex");
+    const brain: NodeJS.ProcessEnv = { HOME: home };
+    let key: string | null = "test-cloud-gemini";
+    const sync = createProviderLoginSync({
+      adeDir, cloudComputer: true, homeDir: home, env: brain, platform: "darwin", staticOff: null,
+      accountUserId: () => "user", cloudAccess: async () => "ready",
+      machine: () => ({ machineKey: "machine", deviceId: "device", label: "here", platform: "darwin" }),
+      logger: { info: vi.fn(), warn: vi.fn() },
+      settings: () => ({ get: () => undefined }),
+      vault: () => ({
+        list: () => [], set: vi.fn(), remove: vi.fn(), health: () => ({ state: "ok" }), startPeriodicSync: () => () => {},
+        get: (_, kind, id) => kind === "provider_api_key" && id === "antigravity-gemini" ? key : null,
+      }),
+    });
+    const file = path.join(dir, "settings.json");
+    const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    command.mockResolvedValue({ exitCode: 44, stdout: "" });
+    return { adeDir, brain, file, read, pass: () => sync.pass(["antigravity"]), remove: () => { key = null; } };
+  }
+
+  it("applies and removes only the Gemini selector, preserving other settings and strict JSON", async () => {
+    const { adeDir, brain, file, read, pass, remove } = cloudKeyFixture();
+    fs.writeFileSync(file, "{broken");
+    await pass();
+    expect(fs.readFileSync(file, "utf8")).toBe("{broken");
+    expect(brain.GEMINI_API_KEY).toBeUndefined();
+    const settings = { theme: "light", auth: { other: "kept" } };
+    fs.writeFileSync(file, JSON.stringify(settings));
+    await pass();
+    await pass();
+    expect(read()).toEqual({ ...settings, auth: { other: "kept", type: "gemini-api-key" } });
+    expect(brain.GEMINI_API_KEY).toBe("test-cloud-gemini");
+    expect(JSON.stringify(readAppliedState(adeDir))).not.toContain("test-cloud-gemini");
+    fs.writeFileSync(file, JSON.stringify({ ...read(), theme: "dark" }));
+    remove();
+    await pass();
+    expect(read()).toEqual({ ...settings, theme: "dark" });
+    expect(brain.GEMINI_API_KEY).toBeUndefined();
+    expect(readAppliedState(adeDir)?.applied.antigravity).toBeUndefined();
+  });
+
+  it.each(["file", "unified", "keyring", "locked"])("keeps the native %s sign-in ahead of a synced key", async store => {
+    const { brain, file, read, pass, remove } = cloudKeyFixture();
+    await pass();
+    expect(read().auth.type).toBe("gemini-api-key");
+    if (store === "keyring" || store === "locked") {
+      command.mockResolvedValue({ exitCode: store === "keyring" ? 0 : 1, stdout: "" });
+    } else {
+      fs.writeFileSync(path.join(dir, "antigravity-oauth-token" + (store === "unified" ? "-unified" : "")), "native");
+    }
+    if (store === "file") expect(pointAntigravitySettingsAtGoogle()).toBe("switched");
+    await pass();
+    expect(brain.GEMINI_API_KEY).toBeUndefined();
+    expect(read()).toEqual(store === "file" ? { auth: { type: "oauth-personal" } } : {});
+    const nativeSettings = fs.readFileSync(file, "utf8");
+    await pass();
+    remove();
+    await pass();
+    expect(fs.readFileSync(file, "utf8")).toBe(nativeSettings);
   });
 
   it.each([

@@ -86,7 +86,7 @@ export type ReadCliSignIns = (options: { force: boolean }) => Promise<Array<{ cl
  * cloud computer downloads them at the first turn, so before that their
  * signed-out state reads `missing` here, not `unknown`.
  */
-const CLI_SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(["copilot", "grok", "kimi", "muse", "droid", "devin", "qwen", "antigravity"]);
+const CLI_SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(["copilot", "grok", "kimi", "muse", "droid", "devin", "qwen"]);
 
 type WarnLogger = { warn: (event: string, meta?: Record<string, unknown>) => void };
 
@@ -187,6 +187,12 @@ export function createProviderReady(
         return await openCodeApiConnectionReadiness(options?.model);
       }
     } else if (provider === "opencode" && isFreeModelId(options?.model)) return "ready";
+    // agy strips ambient Gemini keys unless its own settings select that method.
+    if (provider === "antigravity") {
+      const { inspectAntigravityCredentials } = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
+      const auth = await inspectAntigravityCredentials(env);
+      return auth.authenticated ? "ready" : auth.authUnknown ? "unknown" : "missing";
+    }
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
     let codexTarget: { configHome: string; isBase: boolean } | null = null;
@@ -441,10 +447,10 @@ export async function waitForSignIn(
   const meta = hooks.logMeta;
   const providerReady = deps.providerReady;
   if (!providerReady) return { kind: "ready", waited: false };
-  // Some CLIs can detect a saved login without verifying it. Claude and Codex
-  // must explicitly confirm their login on the first probe and every poll.
+  // An unreadable keyring is not evidence of a usable Google login.
+  // Claude and Codex likewise need a positive answer on every poll.
   const terminalProvider = provider === "claude" || provider === "codex";
-  const ready = (state: ProviderReadiness) => terminalProvider ? state === "ready" : state !== "missing";
+  const ready = (state: ProviderReadiness) => terminalProvider || provider === "antigravity" ? state === "ready" : state !== "missing";
   let accountId = hooks.route?.instanceId?.trim();
   const readiness = async (fresh: boolean): Promise<ProviderReadiness> => await providerReady(provider, { ...hooks.route, fresh, model, onResolvedInstance: id => { accountId = id; } }).catch((error: unknown) => {
     logger.warn("cloud_boot_launch.provider_ready_failed", { ...meta, provider, error: errorText(error) });
@@ -553,11 +559,15 @@ export async function waitForSignIn(
       await stopSignIn();
       return { kind: "cancelled" };
     }
+    let checkingGoogle = false;
     if (signIn.jobId && remoteSignIn) {
       const status = await remoteSignIn.status(signIn.jobId).catch((error: unknown) => {
         logger.warn("cloud_boot_launch.sign_in_status_failed", { ...meta, provider, error: errorText(error) });
         return null;
       });
+      // agy writes the token before its verification session finishes. Do not
+      // cancel that session just because the disk check can already see it.
+      checkingGoogle = provider === "antigravity" && (status?.state === "verifying" || (status?.state === "running" && status.codeSent === true));
       if (status?.state === "failed" && restarts < SIGN_IN_RESTARTS) {
         restarts += 1;
         // The new link comes with why: the person never pastes into a page that changed without a word.
@@ -599,6 +609,7 @@ export async function waitForSignIn(
         return { kind: "switched", ...switched };
       }
     }
+    if (checkingGoogle) continue;
     state = await readiness(false);
     if (typeof state !== "string") {
       await stopSignIn();
