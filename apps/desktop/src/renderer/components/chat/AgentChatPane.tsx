@@ -10726,10 +10726,9 @@ function AgentChatPaneContent({
       // fields still describe the previous provider, so hydrating from them
       // would snap the new model's picker back to its default. The chat keeps
       // its effort over a model switch, so the box follows it until one is picked
-      // here, unless the new model has no such level.
-      if (session.reasoningEffort && pickedEffortRef.current?.sessionId !== session.sessionId) {
-        const tiers = resolveScopedModelDescriptor(composerModelIdRef.current, modelCatalogScopeKeyRef.current)?.reasoningTiers;
-        setReasoningEffort(!tiers || tiers.includes(session.reasoningEffort) ? session.reasoningEffort : null);
+      // here. The control marks a level that the new model does not have.
+      if (session.reasoningEffort !== undefined && pickedEffortRef.current?.sessionId !== session.sessionId) {
+        setReasoningEffort(session.reasoningEffort);
       }
       return;
     }
