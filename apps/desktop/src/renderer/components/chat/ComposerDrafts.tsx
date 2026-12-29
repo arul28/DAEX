@@ -36,7 +36,6 @@ import { Banner } from "../ui/notice/Banner";
 import { DraftDetailPanel } from "./DraftDetailPanel";
 import {
   attachmentName,
-  base64FromDataUrl,
   draftAttachmentCount,
   draftAttachments,
   draftAttachmentsUnavailable,
@@ -49,6 +48,10 @@ import {
   providerLabel,
   sameAttachment,
 } from "./draftsFormat";
+import {
+  prepareDraftAttachmentsForSave,
+  rememberClaimedDraftAttachmentMachine,
+} from "./draftImageStaging";
 import { withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
 
@@ -431,19 +434,11 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
     setBusy(true);
     setError(null);
     try {
-      const storedAttachments: AgentChatFileRef[] = [];
-      for (const attachment of savedAttachments) {
-        if (attachment.type === "image-url") {
-          storedAttachments.push(attachment);
-          continue;
-        }
-        const { dataUrl } = await readAttachmentImageDataUrl(attachment.path, operationBinding);
-        const saved = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.saveTempAttachment({
-          data: base64FromDataUrl(dataUrl),
-          filename: attachmentName(attachment.path),
-        }, chatPin));
-        storedAttachments.push({ path: saved.path, type: "image" });
-      }
+      const storedAttachments = await prepareDraftAttachmentsForSave({
+        attachments: savedAttachments,
+        operationBinding,
+      });
+      if (!storedAttachments) return null;
       const created = await withChatPin(operationBinding, (chatPin) => window.ade.agentChat.drafts.create({
         text: savedText,
         ...(storedAttachments.length ? { attachments: storedAttachments } : {}),
@@ -573,6 +568,7 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       setOpenEntry(null);
       onDraftChange(claimed.text);
       for (const attachment of draftAttachments(claimed)) {
+        rememberClaimedDraftAttachmentMachine(attachment, operationBinding);
         onAddAttachment(attachment);
       }
     });

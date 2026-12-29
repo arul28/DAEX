@@ -1,0 +1,331 @@
+import { legacyAttachmentCapMessage } from "../../../shared/chatAttachmentLimits";
+import {
+  isImageAttachmentPath,
+  type AgentChatFileRef,
+  type ChatAttachmentStagingMode,
+  type OpenProjectBinding,
+} from "../../../shared/types";
+import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { base64ToBytes } from "../../lib/base64";
+import {
+  normalizeImageAttachmentFilename,
+  readAttachmentStagingMode,
+} from "./chatAttachmentStaging";
+import { noChatMachineError, withChatPin } from "./chatMachinePin";
+import {
+  attachmentMachine,
+  draftAttachmentSource,
+  rememberAttachmentMachine,
+} from "./draftAttachmentSources";
+import { isPortableDraftAttachment } from "./draftAttachmentTransfer";
+import { attachmentName, base64FromDataUrl } from "./draftsFormat";
+import { isHeldAttachmentPath } from "./heldChatAttachments";
+
+export type DraftImageStagingApi = Pick<
+  Window["ade"]["agentChat"],
+  "getAttachmentStagingMode" | "stageFileAttachment" | "stageBrowserAttachment" | "saveTempAttachment"
+>;
+
+export type PrepareDraftAttachmentsOptions = {
+  attachments: readonly AgentChatFileRef[];
+  operationBinding: OpenProjectBinding | null;
+  api?: DraftImageStagingApi;
+  readImage?: (
+    path: string,
+    pin: OpenProjectBinding | null | undefined,
+  ) => Promise<{ dataUrl: string }>;
+  readStagingMode?: (
+    pin: OpenProjectBinding | null | undefined,
+    api?: Pick<Window["ade"]["agentChat"], "getAttachmentStagingMode"> | null,
+  ) => Promise<ChatAttachmentStagingMode>;
+  /**
+   * Called before and after every async boundary. Return `false` to abort
+   * quietly (resolving `null`), or throw to surface cancellation. Also drives
+   * retry-safe browser upload cancellation and retry eligibility.
+   */
+  shouldContinue?: () => boolean;
+};
+
+const STAGED_UUID_OR_HASH_BASENAME_RE =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})\.[a-z0-9]{1,16}$/i;
+const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const UNC_PATH_RE = /^(?:\\\\|\/\/)/;
+const FILE_GONE_DOM_ERRORS: ReadonlySet<string> = new Set(["NotFoundError", "NotReadableError"]);
+const IMAGE_CAP_MESSAGE = legacyAttachmentCapMessage("Image");
+
+function isAbsoluteLocalPath(filePath: string): boolean {
+  const trimmed = filePath.trim();
+  if (!trimmed || UNC_PATH_RE.test(trimmed)) return false;
+  return trimmed.startsWith("/") || WINDOWS_DRIVE_PATH_RE.test(trimmed);
+}
+
+function normalizePosixSlashes(value: string): string {
+  const unified = value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (unified.startsWith("/private/var/") || unified.startsWith("/private/tmp/")) {
+    return unified.slice("/private".length);
+  }
+  return unified;
+}
+
+/**
+ * True only when `filePath` is an immutable UUID/hash image already staged
+ * directly under `operationBinding`'s project `.daex/attachments` or
+ * `.ade/attachments` folder — never an arbitrary mutable user or repo file.
+ */
+export function isAlreadyStagedProjectImagePath(
+  filePath: string,
+  operationBinding: OpenProjectBinding | null,
+): boolean {
+  if (!operationBinding?.rootPath || isHeldAttachmentPath(filePath)) return false;
+  if (!isAbsoluteLocalPath(filePath) || !isAbsoluteLocalPath(operationBinding.rootPath)) return false;
+  const normalizedFile = normalizePosixSlashes(filePath);
+  const normalizedRoot = normalizePosixSlashes(operationBinding.rootPath);
+  const caseFold = WINDOWS_DRIVE_PATH_RE.test(operationBinding.rootPath);
+  const fileForCompare = caseFold ? normalizedFile.toLowerCase() : normalizedFile;
+  const rootForCompare = caseFold ? normalizedRoot.toLowerCase() : normalizedRoot;
+  let relative: string | null = null;
+  for (const dirName of [".daex", ".ade"] as const) {
+    const prefix = `${rootForCompare}/${dirName}/attachments/`;
+    if (fileForCompare.startsWith(prefix)) {
+      relative = normalizedFile.slice(prefix.length);
+      break;
+    }
+  }
+  if (!relative || relative.includes("/") || relative.includes("..")) return false;
+  return STAGED_UUID_OR_HASH_BASENAME_RE.test(relative) && isImageAttachmentPath(relative);
+}
+
+function dataUrlMimeType(dataUrl: string): string | null {
+  const match = /^data:([^;,]+)[;,]/i.exec(dataUrl);
+  return match ? match[1]!.trim().toLowerCase() : null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+function isImageSizeCapError(error: unknown): boolean {
+  return errorMessage(error).includes(IMAGE_CAP_MESSAGE);
+}
+
+function isCopyActionUnavailableError(error: unknown): boolean {
+  const message = errorMessage(error);
+  return /unknown action|unsupported action|copyTempAttachment.*unavailable|method not found/i.test(message);
+}
+
+function isMissingLocalSourceError(error: unknown): boolean {
+  const message = errorMessage(error);
+  return /ENOENT|no such file|does not exist|Attachment path is not allowed/i.test(message);
+}
+
+function isUnreadableBrowserFileError(error: unknown): boolean {
+  const name = error && typeof error === "object" && "name" in error
+    ? String((error as { name?: unknown }).name ?? "")
+    : "";
+  return FILE_GONE_DOM_ERRORS.has(name);
+}
+
+function requireStagedPath(result: { path?: unknown } | null | undefined): string {
+  const stagedPath = typeof result?.path === "string" ? result.path.trim() : "";
+  if (!stagedPath) {
+    throw new Error("The connected runtime did not return a path for the attached image.");
+  }
+  return stagedPath;
+}
+
+/**
+ * Record the machine that owns a newly claimed draft image so later transfers,
+ * moves, and ownership checks do not treat it as ownerless.
+ */
+export function rememberClaimedDraftAttachmentMachine(
+  attachment: AgentChatFileRef,
+  operationBinding: OpenProjectBinding | null,
+): void {
+  if (!operationBinding || attachment.type !== "image" || isPortableDraftAttachment(attachment)) return;
+  if (!attachmentMachine(attachment.path)) {
+    rememberAttachmentMachine(attachment.path, operationBinding);
+  }
+}
+
+/**
+ * Stage a composer's draftable images onto `operationBinding` before calling
+ * `drafts.create`, using only existing host-side copy / HTTP upload / retry-safe
+ * browser chunked APIs:
+ * - Desktop local (`mode: "copy"`): host-side `stageFileAttachment` (`copyTempAttachment`)
+ *   up to 50 MiB for already-staged and local files without base64 round-trips.
+ * - Desktop remote (`mode: "upload"`): streams 10–50 MiB local files via HTTP
+ *   `stageFileAttachment`, falling back to `saveTempAttachment` for byte sources.
+ * - Web (`mode: "chunked"`): stages browser `File`s and read/held bytes through
+ *   `stageBrowserAttachment` (retry-safe `savePrivateTempAttachment` with
+ *   `uploadId` for <=512 KiB and chunked `finish`-idempotent upload up to 50 MiB).
+ * - Already-staged 10–50 MiB UUID attachments reopened on remote/web without a
+ *   local source are verified by the host's `stat()` size-cap error before reuse;
+ *   missing files and arbitrary mutable >10 MiB paths always fail visibly.
+ */
+export async function prepareDraftAttachmentsForSave(
+  options: PrepareDraftAttachmentsOptions,
+): Promise<AgentChatFileRef[] | null> {
+  const {
+    attachments,
+    operationBinding,
+    api = window.ade.agentChat,
+    readImage = readAttachmentImageDataUrl,
+    readStagingMode = readAttachmentStagingMode,
+    shouldContinue,
+  } = options;
+  const checkContinue = (): boolean => (shouldContinue ? shouldContinue() : true);
+  const isStillCurrent = (): boolean => {
+    try {
+      return checkContinue();
+    } catch {
+      return false;
+    }
+  };
+
+  if (!checkContinue()) return null;
+  if (attachments.length === 0) return [];
+  if (!operationBinding) {
+    throw noChatMachineError();
+  }
+  if (attachments.every((attachment) => attachment.type === "image-url")) {
+    return [...attachments];
+  }
+
+  const stagingMode = await readStagingMode(operationBinding, api);
+  if (!checkContinue()) return null;
+
+  const storedAttachments: AgentChatFileRef[] = [];
+  for (const attachment of attachments) {
+    if (!checkContinue()) return null;
+    if (attachment.type === "image-url") {
+      storedAttachments.push(attachment);
+      continue;
+    }
+
+    const isHeld = isHeldAttachmentPath(attachment.path);
+    const knownOwner = isHeld ? null : attachmentMachine(attachment.path);
+    if (knownOwner && operationBinding && knownOwner.key !== operationBinding.key) {
+      throw new Error("Finish moving the draft's images to the selected machine before saving.");
+    }
+    const source = isHeld ? null : draftAttachmentSource(attachment.path);
+
+    // 1. Desktop local: prefer host-side copy up to 50 MiB for already-staged
+    //    or local files so images never round-trip through the 10 MiB base64 cap.
+    if (stagingMode.mode === "copy" && !isHeld && typeof api.stageFileAttachment === "function") {
+      const localSourcePath = isAbsoluteLocalPath(attachment.path)
+        ? attachment.path
+        : source?.kind === "local" && isAbsoluteLocalPath(source.sourcePath)
+          ? source.sourcePath
+          : null;
+      if (localSourcePath) {
+        try {
+          const copied = await withChatPin(operationBinding, (chatPin) => api.stageFileAttachment({
+            sourcePath: localSourcePath,
+            filename: attachmentName(localSourcePath),
+          }, chatPin));
+          if (!checkContinue()) return null;
+          storedAttachments.push({ path: requireStagedPath(copied), type: "image" });
+          continue;
+        } catch (copyError) {
+          if (!checkContinue()) return null;
+          if (!isCopyActionUnavailableError(copyError)) throw copyError;
+        }
+      }
+    }
+
+    // 2. Desktop remote direct HTTP: stream local disk files up to 50 MiB.
+    if (
+      stagingMode.mode === "upload"
+      && !isHeld
+      && source?.kind === "local"
+      && isAbsoluteLocalPath(source.sourcePath)
+      && typeof api.stageFileAttachment === "function"
+    ) {
+      try {
+        const uploaded = await withChatPin(operationBinding, (chatPin) => api.stageFileAttachment({
+          sourcePath: source.sourcePath,
+          filename: source.filename,
+        }, chatPin));
+        if (!checkContinue()) return null;
+        storedAttachments.push({ path: requireStagedPath(uploaded), type: "image" });
+        continue;
+      } catch (uploadError) {
+        if (!checkContinue()) return null;
+        if (!isMissingLocalSourceError(uploadError)) throw uploadError;
+      }
+    }
+
+    // 3. Web chunked/retry-safe path: stage retained browser Files up to 50 MiB
+    //    directly without base64 inflation or duplicated writes on lost replies.
+    if (
+      stagingMode.mode === "chunked"
+      && !isHeld
+      && source?.kind === "browser"
+      && typeof api.stageBrowserAttachment === "function"
+    ) {
+      try {
+        const filename = normalizeImageAttachmentFilename(source.filename, source.file.type);
+        const uploaded = await withChatPin(operationBinding, (chatPin) => api.stageBrowserAttachment!({
+          file: source.file,
+          filename,
+          cancelled: () => !isStillCurrent(),
+          canRetry: isStillCurrent,
+        }, chatPin));
+        if (!checkContinue()) return null;
+        storedAttachments.push({ path: requireStagedPath(uploaded), type: "image" });
+        continue;
+      } catch (browserError) {
+        if (!checkContinue()) return null;
+        if (!isUnreadableBrowserFileError(browserError)) throw browserError;
+      }
+    }
+
+    // 4. Bytes fallback: read image bytes (or verify an already-staged >10 MiB
+    //    immutable UUID attachment on remote/web where readImageFile stat() proved
+    //    it exists on the target host).
+    let dataUrl: string;
+    try {
+      ({ dataUrl } = await readImage(attachment.path, operationBinding));
+    } catch (readError) {
+      if (!checkContinue()) return null;
+      if (
+        !isHeld
+        && isImageSizeCapError(readError)
+        && isAlreadyStagedProjectImagePath(attachment.path, operationBinding)
+      ) {
+        storedAttachments.push({ path: attachment.path, type: "image" });
+        continue;
+      }
+      throw readError;
+    }
+    if (!checkContinue()) return null;
+
+    const base64 = base64FromDataUrl(dataUrl);
+    const mimeType = dataUrlMimeType(dataUrl) || "image/png";
+    const filename = normalizeImageAttachmentFilename(attachmentName(attachment.path), mimeType);
+
+    if (stagingMode.mode === "chunked" && typeof api.stageBrowserAttachment === "function") {
+      const file = new File([base64ToBytes(base64)], filename, { type: mimeType });
+      const uploaded = await withChatPin(operationBinding, (chatPin) => api.stageBrowserAttachment!({
+        file,
+        filename,
+        cancelled: () => !isStillCurrent(),
+        canRetry: isStillCurrent,
+      }, chatPin));
+      if (!checkContinue()) return null;
+      storedAttachments.push({ path: requireStagedPath(uploaded), type: "image" });
+      continue;
+    }
+
+    // Legacy base64 / desktop remote bytes: single-shot saveTempAttachment
+    // (never blind-retried at the renderer layer to avoid duplicated writes).
+    const saved = await withChatPin(operationBinding, (chatPin) => api.saveTempAttachment({
+      data: base64,
+      filename,
+    }, chatPin));
+    if (!checkContinue()) return null;
+    storedAttachments.push({ path: requireStagedPath(saved), type: "image" });
+  }
+
+  return storedAttachments;
+}
