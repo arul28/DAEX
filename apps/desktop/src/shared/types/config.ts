@@ -1216,6 +1216,8 @@ export type AutomationRule = {
   scope?: AutomationRuleScope;
   /** The sentence that created this rule, kept verbatim for the rule's detail view. */
   originRequest?: string;
+  /** Creating Scout, when recorded. Display only. */
+  botId?: string;
   /**
    * Host-stamped authorship of the last save (`adeRpcServer.ts`). Only a rule
    * saved by the person (`"person"` or legacy absent) receives unattended cloud
@@ -1303,6 +1305,8 @@ export type ConfigAutomationRule = {
   origin?: AutomationRuleOrigin;
   scope?: AutomationRuleScope;
   originRequest?: string;
+  /** Creating Scout, when recorded. Display only. */
+  botId?: string;
   oneShot?: boolean;
   maxRuns?: number;
   mode?: AutomationMode;

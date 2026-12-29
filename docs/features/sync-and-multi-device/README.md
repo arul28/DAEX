@@ -1064,6 +1064,54 @@ a 5-minute idle TTL, and `begin` sweeps orphaned `.part` files.
 `chat.getAttachmentChunk` reads back for previews; it does not sniff MIME, so
 callers must keep the path inside the project.
 
+The DAEX Web project uploader (`webclient/adapter/attachmentUpload.ts`) can
+send images up to 512 KiB in one `chat.savePrivateTempAttachment` request
+when their bytes match the filename extension. Hosts that list this action
+return the stored `byteLength` and set file mode `0600` on POSIX. Older
+hosts and files named with only an extension (`.png`) keep the chunked route.
+
+Hosts that advertise `maxInFlightChunks: 2` in the begin response check each
+chunk's byte offset before writing. The host admits at most two outstanding
+appends per upload and decodes one at a time. For a file over 512 KiB the browser
+sends two 256 KiB chunks before waiting for an acknowledgement. A mismatch
+discards the partial file and the browser restarts once in order. That restart,
+and every upload to an older host, sends one 512 KiB chunk at a time.
+
+An upload never has more than 512 KiB (before base64) in flight. Every command
+shares one socket and its reply timer starts when it is sent, so a diff save or
+`chat.interrupt` waits behind those bytes. With two 512 KiB chunks queued at
+12 KiB/s, a save reported a timeout and the host applied it afterwards. Raise the
+window or the chunk size only together with that bound.
+
+Both web routes can retry once after a lost connection or reply.
+
+- The retry waits at least one second, then up to 15 seconds for the client to
+  be `ready` again. It never dials, and gives up early when the client has
+  stopped dialing. It checks the pin, computer, project and cancel again, and
+  asks `canRetry` once the link is back. A disconnect or a new `connect` on that
+  client ends it, even when the same computer is back in time (`getLinkEpoch`).
+- The single save sends the image again under the same command id. The host
+  answers from its command cache ("Command dedupe" below). If it no longer has
+  the answer, it gives the same file: `uploadId`, the owner and the bytes name
+  it. A save writes its own `.part` and renames it, so a repeat that fails or
+  races never damages a stored image.
+- The chunked route repeats only `finish`, with the same upload id, once every
+  chunk was confirmed. Otherwise it starts over. The lost try is
+  aborted; when the link is down for that, its `.part` goes when an upload begins
+  on that host five minutes or more later.
+- Both answers live in the host process's memory. After a host restart the
+  single save still gives the same file, but a repeated `finish` fails with "This
+  attachment upload expired". The save is left out of the persisted journal on
+  purpose.
+- A cancel, or a retry that never happens, does not take back a file the host
+  has already stored: it stays in the attachments folder, on no draft. The
+  desktop app clears attachments older than seven days when it opens the
+  project; a headless host has no such sweep.
+
+Measure with `scripts/perf/web/web-attachment-upload.bench.mts`; `--faults`
+checks these cases, and `--compete` checks saves and interrupts sent behind an
+upload on a slow or stalled uplink.
+
 ### Transport readiness and path truth
 
 - **Relay readiness.** Controllers open `/connect/<machineKey>?ready=2`; the
@@ -1089,8 +1137,10 @@ callers must keep the path inside the project.
   (≤10,000 rows / 4 MiB). Once a project's state is over that, the host sends
   normal batches at once and tries no compact batch again until it restarts.
 - **Command dedupe.** Phone commands are cached by `commandId` (30 min, 512
-  entries, plus a persisted journal) so a retry after reconnect does not run
-  twice.
+  entries on a project's host, 256 on the brain's own route) so a retry after
+  reconnect does not run twice. Only the actions in
+  `PERSISTED_MOBILE_COMMAND_ACTIONS` (`mobileCommandLedger.ts`) are also in a
+  persisted journal and so hold across a host restart.
 
 ### Sub-protocols at a glance
 

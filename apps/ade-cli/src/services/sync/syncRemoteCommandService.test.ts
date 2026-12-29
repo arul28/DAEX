@@ -980,13 +980,13 @@ describe("createSyncRemoteCommandService", () => {
     const { service } = createService({ projectRoot });
 
     try {
-      const result = await service.execute(makePayload("chat.saveTempAttachment", {
+      const result = await service.execute(makePayload("chat.savePrivateTempAttachment", {
         dataUrl: `data:image/png;base64,${png.toString("base64")}`,
         filename: "pasted.png",
-      })) as { path: string; mimeType: string; previewDataUrl: string | null };
+      })) as { path: string };
 
-      expect(result.mimeType).toBe("image/png");
-      expect(result.previewDataUrl).toBeNull();
+      expect(result).toMatchObject({ mimeType: "image/png", byteLength: png.length, previewDataUrl: null });
+      if (process.platform !== "win32") expect((await fs.promises.stat(result.path)).mode & 0o777).toBe(0o600);
       expect(result.path.startsWith(path.join(projectRoot, ".daex", "attachments"))).toBe(true);
       await expect(fs.promises.readFile(result.path)).resolves.toEqual(png);
     } finally {
@@ -1299,22 +1299,23 @@ describe("remote CLI moves", () => {
   const shell = { ...cli, id: "shell", toolType: "shell" };
   const untracked = { ...cli, id: "untracked", tracked: false };
 
-  it("projects move state on tracked CLI rows in Work lists and detail", async () => {
+  it("projects Scout parents and moves on tracked CLI rows in Work lists and detail", async () => {
+    const child = { ...cli, orchestrationParentSessionId: "parent", parentIdentityKey: "cto" };
     const moves = new Map([[cli.id, { state: "sending" }]]);
     const { service } = createService({
-      sessionService: { list: () => [cli, shell, untracked], get: () => cli },
-      agentChatService: { getCliCrossMachineMoves: (ids: string[]) => {
-        expect(ids).toEqual([cli.id]);
-        return moves;
-      } },
+      sessionService: { list: () => [child, shell, untracked], get: () => child },
+      agentChatService: {
+        getHiddenChatMarker: async (id: string) => id === "parent" ? { identityKey: "cto", botId: "release" } : null,
+        getCliCrossMachineMoves: (ids: string[]) => { expect(ids).toEqual([cli.id]); return moves; },
+      },
     });
     for (const openOnly of [false, true]) {
       const list = await service.execute(makePayload("work.listSessions", { laneId: cli.laneId, openOnly }));
-      expect(list).toMatchObject([{ id: cli.id, crossMachineHandoff: { state: "sending" } }, shell, untracked]);
+      expect(list).toMatchObject([{ ...child, parentBotId: "release", crossMachineHandoff: { state: "sending" } }, shell, untracked]);
     }
     moves.set(cli.id, { state: "failed" });
-    expect(await service.execute(makePayload("work.getSession", { sessionId: cli.id })))
-      .toMatchObject({ id: cli.id, crossMachineHandoff: { state: "failed" } });
+    const detail = await service.execute(makePayload("work.getSession", { sessionId: cli.id }));
+    expect(detail).toMatchObject({ ...child, parentBotId: "release", crossMachineHandoff: { state: "failed" } });
   });
 
   it.each(["start", "prepare", "preview"])("allows only a tracked CLI to %s a move without a target model", async (verb) => {

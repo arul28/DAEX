@@ -171,10 +171,12 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - The config sets `automations: false`: DAEX has its own automations and stops
   its OpenCode servers when idle, so OpenCode's own (2.4+) would miss their
   runs. 2.0.29 ignores the key.
-- One `/api/event` subscription per server fans out to every session. 2.0
+- One `/api/event` subscription per server fans out to every session while at
+  least one listener is attached, and stops once all listeners detach. 2.0
   streams do not replay, so the loop resubscribes with backoff and tells
   listeners about the gap; a chat reconciles with `session.active` /
-  `session.get`. A 45 s silence watchdog reconnects a stalled stream.
+  `session.get`. A 45 s silence watchdog reconnects a stalled stream and raises
+  one Sentry warning after 3 consecutive stalls with active listeners.
 
 ## Data home and credentials
 

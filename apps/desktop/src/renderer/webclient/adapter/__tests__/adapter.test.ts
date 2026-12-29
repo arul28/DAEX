@@ -1731,14 +1731,14 @@ class FakeAdeSyncClient {
   descriptors: SyncRemoteCommandDescriptor[] = [];
   commandResults = new Map<string, unknown>();
   commandErrors = new Map<string, Error>();
-  // The real sync client resolves requestFile() with the host's structured
-  // `result` — a SyncFileBlob only for readFile/readArtifact, but an array/object
-  // for listWorkspaces/listTree/etc. Model that faithfully (unknown), not "always
-  // a blob", so adapter mis-parsing is caught.
+  // The real requestFile() resolves the host's structured `result`: a SyncFileBlob
+  // only for readFile/readArtifact, an array/object for listWorkspaces/listTree/etc.
+  // Kept unknown, not "always a blob", so adapter mis-parsing is caught.
   fileResults = new Map<string, unknown>();
   fileErrors = new Map<string, Error>();
   commandCalls: CommandCall[] = [];
   disconnectCalls = 0;
+  getLinkEpoch = () => this.disconnectCalls;
   accountPairCalls: Array<Record<string, unknown>> = [];
   hostDeviceId = "host-1";
   fileCalls: Array<{ action: string; args: Record<string, unknown>; opts: { projectId?: string | null; timeoutMs?: number } }> = [];

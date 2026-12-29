@@ -53,6 +53,8 @@ export type CommandMutationCallOptions = {
   authoritative?: boolean;
   requireProject?: boolean;
   timeoutMs?: number;
+  /** The id a repeat of this exact call reuses, so the host answers it without running it again (`SendCommandOptions.commandId`). */
+  commandId?: string;
 };
 
 const RECOVERABLE_CODES = new Set([
@@ -291,6 +293,7 @@ export class CommandCaller {
         const value = (await this.client.sendCommand(action, args, {
           projectId,
           timeoutMs: options.timeoutMs,
+          ...("commandId" in options && options.commandId ? { commandId: options.commandId } : {}),
         })) as T;
         if (readKey && retainLastRead && epoch === this.invalidationEpoch) this.rememberSuccessfulRead(readKey, value);
         return value;

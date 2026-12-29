@@ -1604,7 +1604,7 @@ export function createAutomationPlannerService({
       };
     },
 
-    async saveDraft(req: AutomationSaveDraftRequest): Promise<AutomationSaveDraftResult> {
+    async saveDraft(req: AutomationSaveDraftRequest, creatorBotId?: string): Promise<AutomationSaveDraftResult> {
       const draftHome = req?.draft?.home;
       const draftId = safeTrim(req?.draft?.id);
       const savedRule = draftId
@@ -1655,6 +1655,7 @@ export function createAutomationPlannerService({
         }
       }
 
+      const botId = savedRule ? savedRule.botId : creatorBotId;
       const nextRule = {
         id,
         name: normalized.name,
@@ -1663,6 +1664,7 @@ export function createAutomationPlannerService({
         // Provenance travels with the rule. `origin: "user"` is the default and
         // is written explicitly so an edited rule never loses its authorship.
         origin: normalized.origin,
+        ...(botId ? { botId } : {}),
         ...(normalized.scope ? { scope: normalized.scope } : {}),
         ...(safeTrim(normalized.originRequest) ? { originRequest: safeTrim(normalized.originRequest) } : {}),
         ...(req.savedBy === "person" || req.savedBy === "agent" ? { savedBy: req.savedBy } : {}),

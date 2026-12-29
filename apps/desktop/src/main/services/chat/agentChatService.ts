@@ -18833,7 +18833,7 @@ export function createAgentChatService(args: {
   };
 
   /** The id a scout's chat is known by on the account: its `botId`, else the project CTO's. */
-  const scoutIdOfSession = (session: Pick<AgentChatSession, "identityKey" | "botId">): BotId | null => {
+  const scoutIdOfSession = (session: Pick<HiddenChatMarker, "identityKey" | "botId">): BotId | null => {
     if (session.identityKey !== "cto") return null;
     const own = session.botId?.trim();
     return own && isBotId(own) ? own : projectCtoBotId();
@@ -30919,8 +30919,9 @@ export function createAgentChatService(args: {
         let identity = parentIdentities.get(parentSessionId);
         if (!identity) {
           const parent = managedSessions.get(parentSessionId)?.session ?? readPersistedStateReadOnly(parentSessionId);
+          const parentBotId = parent && scoutIdOfSession(parent);
           identity = parent?.identityKey
-            ? { parentIdentityKey: parent.identityKey, ...(parent.botId ? { parentBotId: parent.botId } : {}) }
+            ? { parentIdentityKey: parent.identityKey, ...(parentBotId ? { parentBotId } : {}) }
             : {};
           parentIdentities.set(parentSessionId, identity);
         }
@@ -50496,15 +50497,17 @@ export function createAgentChatService(args: {
     }>;
     privateProcess: boolean;
   }> => {
-    if (managed.session.sideChatParentSessionId) {
-      return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
-    }
-    if (isDevinCloudAcpSession(managed.session)) {
-      return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
-    }
-    const support = registryMcpSupport(managed.session.provider);
-    if (!support) {
-      return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
+    const hasPerSessionAcpEnv = envRequiresPrivateAcpProcess(runtimeEnv)
+      || managed.session.identityKey === "cto"
+      || Boolean(
+        managed.session.orchestrationParentSessionId?.trim()
+        || managed.session.spawnKind
+        || managed.session.botId?.trim(),
+      );
+    if (managed.session.sideChatParentSessionId
+      || isDevinCloudAcpSession(managed.session)
+      || !registryMcpSupport(managed.session.provider)) {
+      return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: hasPerSessionAcpEnv };
     }
     const leases = await ensureHttpMcpLeases(managed);
     const rawLaunchServers = await providerMcpServers(managed);
@@ -50555,12 +50558,6 @@ export function createAgentChatService(args: {
       projectRoot: personal ? null : args.projectRoot,
       isPersonalChat: personal,
     });
-    const hasPerSessionAcpEnv = envRequiresPrivateAcpProcess(runtimeEnv)
-      || Boolean(
-        managed.session.orchestrationParentSessionId?.trim()
-        || managed.session.spawnKind
-        || managed.session.botId?.trim(),
-      );
     return {
       mcpServers: callerServers,
       ...(registryRemoteNames.size
@@ -96667,9 +96664,8 @@ export function createAgentChatService(args: {
 
   /**
    * A login of `provider` changed: end its idle processes now and the busy
-   * ones after their turn. With `instanceIds`, only the
-   * chats whose resolved account id is in the list, and the pooled processes,
-   * which belong to no account, stay.
+   * ones after their turn. Account changes restart only matching chats,
+   * but a provider generation bump invalidates every older pool key.
    */
   const restartProviderRuntimesWhenIdle = (
     provider: string,
@@ -96692,7 +96688,10 @@ export function createAgentChatService(args: {
       if (runLoginRestartIfIdle(managed)) restarted += 1;
       else if (managed.pendingLoginRestart) deferred += 1;
     }
-    const pooledEnded = onlyAccounts ? 0 : (args.acpSessionPool ?? acpSessionPool).disposeIdle(id, "provider login changed");
+    const pooledEnded = (args.acpSessionPool ?? acpSessionPool).disposeIdle(id, "provider login changed", {
+      expireLeased: true,
+      ...(onlyAccounts ? { beforeGeneration: providerLoginGeneration(id) } : {}),
+    });
     if (restarted || deferred || pooledEnded) {
       logger.info("agent_chat.login_restart_requested", { provider: id, restarted, deferred, pooledEnded });
     }
@@ -99148,29 +99147,14 @@ export function createAgentChatService(args: {
     ...chatToolUseTurn(state),
   }) ?? null;
 
-  /**
-   * True when a call stamped with this chat may really come from another chat.
-   * Kimi, Grok, Devin and Antigravity chats of one lane can share one agent
-   * process (`acpSessionPool`), and every command that process runs carries
-   * the id of the chat that started it. While another live chat of the same
-   * provider runs on the lane, a tool call (or a lease) naming this chat cannot
-   * be told apart, so the tool-use record shows nothing for it: no mark rather
-   * than a mark on the wrong chat. A provider with a process per chat (Qwen,
-   * Pi, Codex, Claude, ...) is never ambiguous.
-   */
+  // A dialect can support pooling while the chat's shell environment
+  // requires a private process. Only suppress attribution for actual sharing.
   const toolCallerIsAmbiguous = (sessionId: string): boolean => {
     const own = managedSessions.get(sessionId);
-    if (!own) return false;
-    const ownRuntime = own.runtime?.kind === "acp" ? own.runtime : null;
-    const provider = own.session.provider;
-    const pooled = ownRuntime
-      ? !ownRuntime.session.dialect.oneProcessPerSession
-      : isAcpChatProvider(provider) && !acpDialectFor(provider).oneProcessPerSession;
-    if (!pooled) return false;
+    if (own?.runtime?.kind !== "acp") return false;
+    const connection = own.runtime.session.connection;
     for (const other of managedSessions.values()) {
-      if (other === own || other.runtime?.kind !== "acp") continue;
-      if (other.runtime.session.dialect.oneProcessPerSession) continue;
-      if (other.session.provider === provider && other.session.laneId === own.session.laneId) return true;
+      if (other !== own && other.runtime?.kind === "acp" && other.runtime.session.connection === connection) return true;
     }
     return false;
   };
@@ -119908,6 +119892,7 @@ ${schedule.prompt}`
         : managedSessions.get(id)?.runtime?.activeTurnId ?? null;
     },
     getHiddenChatMarker,
+    scoutIdOfSession,
     getSessionOrchestrationParentId,
     isTrackedAgentCliSession,
     /** The current turn's start, or the latest one's. Null when none ran in this process. */

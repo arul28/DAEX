@@ -26,7 +26,7 @@ import type { AppStoreConnectService } from "../../../../desktop/src/main/servic
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
-import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withCliCrossMachineMoves, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
+import { chatRowsHiddenAfterFailedRead, ensureSpawnLineageIndexed, fallbackUnprojectedChatSession, hiddenOwnerMarker, listInCloudLane, listSessionsWithChatProjection, readHiddenChatMarker, rescueTruncatedSubagentParents, withCliCrossMachineMoves, withCliParentIdentity, withoutHiddenChats } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { normalizeSettledCursor } from "../../../../desktop/src/shared/sessionPagination";
 import { cloudLaneOfMainCheckout, cloudMacCliGuidance, filedInCloudLane } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -3045,10 +3045,12 @@ function resolveAllowedProjectPath(args: SyncRemoteCommandServiceArgs, rawPath: 
 
 async function saveAgentChatTempAttachment(
   args: SyncRemoteCommandServiceArgs,
+  action: "chat.saveTempAttachment" | "chat.savePrivateTempAttachment",
   payload: Record<string, unknown>,
-): Promise<{ path: string; mimeType: string; previewDataUrl: string | null }> {
-  const projectRoot = requireProjectRoot(args, "chat.saveTempAttachment");
-  return await saveImageTempAttachment(projectAttachmentsDir(projectRoot), payload);
+  uploadKey?: string,
+): Promise<{ path: string; mimeType: string; byteLength: number; previewDataUrl: string | null }> {
+  const projectRoot = requireProjectRoot(args, action);
+  return await saveImageTempAttachment(projectAttachmentsDir(projectRoot), payload, uploadKey);
 }
 
 /**
@@ -3158,7 +3160,7 @@ async function listRemoteWorkSessions(
     if (session.status !== "running") return projectChatLineage(session, chat);
     return projectChatOntoSession(session, chat);
   });
-  const rows = withCliCrossMachineMoves(args, projected);
+  const rows = withCliCrossMachineMoves(args, await withCliParentIdentity(args, projected));
   return args.sessionToolUse?.withToolUse(rows) ?? rows;
 }
 
@@ -6048,7 +6050,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     ));
   register("chat.getTurnFileDiff", { viewerAllowed: true }, async (payload) => getRemoteTurnFileDiff(args, payload));
   register("chat.saveTempAttachment", { viewerAllowed: true }, async (payload) =>
-    saveAgentChatTempAttachment(args, payload));
+    saveAgentChatTempAttachment(args, "chat.saveTempAttachment", payload));
+  register("chat.savePrivateTempAttachment", { viewerAllowed: true }, async (payload, context) => {
+    const uploadId = asTrimmedString(payload.uploadId);
+    return saveAgentChatTempAttachment(args, "chat.savePrivateTempAttachment", payload,
+      uploadId ? JSON.stringify([context.attachmentOwner ?? null, uploadId]) : undefined);
+  });
   register("chat.createAttachmentUpload", { viewerAllowed: true }, async (payload) =>
     createAgentChatAttachmentUpload(args, payload));
   register("chat.beginTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
@@ -6059,7 +6066,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       totalBytes: payload.totalBytes,
     }));
   register("chat.appendTempFileAttachmentChunk", { viewerAllowed: true }, async (payload, context) =>
-    chunkedAttachments.append({ owner: context.attachmentOwner, uploadId: payload.uploadId, base64: payload.base64 }));
+    chunkedAttachments.append({
+      owner: context.attachmentOwner,
+      uploadId: payload.uploadId,
+      base64: payload.base64,
+      offset: payload.offset,
+    }));
   register("chat.finishTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>
     chunkedAttachments.finish({ owner: context.attachmentOwner, uploadId: payload.uploadId }));
   register("chat.abortTempFileAttachment", { viewerAllowed: true }, async (payload, context) =>

@@ -100,7 +100,7 @@ async function startPreview(metro: ExpoMetro, entry: Preview, appDir: string, sd
     const [started, installed] = await Promise.all([startMetro(), entry.tunnel.installBuild(preview.build)]);
     server = started;
     check();
-    const openedUrl = `${preview.build.scheme}://expo-development-client/?url=${encodeURIComponent(packagerUrl)}&disableOnboarding=1`;
+    const openedUrl = `${preview.build.scheme}://expo-development-client/?url=${encodeURIComponent(packagerUrl)}&disableOnboarding=1&__expo_disable_auto_launch=1`;
     await entry.tunnel.openBuild(openedUrl, phonePort);
     opened = { ...installed, bundleId: installed.bundleId ?? preview.build.bundleId, expoGoVersion: null, openedUrl };
   }

@@ -12,6 +12,8 @@ import {
   type BrowserAccountClient,
   type BrowserAccountSnapshot,
 } from "../account/client";
+import { browserAccountStatus } from "../adapter/account";
+import type { AdeAccountStatus } from "../../../shared/types/account";
 import {
   accountLeaseOwnerForActiveConnection,
   reconcileActiveAccountLease,
@@ -56,6 +58,7 @@ import { claimWindowStripForAccount } from "../../components/app/windowStripStor
 import { BRAND } from "../../../shared/brand";
 import {
   cancelPendingStaleChunkReload,
+  getRecordedCssPreloadFailure,
   isChunkLoadFailure,
   reloadForStaleChunk,
   subscribeStaleChunkReloading,
@@ -108,9 +111,12 @@ function loadTargetPaths(): Promise<typeof import("./webTargetPaths")> {
 
 async function loadAppRoot(
   accountClient: BrowserAccountClient,
-  options: { standaloneSettings?: boolean } = {},
-): Promise<React.ComponentType> {
-  const [, { App }, { RendererErrorBoundary }, { useAppStore }, { WebOwnedLinkBanner }, { WebCloudPlanLink }, { hydrateCloudTranscriptDiskCache }] = await Promise.all([
+  options: { standaloneSettings?: boolean; workspacePreload?: Promise<void> } = {},
+): Promise<{
+  AppRoot: React.ComponentType;
+  publishAccountStatus: (status: AdeAccountStatus) => void;
+}> {
+  const [, { App, preloadLaunchGate }, { RendererErrorBoundary }, { useAppStore }, { WebOwnedLinkBanner }, { WebCloudPlanLink }, { hydrateCloudTranscriptDiskCache }, { publishAccountStatus }] = await Promise.all([
     loadAppStylesheet(),
     import("../../components/app/App"),
     import("../../components/app/RendererErrorBoundary"),
@@ -118,7 +124,16 @@ async function loadAppRoot(
     import("./WebOwnedLinkBanner"),
     import("./WebCloudPlanLink"),
     import("../../state/cloudTranscriptDiskCache"),
+    import("../../lib/account"),
+    options.workspacePreload,
   ]);
+  await preloadLaunchGate();
+  // Vite marks failed CSS preloads as seen on the first attempt, so a failed
+  // `preloadSignedInWorkspace()` stylesheet import would otherwise let the
+  // second import here resolve with no styles. Throw so boot recovery reloads.
+  const cssFailure = getRecordedCssPreloadFailure();
+  if (cssFailure) throw cssFailure;
+  publishAccountStatus(browserAccountStatus(accountClient.getSnapshot()));
   void hydrateCloudTranscriptDiskCache();
   try {
     useAppStore.getState().applyAutoSizeChatFontOnLargeScreenIfNotOverridden();
@@ -128,14 +143,17 @@ async function loadAppRoot(
   // With no project open, /settings shows only when Settings is open on its own
   // (as the top bar's Settings button opens it); otherwise the welcome page stays in front.
   if (options.standaloneSettings) useAppStore.getState().setStandaloneSettingsOpen(true);
-  return function MountedApp() {
-    return (
-      <RendererErrorBoundary>
-        <WebOwnedLinkBanner />
-        <App />
-        <WebCloudPlanLink accountClient={accountClient} />
-      </RendererErrorBoundary>
-    );
+  return {
+    publishAccountStatus,
+    AppRoot: function MountedApp() {
+      return (
+        <RendererErrorBoundary>
+          <WebOwnedLinkBanner />
+          <App />
+          <WebCloudPlanLink accountClient={accountClient} />
+        </RendererErrorBoundary>
+      );
+    },
   };
 }
 
@@ -203,6 +221,7 @@ export function WebClientRoot({
   initialAccount,
   initialWasCallback,
   initialPendingTarget,
+  workspacePreload,
 }: {
   client: AdeSyncClient;
   accountClient: BrowserAccountClient;
@@ -211,6 +230,7 @@ export function WebClientRoot({
   /** This page load is the return from the sign-in. */
   initialWasCallback: boolean;
   initialPendingTarget: DeeplinkTarget | null;
+  workspacePreload?: Promise<void>;
 }) {
   // The catalog cache is its own store instance: it holds no credentials, so it
   // must not wait behind the sync client's environment/trust bookkeeping.
@@ -249,6 +269,7 @@ export function WebClientRoot({
     pendingTarget: initialPendingTarget,
   });
   const accountRef = useRef(account);
+  const publishAccountStatusRef = useRef<((status: AdeAccountStatus) => void) | null>(null);
   const pendingTargetRef = useRef<DeeplinkTarget | null>(null);
   const pendingTargetHeldAtRef = useRef(0);
   /** Stash a new link first: one that waited through the sign-in is as old as its stored copy. */
@@ -277,20 +298,52 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
-  useEffect(() => accountClient.onSessionCleared((signedOut) => {
-    // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
-    // account switch). Initial anonymous -> signed-in bootstrap also clears
-    // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
-    if (browserAccountIsSignedIn(accountRef.current.state)) {
-      resetWebClientAnalyticsIdentity();
-      // A link this account left waiting must not open for the next one. After
-      // an expiry, another tab may already hold a newer link for its sign-in.
-      ownedLinkRunRef.current += 1;
-      setOwnedLink(null);
-      pendingTargetRef.current = null;
-      forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
-    }
-  }), [accountClient]);
+  useEffect(() => {
+    let disposed = false;
+    const unsubscribe = accountClient.onSessionCleared((signedOut) => {
+      // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
+      // account switch). Initial anonymous -> signed-in bootstrap also clears
+      // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
+      if (browserAccountIsSignedIn(accountRef.current.state)) {
+        resetWebClientAnalyticsIdentity();
+        // A link this account left waiting must not open for the next one. After
+        // an expiry, another tab may already hold a newer link for its sign-in.
+        ownedLinkRunRef.current += 1;
+        setOwnedLink(null);
+        pendingTargetRef.current = null;
+        forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
+        publishAccountStatusRef.current?.(browserAccountStatus({
+          ...accountRef.current,
+          state: signedOut ? "signed_out" : "auth_expired",
+          userId: null,
+          email: null,
+          name: null,
+          imageUrl: null,
+          expiresAt: null,
+          machines: [],
+        }));
+        // `clearSessionCaches` also runs right before `setSession` writes a new
+        // user's signed-in snapshot on an account switch; reconcile on the next
+        // microtask so explicit sign-out/expiry stays gated while an account
+        // switch immediately publishes the new signed-in snapshot.
+        queueMicrotask(() => {
+          if (disposed) return;
+          const latest = accountClient.getSnapshot();
+          publishAccountStatusRef.current?.(browserAccountStatus(latest));
+          if (latest.state !== accountRef.current.state || latest.userId !== accountRef.current.userId) {
+            setAccount(latest);
+          }
+        });
+      }
+    });
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [accountClient]);
+  useEffect(() => {
+    publishAccountStatusRef.current?.(browserAccountStatus(account));
+  }, [account]);
   useEffect(() => {
     const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
     if (signedInUserId) void identifyWebClientAccount(signedInUserId);
@@ -910,8 +963,14 @@ export function WebClientRoot({
         || initialPath === "/settings"
         || initialPath.startsWith("/settings?")
         || initialPath.startsWith("/settings#");
-      const AppRoot = await loadAppRoot(accountClient, { standaloneSettings: settingsLanding && restored !== "project" });
-      if (!disposed) setPhase({ kind: "ready", AppRoot });
+      const { AppRoot, publishAccountStatus } = await loadAppRoot(accountClient, {
+        standaloneSettings: settingsLanding && restored !== "project",
+        workspacePreload,
+      });
+      if (!disposed) {
+        publishAccountStatusRef.current = publishAccountStatus;
+        setPhase({ kind: "ready", AppRoot });
+      }
       // The Sentry session starts with the workspace, not on the signed-out page.
       if (!disposed) void withOptionalChunkImport(() => import("../sentry")).then((module) => module.startWebClientSentrySession()).catch(() => undefined);
       // Nothing to restore means the welcome surface is what the user sees, and
@@ -960,6 +1019,7 @@ export function WebClientRoot({
     resolveOwnedTarget,
     sessionManager,
     settleOwnedLink,
+    workspacePreload,
   ]);
 
   /**

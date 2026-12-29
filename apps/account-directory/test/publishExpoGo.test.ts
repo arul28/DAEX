@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { normalizeExpoGoArchive, objectKey, releaseOf, withVersion } from "../scripts/publish-expo-go.mjs";
+import { isAlreadyPublished, latestSdkMajors, normalizeExpoGoArchive, objectKey, releaseOf, withVersion } from "../scripts/publish-expo-go.mjs";
 
 let folder: string;
 let app: string;
@@ -67,5 +67,27 @@ describe("publish-expo-go", () => {
     expect(objectKey(58, manifest.latest, file.sha256)).toBe(`expo-go/ios/58/58.0.9/${file.sha256}.app.zip`);
     expect(Object.keys(withVersion(manifest, { sdkMajor: 58, clientVersion: "58.0.10" }, file, "later").versions)).toEqual(["58.0.9", "58.0.10"]);
     expect(() => withVersion(manifest, release, { sha256: "b".repeat(64), size: 7 }, "later")).toThrow("other content");
+    expect(isAlreadyPublished(manifest, release)).toBe(true);
+    expect(isAlreadyPublished({ ...manifest, versions: { [release.clientVersion]: { sha256: "z".repeat(64), size: 7, publishedAt: "t" } } }, release)).toBe(false);
+    expect(isAlreadyPublished({ ...manifest, versions: { [release.clientVersion]: { sha256: file.sha256, size: 0, publishedAt: "t" } } }, release)).toBe(false);
+    expect(isAlreadyPublished(manifest, { sdkMajor: 58, clientVersion: "58.0.10" })).toBe(false);
+    expect(isAlreadyPublished(null, release)).toBe(false);
+  });
+
+  it("picks the newest SDK majors that publish an iOS Simulator client", () => {
+    const body = {
+      data: {
+        sdkVersions: {
+          "54.0.0": { iosClientUrl: "https://expo.test/54.tar.gz", iosClientVersion: "54.0.7" },
+          "59.0.0": { iosClientUrl: "https://expo.test/59.tar.gz", iosClientVersion: "59.0.3" },
+          "58.0.0": { iosClientUrl: "https://expo.test/58.tar.gz", iosClientVersion: "58.0.9" },
+          "60.0.0": { iosClientUrl: "https://expo.test/60.tar.gz" }, // missing version
+          "57.0.0": { iosClientUrl: "https://expo.test/57.tar.gz", iosClientVersion: "57.0.9" },
+          "56.0.0": { iosClientUrl: "http://insecure.test/56.tar.gz", iosClientVersion: "56.0.4" },
+          "UNVERSIONED": { iosClientUrl: "https://expo.test/u.tar.gz", iosClientVersion: "1.0.0" },
+        },
+      },
+    };
+    expect(latestSdkMajors(body, 3)).toEqual([59, 58, 57]);
   });
 });

@@ -19,11 +19,14 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
 import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   CLOUD_PHONE_ABILITIES,
   CLOUD_PHONE_ABILITY_WORDS,
@@ -850,23 +853,393 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     return new CloudPhoneError("That build is no longer kept. Run the command again to build the app.", "build_not_found");
   }
 
+  /**
+   * Fallback when NoMac's server-side ZIP installer rejects a verified simulator
+   * build with `IXUserPresentableErrorDomain` / `Info.plist missing` (observed
+   * live on Release Expo `.app.zip` bundles containing `Frameworks/`): download
+   * the build via `build.download_url`, safely unpack and repack as `.tar.gz`
+   * (preserving symlinks & POSIX modes), and install via NoMac's `/sync/fetch`
+   * tar path (`driver.install`). POSIX only; never logs any signed URL.
+   */
+  const NOMAC_ZIP_INSTALL_DEFECT = /Info\.plist missing|IXUserPresentableErrorDomain/i;
+  const MAX_FALLBACK_ZIP_BYTES = 2 * 1024 ** 3;
+  const MAX_FALLBACK_UNCOMPRESSED_BYTES = 4 * 1024 ** 3;
+  const MAX_FALLBACK_ENTRIES = 50_000;
+  const FALLBACK_UNZIP_TIMEOUT_MS = 2 * 60_000;
+  const stripUrls = (text: string): string => text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "(link removed)");
+
+  const isPrivateOrReservedIp = (rawIp: string): boolean => {
+    const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+    if (net.isIPv4(ip)) {
+      const parts = ip.split(".").map(Number);
+      const [a = 0, b = 0] = parts;
+      return (
+        a === 0
+        || a === 10
+        || a === 127
+        || (a === 169 && b === 254)
+        || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168)
+        || (a === 100 && b >= 64 && b <= 127)
+        || a >= 224
+      );
+    }
+    if (net.isIPv6(ip)) {
+      if (ip === "::" || ip === "::1") return true;
+      const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)?.[1];
+      if (mappedV4) return isPrivateOrReservedIp(mappedV4);
+      const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+      if (mappedHex) {
+        const hi = parseInt(mappedHex[1]!, 16);
+        const lo = parseInt(mappedHex[2]!, 16);
+        return isPrivateOrReservedIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+      }
+      const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
+      if ((firstHextet & 0xfe00) === 0xfc00 || (firstHextet & 0xffc0) === 0xfe80 || (firstHextet & 0xff00) === 0xff00) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const assertSafeArtifactUrl = async (rawUrl: string, noun = "artifact"): Promise<URL> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new CloudPhoneError(`The cloud build returned an invalid ${noun} download URL.`, "download_failed");
+    }
+    if (parsed.protocol !== "https:") {
+      throw new CloudPhoneError(`Refusing to download ${noun} from a non-HTTPS URL.`, "download_failed");
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+      throw new CloudPhoneError(`Refusing to download ${noun} from a private or loopback host.`, "download_failed");
+    }
+    if (net.isIP(host)) {
+      if (isPrivateOrReservedIp(host)) {
+        throw new CloudPhoneError(`Refusing to download ${noun} from a private or loopback host.`, "download_failed");
+      }
+      return parsed;
+    }
+    if (!deps.fetch) {
+      let records: dns.LookupAddress[];
+      try {
+        records = await dns.promises.lookup(host, { all: true, verbatim: true });
+      } catch {
+        throw new CloudPhoneError("Could not resolve artifact download host.", "download_failed");
+      }
+      if (records.length === 0 || records.some((entry) => isPrivateOrReservedIp(entry.address))) {
+        throw new CloudPhoneError(`Refusing to download ${noun} from a host resolving to a private or loopback IP.`, "download_failed");
+      }
+    }
+    return parsed;
+  };
+
+  const fetchSafeArtifact = async (rawUrl: string, options: { noun: string; signal: AbortSignal }): Promise<Response> => {
+    let currentUrl = (await assertSafeArtifactUrl(rawUrl, options.noun)).toString();
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const response = await fetcher(currentUrl, { redirect: "manual", signal: options.signal });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location || hop === 3) {
+          throw new CloudPhoneError(`Downloading the built ${options.noun} failed (HTTP ${response.status} redirect).`, "download_failed");
+        }
+        currentUrl = (await assertSafeArtifactUrl(new URL(location, currentUrl).toString(), options.noun)).toString();
+        continue;
+      }
+      return response;
+    }
+    throw new CloudPhoneError(`Downloading the built ${options.noun} failed (too many redirects).`, "download_failed");
+  };
+
+  const runUnzip = (args: string[], options: { stopSignal: AbortSignal; timeoutMs: number; maxStdoutBytes: number }): Promise<string> => {
+    const { stopSignal, timeoutMs, maxStdoutBytes } = options;
+    if (stopSignal.aborted) return Promise.reject(new CloudPhoneError("Unpacking was cancelled.", "phone_stopped"));
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combined = AbortSignal.any([stopSignal, timeoutSignal]);
+    const abortReason = (): CloudPhoneError => (
+      stopSignal.aborted
+        ? new CloudPhoneError("Unpacking was cancelled.", "phone_stopped")
+        : new CloudPhoneError("Unpacking build archive timed out.", "tool_timeout")
+    );
+    return new Promise((resolve, reject) => {
+      const child = spawn("unzip", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      const chunks: Buffer[] = [];
+      let totalOut = 0;
+      let errText = "";
+      let settled = false;
+      let aborted = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+        combined.removeEventListener("abort", onAbort);
+        fn();
+      };
+      const onAbort = () => {
+        aborted = true;
+        try { child.kill(); } catch { /* already exited */ }
+        killTimer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch { /* already exited */ }
+          finish(() => reject(abortReason()));
+        }, 500);
+        killTimer.unref?.();
+      };
+      combined.addEventListener("abort", onAbort, { once: true });
+      child.stdout.on("data", (chunk: Buffer) => {
+        totalOut += chunk.length;
+        if (totalOut > maxStdoutBytes) {
+          try { child.kill(); } catch { /* ignore */ }
+          finish(() => reject(new CloudPhoneError("Build archive listing exceeded limit.", "app_install_failed")));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      child.stderr.on("data", (chunk: Buffer) => { errText = `${errText}${chunk.toString("utf8")}`.slice(-1000); });
+      child.on("error", (error) => finish(() => reject(aborted ? abortReason() : error)));
+      child.on("close", (code) => finish(() => {
+        if (aborted) reject(abortReason());
+        else if (code === 0) resolve(Buffer.concat(chunks).toString("utf8"));
+        else reject(new CloudPhoneError(`Unpacking build archive failed (${code ?? 1}): ${errText.trim() || "unzip failed"}`, "app_install_failed"));
+      }));
+    });
+  };
+
+  async function installBuiltViaNomacTarFallback(
+    phone: Held,
+    driver: CloudPhoneDriver,
+    version: string,
+    check: () => void,
+    signal?: AbortSignal,
+  ): Promise<{ bundleId: string | null }> {
+    check();
+    const client = await provider();
+    if (!client.phoneCall || accountOf(client) !== phone.account) {
+      throw new CloudPhoneError("Account client changed during install.", "unavailable");
+    }
+    let tempDir: string | null = null;
+    let lazy: ReturnType<typeof createLazyCloudPhoneApp> | null = null;
+    const controller = new AbortController();
+    const forwardAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) controller.abort(signal.reason);
+    else signal?.addEventListener("abort", forwardAbort, { once: true });
+    const checkPoll = setInterval(() => {
+      try {
+        check();
+      } catch (err) {
+        controller.abort(err);
+      }
+    }, 250);
+    checkPoll.unref?.();
+    try {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-tar-fallback-"));
+      const raw = await client.phoneCall({ action: "build.download_url", body: { version_id: version } }, { timeoutMs: 30_000, signal: controller.signal });
+      const parsed = raw.status < 300 ? (() => { try { return JSON.parse(raw.body.toString("utf8")) as Record<string, unknown>; } catch { return null; } })() : null;
+      const downloadUrl = typeof parsed?.download_url === "string" ? parsed.download_url : null;
+      if (!downloadUrl) throw new CloudPhoneError("Build download link unavailable.", "app_install_failed");
+      const expectedBundleId = typeof parsed?.bundle_id === "string" && parsed.bundle_id.trim() ? parsed.bundle_id.trim() : null;
+      check();
+      const zipPath = path.join(tempDir, "build.zip");
+      const downloadSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60_000)]);
+      const res = await fetchSafeArtifact(downloadUrl, { noun: "simulator archive", signal: downloadSignal });
+      if (!res.ok || !res.body) throw new CloudPhoneError(`Failed to download build archive (${res.status}).`, "app_install_failed");
+      const declaredBytes = Number(res.headers.get("content-length") ?? 0);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_FALLBACK_ZIP_BYTES) {
+        throw new CloudPhoneError("Build archive exceeds size limit.", "app_install_failed");
+      }
+      let written = 0;
+      const limit = new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          try {
+            check();
+          } catch (err) {
+            cb(err instanceof Error ? err : new Error(String(err)));
+            return;
+          }
+          written += chunk.length;
+          if (written > MAX_FALLBACK_ZIP_BYTES) {
+            cb(new CloudPhoneError("Build archive exceeds size limit.", "app_install_failed"));
+            return;
+          }
+          cb(null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(res.body as unknown as import("node:stream/web").ReadableStream), limit, fs.createWriteStream(zipPath, { flags: "wx" }), { signal: downloadSignal });
+      check();
+      // Guard against zip bombs (entry count + total uncompressed bytes) BEFORE extracting.
+      const totals = await runUnzip(["-Zt", zipPath], { stopSignal: controller.signal, timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS, maxStdoutBytes: 64 * 1024 });
+      const totalsMatch = /(\d+)\s+files?,\s+(\d+)\s+bytes\s+uncompressed/i.exec(totals);
+      if (!totalsMatch) throw new CloudPhoneError("Could not read build archive totals.", "app_install_failed");
+      const entryCount = Number(totalsMatch[1]);
+      const uncompressedBytes = Number(totalsMatch[2]);
+      if (!Number.isFinite(entryCount) || entryCount <= 0 || entryCount > MAX_FALLBACK_ENTRIES) {
+        throw new CloudPhoneError("Build archive entry count exceeds limit.", "app_install_failed");
+      }
+      if (!Number.isFinite(uncompressedBytes) || uncompressedBytes > MAX_FALLBACK_UNCOMPRESSED_BYTES) {
+        throw new CloudPhoneError("Build archive uncompressed size exceeds limit.", "app_install_failed");
+      }
+      // Validate every zip member path (no absolute paths, traversal, backslashes, NULs, or duplicates) BEFORE extracting.
+      const listing = await runUnzip(["-Z1", zipPath], { stopSignal: controller.signal, timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS, maxStdoutBytes: 32 * 1024 * 1024 });
+      const seenEntries = new Set<string>();
+      for (const entry of listing.split(/\r?\n/)) {
+        if (!entry) continue;
+        if (entry.startsWith("/") || entry.includes("\\") || entry.includes("\0") || entry.split("/").includes("..")) {
+          throw new CloudPhoneError("Build archive contained an unsafe entry path.", "app_install_failed");
+        }
+        const norm = entry.replace(/\/+$/, "");
+        if (seenEntries.has(norm)) {
+          throw new CloudPhoneError("Build archive contained duplicate entries.", "app_install_failed");
+        }
+        seenEntries.add(norm);
+      }
+      const rawExtractDir = path.join(tempDir, "extracted");
+      fs.mkdirSync(rawExtractDir, { recursive: true });
+      // Canonicalize extractDir up front so macOS `/var` -> `/private/var` TMPDIR symlinks never mismatch.
+      const extractDir = fs.realpathSync(rawExtractDir);
+      // Monitor actual on-disk extracted size during unzip so forged ZIP header totals cannot bypass the cap.
+      const extractController = new AbortController();
+      const forwardExtractStop = () => extractController.abort(controller.signal.reason);
+      if (controller.signal.aborted) extractController.abort(controller.signal.reason);
+      else controller.signal.addEventListener("abort", forwardExtractStop, { once: true });
+      let extractSizeExceeded = false;
+      const dirBytes = (dir: string, budget: { left: number }): number => {
+        let total = 0;
+        let items: fs.Dirent[];
+        try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+        for (const item of items) {
+          if (budget.left <= 0) return MAX_FALLBACK_UNCOMPRESSED_BYTES + 1;
+          budget.left -= 1;
+          const full = path.join(dir, item.name);
+          if (item.isDirectory()) total += dirBytes(full, budget);
+          else if (item.isFile()) {
+            try { total += fs.lstatSync(full).size; } catch { /* raced */ }
+          }
+          if (total > MAX_FALLBACK_UNCOMPRESSED_BYTES) return total;
+        }
+        return total;
+      };
+      const extractMonitor = setInterval(() => {
+        if (dirBytes(extractDir, { left: MAX_FALLBACK_ENTRIES + 1024 }) > MAX_FALLBACK_UNCOMPRESSED_BYTES) {
+          extractSizeExceeded = true;
+          extractController.abort();
+        }
+      }, 250);
+      extractMonitor.unref?.();
+      try {
+        // `-o` never prompts on overwrite, `-P ""` fails immediately on encrypted entries, stdin is ignored.
+        await runUnzip(["-q", "-o", "-P", "", zipPath, "-d", extractDir], {
+          stopSignal: extractController.signal,
+          timeoutMs: FALLBACK_UNZIP_TIMEOUT_MS,
+          maxStdoutBytes: 1024 * 1024,
+        });
+      } catch (extractErr) {
+        if (extractSizeExceeded) throw new CloudPhoneError("Build archive extracted size exceeds limit.", "app_install_failed");
+        throw extractErr;
+      } finally {
+        clearInterval(extractMonitor);
+        controller.signal.removeEventListener("abort", forwardExtractStop);
+      }
+      if (dirBytes(extractDir, { left: MAX_FALLBACK_ENTRIES + 1024 }) > MAX_FALLBACK_UNCOMPRESSED_BYTES) {
+        throw new CloudPhoneError("Build archive extracted size exceeds limit.", "app_install_failed");
+      }
+      check();
+      const topBundles = fs.readdirSync(extractDir)
+        .filter((name) => name !== "__MACOSX" && name.endsWith(".app") && fs.lstatSync(path.join(extractDir, name)).isDirectory());
+      if (topBundles.length !== 1) throw new CloudPhoneError("Build archive did not contain a single .app bundle.", "app_install_failed");
+      const appPath = path.join(extractDir, topBundles[0]!);
+      // Verify no symlink inside the extracted bundle escapes `extractDir` (both lexical and realpath).
+      const verifyLinks = (dir: string): void => {
+        for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, item.name);
+          if (item.isSymbolicLink()) {
+            const target = fs.readlinkSync(full);
+            if (path.isAbsolute(target)) throw new CloudPhoneError("Build archive contained an absolute symlink.", "app_install_failed");
+            const resolved = path.resolve(path.dirname(full), target);
+            if (!resolved.startsWith(`${extractDir}${path.sep}`) && resolved !== extractDir) {
+              throw new CloudPhoneError("Build archive contained an escaping symlink.", "app_install_failed");
+            }
+            if (fs.existsSync(full)) {
+              const realTarget = fs.realpathSync(full);
+              if (!realTarget.startsWith(`${extractDir}${path.sep}`) && realTarget !== extractDir) {
+                throw new CloudPhoneError("Build archive contained a chained escaping symlink.", "app_install_failed");
+              }
+            }
+          } else if (item.isDirectory()) {
+            verifyLinks(full);
+          }
+        }
+      };
+      verifyLinks(appPath);
+      // Re-verify account ownership right before driving the phone and at every driver step so an
+      // account switch mid-download, mid-pack, or mid-upload cannot touch the old account's phone.
+      const slot = slotOf(phone);
+      const stillOwned = () => {
+        check();
+        const heldNow = heldFor(slot);
+        if (!heldNow || heldNow.phoneId !== phone.phoneId || heldNow.account !== phone.account) {
+          throw new CloudPhoneError("Account client changed during install.", "unavailable");
+        }
+      };
+      if (accountOf(await provider()) !== phone.account) {
+        throw new CloudPhoneError("Account client changed during install.", "unavailable");
+      }
+      stillOwned();
+      lazy = createLazyCloudPhoneApp(appPath, { bundleId: expectedBundleId, logger: deps.logger, stillWanted: stillOwned });
+      const installed = await driver.install(phone, { app: lazy.app });
+      if (installed.answer.failed) {
+        throw new CloudPhoneError(stripUrls(installed.answer.text || "The cloud iPhone could not install the app."), "app_install_failed");
+      }
+      deps.logger?.info?.("cloud_phone.nomac_zip_tar_fallback_succeeded", { phoneId: phone.phoneId, bundleId: installed.bundleId ?? expectedBundleId });
+      return { bundleId: installed.bundleId ?? expectedBundleId };
+    } finally {
+      clearInterval(checkPoll);
+      signal?.removeEventListener("abort", forwardAbort);
+      if (lazy) await lazy.cleanup();
+      if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
   /** Puts a finished build of the account on the live phone, whoever runs it. */
-  async function installBuild(phone: Held, version: string, check: () => void): Promise<{ bundleId: string | null }> {
+  async function installBuild(phone: Held, version: string, check: () => void, driver?: CloudPhoneDriver, signal?: AbortSignal): Promise<{ bundleId: string | null }> {
     try {
       return await artifacts.install(phone, { kind: "simulator", versionId: version }, check);
     } catch (error) {
-      throw error instanceof CloudPhoneError && error.code === "build_not_found" ? forgetBuild(version) : error;
+      if (error instanceof CloudPhoneError && error.code === "build_not_found") throw forgetBuild(version);
+      if (
+        driver
+        && phone.provider === "nomac"
+        && process.platform !== "win32"
+        && error instanceof CloudPhoneError
+        && error.code === "app_install_failed"
+        && NOMAC_ZIP_INSTALL_DEFECT.test(error.message)
+      ) {
+        deps.logger?.warn?.("cloud_phone.nomac_zip_tar_fallback", { phoneId: phone.phoneId, reason: stripUrls(error.message).slice(0, 200) });
+        try {
+          return await installBuiltViaNomacTarFallback(phone, driver, version, check, signal);
+        } catch (fallbackError) {
+          if (fallbackError instanceof CloudPhoneGoneError) throw fallbackError;
+          if (fallbackError instanceof CloudPhoneError && fallbackError.code === "phone_stopped") throw fallbackError;
+          deps.logger?.warn?.("cloud_phone.nomac_zip_tar_fallback_failed", {
+            phoneId: phone.phoneId,
+            error: stripUrls(fallbackError instanceof Error ? fallbackError.message : String(fallbackError)).slice(0, 240),
+          });
+          throw error;
+        }
+      }
+      throw error;
     }
   }
 
   const installDevClient = (phone: Held, build: CloudDevClientBuild, active: () => boolean, checkPort: () => Promise<void>): Promise<{ installSkippedSameBuild: boolean; bundleId: string | null }> =>
-    onPreviewPhone(phone, active, checkPort, async (_driver, current, check) => {
+    onPreviewPhone(phone, active, checkPort, async (driver, current, check) => {
       const slot = slotOf(phone);
       const there = devClientBySlot.get(slot);
       if (there?.version === build.version) return { installSkippedSameBuild: true, bundleId: there.bundleId };
       const installing = { version: null, bundleId: null };
       devClientBySlot.set(slot, installing);
-      const { bundleId } = await installBuild(current, build.version, check);
+      const { bundleId } = await installBuild(current, build.version, check, driver);
       check();
       // Something else that changed the phone's apps meanwhile took the entry away: it stays away.
       if (devClientBySlot.get(slot) === installing) devClientBySlot.set(slot, { version: build.version, bundleId: bundleId ?? build.bundleId });
@@ -2569,7 +2942,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   /** A finished build put on a phone that didn't build it, and launched: its first screen. */
   async function launchBuild(phone: Held, driver: CloudPhoneDriver, built: Extract<CloudPhoneBuilt, { ok: true }>, reused: boolean, command: PhoneCommand): Promise<CloudPhoneToolAnswer> {
     const done = reused ? "Used the last build that worked (the source hasn't changed since)" : `Built in ${built.seconds} s`;
-    const { bundleId } = await installBuild(phone, built.version, command.check);
+    const { bundleId } = await installBuild(phone, built.version, command.check, driver, command.signal);
     if (!bundleId) return textAnswer(`${done} and installed. Launch it with ${BRAND.CLI} apple relaunch --bundle-id <id>.`);
     command.check();
     const launched = await driver.control(phone, { action: "launch", app: bundleId });
@@ -2620,18 +2993,28 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * clean public checkouts on a warm phone pay zero SHA-256 cost.
    */
   function createNomacPrefetch(root: string, prepared: PreparedProject | undefined, alreadyReady: boolean, signal?: AbortSignal): CloudPhoneNomacPrefetch {
+    const controller = new AbortController();
+    const forwardAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) controller.abort(signal.reason);
+    else signal?.addEventListener("abort", forwardAbort, { once: true });
+    const prefetchSignal = controller.signal;
     // A checkout is the whole commit: compared with the whole project's listing, whatever goes up otherwise.
-    const gitRemotePromise = detectCleanGitRemote(root, prepared?.repositoryFiles, signal).catch(() => null);
+    const gitRemotePromise = detectCleanGitRemote(root, prepared?.repositoryFiles, prefetchSignal).catch(() => null);
     const scoped = prepared ? scopedSyncOf(prepared) : undefined;
     let deltaPlanPromise: Promise<Awaited<ReturnType<typeof prepareNomacDeltaSync>> | null> | null = alreadyReady
       ? null
-      : prepareNomacDeltaSync(root, prepared?.projectFiles, signal, scoped).catch(() => null);
+      : prepareNomacDeltaSync(root, prepared?.projectFiles, prefetchSignal, scoped).catch(() => null);
     return {
       gitRemote: () => gitRemotePromise,
       deltaPlan: () => {
         // When lazily started after phone boot (`alreadyReady`), re-enumerate fresh rather than trusting the pre-boot listing.
-        deltaPlanPromise ??= prepareNomacDeltaSync(root, undefined, signal, scoped).catch(() => null);
+        deltaPlanPromise ??= prepareNomacDeltaSync(root, undefined, prefetchSignal, scoped).catch(() => null);
         return deltaPlanPromise;
+      },
+      cancel: async () => {
+        signal?.removeEventListener("abort", forwardAbort);
+        if (!controller.signal.aborted) controller.abort();
+        await Promise.allSettled([gitRemotePromise, ...(deltaPlanPromise ? [deltaPlanPromise] : [])]);
       },
     };
   }
@@ -3460,93 +3843,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           return { ...built.answer, job: built.job, version: null, ipaPath: null, downloadUrl: null, bundleId: null, seconds: null };
         }
         const MAX_UNSIGNED_IPA_BYTES = 500 * 1024 * 1024;
-        const isPrivateOrReservedIp = (rawIp: string): boolean => {
-          const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-          if (net.isIPv4(ip)) {
-            const parts = ip.split(".").map(Number);
-            const [a = 0, b = 0] = parts;
-            return (
-              a === 0
-              || a === 10
-              || a === 127
-              || (a === 169 && b === 254)
-              || (a === 172 && b >= 16 && b <= 31)
-              || (a === 192 && b === 168)
-              || (a === 100 && b >= 64 && b <= 127)
-              || a >= 224
-            );
-          }
-          if (net.isIPv6(ip)) {
-            if (ip === "::" || ip === "::1") return true;
-            const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)?.[1];
-            if (mappedV4) return isPrivateOrReservedIp(mappedV4);
-            const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
-            if (mappedHex) {
-              const hi = parseInt(mappedHex[1]!, 16);
-              const lo = parseInt(mappedHex[2]!, 16);
-              return isPrivateOrReservedIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-            }
-            const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
-            if ((firstHextet & 0xfe00) === 0xfc00 || (firstHextet & 0xffc0) === 0xfe80 || (firstHextet & 0xff00) === 0xff00) {
-              return true;
-            }
-          }
-          return false;
-        };
-        const assertSafeArtifactUrl = async (rawUrl: string): Promise<URL> => {
-          let parsed: URL;
-          try {
-            parsed = new URL(rawUrl);
-          } catch {
-            throw new CloudPhoneError("The cloud build returned an invalid artifact download URL.", "download_failed");
-          }
-          if (parsed.protocol !== "https:") {
-            throw new CloudPhoneError("Refusing to download unsigned .ipa from a non-HTTPS URL.", "download_failed");
-          }
-          const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-          if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
-            throw new CloudPhoneError("Refusing to download unsigned .ipa from a private or loopback host.", "download_failed");
-          }
-          if (net.isIP(host)) {
-            if (isPrivateOrReservedIp(host)) {
-              throw new CloudPhoneError("Refusing to download unsigned .ipa from a private or loopback host.", "download_failed");
-            }
-            return parsed;
-          }
-          if (!deps.fetch) {
-            let records: dns.LookupAddress[];
-            try {
-              records = await dns.promises.lookup(host, { all: true, verbatim: true });
-            } catch {
-              throw new CloudPhoneError("Could not resolve artifact download host.", "download_failed");
-            }
-            if (records.length === 0 || records.some((entry) => isPrivateOrReservedIp(entry.address))) {
-              throw new CloudPhoneError("Refusing to download unsigned .ipa from a host resolving to a private or loopback IP.", "download_failed");
-            }
-          }
-          return parsed;
-        };
-
-        let currentUrl = (await assertSafeArtifactUrl(built.downloadUrl)).toString();
-        let downloaded: Response | null = null;
-        for (let hop = 0; hop <= 3; hop += 1) {
-          const response = await fetcher(currentUrl, {
-            redirect: "manual",
-            signal: AbortSignal.timeout(10 * 60_000),
-          });
-          if (response.status >= 300 && response.status < 400) {
-            const location = response.headers.get("location");
-            if (!location || hop === 3) {
-              throw new CloudPhoneError(`Downloading the built .ipa failed (HTTP ${response.status} redirect).`, "download_failed");
-            }
-            currentUrl = (await assertSafeArtifactUrl(new URL(location, currentUrl).toString())).toString();
-            continue;
-          }
-          downloaded = response;
-          break;
-        }
-        if (!downloaded || !downloaded.ok) {
-          throw new CloudPhoneError(`Downloading the built .ipa failed (HTTP ${downloaded?.status ?? 0}).`, "download_failed");
+        const downloaded = await fetchSafeArtifact(built.downloadUrl, {
+          noun: "unsigned .ipa",
+          signal: AbortSignal.timeout(10 * 60_000),
+        });
+        if (!downloaded.ok) {
+          throw new CloudPhoneError(`Downloading the built .ipa failed (HTTP ${downloaded.status}).`, "download_failed");
         }
         const declaredLen = Number(downloaded.headers.get("content-length") ?? "0");
         if (Number.isFinite(declaredLen) && declaredLen > MAX_UNSIGNED_IPA_BYTES) {
@@ -3887,6 +4189,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         });
       } finally {
         command.release();
+        await input.nomacPrefetch?.cancel?.();
         await cleanup();
       }
       });
@@ -4172,7 +4475,11 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
             ...(only ? { only } : {}),
           };
           testInput = input;
-          return explainBuildFailure(await withPhone(chatSessionId, (phone, driver) => abilityCall(driver.test, "tests").call(driver, phone, input), "tests", { slot, command }));
+          try {
+            return explainBuildFailure(await withPhone(chatSessionId, (phone, driver) => abilityCall(driver.test, "tests").call(driver, phone, input), "tests", { slot, command }));
+          } finally {
+            await nomacPrefetch?.cancel?.();
+          }
         });
       } finally {
         command.release();

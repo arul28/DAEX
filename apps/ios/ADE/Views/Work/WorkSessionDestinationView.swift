@@ -3749,9 +3749,11 @@ struct WorkSessionDestinationContent: View {
     // A plain chat's ⋯ offers "Make this a scout", a Lead's "Save as Scout": made on the chat's own machine.
     .environment(\.workChatMakeScout, makeScoutAction)
     .modifier(leadPresentations)
-    // Its ⋯ Pin is the account pin: read the account's pins once if nothing has yet.
-    .task(id: personalChat) {
-      guard personalChat, !BotsStore.shared.loaded, !BotsStore.shared.loading else { return }
+    // Its ⋯ Pin is the account pin, and Scout-started chats show the parent
+    // Scout's live avatar and name: read the scouts list once if nothing has yet.
+    .task(id: personalChat || nonEmptyTrimmed((session ?? initialSession)?.parentBotId) != nil) {
+      let needsBots = personalChat || nonEmptyTrimmed((session ?? initialSession)?.parentBotId) != nil
+      guard needsBots, !BotsStore.shared.loaded, !BotsStore.shared.loading else { return }
       await BotsStore.shared.reload()
     }
     .sheet(isPresented: $makeScoutPresented) {
@@ -4903,21 +4905,21 @@ struct WorkSessionDestinationContent: View {
     } else {
       restoreCancelledQueueAction = nil
     }
-    // A chat the CTO or a scout started names that page rather than a parent
-    // chat, the same target its "Reporting to" link opens (desktop `reportingTo`).
-    let parentIdentityTitle: String? = {
-      let row = session ?? initialSession
-      guard row?.isCtoChild == true else { return nil }
-      guard let botId = row?.parentBotId else { return "the CTO" }
-      return BotsStore.shared.bot(botId)?.name ?? "the \(Brand.botNoun)"
-    }()
+    // A chat a real scout started names that scout rather than a parent chat,
+    // the same target its "Reporting to" link opens (desktop `reportingTo`).
+    // Legacy rows without a `parentBotId` do not advertise an outdated CTO label.
+    let parentBotId = nonEmptyTrimmed((session ?? initialSession)?.parentBotId)
+    let parentScoutTitle = parentBotId.map { botId in
+      workResolveParentScoutDisplay(botId: botId).displayName
+    }
     let reportingParentTitle = workParentChatRowId(composerChatSummary?.orchestrationParentSessionId).flatMap { parentId in
       syncService.chatSummaryCache[parentId]?.title
         ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
     }
     var summaryContext = WorkChatSummaryRenderContext(
       workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId)),
-      parentTitle: reportingParentTitle ?? parentIdentityTitle
+      parentTitle: parentScoutTitle ?? reportingParentTitle,
+      parentBotId: parentBotId
     )
     if isSideChatSurface { summaryContext.isSideChat = true }
     summaryContext.offersSideChat = offersSideChat

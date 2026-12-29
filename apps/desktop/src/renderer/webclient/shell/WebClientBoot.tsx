@@ -30,6 +30,7 @@ import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 import {
   cancelPendingStaleChunkReload,
+  getRecordedCssPreloadFailure,
   isChunkLoadFailure,
   reloadForStaleChunk,
   subscribeStaleChunkReloading,
@@ -80,20 +81,24 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
  * A signed-out visitor never triggers this and skips downloading the sync
  * client, machine session manager, deeplink parser, and workspace bundle.
  */
-function preloadSignedInWorkspace(): void {
-  void Promise.all([
+async function preloadSignedInWorkspace(): Promise<void> {
+  // Vite marks CSS as seen when the request starts. Even if another preload
+  // fails early, boot must wait for the original stylesheets to settle.
+  await Promise.allSettled([
     import("./WebClientRoot"),
     import("../sync"),
     import("../../index.css"),
     import("./webTargetPaths"),
     import("../adapter/federated"),
     import("../../components/app/App"),
+    import("../../components/onboarding/LaunchGate"),
+    import("../../lib/account"),
     import("../../components/app/RendererErrorBoundary"),
     import("../../state/appStore"),
     import("./WebOwnedLinkBanner"),
     import("./WebCloudPlanLink"),
     import("../../state/cloudTranscriptDiskCache"),
-  ]).catch(() => undefined);
+  ]);
 }
 
 type BootPhase =
@@ -242,11 +247,13 @@ export function WebClientBoot() {
       const linkInUrl = path === "/open" || (isAppRoute(path) && !isPlainStart(path, searchAtBoot));
       const wasCallback = path === "/account/callback";
       let signInGatePreload: Promise<unknown> | null = null;
+      let workspacePreload: Promise<void> | undefined;
+      let bootstrapFinished = false;
       if (!wasCallback) {
         void accountClient.hasPersistedSession().then((restorable) => {
-          if (disposed) return;
+          if (disposed || bootstrapFinished) return;
           if (restorable) {
-            preloadSignedInWorkspace();
+            workspacePreload = preloadSignedInWorkspace();
           } else {
             // Start fetching the lightweight sign-in card chunk immediately so it
             // overlaps with bootstrap completion and the privacy prune.
@@ -273,6 +280,7 @@ export function WebClientBoot() {
         accountClient.bootstrap(),
         routeTargetPromise,
       ]);
+      bootstrapFinished = true;
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
@@ -292,6 +300,8 @@ export function WebClientBoot() {
           sharedWebDomainCache().pruneForAccount(null).catch(() => undefined),
         ]);
         if (disposed) return;
+        const cssFailure = getRecordedCssPreloadFailure();
+        if (cssFailure) throw cssFailure;
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
         // A link waits for the sign-in; the card says so.
@@ -336,6 +346,7 @@ export function WebClientBoot() {
               initialAccount={snapshot}
               initialWasCallback={wasCallback}
               initialPendingTarget={pendingTarget}
+              workspacePreload={workspacePreload}
             />
           );
         },

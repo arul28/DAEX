@@ -22,6 +22,7 @@ import { isOpenCodeApiConnectionProviderId } from "../../../shared/apiConnection
 import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus, LaneSummary } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
+import { runActionChunkImport } from "../../lib/actionChunkImport";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { listLanesCoalesced } from "../../lib/laneReadCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
@@ -1224,11 +1225,14 @@ export default function HomeComposer({
         navigate(settingsRouteFor("agents.harnesses"));
         return;
       }
-      void import("../chat/ProviderSignInCard").then(({ providerSettingsEntryId }) => navigateToAppTarget({
-        kind: "settings",
-        entryId: providerSettingsEntryId(family),
-        machineId: machineIdForBinding(destinationBinding),
-      }));
+      void runActionChunkImport(
+        () => import("../chat/ProviderSignInCard"),
+        ({ providerSettingsEntryId }) => navigateToAppTarget({
+          kind: "settings",
+          entryId: providerSettingsEntryId(family),
+          machineId: machineIdForBinding(destinationBinding),
+        }),
+      );
     },
     reasoningEffort,
     fastMode,

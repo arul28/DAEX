@@ -34,6 +34,8 @@ import { ADE_FREE_MODELS_SIGN_IN_MESSAGE } from "./adeFreeModelsLaunch";
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 /** A reasoning model can stay silent for minutes; a socket quiet this long is dead. */
 const UPSTREAM_IDLE_MS = 10 * 60_000;
+/** TCP keep-alive probe interval so NAT/firewalls keep silent reasoning streams open. */
+const UPSTREAM_TCP_KEEPALIVE_MS = 30_000;
 /**
  * How long a new connection may take: the name lookup, TCP and TLS. glibc's
  * resolver waits 5 s for a lost answer and tries each server twice (up to
@@ -214,11 +216,11 @@ export function createFreeModelsRelay(deps: FreeModelsRelayDeps): FreeModelsRela
     const transport = secure ? https : http;
     const startedAt = Date.now();
     let connected = false;
-    // `timeout` replaces the keep-alive agent's 5 s socket timeout from the
-    // moment the socket is handed over, before the name lookup. Set only
-    // after connecting (`request.setTimeout`), that 5 s timer ran during a
-    // slow lookup and ended the turn as "stopped answering".
-    const request = transport.request(url, { method, headers, timeout: UPSTREAM_IDLE_MS });
+    // `agent: false` disables HTTP keep-alive socket reuse so a non-idempotent
+    // chat request never lands on a stale pooled socket the edge already closed
+    // (`ECONNRESET` / "socket hang up"), and replaces `globalAgent`'s 5 s
+    // socket timeout with our own `timeout: UPSTREAM_IDLE_MS`.
+    const request = transport.request(url, { method, headers, agent: false, timeout: UPSTREAM_IDLE_MS });
     const fail = (stage: UpstreamFailure["stage"], message: string) =>
       request.destroy(new UpstreamFailure(stage, message, Date.now() - startedAt));
     const connectTimer = setTimeout(
@@ -231,9 +233,14 @@ export function createFreeModelsRelay(deps: FreeModelsRelayDeps): FreeModelsRela
       clearTimeout(connectTimer);
     };
     request.once("socket", (socket) => {
-      // A pooled socket is open already; a new one is ready after TCP, and TLS for https.
-      if (request.reusedSocket || !socket.connecting) markConnected();
-      else socket.once(secure ? "secureConnect" : "connect", markConnected);
+      // With `agent: false`, Node's Agent no longer enables TCP keep-alive for
+      // us; keep NAT/firewalls from dropping multi-minute reasoning pauses.
+      socket.setKeepAlive(true, UPSTREAM_TCP_KEEPALIVE_MS);
+      // Wait for TLS completion on https (TCP connect clears `socket.connecting`
+      // before the handshake finishes) so a cut TLS handshake retries once.
+      if (secure) socket.once("secureConnect", markConnected);
+      else if (!socket.connecting) markConnected();
+      else socket.once("connect", markConnected);
     });
     request.once("close", () => clearTimeout(connectTimer));
     const untrack = track(() => request.destroy(new Error("aborted")));
@@ -400,7 +407,18 @@ export function createFreeModelsRelay(deps: FreeModelsRelayDeps): FreeModelsRela
       if (OPENCODE_RETRIED_STATUS(status)) responseHeaders["x-ade-upstream-status"] = String(status);
       res.writeHead(OPENCODE_RETRIED_STATUS(status) ? NO_RETRY_STATUS : status, responseHeaders);
       res.flushHeaders();
-      upstream.on("error", () => res.destroy());
+      const streamStartedAt = Date.now();
+      upstream.on("error", (streamError) => {
+        if (!res.destroyed && !registration.released) {
+          deps.logger?.warn("free_models_relay.stream_failed", {
+            chatId: registration.chatId,
+            code: (streamError as NodeJS.ErrnoException).code ?? null,
+            elapsedMs: Date.now() - streamStartedAt,
+            error: streamError.message,
+          });
+        }
+        res.destroy();
+      });
       upstream.pipe(res);
     } catch (error) {
       if (res.destroyed) return;

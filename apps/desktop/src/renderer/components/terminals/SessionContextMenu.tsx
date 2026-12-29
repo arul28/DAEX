@@ -48,6 +48,11 @@ import {
   Eye,
   EyeSlash,
 } from "@phosphor-icons/react";
+import { useNavigate } from "react-router-dom";
+import { BRAND } from "../../../shared/brand";
+import { useBot } from "../../state/botsStore";
+import { scoutParentRoute } from "../bots/useMainScout";
+import { ReportingParentIcon } from "../chat/ChatReportingMenu";
 import { navigateToSpawnedChat } from "../chat/spawnNavigation";
 import { usePopoutAction } from "../popout/popoutChats";
 import { navigateToAppTarget } from "../../lib/openExternal";
@@ -500,7 +505,11 @@ function SessionContextMenuPanel({
   const effectiveLead = useEffectiveSessionLead(session.id, session.lead);
   const isLead = isLiveChat && Boolean(effectiveLead);
   const leadBackgroundShown = useLeadBackgroundActivityShown(isLead ? session.id : null);
-  const parentName = parentSessionTitle?.trim() || "the chat that started it";
+  const navigate = useNavigate();
+  const parentBotId = session.parentBotId;
+  const parentRoute = scoutParentRoute(parentBotId, session.parentIdentityKey);
+  const parentBot = useBot(parentBotId);
+  const parentName = parentBotId ? parentBot?.name ?? BRAND.BOT_NOUN : parentSessionTitle?.trim() || "the chat that started it";
   // An agent CLI (Claude Code, Codex, …) hands off, archives and deletes like a chat.
   const isAgentCli = !isChat && Boolean(session.tracked) && isTrackedAgentCliToolType(session.toolType ?? null);
   const canRename = !cursorOwnsSessionName(session);
@@ -953,15 +962,19 @@ function SessionContextMenuPanel({
       {notificationMute.muted ? "Unmute notifications" : "Mute notifications"}
     </button>
   ) : null;
-  const openParentItem = session.orchestrationParentSessionId && session.parentIdentityKey !== "cto" ? (
+  const openParentItem = parentRoute || session.orchestrationParentSessionId ? (
     <button
       role="menuitem"
       type="button"
       className={MENU_ITEM_CLASS}
       data-testid="session-menu-open-parent"
-      onClick={() => { navigateToSpawnedChat(session.orchestrationParentSessionId, null, binding); onClose(); }}
+      onClick={() => {
+        if (parentRoute) navigate(parentRoute);
+        else navigateToSpawnedChat(session.orchestrationParentSessionId, null, binding);
+        onClose();
+      }}
     >
-      <MenuRowIcon icon={ArrowSquareOut} />
+      {parentBotId ? <ReportingParentIcon look={parentBot?.look} /> : <MenuRowIcon icon={ArrowSquareOut} />}
       <span className="min-w-0 truncate">Open {parentName}</span>
     </button>
   ) : null;

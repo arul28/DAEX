@@ -63,3 +63,133 @@ when exists (
 begin
   select raise(abort, 'stale attention device ownership');
 end;
+
+-- Enforce retired subscription OAuth write rejection at the D1 boundary so an
+-- older Worker (during the deploy window between d1:migrate:remote and
+-- wrangler-deploy.mjs, or during a rollback) cannot repopulate retired OAuth
+-- ciphertext or revive retired Claude/Proxy tombstones.
+drop trigger if exists account_vault_items_reject_retired_insert;
+
+create trigger account_vault_items_reject_retired_insert
+before insert on account_vault_items
+when (
+  (
+    (
+      new.item_kind = 'provider_login'
+      and (
+        substr(new.item_key, 1, 7) = 'claude/'
+        or substr(new.item_key, 1, 12) = 'claude-pass/'
+        or new.item_key = 'cloud-claude-token'
+        or new.item_key = 'claude'
+        or substr(new.item_key, 1, 6) = 'proxy/'
+      )
+    )
+    or (
+      new.item_kind = 'integration'
+      and (
+        substr(new.item_key, 1, 12) = 'claude-pass/'
+        or new.item_key = 'cloud-claude-token'
+        or new.item_key = 'claude'
+      )
+    )
+  )
+  and (new.deleted = 0 or new.ciphertext <> '')
+)
+or (
+  new.item_kind = 'provider_login'
+  and (
+    substr(new.item_key, 1, 6) = 'codex/'
+    or substr(new.item_key, 1, 12) = 'antigravity/'
+  )
+  and new.ciphertext <> ''
+)
+begin
+  select raise(abort, 'retired provider login rejected');
+end;
+
+drop trigger if exists account_vault_items_reject_retired_update;
+
+create trigger account_vault_items_reject_retired_update
+before update on account_vault_items
+when (
+  (
+    (
+      new.item_kind = 'provider_login'
+      and (
+        substr(new.item_key, 1, 7) = 'claude/'
+        or substr(new.item_key, 1, 12) = 'claude-pass/'
+        or new.item_key = 'cloud-claude-token'
+        or new.item_key = 'claude'
+        or substr(new.item_key, 1, 6) = 'proxy/'
+      )
+    )
+    or (
+      new.item_kind = 'integration'
+      and (
+        substr(new.item_key, 1, 12) = 'claude-pass/'
+        or new.item_key = 'cloud-claude-token'
+        or new.item_key = 'claude'
+      )
+    )
+  )
+  and (new.deleted = 0 or new.ciphertext <> '')
+)
+or (
+  new.item_kind = 'provider_login'
+  and (
+    substr(new.item_key, 1, 6) = 'codex/'
+    or substr(new.item_key, 1, 12) = 'antigravity/'
+  )
+  and new.ciphertext <> ''
+)
+begin
+  select raise(abort, 'retired provider login rejected');
+end;
+
+-- Idempotent post-trigger sweep: clears any retired row that could have been
+-- written by a previous Worker in the brief window between 0019 and trigger
+-- installation above. Once the triggers are active this matches zero rows.
+update account_vault_items
+set deleted = 1,
+    ciphertext = '',
+    refresh_owner = null,
+    where_scope = null,
+    where_at = null,
+    updated_at = max(
+      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+      coalesce(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )
+where (
+  (item_kind = 'provider_login' and (
+    substr(item_key, 1, 7) = 'claude/'
+    or substr(item_key, 1, 12) = 'claude-pass/'
+    or item_key = 'cloud-claude-token'
+    or item_key = 'claude'
+    or substr(item_key, 1, 6) = 'proxy/'
+  ))
+  or (item_kind = 'integration' and (
+    substr(item_key, 1, 12) = 'claude-pass/'
+    or item_key = 'cloud-claude-token'
+    or item_key = 'claude'
+  ))
+)
+and (
+  deleted = 0
+  or ciphertext <> ''
+  or refresh_owner is not null
+  or where_scope is not null
+  or where_at is not null
+);
+
+update account_vault_items
+set ciphertext = '',
+    refresh_owner = null
+where item_kind = 'provider_login'
+  and (
+    substr(item_key, 1, 6) = 'codex/'
+    or substr(item_key, 1, 12) = 'antigravity/'
+  )
+  and (
+    ciphertext <> ''
+    or refresh_owner is not null
+  );
