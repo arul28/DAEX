@@ -93,7 +93,7 @@ func workLeadStatus(
   let needsYou = phase == .needsYou || (crew?.needsYouCount ?? 0) > 0
   let leadOwnFailed = phase == .failed && !interrupted
   let settledAt = workLeadFailuresSettledAt(
-    session: session, summary: summary, phase: phase,
+    session: session, summary: summary, state: canonical,
     latestOwnChildStartedAt: crew?.latestOwnChildStartedAt
   )
   let childFailureSettled = settledAt.flatMap { settled in crew?.latestFailedAt.map { $0 < settled } } ?? false

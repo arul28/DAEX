@@ -7287,7 +7287,7 @@ private enum WorkLeadFailurePreviewData {
   static var settledAt: Date? {
     guard let lead = sessions.first(where: { $0.id == leadId }) else { return nil }
     return workLeadFailuresSettledAt(
-      session: lead, summary: nil, phase: .running,
+      session: lead, summary: nil, state: CanonicalSessionState(phase: .running),
       latestOwnChildStartedAt: workLatestOwnChildStart(of: leadId, in: roster.childrenById.values)
     )
   }

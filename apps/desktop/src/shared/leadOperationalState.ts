@@ -680,7 +680,8 @@ export function deriveLeadOperationalState(
     && sessionHasGenuineRedFailure(lead, nowMs, phase ?? undefined),
   );
   const failuresSettledMs = leadFailuresSettledMs(lead, children, {
-    ownFailed: leadOwnFailed,
+    // By phase: a turn that hit a usage limit reads amber, but it did not finish cleanly.
+    ownFailed: phase === "failed",
     turnLive: isLeadTurnRunning || phase === "needs_you",
   });
 

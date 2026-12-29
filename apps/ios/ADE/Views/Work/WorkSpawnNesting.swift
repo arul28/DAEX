@@ -878,11 +878,13 @@ private let workHelperBatchWindow: TimeInterval = 2 * 60
 func workLeadFailuresSettledAt(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
-  phase: CanonicalSessionPhase,
+  state: CanonicalSessionState,
   latestOwnChildStartedAt: Date?
 ) -> Date? {
   let interrupted = session.lastTurnInterrupted == true || summary?.lastTurnInterrupted == true
-  let turnLive = phase == .running || phase == .starting || phase == .needsYou
+  let phase = state.phase
+  // Background work or a pull request watch keeps the Lead `running` after its turn ended.
+  let turnLive = phase == .needsYou || ((phase == .running || phase == .starting) && state.restingWork == nil)
   return [
     turnLive ? workParsedDate(summary?.currentTurnStartedAt ?? session.currentTurnStartedAt) : nil,
     phase != .failed && !interrupted ? workParsedDate(summary?.idleSinceAt ?? session.chatIdleSinceAt) : nil,
@@ -1261,8 +1263,10 @@ func workChatInfoSubagentsWithChildChats(
   func model(_ child: TerminalSessionSummary) -> String? {
     nonEmptyTrimmed(summary(child.id)?.model) ?? nonEmptyTrimmed(rosterModel(child.id))
   }
-  func failedAt(_ child: TerminalSessionSummary) -> String? {
-    child.lastTurnFailedAt ?? child.endedAt ?? child.lastActivityAt
+  // Empty, not nil, when the child names no time: its failure is then never
+  // history, and the row's own (spawn) time must not stand in for it.
+  func failedAt(_ child: TerminalSessionSummary) -> String {
+    child.lastTurnFailedAt ?? child.endedAt ?? child.lastActivityAt ?? ""
   }
   var named: Set<String> = []
   var result = snapshots.map { snapshot -> WorkSubagentSnapshot in
@@ -1276,6 +1280,9 @@ func workChatInfoSubagentsWithChildChats(
       // its prefixed saved copy id: point the row at the saved copy so tap opens it.
       next.taskId = "chat:\(child.id)"
       next.agentId = child.id
+    } else if workChatInfoChildSessionId(snapshot) == nil {
+      // An older row names the chat by its bare id: it is a child chat all the same.
+      next.taskId = "chat:\(child.id)"
     }
     let childPhase = phase(child)
     next.needsInput = childPhase == .needsYou

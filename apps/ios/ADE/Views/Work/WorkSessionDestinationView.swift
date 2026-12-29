@@ -2757,13 +2757,13 @@ struct WorkSessionDestinationContent: View {
   /// On a Lead's chat, the instant before which a helper's failure is history.
   private var leadFailuresSettledAt: Date? {
     guard chatLead != nil, let session else { return nil }
+    // Only chats still with this one: not archived, not taken over by the person.
+    let roster = effectiveChatChildRoster.withLiveRows(liveLeadChildren)
     return workLeadFailuresSettledAt(
       session: session,
       summary: composerChatSummary,
-      phase: workCanonicalSessionState(session: session, summary: composerChatSummary, now: Date()).phase,
-      latestOwnChildStartedAt: workLatestOwnChildStart(
-        of: sessionId, in: effectiveChatChildRoster.withLiveRows(liveLeadChildren).childrenById.values
-      )
+      state: workCanonicalSessionState(session: session, summary: composerChatSummary, now: Date()),
+      latestOwnChildStartedAt: workLatestOwnChildStart(of: sessionId, in: roster.filed + roster.managed)
     )
   }
 

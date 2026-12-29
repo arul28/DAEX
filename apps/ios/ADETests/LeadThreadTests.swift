@@ -455,7 +455,7 @@ final class LeadThreadTests: XCTestCase {
         try session("c-\(index)", lane: "lane-b", state: "running", startedAt: helper.start, parent: helper.parent)
       }
       return workLeadFailuresSettledAt(
-        session: lead, summary: nil, phase: .running,
+        session: lead, summary: nil, state: CanonicalSessionState(phase: .running),
         latestOwnChildStartedAt: workLatestOwnChildStart(of: "lead-busy", in: [failed] + started)
       )
     }
@@ -468,6 +468,22 @@ final class LeadThreadTests: XCTestCase {
     ).first { $0.taskId == "chat:c-quota" })
     XCTAssertEqual(row.status, .failed)
     XCTAssertEqual(row.model, "antigravity/claude-opus-5-5")
+
+    // With no time for the failure, nothing proves the Lead moved on: it stays,
+    // also on an older transcript row that names the chat by its bare id.
+    var undated = failed
+    undated.lastTurnFailedAt = nil
+    undated.lastActivityAt = nil
+    let undatedRoster = workChatChildRoster(
+      parentId: "lead-busy", sessions: [lead, undated], chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    var bare = row
+    bare.taskId = "c-quota"
+    let undatedRow = try XCTUnwrap(
+      workChatInfoSubagentsWithChildChats([bare], roster: undatedRoster, summary: { _ in nil }, now: now).first
+    )
+    XCTAssertEqual(undatedRow.taskId, "chat:c-quota")
+    XCTAssertFalse(try workSubagentFailureIsSettled(undatedRow, settledAt: settledAt(turn: "2026-12-24T12:09:30Z")))
 
     // A later turn: history. The turn it failed in: not addressed yet.
     XCTAssertTrue(try workSubagentFailureIsSettled(row, settledAt: settledAt(turn: "2026-12-24T12:00:00Z")))

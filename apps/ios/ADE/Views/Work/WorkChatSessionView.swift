@@ -3020,9 +3020,10 @@ struct WorkChatSessionView: View, Equatable {
   /// notice in the pill row, large text, or a pill too wide to leave the
   /// status readable room put the status on its own line above.
   private var leadStatusSharesPillRow: Bool {
-    guard leadConfig != nil, !dynamicTypeSize.isAccessibilitySize,
+    guard !dynamicTypeSize.isAccessibilitySize,
           composerPillCount <= 1, composerFeedback == nil,
-          composerBlockedNotice != nil || !isChatReconnectingOrOffline
+          composerBlockedNotice != nil || !isChatReconnectingOrOffline,
+          leadFooterLine != nil
     else { return false }
     // The jump button comes and goes as the person scrolls, so its room is
     // always kept: scrolling must never move the row.
@@ -3856,32 +3857,39 @@ struct WorkChatSessionView: View, Equatable {
   /// waits without one: the card already says what is needed.
   @ViewBuilder
   private var leadWorkingFooter: some View {
-    let waiting = leadConfig == nil ? [] : leadWaitingThreads
-    if let leadConfig, !waitingForClaudeSignIn, !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) {
-      let working = workLeadStatusLine(
-        isLeadRunning: isStreamingTurn,
-        step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
-        statusNote: leadStatusNote,
-        crew: leadActiveCrew
+    if let leadConfig, let line = leadFooterLine {
+      let tap = leadFooterTap(waiting: line.waiting)
+      WorkLeadWorkingFooter(
+        lead: leadConfig,
+        seed: session.id,
+        status: line.status,
+        waitingCount: line.waiting.count,
+        asks: line.waiting.first?.childAsk,
+        atRest: !line.working && !line.failed,
+        failed: line.failed,
+        failureTag: line.working ? leadFailureShortTag : nil,
+        hint: tap.hint,
+        onOpen: tap.action
       )
-      let failureWhenIdle = waiting.isEmpty && working == nil ? leadFailureLine : nil
-      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? failureWhenIdle ?? leadRestingLine {
-        let tap = leadFooterTap(waiting: waiting)
-        WorkLeadWorkingFooter(
-          lead: leadConfig,
-          seed: session.id,
-          status: status,
-          waitingCount: waiting.count,
-          asks: waiting.first?.childAsk,
-          atRest: working == nil && failureWhenIdle == nil,
-          failed: failureWhenIdle != nil,
-          failureTag: working != nil ? leadFailureShortTag : nil,
-          hint: tap.hint,
-          onOpen: tap.action
-        )
-        .transition(.opacity)
-      }
+      .transition(.opacity)
     }
+  }
+
+  /// What the Lead's status says now; nil while it says nothing.
+  private var leadFooterLine: (status: String, waiting: [WorkSubagentSnapshot], working: Bool, failed: Bool)? {
+    guard leadConfig != nil, !waitingForClaudeSignIn else { return nil }
+    let waiting = leadWaitingThreads
+    guard !waiting.isEmpty || !pendingInputs.contains(where: \.blocksComposer) else { return nil }
+    let working = workLeadStatusLine(
+      isLeadRunning: isStreamingTurn,
+      step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
+      statusNote: leadStatusNote,
+      crew: leadActiveCrew
+    )
+    let failureWhenIdle = waiting.isEmpty && working == nil ? leadFailureLine : nil
+    guard let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? failureWhenIdle ?? leadRestingLine
+    else { return nil }
+    return (status, waiting, working != nil, failureWhenIdle != nil)
   }
 
   private func leadFooterTap(waiting: [WorkSubagentSnapshot]) -> (hint: String, action: (() -> Void)?) {
@@ -4358,6 +4366,8 @@ struct WorkChatSessionView: View, Equatable {
         // What a waiting thread asks takes a second line, so a shared row can grow.
         .frame(minHeight: collapseEmptyRow ? 0 : workChatComposerChipRowHeight)
         .frame(height: leadStatusInRow ? nil : collapseEmptyRow ? 0 : workChatComposerChipRowHeight)
+        // Always the full width, whatever is in the row: the row's layout reads it.
+        .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { composerRowWidth = $0 }
         .onReceive(activeLivePillStore.objectWillChange.receive(on: RunLoop.main)) { _ in syncNowLivePillShown() }
         .onAppear(perform: syncNowLivePillShown)
