@@ -1196,19 +1196,26 @@ const ComposerDraftsInner = forwardRef<ComposerDraftsHandle, ComposerDraftsProps
       }
       // Attach images BEFORE replacing text so an `onAddAttachment` refusal
       // (e.g. machine transfer started mid-claim) rolls back cleanly without
-      // overwriting composer text or dropping the claimed draft.
-      const acceptedAttachments: AgentChatFileRef[] = [];
+      // overwriting composer text, removing pre-existing files, or dropping
+      // the claimed draft.
+      const existingAttachmentPaths = new Set(attachmentsAtStart.map((attachment) => attachment.path));
+      const addedAttachmentPaths: string[] = [];
+      const addedAttachmentPathSet = new Set<string>();
       let attachmentRefused = false;
       for (const attachment of claimedAttachments) {
+        if (existingAttachmentPaths.has(attachment.path) || addedAttachmentPathSet.has(attachment.path)) {
+          continue;
+        }
         if (onAddAttachment(attachment) === false) {
           attachmentRefused = true;
           break;
         }
-        acceptedAttachments.push(attachment);
+        addedAttachmentPathSet.add(attachment.path);
+        addedAttachmentPaths.push(attachment.path);
       }
       if (attachmentRefused) {
-        for (const accepted of acceptedAttachments) {
-          onRemoveAttachment(accepted.path);
+        for (const addedPath of addedAttachmentPaths) {
+          onRemoveAttachment(addedPath);
         }
         await restorePlainClaimedDraft(
           latestAttachBlockedReasonRef.current ?? "Could not add the draft's attachments right now; the draft was returned to Drafts.",
