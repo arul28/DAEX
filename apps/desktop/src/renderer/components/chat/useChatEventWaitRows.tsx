@@ -18,15 +18,13 @@ const DAY_MS = 24 * 60 * 60_000;
 
 /**
  * The waits still running, and one that failed: the chat was not woken and
- * nothing else says so. A failed one leaves once a newer wait takes its place,
- * or a day after it failed. An older host does not say when that was: there it
- * leaves a day after its deadline, the last moment it can fail.
+ * nothing else says so. A failed one leaves a day after it failed. An older
+ * host does not say when that was: there it leaves a day after its deadline,
+ * the last moment it can fail.
  */
 function shownEventWaits(waits: ChatEventWait[], nowMs: number): ChatEventWait[] {
-  const newest = Math.max(...waits.map((wait) => Date.parse(wait.createdAt)));
   return waits.filter((wait) => isActiveEventWait(wait) || (
     wait.status === "failed"
-    && Date.parse(wait.createdAt) >= newest
     && Date.parse(wait.failedAt ?? wait.expiresAt) + DAY_MS > nowMs
   ));
 }

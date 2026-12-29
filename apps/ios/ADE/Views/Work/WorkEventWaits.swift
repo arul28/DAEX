@@ -72,16 +72,12 @@ private func workEventWaitHidesAt(_ wait: AgentChatEventWait) -> Date? {
   workParsedDate(wait.failedAt ?? wait.expiresAt)?.addingTimeInterval(24 * 60 * 60)
 }
 
-/// Desktop's `shownEventWaits`: the waits still running, and a failed one until
-/// a newer wait takes its place or a day has passed.
+/// Desktop's `shownEventWaits`: the waits still running, and a failed one for a day.
 func workShownEventWaits(_ waits: [AgentChatEventWait], now: Date = Date()) -> [AgentChatEventWait] {
-  let newest = waits.compactMap { workParsedDate($0.createdAt) }.max() ?? .distantPast
-  return waits.filter { wait in
+  waits.filter { wait in
     if wait.isActive { return true }
-    guard wait.isFailed, let created = workParsedDate(wait.createdAt), let hides = workEventWaitHidesAt(wait) else {
-      return false
-    }
-    return created >= newest && hides > now
+    guard wait.isFailed, let hides = workEventWaitHidesAt(wait) else { return false }
+    return hides > now
   }
 }
 

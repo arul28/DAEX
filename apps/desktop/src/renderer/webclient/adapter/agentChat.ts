@@ -371,8 +371,13 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   }
 
   /** A large one-off read: not kept as the reconnect fallback (see `retainLastRead`). */
-  function callLargeRead<T>(action: string, args: unknown, fallback: CommandCallOptions<T>["fallback"]): Promise<T> {
-    return commands.call<T>(action, asRecord(args), { fallback, retainLastRead: false });
+  function callLargeRead<T>(
+    action: string,
+    args: unknown,
+    fallback: CommandCallOptions<T>["fallback"],
+    joinInFlight?: false,
+  ): Promise<T> {
+    return commands.call<T>(action, asRecord(args), { fallback, retainLastRead: false, joinInFlight });
   }
 
   function callRequiredMutation<T>(action: string, args: unknown): Promise<T> {
@@ -1148,7 +1153,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
             WEB_CHAT_INITIAL_HISTORY_MAX_BYTES,
           ),
         },
-        { fallback: null, retainLastRead: false },
+        // Its caller times the answer against its own send, so it takes no earlier one's.
+        { fallback: null, retainLastRead: false, joinInFlight: false },
       ), (result) => result?.history).finally(noteChatHistorySettled);
       saveChatSummary(scope, bundle?.summary);
       dropMissingChat(scope, record, bundle?.history);
@@ -1188,7 +1194,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           truncated: false,
           sessionFound: false,
           unavailable: true,
-        }
+        },
+        false,
       ), (history) => history).finally(noteChatHistorySettled);
       dropMissingChat(scope, record, answer);
       return answer;

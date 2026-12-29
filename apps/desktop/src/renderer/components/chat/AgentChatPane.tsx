@@ -512,7 +512,7 @@ import { readWorkflowToolCallPlan, type ChatWorkflowScriptPlan } from "../../../
 import { isBareSessionMetaNudge } from "../../../shared/sessionMetaEvents";
 import { attachedShellNestParentId } from "../../../shared/sessionSpawnNesting";
 import { deriveChatSubagentSnapshotsIncremental, deriveTurnDiffSummaries, mergeManagedScheduledWorkSnapshots, sameTurnDiffSummaries, type ChatSubagentDerivation } from "./chatExecutionSummary";
-import { chatTaskListProgress, deriveChatTaskList, isChatTaskListEvent } from "../../../shared/chatTaskList";
+import { chatTaskListProgress, chatTaskListStartedAt, deriveChatTaskList, isChatTaskListEvent } from "../../../shared/chatTaskList";
 import { usePopoutFrame } from "../popout/popoutChats";
 import { useChatPopout } from "../popout/useChatPopout";
 import { navigateToSpawnedChat } from "./spawnNavigation";
@@ -9874,12 +9874,7 @@ function AgentChatPaneContent({
       ...selectedScheduledWorkSnapshots.map((item) => (
         effectiveSelectedSession?.scheduledWork?.find((work) => work.id === item.id)?.createdAt ?? item.createdAt
       )),
-      // The task list keeps no time of its own: it is as old as its first event with a task.
-      ...(selectedTaskCount > 0
-        ? [selectedEvents.find(({ event }) => (
-          (event.type === "todo_update" && event.items.length > 0) || (event.type === "plan" && event.steps.length > 0)
-        ))?.timestamp]
-        : []),
+      ...(selectedTaskCount > 0 ? [chatTaskListStartedAt(selectedEvents)] : []),
     ], isRemoteChat ? hostTimeAt(selectedSessionId, hostClockMark, shownAtMs) ?? Number.NaN : shownAtMs);
     if (decision === "live") openChatActionsPane();
   }, [actionTimesReadable, chatActionsOpen, chatOnScreen, effectiveSelectedSession?.scheduledWork, historySettled, hostClockMark, isRemoteChat, markChatActionsAutoOpened, openChatActionsPane, renderedSessionId, selectedEvents, selectedSessionId, selectedSubagentSnapshots, selectedScheduledWorkSnapshots, selectedTaskCount]);

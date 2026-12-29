@@ -1102,9 +1102,8 @@ Schedule in one scroller.
   `agentChat.setScheduledWorkPaused`. The chat's event waits
   (`useChatEventWaits`, `ChatEventWaitRow.tsx`) are rows of the same section,
   which shows for waits alone too; pause does not touch them. A failed wait
-  stays for a day (on an older host, a day past its deadline), or until a
-  newer wait is set up. A parent turn ending never marks a
-  background row stopped.
+  stays for a day (on an older host, a day past its deadline). A parent turn
+  ending never marks a background row stopped.
 - Caps: Subagents 12 active, Background 8, Schedule 10, with **Show all** and a
   `Completed (N)` fold.
 - Claude Workflow runs show a **Workflow activity** card; Codex parallel agents
