@@ -10,7 +10,11 @@ import {
 } from "../../../shared/opencodeDataHome";
 import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { killWindowsProcessTreeAsync, windowsPowerShellCommand } from "../shared/processExecution";
-import { parseProcessRows, terminateOrphanProcess as terminateProcessOrphan } from "../shared/processOrphans";
+import {
+  parseProcessRows,
+  processIsAlive,
+  terminateOrphanProcess as terminateProcessOrphan,
+} from "../shared/processOrphans";
 import { signalProcessGroup, terminateChildProcessTree } from "../shared/utils";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
@@ -37,7 +41,7 @@ export type OpenCodeProcessSnapshot = {
 
 type OpenCodeProcessController = {
   listProcesses(): OpenCodeProcessSnapshot[];
-  listProcessesAsync(): Promise<OpenCodeProcessSnapshot[]>;
+  listProcessesAsync(signal?: AbortSignal): Promise<OpenCodeProcessSnapshot[]>;
   listListeningPids(port: number): number[];
   isProcessAlive(pid: number): boolean;
   killProcess(pid: number, signal: NodeJS.Signals): void;
@@ -117,6 +121,7 @@ function parseOneCsvLine(line: string): string[] {
 export function parseWindowsWmicProcessCsv(stdout: string): OpenCodeProcessSnapshot[] {
   const rows: OpenCodeProcessSnapshot[] = [];
   const lines = stdout
+    .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
@@ -145,34 +150,26 @@ export function parseWindowsWmicProcessCsv(stdout: string): OpenCodeProcessSnaps
   return rows;
 }
 
-// The two Windows queries, shared by the sync listing and the off-thread one.
-const WINDOWS_WMIC_PROCESS_ARGS = ["process", "get", "ProcessId,ParentProcessId,CommandLine", "/FORMAT:CSV"];
+// Windows process query shared by the sync listing and the off-thread one.
+// Uses PowerShell `Get-CimInstance Win32_Process` through the System32 path
+// rather than `wmic` (deprecated/removed on Windows 11 24H2+, PATH-relative,
+// and prone to empty-CommandLine fallback).
 const WINDOWS_POWERSHELL_PROCESS_ARGS = [
   "-NoProfile",
   "-NonInteractive",
+  "-InputFormat",
+  "None",
   "-ExecutionPolicy",
   "Bypass",
   "-Command",
-  "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation",
+  "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CommandLine | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation",
 ];
 const WINDOWS_PROCESS_LISTING_MAX_BUFFER = 50 * 1024 * 1024;
 /**
  * A busy PC's CIM query can take seconds. A timeout only skips this pass: the
  * registry records stay on disk, and an empty listing kills nothing.
  */
-const WINDOWS_PROCESS_LISTING_TIMEOUT_MS = 30_000;
-
-function listWindowsProcessesFromWmic(): OpenCodeProcessSnapshot[] {
-  const result = spawnSync("wmic", WINDOWS_WMIC_PROCESS_ARGS, {
-    encoding: "utf8",
-    windowsHide: true,
-    maxBuffer: WINDOWS_PROCESS_LISTING_MAX_BUFFER,
-  });
-  if (result.error || result.status !== 0 || typeof result.stdout !== "string") {
-    return [];
-  }
-  return parseWindowsWmicProcessCsv(result.stdout);
-}
+const WINDOWS_PROCESS_LISTING_TIMEOUT_MS = 15_000;
 
 function listWindowsProcessesFromPowerShell(): OpenCodeProcessSnapshot[] {
   const result = spawnSync(
@@ -182,6 +179,7 @@ function listWindowsProcessesFromPowerShell(): OpenCodeProcessSnapshot[] {
     {
       encoding: "utf8",
       windowsHide: true,
+      timeout: WINDOWS_PROCESS_LISTING_TIMEOUT_MS,
       maxBuffer: WINDOWS_PROCESS_LISTING_MAX_BUFFER,
     },
   );
@@ -191,31 +189,20 @@ function listWindowsProcessesFromPowerShell(): OpenCodeProcessSnapshot[] {
   return parseWindowsWmicProcessCsv(result.stdout);
 }
 
-/** WMIC's rows count only when it listed something and every row has a command line. */
-function wmicListingIsUsable(rows: OpenCodeProcessSnapshot[]): boolean {
-  return rows.length > 0 && rows.every((process) => process.command.trim().length > 0);
-}
-
 function listWindowsProcesses(): OpenCodeProcessSnapshot[] {
-  const fromWmic = listWindowsProcessesFromWmic();
-  if (wmicListingIsUsable(fromWmic)) {
-    return fromWmic;
-  }
   return listWindowsProcessesFromPowerShell();
 }
 
 /**
- * The same two queries on a worker thread. `spawnSync` holds the main process
- * for the whole query (~0.5 s for the PowerShell one on the reference PC).
+ * The same query on a worker thread. `spawnSync` holds the main process
+ * for the whole query (~0.5 s on the reference PC).
  */
-async function listWindowsProcessesAsync(): Promise<OpenCodeProcessSnapshot[]> {
-  const listing = { timeoutMs: WINDOWS_PROCESS_LISTING_TIMEOUT_MS, maxBuffer: WINDOWS_PROCESS_LISTING_MAX_BUFFER };
-  const wmic = await execFileOffThread("wmic", WINDOWS_WMIC_PROCESS_ARGS, listing);
-  const fromWmic = wmic.error || wmic.exitCode !== 0 ? [] : parseWindowsWmicProcessCsv(wmic.stdout);
-  if (wmicListingIsUsable(fromWmic)) {
-    return fromWmic;
-  }
-  const powerShell = await execFileOffThread(windowsPowerShellCommand(), WINDOWS_POWERSHELL_PROCESS_ARGS, listing);
+async function listWindowsProcessesAsync(signal?: AbortSignal): Promise<OpenCodeProcessSnapshot[]> {
+  const powerShell = await execFileOffThread(windowsPowerShellCommand(), WINDOWS_POWERSHELL_PROCESS_ARGS, {
+    timeoutMs: WINDOWS_PROCESS_LISTING_TIMEOUT_MS,
+    maxBuffer: WINDOWS_PROCESS_LISTING_MAX_BUFFER,
+    signal,
+  });
   return powerShell.error || powerShell.exitCode !== 0 ? [] : parseWindowsWmicProcessCsv(powerShell.stdout);
 }
 
@@ -271,12 +258,12 @@ const openCodeProcesses: OpenCodeProcessController = {
     }
     return withDarwinCandidateEnvironments(rows);
   },
-  async listProcessesAsync(): Promise<OpenCodeProcessSnapshot[]> {
+  async listProcessesAsync(signal?: AbortSignal): Promise<OpenCodeProcessSnapshot[]> {
     // POSIX keeps its listing exactly as it was.
     if (process.platform !== "win32") return openCodeProcesses.listProcesses();
     // ADE_DISABLE_OFF_THREAD_SPAWN=1 falls back to the direct spawn.
     if (!offThreadSpawnEnabled()) return listWindowsProcesses();
-    return await listWindowsProcessesAsync();
+    return await listWindowsProcessesAsync(signal);
   },
   listListeningPids(port: number): number[] {
     if (!Number.isInteger(port) || port <= 0) return [];
@@ -294,13 +281,7 @@ const openCodeProcesses: OpenCodeProcessController = {
       .filter((pid) => Number.isInteger(pid) && pid > 0);
   },
   isProcessAlive(pid: number): boolean {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+    return processIsAlive(pid);
   },
   killProcess(pid: number, signal: NodeJS.Signals): void {
     if (!Number.isInteger(pid) || pid <= 0) return;
@@ -405,11 +386,17 @@ export function isOpenCodeProcessAlive(pid: number): boolean {
 }
 
 export function stopChildProcess(proc: ChildProcess): void {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if ((proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) return;
   if (process.platform === "win32" && proc.pid) {
-    // The tree kill first; the direct kill only when `taskkill` failed.
-    void openCodeProcesses.killProcessTree(proc.pid).then((killed) => {
-      if (!killed && proc.exitCode === null && proc.signalCode === null) proc.kill();
+    // The tree kill first; follow with direct kill if still alive after taskkill settles.
+    void openCodeProcesses.killProcessTree(proc.pid).finally(() => {
+      if ((proc.exitCode ?? null) === null && (proc.signalCode ?? null) === null) {
+        try {
+          proc.kill();
+        } catch {
+          // Process exited concurrently.
+        }
+      }
     });
     return;
   }
@@ -487,10 +474,13 @@ export function resolveOpenCodeListenerPid(port: number): number | null {
  * loop (a synchronous listing held the brain 3 s). Elsewhere it is the same
  * call.
  */
-export async function resolveOpenCodeListenerPidAsync(port: number): Promise<number | null> {
+export async function resolveOpenCodeListenerPidAsync(
+  port: number,
+  options?: { signal?: AbortSignal },
+): Promise<number | null> {
   if (process.platform !== "win32") return resolveOpenCodeListenerPid(port);
   const configMarkers = buildManagedConfigMarkers();
-  return pickOpenCodeListenerPid(await openCodeProcesses.listProcessesAsync(), port, configMarkers);
+  return pickOpenCodeListenerPid(await openCodeProcesses.listProcessesAsync(options?.signal), port, configMarkers);
 }
 
 function pickOpenCodeListenerPid(
@@ -510,8 +500,15 @@ function pickOpenCodeListenerPid(
 export function terminateOpenCodeServerProcesses(proc: ChildProcess, listenerPid: number | null): void {
   // Always let `stopChildProcess(proc)` handle `proc` (with full process-group
   // signaling and SIGKILL escalation). Only separately tear down `listenerPid`
-  // when a wrapper spawned a distinct listener process.
-  if (listenerPid !== null && listenerPid !== proc.pid && openCodeProcesses.isProcessAlive(listenerPid)) {
+  // when a wrapper spawned a distinct listener process and `proc` has not
+  // already exited (which guards against killing a recycled Windows PID).
+  if (
+    (proc.exitCode ?? null) === null
+    && (proc.signalCode ?? null) === null
+    && listenerPid !== null
+    && listenerPid !== proc.pid
+    && openCodeProcesses.isProcessAlive(listenerPid)
+  ) {
     void openCodeProcesses.killProcessTree(listenerPid);
   }
 
@@ -784,6 +781,7 @@ export async function recoverManagedOpenCodeOrphans(args: {
     // Second pass: the on-disk registry. This is the only identity that works on
     // Windows, where a process listing cannot show a child's environment and the
     // managed markers therefore never appear on the server's command line.
+    const registryActivePorts = args.activePorts();
     for (const { file, record } of readManagedServerRecords()) {
       if (record.pid === process.pid) continue;
       if (handledPids.has(record.pid)) continue;
@@ -791,8 +789,8 @@ export async function recoverManagedOpenCodeOrphans(args: {
         removeManagedServerRecord(record.pid);
         continue;
       }
-      // Guard against PID reuse: the live process must still look like an
-      // OpenCode server before we are willing to kill it.
+      // Guard against PID reuse: the live process must still look like the
+      // recorded OpenCode server on its recorded port before we kill it.
       const command = commandByPid.get(record.pid);
       if (command === undefined) {
         // The process listing may have failed or missed a newer process. Keep
@@ -800,12 +798,19 @@ export async function recoverManagedOpenCodeOrphans(args: {
         skippedPids.push(record.pid);
         continue;
       }
-      if (!commandLooksLikeOpenCodeServe(command)) {
+      if (!commandLooksLikeOpenCodeServe(command) || (record.port > 0 && !commandHasPort(command, record.port))) {
+        const ownerAlive = record.ownerPid === process.pid || openCodeProcesses.isProcessAlive(record.ownerPid);
+        if (!ownerAlive && typeof record.configFile === "string") removeProfileConfig(record.configFile);
         try {
           fs.rmSync(file, { force: true });
         } catch {
           // ignore
         }
+        continue;
+      }
+      const livePort = parseManagedOpenCodePort(command);
+      if (livePort != null && registryActivePorts.has(livePort)) {
+        skippedPids.push(record.pid);
         continue;
       }
       const ownerAlive = record.ownerPid !== process.pid
@@ -814,7 +819,7 @@ export async function recoverManagedOpenCodeOrphans(args: {
         skippedPids.push(record.pid);
         continue;
       }
-      if (record.ownerPid === process.pid && record.port > 0 && activePorts.has(record.port)) {
+      if (record.ownerPid === process.pid && record.port > 0 && registryActivePorts.has(record.port)) {
         skippedPids.push(record.pid);
         continue;
       }
@@ -839,7 +844,8 @@ export async function recoverManagedOpenCodeOrphans(args: {
     }
 
     lastOrphanRecoveryResult = { recoveredPids, skippedPids };
-    orphanRecoveryCompleted = true;
+    // Keep recovery retryable when a listing failed while registry records were waiting.
+    if (snapshot.length > 0 || skippedPids.length === 0) orphanRecoveryCompleted = true;
     return lastOrphanRecoveryResult;
   })().finally(() => {
     orphanRecoveryPromise = null;

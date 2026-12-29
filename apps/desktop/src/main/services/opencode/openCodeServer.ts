@@ -1,5 +1,6 @@
 import { withDaexEnvAliases } from "../../../shared/envAliases";
-import { markExpected } from "../../../shared/expectedError";
+import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
+import { captureError, captureProblem, isSentryActive, markReportedToSentry } from "../../../shared/sentry/capture";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -152,6 +153,8 @@ type OpenCodeServeLaunchSpec = {
   env: NodeJS.ProcessEnv;
   useShell: boolean;
   windowsVerbatimArguments: boolean;
+  /** True only when spawning an intermediate wrapper (Windows `.cmd`/`.bat`) whose child holds the listening socket. */
+  wrapped: boolean;
 };
 
 type OpenCodeServerEntry = {
@@ -171,6 +174,7 @@ type OpenCodeServerEntry = {
   listeners: Set<OpenCodeEventListener>;
   streamAbort: AbortController | null;
   streamRunning: boolean;
+  reportedStallIssue: boolean;
   startedAt: number;
   lastUsedAt: number;
 };
@@ -185,20 +189,29 @@ const OPEN_CODE_SERVER_START_TIMEOUT_MS = 20_000;
 const OPEN_CODE_SERVER_SLOW_START_TIMEOUT_MS = 45_000;
 /** How much of a timed-out server's own output the retry log keeps. */
 const START_OUTPUT_TAIL_CHARS = 1_500;
-/** A listen line that landed at the deadline: how long its listener lookup may still take. */
+/** How long a wrapped launcher's listener-PID lookup may take before falling back to the wrapper PID. */
 const LISTENER_LOOKUP_GRACE_MS = 5_000;
+/** How long a server start waits for startup orphan recovery before launching in parallel. */
+const ORPHAN_RECOVERY_START_WAIT_MS = 2_000;
 /** How long the slow-start retry waits for the timed-out server to let go of OpenCode's database. */
 const TIMED_OUT_SERVER_EXIT_WAIT_MS = 3_000;
+/** Consecutive event-stream stalls with active listeners before raising one warning issue per server. */
+const EVENT_STREAM_STALL_REPORT_THRESHOLD = 3;
 
 /** A start that printed no listen line in time; keeps what the server did print. */
 class OpenCodeStartTimeoutError extends Error {
   readonly outputTail: string;
+  readonly outputChars: number;
+  readonly sawListenLine: boolean;
   /** Settles once the timed-out server process has exited. */
   readonly exited: Promise<void>;
-  constructor(timeoutMs: number, output: string, exited: Promise<void>) {
+  constructor(timeoutMs: number, output: string, exited: Promise<void>, sawListenLine = false) {
     super(`Timeout waiting for server to start after ${timeoutMs}ms`);
     this.name = "OpenCodeStartTimeoutError";
-    this.outputTail = output.trim().slice(-START_OUTPUT_TAIL_CHARS);
+    const trimmed = output.trim();
+    this.outputChars = trimmed.length;
+    this.outputTail = trimmed.slice(-START_OUTPUT_TAIL_CHARS);
+    this.sawListenLine = sawListenLine;
     this.exited = exited;
   }
 }
@@ -568,6 +581,7 @@ function buildOpenCodeServeLaunchSpec(args: OpenCodeServerLaunchArgs): OpenCodeS
       env: args.env,
       useShell: false,
       windowsVerbatimArguments: true,
+      wrapped: true,
     };
   }
   return {
@@ -576,6 +590,7 @@ function buildOpenCodeServeLaunchSpec(args: OpenCodeServerLaunchArgs): OpenCodeS
     env: args.env,
     useShell: false,
     windowsVerbatimArguments: false,
+    wrapped: false,
   };
 }
 
@@ -615,6 +630,7 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
 
   let output = "";
   let resolved = false;
+  let handedOver = false;
   const exited = new Promise<void>((resolve) => {
     if (proc.exitCode !== null || proc.signalCode !== null) resolve();
     else proc.once("exit", () => resolve());
@@ -626,12 +642,49 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
   return await new Promise<OpenCodeServerInstance>((resolve, reject) => {
     // Set once startup ended either way, so a deadline already in flight can't act after it.
     let startupEnded = false;
+    let lookupTimer: ReturnType<typeof setTimeout> | null = null;
+    let lookupAbort: AbortController | null = null;
+    const clearLookup = (): void => {
+      if (lookupTimer) {
+        clearTimeout(lookupTimer);
+        lookupTimer = null;
+      }
+      lookupAbort?.abort();
+      lookupAbort = null;
+    };
     const cleanupStartup = (): void => {
       startupEnded = true;
       clearTimeout(timeoutId);
+      clearLookup();
       proc.stdout?.off("data", onStdout);
       proc.stderr?.off("data", onStderr);
       proc.off("error", onError);
+    };
+
+    const completeStart = (url: string, listenerPid: number | null): void => {
+      if (startupEnded) return;
+      cleanupStartup();
+      handedOver = true;
+      resolve({
+        url,
+        pid: listenerPid,
+        close() {
+          terminateOpenCodeServerProcesses(proc, listenerPid);
+          // Leave the registry record until the child actually exits so an
+          // incomplete async Windows tree-kill can still be reaped on next boot.
+          if (proc.pid && (proc.exitCode !== null || proc.signalCode !== null)) {
+            removeManagedServerRecord(proc.pid);
+          }
+        },
+        onExit(handler) {
+          if (exitError) {
+            const error = exitError;
+            queueMicrotask(() => handler(error));
+            return;
+          }
+          exitHandlers.push(handler);
+        },
+      });
     };
 
     // A failed attempt keeps the config file: the port-conflict retry launches
@@ -639,22 +692,19 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     const fail = (error: Error): void => {
       cleanupStartup();
       stopChildProcess(proc);
-      if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: true });
+      if (proc.pid && (proc.exitCode !== null || proc.signalCode !== null)) {
+        removeManagedServerRecord(proc.pid, { keepConfig: true });
+      }
       reject(error);
     };
 
-    const timedOut = (): void => fail(new OpenCodeStartTimeoutError(args.startTimeoutMs, output, exited));
+    const timedOut = (): void => fail(new OpenCodeStartTimeoutError(args.startTimeoutMs, output, exited, resolved));
     // After a frozen event loop the deadline timer runs before the poll phase
     // reads the pipe, so a server that printed its listen line during the
-    // freeze would lose to it. One I/O turn first lets that line land; a
-    // listener lookup it started then gets a short grace, not forever.
-    let timeoutId = setTimeout(() => {
+    // freeze would lose to it. One I/O turn first lets that line land.
+    const timeoutId = setTimeout(() => {
       setImmediate(() => {
-        if (startupEnded) return;
-        if (resolved) {
-          timeoutId = setTimeout(timedOut, LISTENER_LOOKUP_GRACE_MS);
-          return;
-        }
+        if (startupEnded || resolved) return;
         timedOut();
       });
     }, args.startTimeoutMs);
@@ -670,39 +720,31 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
         const url = parseOpenCodeServerListenUrl(line);
         if (!url) continue;
         resolved = true;
-        // Stop reading output; the startup deadline stays armed until the
-        // listener lookup below settles.
+        // The server is already listening: disarm the start deadline so a slow
+        // listener-PID lookup can never kill a healthy server.
+        clearTimeout(timeoutId);
         proc.stdout?.off("data", onStdout);
         proc.stderr?.off("data", onStderr);
         // Keep draining the pipes: a full stdout buffer blocks the server.
         proc.stdout?.resume();
         proc.stderr?.resume();
-        // On Windows the listener lookup is a full process listing, run off
-        // the event loop; the server can exit meanwhile, which `onExit`
-        // then reports to a handler added after the fact. A lookup that
-        // outlasts the deadline loses to it, like a slow start does.
-        void resolveOpenCodeListenerPidAsync(args.port)
+        // Direct native spawns (packaged opencode.exe on Windows, native
+        // binaries on macOS/Linux) already own the listener PID in `proc.pid`;
+        // only a Windows wrapper shim (`.cmd`/`.bat`) needs a child lookup.
+        if (!launchSpec.wrapped) {
+          completeStart(url, proc.pid ?? null);
+          return;
+        }
+        lookupAbort = new AbortController();
+        lookupTimer = setTimeout(() => {
+          lookupAbort?.abort();
+          completeStart(url, proc.pid ?? null);
+        }, LISTENER_LOOKUP_GRACE_MS);
+        lookupTimer.unref?.();
+        void resolveOpenCodeListenerPidAsync(args.port, { signal: lookupAbort.signal })
           .catch(() => null)
           .then((found) => {
-            if (startupEnded) return;
-            cleanupStartup();
-            const listenerPid = found ?? proc.pid ?? null;
-            resolve({
-              url,
-              pid: listenerPid,
-              close() {
-                terminateOpenCodeServerProcesses(proc, listenerPid);
-                if (proc.pid) removeManagedServerRecord(proc.pid);
-              },
-              onExit(handler) {
-                if (exitError) {
-                  const error = exitError;
-                  queueMicrotask(() => handler(error));
-                  return;
-                }
-                exitHandlers.push(handler);
-              },
-            });
+            completeStart(url, found ?? proc.pid ?? null);
           });
         return;
       }
@@ -714,8 +756,8 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
     };
 
     proc.on("exit", (code, signal) => {
-      if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: !resolved });
-      if (!resolved) {
+      if (proc.pid) removeManagedServerRecord(proc.pid, { keepConfig: !handedOver });
+      if (!handedOver) {
         cleanupStartup();
         let message = `Server exited with code ${code}`;
         if (output.trim()) message += `\nServer output: ${output}`;
@@ -745,7 +787,9 @@ async function launchOpenCodeServerWithRetry(
   const binaryPath = resolveOpenCodeBinaryPath();
   let portConflicts = 0;
   let slowStartRetried = false;
+  let attempts = 0;
   for (;;) {
+    attempts += 1;
     const port = await findAvailablePort();
     protectedLaunchPorts.add(port);
     const startTimeoutMs = slowStartRetried ? OPEN_CODE_SERVER_SLOW_START_TIMEOUT_MS : OPEN_CODE_SERVER_START_TIMEOUT_MS;
@@ -758,22 +802,53 @@ async function launchOpenCodeServerWithRetry(
           port,
           timeoutMs: startTimeoutMs,
           willRetry: !slowStartRetried,
+          sawListenLine: error.sawListenLine,
+          outputChars: error.outputChars,
           output: error.outputTail || null,
         });
         // One longer try, not a failed turn: the slow start is almost always the machine, not OpenCode.
         if (!slowStartRetried) {
           slowStartRetried = true;
           // The stopped server may still hold OpenCode's database: let it go first, briefly.
+          let exitWaitTimer: ReturnType<typeof setTimeout> | null = null;
           await Promise.race([
             error.exited,
-            new Promise<void>((resolve) => { setTimeout(resolve, TIMED_OUT_SERVER_EXIT_WAIT_MS).unref?.(); }),
+            new Promise<void>((resolve) => {
+              exitWaitTimer = setTimeout(resolve, TIMED_OUT_SERVER_EXIT_WAIT_MS);
+              exitWaitTimer.unref?.();
+            }),
           ]);
+          if (exitWaitTimer) clearTimeout(exitWaitTimer);
           continue;
         }
       }
       // A port taken meanwhile gets a fresh one, a few times; anything else ends the start.
       if (!isPortConflict(error) || ++portConflicts >= PORT_RETRY_ATTEMPTS) {
-        throw toOpenCodeLaunchError(error, { port, binaryPath });
+        const launchError = toOpenCodeLaunchError(error, { port, binaryPath });
+        // Report actionable launch defects once here: detached chat sends and
+        // background probes swallow errors without hitting RPC/IPC capture,
+        // while `markReportedToSentry` prevents duplicate issues on RPC/IPC hops.
+        if (!expectedErrorKind(launchError)) {
+          captureError(launchError, {
+            tags: {
+              area: "opencode",
+              "opencode.diagnostic": launchError.diagnostic.kind,
+              platform: process.platform,
+            },
+            extra: {
+              port,
+              attempts,
+              slowStartRetried,
+              portConflicts,
+              ...(error instanceof OpenCodeStartTimeoutError
+                ? { sawListenLine: error.sawListenLine, outputChars: error.outputChars }
+                : {}),
+            },
+            fingerprint: ["opencode", "server_launch", launchError.diagnostic.kind, process.platform],
+          });
+          if (isSentryActive()) markReportedToSentry(launchError);
+        }
+        throw launchError;
       }
     }
   }
@@ -847,70 +922,100 @@ function scheduleIdleShutdown(entry: OpenCodeServerEntry, logger?: Logger | null
  * new stream is up, so a chat with an open turn can reconcile what it missed.
  */
 function ensureEventStream(entry: OpenCodeServerEntry, logger?: Logger | null): void {
-  if (entry.streamRunning || entry.closed) return;
+  if (entry.streamRunning || entry.closed || entry.listeners.size === 0) return;
   entry.streamRunning = true;
   void (async () => {
     let backoffMs = EVENT_STREAM_RETRY_MIN_MS;
     let hadGap = false;
-    while (!entry.closed) {
-      const abort = new AbortController();
-      entry.streamAbort = abort;
-      let lastActivityAt = Date.now();
-      let sawActivity = false;
-      let stalled = false;
-      const watchdog = setInterval(() => {
-        if (Date.now() - lastActivityAt < (sawActivity ? EVENT_STREAM_SILENCE_MS : EVENT_STREAM_FIRST_ACTIVITY_MS)) return;
-        stalled = true;
-        logger?.warn("opencode.event_stream_stalled", { profile: entry.key, sawActivity });
-        abort.abort();
-      }, EVENT_STREAM_WATCHDOG_TICK_MS);
-      watchdog.unref?.();
-      const onActivity = () => {
-        sawActivity = true;
-        lastActivityAt = Date.now();
-      };
-      try {
-        for await (const event of entry.client.event.subscribe({ signal: abort.signal, onActivity })) {
-          if (event.type === "server.connected") {
-            backoffMs = EVENT_STREAM_RETRY_MIN_MS;
-            if (hadGap) {
-              hadGap = false;
-              for (const listener of [...entry.listeners]) {
-                try {
-                  listener.onReconnected?.();
-                } catch (error) {
-                  logger?.warn("opencode.event_listener_failed", { phase: "reconnected", error: String(error) });
+    let consecutiveStalls = 0;
+    try {
+      while (!entry.closed && entry.listeners.size > 0) {
+        const abort = new AbortController();
+        entry.streamAbort = abort;
+        let lastActivityAt = Date.now();
+        let sawActivity = false;
+        let stalled = false;
+        const watchdog = setInterval(() => {
+          if (entry.closed || abort.signal.aborted || entry.listeners.size === 0) {
+            clearInterval(watchdog);
+            abort.abort();
+            return;
+          }
+          if (Date.now() - lastActivityAt < (sawActivity ? EVENT_STREAM_SILENCE_MS : EVENT_STREAM_FIRST_ACTIVITY_MS)) return;
+          clearInterval(watchdog);
+          stalled = true;
+          consecutiveStalls += 1;
+          logger?.warn("opencode.event_stream_stalled", {
+            profile: entry.key,
+            sawActivity,
+            consecutiveStalls,
+          });
+          if (consecutiveStalls >= EVENT_STREAM_STALL_REPORT_THRESHOLD && !entry.reportedStallIssue && !entry.closed && entry.listeners.size > 0) {
+            entry.reportedStallIssue = true;
+            captureProblem("OpenCode event stream stalled", {
+              level: "warning",
+              tags: { area: "opencode", platform: process.platform },
+              extra: { profile: entry.key, consecutiveStalls, sawActivity },
+              fingerprint: ["opencode", "event_stream_stalled", process.platform],
+            });
+          }
+          abort.abort();
+        }, EVENT_STREAM_WATCHDOG_TICK_MS);
+        watchdog.unref?.();
+        const onActivity = () => {
+          sawActivity = true;
+          lastActivityAt = Date.now();
+          consecutiveStalls = 0;
+        };
+        try {
+          for await (const event of entry.client.event.subscribe({ signal: abort.signal, onActivity })) {
+            onActivity();
+            if (event.type === "server.connected") {
+              backoffMs = EVENT_STREAM_RETRY_MIN_MS;
+              if (hadGap) {
+                hadGap = false;
+                for (const listener of [...entry.listeners]) {
+                  try {
+                    listener.onReconnected?.();
+                  } catch (error) {
+                    logger?.warn("opencode.event_listener_failed", { phase: "reconnected", error: String(error) });
+                  }
                 }
               }
+              continue;
             }
-            continue;
-          }
-          for (const listener of [...entry.listeners]) {
-            try {
-              listener.onEvent(event);
-            } catch (error) {
-              logger?.warn("opencode.event_listener_failed", {
-                type: event.type,
-                error: error instanceof Error ? error.message : String(error),
-              });
+            for (const listener of [...entry.listeners]) {
+              try {
+                listener.onEvent(event);
+              } catch (error) {
+                logger?.warn("opencode.event_listener_failed", {
+                  type: event.type,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
             }
           }
+        } catch (error) {
+          if (entry.closed || (abort.signal.aborted && !stalled)) break;
+          logger?.warn("opencode.event_stream_error", {
+            profile: entry.key,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          clearInterval(watchdog);
         }
-      } catch (error) {
-        if (entry.closed || (abort.signal.aborted && !stalled)) break;
-        logger?.warn("opencode.event_stream_error", {
-          profile: entry.key,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        clearInterval(watchdog);
+        if (entry.closed || entry.listeners.size === 0) break;
+        hadGap = true;
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, EVENT_STREAM_RETRY_MAX_MS);
       }
-      if (entry.closed) break;
-      hadGap = true;
-      await new Promise((resolve) => setTimeout(resolve, backoffMs));
-      backoffMs = Math.min(backoffMs * 2, EVENT_STREAM_RETRY_MAX_MS);
+    } finally {
+      entry.streamRunning = false;
+      if (!entry.closed && entry.listeners.size > 0) {
+        // A listener joined while the loop was tearing down.
+        ensureEventStream(entry, logger);
+      }
     }
-    entry.streamRunning = false;
   })();
 }
 
@@ -919,7 +1024,19 @@ async function startEntry(args: {
   config: OpenCodeServerConfig;
   logger?: Logger | null;
 }): Promise<OpenCodeServerEntry> {
-  await recoverManagedOpenCodeOrphans({ logger: args.logger });
+  // Let fast orphan recovery finish before spawning (avoiding DB lock contention),
+  // but never stall server startup behind a slow Windows WMI query: recovery
+  // continues in the background while `protectedLaunchPorts` guards this start.
+  const recovery = recoverManagedOpenCodeOrphans({ logger: args.logger }).catch(() => undefined);
+  let recoveryWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  await Promise.race([
+    recovery,
+    new Promise<void>((resolve) => {
+      recoveryWaitTimer = setTimeout(resolve, ORPHAN_RECOVERY_START_WAIT_MS);
+      recoveryWaitTimer.unref?.();
+    }),
+  ]);
+  if (recoveryWaitTimer) clearTimeout(recoveryWaitTimer);
   const paths = resolveAdeOpenCodeIsolationPaths();
   ensureOpenCodeIsolationDirs(paths);
   const configFile = profileConfigFile(paths, args.profile.key);
@@ -957,6 +1074,7 @@ async function startEntry(args: {
     listeners: new Set(),
     streamAbort: null,
     streamRunning: false,
+    reportedStallIssue: false,
     startedAt: Date.now(),
     lastUsedAt: Date.now(),
   };
@@ -1009,6 +1127,7 @@ function buildLease(
       return () => {
         entry.listeners.delete(listener);
         ownListeners.delete(listener);
+        if (entry.listeners.size === 0) entry.streamAbort?.abort();
       };
     },
     updateConfig(config) {
@@ -1025,6 +1144,7 @@ function buildLease(
       released = true;
       for (const listener of ownListeners) entry.listeners.delete(listener);
       ownListeners.clear();
+      if (entry.listeners.size === 0) entry.streamAbort?.abort();
       entry.refCount = Math.max(0, entry.refCount - 1);
       entry.lastUsedAt = Date.now();
       // Paired with `opencode.server_acquired`: without it, the start of the

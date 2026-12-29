@@ -11,7 +11,7 @@
  * breadcrumb for whatever fails next.
  */
 import { app, BrowserWindow, ipcMain, powerMonitor } from "electron";
-import { addSentryBreadcrumb, captureError, captureProblem } from "../../shared/sentry/capture";
+import { addSentryBreadcrumb, captureError, captureProblem, wasReportedToSentry } from "../../shared/sentry/capture";
 import { adeActionAccess, isBackgroundAdeWrite } from "../../shared/adeActionAccess";
 import { expectedErrorKind } from "../../shared/expectedError";
 import { parseCodedErrorMessage } from "../../shared/codedError";
@@ -394,7 +394,7 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           });
           throw error;
         }
-        if (!isExpectedFailure(error)) {
+        if (!isExpectedFailure(error) && !wasReportedToSentry(error)) {
           const errorName = error instanceof Error ? error.name : "unknown";
           const code = parseCodedErrorMessage(error).code ?? null;
           const runtimeAction = RUNTIME_ACTION_CHANNELS.has(channel);
