@@ -1,5 +1,5 @@
 import type { OpenProjectBinding } from "../../shared/types";
-import { activeCloudRunnerForChat, adeCloudInstanceIdForBinding } from "./adeCloudLaneIndex";
+import { activeCloudRunnerForSession, adeCloudInstanceIdForBinding, recentRunnerMachineKeys } from "./adeCloudLaneIndex";
 import { cloudAccountGeneration, cloudAccountNow, cloudAccountPhonePricedNow } from "./cloudAccountStore";
 import { cloudPhoneHeldBy } from "./cloudPhoneLive";
 import { noteChatCardAnchor, notePersonActive } from "./sponsoredPresence";
@@ -48,16 +48,43 @@ export function noteCloudAdsSent(target: CloudAdsProofTarget, sessionId: string,
   })().catch(() => undefined);
 }
 
+/** The sending session context a proof outside the composer uses to find its real lane and recent runner. */
+export type CloudAdsProofSessionContext = {
+  /** The session's real lane id. Never a personal chat's internal workspace lane. */
+  laneId?: string | null;
+  /** A personal chat passes its surface so a lane runner is never used. */
+  surface?: "work" | "automation" | "personal" | null;
+  /** The session's own DAEX Cloud computer, which covers it instead of a runner. */
+  ownCloudInstanceId?: string | null;
+  recentMachineKeys?: readonly string[] | null;
+  remoteWork?: readonly { machineKey?: string | null; lastStartedAt?: string | null }[] | null;
+};
+
 /**
  * The proof for a person's send made outside the chat pane's own composer (a
  * tool's start screen, a code block's output, an answer row, a new chat's
- * first message): the chat's computer from its pin, the iPhone it holds.
+ * first message): the chat's computer from its pin, one active runner bound to
+ * the session's real lane (or its legacy chat runner), the iPhone it holds.
+ * Without a real lane id only a legacy chat-owned runner is eligible.
  */
-export function noteCloudAdsSentInChat(pin: OpenProjectBinding | null | undefined, sessionId: string, messageId: string | null): void {
+export function noteCloudAdsSentInChat(
+  pin: OpenProjectBinding | null | undefined,
+  sessionId: string,
+  messageId: string | null,
+  context?: CloudAdsProofSessionContext,
+): void {
+  // A Cloud chat covers its own computer: never also claim a borrowed runner for the same send.
+  const ownCloudInstanceId = adeCloudInstanceIdForBinding(pin) ?? context?.ownCloudInstanceId ?? null;
+  const runner = activeCloudRunnerForSession({
+    chatId: sessionId,
+    laneId: context?.surface === "personal" ? null : context?.laneId,
+    ownCloudInstanceId,
+    recentMachineKeys: context?.recentMachineKeys ?? recentRunnerMachineKeys(context?.remoteWork),
+  });
   noteCloudAdsSent(
     {
       sessionId,
-      instanceId: adeCloudInstanceIdForBinding(pin) ?? activeCloudRunnerForChat(sessionId)?.instanceId ?? null,
+      instanceId: ownCloudInstanceId ?? runner?.instanceId ?? null,
       phoneId: cloudAccountPhonePricedNow() ? cloudPhoneHeldBy(sessionId) : null,
     },
     sessionId,
@@ -78,14 +105,19 @@ const PERSON_START_PROOF_WAIT_MS = 1_500;
  * most 1.5 s and never throws: a lost proof only means full price until the
  * first message.
  */
-export async function noteCloudPersonStart(instanceId: string | null | undefined): Promise<void> {
+export async function noteCloudPersonStart(instanceId: string | null | undefined, chatId?: string | null): Promise<void> {
   if (!instanceId || !cloudAccountNow()?.pricing) return;
   const send = window.ade?.cloud?.sponsoredStarted;
   if (!send) return;
+  const sendingChatId = typeof chatId === "string" ? chatId.trim() : "";
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
-      send({ instanceId, startId: crypto.randomUUID() }).catch(() => undefined),
+      send({
+        instanceId,
+        startId: crypto.randomUUID(),
+        ...(sendingChatId ? { chatId: sendingChatId } : {}),
+      }).catch(() => undefined),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, PERSON_START_PROOF_WAIT_MS); }),
     ]);
   } catch {

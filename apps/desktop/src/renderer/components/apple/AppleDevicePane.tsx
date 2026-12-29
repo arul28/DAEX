@@ -953,7 +953,7 @@ function AppleDevicePaneOnMachine({
           wakeSeqRef.current === seq
           && runtimePinRef.current.key === pinKey
           && wakePinKeyRef.current === pinKey;
-        void noteCloudPersonStart(instanceId)
+        void noteCloudPersonStart(instanceId, sessionId)
           .then(() => machineAction({ instanceId, action: "wake" }))
           .then((result) => {
             refreshCloudMachines();
@@ -980,7 +980,7 @@ function AppleDevicePaneOnMachine({
       }
     }
     // `reinstall` has nothing to press: the sentence IS the instruction.
-  }, [refreshList, restart, stream]);
+  }, [refreshList, restart, sessionId, stream]);
 
   /* ── viewport ──────────────────────────────────────────────────────────── */
 

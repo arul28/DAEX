@@ -3,6 +3,7 @@ import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSpon
 import type { GravityEnv } from "./gravity";
 import { isMeteredStatus } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettings } from "./settings";
+import { sidebarBorrowedRunnerAllowed } from "./runnerMembership";
 import { isTester } from "./sponsoredSwitch";
 import { TURN_TTL_MS } from "./sponsoredTurns";
 import { withBotLinks, type AccountRow, type ComputerRow } from "./store";
@@ -475,15 +476,33 @@ export async function owedSidebarCard(
   ]);
   const eligibleComputers = pricedComputers.filter(({ decision, twoPrices }) =>
     twoPrices && decision.reason !== "cli_session" && decision.reason !== "automation" && decision.reason !== "outside_agent");
+  const allowedComputers = (await Promise.all(eligibleComputers.map(async (entry) => {
+    const computer = entry.computer;
+    if (!computer.runner_lane_id && !computer.runner_chat_id) return entry;
+    return await sidebarBorrowedRunnerAllowed(env, userId, computer, now) ? entry : null;
+  }))).filter((entry): entry is (typeof eligibleComputers)[number] => entry != null);
   const eligiblePhones = pricedPhones.filter(({ twoPrices }) => twoPrices);
   type DueCandidate = { kind: "computer"; computer: ComputerRow; until: number | null } | { kind: "phone"; phoneId: string; until: number | null };
   const dueCandidates: DueCandidate[] = [
-    ...eligibleComputers.filter(({ until }) => until == null || until - now <= leadMs).map(({ computer, until }) => ({ kind: "computer" as const, computer, until })),
+    ...allowedComputers.filter(({ until }) => until == null || until - now <= leadMs).map(({ computer, until }) => ({ kind: "computer" as const, computer, until })),
     ...eligiblePhones.filter(({ until }) => until == null || until - now <= leadMs).map(({ phoneId, until }) => ({ kind: "phone" as const, phoneId, until })),
   ].sort((a, b) => (a.until ?? -Infinity) - (b.until ?? -Infinity));
   const winner = dueCandidates[0];
   if (winner) {
     if (winner.kind === "computer") {
+      if (winner.computer.runner_lane_id) {
+        // Shared runner: never expose the internal original actor as the borrowed chat; the card is under its sidebar key.
+        return {
+          owed: {
+            kind: "computer",
+            instanceId: winner.computer.instance_id,
+            phoneId: null,
+            chatId: `sidebar:${winner.computer.instance_id}`,
+            laneName: null,
+            count: dueCandidates.length,
+          },
+        };
+      }
       if (winner.computer.runner_chat_id) {
         return {
           owed: {
@@ -528,7 +547,7 @@ export async function owedSidebarCard(
     };
   }
   const soonest = Math.min(
-    ...eligibleComputers.map(({ until }) => (until ?? now) - leadMs - now),
+    ...allowedComputers.map(({ until }) => (until ?? now) - leadMs - now),
     ...eligiblePhones.map(({ until }) => (until ?? now) - leadMs - now),
   );
   return { retryInMs: Number.isFinite(soonest) ? Math.min(ROUTED_MAX_RETRY_MS, Math.max(60_000, Math.ceil(soonest))) : ROUTED_IDLE_RETRY_MS };

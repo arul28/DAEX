@@ -1,3 +1,5 @@
+import { routeRunnerMembership } from "./runnerMembership";
+import { laneRunnerReleaseStatements } from "./laneRunnerStatements";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { tightUnverifiedCreates, unverifiedLimit } from "./unverifiedBackstop";
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, newComputerFullRateMilli, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
@@ -46,14 +48,18 @@ import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
 import {
+  LAUNCH_RUNNER_CHAT_ACTOR_SQL,
   LAUNCH_RUNNER_CHAT_SQL,
+  LIVE_LANE_RUNNER_OF_LAUNCH_SQL,
   LIVE_RUNNER_OF_LAUNCH_SQL,
   RUNNER_HAS_COMPUTER_MESSAGE,
   chatsOnLiveComputers,
   handleRunnerChatMove,
+  liveLaneRunnerOfLaunchBinds,
   liveRunnerOfLaunchBinds,
   releaseBorrowedComputersForDeletedComputer,
   releaseBorrowedComputersForLane,
+  runnerFactsOfComputer,
   runnerMetadataOf,
   type CloudRunnerFacts,
 } from "./runnerComputers";
@@ -142,7 +148,7 @@ import { WORK_CHANGED_CODE, deleteThroughGate, tookItsPlace } from "./deleteGate
 import { BACKUP_INCOMPLETE_CODE, BACKUP_NOT_CURRENT_CODE, unfreezeComputer, type DeleteRefusal } from "./deleteSave";
 import { keepForgottenLaneStatements, markRestedWithBackups, removeCopiesOfMovedLane, routeLaneBackups } from "./laneBackups";
 import { routeDeletedLanes } from "./deletedLanes";
-import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived } from "./laneArchive";
+import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, routeRunnerLane } from "./laneArchive";
 import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, dropAfterSteps } from "./computerDeleteAfter";
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
@@ -1095,12 +1101,15 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const botId = args.bot?.botId ?? null;
   const liveBot = botId ? { sql: LIVE_BOT_COMPUTER_SQL, binds: liveBotComputerBinds(account.user_id, botId, args.moveFromInstanceId, args.now) } : null;
   const botGuard = liveBot && !args.bot?.legacyCto ? { sql: `and not ${liveBot.sql}`, binds: liveBot.binds } : { sql: "", binds: [] };
-  // One live runner computer per (chat, OS), in this same write (a move leaves its source out).
+  // One live runner computer per (owner, OS), in this same write (a move leaves its source out).
+  // A lane owner checks its lane launch/link only; a legacy chat owner checks `lane_id is null` chat rows only.
   const runnerChatId = args.runner?.chatId ?? null;
+  const runnerLaneId = args.runner?.laneId ?? null;
   const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
-  const liveRunner = runnerChatId
-    ? { sql: LIVE_RUNNER_OF_LAUNCH_SQL, binds: liveRunnerOfLaunchBinds(args.requestId, account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
-    : null;
+  const liveRunner = !runnerChatId ? null
+    : runnerLaneId
+      ? { sql: LIVE_LANE_RUNNER_OF_LAUNCH_SQL, binds: liveLaneRunnerOfLaunchBinds(args.requestId, account.user_id, runnerLaneId, runnerOs, args.moveFromInstanceId, args.now) }
+      : { sql: LIVE_RUNNER_OF_LAUNCH_SQL, binds: liveRunnerOfLaunchBinds(args.requestId, account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) };
   const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
   // A move's source as it is now, not as it was read: in no other move or job, and no resize or delete on its way, nor an
   // update of an app's move (a server's waits one out in its `wake`).
@@ -1153,11 +1162,18 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
   }
   if (liveRunner && runnerChatId) {
+    const actorSql = runnerLaneId ? LAUNCH_RUNNER_CHAT_ACTOR_SQL : LAUNCH_RUNNER_CHAT_SQL;
     batchStatements.push(env.DB.prepare(`
-      insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
-      select ?, ?, ${LAUNCH_RUNNER_CHAT_SQL}, ?, ?
+      insert into cloud_chat_runners (instance_id, user_id, chat_id, lane_id, generation, project_origin, created_at)
+      select ?, ?, ${actorSql}, ?, ?, ?, ?
       where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
-    `).bind(pendingId, account.user_id, args.requestId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+    `).bind(
+      pendingId, account.user_id,
+      args.requestId, account.user_id, runnerChatId,
+      runnerLaneId, args.runner?.generation ?? 1, args.runner?.projectOrigin ?? null, args.now,
+      pendingId, account.user_id,
+      ...liveRunner.binds,
+    ));
   }
   const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
@@ -1593,7 +1609,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const sentMetadata = clientMetadataOf(body.metadata);
   // Bot, runner, and copy provenance come from the server only, never raw create metadata.
   if (sentMetadata) delete sentMetadata.ade_copied_from;
-  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner) } : null;
+  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner as CloudRunnerFacts | null | undefined) } : null;
   const requestedEnv = stringMap(body.env, MAX_ENV_ENTRIES);
   const publicPorts = onlyWakePorts(body.publicPorts);
   if (!clientMetadata || !requestedEnv || !publicPorts) return refused(badRequest(UNREADABLE_REQUEST_MESSAGE));
@@ -1713,7 +1729,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
-  let runner: CloudRunnerFacts | null = extras.runner ?? null;
+  let runner: CloudRunnerFacts | null = (extras.runner as CloudRunnerFacts | null | undefined) ?? null;
   if (isMove) {
     const source = typeof body.moveFromInstanceId === "string" ? await ownedComputer(env, userId, body.moveFromInstanceId) : null;
     if (!source) return refused(notFound());
@@ -1750,7 +1766,16 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
       // A launched one's own name goes on the new computer too. A CTO's from before Scouts carries its older mark (`make` in moves.ts).
       if (bot.launched) Object.assign(metadata, botMetadataOf({ botId: source.bot_id, projectOrigin: bot.projectOrigin }));
     }
-    if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
+    // A runner's ownership follows the move, with the next workspace generation.
+    if (source.runner_chat_id || source.runner_lane_id) {
+      runner = {
+        chatId: source.runner_chat_id ?? "",
+        laneId: source.runner_lane_id ?? null,
+        projectOrigin: source.runner_project_origin ?? null,
+        generation: (source.runner_generation ?? 1) + 1,
+      };
+      Object.assign(metadata, runnerMetadataOf(runner));
+    }
     const tooBig = holdRefusal(source, size, diskGb);
     if (tooBig) return refused(refuse(tooBig));
   }
@@ -2834,6 +2859,13 @@ export async function deleteComputerAsAsked(
   const restedAt = typeof body.onlyIfRestedAt === "number" && Number.isFinite(body.onlyIfRestedAt) ? body.onlyIfRestedAt : null;
   const onlyIfSaved = keepLane?.onlyIfSaved === true || restedAt != null;
   const reason = shortText(body.reason, 200) ?? (keepLane ? "freed" : "user");
+  // A legacy app deletes a chat's borrowed computer itself with `who: "chat <id>"`; lane-owned runners are shared
+  // property and must never be released by that chat cleanup (or by the server's chat-deleted release path).
+  const scopedRelease = origin === "system" && released != null && reason === "lane_deleted";
+  if (computer.runner_lane_id && !scopedRelease && (released != null || reason === "chat_deleted" || /^chat \S+$/.test(who ?? ""))) {
+    logCloud("cloud.runner_lane_chat_delete_refused", { userId: computer.user_id, instanceId: computer.instance_id, who, reason });
+    return fail("runner_shared_by_lane", "This runner is shared by a lane and can't be deleted by a chat.", 409);
+  }
   // "Delete anyway" of a computer the idle cleanup couldn't save, from an app that doesn't send `withoutCopy` there: it keeps
   // the lane and names no branch, or keeps the chats of a computer with no lane. The person read why DAEX keeps it.
   const deletesHeld = computer.idle_held_at != null && !onlyIfSaved && (keepLane ? !shortText(keepLane.branchRef, 300) : body.keepChats === true && !computer.lane_id);
@@ -2849,7 +2881,7 @@ export async function deleteComputerAsAsked(
   const dropSavedData = async (): Promise<void> => {
     if (afterOptions.keepChats) return;
     const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
-    if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
+    if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user", now);
   };
   // Both an agent deleting its own computer and an older app releasing a chat's borrowed computer send
   // `reason: "user"`. Only the chat marker distinguishes them from a person's delete, which can omit `who`.
@@ -2877,7 +2909,7 @@ export async function deleteComputerAsAsked(
     keepLane: keepLane ? { reason: "freed", branch: shortText(keepLane.branchRef, 300), required: true } : null,
     after,
     // Often deleted when nobody looks any more: one the provider refuses is the sweep's to finish.
-    owe: released != null || computer.runner_chat_id != null,
+    owe: released != null || computer.runner_chat_id != null || computer.runner_lane_id != null,
   }).catch(async (error: unknown) => {
     if (reason === "moved") {
       await handOverEditsOfLeftComputer(env, computer);
@@ -3040,7 +3072,8 @@ async function buildInstancesPayload(
       }
     }
   }
-  const borrowingChats = rows.flatMap((row) => row.runner_chat_id ?? []);
+  // A lane-owned runner is never a chat's property: no runnerChatInstanceIds on its list row.
+  const borrowingChats = rows.flatMap((row) => !row.runner_lane_id && row.runner_chat_id ? [row.runner_chat_id] : []);
   const [personStopped, chatComputers] = await Promise.all([
     macsStoppedByPerson(env, [...rowById.values()]),
     borrowingChats.length
@@ -3059,7 +3092,7 @@ async function buildInstancesPayload(
         // Unread spend is left out, never shown as 0.
         const spend = spent ? computerSpendFacts(row, spent.get(instance.id), now) : {};
         if (macHidden && row && isMacRow(row)) return { ...hiddenMacInstance(row), ...spend };
-        const chatPlace = row?.runner_chat_id && chatComputers ? { runnerChatInstanceIds: chatComputers.get(row.runner_chat_id) ?? [] } : {};
+        const chatPlace = row?.runner_chat_id && !row.runner_lane_id && chatComputers ? { runnerChatInstanceIds: chatComputers.get(row.runner_chat_id) ?? [] } : {};
         return { ...withUseFacts(withUpdateFacts(instance, row, targets), row, personStopped.has(instance.id)), ...spend, ...chatPlace };
       }),
   };
@@ -3330,7 +3363,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const metadata: Record<string, string> = {
       ...sent,
       ...botMetadataOf(computer.bot_id ? { botId: computer.bot_id, projectOrigin: computer.bot_project_origin ?? null } : null),
-      ...runnerMetadataOf(computer.runner_chat_id ? { chatId: computer.runner_chat_id, projectOrigin: computer.runner_project_origin ?? null } : null),
+      ...runnerMetadataOf(runnerFactsOfComputer(computer)),
       [CLOUD_ENV_METADATA]: cloudEnvironmentOf(env),
     };
     await provider.setInstanceMetadata(computer.instance_id, metadata);
@@ -4203,6 +4236,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil, provider);
   }
   if (path === CLOUD_PATHS.runnerChatsArchived) return routeRunnerChatsArchived(request, env, caller.userId, now);
+  if (path === CLOUD_PATHS.runnerMembership) return routeRunnerMembership(request, env, caller.userId, now);
+  if (path === CLOUD_PATHS.runnerLane) return routeRunnerLane(request, env, caller.userId, now);
   if (path === CLOUD_PATHS.runnerChat) return handleRunnerChatMove(request, env, caller.userId, now);
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
   if (path === CLOUD_PATHS.lanesWithoutComputer || path.startsWith(`${CLOUD_PATHS.lanesWithoutComputer}/`)) {
@@ -4213,7 +4248,10 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         throw new Error("The computers this lane's chats borrowed could not be released.");
       }
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.toMachineKey ?? null);
-      if (!keep) return keepForgottenLaneStatements(env, caller.userId, laneId, now);
+      if (!keep) return [
+        ...laneRunnerReleaseStatements(env, caller.userId, laneId, now, "kept"),
+        ...await keepForgottenLaneStatements(env, caller.userId, laneId, now),
+      ];
       return keep.keepBackups ? [] : removeCopiesOfMovedLane(env, caller.userId, laneId, now, keep.verifiedGit);
     }, () => macReaches(env, caller.userId));
   }

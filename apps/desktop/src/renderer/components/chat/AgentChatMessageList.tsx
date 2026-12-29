@@ -678,9 +678,12 @@ function SubagentAnswerUnsentNoticeRow({
   alreadySent: boolean;
   sessionId: string | null | undefined;
 }) {
-  const { pin, homePin } = useChatRuntimeScope();
+  const { pin, homePin, laneId } = useChatRuntimeScope();
   const api = useAgentChatApi();
-  const bound = useChatPaneScope() != null;
+  const paneScope = useChatPaneScope();
+  const bound = paneScope != null;
+  const proofSurface = paneScope?.kind === "personal" ? "personal" as const : undefined;
+  const proofLaneId = proofSurface === "personal" ? null : laneId;
   const [sendState, setState] = useState<"idle" | "sending" | "sent" | "failed">("idle");
   const state = alreadySent ? "sent" : sendState;
   const send = useLatestCallback(async () => {
@@ -690,7 +693,7 @@ function SubagentAnswerUnsentNoticeRow({
     try {
       const clientSendId = newClientSendId();
       await withChatPin(chatApiPin(pin, bound), (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
-      noteCloudAdsSentInChat(homePin, sessionId, clientSendId);
+      noteCloudAdsSentInChat(homePin, sessionId, clientSendId, { laneId: proofLaneId, surface: proofSurface });
       setState("sent");
     } catch {
       setState("failed");

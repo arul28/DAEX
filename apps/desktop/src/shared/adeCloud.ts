@@ -747,6 +747,11 @@ export type CloudMachine = {
   botId?: string;
   /** The local chat borrowing this computer as a runner, or null. */
   runnerChatId?: string | null;
+  /** Present instead of runnerChatId when sessions in a lane share this runner. */
+  runnerLaneId?: string | null;
+  runnerGeneration?: number;
+  /** The account is restarting this runner or moving its workspace. Both ends are unavailable. */
+  runnerBusy?: boolean;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
   /** The cloud computers the borrowing chat itself lives on (`CloudInstance.runnerChatInstanceIds`); absent when the server didn't say. */

@@ -336,7 +336,35 @@ def newest_conversations():
 `;
 
 /** `scouts`: the move takes along the DAEX Scouts that live on the computer (`MOVE_SCOUTS_PY`). An app's own move never asks for it. */
-export type MoveCommandOptions = { scouts?: boolean };
+export type MoveCommandOptions = { scouts?: boolean; runner?: boolean };
+
+/**
+ * Managed folder contents live outside ~/Projects. Bring the copy records and
+ * pending apply journals too. The caller retains the acknowledged base. Omit
+ * account data, incoming uploads, relay staging and the rebuildable index.
+ */
+const MOVE_RUNNER_PY = `
+def runner_parts():
+    for home in (".ade", ".daex"):
+        root = os.path.join(HOME, home, "remote-work")
+        if not real_dir(os.path.join(HOME, home)) or not real_dir(root):
+            continue
+        for family, key_length in (("folders", 24), ("targets", 64)):
+            parent = os.path.join(root, family)
+            if not real_dir(parent):
+                continue
+            for key in os.listdir(parent):
+                item = os.path.join(parent, key)
+                if len(key) != key_length or not re.fullmatch("[0-9a-f]+", key) or not real_dir(item):
+                    continue
+                parts = ["folder.json", "files"] if family == "folders" else ["workspace.json", "setup"]
+                if real_dir(os.path.join(item, "state")):
+                    parts.append("state/workspace-apply")
+                for part in parts:
+                    name = os.path.join(item, part)
+                    if real_dir(name) or real_file(name):
+                        yield "./" + os.path.relpath(name, HOME)
+`;
 
 /**
  * The Scouts' part of DAEX's own data, for a move of a computer that is home
@@ -423,7 +451,7 @@ SERVED = "${MOVE_SERVED_FILE}"
 if os.path.exists(SERVED):
     os.unlink(SERVED)
 
-${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}
+${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}${options.runner ? MOVE_RUNNER_PY : ""}
 def pack_history():
     """A gzipped archive of the newest conversations that fit and its entries, or (None, 0)."""
     archive = None
@@ -511,7 +539,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for data in ("./.ade/project-data", "./.daex/project-data"):
             if real_dir(os.path.join(HOME, data)):
                 send_tar([data + "/project_*", data + "/.lock*"], [data])
-${options.scouts ? `        for left, paths in scout_archives():
+${options.runner ? `        parts = list(runner_parts())
+        if parts:
+            send_tar([], parts)
+` : ""}${options.scouts ? `        for left, paths in scout_archives():
             send_tar(left, paths, WHOLE_PATH)
 ` : ""}        if history:
             try:
@@ -586,7 +617,7 @@ export function moveFitStartCommand(jobId: string, options: MoveCommandOptions =
   const script = `
 import glob, os, re, stat, subprocess
 HOME = "/home/node"
-${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}
+${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}${options.runner ? MOVE_RUNNER_PY : ""}
 SKIP = {os.path.join(HOME, name) for name in ${JSON.stringify(MOVE_LEFT_BEHIND)}}
 
 def measure(root):
@@ -636,7 +667,10 @@ ${options.scouts ? `def measure_listed(exclude, paths):
 ` : ""}total = measure(HOME)
 for data in (".ade", ".daex"):
     total += measure(os.path.join(HOME, data, "project-data"))
-${options.scouts ? `for left, paths in scout_archives():
+${options.runner ? `for part in runner_parts():
+    item = os.path.join(HOME, part)
+    total += measure(item) + 4096 if real_dir(item) else -(-os.path.getsize(item) // 4096) * 4096
+` : ""}${options.scouts ? `for left, paths in scout_archives():
     total += measure_listed(left, paths)
 ` : ""}try:
     for path in {path for _home, paths in newest_conversations() for path in paths}:

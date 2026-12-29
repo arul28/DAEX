@@ -782,6 +782,56 @@ describe("a push on a Mac it just started", () => {
     }
   });
 
+  it("allows a chat to reach its lane's shared runner while keeping legacy runners per-chat and unknown membership closed", async () => {
+    const originalFetch = globalThis.fetch;
+    const instances = [
+      { id: "inst-lane", name: "Lane Runner", status: "running", metadata: { ade_machine_key: "mk-lane" }, runnerLaneId: "lane-1", runnerChatId: null },
+      { id: "inst-chat", name: "Chat Runner", status: "running", metadata: { ade_machine_key: "mk-chat" }, runnerChatId: "chat-legacy" },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL): Promise<Response> => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/cloud/access")) {
+        return new Response(JSON.stringify({ enabled: true, readOnly: false }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("/cloud/instances")) {
+        return new Response(JSON.stringify({ data: instances }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(null, { status: 404 });
+    }));
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-lane-runner", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-lane-runner",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }), {
+        resolveRunnerLaneId: async (chat) => {
+          if (chat === "chat-a1" || chat === "chat-a2") return "lane-1";
+          if (chat === "chat-b1") return "lane-2";
+          if (chat === "chat-unknown") throw new Error("workspace membership unknown");
+          return null;
+        },
+      });
+      const laneRunner = { machineKey: "mk-lane", name: "Lane Runner", cloud: null };
+      const chatRunner = { machineKey: "mk-chat", name: "Chat Runner", cloud: null };
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-a1"))
+        .resolves.toEqual({ allowAutoClone: true, forbidWake: true, verifiedOwn: false });
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-a2"))
+        .resolves.toEqual({ allowAutoClone: true, forbidWake: true, verifiedOwn: false });
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-b1")).rejects.toThrow(/private DAEX Cloud computer/);
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-personal")).rejects.toThrow(/private DAEX Cloud computer/);
+      await expect(access.checkRemoteWorkTarget(laneRunner, null)).rejects.toThrow(/private DAEX Cloud computer/);
+      await expect(access.checkRemoteWorkTarget(laneRunner, "chat-unknown")).rejects.toThrow("workspace membership unknown");
+      await expect(access.checkRemoteWorkTarget(chatRunner, "chat-legacy"))
+        .resolves.toEqual({ allowAutoClone: true, forbidWake: true, verifiedOwn: false });
+      await expect(access.checkRemoteWorkTarget(chatRunner, "chat-a1")).rejects.toThrow(/private DAEX Cloud computer/);
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
   it.each<[string, { firstAfterMs: number | null; secondAfterMs: number | null }]>([
     ["never answers", { firstAfterMs: null, secondAfterMs: 0 }],
     ["answers slowly and the retry hangs", { firstAfterMs: 7_000, secondAfterMs: null }],

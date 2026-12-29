@@ -729,12 +729,37 @@ function machineCallScopeFor(
     return originUrl ? { kind: "repo", originUrl, orAnyProject: true } : { kind: "anyProject", originUrl: null };
   }
   const originUrl = localOriginUrl();
+  if (isDeviceOnlyRemoteWorkCall(method, params)) {
+    // Device-only and screen work needs no checkout or setup: prefer a checkout
+    // of this repository on the target when there is one, else any project it
+    // has (a borrowed runner's managed empty workspace project). Never auto-clone.
+    return { kind: "anyProject", originUrl };
+  }
   if (!originUrl) {
+    // A workspace-synced shell from a local-only folder has no origin to match:
+    // any project there can host its managed workspace (the source brain still
+    // binds the exact lane + folder). Other calls keep requiring an origin.
+    if (isWorkspaceSyncShellCall(method, params)) {
+      return { kind: "anyProject", originUrl: null };
+    }
     throw new CliUsageError(
       `This directory has no git origin, so ${BRAND.NAME} can't tell which project to use on the other machine. Pass --project <name|path|id>.`,
     );
   }
   return { kind: "repo", originUrl };
+}
+
+/** A shell/terminal call for code the source brain will sync live. */
+function isWorkspaceSyncShellCall(method: string, params: JsonObject | undefined): boolean {
+  const call = actionCallParts(method, params);
+  if (call?.name !== "run_ade_action" || (call.domain !== "pty" && call.domain !== "terminal")) return false;
+  return isRecord(call.args?.remoteWork) && call.args.remoteWork.workspaceSync === true;
+}
+
+/** A screen/device call that explicitly needs no repository checkout. */
+function isDeviceOnlyRemoteWorkCall(method: string, params: JsonObject | undefined): boolean {
+  const call = actionCallParts(method, params);
+  return call?.name === "run_ade_action" && isRecord(call.args?.remoteWork) && call.args.remoteWork.deviceOnly === true;
 }
 
 /** Apple reads about the machine, not the app: a folder call sends no folder for them. */
@@ -1139,7 +1164,7 @@ export async function createMachineRemoteConnection(
           // unpushed commit yet (and not `--code as-is`), lazily pack once —
           // keeping restart-recovery reattachment independent of initial lazy packing.
           const info = remoteWorkHeadForLazyBundle(params);
-          if (!lazyAttached && !hasBundle && !options.cloudRunner && info) {
+          if (!lazyAttached && !hasBundle && !options.cloudRunner && !isWorkspaceSyncRemoteWork(params) && info) {
             const lazyBundle = packUnpushedHeadBundle(roots.workspaceRoot, info.head);
             if (lazyBundle) {
               const attached = withAttachedBundleBase64(params, lazyBundle);
@@ -1222,6 +1247,20 @@ export async function createMachineRemoteConnection(
   };
   const callRemote = async (method: string, params?: JsonObject): Promise<unknown> =>
     (await callRemoteAnswer(method, params)).result;
+
+  /**
+   * Whether this machine's source brain owns live workspace sync for code
+   * calls. Newer brains answer `machines.workspaceSync` with `{ version: 1 }`;
+   * an older brain has no such method (or no active chat), so callers take the
+   * explicitly labeled legacy one-way work-copy path instead.
+   */
+  let workspaceSyncSupport: Promise<boolean> | null = null;
+  const supportsWorkspaceSync = (): Promise<boolean> => {
+    workspaceSyncSupport ??= socketClient.request("machines.workspaceSync", {}, { timeoutMs: 2_000 })
+      .then((answer) => isRecord(answer) && answer.version === 1)
+      .catch(() => false);
+    return workspaceSyncSupport;
+  };
 
   /**
    * The work-copy args for a call there (`withRemoteAppleArgs`, …), which read
@@ -1895,6 +1934,17 @@ export async function createMachineRemoteConnection(
         : await callRemote("ade/actions/call", appleCall);
     } catch (error) {
       throw new CliToolError(error instanceof Error ? error.message : String(error), { machine });
+    } finally {
+      // A failed build can also rewrite a lockfile. Reconcile before handing
+      // off to a follower. A sync failure must never replay the build.
+      if (synced && !synced.oneWay) {
+        try {
+          await syncFolderToMachine(folderFileCall, folderRoot!);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`Folder changes still need to sync from ${folderMachineName ?? machine}. ${detail}\n`);
+        }
+      }
     }
     const failed = isRecord(answer) && (answer.isError === true || answer.ok === false);
     if (!failed && synced && asString(appleActionResult(answer)?.dependenciesInstalledIn)) await markInstalled(synced.dependencies, installEpoch);
@@ -1942,8 +1992,10 @@ export async function createMachineRemoteConnection(
         return await fileRemoteCapturesHere(params);
       }
       if (method === "ade/actions/call" && params && isAppControlCaptureProof(params)) {
-        // Observed in this chat's work copy's session there.
-        return await fileRemoteAppControlProofHere(withRemoteAppControlArgs(params, roots.workspaceRoot, null));
+        // Observed in this chat's work copy's session there (no checkout needed).
+        return await fileRemoteAppControlProofHere(withRemoteAppControlArgs(params, roots.workspaceRoot, null, {
+          workspaceSync: await supportsWorkspaceSync(),
+        }));
       }
       if (method === "ade/actions/call" && params?.name === "work_copy_file" && isRecord(params.arguments) && params.arguments.op === "folder_follow") {
         // `daex expo follow` (started in the background by a folder preview): edits here reach the copy there.
@@ -2059,7 +2111,11 @@ export async function createMachineRemoteConnection(
         // --project-root names (whose remote picked the project there).
         const windowsArgv = targetSystem === "windows" ? options.machineShellArgv ?? null : null;
         const allowBundle = !options.cloudRunner;
-        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, windowsArgv, { allowBundle }));
+        const workCopy = options.machineWorkCopy ?? null;
+        const workspaceSync = workCopy != null && !workCopy.scratch && isShellCreateCall(params)
+          ? await supportsWorkspaceSync()
+          : false;
+        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, workCopy, windowsArgv, { allowBundle, workspaceSync }));
         try {
           return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
@@ -2072,7 +2128,8 @@ export async function createMachineRemoteConnection(
         await assertNotCloudLaneForRemoteWork();
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
         const allowBundle = !options.cloudRunner;
-        const appleParams = await remoteWorkArgs(() => withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle }));
+        const workspaceSync = await supportsWorkspaceSync();
+        const appleParams = await remoteWorkArgs(() => withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle, workspaceSync }));
         const proofAction = appleActionFiledAsProof(appleParams);
         const answer = await callRemoteCheckingAsIs(method, appleParams, proofAction
           ? async () => ({ result: await fileRemoteAppleProofHere(appleParams, proofAction), machineName: null })
@@ -2082,7 +2139,8 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
         await assertNotCloudLaneForRemoteWork();
         const allowBundle = !options.cloudRunner;
-        const androidParams = await remoteWorkArgs(() => withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle }));
+        const workspaceSync = await supportsWorkspaceSync();
+        const androidParams = await remoteWorkArgs(() => withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle, workspaceSync }));
         const proofAction = androidActionFiledAsProof(androidParams);
         return await callRemoteCheckingAsIs(method, androidParams, proofAction
           ? async () => ({ result: await fileRemoteAndroidProofHere(androidParams, proofAction), machineName: null })
@@ -2090,9 +2148,12 @@ export async function createMachineRemoteConnection(
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "mac_desktop") {
         await assertNotCloudLaneForRemoteWork();
-        // The screen there is this chat's work copy's (Mac, Windows or Linux Desktop).
+        // Pure screen work never needs the caller's repository (Mac, Windows or Linux Desktop).
         const { params: screenCall, copyTo } = takeScreenScreenshotOut(params);
-        const screenParams = withRemoteScreenArgs(screenCall, roots.workspaceRoot, { allowBundle: !options.cloudRunner });
+        const screenParams = withRemoteScreenArgs(screenCall, roots.workspaceRoot, {
+          allowBundle: !options.cloudRunner,
+          workspaceSync: await supportsWorkspaceSync(),
+        });
         if (recordingStopFiledAsProof(method, screenParams)) {
           return await fileRemoteRecordingHere(screenParams, { backendName: MAC_DESKTOP_PROOF_BACKEND_NAME, toolName: "desktop record", label: "Desktop screen" });
         }
@@ -2101,7 +2162,12 @@ export async function createMachineRemoteConnection(
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "app_control") {
         await assertNotCloudLaneForRemoteWork();
-        const appControlParams = withRemoteAppControlArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle: !options.cloudRunner });
+        const appControlAction = asString(params.arguments.action) ?? "";
+        // Machine-wide reads need no workspace decision.
+        const workspaceSync = appControlAction === "getStatus" || appControlAction === "listDrivers"
+          ? false
+          : await supportsWorkspaceSync();
+        const appControlParams = withRemoteAppControlArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, { allowBundle: !options.cloudRunner, workspaceSync });
         if (recordingStopFiledAsProof(method, appControlParams)) {
           return await fileRemoteRecordingHere(appControlParams, { backendName: APP_CONTROL_PROOF_BACKEND_NAME, toolName: "app-control record", label: "App Control" });
         }
@@ -2221,6 +2287,15 @@ function withoutBundleBase64(params: JsonObject | undefined): JsonObject | undef
   return params;
 }
 
+/** Whether a call carries the new source-brain workspace-sync marker (never lazily pack a bundle for it). */
+function isWorkspaceSyncRemoteWork(params: JsonObject | undefined): boolean {
+  if (!params || !isRecord(params.arguments)) return false;
+  const rw = isRecord(params.arguments.args) && isRecord(params.arguments.args.remoteWork)
+    ? params.arguments.args.remoteWork
+    : isRecord(params.arguments.remoteWork) ? params.arguments.remoteWork : null;
+  return rw?.workspaceSync === true || rw?.deviceOnly === true;
+}
+
 /** Extracts `remoteWork.head` eligible for lazy unpushed bundling (skips `--code as-is` `reportHead: true`). */
 function remoteWorkHeadForLazyBundle(params: JsonObject | undefined): { head: string } | null {
   if (!params || !isRecord(params.arguments)) return null;
@@ -2264,6 +2339,11 @@ function withAttachedBundleBase64(params: JsonObject | undefined, bundleBase64: 
 function isShellOrTerminalAction(params: JsonObject): boolean {
   const toolArgs = isRecord(params.arguments) ? params.arguments : null;
   return params.name === "run_ade_action" && (toolArgs?.domain === "pty" || toolArgs?.domain === "terminal");
+}
+
+function isShellCreateCall(params: JsonObject): boolean {
+  const toolArgs = isRecord(params.arguments) ? params.arguments : null;
+  return params.name === "run_ade_action" && toolArgs?.domain === "pty" && toolArgs.action === "create";
 }
 
 const APPLE_PROOF_ACTIONS = ["screenshot", "captureProofBundle", "duoAppStoreScreenshots", "recordStop"] as const;
@@ -2636,6 +2716,39 @@ export function stripCloudRunnerFlags(parsed: ParsedCli): ParsedCli {
 }
 
 /**
+ * Whether a command sent to a borrowed runner needs the caller's code there.
+ * Device-only work (`screen`, screenshots, simulator/emulator controls that do
+ * not build) and a `--no-code` scratch shell need no checkout, so the runner is
+ * told `code: false` and is not started or auto-cloned for a repository.
+ */
+export function cloudRunnerCommandNeedsCode(parsed: ParsedCli): boolean {
+  if (parsed.options.machineWorkCopy?.scratch === true) return false;
+  const command = parsed.command;
+  const typed = command[0]?.toLowerCase() ?? "";
+  const primary = CLI_COMMAND_ALIASES[typed] ?? typed;
+  const positions = command.slice(1);
+  const subcommand = (firstStandalonePositional(positions) ?? "").toLowerCase();
+  const secondPositional = (firstStandalonePositional(positions) ?? "").toLowerCase();
+  if (primary === "shell" || primary === "pty") return subcommand === "start" || subcommand === "create";
+  if (primary === "terminal" || primary === "terminals") return false;
+  if (["screen", "mac-desktop", "windows-desktop", "windows-desk", "desktop"].includes(primary)) return false;
+  if (primary === "app-control") return APP_CONTROL_LAUNCH_VERBS.has(subcommand);
+  if (primary === "android" || primary === "emulator") {
+    if (!ANDROID_BUILD_VERBS.has(subcommand)) return false;
+    if (subcommand === "test" || subcommand === "preview") return true;
+    const flags = flagNamesOutsideFreeText(command);
+    return flags.has("--gradle") || flags.has("--apk");
+  }
+  if (primary === "apple" || primary === "simulator") {
+    if (subcommand === "share" && SHARE_SUBCOMMANDS.has(secondPositional)) return false;
+    return APPLE_BUILD_VERBS.has(subcommand);
+  }
+  if (primary === "expo") return APPLE_BUILD_VERBS.has(expoCommandAsApple(command.slice(1)).apple ?? "");
+  if (primary === "files") return subcommand === "push" || subcommand === "pull";
+  return true;
+}
+
+/**
  * Resolves this chat's borrowed DAEX Cloud runner on this machine's brain and
  * rewrites `parsed.options.machine` to the runner's verified `machineKey`.
  *
@@ -2679,12 +2792,17 @@ export async function ensureCloudRunnerTarget(
     throw new CliUsageError(`${refusal.sentence} Run the command directly here (leave out --machine cloud)${orBorrow}.`);
   }
 
+  const needsCode = cloudRunnerCommandNeedsCode(parsed);
   let projectOrigin: string | null = null;
   try {
     projectOrigin = getGitRemote(resolveRoots(parsed.options).projectRoot) ?? null;
   } catch {
     projectOrigin = null;
   }
+  // A local-only folder (no origin) still needs code for a shell, but the
+  // runner must not warm-clone or set up an unrelated project: the source
+  // brain syncs that folder into a managed workspace after the runner boots.
+  const needsRunnerCode = needsCode && projectOrigin !== null;
 
   const client = await connectMachineRuntimeDaemon(
     {
@@ -2738,7 +2856,10 @@ export async function ensureCloudRunnerTarget(
       args: {
         os,
         ...(size ? { size } : {}),
-        ...(projectOrigin ? { projectOrigin } : {}),
+        ...(needsRunnerCode && projectOrigin ? { projectOrigin } : {}),
+        // Device-only, scratch and local-only folder work skip the runner's
+        // warm repository clone/setup.
+        ...(!needsRunnerCode ? { code: false } : {}),
         // Whose pick covers the start: "Where should iPhone work run?" and its siblings.
         ...(deviceKind === "ios" || deviceKind === "android" ? { deviceKind } : os === "mac" && deviceKind ? { deviceKind: "mac" } : {}),
       },
@@ -2764,8 +2885,9 @@ export async function ensureCloudRunnerTarget(
       options: {
         ...parsed.options,
         machine: machineKey,
-        // Borrowed runners auto-clone when the boot warm-clone skipped (e.g. non-GitHub repo).
-        ...(parsed.options.machineWorkCopy?.scratch ? {} : { machineClone: true }),
+        // Borrowed runners auto-clone when the boot warm-clone skipped (e.g. non-GitHub repo),
+        // but only for repository work that needs the caller's code.
+        ...(needsRunnerCode || parsed.options.machineClone ? { machineClone: true } : {}),
         cloudRunner: {
           instanceId,
           machineKey,

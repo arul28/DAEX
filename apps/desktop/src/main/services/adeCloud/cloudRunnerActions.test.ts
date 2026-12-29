@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import type { CloudTierId } from "../../../../../account-directory/src/cloud/contract";
+import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
+import { cloudTierRequestOfCard, CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
+import { buildCloudAgentActionsBundle, type CloudAgentActionDeps } from "./cloudAgentActions";
 import { buildCloudRunnerActions, type CloudRunnerActionDeps } from "./cloudRunnerActions";
 import { createCloudMachines } from "./cloudMachines";
 import type { CloudProvider } from "./cloudProvider";
@@ -361,5 +364,227 @@ describe("stopping a borrowed runner before it starts", () => {
     await expect(start).rejects.toThrow(/stopp/i);
     expect(env.cancelledLaunches).toEqual(own && state === "making" ? [env.launchPayloads[0]!.launchId] : []);
     expect(env.ran).toEqual(own && state === "done" ? ["sleep:late"] : []);
+  });
+});
+
+describe("shared lane runners", () => {
+  const account = { hours: { state: "none" }, catalog };
+  const agentFor = (chatSessionId: string) => ({ by: "agent" as const, chatSessionId });
+
+  it("reuses one owned runner across a lane's chats and isolates personal and other-lane owners", async () => {
+    const registerRunnerMembership = vi.fn(async (_chatId: string, _laneId: string) => {});
+    const boxes = [
+      { instanceId: "lane_r", machineKey: "mk_lane", name: "Lane Runner", os: "linux", state: "running", status: "running", runnerLaneId: "lane_a", runnerChatId: null, type: "box", resources: { cpu: 2, memoryGb: 4, diskGb: 8 } },
+      { instanceId: "chat_r", machineKey: "mk_chat", name: "Chat Runner", os: "linux", state: "running", status: "running", runnerChatId: "chat_personal", type: "box", resources: { cpu: 2, memoryGb: 4, diskGb: 8 } },
+    ];
+    const ran: string[] = [];
+    const { actions } = buildCloudRunnerActions({
+      accountScope: () => "runner-lane-test-1",
+      registerRunnerMembership,
+      machines: { run: async ({ action, instanceId }: { action: string; instanceId: string }) => { ran.push(`${action}:${instanceId}`); return { ok: true }; } },
+      readMachines: async () => ({ state: "ok", machines: boxes, account }),
+      api: () => null,
+      approve: async () => ({ maker: null, choice: "confirm" }),
+      newComputerCheck: async () => account,
+      outsideAgentCheck: async () => {},
+      readDefaultTier: () => null,
+      resolveRunnerLaneId: async (chat: string) => chat === "chat_personal" ? null : chat === "chat_a1" || chat === "chat_a2" ? "lane_a" : "lane_b",
+    } as unknown as CloudRunnerActionDeps);
+
+    await expect(actions.runner_ensure({ os: "linux", approval: agentFor("chat_a2") }))
+      .resolves.toMatchObject({ instanceId: "lane_r", created: false, woke: false });
+    await actions.runner_ensure({ os: "linux", approval: agentFor("chat_a2"), laneId: "spoofed" });
+    await actions.runner_ensure({ os: "linux", approval: agentFor("chat_personal"), laneId: "lane_a" });
+    expect(registerRunnerMembership.mock.calls).toEqual([["chat_a2", "lane_a"]]);
+    expect(ran).toEqual([]);
+
+    await expect(actions.runner_status({ approval: agentFor("chat_a2") }))
+      .resolves.toEqual({ chatSessionId: "chat_a2", runners: [expect.objectContaining({ instanceId: "lane_r" })] });
+    expect((await actions.runner_status({ approval: agentFor("chat_b1") })).runners).toEqual([]);
+    expect((await actions.runner_status({ approval: agentFor("chat_personal") })).runners.map((runner) => runner.instanceId))
+      .toEqual(["chat_r"]);
+
+    const stopped = await actions.runner_stop({ approval: agentFor("chat_a2") });
+    expect(stopped.stopped).toEqual(["lane_r"]);
+    expect(ran).toEqual(["sleep:lane_r"]);
+  });
+
+  it("shares one in-flight lane start between two chats and cancels it from another chat in the lane", async () => {
+    const launches: Array<Record<string, unknown>> = [];
+    const boxes: Array<Record<string, unknown>> = [];
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    let approvals = 0;
+    const { actions } = buildCloudRunnerActions({
+      accountScope: () => "runner-lane-test-2",
+      machines: { run: async () => ({ ok: true }) },
+      readMachines: async () => ({ state: "ok", machines: boxes, account }),
+      api: () => ({
+        startLaunch: async (payload: Record<string, unknown>) => {
+          launches.push(payload);
+          boxes.push({
+            instanceId: "shared_new", machineKey: "mk_new", name: "Runner", os: "linux", state: "running", status: "running",
+            runnerLaneId: payload.runnerLaneId ?? null, runnerChatId: payload.runnerLaneId ? null : payload.chatSessionId,
+            type: "box", resources: { cpu: 2, memoryGb: 4, diskGb: 8 },
+          });
+          return { launchId: payload.launchId, state: "done", instanceId: "shared_new" };
+        },
+        cancelLaunch: async () => ({}),
+      }),
+      approve: async () => {
+        approvals += 1;
+        if (approvals === 1) { asked.resolve(); await answer.promise; }
+        return { maker: null, choice: "confirm" };
+      },
+      newComputerCheck: async () => account,
+      outsideAgentCheck: async () => {},
+      readDefaultTier: () => null,
+      resolveRunnerLaneId: async () => "lane_a",
+      runnerSetupKey: () => "node-tools",
+    } as unknown as CloudRunnerActionDeps);
+
+    const first = actions.runner_ensure({ os: "linux", approval: agentFor("chat_a1") });
+    const second = actions.runner_ensure({ os: "linux", approval: agentFor("chat_a2") });
+    await vi.waitFor(() => expect(approvals).toBe(1));
+    await actions.runner_stop({ approval: agentFor("chat_a2") });
+    answer.resolve();
+    await expect(first).rejects.toThrow(/stopp/i);
+    await expect(second).rejects.toThrow(/stopp/i);
+    expect(launches).toEqual([]);
+
+    const fresh = await actions.runner_ensure({ os: "linux", approval: agentFor("chat_a2") });
+    expect(fresh).toMatchObject({ instanceId: "shared_new", created: true });
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toMatchObject({ runnerLaneId: "lane_a", setupKey: "node-tools" });
+    expect(launches[0]).not.toHaveProperty("runnerChatId");
+    await expect(actions.runner_ensure({ os: "linux", approval: agentFor("chat_a1") }))
+      .resolves.toMatchObject({ instanceId: "shared_new", created: false, woke: false });
+  });
+
+  it("omits project origin for an explicit code:false screen-first ensure and keeps it for legacy calls", async () => {
+    const launches: Array<Record<string, unknown>> = [];
+    let boxes: Array<Record<string, unknown>> = [];
+    let next = 0;
+    const makeActions = (scope: string) => buildCloudRunnerActions({
+      accountScope: () => scope,
+      machines: { run: async () => ({ ok: true }) },
+      readMachines: async () => ({ state: "ok", machines: boxes, account }),
+      api: () => ({
+        startLaunch: async (payload: Record<string, unknown>) => {
+          launches.push(payload);
+          const id = `inst_${++next}`;
+          boxes.push({ instanceId: id, machineKey: `mk_${id}`, name: "Runner", os: "linux", state: "running", status: "running", runnerChatId: payload.chatSessionId, type: "box", resources: { cpu: 2, memoryGb: 4, diskGb: 8 } });
+          return { launchId: payload.launchId, state: "done", instanceId: id };
+        },
+        cancelLaunch: async () => ({}),
+      }),
+      approve: async () => ({ maker: null, choice: "confirm" }),
+      newComputerCheck: async () => account,
+      outsideAgentCheck: async () => {},
+      readDefaultTier: () => "small",
+      projectOriginUrl: () => "https://github.com/acme/widgets.git",
+    } as unknown as CloudRunnerActionDeps).actions;
+
+    await makeActions("runner-code-test-1").runner_ensure({
+      os: "linux",
+      code: false,
+      projectOrigin: "https://github.com/other/repo.git",
+      approval: agentFor("chat_1"),
+    });
+    expect(launches[0]).not.toHaveProperty("projectOrigin");
+
+    boxes = [];
+    launches.length = 0;
+    await makeActions("runner-code-test-2").runner_ensure({ os: "linux", approval: agentFor("chat_1") });
+    expect(launches[0]).toMatchObject({ projectOrigin: "github.com/acme/widgets" });
+  });
+
+  it("routes a too-small owned runner through the existing tier_request card without deleting or resizing it", async () => {
+    const box = {
+      instanceId: "r_small", name: "DAEX Cloud", machineKey: "mk_small", os: "linux", type: "box", shapeId: "2x4",
+      resources: { cpu: 2, memoryGb: 4, diskGb: 8 }, state: "running", status: "running", runnerChatId: "chat_1", hoursRate: 0,
+    };
+    const ran: string[] = [];
+    const posted: AdeCardPayload[] = [];
+    const store = new Map<string, AdeCardRead>();
+    const makeBundle = (post: (chatId: string, card: AdeCardPayload) => Promise<void>, read: (chatId: string, variant: AdeCardPayload["variant"]) => Promise<AdeCardRead[]>) => {
+      const deps = {
+        machines: {
+          list: async () => ({ state: "ok", machines: [box], account }),
+          account: async () => account,
+          run: async (action: { action: string }) => { ran.push(action.action); return { ok: true, message: "ok" }; },
+          instanceMetadata: async () => ({}),
+          recentInstances: () => [],
+        },
+        alwaysAllow: { read: async () => ({ alwaysAllow: [] }), update: async () => ({ alwaysAllow: [] }) },
+        laneLaunch: () => null,
+        approvals: {
+          requestChatInput: async () => ({ decision: "decline", answers: {} }),
+          permissionLevel: () => "full-auto",
+          isAutomationRun: async () => false,
+          runsInAutomation: async () => false,
+          notice: () => {},
+          postCard: post,
+          readCards: read,
+        },
+        resolveRunnerLaneId: async () => null,
+      } as unknown as CloudAgentActionDeps;
+      return buildCloudAgentActionsBundle(deps).actions;
+    };
+    const readStore = async (_chatId: string, variant: AdeCardPayload["variant"]) =>
+      [...store.values()].filter((entry) => entry.card.variant === variant);
+    const actions = makeBundle(async (_chatId, card) => {
+      posted.push(card);
+      store.set(card.cardId, { card, personWroteSince: false });
+    }, readStore);
+    const approval = agentFor("chat_1");
+
+    await expect(actions.runner_ensure({ os: "linux", size: "medium", reason: "needs more memory", approval }))
+      .rejects.toThrow(/before starting a medium runner/i);
+    expect(posted).toHaveLength(1);
+    expect(cloudTierRequestOfCard(posted[0]!, "chat_1")).toMatchObject({
+      instanceId: "r_small",
+      toSizeId: "medium",
+      reason: expect.stringContaining("needs more memory"),
+    });
+    expect(ran).toEqual([]);
+
+    await expect(actions.runner_ensure({ os: "linux", size: "medium", reason: "still needs more memory", approval }))
+      .rejects.toThrow(/before starting a medium runner/i);
+    expect(new Set(posted.map((card) => card.cardId)).size).toBe(1);
+    expect(ran).toEqual([]);
+
+    const movePosted: AdeCardPayload[] = [];
+    const moveActions = makeBundle(async (_chatId, card) => { movePosted.push(card); }, async () => []);
+    await expect(moveActions.runner_ensure({ os: "linux", size: "vm-2x8", reason: "android", approval }))
+      .rejects.toThrow(/before starting a vm-2x8 runner/i);
+    expect(movePosted).toHaveLength(1);
+    expect(movePosted[0]!.variant).toBe(CLOUD_TIER_REQUEST_CARD_VARIANT);
+    expect(movePosted[0]!.title).toMatch(/^Move /);
+    expect(cloudTierRequestOfCard(movePosted[0]!, "chat_1")).toMatchObject({ instanceId: "r_small", toSizeId: "vm-2x8" });
+    expect(ran).toEqual([]);
+  });
+
+  it("fails closed when the lane owner cannot be resolved", async () => {
+    const launches: unknown[] = [];
+    const { actions } = buildCloudRunnerActions({
+      accountScope: () => "runner-lane-test-fail-closed",
+      machines: { run: async () => ({ ok: true }) },
+      readMachines: async () => ({ state: "ok", machines: [], account }),
+      api: () => ({ startLaunch: async (payload: unknown) => { launches.push(payload); throw new Error("unexpected launch"); } }),
+      approve: async () => ({ maker: null, choice: "confirm" }),
+      newComputerCheck: async () => account,
+      outsideAgentCheck: async () => {},
+      readDefaultTier: () => null,
+      resolveRunnerLaneId: async () => { throw new Error("workspace membership unknown"); },
+    } as unknown as CloudRunnerActionDeps);
+
+    await expect(actions.runner_ensure({ os: "linux", approval: agentFor("chat_unknown") }))
+      .rejects.toThrow("workspace membership unknown");
+    await expect(actions.runner_status({ approval: agentFor("chat_unknown") }))
+      .rejects.toThrow("workspace membership unknown");
+    await expect(actions.runner_stop({ approval: agentFor("chat_unknown") }))
+      .rejects.toThrow("workspace membership unknown");
+    expect(launches).toEqual([]);
   });
 });

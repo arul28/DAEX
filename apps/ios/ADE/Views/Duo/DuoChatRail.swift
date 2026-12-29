@@ -21,6 +21,9 @@ struct DuoChatRailModel {
   var terminalHeader: TerminalHeaderState? = nil
   var terminalMachineKey: String? = nil
   var terminalMachineName: String? = nil
+  /// The session's real lane for shared lane-owned runners; nil for personal chats.
+  var chatLaneId: String? = nil
+  var personalChat = false
 }
 
 /// What the wide chat's buttons fire.
@@ -235,7 +238,15 @@ struct DuoChatRail: ViewModifier {
   @ViewBuilder
   private var chatButtons: some View {
     if let header = model.terminalHeader, let session = model.session {
-      CloudLaneHeaderStateButton(fleetKey: model.terminalMachineKey, inToolbar: true, inTerminal: true, trackedCli: terminalIsAgentCli(session), chatId: session.id)
+      CloudLaneHeaderStateButton(
+        fleetKey: model.terminalMachineKey,
+        inToolbar: true,
+        inTerminal: true,
+        trackedCli: terminalIsAgentCli(session),
+        chatId: session.id,
+        chatLaneId: model.personalChat ? nil : (model.chatLaneId ?? session.laneId),
+        personalChat: model.personalChat
+      )
       MachineMemoryStressHeaderButton(fleetKey: model.terminalMachineKey, machineName: model.terminalMachineName, inToolbar: true)
       if terminalIsAgentCli(session) {
         TerminalMessageToggle(header: header, inToolbar: true)

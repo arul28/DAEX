@@ -11,6 +11,7 @@ import {
   adeCloudLaneIndexRead,
   adeCloudRunnersNow,
   cloudRunnersForChats,
+  cloudRunnersForLanes,
   subscribeAdeCloudLaneComputers,
   useAdeCloudLaneComputers,
 } from "../../state/adeCloudLaneIndex";
@@ -115,7 +116,7 @@ function unlistedAbove(chatIds: Iterable<string>, listed: ReadonlyMap<string, Se
  * 2 seconds.
  */
 export async function readBorrowers(bindings: Bindings = [], personalMachineIds: PersonalMachineIds = []): Promise<void> {
-  const owners = new Set(adeCloudRunnersNow().map((runner) => runner.chatId));
+  const owners = new Set(adeCloudRunnersNow().flatMap((runner) => runner.chatId ? [runner.chatId] : []));
   if (!owners.size) return;
   // A row read before may have changed since: only a listed one is known, by the row `allKnownSessions` takes.
   const listed = new Map(listedSessions().reverse().map((session) => [borrowerIdOf(session.id), session]));
@@ -249,7 +250,7 @@ export function useBorrowedWarning(bindings: Bindings, warning: () => string | n
   const { runners } = useAdeCloudLaneComputers();
   const key = [
     ...new Set(bindings.map((binding) => binding?.key ?? "")),
-    ...new Set(runners.map((runner) => runner.chatId).sort()),
+    ...new Set(runners.flatMap((runner) => runner.chatId ? [runner.chatId] : []).sort()),
   ].join("|");
   useEffect(() => {
     void readBorrowers(bindings);
@@ -353,7 +354,7 @@ export function borrowedRunnersWarningForLanes(
   const computers = new Set(adeCloudLaneComputersNow().filter((computer) => cloudLanes.has(computer.laneId)).map((computer) => computer.instanceId));
   const lanes = [...normalizedLaneIdSet(laneIds)].filter((laneId) => !cloudLanes.has(laneId));
   const chats = [...chatIdsOfLanes(new Set(lanes), sessions), ...chatIdsOfComputers(computers, cloudLanes, sessions)];
-  return cloudRunnerDeleteSentence(cloudRunnersForChats(chats, runners), subject);
+  return cloudRunnerDeleteSentence([...cloudRunnersForLanes([...lanes, ...cloudLanes], runners), ...cloudRunnersForChats(chats, runners)], subject);
 }
 
 /** One warning for lanes and chats deleted together, so a computer both lead to is named once. */
@@ -372,7 +373,7 @@ export function borrowedRunnersWarningForLanesAndChats(
   let subject: CloudRunnerDeleteSubject = "items";
   if (!laneIds.length) subject = chatIds.length === 1 ? "chat" : "chats";
   else if (!chatIds.length) subject = laneIds.length === 1 ? "lane" : "lanes";
-  return cloudRunnerDeleteSentence(cloudRunnersForChats(all, runners), subject);
+  return cloudRunnerDeleteSentence([...cloudRunnersForLanes(normalizedLaneIdSet(laneIds), runners), ...cloudRunnersForChats(all, runners)], subject);
 }
 
 /** The chats that go with these lanes, `alsoGoing` among them. Their computer can stay: a lane can be one of several on it. */
@@ -394,7 +395,7 @@ function chatIdsOfComputers(instanceIds: ReadonlySet<string>, lanes: ReadonlySet
   // The copy from before this window opened can name a home that is gone by now: then one name too many is better.
   if (!adeCloudLaneIndexRead()) return chats;
   for (const { chatId, chatInstanceIds } of adeCloudRunnersNow()) {
-    if (chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
+    if (chatId && chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
   }
   return chats;
 }
@@ -408,7 +409,7 @@ function chatIdsOnComputers(instanceIds: ReadonlySet<string>): string[] {
   const goes = (instanceId: string | null) => instanceId != null && instanceIds.has(instanceId);
   // As `chatIdsOfComputers`: the copy from before this window opened can name a home that is gone by now.
   const read = adeCloudLaneIndexRead();
-  const ids = adeCloudRunnersNow().flatMap(({ chatId, chatInstanceIds: homes = [] }) => (homes.some(goes) && (!read || homes.every(goes)) ? [chatId] : []));
+  const ids = adeCloudRunnersNow().flatMap(({ chatId, chatInstanceIds: homes = [] }) => (chatId && homes.some(goes) && (!read || homes.every(goes)) ? [chatId] : []));
   const { projectBinding } = rootAppStoreApi.getState();
   if (projectBinding && goes(adeCloudInstanceIdForBinding(projectBinding))) {
     for (const session of cachedSessionsNow(projectBinding.key)) ids.push(session.id);
@@ -457,7 +458,9 @@ export function borrowedRunnersWarningForLead(
     ...chatIdsOfLanes(new Set(lanes), sessions),
     ...chatIdsOfComputers(instanceIds, cloudLanes, sessions),
   ]);
+  const shared = cloudRunnersForLanes([...lanes, ...cloudLanes], runners);
   const borrowed = cloudRunnersForChats(all, runners);
+  if (shared.length) return cloudRunnerDeleteSentence([...shared, ...borrowed], "items");
   const own = [leadId, sessions.find((session) => session.id === leadId)?.sideChatSessionId];
   return cloudRunnerDeleteSentence(borrowed, borrowed.length === cloudRunnersForChats(own, runners).length ? "chat" : "chats");
 }
@@ -471,5 +474,5 @@ export function borrowedRunnersWarningForCloudInstances(instanceIds: Iterable<st
   const chats = chatIdsOfComputers(ids, lanes, allKnownSessions());
   let subject: CloudRunnerDeleteSubject = ids.size === 1 ? "computer" : "computers";
   if (lanes.size >= ids.size) subject = ids.size === 1 ? "lane" : "lanes";
-  return cloudRunnerDeleteSentence(cloudRunnersForChats(chats, runners), subject);
+  return cloudRunnerDeleteSentence([...cloudRunnersForLanes(lanes, runners), ...cloudRunnersForChats(chats, runners)], subject);
 }

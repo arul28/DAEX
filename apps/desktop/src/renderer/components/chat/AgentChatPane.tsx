@@ -785,7 +785,7 @@ import { useScoutStart } from "./cto/scoutStart";
 import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { adeCloudOsForInstanceId, isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { adeCloudOsForInstanceId, isAdeCloudComputer, recentRunnerMachineKeys, useActiveCloudRunnerForSession, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { borrowedLead } from "../cloudLane/borrowedLead";
 import { borrowedRunnersWarningForChats, readBorrowersOnce, readPersonalBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -9466,10 +9466,25 @@ function AgentChatPaneContent({
     : (renderedChatRuntimePin ?? chatRuntimePin ?? projectBinding);
   const boundCloudInstanceId = useAdeCloudInstanceIdForBinding(sponsoredBinding);
   const ownCloudInstanceId = (chatScope ? null : chatCloudLane?.instanceId) ?? boundCloudInstanceId ?? scopedCloudInstanceId;
-  // Active (`running`/`starting`) borrowed DAEX Cloud runner owned by this local
-  // chat: plugs into Pricing v3 ad slots and disclosure ONLY while awake/starting
-  // so a local chat never discloses messages or sends ad proofs after sleep.
-  const chatCloudRunner = useActiveCloudRunnerForChat(sponsoredSlotHidden || ownCloudInstanceId ? null : renderedSessionId);
+  // A personal chat's internal workspace lane never lends it a lane-owned runner.
+  const renderedPersonalChat = chatScope?.kind === "personal"
+    || renderedSession?.surface === "personal"
+    || selectedSession?.surface === "personal";
+  const renderedChatLaneId = renderedPersonalChat ? null : renderedSession?.laneId ?? selectedSession?.laneId ?? null;
+  const renderedRecentRunnerKeys = useMemo(
+    () => recentRunnerMachineKeys(renderedSession?.remoteWork ?? selectedSession?.remoteWork),
+    [renderedSession?.remoteWork, selectedSession?.remoteWork],
+  );
+  // Active (`running`/`starting`) borrowed DAEX Cloud runner bound to this local
+  // chat's real lane (or its legacy chat runner): one target, own Cloud computer
+  // excluded. Pricing v3 ad slots and disclosure ONLY while awake/starting so a
+  // local chat never discloses messages or sends ad proofs after sleep.
+  const chatCloudRunner = useActiveCloudRunnerForSession({
+    chatId: sponsoredSlotHidden ? null : renderedSessionId,
+    laneId: sponsoredSlotHidden ? null : renderedChatLaneId,
+    ownCloudInstanceId: sponsoredSlotHidden ? null : ownCloudInstanceId,
+    recentMachineKeys: renderedRecentRunnerKeys,
+  });
   const chatCloudInstanceId = ownCloudInstanceId ?? chatCloudRunner?.instanceId ?? null;
   const isBorrowedRunnerChat = ownCloudInstanceId == null && chatCloudRunner != null;
   // Refresh the cached cloud computer list only when a chat's remote work
@@ -19017,7 +19032,10 @@ function AgentChatPaneContent({
       sentPromptHistory.record(prepared.text);
       // The person's first message in a new chat on a DAEX Cloud computer: Pricing v3's proof. Its id is
       // the chat's (a chat has one first message), as a new lane's launch names it, so it counts once.
-      noteCloudAdsSentInChat(pin, createdSession.id, createdSession.id);
+      noteCloudAdsSentInChat(pin, createdSession.id, createdSession.id, {
+        laneId: createdSession.laneId,
+        surface: createdSession.surface,
+      });
       if (canRefreshPinnedProject(pin)) {
         // The brain accepted the first turn. The create response still says idle,
         // so report the chat in flight: the new row reads "Working", not "Done",
@@ -21535,7 +21553,9 @@ function AgentChatPaneContent({
       const clientSendId = newClientSendId();
       try {
         await sendWithCloudWakeMark(continuation.targetSessionId, pin, () => withChatPin(pin, (chatPin) => window.ade.agentChat.send({ sessionId: continuation.targetSessionId, text, clientSendId, sentByUser: true }, chatPin)));
-        noteCloudAdsSentInChat(pin, continuation.targetSessionId, clientSendId);
+        noteCloudAdsSentInChat(pin, continuation.targetSessionId, clientSendId, {
+          laneId: continuation.targetLaneId,
+        });
       } catch (sendError) {
         // ADE Web reaches one machine; a chat elsewhere gets the hand-over.
         if (isWebRuntimePinUnroutableError(sendError)) {
@@ -29032,12 +29052,17 @@ function AgentChatPaneContent({
   // its cloud button and the wake line below agree on which lane it is for.
   const showsSurfaceHeader = !(compactShell || hideSurfaceHeader);
   // A chat whose computer was deleted has its own banner and no computer to wake: no cloud button.
-  const headerCloudLaneId = showsSurfaceHeader && !chatComputerDeleted ? selectedSession?.laneId ?? laneId ?? null : null;
+  // A personal chat never exposes its internal workspace lane to cloud lane or lane-owned runners.
+  const headerCloudLaneId = showsSurfaceHeader && !chatComputerDeleted && !renderedPersonalChat
+    ? selectedSession?.laneId ?? laneId ?? null
+    : null;
+  const headerCloudRunnerLaneId = headerCloudLaneId;
   const headerCloudRunnerChatId = showsSurfaceHeader && !chatComputerDeleted ? selectedSessionId : null;
   const headerToolUse = sessionToolUseOf(selectedSession, "chatSummary");
   const chatActionsToggle = cachedForRender(headerSlotCacheRef.current, "actions", [
     selectedSessionId,
     headerCloudLaneId,
+    headerCloudRunnerLaneId,
     headerCloudRunnerChatId,
     workSidebar.setTool,
     selectedSession?.sideChatParentSessionId,
@@ -29090,7 +29115,7 @@ function AgentChatPaneContent({
         rowStatus={sideChatRowStatus}
         onClick={openSideChatFromActions}
       />
-      <CloudLaneHeaderButton laneId={headerCloudLaneId} runnerChatId={headerCloudRunnerChatId} turnRunning={turnActive} />
+      <CloudLaneHeaderButton laneId={headerCloudLaneId} runnerChatId={headerCloudRunnerChatId} runnerLaneId={headerCloudRunnerLaneId} turnRunning={turnActive} />
       {hasAttachedTerminal ? (
         <button
           type="button"

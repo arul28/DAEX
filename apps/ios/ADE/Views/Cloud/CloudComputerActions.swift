@@ -107,7 +107,7 @@ func cloudScoutDeleteRefusal(instanceId: String, machineKey: String?, botId: Str
 /// Deletes one computer that holds no lane, and waits until the server says it
 /// is gone. Its work is saved first; when it can't be, the person is asked.
 @MainActor
-func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, client: CloudServerClient) async -> CloudComputerOutcome {
+func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, laneOwned: Bool = false, client: CloudServerClient) async -> CloudComputerOutcome {
   switch await CloudComputerDeletion.run(client: client, instanceId: instanceId, name: isBorrowed ? "the borrowed computer" : "this computer") {
   case .gone: break
   case .kept: return CloudComputerOutcome(ok: false, message: "You kept it.")
@@ -116,10 +116,11 @@ func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bo
   // The account server takes a deleted computer off the account's
   // machines itself; drop this phone's copy of the row to match.
   if let machineKey { AccountService.shared.dropMachineLocally(machineKey: machineKey) }
+  let stays = laneOwned ? CloudBorrowedDeleteWords.laneBorrowerStays : CloudBorrowedDeleteWords.borrowerStays
   return CloudComputerOutcome(
     ok: true,
     message: isBorrowed
-      ? CloudBorrowedDeleteWords.borrowerStays
+      ? stays
       : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
   )
 }

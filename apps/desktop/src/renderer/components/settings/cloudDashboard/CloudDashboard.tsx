@@ -89,6 +89,7 @@ import { CloudTierChangeDialog, type CloudSizeDialogMode } from "../../cloudLane
 import { sleepLaneComputer, sleepRunnerComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { runningChatsOf } from "./runningChatsOf";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
+import { isCloudRunnerMachine } from "../../../state/adeCloudLaneIndex";
 import { signInCloudComputerAgain } from "../../cloudLane/cloudSignInAgain";
 import { BRAND } from "../../../../shared/brand";
 import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
@@ -196,7 +197,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const rowStatus = useCallback((lane: DashLane): RowStatus | null => {
     const deleting = lane.instanceId ? deletes.get(lane.instanceId) : undefined;
     // Nothing is checked on a borrowed computer: its question is open.
-    if (deleting && !(deleting === "checking" && lane.machine?.runnerChatId)) return deleteRowStatus(deleting);
+    if (deleting && !(deleting === "checking" && lane.machine && isCloudRunnerMachine(lane.machine))) return deleteRowStatus(deleting);
     if (!lane.instanceId) return null;
     const job = cloudLaneJobFor(jobs, { instanceId: lane.instanceId, laneId: lane.machine?.lane?.laneId ?? null });
     if (job) return jobRowStatus(job, account);
@@ -317,7 +318,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     if (!instanceId || !machine) return;
     setBusyKey(lane.key);
     const running = await runningChatsOf(machine).finally(() => setBusyKey(null));
-    if (machine.runnerChatId) await sleepRunnerComputer(instanceId, "this borrowed Mac", running, "chats", true);
+    if (isCloudRunnerMachine(machine)) await sleepRunnerComputer(instanceId, "this borrowed Mac", running, "chats", true);
     else await sleepLaneComputer(instanceId, laneDisplayName(lane), running, "chats", true);
   };
 

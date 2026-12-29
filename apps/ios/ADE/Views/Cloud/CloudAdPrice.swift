@@ -653,8 +653,10 @@ func cloudHeldPhoneId(sessionId: String, named: String?, phoneOn: Bool, status: 
 /// automatic wake, a CLI or an agent. Sent only while the account state has
 /// `pricing`. An account call, no pin. Waits at most 1.5 s and never throws:
 /// a lost proof only means full price until the first message.
-@MainActor func cloudNotePersonStart(instanceId: String?) async {
+@MainActor func cloudNotePersonStart(instanceId: String?, chatId: String? = nil) async {
   guard let instanceId, !instanceId.isEmpty, let pricing = cloudPricing(), pricing.ads.available else { return }
+  // A runner borrowed by a chat that itself lives on a cloud computer keeps the full price.
+  if SyncMenuSafePublisher.shared.service.cloudServerInstances.first(where: { $0.id == instanceId })?.borrowedByCloudChat == true { return }
   // The first of the answer and the cap resumes the start; the request is
   // never cancelled and finishes on its own after the cap.
   await withCheckedContinuation { (resume: CheckedContinuation<Void, Never>) in
@@ -662,7 +664,7 @@ func cloudHeldPhoneId(sessionId: String, named: String?, phoneOn: Bool, status: 
     Task { @MainActor in
       if let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() {
         do {
-          try await client.sponsoredStarted(instanceId: instanceId, startId: UUID().uuidString.lowercased())
+          try await client.sponsoredStarted(instanceId: instanceId, startId: UUID().uuidString.lowercased(), chatId: chatId)
         } catch {
           cloudSponsoredLog.notice("ad proof (started) failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         }
@@ -699,10 +701,30 @@ private final class CloudPersonStartWait: @unchecked Sendable {
 
 /// A new chat's opening message a person sent from a new-chat screen (Work's
 /// or the Hub's) that sends it itself: that chat's proof when it runs on a
-/// DAEX Cloud computer (`machineKey`, the picked machine). An opener left for
-/// the chat screen counts there; a DAEX Cloud launch counts on the server.
-@MainActor func cloudNoteOpeningMessageSent(machineKey: String?, chatId: String, sync: SyncService) {
-  guard sync.isCloudFleetKey(machineKey), let instanceId = sync.cloudServerInstance(fleetKey: machineKey)?.id else { return }
+/// DAEX Cloud computer (`machineKey`, the picked machine) or an active borrowed
+/// runner the new chat's lane shares. An opener left for the chat screen counts
+/// there; a DAEX Cloud launch counts on the server.
+@MainActor func cloudNoteOpeningMessageSent(
+  machineKey: String?,
+  chatId: String,
+  laneId: String? = nil,
+  personalChat: Bool = false,
+  sync: SyncService
+) {
+  let instanceId: String?
+  if let own = sync.cloudServerInstance(fleetKey: machineKey)?.id {
+    instanceId = own
+  } else if sync.isCloudFleetKey(machineKey) {
+    // A cloud chat covers its own computer; missing its row fails closed rather than attributing to a runner.
+    instanceId = nil
+  } else {
+    instanceId = sync.cloudActiveRunner(
+      forChatId: chatId,
+      laneId: personalChat ? nil : laneId,
+      personalChat: personalChat
+    )?.id
+  }
+  guard let instanceId else { return }
   cloudNoteMessageSent(instanceId: instanceId, sessionId: chatId, messageId: "\(chatId):opening")
 }
 

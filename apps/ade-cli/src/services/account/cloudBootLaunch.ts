@@ -126,6 +126,13 @@ export type CloudBootLaunchDeps = {
    */
   setUpProject: (originUrl: string, options: { partialClone: boolean; updateSavedCopy: boolean }) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
   /**
+   * A borrowed runner that booted without a repository (device-only,
+   * `--no-code` scratch, local-only folder work, or a warm clone that skipped)
+   * still gets one lightweight empty managed project, so project-scoped calls
+   * such as device controls and folder workspaces have a project to open.
+   */
+  ensureRunnerWorkspace?: () => { projectId: string; rootPath: string };
+  /**
    * After the clone, before the lane: brings `origin/<branch>` here for a
    * lane on an existing branch (a partial clone has its default branch only).
    * Best effort; a branch the remote lacks comes from the lane's backup.
@@ -1104,11 +1111,13 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       }
       const stages: CloudLaunchStage[] = [doneStage("computer"), doneStage("join")];
       const runnerOrigin = record.kind === "runner" ? record.runner?.projectOrigin?.trim() || null : null;
+      let runnerProjectId: string | null = null;
       if (runnerOrigin) {
         const repoLabel = repositoryLabel(runnerOrigin);
         await report({ state: "joined", stages: [...stages, { id: "clone", status: "running", detail: repoLabel }] });
         try {
           const cloned = await setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
+          runnerProjectId = cloned.projectId;
           if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
           const savedCopy = cloned.snapshotSync ?? known?.savedCopy ?? null;
           logger.info("cloud_boot_launch.clone_done", { launchId, kind: "runner", freshClone: cloned.freshClone === true, ...savedCopyFields(savedCopy) });
@@ -1117,6 +1126,17 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
           // Best effort: the local chat can still push its work copy even if
           // GitHub warm-clone failed (e.g. a local-only or non-GitHub repo).
           logger.warn("cloud_boot_launch.runner_clone_skipped", { launchId, origin: runnerOrigin, error: errorText(error) });
+        }
+      }
+      if (record.kind === "runner" && !runnerProjectId) {
+        try {
+          const workspace = deps.ensureRunnerWorkspace?.();
+          if (workspace) {
+            runnerProjectId = workspace.projectId;
+            logger.info("cloud_boot_launch.runner_workspace_ready", { launchId, projectId: workspace.projectId });
+          }
+        } catch (error) {
+          logger.warn("cloud_boot_launch.runner_workspace_failed", { launchId, error: errorText(error) });
         }
       }
       const update: CloudLaunchStagesUpdate = { state: "done", stages };
@@ -1843,6 +1863,21 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
  * A "Sign in again" (`signInOf`) runs first, with a state file of its own;
  * then the computer's own launch goes on as after a plain restart.
  */
+/**
+ * The one empty managed project a borrowed runner gets when it booted without
+ * a repository. It lives inside the brain's own home (never the person's
+ * projects), is a system registration with no git origin, and is idempotent
+ * across restarts. No project setup runs for it.
+ */
+export function ensureRunnerWorkspaceProject(
+  projectRegistry: Pick<ProjectRegistry, "add">,
+  adeDir: string,
+): ReturnType<ProjectRegistry["add"]> {
+  const rootPath = path.join(adeDir, "runner-workspace");
+  fs.mkdirSync(rootPath, { recursive: true, mode: 0o700 });
+  return projectRegistry.add(rootPath, { catalogVisibility: "system", registrationSource: "runtime-auto" });
+}
+
 export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLaunchHost): void {
   let machineKeyNotified = false;
   // Told once: by the first of the two that records the key, or when both have ended.
@@ -1942,6 +1977,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
           ...(snapshotSync ? { snapshotSync } : {}),
         });
       },
+      ensureRunnerWorkspace: () => ensureRunnerWorkspaceProject(host.projectRegistry, host.adeDir),
       fetchLaneBranch: (rootPath, branch) => fetchCloneBranch(rootPath, branch, logger),
       preparePrimary: async (projectId, rootPath, requestedPaths) => {
         const paths = requestedPaths ?? await host.laneSetupPaths(projectId);

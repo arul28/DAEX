@@ -14,6 +14,13 @@
  *   takes the archive back.
  * - A chat that goes on under a new id takes what it borrowed along
  *   (`chatMoved`): a waiting move is in the same file, before any delete.
+ * - Lane lifecycle (`laneEnded`, `laneRestored`): reports the local lane's own
+ *   archive/delete/restore even with no chats, in a separate durable queue
+ *   keyed by account and lane. Archive rests only its matching shared runners
+ *   before telling the server (which applies the normal save gate); delete
+ *   tells the server the lane is gone and retries through the launch settle
+ *   window so a start in flight is caught; restore cancels that waiting work
+ *   and tells the server to cancel cleanup. Legacy chat release stays as is.
  * - Signed out: nothing is asked; what waits is for the account that was
  *   signed in last. No DAEX Cloud access (a blocked account can come back):
  *   what waits stays and is tried again hours later.
@@ -30,7 +37,7 @@ import type { CloudMachine, CloudMachineActionArgs, CloudMachineActionResult, Cl
 import type { CloudAccessState } from "../providerLogins/providerLoginSyncShared";
 import { getErrorMessage } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
-import { CloudProviderError } from "./cloudProvider";
+import { CloudProviderError, type CloudRunnerLaneState } from "./cloudProvider";
 
 /** Enough for an in-flight Mac runner launch (`MAC_READY_TIMEOUT_MS` 12 min + server create margin). */
 const LAUNCH_SETTLE_MS = 15 * 60_000;
@@ -50,6 +57,7 @@ export type CloudRunnerReleaseMachines = {
   run(args: CloudMachineActionArgs): Promise<CloudMachineActionResult>;
   moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
   runnerChatsArchived(chatIds: readonly string[], archived: boolean): Promise<void>;
+  runnerLane(laneId: string, state: CloudRunnerLaneState): Promise<void>;
 };
 
 type CloudRunnerReleaseDeps = {
@@ -88,6 +96,19 @@ type PendingRunnerRelease = {
   nextRetryAt: number;
 };
 
+/** A lane's lifecycle report waiting to reach the server, durable per account and lane. */
+type PendingLaneRelease = {
+  laneId: string;
+  accountId: string;
+  state: CloudRunnerLaneState;
+  queuedAt: number;
+  /** The last moment a launch still in flight could add or finish a shared runner for this lane. */
+  settleUntil: number;
+  attempts: number;
+  refusals: number;
+  nextRetryAt: number;
+};
+
 /** Why nothing can be asked now: `gone` when the account is signed out, switched or the releaser stopped. */
 type AccountClosed = { state: "gone" | "no_access" | "failed" };
 type AccountOpened = { state: "ok"; machines: CloudRunnerReleaseMachines } | AccountClosed;
@@ -98,6 +119,14 @@ type AccountMachinesRead =
 
 function entryKey(accountId: string, sessionId: string): string {
   return `${accountId}\u0000${sessionId}`;
+}
+
+function laneKey(accountId: string, laneId: string): string {
+  return `${accountId}\u0000lane:${laneId}`;
+}
+
+function isLaneState(value: unknown): value is CloudRunnerLaneState {
+  return value === "archived" || value === "deleted" || value === "restored";
 }
 
 function isDelete(entry: PendingRunnerRelease | undefined): boolean {
@@ -127,15 +156,18 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   const maxRetryMs = Math.max(initialRetryMs, deps.maxRetryMs ?? RETRY_MAX_MS);
 
   const pending = new Map<string, PendingRunnerRelease>();
+  const pendingLanes = new Map<string, PendingLaneRelease>();
   const recentlyDeleted = new Map<string, number>();
   let loaded = false;
   /**
    * While the queue file can't be read: when to read it again, and the chats reopened or moved since (with the id they
-   * have now, if new), whose deletes and earlier moves it may still hold.
+   * have now, if new), whose deletes and earlier moves it may still hold. Lanes restored since cancel any waiting
+   * cleanup the unread file may hold.
    */
   let failedReads = 0;
   let readAgainAt = 0;
   const reopenedBeforeLoad = new Map<string, string | null>();
+  const lanesRestoredBeforeLoad = new Set<string>();
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimerAt: number | null = null;
@@ -181,11 +213,19 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   };
 
   const capPending = (): void => {
-    if (pending.size <= MAX_PENDING_ENTRIES) return;
-    const oldestFirst = [...pending.entries()].sort(([, a], [, b]) => a.queuedAt - b.queuedAt);
-    for (const [key, entry] of oldestFirst.slice(0, pending.size - MAX_PENDING_ENTRIES)) {
-      pending.delete(key);
-      logger.warn?.("cloud.runner_release_dropped_over_cap", { sessionId: entry.sessionId, movedTo: entry.movedTo, attempts: entry.attempts });
+    if (pending.size > MAX_PENDING_ENTRIES) {
+      const oldestFirst = [...pending.entries()].sort(([, a], [, b]) => a.queuedAt - b.queuedAt);
+      for (const [key, entry] of oldestFirst.slice(0, pending.size - MAX_PENDING_ENTRIES)) {
+        pending.delete(key);
+        logger.warn?.("cloud.runner_release_dropped_over_cap", { sessionId: entry.sessionId, movedTo: entry.movedTo, attempts: entry.attempts });
+      }
+    }
+    if (pendingLanes.size > MAX_PENDING_ENTRIES) {
+      const oldestFirst = [...pendingLanes.entries()].sort(([, a], [, b]) => a.queuedAt - b.queuedAt);
+      for (const [key, entry] of oldestFirst.slice(0, pendingLanes.size - MAX_PENDING_ENTRIES)) {
+        pendingLanes.delete(key);
+        logger.warn?.("cloud.runner_release_dropped_over_cap", { laneId: entry.laneId, state: entry.state, attempts: entry.attempts });
+      }
     }
   };
 
@@ -205,9 +245,11 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     }
     loaded = true;
     // What was queued while the file couldn't be read is saved now: a restart must not run an old delete it replaced.
-    let changed = pending.size > 0;
+    let changed = pending.size > 0 || pendingLanes.size > 0;
     const reopened = new Map(reopenedBeforeLoad);
     reopenedBeforeLoad.clear();
+    const restoredLanes = new Set(lanesRestoredBeforeLoad);
+    lanesRestoredBeforeLoad.clear();
     const idNow = (sessionId: string): string => {
       let id = sessionId;
       for (let next = reopened.get(id); next; next = reopened.get(id)) id = next;
@@ -226,34 +268,77 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       return;
     }
     const items = (parsed as { pending?: unknown } | null)?.pending;
-    if (!Array.isArray(items)) return;
-    for (const item of items) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const sessionId = normalizeText(rec.sessionId);
-      const accountId = normalizeText(rec.accountId);
-      const savedMovedTo = normalizeText(rec.movedTo);
-      const movedTo = savedMovedTo ? idNow(savedMovedTo) : undefined;
-      if (!sessionId || !accountId || !isFiniteNumber(rec.queuedAt) || !isFiniteNumber(rec.settleUntil)) continue;
-      const key = entryKey(accountId, sessionId);
-      // The newer one counts, but a move is never lost to a delete of the old id.
-      const known = pending.get(key);
-      if (known && (known.movedTo || !movedTo)) continue;
-      if (movedTo ? movedTo === sessionId : reopened.has(sessionId)) {
-        changed = true;
-        continue;
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const sessionId = normalizeText(rec.sessionId);
+        const accountId = normalizeText(rec.accountId);
+        const savedMovedTo = normalizeText(rec.movedTo);
+        const movedTo = savedMovedTo ? idNow(savedMovedTo) : undefined;
+        if (!sessionId || !accountId || !isFiniteNumber(rec.queuedAt) || !isFiniteNumber(rec.settleUntil)) continue;
+        const key = entryKey(accountId, sessionId);
+        // The newer one counts, but a move is never lost to a delete of the old id.
+        const known = pending.get(key);
+        if (known && (known.movedTo || !movedTo)) continue;
+        if (movedTo ? movedTo === sessionId : reopened.has(sessionId)) {
+          changed = true;
+          continue;
+        }
+        if (movedTo && movedTo !== savedMovedTo) changed = true;
+        pending.set(key, {
+          sessionId,
+          accountId,
+          movedTo,
+          queuedAt: rec.queuedAt,
+          settleUntil: rec.settleUntil,
+          attempts: countOf(rec.attempts),
+          refusals: countOf(rec.refusals),
+          nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.queuedAt,
+        });
       }
-      if (movedTo && movedTo !== savedMovedTo) changed = true;
-      pending.set(key, {
-        sessionId,
-        accountId,
-        movedTo,
-        queuedAt: rec.queuedAt,
-        settleUntil: rec.settleUntil,
-        attempts: countOf(rec.attempts),
-        refusals: countOf(rec.refusals),
-        nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.queuedAt,
-      });
+    }
+    const laneItems = (parsed as { lanes?: unknown } | null)?.lanes;
+    if (Array.isArray(laneItems)) {
+      const at = now();
+      for (const item of laneItems) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const laneId = normalizeText(rec.laneId);
+        const accountId = normalizeText(rec.accountId);
+        if (!laneId || !accountId || !isLaneState(rec.state) || !isFiniteNumber(rec.queuedAt) || !isFiniteNumber(rec.settleUntil)) continue;
+        const key = laneKey(accountId, laneId);
+        // An event recorded while the file couldn't be read is newer than what it held.
+        if (pendingLanes.has(key)) {
+          changed = true;
+          continue;
+        }
+        if (rec.state !== "restored" && restoredLanes.has(key)) {
+          // The lane came back while its old cleanup was unreadable: cancel it and report restored for that account.
+          pendingLanes.set(key, {
+            laneId,
+            accountId,
+            state: "restored",
+            queuedAt: at,
+            settleUntil: at,
+            attempts: 0,
+            refusals: 0,
+            nextRetryAt: at,
+          });
+          changed = true;
+          continue;
+        }
+        pendingLanes.set(key, {
+          laneId,
+          accountId,
+          state: rec.state,
+          queuedAt: rec.queuedAt,
+          settleUntil: rec.settleUntil,
+          attempts: countOf(rec.attempts),
+          refusals: countOf(rec.refusals),
+          nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.queuedAt,
+        });
+      }
     }
     if (changed) persistToDisk();
   };
@@ -263,7 +348,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     // Never written over deletes that could not be read.
     if (!loaded) return;
     capPending();
-    if (pending.size === 0) {
+    if (pending.size === 0 && pendingLanes.size === 0) {
       try {
         fs.rmSync(deps.filePath, { force: true });
       } catch (error) {
@@ -273,7 +358,12 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     }
     try {
       fs.mkdirSync(path.dirname(deps.filePath), { recursive: true });
-      writeFileAtomic(deps.filePath, `${JSON.stringify({ v: 1, pending: [...pending.values()] })}\n`, { mode: 0o600 });
+      const data = {
+        v: 1,
+        pending: [...pending.values()],
+        ...(pendingLanes.size > 0 ? { lanes: [...pendingLanes.values()] } : {}),
+      };
+      writeFileAtomic(deps.filePath, `${JSON.stringify(data)}\n`, { mode: 0o600 });
     } catch (error) {
       logger.warn?.("cloud.runner_release_write_failed", { error: getErrorMessage(error) });
     }
@@ -283,6 +373,10 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     const accountId = disposed ? null : currentAccountId();
     let earliest: number | null = accountId && !loaded ? readAgainAt : null;
     for (const entry of pending.values()) {
+      if (entry.accountId !== accountId) continue;
+      if (earliest == null || entry.nextRetryAt < earliest) earliest = entry.nextRetryAt;
+    }
+    for (const entry of pendingLanes.values()) {
       if (entry.accountId !== accountId) continue;
       if (earliest == null || entry.nextRetryAt < earliest) earliest = entry.nextRetryAt;
     }
@@ -343,6 +437,25 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       logger.warn?.(expired ? "cloud.runner_release_expired" : "cloud.runner_release_retry", {
         sessionId: entry.sessionId,
         movedTo: entry.movedTo,
+        attempts: entry.attempts,
+        errors,
+      });
+    }
+  };
+
+  /** Same retry rules for a lane lifecycle report, keyed by account and lane. */
+  const retryLaterLane = (entry: PendingLaneRelease, delayMs = retryDelayMs(entry.attempts + 1), errors: string[] = []): void => {
+    const key = laneKey(entry.accountId, entry.laneId);
+    if (pendingLanes.get(key) !== entry) return;
+    entry.attempts += 1;
+    if (errors.length > 0) entry.refusals += 1;
+    const expired = errors.length > 0 && entry.refusals >= GIVE_UP_ATTEMPTS && now() - entry.queuedAt >= MAX_ENTRY_AGE_MS;
+    if (expired) pendingLanes.delete(key);
+    else entry.nextRetryAt = now() + delayMs;
+    if (errors.length > 0) {
+      logger.warn?.(expired ? "cloud.runner_release_expired" : "cloud.runner_release_retry", {
+        laneId: entry.laneId,
+        state: entry.state,
         attempts: entry.attempts,
         errors,
       });
@@ -418,12 +531,127 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     }
   };
 
+  /** Sleeps awake shared runners of one lane, then tells the server it is archived (normal save gate applies there). */
+  const archiveLaneRunners = async (
+    asked: PendingLaneRelease,
+    read: Extract<AccountMachinesRead, { state: "ok" }>,
+  ): Promise<void> => {
+    const { laneId, accountId } = asked;
+    const key = laneKey(accountId, laneId);
+    if (isGone(accountId) || pendingLanes.get(key) !== asked) return;
+    const matching = read.boxes.filter((box) => box.runnerLaneId === laneId && box.status !== "deleted");
+    for (const box of matching) {
+      if (isGone(accountId) || pendingLanes.get(key) !== asked) return;
+      if (box.state !== "running" && box.state !== "starting") continue;
+      try {
+        const result = await read.machines.run({ action: "sleep", instanceId: box.instanceId });
+        if (!result.ok) throw new Error(result.message);
+        logger.info?.("cloud.runner_slept_on_lane_archive", { laneId, instanceId: box.instanceId });
+      } catch (error) {
+        logger.warn?.("cloud.runner_lane_archive_sleep_failed", { laneId, instanceId: box.instanceId, error: getErrorMessage(error) });
+      }
+    }
+    if (isGone(accountId) || pendingLanes.get(key) !== asked) return;
+    let failure: { refused: string[] } | null = null;
+    try {
+      await read.machines.runnerLane(laneId, "archived");
+    } catch (error) {
+      const refused = error instanceof CloudProviderError && error.status > 0;
+      failure = { refused: refused ? [getErrorMessage(error)] : [] };
+      if (!refused) logger.warn?.("cloud.runner_lane_report_failed", { laneId, state: "archived", error: getErrorMessage(error) });
+    }
+    // Restored or replaced while the calls ran: that newer state is handled next, never overwritten here.
+    if (pendingLanes.get(key) !== asked) return;
+    if (failure) {
+      retryLaterLane(asked, undefined, failure.refused);
+      return;
+    }
+    const at = now();
+    if (Math.max(read.startedAt, at) >= asked.settleUntil) pendingLanes.delete(key);
+    else asked.nextRetryAt = asked.settleUntil;
+  };
+
+  /** Tells the server a lane is gone; retried through the launch settle window so a late-finishing start is caught too. */
+  const reportDeletedLane = async (asked: PendingLaneRelease, machines: CloudRunnerReleaseMachines): Promise<void> => {
+    const { laneId, accountId } = asked;
+    const key = laneKey(accountId, laneId);
+    if (isGone(accountId) || pendingLanes.get(key) !== asked) return;
+    let failure: { refused: string[] } | null = null;
+    try {
+      await machines.runnerLane(laneId, "deleted");
+    } catch (error) {
+      const refused = error instanceof CloudProviderError && error.status > 0;
+      failure = { refused: refused ? [getErrorMessage(error)] : [] };
+      if (!refused) logger.warn?.("cloud.runner_lane_report_failed", { laneId, state: "deleted", error: getErrorMessage(error) });
+    }
+    // Restored while the call ran: its cancel wins and the next pass reports restored.
+    if (pendingLanes.get(key) !== asked) return;
+    if (failure) {
+      retryLaterLane(asked, undefined, failure.refused);
+      return;
+    }
+    const at = now();
+    if (at >= asked.settleUntil) pendingLanes.delete(key);
+    else asked.nextRetryAt = asked.settleUntil;
+  };
+
+  /** Cancels server cleanup for a restored lane. */
+  const reportRestoredLane = async (asked: PendingLaneRelease, machines: CloudRunnerReleaseMachines): Promise<void> => {
+    const { laneId, accountId } = asked;
+    const key = laneKey(accountId, laneId);
+    if (isGone(accountId) || pendingLanes.get(key) !== asked) return;
+    let failure: { refused: string[] } | null = null;
+    try {
+      await machines.runnerLane(laneId, "restored");
+    } catch (error) {
+      const refused = error instanceof CloudProviderError && error.status > 0;
+      failure = { refused: refused ? [getErrorMessage(error)] : [] };
+      if (!refused) logger.warn?.("cloud.runner_lane_report_failed", { laneId, state: "restored", error: getErrorMessage(error) });
+    }
+    if (pendingLanes.get(key) !== asked) return;
+    if (failure) retryLaterLane(asked, undefined, failure.refused);
+    else pendingLanes.delete(key);
+  };
+
+  const processLaneReleases = async (accountId: string, opened: AccountOpened): Promise<void> => {
+    for (let step = 0; step < 100; step += 1) {
+      if (isGone(accountId)) return;
+      const at = now();
+      const entry = [...pendingLanes.values()].find((item) => item.accountId === accountId && item.nextRetryAt <= at);
+      if (!entry) return;
+      const key = laneKey(accountId, entry.laneId);
+      if (pendingLanes.get(key) !== entry) continue;
+      if (opened.state !== "ok") {
+        retryLaterLane(entry, opened.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
+        continue;
+      }
+      if (entry.state === "restored") {
+        await reportRestoredLane(entry, opened.machines);
+        continue;
+      }
+      if (entry.state === "deleted") {
+        await reportDeletedLane(entry, opened.machines);
+        continue;
+      }
+      const read = await readAccountMachines(accountId, opened);
+      if (read.state === "gone") return;
+      const current = pendingLanes.get(key);
+      if (current !== entry) continue;
+      if (read.state !== "ok") {
+        retryLaterLane(entry, read.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
+        continue;
+      }
+      await archiveLaneRunners(entry, read);
+    }
+  };
+
   const runFlushOnce = async (): Promise<void> => {
     loadFromDisk();
     const accountId = disposed ? null : currentAccountId();
     const startMs = now();
     const due = [...pending.values()].filter((entry) => entry.accountId === accountId && entry.nextRetryAt <= startMs);
-    if (accountId && due.length > 0) {
+    const dueLanes = [...pendingLanes.values()].filter((entry) => entry.accountId === accountId && entry.nextRetryAt <= startMs);
+    if (accountId && (due.length > 0 || dueLanes.length > 0)) {
       /** The due entries that still wait, as they are now: a chat can be reopened or moved while the calls run. */
       const waiting = (wants: (entry: PendingRunnerRelease) => boolean): PendingRunnerRelease[] => due
         .map(({ sessionId }) => pending.get(entryKey(accountId, sessionId)))
@@ -443,6 +671,9 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
           if (read.state === "ok") await deleteRunnersOf(entry, read);
           else retryLater(entry, read.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
         }
+      }
+      if (dueLanes.length > 0 || [...pendingLanes.values()].some((entry) => entry.accountId === accountId && entry.nextRetryAt <= now())) {
+        await processLaneReleases(accountId, opened);
       }
       if (disposed) return;
       persistToDisk();
@@ -510,6 +741,33 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       if (entry.sessionId === sessionId || entry.movedTo === sessionId) accounts.add(entry.accountId);
     }
     return accounts;
+  };
+
+  /** A lane id alone cannot authorize changes to entries queued under another account. */
+  const queueLane = (rawLaneId: string, state: CloudRunnerLaneState): void => {
+    if (disposed) return;
+    const laneId = normalizeText(rawLaneId);
+    const accountId = currentAccountId() ?? lastAccountId;
+    if (!accountId || !laneId) return;
+    const key = laneKey(accountId, laneId);
+    loadFromDisk();
+    if (!loaded) {
+      if (state === "restored") lanesRestoredBeforeLoad.add(key);
+      else lanesRestoredBeforeLoad.delete(key);
+    }
+    // A duplicate must preserve the identity of the in-flight request.
+    if (pendingLanes.get(key)?.state === state) return;
+    const at = now();
+    pendingLanes.set(key, {
+      laneId, accountId, state,
+      queuedAt: at,
+      settleUntil: state === "restored" ? at : at + launchSettleMs,
+      attempts: 0,
+      refusals: 0,
+      nextRetryAt: at,
+    });
+    persistToDisk();
+    scheduleNextFlush();
   };
 
   /** Queues the delete of what these deleted chats borrowed, in one write. */
@@ -636,6 +894,27 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       if (accounts.size === 0) return;
       persistToDisk();
       scheduleNextFlush();
+    },
+
+    /** A local lane was archived or deleted: reports its shared runners' lifecycle even when it has no chats. Never throws. */
+    laneEnded(event: { laneId: string; ended: "archived" | "deleted" }): void {
+      if (!event) return;
+      queueLane(event.laneId, event.ended);
+    },
+
+    /** A local lane was archived. */
+    laneArchived(laneId: string): void {
+      queueLane(laneId, "archived");
+    },
+
+    /** A local lane was deleted. */
+    laneDeleted(laneId: string): void {
+      queueLane(laneId, "deleted");
+    },
+
+    /** A local lane was restored or unarchived: cancel waiting cleanup and tell the server to cancel it too. */
+    laneRestored(laneId: string): void {
+      queueLane(laneId, "restored");
     },
 
     /** True while a chat deleted on this machine recently is still within its cancel/settle window. */

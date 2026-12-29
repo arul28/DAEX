@@ -122,7 +122,7 @@ export async function recordDiskUsage(env: CloudEnv, computer: ComputerRow, repo
 
 type UseRow = Pick<ComputerRow, "disk_usage_json" | "disk_measured_at" | "last_active_at" | "lane_work_json" | "last_awake_at" | "awake_since" | "idle_claimed_at"
   | "backup_report_state" | "backup_report_at" | "backup_rest_at" | "backup_problems_json" | "status" | "status_changed_at" | "ignored_files_json"> & MacFactsRow
-  & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id" | "runner_project_origin">>;
+  & Partial<Pick<ComputerRow, "bot_id" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin">>;
 
 /** The saved measure, or null before the first one (or a row the code can't read). */
 export function diskUsageOf(computer: UseRow): CloudDiskUsage | null {
@@ -172,9 +172,13 @@ export function withUseFacts(instance: CloudInstance, computer: UseRow | null | 
     deleteOnlyIfSaved: true,
     // The bot it is home to (migration 0096); null for any other computer.
     botId: computer.bot_id ?? null,
-    // The local chat borrowing this computer as a runner (migration 0135); null otherwise.
-    runnerChatId: computer.runner_chat_id ?? null,
-    ...(computer.runner_chat_id ? { runnerProjectOrigin: computer.runner_project_origin ?? null } : {}),
+    // A lane-owned runner is never exposed as a legacy chat's property (migration 0167).
+    runnerChatId: computer.runner_lane_id ? null : computer.runner_chat_id ?? null,
+    ...(computer.runner_busy ? { runnerBusy: true } : {}),
+    ...(computer.runner_lane_id ? { runnerLaneId: computer.runner_lane_id } : {}),
+    ...(computer.runner_chat_id || computer.runner_lane_id
+      ? { runnerGeneration: computer.runner_generation ?? 1, runnerProjectOrigin: computer.runner_project_origin ?? null }
+      : {}),
     // A Mac says so, with its state and what it refuses; a Linux row adds nothing (an older app reads the same answer).
     ...(isMacRow(computer) ? { os: "mac" as const, mac: macStateForClient(computer, personStopped), unsupported: unsupportedActionsOf(computer) } : {}),
   };

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudMachine, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult } from "../../../shared/adeCloud";
 import type { CloudAccessState } from "../providerLogins/providerLoginSyncShared";
+import { CloudProviderError } from "./cloudProvider";
 import {
   createCloudRunnerReleaser,
   type CloudRunnerReleaseMachines,
@@ -17,7 +18,7 @@ function makeTempFile(name = "runner-releases.json"): string {
   return path.join(dir, name);
 }
 
-function makeRunner(overrides: Partial<CloudMachine> & { instanceId: string; runnerChatId: string }): CloudMachine {
+function makeRunner(overrides: Partial<CloudMachine> & { instanceId: string; runnerChatId?: string }): CloudMachine {
   return {
     name: "DAEX Cloud Mac",
     type: "vm",
@@ -104,6 +105,7 @@ describe("createCloudRunnerReleaser", () => {
     const actions: CloudMachineActionArgs[] = [];
     const machines: CloudRunnerReleaseMachines = {
       runnerChatsArchived: async () => {},
+      runnerLane: async () => {},
       moveRunnerChat: async () => ({ ok: true, moved: 0 }),
       list: vi.fn(async () => makeOkList(boxes)),
       run: vi.fn(async (args): Promise<CloudMachineActionResult> => {
@@ -174,6 +176,7 @@ describe("createCloudRunnerReleaser", () => {
 
     const makeMachines = (): CloudRunnerReleaseMachines => ({
       runnerChatsArchived: async () => {},
+      runnerLane: async () => {},
       moveRunnerChat: async ({ fromChatId, toChatId }) => {
         // The server refuses a move onto the same id.
         if (!online || refusedMoves.has(fromChatId) || fromChatId === toChatId) throw new Error("not now");
@@ -308,6 +311,7 @@ describe("createCloudRunnerReleaser", () => {
     const moves: Array<[string, string]> = [];
     const machines: CloudRunnerReleaseMachines = {
       runnerChatsArchived: async () => {},
+      runnerLane: async () => {},
       moveRunnerChat: async ({ fromChatId, toChatId }) => {
         moves.push([fromChatId, toChatId]);
         return { ok: true, moved: 1 };
@@ -398,5 +402,209 @@ describe("createCloudRunnerReleaser", () => {
     last.dispose();
     const saved = JSON.parse(fs.readFileSync(filePath, "utf8")) as { pending: Array<{ sessionId: string; movedTo?: string }> };
     expect(saved.pending.map((entry) => [entry.sessionId, entry.movedTo])).toEqual([["chat_d", "chat_e"]]);
+  });
+});
+
+describe("lane lifecycle on borrowed shared runners", () => {
+  const ACCOUNT = "https://api.example|user_a";
+
+  function laneRunner(overrides: Partial<CloudMachine> & { instanceId: string }): CloudMachine {
+    return makeRunner({ os: "linux", state: "running", status: "running", runnerLaneId: "lane_1", ...overrides, runnerChatId: undefined });
+  }
+
+  it("sleeps only matching shared runners on archive, retries through the launch settle window, and restore cancels waiting cleanup", async () => {
+    const filePath = makeTempFile();
+    const clock = createFakeClock();
+    let boxes: CloudMachine[] = [
+      laneRunner({ instanceId: "lane_live", runnerLaneId: "lane_1" }),
+      laneRunner({ instanceId: "lane_2_live", runnerLaneId: "lane_2" }),
+      makeRunner({ instanceId: "chat_legacy", runnerChatId: "chat_1", os: "linux" }),
+    ];
+    const slept: string[] = [];
+    const calls: Array<[string, string]> = [];
+    const machines: CloudRunnerReleaseMachines = {
+      runnerChatsArchived: async () => {},
+      moveRunnerChat: async () => ({ ok: true, moved: 0 }),
+      list: vi.fn(async () => makeOkList(boxes)),
+      run: vi.fn(async (args): Promise<CloudMachineActionResult> => {
+        if (args.action === "sleep") {
+          slept.push(args.instanceId);
+          boxes = boxes.map((box) => box.instanceId === args.instanceId ? { ...box, state: "asleep", status: "sleeping" } : box);
+        }
+        return { ok: true, blocker: null, message: "ok" };
+      }),
+      runnerLane: vi.fn(async (laneId: string, state: "archived" | "deleted" | "restored") => {
+        calls.push([laneId, state]);
+      }),
+    };
+    const releaser = createCloudRunnerReleaser({
+      filePath,
+      accountId: () => ACCOUNT,
+      machines: () => machines,
+      accessState: async () => "ready",
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      launchSettleMs: 60_000,
+      initialRetryMs: 10_000,
+    });
+
+    releaser.laneEnded({ laneId: "lane_1", ended: "archived" });
+    await releaser.flush();
+    expect(slept).toEqual(["lane_live"]);
+    expect(calls).toEqual([["lane_1", "archived"]]);
+    expect(fs.existsSync(filePath)).toBe(true);
+
+    // A runner started while the lane was being archived lands before the settle window ends.
+    boxes.push(laneRunner({ instanceId: "lane_late", runnerLaneId: "lane_1" }));
+    clock.advance(60_000);
+    await releaser.flush();
+    expect(slept).toEqual(["lane_live", "lane_late"]);
+    expect(calls).toEqual([["lane_1", "archived"], ["lane_1", "archived"]]);
+    expect(fs.existsSync(filePath)).toBe(false);
+
+    releaser.laneDeleted("lane_1");
+    await releaser.flush();
+    expect(calls.at(-1)).toEqual(["lane_1", "deleted"]);
+    expect(fs.existsSync(filePath)).toBe(true);
+
+    // Restore during the settle window replaces the waiting delete, never posting it again.
+    releaser.laneRestored("lane_1");
+    await releaser.flush();
+    expect(calls).toEqual([["lane_1", "archived"], ["lane_1", "archived"], ["lane_1", "deleted"], ["lane_1", "restored"]]);
+    expect(fs.existsSync(filePath)).toBe(false);
+
+    // Delete queued offline then restored before any call: the cancel wins with nothing deleted.
+    clock.advance(10_000);
+    releaser.laneDeleted("lane_1");
+    releaser.laneRestored("lane_1");
+    await releaser.flush();
+    expect(calls.at(-1)).toEqual(["lane_1", "restored"]);
+    expect(calls.filter(([, state]) => state === "deleted")).toHaveLength(1);
+    expect(fs.existsSync(filePath)).toBe(false);
+    releaser.dispose();
+  });
+
+  it("does not let a stale in-flight lane report overwrite a restore, and keeps old chat entries alongside lane reports", async () => {
+    const filePath = makeTempFile();
+    const clock = createFakeClock();
+    const waiting = {
+      sessionId: "chat_old",
+      accountId: ACCOUNT,
+      queuedAt: clock.now(),
+      settleUntil: clock.now(),
+      attempts: 0,
+      nextRetryAt: clock.now(),
+    };
+    fs.writeFileSync(filePath, JSON.stringify({ v: 1, pending: [waiting] }), "utf8");
+    const calls: Array<[string, string]> = [];
+    const deletedChats: string[] = [];
+    let boxes: CloudMachine[] = [makeRunner({ instanceId: "chat_old_box", runnerChatId: "chat_old", os: "linux" })];
+    let releaseArchive: (() => void) | null = null;
+    const archiveStarted = Promise.withResolvers<void>();
+    const machines: CloudRunnerReleaseMachines = {
+      runnerChatsArchived: async () => {},
+      moveRunnerChat: async () => ({ ok: true, moved: 0 }),
+      list: vi.fn(async () => makeOkList(boxes)),
+      run: vi.fn(async (args): Promise<CloudMachineActionResult> => {
+        if (args.action === "delete") {
+          deletedChats.push(args.instanceId);
+          boxes = boxes.filter((box) => box.instanceId !== args.instanceId);
+        }
+        return { ok: true, blocker: null, message: "ok" };
+      }),
+      runnerLane: vi.fn(async (laneId: string, state: "archived" | "deleted" | "restored") => {
+        calls.push([laneId, state]);
+        if (state === "archived") {
+          archiveStarted.resolve();
+          await new Promise<void>((resolve) => { releaseArchive = resolve; });
+        }
+      }),
+    };
+    const releaser = createCloudRunnerReleaser({
+      filePath,
+      accountId: () => ACCOUNT,
+      machines: () => machines,
+      accessState: async () => "ready",
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      launchSettleMs: 60_000,
+      initialRetryMs: 10_000,
+    });
+
+    releaser.laneArchived("lane_1");
+    const flushing = releaser.flush();
+    await archiveStarted.promise;
+    // Restore while the archive POST is in flight: restored is reported after it, not lost.
+    releaser.laneRestored("lane_1");
+    releaseArchive!();
+    await flushing;
+    expect(calls).toEqual([["lane_1", "archived"], ["lane_1", "restored"]]);
+    expect(deletedChats).toEqual(["chat_old_box"]);
+    expect(fs.existsSync(filePath)).toBe(false);
+    releaser.dispose();
+  });
+
+  it("persists lane cleanup per account and retries offline without touching another account", async () => {
+    const filePath = makeTempFile();
+    const clock = createFakeClock();
+    let online = false;
+    let account: string | null = ACCOUNT;
+    const calls: Array<[string, string, string]> = [];
+    const machines: CloudRunnerReleaseMachines = {
+      runnerChatsArchived: async () => {},
+      moveRunnerChat: async () => ({ ok: true, moved: 0 }),
+      list: vi.fn(async () => makeOkList([])),
+      run: vi.fn(async (): Promise<CloudMachineActionResult> => ({ ok: true, blocker: null, message: "ok" })),
+      runnerLane: vi.fn(async (laneId: string, state: "archived" | "deleted" | "restored") => {
+        if (!online) throw new CloudProviderError("Offline.", "network", 0);
+        calls.push([account ?? "", laneId, state]);
+      }),
+    };
+    const make = () => createCloudRunnerReleaser({
+      filePath,
+      accountId: () => account,
+      machines: () => machines,
+      accessState: async () => (online ? "ready" : "unreadable"),
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      launchSettleMs: 60_000,
+      initialRetryMs: 10_000,
+    });
+
+    const first = make();
+    first.laneDeleted("lane_off");
+    await first.flush();
+    expect(calls).toEqual([]);
+    expect(fs.existsSync(filePath)).toBe(true);
+    first.dispose();
+
+    // Another account never sends it, nor clears it.
+    online = true;
+    account = "https://api.example|user_b";
+    const second = make();
+    second.kick();
+    await second.flush();
+    expect(calls).toEqual([]);
+    expect(fs.existsSync(filePath)).toBe(true);
+
+    // Even a real event for the same lane id on this account must leave
+    // the first account's pending delete untouched.
+    second.laneRestored("lane_off");
+    await second.flush();
+    expect(calls.splice(0)).toEqual([[account, "lane_off", "restored"]]);
+    account = ACCOUNT;
+    second.kick();
+    clock.advance(10_000);
+    await second.flush();
+    expect(calls).toEqual([[ACCOUNT, "lane_off", "deleted"]]);
+    expect(fs.existsSync(filePath)).toBe(true);
+    clock.advance(60_000);
+    await second.flush();
+    expect(calls).toEqual([[ACCOUNT, "lane_off", "deleted"], [ACCOUNT, "lane_off", "deleted"]]);
+    expect(fs.existsSync(filePath)).toBe(false);
+    second.dispose();
   });
 });

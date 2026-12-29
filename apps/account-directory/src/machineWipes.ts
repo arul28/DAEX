@@ -173,6 +173,7 @@ async function recordMachineWipe(
     db.prepare("delete from machines where user_id = ? and machine_key = ?").bind(args.userId, args.machineKey),
     // Removing wins over hiding, as on a plain Remove.
     db.prepare("delete from forgotten_machines where user_id = ? and machine_key = ?").bind(args.userId, args.machineKey),
+    db.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?)").bind(args.userId, args.machineKey),
   ]);
   const row = await db.prepare(`
     select machine_key, device_id, name, requested_at, delivered_at, confirmed_at, gaps

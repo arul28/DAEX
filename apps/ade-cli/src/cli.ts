@@ -262,6 +262,7 @@ import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
+import { createCloudRunnerLaneResolver, setCloudRunnerChatLocator } from "../../desktop/src/main/services/adeCloud/cloudRunnerLaneResolver";
 import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
 import { reportBrainFailure, startBrainFailureReporting } from "./sentry/brainFailures";
@@ -3485,7 +3486,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   changes applied):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
     $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
-    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
+    $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first (legacy work copies; shared workspaces resolve conflicts instead)
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id
@@ -37297,7 +37298,9 @@ async function runServe(
       // A computer this brain makes follows this brain's update track.
       runningVersion: () => VERSION,
       logger: headlessProjectLogger,
-    })));
+    }), {
+      resolveRunnerLaneId: createCloudRunnerLaneResolver(),
+    }));
     return cloudBrainAccess;
   };
   if (!embedded && servesMachineEndpoint) {
@@ -40193,6 +40196,11 @@ async function runServe(
     // any cloud approval card asked during boot or from `cloud.call` finds its
     // asking chat immediately.
     const scopedChats = crossScopeChats;
+    setCloudRunnerChatLocator(async (chatSessionId) => {
+      const located = await scopedChats.locateChat(chatSessionId, { boot: false });
+      if (!located) return null;
+      return { runtime: located.runtime, scope: located.scope.kind };
+    });
     const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/cloudChatHooks");
     setCloudCardChatLocator(async (chatSessionId) => {
       const located = await scopedChats.locateChat(chatSessionId, { boot: false });
@@ -41255,14 +41263,20 @@ async function runServe(
   };
   const remoteUseKind = (params: unknown): "work" | "typing" | null => {
     if (!isRecord(params) || !isRecord(params.arguments)) return null;
-    if (params.name === "work_copy_file") return "work";
+    if (params.name === "work_copy_file") {
+      // Idle inventory reads share the relay with commands. They must not renew paid runtime.
+      if ((params.arguments.op === "workspace" || params.arguments.op === "folder_workspace") && isRecord(params.arguments.request)
+        && ["scan", "scanPage", "read", "stageStat", "release"].includes(String(params.arguments.request.type))) return null;
+      return "work";
+    }
     if (params.name !== "run_ade_action" || !cloudKeepAwakeModule) return null;
     return cloudKeepAwakeModule.cloudRemoteUseKind(asString(params.arguments.domain), asString(params.arguments.action), params.arguments.args);
   };
   // A tool called by its name (`adeRpcServer.ts`: `create_lane`, `start_cli_session`, `commit_changes`, …)
   // that changes something: work on this computer for the freeze below, as `run_ade_action` writes are.
   const toolWriteName = (params: unknown): string | null =>
-    isRecord(params) && typeof params.name === "string" && isAdeToolWrite(params.name) ? params.name : null;
+    isRecord(params) && typeof params.name === "string" && isAdeToolWrite(params.name)
+      && params.name !== "work_copy_file" ? params.name : null;
   const classifyRemoteRpcUse = (request: Parameters<JsonRpcHandler>[0]): "work" | "typing" | null => {
     if (request.method === "ade/actions/call") return remoteUseKind(request.params);
     if (!isRecord(request.params) || !cloudKeepAwakeModule) return null;
@@ -41335,7 +41349,10 @@ async function runServe(
         // and hands to the new computer. A new chat has no queue: the sender
         // shows the sentence and keeps the text.
         const botsTurnStart = request.method === "bots.call" && isRecord(request.params) && isScoutTurnStart(request.params.method);
-        const moving = (isRemoteTurnStart(request.params) || deliverWakeWakesParent || botsTurnStart)
+        const workspaceWrite = request.method === "ade/actions/call" && isRecord(request.params)
+          && isRecord(request.params.arguments) && (request.params.arguments.op === "workspace" || request.params.arguments.op === "folder_workspace"
+            || (isRecord(request.params.arguments.args) && isRecord(request.params.arguments.args.remoteWork)));
+        const moving = (workspaceWrite || isRemoteTurnStart(request.params) || deliverWakeWakesParent || botsTurnStart)
           ? cloudMoveSendRefusal(layout.adeDir)
           : null;
         if (moving) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, encodeCodedErrorMessage(moving.code, moving.message), { code: moving.code });
@@ -41833,6 +41850,10 @@ async function runServe(
     stopSyncHostRehostWatch = null;
     machinePairingAutoRecovery?.stop();
     machinePairingAutoRecovery = null;
+    if (agentMachineBridgeProxy && agentMachineBridge) {
+      const { disposeSourceWorkspaces } = await import("./services/account/workspaceSource");
+      disposeSourceWorkspaces(agentMachineBridgeProxy);
+    }
     // The account project sync stops before the publisher releases the lease,
     // so no copy is sent or written once shutdown has begun.
     stopAccountProjectSync?.();
@@ -52029,10 +52050,15 @@ async function followShellToExit(
   };
   // One read answers with a page of the output, not all of it: read on until
   // the shell has no more to give, and answer with the last page's status.
+  let workspaceSyncWarning: string | undefined;
   const readMore = async (): Promise<JsonObject | null> => {
     for (let reads = 1; ; reads += 1) {
       const read = await call("terminal", "read", { terminalId, since, maxBytes: FOLLOW_SHELL_READ_BYTES });
       if (!isRecord(read)) return null;
+      if (typeof read.workspaceSyncWarning === "string" && read.workspaceSyncWarning !== workspaceSyncWarning) {
+        workspaceSyncWarning = read.workspaceSyncWarning;
+        process.stderr.write(`Workspace changes are pending. ${workspaceSyncWarning}\n`);
+      }
       if (typeof read.droppedBytes === "number" && read.droppedBytes > 0) {
         missingChars += read.droppedBytes;
         process.stderr.write(`\n· ${read.droppedBytes} characters of the output did not come back here.\n`);
@@ -52079,6 +52105,7 @@ async function followShellToExit(
           terminalId,
           status: isRecord(state) ? state.status ?? null : "missing",
           exitCode,
+          ...(workspaceSyncWarning ? { workspaceSyncWarning } : {}),
           ...(options.text ? {} : { output }),
           ...(missingChars > 0 ? { missingChars } : {}),
         };

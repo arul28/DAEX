@@ -686,7 +686,12 @@ struct WorkSideChatPanel: View {
       .accessibilityElement(children: .combine)
       .accessibilityAddTraits(.isHeader)
       if case .open(let sideSessionId, _) = state {
-        CloudLaneHeaderStateButton(fleetKey: cloudMachineKey, chatId: sideSessionId, borrowedOnly: true)
+        CloudLaneHeaderStateButton(
+          fleetKey: cloudMachineKey,
+          chatId: sideSessionId,
+          chatLaneId: mainSummary?.laneId ?? mainSession?.laneId,
+          borrowedOnly: true
+        )
       }
       if ending {
         ProgressView()

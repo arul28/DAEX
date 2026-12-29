@@ -58,43 +58,115 @@ const APPLE_MACHINE_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Apple non-build actions that are device controls, simulator state or evidence
+ * and need no checkout or repository at all. Other non-build actions (plans,
+ * launch targets, previews, workspace reads) keep the legacy head-only request.
+ */
+const APPLE_DEVICE_ONLY_ACTIONS: ReadonlySet<string> = new Set([
+  "claim", "attachToChatSession",
+  "deviceList", "deviceCreate", "deviceAttach", "deviceStart", "deviceStop", "deviceDetach",
+  "devicePromote", "deviceDelete", "deviceCleanup", "deviceLease", "deviceLeaseRelease", "deviceLeaseStatus",
+  "getAutoRecord", "setAutoRecord", "runtimeList", "runtimeInstall", "runtimeInstallCancel",
+  "setPosture", "getPosture", "getDuoModel", "duoAppStoreScreenshots",
+  "startStream", "stopStream", "getStreamStatus", "frame", "settle", "watchFrame",
+  "relaunchApp", "terminateApp", "uninstallApp", "getAppState", "getForegroundApp", "openUrl",
+  "tap", "longPress", "typeText", "pressKey", "drag", "swipe", "scroll", "touch", "touchPath",
+  "pressButton", "rotate", "selectPoint", "windowLayout",
+  "getScreenSnapshot", "getInspectorSnapshot", "inspectPoint", "findElement", "tapElement",
+  "fillElement", "scrollToElement", "waitForElement", "assertVisible",
+  "getDeviceSettings", "setAppearance", "setContentSize", "setAccessibilityOption", "setLocation",
+  "clearLocation", "setPermission", "sendPushNotification", "setStatusBar", "clearStatusBar",
+  "startEventLog", "stopEventLog", "getEventLog",
+  "screenshot", "captureProofBundle", "recordStart", "recordStop", "recordList", "recordDelete", "recordingsTotalBytes",
+  "shutdown", "openDevice", "closeDevice", "getDeviceSession",
+  "listPhysicalDevices", "expoTunnelStop", "shareCrashes", "shareCrashesDownload", "shareRevoke",
+]);
+
+/** `remoteWork` for a screen or device action that needs no checkout or repository at all. */
+function deviceOnlyRemoteWork(): JsonObject {
+  return { deviceOnly: true, sync: "none" };
+}
+
+/**
+ * This checkout's head, branch and fetchRef for the source brain's workspace
+ * binding. `allowNonGit` lets a shell in a local-only folder omit them: the
+ * source then binds it as a folder workspace.
+ */
+export function readWorkspaceHead(cwd: string, options: { allowNonGit?: boolean } = {}): JsonObject {
+  try {
+    return readLocalHead(cwd);
+  } catch (error) {
+    if (options.allowNonGit === true && error instanceof CliUsageError && /is not a Git checkout/.test(error.message)) {
+      return {};
+    }
+    throw error;
+  }
+}
+
+/**
+ * The payload for a call whose code the source brain syncs live
+ * (`workspaceSync: true`) instead of packing a patch or bundle here. The
+ * source brain compares `sourceRootDigest` with its lane's real path and
+ * refuses a call from a different folder; only the digest travels, never the
+ * raw source path. `sync: "none"` is explicit reuse (`--code as-is`,
+ * reporting the copy's head); `sync: "discard"` is the gated fresh reset the
+ * source brain decides on.
+ */
+function workspaceSyncPayload(cwd: string, sync: MachineWorkCopySync = null, options: { allowNonGit?: boolean } = {}): JsonObject {
+  const head = readWorkspaceHead(cwd, options);
+  return {
+    workspaceSync: true,
+    sourceRootDigest: createHash("sha256").update(fs.realpathSync.native(cwd)).digest("hex"),
+    ...head,
+    ...(sync ? { sync } : {}),
+    ...(sync === "none" ? { reportHead: true } : {}),
+  };
+}
+
+/**
  * A shell or terminal call bound for another machine. A chat id from here
  * means nothing there (the other machine knows this chat by the identity the
  * bridge carries), so it is dropped. A new shell that runs in the work copy
  * (`sync` set by `cliMachineTargeting`, no `--lane`) loses the lane the plan
- * defaulted to and carries the work source instead. `windowsArgv`: the words
- * after `--` of a shell in a lane there, when that machine runs Windows (the
- * plan quoted them before it knew). A work copy's shell sends its argv as is.
+ * defaulted to and carries either the source-owned live workspace marker
+ * (`workspaceSync: true`, with head/branch/fetchRef when git) or, on an older
+ * source brain, the legacy work source. `windowsArgv`: the words after `--` of
+ * a shell in a lane there, when that machine runs Windows (the plan quoted
+ * them before it knew). A work copy's shell sends its argv as is.
  */
 export function withRemoteShellArgs(
   params: JsonObject,
   cwd: string,
   workCopy: MachineWorkCopy | null,
   windowsArgv: readonly string[] | null = null,
-  options: { allowBundle?: boolean } = {},
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
 ): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   const { chatSessionId: _chatSessionId, ...args } = isRecord(toolArgs.args) ? toolArgs.args : {};
   let nextArgs: JsonObject = args;
   if (workCopy && toolArgs.domain === "pty" && toolArgs.action === "create") {
     const { laneId: _defaultLane, ...rest } = args;
+    const argvFields: JsonObject = {
+      ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
+      // A command there ends its shell, so the next command can sync.
+      ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
+    };
     nextArgs = {
       ...rest,
       remoteWork: workCopy.scratch
         // No commit, no patch, no git at all: the command needs no code.
-        ? {
-          scratch: true,
-          ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
-          ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
-        }
+        ? { scratch: true, ...argvFields }
         : {
-          ...remoteWorkPayload(workCopy.sync === "none" ? "head" : "build", cwd, workCopy.sync, {
-            allowNoCode: true,
-            allowBundle: options.allowBundle,
-          }),
-          ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
-          // A command there ends its shell, so the next command can sync.
-          ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
+          ...(options.workspaceSync
+            // The source brain owns the live workspace and setup; no path or
+            // patch is packed here. A non-Git shell falls back to a folder workspace.
+            ? workspaceSyncPayload(cwd, workCopy.sync, { allowNonGit: true })
+            // Older source brain: the legacy one-way patch/bundle path.
+            : remoteWorkPayload(workCopy.sync === "none" ? "head" : "build", cwd, workCopy.sync, {
+              allowNoCode: true,
+              allowBundle: options.allowBundle,
+            })),
+          ...argvFields,
         },
     };
   } else if (
@@ -109,14 +181,15 @@ export function withRemoteShellArgs(
 
 /**
  * `ade apple … --machine` with no `--lane`: the simulator there works for
- * this chat's work copy. A build syncs it to this checkout; any other verb
- * uses it as it is (and makes it at this commit when it does not exist yet).
+ * this chat's work copy. A build emits the source-brain live workspace request
+ * (or the legacy patch/bundle on an older brain); non-build device actions in
+ * the new path are device-only, while workspace reads keep the head-only copy.
  */
 export function withRemoteAppleArgs(
   params: JsonObject,
   cwd: string,
   workCopy: MachineWorkCopy | null,
-  options: { allowBundle?: boolean } = {},
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
 ): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args) || asString(toolArgs.args.laneId)) return params;
@@ -124,13 +197,26 @@ export function withRemoteAppleArgs(
   if (APPLE_MACHINE_ACTIONS.has(action)) return params;
   const sync = workCopy?.sync ?? null;
   const { chatSessionId: _chatSessionId, ...args } = toolArgs.args;
-  // Only a build verb (launch, install, test) gets `workCopy` from cliMachineTargeting.
-  const builds = workCopy != null && sync !== "none";
+  let remoteWork: JsonObject;
+  if (options.workspaceSync) {
+    remoteWork = workCopy != null
+      // Normal build verb: live two-way sync + setup selected by the source brain.
+      ? workspaceSyncPayload(cwd, sync)
+      // Device controls and evidence skip checkout/setup and git entirely;
+      // other non-build actions that read the lane keep the head-only copy.
+      : APPLE_DEVICE_ONLY_ACTIONS.has(action)
+        ? deviceOnlyRemoteWork()
+        : remoteWorkPayload("head", cwd, sync, { allowBundle: options.allowBundle });
+  } else {
+    // Older source brain: the legacy one-way path (patch/bundle or head-only).
+    const builds = workCopy != null && sync !== "none";
+    remoteWork = remoteWorkPayload(builds ? "build" : "head", cwd, sync, { allowBundle: options.allowBundle });
+  }
   return {
     ...params,
     arguments: {
       ...toolArgs,
-      args: { ...args, remoteWork: remoteWorkPayload(builds ? "build" : "head", cwd, sync, { allowBundle: options.allowBundle }) },
+      args: { ...args, remoteWork },
     },
   };
 }
@@ -259,17 +345,15 @@ const APP_CONTROL_CODE_SYNC: ReadonlySet<string> = new Set(APP_CONTROL_CODE_SYNC
 
 /**
  * `ade screen … --machine` (Mac, Windows or Linux Desktop there): the screen
- * there is this chat's work copy's, which stands in for a lane. A status or
- * window list sends no commit and makes no copy; every other verb sends this
- * commit, so a `start` or `open` can make the copy at it (the screen needs no
- * code, so the copy is never synced for it). The chat id is the other
- * machine's to set, from the caller's identity; a `--lane` is passed on, and
- * the other machine refuses a lane that is not the copy's.
+ * never needs the caller's repository. On a source brain with workspace sync
+ * it is device-only (`deviceOnly: true`, `sync: "none"`); an older brain keeps
+ * the legacy head-only/sync-none request. The chat id is the other machine's
+ * to set, from the caller's identity; a `--lane` is passed on.
  */
 export function withRemoteScreenArgs(
   params: JsonObject,
   cwd: string,
-  options: { allowBundle?: boolean } = {},
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
 ): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args)) return params;
@@ -281,7 +365,10 @@ export function withRemoteScreenArgs(
       ...toolArgs,
       args: {
         ...args,
-        remoteWork: remoteWorkPayload(SCREEN_MACHINE_ACTIONS.has(action) ? "machine" : "head", cwd, null, { allowBundle: options.allowBundle }),
+        // Pure screen work never needs the caller's repository.
+        remoteWork: options.workspaceSync
+          ? deviceOnlyRemoteWork()
+          : remoteWorkPayload(SCREEN_MACHINE_ACTIONS.has(action) ? "machine" : "head", cwd, null, { allowBundle: options.allowBundle }),
       },
     },
   };
@@ -289,17 +376,17 @@ export function withRemoteScreenArgs(
 
 /**
  * `ade app-control … --machine`: the App Control session there is this
- * chat's work copy's. A launch syncs the copy to this checkout first (the app
- * there is this code, uncommitted changes included) unless `--code as-is`, and
- * its `--cwd`, which must be inside this checkout, becomes the same folder in
- * the copy. A status or driver list sends no commit and makes no copy; every
- * other verb uses the copy as it is.
+ * chat's work copy's. A launch asks the source brain to sync live (or, with
+ * `--code as-is`, to reuse the copy) and its `--cwd`, which must be inside
+ * this checkout, becomes the same folder in the copy. A status or driver list
+ * makes no copy; other verbs are device-only on a workspace-sync brain and
+ * use the copy as it is on an older one.
  */
 export function withRemoteAppControlArgs(
   params: JsonObject,
   cwd: string,
   workCopy: MachineWorkCopy | null,
-  options: { allowBundle?: boolean } = {},
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
 ): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args)) return params;
@@ -308,6 +395,24 @@ export function withRemoteAppControlArgs(
   const runsCode = APP_CONTROL_CODE_SYNC.has(action);
   const sync = workCopy?.sync ?? null;
   const launchCwd = runsCode ? asString(args.cwd) : null;
+  let remoteWork: JsonObject;
+  if (options.workspaceSync) {
+    remoteWork = APP_CONTROL_MACHINE_ACTIONS.has(action)
+      ? remoteWorkPayload("machine", cwd, sync, { allowBundle: options.allowBundle })
+      : runsCode
+        // launch/open/start: live two-way sync (or explicit as-is reuse).
+        ? workspaceSyncPayload(cwd, sync)
+        // Observing/clicking/capturing a running app needs no repository checkout.
+        : deviceOnlyRemoteWork();
+  } else {
+    // Older source brain: the legacy one-way path.
+    remoteWork = remoteWorkPayload(
+      APP_CONTROL_MACHINE_ACTIONS.has(action) ? "machine" : runsCode && sync !== "none" ? "build" : "head",
+      cwd,
+      sync,
+      { allowBundle: options.allowBundle },
+    );
+  }
   return {
     ...params,
     arguments: {
@@ -315,12 +420,7 @@ export function withRemoteAppControlArgs(
       args: {
         ...args,
         ...(launchCwd ? { cwd: checkoutRelativePath(launchCwd, cwd, "--cwd") } : {}),
-        remoteWork: remoteWorkPayload(
-          APP_CONTROL_MACHINE_ACTIONS.has(action) ? "machine" : runsCode && sync !== "none" ? "build" : "head",
-          cwd,
-          sync,
-          { allowBundle: options.allowBundle },
-        ),
+        remoteWork,
       },
     },
   };
@@ -384,17 +484,16 @@ const ANDROID_CODE_SYNC: ReadonlySet<string> = new Set(ANDROID_CODE_SYNC_ACTIONS
  * `ade android … --machine` with no `--lane`: the emulator there works for
  * this chat's work copy. An install or launch that builds (`--gradle`) or
  * reads an APK (`--apk`, a path inside this checkout), a test run and a
- * Compose preview sync the copy to this checkout first, as an Apple build
- * does; every other verb uses the copy as it is, and makes it at this commit
- * when it does not exist yet. A status or
- * device list sends no commit and makes no copy. The chat id is the other
- * machine's to set, from the caller's identity.
+ * Compose preview ask the source brain to sync live (or the legacy patch on an
+ * older brain); other actions are device-only on a workspace-sync brain and
+ * use the copy as it is on an older one. A status or device list makes no
+ * copy. The chat id is the other machine's to set, from the caller's identity.
  */
 export function withRemoteAndroidArgs(
   params: JsonObject,
   cwd: string,
   workCopy: MachineWorkCopy | null = null,
-  options: { allowBundle?: boolean } = {},
+  options: { allowBundle?: boolean; workspaceSync?: boolean } = {},
 ): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   if (!isRecord(toolArgs.args) || asString(toolArgs.args.laneId)) return params;
@@ -408,6 +507,20 @@ export function withRemoteAndroidArgs(
   const sync = buildVerb ? workCopy?.sync ?? null : null;
   const builds = buildVerb && sync !== "none";
   const apkPath = buildVerb ? asString(args.apkPath) : null;
+  let remoteWork: JsonObject;
+  if (options.workspaceSync) {
+    remoteWork = ANDROID_MACHINE_ACTIONS.has(action)
+      ? remoteWorkPayload("machine", cwd, sync, { allowBundle: options.allowBundle })
+      : buildVerb
+        // A build/install/test/preview: live two-way sync (or explicit as-is reuse).
+        ? workspaceSyncPayload(cwd, sync)
+        // Reusing an installed app, device controls, emulator input and
+        // screenshots need no repository checkout.
+        : deviceOnlyRemoteWork();
+  } else {
+    // Older source brain: the legacy one-way path.
+    remoteWork = remoteWorkPayload(ANDROID_MACHINE_ACTIONS.has(action) ? "machine" : builds ? "build" : "head", cwd, sync, { allowBundle: options.allowBundle });
+  }
   // `--code as-is` sends no patch: the APK is the one in the copy there
   // (a build made only there), so it need not exist here; that machine
   // checks it exists.
@@ -418,7 +531,7 @@ export function withRemoteAndroidArgs(
       args: {
         ...args,
         ...(apkPath ? { apkPath: builds ? remoteApkPath(apkPath, cwd) : checkoutRelativePath(apkPath, cwd, "--apk", { mayBeMissingHere: true }) } : {}),
-        remoteWork: remoteWorkPayload(ANDROID_MACHINE_ACTIONS.has(action) ? "machine" : builds ? "build" : "head", cwd, sync, { allowBundle: options.allowBundle }),
+        remoteWork,
       },
     },
   };

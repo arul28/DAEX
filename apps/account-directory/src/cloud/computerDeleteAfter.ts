@@ -1,3 +1,4 @@
+import { laneRunnerReleaseStatements } from "./laneRunnerStatements";
 import { deleteSavedChatsForLaneEverywhere, deleteSavedDataForMachine } from "./chats";
 import { deleteBackupsWithComputer, type DeletedComputer, type DeletedComputerFacts } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
@@ -70,7 +71,7 @@ export async function afterComputerDeleted(
     // Release borrowed computers of chats that lived here BEFORE deleting saved copies;
     // if finding/marking fails, keep the saved copies so `finishAfterSteps` retries cleanly.
     const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, personDeletedLane, runtime);
-    dataOk = runnersOk && await deleteSavedDataWithComputer(env, computer, personDeletedLane);
+    dataOk = runnersOk && await deleteSavedDataWithComputer(env, computer, personDeletedLane, runtime?.now);
   }
   // The @ menu it saved lists its lane's files: it goes with a delete that keeps no lane.
   const menusOk = computer.machine_key ? await deleteMenusWithComputer(env, computer) : true;
@@ -170,6 +171,7 @@ export async function deleteSavedDataWithComputer(
   env: CloudEnv,
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
   personDeletedLane: boolean,
+  now = Date.now(),
 ): Promise<boolean> {
   try {
     if (computer.machine_key) {
@@ -186,6 +188,7 @@ export async function deleteSavedDataWithComputer(
         ).bind(computer.user_id, computer.lane_id).first(),
       ]);
       if (!liveLane && !keptLane) {
+        await env.DB.batch(laneRunnerReleaseStatements(env, computer.user_id, computer.lane_id, now, { deletedComputerId: computer.instance_id }));
         await deleteSavedChatsForLaneEverywhere(env, computer.user_id, computer.lane_id, null, {
           allowMissingBucket: true,
           includeMentionSnapshots: false,

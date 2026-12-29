@@ -636,7 +636,11 @@ extension CloudServerClient {
   private struct FreeSeenBody: Encodable { let chatId: String; let device: CloudSponsoredDevice }
   private struct FreeSeenAnswer: Decodable { let ok: Bool }
   /// `POST /cloud/sponsored/started` (`CloudAdStartedRequest`).
-  private struct StartedBody: Encodable { let instanceId: String; let startId: String }
+  private struct StartedBody: Encodable {
+    let instanceId: String
+    let startId: String
+    let chatId: String?
+  }
   /// `POST /cloud/sponsored/sent` (`CloudAdSentRequest`); `instanceId` an explicit null for a chat on the person's own computer.
   private struct SentBody: Encodable {
     let instanceId: String?
@@ -795,8 +799,8 @@ extension CloudServerClient {
   /// `POST /cloud/sponsored/started`: a person pressed Start, Wake or Try
   /// again on one of the account's cloud computers (Pricing v3's proof, sent
   /// before the start). 404 while Pricing v3 doesn't reach the account.
-  func sponsoredStarted(instanceId: String, startId: String) async throws {
-    let body = try JSONEncoder().encode(StartedBody(instanceId: instanceId, startId: startId))
+  func sponsoredStarted(instanceId: String, startId: String, chatId: String? = nil) async throws {
+    let body = try JSONEncoder().encode(StartedBody(instanceId: instanceId, startId: startId, chatId: chatId))
     _ = try await send("POST", "cloud/sponsored/started", body: body)
   }
 

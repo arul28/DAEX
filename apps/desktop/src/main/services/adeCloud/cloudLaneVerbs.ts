@@ -475,7 +475,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
   }): Promise<string | null> => {
     try {
       const boxes = ((await deps.readMachines()).machines as CloudLaneMachine[]).filter((box) => box.status !== "deleted" && box.state !== "deleting");
-      const runners = boxes.filter((box) => box.runnerChatId);
+      const runners = boxes.filter((box) => box.runnerLaneId ? box.runnerLaneId === laneId && (subject === "lane" || subject === "computer") : box.runnerChatId);
       if (!runners.length) return null;
       const on = new Set(computerIds);
       if (computerKey && !wholeComputer) {
@@ -515,6 +515,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         }
       }
       const named = cloudRunnerDeleteSentence(runners.filter((box) => {
+        if (box.runnerLaneId) return true;
         const livesOn = box.runnerChatInstanceIds ?? [];
         return livesOn.every((id) => on.has(id)) && (going.has(box.runnerChatId!) || (wholeComputer && livesOn.length > 0));
       }), subject);

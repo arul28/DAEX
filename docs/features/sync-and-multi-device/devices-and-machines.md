@@ -140,17 +140,16 @@ App Control on another Windows or Linux computer.
 
 | Flag | Means |
 |---|---|
-| (none) | `--code synced`: before a build the copy matches your checkout, including uncommitted changes and unpushed commits (bundled automatically up to a shared 16 MiB raw cap on your own computers; `--machine cloud` still requires pushing). |
-| `--code as-is` | Use the copy as it is (was `--no-sync`): whatever commit it is on, not your files. Prints that commit and your HEAD; warns on stderr when they differ. |
-| `--code fresh` | Discard changes made there first (was `--discard`). |
+| (none) | `--code synced` prepares the shared workspace for code tasks. With workspace sync v1, edits flow both ways, including unpushed file changes. Device-only actions skip code setup. |
+| `--code as-is` | Reuse an existing copy without requesting a refresh. Other sessions and live sync can still edit it. |
+| `--code fresh` | Legacy copies can discard remote changes. A shared workspace refuses destructive resets. |
 | `--clone` | Clone the repository there first. |
 | `--no-code` | No code needed: an empty folder, removed after (was `--scratch`). Shells only; `-- <command>` or `-c "<line>"`. |
 
-`daex shell clean --machine <name>` deletes your code there (every checkout that
-holds the chat's copy) with its simulator session, emulator, screen and app, and
-says "Deleted" only when it deleted something. The tools pane's **Clean up** and
-archiving or deleting the chat do the same but keep a copy holding unpushed work
-(Settings › Your computers deletes it on purpose).
+See [private files and artifacts](cross-machine-agents.md#private-files-and-artifacts)
+for target-specific opt-in and [conflict recovery](cross-machine-agents.md#conflicts-and-recovery)
+for simultaneous edits. Deleting a single chat does not release a shared lane
+runner. `daex shell clean --machine <name>` also handles legacy chat copies.
 
 ### Run a command there
 

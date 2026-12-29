@@ -989,6 +989,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (!instance) throw new Error(`${BRAND.CLOUD_NAME} has no such computer.`);
     const refusal = cloudResizeRefusal(instance);
     if (refusal) throw new Error(refusal);
+    // A borrowed runner mid-move or restart is fenced: no second job until it settles.
+    if (instance.runnerBusy) throw new Error("This runner is changing size. Try again when it finishes.");
     markCloudLanePhase("read_catalog");
     const catalog = cloudCatalogOf(await deps.machines.account().catch((error: unknown) => {
       logger.warn?.("cloud.lane_job_account_read_failed", { instanceId, error: getErrorMessage(error) });

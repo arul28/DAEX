@@ -605,7 +605,9 @@ async function recordOutcome(env: CloudEnv, userId: string, choice: PlanCleanupC
   reportCloudFailure("cloud.plan_cleanup_outcome_unsaved", { userId });
 }
 
-const namedOf = (computer: ComputerRow): Named => computer.runner_chat_id
+const namedOf = (computer: ComputerRow): Named => computer.runner_lane_id
+  ? { name: `${borrowedComputerNoun(isMacRow(computer) ? "mac" : "linux")} shared by a lane` }
+  : computer.runner_chat_id
   ? {
     name: borrowedComputerNoun(isMacRow(computer) ? "mac" : "linux"),
     runnerChatId: computer.runner_chat_id,

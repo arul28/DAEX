@@ -412,6 +412,7 @@ import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
+import { runnerSetupKey } from "../adeCloud/runnerSetupKey";
 import { isCloudRunnerChatEnded } from "../adeCloud/cloudRunnerRelease";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
@@ -423,6 +424,7 @@ import { captureError, captureProblem, markReportedToSentry } from "../../../sha
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 import { createCloudBrainAccess } from "../adeCloud/cloudBrainAccess";
+import { createCloudRunnerLaneResolver, resolveCloudRunnerChatMember } from "../adeCloud/cloudRunnerLaneResolver";
 import {
   evaluatePeerAutoChecks,
   readHydratedMachineChecksSetting,
@@ -457,7 +459,7 @@ import { accountAppConnection, cloudGitPreflight } from "../adeCloud/cloudGitCre
 import { approveSignInLink, findHeadlessChromium } from "../../../../../ade-cli/src/services/account/cloudHeadlessApproval";
 import { createCloudMachines } from "../adeCloud/cloudMachines";
 import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "../adeCloud/cloudAlwaysAllow";
-import { createCloudApiClient } from "../../../shared/cloudApiClient";
+import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { AccountMachineDirectoryService } from "../../../../../ade-cli/src/services/account/accountMachineDirectoryService";
 import { getSharedAccountAttestationConfig, getSharedAccountDirectoryBaseUrl, resolveSharedTrafficCopContext } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
@@ -835,7 +837,7 @@ type OpaqueService = Record<string, unknown>;
  * (buildMachineAccountDomainServices).
  */
 export type AccountDomainRuntime = Pick<AdeRuntime, "logger">
-  & Partial<Pick<AdeRuntime, "accountAuthService" | "accountVaultStore" | "accountSettingsStore" | "agentChatService" | "builtInBrowserService" | "db" | "getCloudDesktop" | "productAnalyticsService" | "passwordService" | "laneService" | "sessionService" | "projectScoutId" | "projectId">>
+  & Partial<Pick<AdeRuntime, "accountAuthService" | "accountVaultStore" | "accountSettingsStore" | "agentChatService" | "builtInBrowserService" | "db" | "getCloudDesktop" | "productAnalyticsService" | "passwordService" | "laneService" | "laneEnvironmentService" | "laneTemplateService" | "sessionService" | "projectScoutId" | "projectId">>
   & { projectRoot?: string | null };
 
 function toService(value: unknown): OpaqueService | null {
@@ -924,7 +926,9 @@ function buildAccountSettingsDomainService(
     if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) {
       throw new AdeExpectedError(`Sign in to ${BRAND.NAME} to change automatic checks for your computers.`, "user");
     }
-    const cloudAccess = createCloudBrainAccess(cloudAccessDeps(runtime as AccountDomainRuntime));
+    const cloudAccess = createCloudBrainAccess(cloudAccessDeps(runtime as AccountDomainRuntime), {
+      resolveRunnerLaneId: createCloudRunnerLaneResolver({ runtime: runtime as AccountDomainRuntime }),
+    });
     const [cloudKeys, directory] = await Promise.all([
       cloudAccess.readVerifiedCloudMachineKeys().catch((error: unknown) => {
         runtime.logger?.warn("account_settings.checks_cloud_verify_failed", { error: getErrorMessage(error) });
@@ -1409,7 +1413,10 @@ function assertDraftTargetHasAnAgent(runtime: AdeRuntime, schedule: unknown): vo
   );
 }
 
-function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
+function buildChatDomainService(
+  runtime: AdeRuntime,
+  onHumanMessageSend?: (sessionId: string) => Promise<unknown>,
+): OpaqueService | null {
   const agentChatService = runtime.agentChatService;
   if (!agentChatService) return null;
   const base = agentChatService as unknown as OpaqueService;
@@ -1662,12 +1669,18 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const text = readSendText(record);
       // Which desktop is talking to this chat: "show this" requests go there.
       noteSessionInputOrigin(sessionId, inputOrigin);
+      // Best-effort, 1-hour deduped shared-runner membership registration for
+      // Web, iOS, and remote-Desktop sends on this owning local brain.
+      const registerMembership = onHumanMessageSend
+        ? onHumanMessageSend(sessionId).catch(() => undefined)
+        : null;
       const sent = await agentChatService.sendMessage({
         ...withoutHostOnlyChatMetadata(record),
         sessionId,
         text,
       } as never) as AgentChatSteerResult | void;
       if (sent?.reason === "queue_full") return { ok: false, accepted: false, sessionId, reason: sent.reason, note: CHAT_QUEUE_FULL_MESSAGE };
+      void registerMembership;
       return {
         ok: true,
         accepted: true,
@@ -1704,6 +1717,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ...(session.provider === "cursor" ? { runtime: "local" } : {}),
         };
         noteSessionInputOrigin(sessionId, inputOrigin);
+        void onHumanMessageSend?.(sessionId).catch(() => undefined);
         await agentChatService.sendMessage({
           ...withoutHostOnlyChatMetadata(record),
           sessionId,
@@ -6536,11 +6550,16 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
   };
 }
 
+/** One-hour dedupe for brain-verified shared-runner membership registrations (machine+account+lane+chat). */
+const runnerMembershipRefresh = new Map<string, { until: number; pending: Promise<"registered" | "skipped"> }>();
+const RUNNER_MEMBERSHIP_REFRESH_MS = 60 * 60_000;
+
 function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   service: OpaqueService;
   approvePhoneStart: CloudPhoneStartApprover;
   status: () => Promise<CloudAccountStatus>;
   runnerStatus: (args?: unknown) => Promise<{ runners: Array<{ os: "linux" | "mac"; state: string }> }>;
+  registerRunnerMembershipForSend: (chatId: string) => Promise<"registered" | "skipped">;
 } {
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const credentials = cloudAccessDeps(runtime);
@@ -6553,6 +6572,66 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
           accessToken: async (options) => (signedIn() ? await runtime.accountAuthService!.getAccessToken(options).catch(() => null) : null),
         })
       : null;
+  };
+  const resolveRunnerLaneId = createCloudRunnerLaneResolver({ runtime });
+  // Trusted brain verification of the actual chat row: never a renderer/action lane id.
+  const runnerMemberOf = async (chatId: string, expectedLaneId?: string | null): Promise<{ laneId: string; kind: "chat" | "cli" } | null> => {
+    if (adeCloudComputerOs() !== null) return null;
+    if (!signedIn()) return null;
+    const member = await resolveCloudRunnerChatMember({ runtime }, chatId);
+    if (!member || member.laneId === null || member.scope !== "project") return null;
+    if (expectedLaneId && member.laneId !== expectedLaneId) return null;
+    const kind = member.row.tracked === true && isTrackedAgentCliToolType(member.row.toolType) ? "cli" : "chat";
+    return { laneId: member.laneId, kind };
+  };
+  const registerRunnerMembershipVerified = async (chatId: string, laneId: string, kind: "chat" | "cli"): Promise<"registered" | "skipped"> => {
+    if (adeCloudComputerOs() !== null) return "skipped";
+    const status = runtime.accountAuthService?.getStatus();
+    const account = status?.signedIn === true ? status.userId?.trim() || null : null;
+    if (!account) return "skipped";
+    let machineKey: string | null = null;
+    try {
+      machineKey = getOrCreateLocalAccountMachineIdentity().machineKey?.trim() || null;
+    } catch (error) {
+      runtime.logger?.warn("cloud.runner_membership_machine_key_failed", { error: getErrorMessage(error) });
+      return "skipped";
+    }
+    if (!machineKey) return "skipped";
+    const key = JSON.stringify([machineKey, account, laneId, chatId]);
+    const now = Date.now();
+    const cached = runnerMembershipRefresh.get(key);
+    if (cached && cached.until > now) return cached.pending;
+    if (runnerMembershipRefresh.size >= 1024) {
+      const oldest = runnerMembershipRefresh.keys().next().value;
+      if (oldest) runnerMembershipRefresh.delete(oldest);
+    }
+    const api = accountApi();
+    if (!api) return "skipped";
+    const pending = api.registerRunnerMembership({ chatId, laneId, kind }).then(
+      () => "registered" as const,
+      (error: unknown) => {
+        // A Cloud-parent chat (saved copy or live launch) covers its own computer: skip it, fail closed.
+        if (error instanceof CloudApiError && (error.code === "not_local_chat" || error.status === 409)) return "skipped" as const;
+        throw error;
+      },
+    );
+    runnerMembershipRefresh.set(key, { until: now + RUNNER_MEMBERSHIP_REFRESH_MS, pending });
+    try {
+      return await pending;
+    } catch (error) {
+      runnerMembershipRefresh.delete(key);
+      throw error;
+    }
+  };
+  const registerRunnerMembershipForSend = async (chatId: string): Promise<"registered" | "skipped"> => {
+    try {
+      const member = await runnerMemberOf(chatId);
+      if (!member) return "skipped";
+      return await registerRunnerMembershipVerified(chatId, member.laneId, member.kind);
+    } catch (error) {
+      runtime.logger?.warn("cloud.runner_membership_register_failed", { error: getErrorMessage(error) });
+      return "skipped";
+    }
   };
   const alwaysAllow = createCloudAlwaysAllowStore({
     vault: () => (signedIn() && runtime.accountVaultStore ? cloudVaultFromStore(runtime.accountVaultStore, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
@@ -6596,7 +6675,14 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
     chatEnded: isCloudRunnerChatEnded,
+    runnerSetupKey: (laneId) => runnerSetupKey(runtime, laneId),
+    registerRunnerMembership: async (chatId, laneId) => {
+      const member = await runnerMemberOf(chatId, laneId);
+      if (!member) return;
+      await registerRunnerMembershipVerified(chatId, member.laneId, member.kind);
+    },
     chatTitle: async (chatSessionId) => (await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger))?.sessions?.get(chatSessionId)?.title?.trim() || null,
+    resolveRunnerLaneId,
     alwaysAllow,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
@@ -6649,12 +6735,25 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
       ...cloudSignIns,
       ...savedChatReads(credentials),
       ...keptLaneRestoreActions(runtime),
+      /**
+       * Pricing v3: the local desktop's trusted brain registration of the
+       * actual sending chat before `/sent`, so ordinary sends in a lane's
+       * shared runner count without first calling runner_ensure. Resolves the
+       * lane from this brain's session store, skips personal/Cloud-parent
+       * chats, and dedupes for an hour per verified machine+account+lane+chat.
+       */
+      runner_membership_register: async (rawArgs?: unknown) => {
+        const chatId = isRecord(rawArgs) && typeof rawArgs.chatId === "string" ? rawArgs.chatId.trim() : "";
+        if (!chatId) return { ok: false };
+        return { ok: (await registerRunnerMembershipForSend(chatId)) === "registered" };
+      },
       /** Whether ADE Cloud exists for this account; the only `cloud` action served when it doesn't. */
       access: async () => ({ enabled: await cloudAccessEnabled(credentials) }),
     },
     approvePhoneStart,
     status: verbs.status,
     runnerStatus: verbs.runner_status,
+    registerRunnerMembershipForSend,
   };
 }
 
@@ -7256,7 +7355,9 @@ const deviceWorkByRuntime = new WeakMap<AdeRuntime, DeviceWork>();
 async function listAccountComputers(runtime: AdeRuntime): Promise<Array<AccountComputer & { deviceId: string | null; hostname: string | null; sameLan: boolean; modelName: string | null }>> {
   if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
   try {
-    const cloudAccess = createCloudBrainAccess(cloudAccessDeps(runtime));
+    const cloudAccess = createCloudBrainAccess(cloudAccessDeps(runtime), {
+      resolveRunnerLaneId: createCloudRunnerLaneResolver({ runtime }),
+    });
     const [result, verifiedCloudKeys] = await Promise.all([
       new AccountMachineDirectoryService(runtime.accountAuthService, {
         appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
@@ -7692,7 +7793,7 @@ export function getAdeActionDomainServices(
     conflicts: () => toService(runtime.conflictService),
     pr: () => toService(buildPrDomainService(runtime)),
     tests: () => toService(runtime.testService),
-    chat: () => toService(buildChatDomainService(runtime)),
+    chat: () => toService(buildChatDomainService(runtime, (sessionId) => cloudBundle().registerRunnerMembershipForSend(sessionId))),
     keybindings: () => toService(runtime.keybindingsService),
     ai: () => toService(buildAiDomainService(runtime)),
     onboarding: () => toService(runtime.onboardingService),

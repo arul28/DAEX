@@ -775,6 +775,9 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
       // The machine's own ADE code (a string; JSON-RPC codes are numbers)
       // rides along, so a caller can tell a definitive refusal from a failure.
       if (typeof error.code === "string" && error.code.trim()) throw codedError(refusal, error.code);
+      if (isRecord(error.data) && typeof error.data.code === "string" && error.data.code.trim()) {
+        throw codedError(refusal, error.data.code);
+      }
       throw new Error(refusal);
     }
     const bytes = resultByteLength(value);

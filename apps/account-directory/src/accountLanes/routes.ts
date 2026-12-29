@@ -280,4 +280,5 @@ export async function dropAccountLanes(db: D1Database, userId: string, machineKe
   const keys = JSON.stringify(machineKeys);
   await db.prepare("delete from account_lane_index where user_id = ? and machine_key in (select value from json_each(?))").bind(userId, keys).run();
   await db.prepare("delete from account_lane_index_state where user_id = ? and machine_key in (select value from json_each(?))").bind(userId, keys).run();
+  await db.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) in (select lower(value) from json_each(?))").bind(userId, keys).run();
 }

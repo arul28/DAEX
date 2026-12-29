@@ -13,6 +13,7 @@ import { CloudApiError } from "../../../../../shared/cloudApiClient";
 import { BRAND } from "../../../../../shared/brand";
 import { extractError } from "../../../../lib/format";
 import { refreshCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
+import { isCloudRunnerMachine } from "../../../../state/adeCloudLaneIndex";
 import { Dialog } from "../../../ui/dialog";
 import { linkHost, type SignInStage } from "../signInSheetParts";
 import { SignInSheetFrame, useSuccessHold, type SignInSheetView } from "../signInSheetFrame";
@@ -49,7 +50,7 @@ export function cloudComputerForSignIn(
 ): CloudMachine | null {
   const usable = machines.filter((machine) =>
     (machine.state === "running" || machine.state === "starting" || machine.state === "asleep" || machine.state === "stopped")
-    && machine.os !== "mac" && !machine.runnerChatId && !machine.signedOut && !machine.pastDue && !machine.unavailable);
+    && machine.os !== "mac" && !isCloudRunnerMachine(machine) && !machine.signedOut && !machine.pastDue && !machine.unavailable);
   return usable.find((machine) => machine.state === "running")
     ?? usable.find((machine) => machine.state === "starting")
     ?? usable.find((machine) => !wakeUsesCredits(machine, account))

@@ -1775,6 +1775,8 @@ async function handleDelete(
       env.DB.prepare("delete from machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
       // Removing wins over hiding: the forget marker goes with the row.
       env.DB.prepare("delete from forgotten_machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
+      // Shared-runner membership proofs for the removed computer go too (`runnerMembership.ts`).
+      env.DB.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?)").bind(userId, machineKey),
     ]);
     // End the computer's sign-in at Clerk. A grant Clerk did not confirm stays
     // queued for the minute cron, so a Clerk outage delays it, never drops it.
@@ -1939,6 +1941,7 @@ async function handleForget(
           forgotten_at = excluded.forgotten_at
       `).bind(userId, machineKey, existing.device_id, existing.pubkey ?? null, existing.custom_name ?? existing.name, forgottenAt),
       env.DB.prepare("delete from machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
+      env.DB.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?)").bind(userId, machineKey),
     ]);
   }
   await dropAccountProjectCopies(userId, [machineKey], env, waitUntil);
