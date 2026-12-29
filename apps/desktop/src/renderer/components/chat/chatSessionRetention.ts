@@ -90,7 +90,7 @@ export type ChatSessionRetentionHost = {
 
 type RetainedChatSession = {
   unsubscribe: () => void;
-  /** Told when the cap drops this session, so its caller stops trusting short-lived copies the feed kept current. */
+  /** Told when the feed ends and no pane takes it over (`adoptRetainedSession`), so its caller stops trusting short-lived copies the feed kept current. */
   onEvicted?: () => void;
   /** `window.setTimeout` handle for the TTL, or null once it has fired. */
   ttlHandle: number | null;
@@ -177,16 +177,23 @@ export function holdRetainedChatFlushes(): () => void {
   };
 }
 
+/** Drop a hidden chat nothing takes over (the cap, the TTL, a teardown), and tell its caller. */
+export function releaseRetainedChatSession(sessionId: string): boolean {
+  const ended = endRetainedFeed(sessionId);
+  ended?.onEvicted?.();
+  return ended !== null;
+}
+
 /**
- * Drop the module-held subscription for a session. Idempotent: the map entry is
+ * End the module-held subscription for a session. Idempotent: the map entry is
  * removed BEFORE `unsubscribe()` runs, so a re-entrant call (TTL firing while
  * adoption is in flight) can never unsubscribe twice or re-enter the handler.
  * The cached view is deliberately left in place — and anything still buffered
  * is flushed first, so releasing never silently drops up to a frame of events.
  */
-export function releaseRetainedChatSession(sessionId: string): boolean {
+function endRetainedFeed(sessionId: string): RetainedChatSession | null {
   const entry = retainedChatSessions.get(sessionId);
-  if (!entry) return false;
+  if (!entry) return null;
   drainRetainedChatSession(sessionId, entry);
   retainedChatSessions.delete(sessionId);
   clearRetentionTtl(entry);
@@ -195,7 +202,7 @@ export function releaseRetainedChatSession(sessionId: string): boolean {
   } catch {
     // A bridge that already tore itself down is not an error here.
   }
-  return true;
+  return entry;
 }
 
 /**
@@ -218,9 +225,7 @@ export function retainChatSession(
   while (retainedChatSessions.size >= MAX_RETAINED_CHAT_SESSIONS) {
     const oldest = retainedChatSessions.keys().next().value;
     if (typeof oldest !== "string") break;
-    const onEvicted = retainedChatSessions.get(oldest)?.onEvicted;
     releaseRetainedChatSession(oldest);
-    onEvicted?.();
   }
 
   // Declared up front so the subscribe handler can buffer into it. The handler
@@ -287,7 +292,7 @@ export function retainChatSession(
  */
 export function adoptRetainedSession(sessionId: string | null | undefined): boolean {
   if (!sessionId) return false;
-  return releaseRetainedChatSession(sessionId);
+  return endRetainedFeed(sessionId) !== null;
 }
 
 /** Release everything (used by tests and by a full renderer teardown). */

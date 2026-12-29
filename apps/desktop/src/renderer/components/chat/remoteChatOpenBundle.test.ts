@@ -14,6 +14,7 @@ import {
   clearCachedBundledThreadComments,
   consumePendingOpenBundleSummary,
   consumePendingOpenBundleThreadComments,
+  createThreadCommentFeed,
   invalidateRecentChatHistoryEvents,
   publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
@@ -21,6 +22,14 @@ import {
   resetOpenBundleUnsupportedPinsForTests,
   savedChatHistoryConnectionMark,
 } from "./remoteChatOpenBundle";
+import {
+  adoptRetainedSession,
+  configureChatSessionRetention,
+  MAX_RETAINED_CHAT_SESSIONS,
+  releaseAllRetainedChatSessions,
+  retainChatSession,
+} from "./chatSessionRetention";
+import { publishAccountStatus } from "../../lib/account";
 import { nextChatReadSequence } from "../../lib/agentChatSessionListCache";
 import { getAiStatusCached, invalidateAiDiscoveryCache } from "../../lib/aiDiscoveryCache";
 import { getProjectConfigCached, invalidateProjectConfigCache } from "../../lib/projectConfigCache";
@@ -450,5 +459,89 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     await microtaskBundle;
     expect(await invalidatedWaiter).toEqual({ hit: false });
     expect(await validCommentsWaiter).toEqual({ hit: true, comments: commentsV2 });
+  });
+
+  it("answers a quick return with the live feed's comment list, and never with an older read or a feed that is gone", async () => {
+    const list = (...bodies: string[]) => bodies.map((body) => ({ id: body, sessionId: "sess-feed", body })) as unknown as ChatThreadComment[];
+    const kept = (connectionMark = "conn-1") => consumePendingOpenBundleThreadComments("sess-feed", REMOTE_PIN, { connectionMark });
+    let mark = "conn-1";
+    const feed = createThreadCommentFeed(REMOTE_PIN, () => mark);
+
+    // A bundle asked for before the push, answered after it: the pushed list stays, and the waiter reads again.
+    let releaseBundle!: () => void;
+    const openBundle = vi.fn(async () => {
+      await new Promise<void>((resolve) => { releaseBundle = resolve; });
+      return { history: HISTORY, threadComments: list("old") };
+    });
+    const late = readBundle({ api: { openBundle, getEventHistory: vi.fn(async () => HISTORY) }, sessionId: "sess-feed", connectionMark: "conn-1" });
+    const waiter = kept();
+    feed.take("sess-feed", list("new"));
+    releaseBundle();
+    await late;
+    expect(await waiter).toEqual({ hit: false });
+    expect(await kept()).toEqual({ hit: true, comments: list("new") });
+    expect(await kept()).toEqual({ hit: true, comments: list("new") });
+
+    // The last comment was deleted: no comments is an answer too.
+    feed.take("sess-feed", []);
+    expect(await kept()).toEqual({ hit: true, comments: [] });
+
+    // Another copy of the project, or another connection, never gets it.
+    expect(await consumePendingOpenBundleThreadComments("sess-feed", { ...REMOTE_PIN, key: "remote:target-1:project-2" }, { connectionMark: "conn-1" }))
+      .toEqual({ hit: false });
+    expect(await kept("conn-2")).toEqual({ hit: false });
+
+    // With the connection down, or the feed ended, a late event only drops what was kept.
+    mark = "";
+    feed.take("sess-feed", list("while down"));
+    expect(await kept()).toEqual({ hit: false });
+    expect(await kept("")).toEqual({ hit: false });
+    mark = "conn-1";
+    feed.take("sess-feed", list("back"));
+    expect(await kept()).toEqual({ hit: true, comments: list("back") });
+    feed.stop();
+    feed.take("sess-feed", list("after the end"));
+    expect(await kept()).toEqual({ hit: false });
+  });
+
+  it("keeps no comment list of a feed that started under another account", async () => {
+    const as = (userId: string) => publishAccountStatus({ signedIn: true, userId } as Parameters<typeof publishAccountStatus>[0]);
+    const comments = [{ id: "c-1", sessionId: "sess-acct", body: "theirs" }] as unknown as ChatThreadComment[];
+    const kept = () => consumePendingOpenBundleThreadComments("sess-acct", REMOTE_PIN, { connectionMark: "conn-1" });
+    as("user-a");
+    const feed = createThreadCommentFeed(REMOTE_PIN, () => "conn-1");
+    feed.take("sess-acct", comments);
+    expect(await kept()).toEqual({ hit: true, comments });
+    as("user-b");
+    expect(await kept()).toEqual({ hit: false });
+    feed.take("sess-acct", comments);
+    expect(await kept()).toEqual({ hit: false });
+  });
+
+  it("forgets a hidden chat's reads when its feed ends by the cap or the time limit, not when a pane takes it back", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout });
+    const forgotten: string[] = [];
+    const retain = (id: string, ttlMs?: number) => retainChatSession(id, { ttlMs, onEvicted: () => forgotten.push(id) });
+    configureChatSessionRetention({ subscribe: () => () => undefined, appendEvents: () => undefined });
+    try {
+      retain("taken-back");
+      expect(adoptRetainedSession("taken-back")).toBe(true);
+      expect(forgotten).toEqual([]);
+
+      for (let i = 0; i <= MAX_RETAINED_CHAT_SESSIONS; i += 1) retain(`chat-${i}`);
+      expect(forgotten).toEqual(["chat-0"]);
+
+      releaseAllRetainedChatSessions();
+      forgotten.length = 0;
+      retain("timed-out", 1_000);
+      vi.advanceTimersByTime(1_000);
+      expect(forgotten).toEqual(["timed-out"]);
+      expect(adoptRetainedSession("timed-out")).toBe(false);
+    } finally {
+      releaseAllRetainedChatSessions();
+      configureChatSessionRetention(null);
+      vi.useRealTimers();
+    }
   });
 });

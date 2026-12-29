@@ -168,13 +168,19 @@ function createBundledSeedStore<T>(reusable: (value: T) => boolean = () => true)
     if (cached && cached.seq < seq) cachedByKey.delete(key);
   };
 
+  /** The host pushed the whole value: it replaces what a read sent before brought, or will bring. */
+  const replace = (key: string, value: T, connectionMark: string): void => {
+    invalidate(key);
+    store(key, value, nextChatReadSequence(), connectionMark);
+  };
+
   const clear = (): void => {
     for (const pending of pendingByKey.values()) pending.miss();
     pendingByKey.clear();
     cachedByKey.clear();
   };
 
-  return { begin, consume, invalidate, invalidateOlderThan, clear };
+  return { begin, consume, invalidate, invalidateOlderThan, replace, clear };
 }
 
 // No summary can be a failed read on the computer: the retry has to ask it again.
@@ -383,6 +389,34 @@ export function clearCachedBundledThreadComments(
 ): void {
   if (!sessionId || !pin) return;
   bundledThreadCommentsStore.invalidate(bundledKey(pin.key, sessionId));
+}
+
+/**
+ * The comment lists one live chat feed pushes. Each is the host's whole list
+ * (an empty one too), so a quick return shows it instead of asking again. It
+ * is kept only while this feed runs, for the account it started under and the
+ * connection it came over; any other list only drops what was kept.
+ */
+export function createThreadCommentFeed(
+  pin: OpenProjectBinding | null | undefined,
+  connectionMarkNow: (targetId: string) => string,
+): { take: (sessionId: string, comments: ChatThreadComment[]) => void; stop: () => void } {
+  const accountStamp = accountReadStamp();
+  let running = true;
+  return {
+    take(sessionId, comments) {
+      if (!sessionId || !pin) return;
+      const key = bundledKey(pin.key, sessionId);
+      const connectionMark = running && pin.kind === "remote" && isReadStillOwned(pin.key, accountStamp)
+        ? normalizeConnectionMark(connectionMarkNow(pin.targetId))
+        : undefined;
+      if (connectionMark) bundledThreadCommentsStore.replace(key, comments, connectionMark);
+      else bundledThreadCommentsStore.invalidate(key);
+    },
+    stop() {
+      running = false;
+    },
+  };
 }
 
 export async function consumePendingOpenBundleThreadComments(

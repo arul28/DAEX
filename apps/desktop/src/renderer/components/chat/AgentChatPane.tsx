@@ -857,6 +857,7 @@ import {
   clearCachedBundledSummary,
   clearCachedBundledThreadComments,
   consumePendingOpenBundleSummary,
+  createThreadCommentFeed,
   remoteHistoryFreshMs,
   shareOpeningHistory,
   invalidateRecentChatHistoryEvents,
@@ -14832,31 +14833,37 @@ function AgentChatPaneContent({
       retainChatSession(selectedSessionId, {
         // Nothing follows the chat any more: a quick return reads it again.
         onEvicted: forgetOpenReads,
-        subscribe: (listener) => (retainedBinding
-          ? subscribeWhenChatApiReady(
-              () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-              (api) => api.onEvent((envelope) => {
-                if (!isParentVisibleTranscriptEnvelope(envelope)) return;
-                if (envelope.event.type === "session_meta_updated" && envelope.event.historyInvalidated) {
-                  invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
+        subscribe: (listener) => {
+          if (!retainedBinding) return () => undefined;
+          const commentFeed = createThreadCommentFeed(retainedBinding, remoteConnectionMarkNow);
+          const unsubscribe = subscribeWhenChatApiReady(
+            () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
+            (api) => api.onEvent((envelope) => {
+              if (!isParentVisibleTranscriptEnvelope(envelope)) return;
+              if (envelope.event.type === "session_meta_updated" && envelope.event.historyInvalidated) {
+                invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
+              }
+              if (envelope.event.type === "session_meta_updated") {
+                if (!isThreadCommentsOnlyMetaEvent(envelope.event)) clearCachedBundledSummary(envelope.sessionId, retainedBinding);
+                if (Array.isArray(envelope.event.threadComments)) {
+                  commentFeed.take(envelope.sessionId, envelope.event.threadComments);
                 }
-                if (envelope.event.type === "session_meta_updated") {
-                  if (!isThreadCommentsOnlyMetaEvent(envelope.event)) clearCachedBundledSummary(envelope.sessionId, retainedBinding);
-                  if (Array.isArray(envelope.event.threadComments)) {
-                    clearCachedBundledThreadComments(envelope.sessionId, retainedBinding);
-                  }
-                } else if (shouldRefreshSessionListForChatEvent(envelope)) {
-                  clearCachedBundledSummary(envelope.sessionId, retainedBinding);
-                }
-                listener(envelope);
-              }, retainedBinding, {
-                forcePinned: true,
-                sessionIds: [selectedSessionId],
-                // The view kept meanwhile may miss rows: the return reads the chat, whatever its age.
-                onResync: forgetOpenReads,
-              }),
-            )
-          : () => undefined),
+              } else if (shouldRefreshSessionListForChatEvent(envelope)) {
+                clearCachedBundledSummary(envelope.sessionId, retainedBinding);
+              }
+              listener(envelope);
+            }, retainedBinding, {
+              forcePinned: true,
+              sessionIds: [selectedSessionId],
+              // The view kept meanwhile may miss rows: the return reads the chat, whatever its age.
+              onResync: forgetOpenReads,
+            }),
+          );
+          return () => {
+            commentFeed.stop();
+            unsubscribe();
+          };
+        },
       });
     };
   }, [chatRuntimePin, isTileVisible, projectBinding, selectedSessionId]);
@@ -15599,10 +15606,19 @@ function AgentChatPaneContent({
       : subscribedPin
         ? (listener) => subscribeWhenChatApiReady(
             () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-            (api) => api.onEvent(listener, subscribedPin, { mode: "lifecycle", onResync: onChatFeedResync }),
+            (api) => api.onEvent(listener, subscribedPin, {
+              mode: "lifecycle",
+              onResync: () => {
+                // A comment update can be among what the feed missed.
+                if (selectedSessionIdRef.current) clearCachedBundledThreadComments(selectedSessionIdRef.current, subscribedPin);
+                onChatFeedResync();
+              },
+            }),
           )
         : null;
     if (!subscribe) return undefined;
+    // A personal chat's feed is its scope's, not the pin's: its lists are never kept.
+    const commentFeed = createThreadCommentFeed(subscribedPin, chatScope ? () => "" : remoteConnectionMarkNow);
     const unsubscribe = subscribe((envelope) => {
       // Liveness stamp for the active-turn stall detector — recorded before any
       // filtering so an event for a sibling chat still proves the stream is up.
@@ -15676,7 +15692,7 @@ function AgentChatPaneContent({
           scheduleSessionsRefresh();
         }
         if (Array.isArray(meta.threadComments)) {
-          clearCachedBundledThreadComments(envelope.sessionId, chatRuntimePinRef.current);
+          commentFeed.take(envelope.sessionId, meta.threadComments);
           setThreadComments(envelope.sessionId, meta.threadComments);
         }
         if (meta.takenBackMessageIds?.length) dropTakenBackMessages(envelope.sessionId, meta.takenBackMessageIds);
@@ -16038,7 +16054,10 @@ function AgentChatPaneContent({
         }
       }
     });
-    return unsubscribe;
+    return () => {
+      commentFeed.stop();
+      unsubscribe();
+    };
   }, [isBoundScopePane, chatScope, applyCrossMachineHandoffRecord, cancelQueuedEventFlush, chatRuntimePinKey, clearPromptSuggestionForSession, dropTakenBackMessages, isRemoteChat, isTileVisible, loadHistory, flushQueuedEvents, onChatFeedResync, patchSessionSummary, projectRoot, scheduleQueuedEventFlush, scheduleSessionsRefresh, touchSession, setSelectedSessionId]);
 
   useLayoutEffect(() => () => {
@@ -23165,6 +23184,12 @@ function AgentChatPaneContent({
       if (sendingByChatRef.current.get(target.sessionId) === target) sendingByChatRef.current.set(target.sessionId, null);
       if (optimisticOutgoingMessageRef.current?.sessionId === target.sessionId) setOptimisticOutgoingMessageSynced(null);
     };
+    /** The message went with its comments: a list kept from before still names them. */
+    const commitSendingComments = () => {
+      if (!sendingComments) return;
+      if (threadCommentsSessionAtSend) clearCachedBundledThreadComments(threadCommentsSessionAtSend, sendPin());
+      sendingComments.commit();
+    };
     /** Nothing goes: the bubble leaves and the comments show again. */
     const clearPreWaitOptimistic = () => {
       sendingComments?.restore();
@@ -24303,7 +24328,7 @@ function AgentChatPaneContent({
         setError({ message: CHAT_QUEUE_FULL_MESSAGE, kind: "status" });
         return null;
       }
-      sendingComments?.commit();
+      commitSendingComments();
       sentPromptHistory.record(text);
       clearSentAttachmentOriginals(attachmentDraftIdsAtSend, attachmentDraftIdsRef.current);
       // Skip refresh when we just created the session — createSession already triggered one.
@@ -24341,7 +24366,7 @@ function AgentChatPaneContent({
       const arrivedAnyway = handedOff != null && !notSent && sendArrived(handedOff);
       const mayStillArrive = handedOff != null && !notSent && outcomeUnknown;
       if (arrivedAnyway && handedOff) {
-        sendingComments?.commit();
+        commitSendingComments();
         markSendDelivered({
           ...handedOff,
           draftText: draftSnapshot,
@@ -24477,7 +24502,7 @@ function AgentChatPaneContent({
               if (rows && !wasTakenBackBy && !arrived()) patchOutgoingMessage(pending.sessionId, sendId, { state: "sent" });
               else if (final || rows) dropOutgoing();
               if (rows) {
-                sendingComments?.commit();
+                commitSendingComments();
                 // It did arrive after all: an identical message later today is a
                 // message of its own, not a repeat of this one.
                 markSendDelivered({
