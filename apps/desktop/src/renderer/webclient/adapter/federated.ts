@@ -1907,7 +1907,9 @@ export function createFederatedWebAdapter({
     onChatOpened: captureCloudChatAutoOpened,
     onComputersChanged: () => {
       invalidateServerComputers();
-      void import("../../components/remoteTargets/useCloudMachines").then((module) => module.refreshCloudMachines());
+      void import("../../components/remoteTargets/useCloudMachines")
+        .then((module) => module.refreshCloudMachines())
+        .catch(() => undefined);
     },
   });
   const cloudLaunchesAccountDispose = accountClient.onSessionCleared?.(() => cloudChatLaunches.reset());

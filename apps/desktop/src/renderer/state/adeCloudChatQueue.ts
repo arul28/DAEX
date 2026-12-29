@@ -160,7 +160,9 @@ function publish(key: string, next: AdeCloudChatQueueState): void {
     && !next.failed.some((message) => message.launchId === launch)) {
     refreshCloudMachines();
     // Lazy: the lanes module reaches this one through the saved chats' sync.
-    void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+    void import("./crossMachineLanes")
+      .then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead())
+      .catch(() => undefined);
   }
   pruneMapCap(states, MAX_TRACKED_CHATS);
   for (const listener of listeners) listener();
@@ -217,7 +219,9 @@ export async function refreshAdeCloudChatQueue(machineKey: string, chatId: strin
     const seen = new Set(elsewhere((states.get(key) ?? current).messages).map((message) => message.messageId));
     if (elsewhere(openRows(messages)).some((message) => !seen.has(message.messageId))) {
       refreshCloudMachines();
-      void import("./crossMachineLanes").then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead());
+      void import("./crossMachineLanes")
+        .then(({ requestCloudSavedChatsRead }) => requestCloudSavedChatsRead())
+        .catch(() => undefined);
     }
     publish(key, { ...(states.get(key) ?? current), messages: openRows(messages), failed: failedRows(messages), readFailed: false });
   } catch (error) {
