@@ -153,7 +153,14 @@ struct CloudSignInStepDetail: View {
 
   private static let accessUnread = "Couldn't check Free Models access. Check your account and try again."
 
-  private var isKey: Bool { signIn.kind == "api_key" }
+  // Gemini requires an explicit switch even after saving its key.
+  private var isKey: Bool { signIn.kind == "api_key" && signIn.provider != "antigravity" }
+  private var waitingGeminiModelId: String? {
+    guard !isCli, signIn.provider == "antigravity", let entry, entry.kind == "chat",
+          entry.record?.state == "waiting_for_sign_in", entry.shownProvider == "antigravity" else { return nil }
+    return nonEmptyTrimmed(entry.shownModelId)
+  }
+  @State private var checkingGeminiKey = false
   private var busy: Bool { codeState == .checking }
   /// The code field goes while a code is checked and once it is taken. A refused
   /// code, or a call that failed, brings it back with the text still in it.
@@ -237,17 +244,16 @@ struct CloudSignInStepDetail: View {
         if signIn.kind == "url_paste", !signIn.needsPastedCode, signIn.jobId != nil, signIn.reason == nil, codeState == .idle {
           line("Waiting for the sign-in to finish…")
         }
-        if signIn.signInId == "antigravity", !isKey {
-          // Its own state: a new link or code must not clear a key being typed.
-          CloudGeminiKeyOption(syncService: syncService, onSaved: onDone)
-            .id([launchId, instanceId])
-        }
         if let error {
           line(streamerMode ? "Sign-in failed. Check your details and try again." : error, tone: ADEColor.danger)
         }
         waysOut
       }
       if entry?.pendingSwitch == nil {
+        if let modelId = waitingGeminiModelId {
+          geminiKeyOption(modelId)
+            .disabled(busy || freeModelBusy || checkingGeminiKey)
+        }
         if !isTerminal { switchMenu }
         if let freeModelError { line(freeModelError, tone: ADEColor.danger) }
       }
@@ -260,9 +266,12 @@ struct CloudSignInStepDetail: View {
     } message: { choice in
       Text("This sends your waiting message to \(choice.label) using your saved \(choice.provider == "codex" ? "OpenAI" : choice.provider == "antigravity" ? "Gemini" : "Anthropic") API key. API usage is billed separately.")
     }
-    .task(id: launchId) {
-      if launchId != nil { await launches.loadCatalogIfNeeded(using: syncService) }
+    .task(id: [launchId, signIn.provider]) {
+      guard launchId != nil else { return }
+      if waitingGeminiModelId != nil { await refreshGeminiKey() }
+      else { await launches.loadCatalogIfNeeded(using: syncService) }
     }
+    .onChange(of: entry?.shownModelId) { _, _ in billingChoice = nil }
     // A new link, job or code from the computer: the last code's result is over.
     .onChange(of: [launchId, instanceId] + signIn.attemptIdentity) { _, _ in
       attempt = UUID()
@@ -313,6 +322,38 @@ struct CloudSignInStepDetail: View {
     else { startOnFreeModel(afterConsent: true) }
   }
 
+  // The waiting model can use the account key even when the catalog lists
+  // only its Google sign-in variant. Saving a key never sends the message.
+  @ViewBuilder private func geminiKeyOption(_ modelId: String) -> some View {
+    if checkingGeminiKey {
+      line("Checking Gemini key…", muted: true)
+    } else if let version = launches.launchKeyVersion("antigravity") {
+      Button("Use Gemini key · billed separately") {
+        let label = launches.catalog?.providers.first { $0.provider == "antigravity" }?
+          .models.first { $0.id == modelId }?.displayName ?? signIn.label
+        billingChoice = Choice(provider: "antigravity", modelId: modelId, label: label, expectedCloudKeyVersion: version)
+      }
+      .buttonStyle(ADEKitButtonStyle())
+    } else if !launches.hasCurrentAccountSignIns || launches.accountSignIns?.launchKeyState("antigravity") == .unknown {
+      Button("Check for Gemini key again") { Task { await refreshGeminiKey() } }
+        .buttonStyle(ADEKitButtonStyle())
+    } else {
+      if launches.accountSignIns?.launchKeyState("antigravity") == .rejected {
+        line("Google rejected the saved key. Replace it or sign in with Google.", tone: ADEColor.danger)
+      }
+      // A new sign-in link or code must not clear a key being typed.
+      CloudGeminiKeyOption(syncService: syncService)
+        .id([launchId, instanceId])
+    }
+  }
+
+  private func refreshGeminiKey() async {
+    checkingGeminiKey = true
+    defer { checkingGeminiKey = false }
+    launches.signInsMayHaveChanged()
+    await launches.loadCatalogIfNeeded(using: syncService)
+  }
+
   @ViewBuilder private var switchMenu: some View {
     if launchId != nil, let providers = launches.catalog?.providers {
       Menu("Switch model") {
@@ -321,7 +362,8 @@ struct CloudSignInStepDetail: View {
           let version = launches.launchKeyVersion(provider.provider)
           let eligible = !isCli && version != nil
           let models = provider.models.filter {
-            ($0.id != entry?.shownModelId || needsKey) && (!isCli || !workIsAdeFreeModel($0.id))
+            ($0.id != entry?.shownModelId || needsKey || (provider.provider == "antigravity" && $0.credentialId == "default"))
+              && (!isCli || !workIsAdeFreeModel($0.id))
               && (!needsKey || (eligible && ($0.credentialId == nil || $0.credentialId == "default")))
               // A Gemini model on its API key is offered only while that key is saved and usable.
               && ($0.credentialId != "default" || eligible)
@@ -371,7 +413,9 @@ struct CloudSignInStepDetail: View {
         consentChoice = choice
         consentOpen = true
       } catch {
-        if token == attempt { freeModelError = cloudServerFailureMessage(error) }
+        guard token == attempt else { return }
+        freeModelError = cloudServerFailureMessage(error)
+        if choice.provider == "antigravity", choice.expectedCloudKeyVersion != nil { await refreshGeminiKey() }
       }
     }
   }
@@ -589,19 +633,16 @@ struct CloudSignInStepDetail: View {
   }
 }
 
-/// Antigravity's other way past its Cloud sign-in step: a Gemini API key saved
-/// to the account (`PUT /cloud/sign-ins/antigravity`), which the waiting
-/// computer reads. Google sign-in stays first, so this starts closed.
+/// Saves a Gemini key to the account. The parent offers a separate billing
+/// confirmation once the account reports a usable key version.
 private struct CloudGeminiKeyOption: View {
   let syncService: SyncService
-  let onSaved: @MainActor () async -> Void
 
   @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.openURL) private var openURL
   @State private var open = false
   @State private var key = ""
   @State private var saving = false
-  @State private var saved = false
   @State private var problem: String?
   @FocusState private var focused: Bool
 
@@ -609,9 +650,7 @@ private struct CloudGeminiKeyOption: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if saved {
-        note("Key saved. The chat starts when the computer reads it.")
-      } else if open {
+      if open {
         HStack(spacing: 8) {
           SecureField("Gemini API key", text: $key)
             .textInputAutocapitalization(.never)
@@ -638,7 +677,7 @@ private struct CloudGeminiKeyOption: View {
             .buttonStyle(ADEKitButtonStyle())
         }
         .disabled(saving)
-        note("\(Brand.cloudName) keeps it for your cloud computers. Google bills your Gemini API account.")
+        note("\(Brand.cloudName) saves this key to your account. You’ll confirm before this chat uses it.")
       } else {
         Button("Or save a Gemini API key") { open = true }
           .font(.footnote)
@@ -676,8 +715,7 @@ private struct CloudGeminiKeyOption: View {
       do {
         launches.noteAccountSignIns(try await client.saveAccountSignIn("antigravity", key: text), savedAt: stamp)
         key = ""
-        saved = true
-        await onSaved()
+        open = false
       } catch {
         problem = cloudServerFailureMessage(error)
       }

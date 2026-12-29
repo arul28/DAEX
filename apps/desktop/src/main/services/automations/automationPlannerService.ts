@@ -42,7 +42,8 @@ import { getModelById, resolveProviderGroupForModel } from "../../../shared/mode
 import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { automationChatAction, resolveAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
+import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
+import type { CloudAccountSignIn } from "../../../../../account-directory/src/cloud/contract";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   normalizeAutomationAgentLimits,
@@ -733,8 +734,13 @@ async function runClaudeHeadless(args: {
   return { jsonText: direct, commandPreview };
 }
 
+type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt">;
+type ReadCloudKeys = () => Promise<{ unknown: boolean; signIns: CloudKeyStatus[] } | null>;
+
 async function normalizeDraft(args: {
   draft: AutomationRuleDraft;
+  cloudHome?: boolean;
+  readCloudKeys?: ReadCloudKeys;
   suites: TestSuiteDefinition[];
   projectRoot: string;
   laneService: ReturnType<typeof createLaneService>;
@@ -1182,8 +1188,32 @@ async function normalizeDraft(args: {
       issues.push({ level: "error", path, message: getErrorMessage(error) });
     }
   };
+  let cloudKeys: ReturnType<ReadCloudKeys> | undefined;
+  const checkCloudModel = async (config: AutomationRuleDraft["modelConfig"], path: string, destination: "home" | "lane", launchProvider?: string) => {
+    try {
+      const provider = resolveCloudAutomationModelRoute(config, destination, launchProvider)?.keyProvider;
+      // A missing key must not stop someone pausing a rule.
+      if (!provider || args.draft.enabled === false) return;
+      cloudKeys ??= args.readCloudKeys?.().catch(() => null);
+      const answer = await cloudKeys;
+      if (!answer || answer.unknown !== false || !Array.isArray(answer.signIns)) {
+        throw new AdeExpectedError("Couldn't confirm the API key on DAEX Cloud. Try again.", "network");
+      }
+      const matches = answer.signIns.filter(entry => entry?.id === provider);
+      const key = matches.length === 1 ? matches[0] : null;
+      if (key?.method !== "key" || key.saved !== true || key.rejectedAt || key.eligibleForExplicitUse !== true) {
+        const vendor = provider === "claude" ? "Anthropic" : provider === "codex" ? "OpenAI" : "Gemini";
+        throw new AdeExpectedError(`This automation needs an available ${vendor} API key on DAEX Cloud. Check the key in Providers or choose another model.`, "user");
+      }
+    } catch (error) {
+      issues.push({ level: "error", path, message: getErrorMessage(error) });
+    }
+  };
   if (execution.kind === "agent-session") {
-    if (!execution.session?.chatSessionId) await checkModel(args.draft.modelConfig, "modelConfig.modelId");
+    if (!execution.session?.chatSessionId) {
+      if (args.cloudHome || requestedCloud) await checkCloudModel(args.draft.modelConfig, "modelConfig.modelId", args.cloudHome ? "home" : "lane");
+      else await checkModel(args.draft.modelConfig, "modelConfig.modelId");
+    }
   } else {
     for (const [index, action] of normalizedActions.entries()) {
       if (action.type === "agent-session") {
@@ -1191,7 +1221,8 @@ async function normalizeDraft(args: {
       } else if (action.type === "ade-action" && action.adeAction) {
         const { domain, action: name, args: payload } = action.adeAction;
         const chat = automationChatAction(domain, name, payload, args.automationSource);
-        if (chat && !chat.cloud && !chat.fork) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId, chat.cliProvider);
+        if (chat?.cloud) await checkCloudModel(chat.config, `actions[${index}].adeAction.args`, "lane", chat.provider);
+        else if (chat && !chat.fork) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId, chat.cliProvider);
       } else if (action.type === "handoff" && action.targetModelId && action.handoffMode !== "fork") {
         await checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
       }
@@ -1374,10 +1405,12 @@ export function createAutomationPlannerService({
   projectRoot,
   projectConfigService,
   laneService,
+  readCloudKeys,
   automationService
 }: {
   logger: Logger;
   projectRoot: string;
+  readCloudKeys?: ReadCloudKeys;
   projectConfigService: ReturnType<typeof createProjectConfigService>;
   laneService: ReturnType<typeof createLaneService>;
   automationService: {
@@ -1389,6 +1422,11 @@ export function createAutomationPlannerService({
     adeActionStepProblem?: (domain: string, action: string) => string | null;
   };
 }) {
+  const cloudHomeFor = (draft: AutomationRuleDraft) => {
+    const id = safeTrim(draft?.id);
+    if (draft?.home || !id) return isAdeCloudHome(draft?.home);
+    return isAdeCloudHome(projectConfigService.get().effective.automations?.find(rule => rule.id === id)?.home);
+  };
   const readSuites = (): TestSuiteDefinition[] => {
     try {
       return projectConfigService.get().effective.testSuites ?? [];
@@ -1559,7 +1597,7 @@ export function createAutomationPlannerService({
         : { kind: "agent-session", session: {} };
 
       const normalizedRes = await normalizeDraft({
-        draft, suites, projectRoot, laneService,
+        draft, suites, projectRoot, laneService, readCloudKeys,
         automationSource: automationService.automationSource,
         adeActionStepProblem: automationService.adeActionStepProblem ?? null,
       });
@@ -1580,6 +1618,8 @@ export function createAutomationPlannerService({
       const suites = readSuites();
       const { normalized, issues } = await normalizeDraft({
         draft: req?.draft,
+        cloudHome: cloudHomeFor(req?.draft),
+        readCloudKeys,
         suites,
         projectRoot,
         laneService,
@@ -1713,7 +1753,10 @@ export function createAutomationPlannerService({
 
     async simulate(req: AutomationSimulateRequest): Promise<AutomationSimulateResult> {
       const suites = readSuites();
-      const { normalized, issues } = await normalizeDraft({ draft: req?.draft, suites, projectRoot, laneService, automationSource: automationService.automationSource });
+      const { normalized, issues } = await normalizeDraft({
+        draft: req?.draft, suites, projectRoot, laneService, automationSource: automationService.automationSource,
+        cloudHome: cloudHomeFor(req?.draft), readCloudKeys,
+      });
       if (!normalized) {
         return { normalized: null, actions: [], notes: [], issues };
       }

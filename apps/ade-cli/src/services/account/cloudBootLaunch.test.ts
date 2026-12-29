@@ -1157,36 +1157,66 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(refreshes).toHaveLength(0);
   });
 
-  it.each(["key", "model"])("stops a continued Cloud chat on a refused %s without delivering its message", async refusal => {
-    const request = { ...makeRequest(), chat: { ...makeRequest().chat, credentialId: "default" },
-      continueChat: { machineKey: "old", chatId: "chat-1" } };
+  it.each(["key", "model", "saved chat", "saved CLI", "saved Gemini"])("checks the %s before delivering a continued Cloud message", async scenario => {
+    const savedRoute = scenario.startsWith("saved");
+    const cli = scenario === "saved CLI";
+    const gemini = scenario === "saved Gemini";
+    const request = {
+      ...makeRequest(),
+      chat: {
+        ...makeRequest().chat,
+        ...(!savedRoute ? { credentialId: "default" } : {}),
+        ...(gemini ? { provider: "antigravity", modelId: "antigravity/gemini-3-pro" } : {}),
+      },
+      continueChat: { machineKey: "old", chatId: "chat-1", ...(cli ? { kind: "cli" } : {}) },
+    };
     const reports: CloudLaunchStagesUpdate[] = [];
     const sendChatMessage = vi.fn();
-    const restore = vi.fn(async () => ({ sessionId: "chat-1", promptSent: false }));
+    const typeIntoCli = vi.fn();
+    const restore = vi.fn(async () => ({ sessionId: "chat-1", promptSent: cli }));
+    const sync = vi.fn(async () => {});
     const current = baseSnapshot({ kind: "lane", phase: "completed", sessionId: null, sessionCreated: false, agentStarted: false }) as never;
     await runCloudBootLaunch({
       launchId: LAUNCH, joinCode: null, instanceId: "1234567890", stateFile: path.join(dir, "cloud-launch.json"),
       logger, account: signedInAccount, approveHeadless: null,
       api: () => ({
         launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+        savedSession: async () => ({ session: { toolType: "claude", cliRoute: { credentialId: "default" } } }),
+        savedChat: async () => ({ chat: { provider: "antigravity", settings: { credentialId: "default" } } }),
+        launchMessages: async () => ({ messages: [] }),
         reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => { reports.push(update); return {}; },
       }) as unknown as CloudApiClient,
       setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      waitForProviderLoginSync: savedRoute ? sync : undefined,
       providerReady: async (_provider, route) => {
+        if (!route?.credentialId) return { kind: "failed", error: "CLI subscription only" };
         expect(route?.credentialId).toBe("default");
         expect(route?.useStoredKey).toBeUndefined();
-        return refusal === "key" ? { kind: "failed", error: "refused key" } : "ready";
+        return scenario === "key" ? { kind: "failed", error: "refused key" } : "ready";
       },
       continueChat: restore,
-      applyChatSettings: async () => { throw new Error("refused model"); },
+      typeIntoCli,
+      applyChatSettings: async () => { if (!savedRoute) throw new Error("refused model"); },
       sendChatMessage,
       launches: async () => ({
-        start: async () => current, get: async () => current, cancelKeepingLane: async () => {}, subscribe: () => () => {},
+        start: async (_args, beforeAgent) => {
+          await beforeAgent?.(new AbortController().signal);
+          return current;
+        },
+        get: async () => current, cancelKeepingLane: async () => {}, subscribe: () => () => {},
       }),
     });
-    expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("refused " + refusal) });
-    expect(restore).toHaveBeenCalledTimes(refusal === "key" ? 0 : 1);
-    if (refusal === "model") expect(restore).toHaveBeenCalledWith("project-1", expect.objectContaining({ credentialId: "default" }));
+    if (savedRoute) {
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(sendChatMessage).toHaveBeenCalledTimes(cli ? 0 : 1);
+      expect(typeIntoCli).not.toHaveBeenCalled();
+      expect(reports.some(record => record.state === "waiting_for_sign_in")).toBe(false);
+      return;
+    }
+    expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("refused " + scenario) });
+    expect(restore).toHaveBeenCalledTimes(scenario === "key" ? 0 : 1);
+    if (scenario === "model") expect(restore).toHaveBeenCalledWith("project-1", expect.objectContaining({ credentialId: "default" }));
     expect(sendChatMessage).not.toHaveBeenCalled();
   });
 

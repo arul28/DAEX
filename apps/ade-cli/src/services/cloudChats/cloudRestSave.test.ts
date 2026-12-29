@@ -47,8 +47,8 @@ describe("splitCapsule", () => {
 });
 
 describe("createCloudRestSave capsules", () => {
-  /** One Claude chat on an open project; the account server keeps what it is sent. */
-  const setup = (forkTransport: Record<string, unknown> = { provider: "claude", kind: "claude-jsonl", nativeSessionId: "native-1", mainFile: { name: "native-1.jsonl", contentBase64Gzip: gzipSync("hi").toString("base64"), uncompressedBytes: 2 } }) => {
+  /** One Claude chat or CLI on an open project; the account server keeps what it is sent. */
+  const setup = (forkTransport: Record<string, unknown> = { provider: "claude", kind: "claude-jsonl", nativeSessionId: "native-1", mainFile: { name: "native-1.jsonl", contentBase64Gzip: gzipSync("hi").toString("base64"), uncompressedBytes: 2 } }, cli?: { endOffset: number; available: boolean }) => {
     const chat = { lastActivityAt: "2026-11-20T10:00:00.000Z" };
     let idle = true;
     let onPrepare = () => {};
@@ -70,17 +70,22 @@ describe("createCloudRestSave capsules", () => {
         capsule: {
           version: 1,
           source: { provider: "claude", sessionId: args.sourceSessionId },
-          forkTransport,
+          ...(cli
+            ? { cli: { toolType: "claude", continuation: cli.available ? "resume" : "fresh", conversation: cli.available ? forkTransport : undefined } }
+            : { forkTransport }),
           transcriptEnvelopes: { contentBase64Gzip: transcript, uncompressedBytes: 2, truncated: false },
         },
       };
     });
+    const session = () => ({
+      id: "chat-1", toolType: cli ? "claude" : "claude-chat", laneId: "lane-1", tracked: true,
+      transcriptPath: cli ? "cli.log" : null, status: "completed", startedAt: chat.lastActivityAt, lastActivityAt: chat.lastActivityAt,
+    });
     const runtime = {
       projectId: "project-1",
       projectRoot: "/nowhere",
-      sessionService: {
-        list: () => [{ id: "chat-1", toolType: "claude-chat", laneId: "lane-1", tracked: true, transcriptPath: null, status: "completed", startedAt: chat.lastActivityAt, lastActivityAt: chat.lastActivityAt }],
-      },
+      sessionService: { list: () => [session()], get: session },
+      ptyService: { getTranscriptWindow: () => cli, readCloudTerminalSnapshot: async () => cli?.endOffset === 0 ? "" : "screen" },
       laneService: { list: async () => [] },
       agentChatService: {
         getSessionSummary: async () => ({ provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5", surface: "work", lastActivityAt: chat.lastActivityAt }),
@@ -89,7 +94,14 @@ describe("createCloudRestSave capsules", () => {
     } as unknown as AdeRuntime;
     const uploaded: Array<{ part: number; bytes: Uint8Array }> = [];
     const commits: Array<Record<string, unknown>> = [];
+    const saved: boolean[] = [];
     const api = {
+      laneBackups: async () => [],
+      reportLaneBackups: async (report: { allSaved?: boolean }) => {
+        saved.push(report.allSaved === true);
+        return { state: "current" };
+      },
+      putSessionCopy: vi.fn(async () => ({ ok: true })),
       putCapsulePart: vi.fn(async (_machine: string, _chat: string, part: number, _instance: string, bytes: Uint8Array) => {
         uploaded.push({ part, bytes });
         return { ok: true, bytes: bytes.byteLength, uploadId: "0".repeat(32) };
@@ -108,7 +120,8 @@ describe("createCloudRestSave capsules", () => {
       api: async () => api,
       machineKey: () => "machine-1",
       openRuntimes: async () => [{ projectId: "project-1", runtime }],
-      flushChats: async () => ({}) as CloudChatUploadPendingResult,
+      flushChats: async () => ({ remaining: 0, timedOut: false }) as CloudChatUploadPendingResult,
+      backupLanes: cli ? async () => ({ complete: true, lanes: [], archivedAt: 5, lanesInUse: [] }) : undefined,
       accountUserId: () => null,
     });
     const idleSave = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => idle });
@@ -121,6 +134,7 @@ describe("createCloudRestSave capsules", () => {
       },
       uploaded,
       commits,
+      saved,
       prepareCloudRestCapsule,
       idleSave,
       useComputerWhilePacking: () => {
@@ -134,6 +148,37 @@ describe("createCloudRestSave capsules", () => {
       },
     };
   };
+
+  it("pairs CLI screen and history after the terminal advances and only the screen upload succeeds", async () => {
+    const cli = { endOffset: 0, available: false };
+    const rest = setup(undefined, cli);
+    const screen = () => vi.mocked(rest.api.putSessionCopy).mock.calls.at(-1)?.[2].row.cliHistoryRevision;
+    const history = () => JSON.parse(gunzipSync(rest.uploaded.at(-1)!.bytes).toString("utf8")).cliHistoryRevision;
+    // A blank, never-used terminal publishes no screen. Its first real
+    // screen must not release the computer before a history exists.
+    await rest.idleSave();
+    expect(rest.api.putSessionCopy).not.toHaveBeenCalled();
+    expect(rest.saved.splice(0)).toEqual([false, true]);
+    cli.endOffset = 100;
+    await rest.idleSave();
+    const first = screen();
+    expect(first).toBeDefined();
+    expect(rest.saved.splice(0)).toEqual([false]);
+    cli.available = true;
+    expect((await rest.idleSave()).capsules).toBe(1);
+    expect(rest.saved.splice(0)).toEqual([false, true]);
+    expect(history()).toBe(first);
+    cli.endOffset++;
+    cli.available = false;
+    expect((await rest.idleSave()).capsules).toBe(0);
+    expect(screen()).not.toBe(first);
+    expect(history()).toBe(first);
+    expect(rest.saved.splice(0)).toEqual([false]);
+    cli.available = true;
+    expect((await rest.idleSave()).capsules).toBe(1);
+    expect(rest.saved).toEqual([false, true]);
+    expect(history()).toBe(screen());
+  });
 
   it("retries a refused pre-rest capsule and reports only a malformed request", async () => {
     await withBrainIssueRecorder(async (issues) => {
@@ -1067,6 +1112,7 @@ describe("createCloudRestSave PR wakes", () => {
       const sessions = [
         {
           id: "cli-sub-1",
+          resumeMetadata: { launch: { credentialId: "default" }, inheritedUnattended: true },
           laneId: "lane-1",
           laneName: "feature",
           tracked: true,
@@ -1167,6 +1213,7 @@ describe("createCloudRestSave PR wakes", () => {
       expect(uploads.some((u) => u.sessionId === "private-login")).toBe(false);
       expect(uploads.find((u) => u.sessionId === "cli-sub-1")?.row).toMatchObject({
         kind: "cli",
+        cliRoute: { credentialId: "default", inheritedUnattended: true },
         parentChatId: "chat-parent-1",
         spawnKind: "subagent",
         chatSessionId: null,
@@ -1183,6 +1230,11 @@ describe("createCloudRestSave PR wakes", () => {
       await run();
       expect(uploads).toHaveLength(0);
 
+      // A change of route alone updates the screen copy, without exposing device-local ids.
+      sessions[0]!.resumeMetadata!.launch.credentialId = "private-device-id";
+      await run();
+      expect(uploads.map((upload) => upload.row.cliRoute)).toEqual([{ requiresLocalKey: true, inheritedUnattended: true }]);
+      uploads.length = 0;
       // Changing spawnKind updates the mark and re-uploads that session.
       sessions[0]!.spawnKind = "peer";
       await run();

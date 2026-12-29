@@ -1,8 +1,8 @@
 import * as antigravityLog from "./acpHost/acpDialects/antigravitySessionLog";
 import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
-import type { AgentChatEventEnvelope } from "./agentChatService.testHarness";
 import {
+  AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createCtoMemoryService,
@@ -23,6 +23,8 @@ import {
   tmpRoot,
   waitForFakeTimerCondition,
   writePersistedChatState,
+  installClaudeResponseFixture,
+  waitFor,
 } from "./agentChatService.testHarness";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -530,67 +532,45 @@ describe("once-per-thread sections across a brain restart", () => {
   });
 });
 
-it("keeps selected accounts off the Cloud key and carries explicit keys only within the same provider", async () => {
-  const { service } = createService();
-  const adeHome = fs.mkdtempSync(path.join(tmpRoot, "ade-codex-cloud-default-"));
-  const codexHome = path.join(adeHome, ".codex");
-  fs.mkdirSync(codexHome, { recursive: true });
-  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
-  vi.stubEnv("ADE_HOME", adeHome);
-  vi.stubEnv("CODEX_HOME", codexHome);
-  vi.stubEnv("OPENAI_API_KEY", "");
-  const accounts = await import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore");
-  const { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } = accounts;
-  const apiKeyStore = await import("../ai/apiKeyStore");
-  resetSharedProviderInstanceStoresForTests();
-  const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue({
-    provider: "openai", credentialId: "default", label: "OpenAI API key",
-    source: "store", envVar: "OPENAI_API_KEY", updatedAt: "2026-01-01T00:00:00.000Z",
-  } as any);
-  const brainSpy = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
-    status: "ready", provider: "codex", instanceId: null, env: {},
-  } as any);
-  try {
-    const store = getMachineProviderInstanceStore();
-    const secondary = store.create({ provider: "codex", label: "Work" }).instance;
-    store.setDefault(secondary.id);
+it("keeps the missed turns for the next send when the first turn after a switch back fails before Claude gets it", async () => {
+  const events: AgentChatEventEnvelope[] = [];
+  const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+  const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+  await service.sendMessage({ sessionId: session.id, text: "Said on Claude." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
+  await service.updateSession({ sessionId: session.id, modelId: "opencode/openai/gpt-5.4" });
+  mockState.openCodePromptCalls.length = 0;
+  const doneBefore = events.filter((entry) => entry.event.type === "done").length;
+  await service.sendMessage({ sessionId: session.id, text: "Carry this across." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(events.filter((entry) => entry.event.type === "done").length).toBeGreaterThan(doneBefore));
+  // Claude cannot start: the turn fails before its message is written.
+  let launchFailures = 0;
+  const failLaunch = () => {
+    launchFailures += 1;
+    throw new Error("Claude Code failed to start.");
+  };
+  vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(failLaunch);
+  vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(failLaunch);
+  await service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
 
-    // A secondary default and a selected base both stay off the stored key.
-    for (const instanceId of [undefined, "codex"]) {
-      await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", instanceId }))
-        .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-    }
-    // Explicitly selected credential route still works regardless of default Codex account.
-    const explicitCredSession = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", credentialId: "default" });
-    expect(explicitCredSession.credentialId).toBe("default");
-    // Cloud preflight and creation must agree, even when a brief changes models.
-    const brief = await service.handoffSession({ sourceSessionId: explicitCredSession.id, mode: "brief", targetModelId: "openai/gpt-5.5" });
-    expect(brief.session.credentialId).toBe("default");
-    const other = await service.handoffSession({ sourceSessionId: explicitCredSession.id, mode: "brief", targetModelId: "opencode/openai/gpt-5.4-mini" });
-    expect(other.session.credentialId).toBeFalsy();
-
-    // A paid switch requires a deliberate choice, even with a usable default key.
-    const source = await service.createSession({
-      laneId: "lane-1", provider: "opencode", model: "openai/gpt-5.4-mini", modelId: "opencode/openai/gpt-5.4-mini",
-    });
-    const pick = { sessionId: source.id, modelId: "openai/gpt-5.4", presetId: null, cloudApiKey: "codex" as const, cloudKeyVersion: "a".repeat(32) };
-    const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "", useWhenSignedOut: false };
-    summarySpy.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
-    await expect(service.updateSession(pick)).rejects.toThrow(/rejected API key/);
-    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
-    summarySpy.mockReturnValue({ ...key, keyVersion: "b".repeat(32) });
-    await expect(service.updateSession(pick)).rejects.toThrow(/API key changed/);
-    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
-    summarySpy.mockReturnValue({ ...key, keyVersion: pick.cloudKeyVersion });
-    await expect(service.updateSession(pick)).resolves.toMatchObject({ provider: "codex", credentialId: "default" });
-    expect((await service.getSessionSummary(source.id))?.credentialId).toBe("default");
-  } finally {
-    summarySpy.mockRestore();
-    brainSpy.mockRestore();
-    resetSharedProviderInstanceStoresForTests();
-    vi.unstubAllEnvs();
-    service.forceDisposeAll();
+  // The original thread is missing the OpenCode turn. Native CLI
+  // continuation must not leave it behind, or consume the pending replay.
+  for (const mode of ["resume", "fork"] as const) {
+    await expect(service.resolveNativeCliChat({
+      sessionId: session.id, laneId: "lane-1", provider: "claude", instanceId: "claude", mode,
+    })).rejects.toThrow(/missing some messages/);
   }
+  await service.sendMessage({ sessionId: session.id, text: "First turn on Claude." }).catch(() => undefined);
+  await vi.waitFor(() => expect(session.status).toBe("idle"));
+  // The injected launch failure is what this turn hit.
+  expect(launchFailures).toBeGreaterThan(0);
+
+  // The next launch succeeds and still carries what the Claude thread missed.
+  const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-after-failure", responseText: "Noted." });
+  await service.sendMessage({ sessionId: session.id, text: "Second try." }, { awaitDispatch: true });
+  await vi.waitFor(() => expect(send.mock.calls.some((call) => JSON.stringify(call[0]).includes("Second try."))).toBe(true));
+  const prompt = send.mock.calls.map((call) => JSON.stringify(call[0])).find((sent) => sent.includes("Second try."));
+  expect(prompt).toContain("Carry this across.");
 });
 
 describe("explicit provider-thread continuity recovery", () => {
@@ -614,11 +594,11 @@ describe("explicit provider-thread continuity recovery", () => {
     }
   });
 
-  function writeCodexRolloutFixture(threadId: string): string {
-    const rolloutDir = path.join(process.env.CODEX_HOME!, "sessions", "2026", "07", "12");
+  function writeCodexRolloutFixture(threadId: string, month = "07"): string {
+    const rolloutDir = path.join(process.env.CODEX_HOME!, "sessions", "2026", month, "12");
     fs.mkdirSync(rolloutDir, { recursive: true });
     const rolloutPath = path.join(rolloutDir, `rollout-2026-07-12T01-00-00-${threadId}.jsonl`);
-    fs.writeFileSync(rolloutPath, `${JSON.stringify({ type: "session_meta" })}\n`, "utf8");
+    fs.writeFileSync(rolloutPath, `${JSON.stringify({ type: "session_meta", payload: { id: threadId } })}\n`, "utf8");
     return rolloutPath;
   }
 
@@ -657,14 +637,18 @@ describe("explicit provider-thread continuity recovery", () => {
     }
   });
 
-  it("resumes the original verified rollout by path when Codex misses it by id, and sends once", async () => {
+  it("resumes the newest verified copy when Codex misses a restored thread by id, and sends once", async () => {
+    const threadId = "019f5632-d600-7def-8123-456789abcdef"; // July 12, 2026, 12:00 UTC
+    mockState.codexResponseOverrides.set("thread/start", { thread: { id: threadId } });
     const session = await createPersistedCodexThread();
-    const file = writeCodexRolloutFixture("thread-1");
-    fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "thread-1" } }) + "\n");
+    const stale = writeCodexRolloutFixture(threadId);
+    fs.utimesSync(stale, 100, 100);
+    const file = writeCodexRolloutFixture(threadId, "08");
+    fs.appendFileSync(file, JSON.stringify({ type: "turn_context", payload: { turn_id: "later-turn" } }) + "\n");
     mockState.codexResponseOverrides.set("thread/resume", (payload) =>
       (payload.params as { path?: string }).path === fs.realpathSync(file)
-        ? { thread: { id: "thread-1" } }
-        : { error: { code: -32600, message: "no rollout found for thread id thread-1" } });
+        ? { thread: { id: threadId } }
+        : { error: { code: -32600, message: `no rollout found for thread id ${threadId}` } });
     const { service } = createService();
     try {
       await service.sendMessage({ sessionId: session.id, text: "Continue once." }, { awaitDispatch: true });
@@ -838,8 +822,15 @@ describe("explicit provider-thread continuity recovery", () => {
     // An older build called it "unknown" and left the chat blocked.
     { entry: "Try again", retry: true },
     { entry: "a mismatched file in the account folder", retry: true, wrongId: true },
-  ])("recovers a missing Codex thread via $entry", async ({ retry, wrongId = false }) => {
+    { entry: "two equally recent copies", retry: true, ambiguous: true },
+  ])("recovers a missing Codex thread via $entry", async ({ retry, wrongId = false, ambiguous = false }) => {
     const session = await createPersistedCodexThread();
+    if (ambiguous) {
+      const first = writeCodexRolloutFixture("thread-1");
+      const second = writeCodexRolloutFixture("thread-1", "08");
+      fs.appendFileSync(second, '{"type":"turn_context","payload":{"turn_id":"different"}}\n');
+      for (const file of [first, second]) fs.utimesSync(file, 100, 100);
+    }
     if (wrongId) {
       const file = writeCodexRolloutFixture("thread-1");
       fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "another-chat" } }) + "\n");

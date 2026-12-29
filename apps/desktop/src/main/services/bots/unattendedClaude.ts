@@ -74,7 +74,7 @@ function effectiveClaudeEnv(env: NodeJS.ProcessEnv, settingsEnv: NodeJS.ProcessE
 /** The route verdict for one effective Claude environment. OAuth in any source
  * refuses, because it identifies a subscription. Bedrock, Vertex, an API key,
  * a custom endpoint or an apiKeyHelper bills the API route. */
-function claudeRouteAllowed(env: NodeJS.ProcessEnv, helper: boolean): boolean {
+export function claudeRouteAllowed(env: NodeJS.ProcessEnv, helper: boolean): boolean {
   if (claudeEnabledFlag(env.CLAUDE_CODE_USE_BEDROCK) || claudeEnabledFlag(env.CLAUDE_CODE_USE_VERTEX)) return true;
   if (hasClaudeOAuthToken(env)) return false;
   if (env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()) return true;

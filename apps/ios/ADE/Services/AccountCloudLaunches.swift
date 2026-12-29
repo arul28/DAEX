@@ -197,6 +197,23 @@ final class AccountCloudLaunchStore: ObservableObject {
   func launchKeyVersion(_ provider: String) -> CloudKeyVersion? {
     hasCurrentAccountSignIns ? accountSignIns?.launchKeyVersion(provider) : nil
   }
+  /// A successful test can clear a rejection without rotating the key.
+  /// Receipts live only for the current account and never authorize a new route.
+  struct KeyConfirmation {
+    let id = UUID()
+    let version: CloudKeyVersion
+  }
+  private(set) var keyConfirmations: [String: KeyConfirmation] = [:]
+
+  func confirmKeyVersion(_ value: String?, for provider: NativeApiKeyProvider) {
+    let id = provider.settingsProviderId
+    guard let version = CloudKeyVersion(value) else {
+      keyConfirmations[id] = nil
+      return
+    }
+    keyConfirmations[id] = KeyConfirmation(version: version)
+  }
+
   /// Bumped when a save's answer lands or the sign-ins may have changed: a
   /// read that started before it is older than what the store knows.
   private var signInsRevision = 0
@@ -577,7 +594,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let validChoice = pickedKey
       ? !cli && !disableAutomaticApiKey && expectedCloudKeyVersion != nil && expectedCloudKeyVersion == launchKeyVersion(provider)
       : expectedCloudKeyVersion == nil
-    if let expectedCloudKeyVersion { chat["expectedCloudKeyVersion"] = .string(expectedCloudKeyVersion.value) }
+    for (key, value) in expectedCloudKeyVersion?.launchFields ?? [:] { chat[key] = .string(value) }
     var fields: [String: RemoteJSONValue] = [
       "launchId": .string(launchId),
       "kind": .string(cli ? "lane" : "chat"),
@@ -1389,6 +1406,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     signInsError = nil
     signInsReadGeneration = nil
     accountGeneration += 1
+    keyConfirmations.removeAll()
     catalog = nil
     catalogError = nil
     catalogReadAt = nil

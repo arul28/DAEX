@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { MemoryCredentialStore, accountStoreOptions, createVaultMock } from "./apiKeyStore.testHarness";
+
 const spawnSyncMock = vi.hoisted(() => vi.fn());
 const safeStorageState = vi.hoisted(() => ({
   available: false,
@@ -110,31 +112,6 @@ async function loadStoreModule() {
     encryptString: () => safeStorageState.encrypted,
   } as never);
   return mod;
-}
-
-class MemoryCredentialStore {
-  readonly values = new Map<string, string>();
-
-  async get(key: string) { return this.getSync(key); }
-  async set(key: string, value: string) { this.setSync(key, value); }
-  async delete(key: string) { this.deleteSync(key); }
-  getSync(key: string) { return this.values.get(key) ?? null; }
-  setSync(key: string, value: string) { this.values.set(key, value); }
-  deleteSync(key: string) { this.values.delete(key); }
-}
-
-function accountStoreOptions(vault: object) {
-  return { credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner" };
-}
-
-function createVaultMock(syncStatus: "ready" | null = null) {
-  return {
-    list: vi.fn(async () => ({ ok: true, value: [] })),
-    get: vi.fn(async () => ({ ok: true, value: null })),
-    set: vi.fn(async () => ({ ok: true, value: null })),
-    remove: vi.fn(async () => ({ ok: true, value: null })),
-    sync: vi.fn(async () => ({ ok: true, value: syncStatus })),
-  };
 }
 
 describe("apiKeyStore", () => {
@@ -678,6 +655,20 @@ describe("apiKeyStore", () => {
   });
 
 
+  it("keeps ambient OpenAI and Anthropic keys out of Cloud credential reads and listings", async () => {
+    process.env.DAEX_CLOUD_INSTANCE_ID = "cloudbox02";
+    process.env.OPENAI_API_KEY = "ambient-openai";
+    process.env.ANTHROPIC_API_KEY = "ambient-anthropic";
+    const store = await loadStoreModule();
+    store.initApiKeyStore(tempRoot, { credentialStore: new MemoryCredentialStore() });
+    for (const provider of ["openai", "anthropic"]) {
+      expect(store.getApiKey(provider)).toBeNull();
+      expect(store.getApiCredentialKey(provider, "default")).toBeNull();
+      expect(store.getApiCredentialSummary(provider, "default")).toBeNull();
+      expect(store.listApiCredentials(provider)).toEqual([]);
+    }
+  });
+
   it("attributes environment fallback only to the default credential", async () => {
     process.env.OPENAI_API_KEY = "sk-from-env";
     const credentialStore = new MemoryCredentialStore();
@@ -1163,53 +1154,6 @@ describe("apiKeyStore", () => {
     expect(store.getApiKey("anthropic")).toBe("device-1234");
   });
 
-  it.each(["openai", "antigravity-gemini"] as const)("uses and rejects only the selected %s Cloud generation, then honors revocation", async provider => {
-    process.env.ADE_CLOUD_INSTANCE_ID = "1234abc567";
-    const store = await loadStoreModule();
-    const keys = await import("./accountProviderKeys");
-    const dedicated = provider + "#ade-cloud";
-    const description = "native-key-summary-" + provider;
-    const primaryMeta = JSON.stringify({ useForCloudChats: true, keyVersion: "primary" });
-    const values = new Map([
-      [provider, "personal-fixture"],
-      [description, primaryMeta],
-      [dedicated, "cloud-fixture"],
-      [description + "#ade-cloud", JSON.stringify({ keyVersion: "cloud" })],
-    ]);
-    let withheld = false;
-    const vault = {
-      ...createVaultMock("ready"),
-      list: async () => ({ ok: true, value: [...values.keys()].map(key => ({
-        scope: "all", kind: key.startsWith("native-key-summary-") ? "integration" : "provider_api_key", key,
-        withheld: withheld && key === provider,
-      })) }),
-      get: vi.fn(async (_scope, _kind, key) => ({ ok: true, value: values.get(key) })),
-      set: vi.fn(async (_scope, _kind, key, value) => {
-        values.set(key, value);
-        return { ok: true };
-      }),
-    };
-    store.initApiKeyStore(tempRoot, accountStoreOptions(vault));
-    await store.hydrateApiKeysFromVault();
-    expect(store.getApiKey(provider)).toBe("cloud-fixture");
-    expect(await keys.listAccountProviderApiKeys()).toMatchObject([{ provider, settingsIssue: "separate_cloud_key", keyVersion: "cloud", useForCloudChats: false }]);
-    const reject = (expectedKeyVersion: string) => keys.markProviderApiKeyRejected({ provider, expectedKeyVersion, reason: "invalid_api_key" });
-    expect(await reject("primary")).toBe(false);
-    expect(await reject("cloud")).toBe(true);
-    expect(JSON.parse(values.get(description + "#ade-cloud")!).rejectedAt).toBeTruthy();
-    expect(values.get(description)).toBe(primaryMeta);
-    withheld = true;
-    await store.hydrateApiKeysFromVault();
-    expect(store.getApiKey(provider)).toBeNull();
-    expect(await keys.listAccountProviderApiKeys()).toMatchObject([{ availableHere: false, availableOnCloud: false }]);
-    withheld = false;
-    values.delete(dedicated);
-    await store.hydrateApiKeysFromVault();
-    expect(store.getApiKey(provider)).toBe("personal-fixture");
-    expect(await reject("cloud")).toBe(false);
-    expect(values.get(description)).toBe(primaryMeta);
-  });
-
   it.each(["anthropic", "openai", "antigravity-gemini"])("removes a Cloud-only %s default without a local copy", async provider => {
     const store = await loadStoreModule();
     const keys = await import("./accountProviderKeys");
@@ -1243,12 +1187,27 @@ describe("apiKeyStore", () => {
       credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner",
       analytics: { captureInternal },
     });
+    if (integration) {
+      await expect(keys.saveAccountProviderApiKey({ provider, where, key: "cloud-only" })).rejects.toMatchObject({ code: "account_change_failed" });
+      expect(values.get(legacy)).toBe("old-cloud");
+      expect(values.get(integration)).toBe("old-integration");
+      expect(values.get(companion)).toBe("{}");
+      expect(vault.remove).not.toHaveBeenCalled();
+      values.clear();
+      vault.set.mockImplementationOnce(async (_scope, _kind, key, value) => {
+        values.set(key, value);
+        values.set(legacy, "concurrent-cloud");
+        values.set(companion, "{}");
+        return { ok: true };
+      });
+      await expect(keys.saveAccountProviderApiKey({ provider, where, key: "shared" })).rejects.toMatchObject({ code: "account_change_failed" });
+      expect(values.get(legacy)).toBe("concurrent-cloud");
+      expect(values.get(companion)).toBe("{}");
+      expect(vault.remove).not.toHaveBeenCalled();
+      values.clear();
+    }
     await keys.saveAccountProviderApiKey({ provider, where, key: "cloud-only" });
-    expect(values.has(legacy)).toBe(false);
-    expect(values.has(companion)).toBe(false);
-    if (integration) expect(values.has(integration)).toBe(false);
     expect(store.getApiKey(provider)).toBeNull();
-    values.set(legacy, "legacy-again");
     vault.remove.mockResolvedValueOnce({ ok: false });
     await expect(keys.removeProviderApiKey(provider)).rejects.toMatchObject({ code: "account_change_failed" });
     expect(await keys.removeProviderApiKey(provider)).toEqual({ removed: true, credentialId: "default" });

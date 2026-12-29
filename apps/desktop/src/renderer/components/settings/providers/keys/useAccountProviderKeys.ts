@@ -198,7 +198,7 @@ function signedOutOfAccount(error: unknown): boolean {
 }
 
 /** Reports a failed step the person is not told about. An older host, a window without the action, or a computer signed out of the account is no failure. */
-function reportKeyFailure(step: "legacy_cloud_cleanup" | "delete_confirmation", provider: NativeKeyProvider, error: unknown): void {
+function reportKeyFailure(step: "delete_confirmation", provider: NativeKeyProvider, error: unknown): void {
   if (isUnsupportedAdeActionError(error) || isAdeUnavailableError(error) || signedOutOfAccount(error)) return;
   captureError(error, {
     level: "warning",
@@ -222,6 +222,8 @@ async function removeLegacyCloudKey(id: NonNullable<NativeKeySpec["cloudId"]>): 
 
 type Read = {
   issue?: string;
+  cloudReplacementId?: string;
+  personalCloudAccess?: AccountProviderKeySummary["personalCloudAccess"];
   account: AccountProviderKeySummary | null;
   local: ApiCredentialSummary[];
   legacyCloud: boolean;
@@ -247,6 +249,10 @@ export type ProviderKeyState = {
   loading: boolean;
   error: string | null;
   reload: () => Promise<void>;
+  cloudReplacementId?: string;
+  personalCloudAccess?: AccountProviderKeySummary["personalCloudAccess"];
+  changePersonalAccess: (expectedAccessId: string, allowCloud: boolean) => Promise<void>;
+  replaceCloudKey: (key: string, expectedCloudReplacementId: string) => Promise<AccountProviderKeySummary>;
   /** Answers with the key as the host saved it, so a caller can see whether its own computer has it. */
   save: (draft: ProviderKeyDraft) => Promise<AccountProviderKeySummary>;
   /** A setting that is left out stays as it is. */
@@ -293,7 +299,8 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       account = accountRows.value.find((row) => row.provider === spec.store) ?? null;
     } else if (isUnsupportedAdeActionError(accountRows.reason) || (!wholeCloud && signedOutOfAccount(accountRows.reason))) {
       sharing = false;
-    } else if (wholeCloud || localRows.status !== "fulfilled" || !localRows.value?.length) {
+    } else {
+      // A local credential says nothing about the account's other slots.
       throw accountRows.reason;
     }
     const cloudRows = legacy.status === "fulfilled" ? legacy.value : null;
@@ -302,7 +309,17 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     const legacyRead = spec.cloudId ? cloud?.saved ?? null : null;
     const blocked = (issue: string): Read => ({ account: null, local: [], legacyCloud: false, sharing: false, cloudOnly: false, issue });
     if (account?.settingsIssue === "separate_cloud_key") {
-      return blocked(`Your account has a separate ${BRAND.CLOUD_NAME} key. This computer can't manage it as a shared key.`);
+      if (account.cloudSlotExcluded) return blocked(`The separate key excludes ${BRAND.CLOUD_NAME}. Its access must be restored before replacing it.`);
+      const issue = account.personalCloudAccess?.allowed === false
+        ? `Your personal key excludes ${BRAND.CLOUD_NAME}. This also blocks your separate Cloud key.`
+        : account.cloudReplacementId
+          ? `Your account has a separate ${BRAND.CLOUD_NAME} key. You can replace it without changing your personal key.`
+          : `Your account has a separate ${BRAND.CLOUD_NAME} key. To replace it, open Providers on an updated Cloud computer with access to the key.`;
+      return {
+        ...blocked(issue),
+        personalCloudAccess: account.personalCloudAccess,
+        cloudReplacementId: account.cloudReplacementId,
+      };
     }
     if (account?.settingsIssue || (matches && matches.length > 1)
       || (wholeCloud && !account && !cloudRows)
@@ -433,8 +450,36 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     announceProviderKeys();
   }, []);
 
-  const sharing = read ? read.sharing : stand !== null;
+  const sharing = !error && read?.sharing === true;
   const cloudOnly = read?.cloudOnly === true;
+  const personalCloudAccess = read?.issue === error ? read?.personalCloudAccess : undefined;
+  const changePersonalAccess = useCallback(async (expectedAccessId: string, allowCloud: boolean) => {
+    if (!expectedAccessId || expectedAccessId !== personalCloudAccess?.id) throw new Error("Reopen Providers to review this key.");
+    const stamp = accountReadStamp();
+    const result = await window.ade.apiCredentials.setWhere({
+      provider: spec.store, credentialId: "personal-cloud-access", expectedAccessId, allowCloud,
+    }, pinRef.current);
+    if (!isAccountReadCurrent(stamp) || result?.provider !== spec.store || result.personalCloudAccess?.allowed !== allowCloud) {
+      throw new Error("Couldn't confirm access for this key. Check Providers again.");
+    }
+    await settled();
+  }, [personalCloudAccess, settled, spec.store]);
+  const cloudReplacementId = read?.issue === error ? read?.cloudReplacementId : undefined;
+  const replaceCloudKey = useCallback(async (key: string, expectedCloudReplacementId: string) => {
+    if (!expectedCloudReplacementId || expectedCloudReplacementId !== cloudReplacementId) {
+      throw new Error("This key changed. Open its settings again before replacing it.");
+    }
+    const stamp = accountReadStamp();
+    const result = await window.ade.apiCredentials.saveAccount({
+      provider: spec.store, credentialId: "cloud-only", expectedCloudReplacementId, key,
+    }, pinRef.current);
+    if (!isAccountReadCurrent(stamp) || result?.provider !== spec.store || result.settingsIssue !== "separate_cloud_key"
+      || result.availableOnCloud !== true || result.useForCloudChats !== false || result.rejectedAt || !sameWhere(result.where, ONLY_CLOUD)) {
+      throw new Error("Couldn't confirm the Cloud key replacement. Check its settings again.");
+    }
+    await settled();
+    return result;
+  }, [cloudReplacementId, settled, spec.store]);
 
   const save = useCallback(async ({ key, label, where, useWhenSignedOut, useForCloudChats }: ProviderKeyDraft) => {
     if (error) throw new Error(error);
@@ -453,10 +498,6 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       saved = only({ where: ONLY_CLOUD, availableHere: false, availableOnCloud: true }, true);
     } else if (sharing && api?.saveAccount) {
       saved = await api.saveAccount({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID, key, label: name, where, useWhenSignedOut, useForCloudChats }, pinRef.current);
-      // The new key replaces DAEX Cloud's old copy, or it would come back once this one is deleted.
-      if (legacyCloud && !account && spec.cloudId) {
-        await removeLegacyCloudKey(spec.cloudId).catch((err: unknown) => reportKeyFailure("legacy_cloud_cleanup", spec.store, err));
-      }
     } else {
       if (wholeCloud) throw new Error(`Sign in to ${BRAND.NAME} on an updated computer to save a key for ${BRAND.CLOUD_NAME}.`);
       if (!api?.store) throw new Error("This window cannot save API keys.");
@@ -474,7 +515,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     await settled();
     // DAEX Cloud's own store keeps the key alone: neither setting goes with it.
     return requireKeyUse(saved, cloudOnly ? {} : { useWhenSignedOut, useForCloudChats });
-  }, [account, cloudOnly, error, kind, legacyCloud, localDefault, settled, sharing, spec, whereKey, wholeCloud]);
+  }, [cloudOnly, error, kind, localDefault, settled, sharing, spec, whereKey, wholeCloud]);
 
   const setWhere = useCallback(async (where: WhereScope, use: ProviderKeyUse = {}) => {
     const api = window.ade?.apiCredentials;
@@ -506,6 +547,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   }, [settled, spec.store]);
 
   const remove = useCallback(async () => {
+    if (error) throw new Error(error);
     const api = window.ade?.apiCredentials;
     const to = pinRef.current;
     try {
@@ -520,10 +562,8 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
           accountOnly,
         }, `The ${spec.name}`, to);
       }
-      if (spec.cloudId && (legacyCloud || account?.availableOnCloud)) {
-        const cleared = removeLegacyCloudKey(spec.cloudId);
-        // A copy DAEX Cloud is known to hold must go too. With none known, this only makes sure.
-        await (legacyCloud ? cleared : cleared.catch((err: unknown) => reportKeyFailure("legacy_cloud_cleanup", spec.store, err)));
+      if (spec.cloudId && legacyCloud && !account) {
+        await removeLegacyCloudKey(spec.cloudId);
       }
       // The account hears a delete a moment after the computer does.
       if (account && api?.listAccount) {
@@ -545,7 +585,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     } finally {
       await settled();
     }
-  }, [account, legacyCloud, localDefault, settled, spec, wholeCloud]);
+  }, [account, error, legacyCloud, localDefault, settled, spec, wholeCloud]);
 
   const removeExtra = useCallback(async (credential: ApiCredentialSummary) => {
     try {
@@ -559,10 +599,10 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
   const environment = useMemo(() => (read?.local ?? []).filter((row) => row.source !== "store"), [read]);
 
   return useMemo(
-    () => ({ provider, spec, place: { kind, whereKey }, pin, saved, extra, environment, sharing, cloudOnly, loading, error, reload, save, setWhere, remove, testConnection, removeExtra }),
+    () => ({ provider, spec, place: { kind, whereKey }, pin, saved, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra }),
     // `pin` by its key: a rebuilt pin is the same computer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [provider, spec, kind, whereKey, pinKey, saved, extra, environment, sharing, cloudOnly, loading, error, reload, save, setWhere, remove, testConnection, removeExtra],
+    [provider, spec, kind, whereKey, pinKey, saved, extra, environment, sharing, cloudOnly, loading, error, reload, personalCloudAccess, changePersonalAccess, cloudReplacementId, replaceCloudKey, save, setWhere, remove, testConnection, removeExtra],
   );
 }
 

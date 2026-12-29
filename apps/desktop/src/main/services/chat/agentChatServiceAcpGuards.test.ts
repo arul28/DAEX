@@ -453,6 +453,38 @@ describe("Antigravity chats", () => {
     await service.disposeAll();
   });
 
+  it("reports a rejected Cloud Gemini key against the version that sent the prompt and stops a rejected warm chat", async () => {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    teardown.push(() => vi.unstubAllEnvs());
+    const keys = await import("../ai/apiKeyStore");
+    const key = {
+      provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
+      createdAt: "", updatedAt: "", keyVersion: "a".repeat(32), useForCloudChats: false,
+    };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(key);
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("fixture");
+    const reject = vi.spyOn(await import("../ai/accountProviderKeys"), "markProviderApiKeyRejected").mockResolvedValue(false);
+    const { service, agent, turn, ofType, prompts } = open();
+    agent.on("session/prompt", () => {
+      summary.mockReturnValue({ ...key, keyVersion: "b".repeat(32) });
+      return { error: { code: -32000, message: "API key not valid. API_KEY_INVALID (private detail)" } };
+    });
+    const chat = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon",
+      credentialId: "default", cloudKeyVersion: key.keyVersion,
+    });
+    expect((await turn(chat.id, "on the first key")).status).toBe("failed");
+    expect(reject).toHaveBeenCalledWith({
+      provider: key.provider, credentialId: key.credentialId, expectedKeyVersion: key.keyVersion, reason: "invalid_api_key",
+    });
+    expect(ofType("error").at(-1)?.errorInfo?.credentialFailure).toBe("invalid_api_key");
+    expect(JSON.stringify(ofType("error"))).not.toContain("private detail");
+    summary.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
+    expect((await turn(chat.id, "blocked")).status).toBe("failed");
+    expect(prompts()).toHaveLength(1);
+    await service.disposeAll();
+  });
+
   it.each([false, true])("preserves a private Gemini fork and waits for exit before deleting the parent (stale Cloud environment %s)", async dedicated => {
     const keys = await import("../ai/apiKeyStore");
     const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({

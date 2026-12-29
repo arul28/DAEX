@@ -103,6 +103,7 @@ export function StepCard({
   triggerType,
   suites,
   runtimePin = null,
+  agentOnCloud = false,
   isCleanup,
   onChange,
   onRemove,
@@ -115,6 +116,7 @@ export function StepCard({
   suites: TestSuiteDefinition[];
   /** The machine the rule runs on; null is this window's. */
   runtimePin?: OpenProjectBinding | null;
+  agentOnCloud?: boolean;
   isCleanup: boolean;
   onChange: (next: WorkflowStep) => void;
   onRemove: () => void;
@@ -191,7 +193,10 @@ export function StepCard({
 
       <div className="space-y-3 p-3">
         {step.kind === "agent-session" ? (
-          <AgentStepEditor step={step} triggerType={triggerType} runtimePin={runtimePin} onChange={onChange} />
+          <AgentStepEditor
+            key={agentOnCloud ? "cloud" : runtimePin?.key}
+            step={step} triggerType={triggerType} runtimePin={runtimePin} onCloud={agentOnCloud} onChange={onChange}
+          />
         ) : null}
 
         {isNotify && step.adeAction ? (

@@ -60,6 +60,7 @@ import type {
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
+import type { AgentChatCrossMachineHandoffCapsule } from "../../../../desktop/src/shared/types";
 import { CLOUD_LANE_BRANCH_METADATA, cloudMachineLaneFactsOf } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../../desktop/src/shared/cloudMachineOfInstance";
 import { isRestingStatus } from "../../../../account-directory/src/cloud/plans";
@@ -76,7 +77,7 @@ import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/cross
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
-import { firstWithParents, parentsFirst, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
+import { assertCliHistoryCurrent, firstWithParents, modelProvider, parentsFirst, readCapsule, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
 import { prepareLaneBranchFromBackup, restoreLaneBackupWithRetention, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -131,7 +132,8 @@ export type KeptLaneRestoreProject = {
   }>;
   /** Whether a chat or CLI with this id exists on this machine. */
   hasSession: (sessionId: string) => Promise<boolean>;
-  preflightChat?: CloudChatRestoreDeps["preflightChat"];
+  preflightChat: NonNullable<CloudChatRestoreDeps["preflightChat"]>;
+  preflightCli: (tool: string, route: CloudSessionRow["cliRoute"], capsule: AgentChatCrossMachineHandoffCapsule | null) => Promise<void>;
   restore: CloudChatRestoreDeps["restore"];
   restoreCli: NonNullable<CloudChatRestoreDeps["restoreCli"]>;
   adopt: CloudChatRestoreDeps["adopt"];
@@ -171,6 +173,7 @@ export type KeptLaneRestores = {
  * it can't come here, and the forget would delete it, so it keeps the lane.
  */
 type LaneRow = {
+  cli?: CloudSessionRow;
   model?: string | null;
   settings?: CloudChatRow["settings"];
   chatId: string;
@@ -289,7 +292,7 @@ async function laneRows(
     const own = sameKey(row.machineKey, machineKey);
     const gone = !own && (goneKeys.has(row.machineKey.toLowerCase()) || await computerGone(row.instanceId));
     rows.push({
-      chatId: row.sessionId, title: row.title ?? null, provider: row.toolType ?? null, kind: "cli",
+      chatId: row.sessionId, title: row.title ?? null, provider: row.toolType ?? null, kind: "cli", cli: row,
       fromMachineKey: row.machineKey, here: own && await hasSession(row.sessionId),
       elsewhere: !own && !gone, updatedAt: row.updatedAt,
     });
@@ -682,17 +685,35 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
           // A kept copy is a recovery path, not permission to release a
           // computer before checking that its chats can run here.
           if (!listed.complete) throw new AdeExpectedError("Couldn't check every chat in this lane. Nothing was deleted.", "user");
-          if (project.preflightChat) {
-            for (const row of listed.rows) {
-              if (row.here || row.kind !== "chat") continue;
-              if (!row.model) throw new AdeExpectedError("Couldn't check a saved model in this lane. Nothing was deleted.", "user");
-              await project.preflightChat(row.model, {
-                presetId: row.settings?.presetId ?? undefined,
-                credentialId: row.settings?.credentialId ?? undefined,
-                requiresLocalKey: row.settings?.requiresLocalKey,
-                inheritedUnattended: row.settings?.inheritedUnattended,
-              });
+          for (const row of listed.rows) {
+            if (row.here) continue;
+            if (row.kind === "cli") {
+              const saved = await readCapsule(api, row.fromMachineKey, row.chatId, logger, "cli");
+              assertCliHistoryCurrent(row.cli, saved);
+              const tool = row.cli?.toolType ?? saved?.capsule.cli?.toolType;
+              if (!tool) throw new AdeExpectedError("Couldn't check a saved CLI in this lane. Nothing was deleted.", "user");
+              await project.preflightCli(tool, row.cli?.cliRoute, saved?.capsule ?? null);
+              continue;
             }
+            // Older writers kept their launch choice only in the capsule.
+            const settings = row.settings;
+            const hasRoute = settings && ("credentialId" in settings || "presetId" in settings || settings.requiresLocalKey);
+            const legacy = hasRoute ? null : (await readCapsule(api, row.fromMachineKey, row.chatId, logger))?.capsule;
+            const source = row.provider || modelProvider(settings?.modelId || row.model) || legacy?.source.provider;
+            const original = legacy?.source.provider === source ? legacy : null;
+            const portable = original?.route?.dropped ? null : original?.route;
+            const model = settings?.modelId || original?.target?.targetModelId || row.model;
+            if (!model) throw new AdeExpectedError("Couldn't check a saved model in this lane. Nothing was deleted.", "user");
+            const destination = modelProvider(model);
+            if (source && destination && source !== destination) {
+              throw new AdeExpectedError("The saved chat's provider changed. Nothing was deleted.", "user");
+            }
+            await project.preflightChat(model, {
+              presetId: settings?.presetId ?? portable?.presetId ?? undefined,
+              credentialId: settings?.credentialId ?? portable?.credentialId ?? undefined,
+              requiresLocalKey: settings?.requiresLocalKey,
+              inheritedUnattended: settings?.inheritedUnattended || legacy?.source.inheritedUnattended,
+            });
           }
         }
         const at = now();

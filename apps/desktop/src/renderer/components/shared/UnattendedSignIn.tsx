@@ -196,7 +196,7 @@ function useUnattendedRoute(provider: UnattendedProvider, target: SignInHome | n
     return () => window.removeEventListener("focus", again);
   }, [read, scope]);
   // An answer for the last computer is never shown for this one.
-  const route: UnattendedRoute = !scope ? "unknown"
+  const route: UnattendedRoute = target === "cloud" ? "refused" : !scope ? "unknown"
     : answer?.scope === scope ? answer.route : routeReads.get(scope)?.route ?? "checking";
   return { route, recheck: read };
 }

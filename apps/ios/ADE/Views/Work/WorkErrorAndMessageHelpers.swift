@@ -1799,7 +1799,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     envelope.continuityNotice = workContinuityNotice(from: detail)
   }
   if case .error(_, _, _, _, let errorInfo) = entry.event {
-    envelope.signedOutAgent = workSignedOutAgent(errorInfo)
+    envelope.signedOutAgent = workSignedOutAgent(errorInfo, event: envelope.event)
   }
   return envelope
 }

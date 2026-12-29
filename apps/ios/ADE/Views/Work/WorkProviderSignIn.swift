@@ -95,6 +95,52 @@ func workSignInRecoveredIds(_ transcript: [WorkChatEnvelope]) -> Set<String> {
   return recovered
 }
 
+/// A route refusal isn't resolved by a fresh OAuth login. Keep the draft
+/// editable, but gate Retry, the keyboard and queued sends on the same receipt.
+struct WorkCloudBillingHold: Equatable {
+  let sessionId: String
+  let provider: String
+  let failureId: String
+  let reason: WorkBillingFailure
+  let onKey: Bool
+
+  var message: String {
+    if reason == .subscription {
+      let cli = provider == "codex" ? "Codex CLI" : "Claude Code CLI"
+      return "On \(Brand.cloudName), this subscription needs \(cli). Start a CLI session or switch models."
+    }
+    if reason == .missingKey { return "This API key isn’t available on \(Brand.cloudName). Check Provider settings or switch models." }
+    if onKey { return "API key rejected. Test or replace it in Provider settings, or switch models." }
+    return "API key rejected. Choose a different model or use a subscription in a CLI session."
+  }
+
+  /// Only trust an error from the current provider, up to the last successful
+  /// turn or model change. Assistant and tool text can't set a billing hold.
+  static func latest(
+    in transcript: [WorkChatEnvelope], sessionId: String, provider: String, onKey: Bool
+  ) -> Self? {
+    guard provider == "codex" || provider == "claude" || (provider == "antigravity" && onKey) else { return nil }
+    for envelope in transcript.suffix(80).reversed() where envelope.sessionId == sessionId {
+      if envelope.event.startsNewProviderContext { return nil }
+      switch envelope.event {
+      case .error(_, _, let category, _, _, _):
+        guard let reason = WorkBillingFailure(rawValue: category) else { return nil }
+        if reason == .subscription && (onKey || provider == "antigravity") { return nil }
+        return Self(sessionId: sessionId, provider: provider, failureId: envelope.id, reason: reason, onKey: onKey)
+      case .assistantText, .userMessage, .toolCall, .toolResult, .command:
+        return nil
+      case .done(let status, _, _, _, _, _, _) where status != "failed":
+        return nil
+      case .status(let status, _, _) where status == "started":
+        return nil
+      default:
+        continue
+      }
+    }
+    return nil
+  }
+}
+
 /// The chat's last turn stopped because its own agent is signed out, and
 /// nothing has worked since: the error's envelope id (it keys the card, so a
 /// dismissed card comes back for the next failure), or nil.
@@ -110,7 +156,7 @@ func workLatestSignInFailure(_ transcript: [WorkChatEnvelope], provider: String?
     switch envelope.event {
     case .assistantText(let text, _, _) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
       return nil
-    case .toolCall, .toolResult, .command:
+    case .toolCall, .toolResult, .command, .error:
       return nil
     case .done(let status, _, _, _, _, _, _) where status == "completed":
       return nil

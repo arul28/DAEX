@@ -115,7 +115,7 @@ import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { defaultUnattendedModelId, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { automationChatAction, resolveAutomationModelRoute, unattendedSubscriptionModelRefusal } from "./automationModelRoute";
+import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, unattendedSubscriptionModelRefusal, usesCloudAutomationKey } from "./automationModelRoute";
 import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
 import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
@@ -4195,7 +4195,9 @@ export function createAutomationService({
       const chat = automationChatAction(domain, actionName, resolvedArgs, automationSource);
       if (chat) {
         // A Cloud launch uses the executing computer's key store and turn gate.
-        if (!chat.cloud && !chat.fork) {
+        if (chat.cloud) {
+          resolveCloudAutomationModelRoute(chat.config, "lane", chat.provider);
+        } else if (!chat.fork) {
           const route = resolveAutomationModelRoute(chat.config, chat.cliProvider);
           const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
           await checkAutomationRoute(chat.cliProvider || (descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider), route, chat.laneId || null, chat.instanceId);
@@ -5091,8 +5093,8 @@ export function createAutomationService({
     if (refusal) throw new AdeExpectedError(refusal, "user");
   };
 
-  const resolveAutomationModelDescriptor = (config: ModelConfig | undefined) => {
-    const route = resolveAutomationModelRoute(config);
+  const resolveAutomationModelDescriptor = (config: ModelConfig | undefined, cloud?: "home" | "lane") => {
+    const route = cloud ? resolveCloudAutomationModelRoute(config, cloud) : resolveAutomationModelRoute(config);
     const modelId = route?.descriptor.id ?? config?.modelId ?? defaultAutomationChatModelId();
     // Nobody watches an automation's chat, and an ADE Free Model runs only in one someone has open.
     if (isAdeFreeModelId(modelId)) throw new Error(ADE_FREE_MODELS_UNWATCHED_MESSAGE);
@@ -5218,8 +5220,12 @@ export function createAutomationService({
     // A bound chat keeps its own model and credentials, even when the
     // computer no longer has a key referenced by the standalone rule.
     const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
+    if (args.trigger.linearAgent && args.rule.execution?.cloud && usesCloudAutomationKey(args.rule.modelConfig)) {
+      throw new AdeExpectedError("This Linear agent runs on this computer. Choose its model and key here before starting.", "user");
+    }
+    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
     const { modelId, modelDescriptor, providerGroup, budgetProvider, route } =
-      resolveAutomationModelDescriptor(boundChatId ? undefined : args.rule.modelConfig);
+      resolveAutomationModelDescriptor(boundChatId ? undefined : args.rule.modelConfig, cloudTarget ? "lane" : undefined);
     const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
     const confidence = computeConfidence(args.rule);
     const existingRunRow = args.existingRunId ? loadRunRow(args.existingRunId) : null;
@@ -5275,7 +5281,6 @@ export function createAutomationService({
         : null;
     };
     // Bound chats and Cloud check the route on the executing computer.
-    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
     const capRefusal = await spendCapRefusal();
     reportRunId?.(run.id);
     if (capRefusal) {
@@ -6992,15 +6997,12 @@ export function createAutomationService({
       if (problem) return { problem };
       let resolved: ReturnType<typeof resolveAutomationModelDescriptor>;
       try {
-        resolved = resolveAutomationModelDescriptor(rule.modelConfig);
+        resolved = resolveAutomationModelDescriptor(rule.modelConfig, "home");
       } catch (error) {
         return { problem: error instanceof Error ? error.message : String(error) };
       }
       const resolvedChat = resolveChatProviderForDescriptor(resolved.modelDescriptor);
       const selection = resolved.route?.selection;
-      if (selection && (!("credentialId" in selection) || selection.credentialId !== "default")) {
-        return { problem: "This setup belongs to one computer. Choose a key available on DAEX Cloud or another model." };
-      }
       if (!selection && (resolvedChat.provider === "claude" || resolvedChat.provider === "codex")) {
         return { problem: "Choose Use key for this automation or pick another model. DAEX Cloud automations cannot run on a subscription." };
       }

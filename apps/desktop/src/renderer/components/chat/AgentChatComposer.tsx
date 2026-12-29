@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../lib/readCloudKeys";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { describeMachineUpdatingDetail, type MachineUpdatingVerdict } from "../../../shared/machineUpdating";
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
@@ -2804,8 +2805,8 @@ function AgentChatComposerImpl({
   aboveComposerSlot,
   cloudChatMode = false,
   cloudKeyScope,
-  cloudClaudeKeySaved = false,
-  cloudCodexKeySaved = false,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
   sendBlockedReason = null,
@@ -3273,8 +3274,8 @@ function AgentChatComposerImpl({
   aboveComposerSlot?: React.ReactNode;
   cloudChatMode?: boolean;
   cloudKeyScope?: string;
-  cloudClaudeKeySaved?: boolean;
-  cloudCodexKeySaved?: boolean;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
   /**
@@ -10197,8 +10198,8 @@ function AgentChatComposerImpl({
           <ModelPicker
             cloudChatMode={cloudChatMode}
             cloudKeyScope={cloudKeyScope}
-            cloudClaudeKeySaved={cloudClaudeKeySaved}
-            cloudCodexKeySaved={cloudCodexKeySaved}
+            cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+            cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
@@ -10268,8 +10269,8 @@ function AgentChatComposerImpl({
           <ModelPicker
             cloudChatMode={cloudChatMode}
             cloudKeyScope={cloudKeyScope}
-            cloudClaudeKeySaved={cloudClaudeKeySaved}
-            cloudCodexKeySaved={cloudCodexKeySaved}
+            cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+            cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
             // The picker's own box shrinks with the slot; without this it keeps
@@ -10390,7 +10391,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeySaved, cloudCodexKeySaved, cloudClaudeKeyDefault, cloudCodexKeyDefault, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

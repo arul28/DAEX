@@ -2,6 +2,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
+import type { CliSessionRoute } from "../../../desktop/src/shared/cliSessionRoute";
 import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../desktop/src/shared/lead";
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
@@ -3472,6 +3473,10 @@ export const CLOUD_SESSION_MAX_PER_COMPUTER = 50;
 
 /** What the computer sends with a copy. */
 export type CloudSessionRowInput = {
+  /** Kept even when there is no portable conversation file. Omitted by older computers. */
+  cliRoute?: CliSessionRoute;
+  /** Identifies the CLI history saved alongside this screen. Older computers omit it. */
+  cliHistoryRevision?: string;
   /** `cli`: a provider's CLI in an ADE terminal; `shell`: a plain shell. */
   kind: "cli" | "shell";
   title: string | null;

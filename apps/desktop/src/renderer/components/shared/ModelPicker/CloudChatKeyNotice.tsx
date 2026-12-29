@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import { useCallback, useEffect, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
 import { useAccountScope } from "../../../state/accountScopedStorage";
@@ -15,6 +16,7 @@ export type CloudChatKeyState = {
   /** A new chat already starts on this key; there is nothing to choose. */
   isDefault: boolean;
   /** The saved key can be chosen for a pick. */
+  status: CloudKeyStatus;
   canUse: boolean;
   /** The person chose the key for the next model they pick here. */
   chosen: boolean;
@@ -49,8 +51,12 @@ export function useCloudKeyChoice(scope: string) {
   return { chosen, setChosen };
 }
 
-function noticeText({ provider, isDefault, canUse, chosen }: CloudChatKeyState): string {
+function noticeText({ provider, isDefault, status, canUse, chosen }: CloudChatKeyState): string {
   const { agent, plan, key } = COPY[provider];
+  if (status === "rejected") return `Check or replace the ${key} before using it in Chat. Your ${plan} plan works in the CLI.`;
+  if (status === "loading") return `Checking for a saved ${key}…`;
+  if (status === "unknown") return `Couldn’t check the ${key}. Your ${plan} plan works in the CLI.`;
+  if (status === "elsewhere") return `This ${key} isn’t available on ${BRAND.CLOUD_NAME}. Your ${plan} plan works in the CLI.`;
   if (isDefault) return `${agent} runs on your ${key}, billed separately.`;
   if (chosen) return `The next ${agent} model you pick uses your ${key}, billed separately.`;
   const planLine = `On ${BRAND.CLOUD_NAME}, ${plan} plans work in the CLI.`;

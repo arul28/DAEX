@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAdeRpcRequestHandler,
   createCtoActionCaller,
@@ -16,45 +16,7 @@ import { createWorkToolsStateService } from "./services/workTools/workToolsState
 import { getSessionInputOrigin } from "../../desktop/src/main/services/chat/sessionInputOrigins";
 import { noteExternalChatTurn, setExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
 import { createRemoteWorkCopyService, remoteWorkLaneIdFor } from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
-
-const originalPlatform = process.platform;
-const ADE_ENV_KEYS = [
-  "ADE_DEFAULT_ROLE",
-  "ADE_CHAT_SESSION_ID",
-  "ADE_RUN_ID",
-  "ADE_STEP_ID",
-  "ADE_ATTEMPT_ID",
-  "ADE_OWNER_ID",
-  "ADE_TOOLS_ROOT",
-] as const;
-const originalAdeEnv = new Map<string, string | undefined>(
-  ADE_ENV_KEYS.map((key) => [key, process.env[key]]),
-);
-
-function setPlatform(value: NodeJS.Platform): void {
-  Object.defineProperty(process, "platform", {
-    value,
-    configurable: true,
-  });
-}
-
-beforeEach(() => {
-  for (const key of ADE_ENV_KEYS) {
-    delete process.env[key];
-  }
-  process.env.ADE_TOOLS_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rpc-tools-"));
-});
-
-afterEach(() => {
-  const toolsRoot = process.env.ADE_TOOLS_ROOT;
-  setPlatform(originalPlatform);
-  for (const key of ADE_ENV_KEYS) {
-    const value = originalAdeEnv.get(key);
-    if (value == null) delete process.env[key];
-    else process.env[key] = value;
-  }
-  if (toolsRoot) fs.rmSync(toolsRoot, { recursive: true, force: true });
-});
+import { setPlatform } from "./adeRpcServer.testEnvironment";
 
 function createRuntime() {
   const operationStart = vi.fn((args: any) => ({ operationId: `op-${args.kind}-${Date.now()}` }));
@@ -1847,6 +1809,33 @@ describe("adeRpcServer", () => {
     });
     expect(updateSession).toHaveBeenCalledTimes(2);
     expect(updateSession.mock.calls[1]![0]).not.toHaveProperty("runtimeActor");
+  });
+
+  it("withholds automatic Cloud billing from a chatless CLI while preserving explicit selections and desktop defaults", async () => {
+    const { runtime } = createRuntime();
+    const create = runtime.agentChatService.createSession;
+    const shell = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    const desktop = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    const args = { laneId: "lane-1", provider: "codex", model: "openai/gpt-5.5" };
+    const start = (handler: typeof shell, extra: Record<string, unknown> = {}) =>
+      callTool(handler, "run_ade_action", { domain: "chat", action: "createSession", args: { ...args, ...extra } });
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    try {
+      await initialize(shell, { callerId: "ade-cli:4242", role: "agent" });
+      await initialize(desktop, { callerId: "ade-desktop:test", role: "cto" }, { clientName: "ade-desktop-remote" });
+      await start(shell, { disableAutomaticApiKey: false });
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ disableAutomaticApiKey: true }));
+      await start(shell, { credentialId: "default" });
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ credentialId: "default" }));
+      await start(desktop);
+      expect(create).toHaveBeenLastCalledWith(expect.not.objectContaining({ disableAutomaticApiKey: true }));
+      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
+      vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "");
+      vi.stubEnv("ADE_HOST_INSTANCE_ID", "");
+      await start(shell);
+      expect(create).toHaveBeenCalledTimes(4);
+      expect(create).toHaveBeenLastCalledWith(expect.not.objectContaining({ disableAutomaticApiKey: true }));
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("still refuses a lane an unbound caller names from outside its worktree", async () => {

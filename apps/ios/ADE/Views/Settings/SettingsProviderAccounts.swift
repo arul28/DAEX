@@ -468,9 +468,7 @@ struct ProviderAccountsScreen: View {
 
       if let keyError = apiKeys.keyReadError(for: nativeKeyProvider) {
         Section {
-          ADEFlatInlineNotice(message: keyError, tint: ADEColor.danger) {
-            Task { await apiKeys.load(using: machine.host) }
-          }
+          ProviderKeyReadNotice(store: apiKeys, provider: nativeKeyProvider, host: machine.host, message: keyError)
           .adeSettingsListRow()
         }
       }

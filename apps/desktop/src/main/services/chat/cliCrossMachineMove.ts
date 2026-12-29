@@ -44,6 +44,7 @@ import {
 } from "./crossMachineForkTransport";
 import { CLI_CARRIED_CONVERSATION_PROVIDERS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
+import type { CliSessionRoute } from "../../../shared/cliSessionRoute";
 
 
 const PROVIDER_NAME: Record<string, string> = {
@@ -92,13 +93,19 @@ export function cliMovePermissionLevel(mode: AgentChatPermissionMode): Permissio
   }
 }
 
-/**
- * The launch settings that travel. The machine-local ones stay: the account
- * id (it travels as its email), a stored API key, Codex's config file choice.
- */
-export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefined): AgentChatCrossMachineCliMove["launch"] {
+// The v1 CLI move protocol cannot promise a particular billing route or
+// automation guard. A Cloud rest save is read locally by the restore path.
+export function cliMoveRefusal(route: CliSessionRoute): string | null {
+  if (route.inheritedUnattended) return "This automated CLI session must stay on this computer. Moving it could use a personal subscription.";
+  if (route.credentialId || route.presetId || route.requiresLocalKey) {
+    return "This CLI session uses a key or preset that a move cannot preserve. Keep it here or start a new CLI with that sign-in on the other computer.";
+  }
+  return null;
+}
+
+/** The launch settings that travel. Never pack a device-local credential or config path. */
+export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefined, route: CliSessionRoute): AgentChatCrossMachineCliMove["launch"] {
   const launch = metadata?.launch ?? {};
-  const presetId = text(metadata?.presetId) ?? text(launch.presetId);
   return {
     permissionMode: cliMovePermissionMode(metadata),
     ...(text(launch.model) ? { model: text(launch.model) } : {}),
@@ -111,7 +118,9 @@ export function cliMoveLaunch(metadata: TerminalResumeMetadata | null | undefine
     ...(launch.droidPermissionMode ? { droidPermissionMode: launch.droidPermissionMode } : {}),
     ...(launch.musePermissionMode ? { musePermissionMode: launch.musePermissionMode } : {}),
     ...(launch.devinPermissionMode ? { devinPermissionMode: launch.devinPermissionMode } : {}),
-    ...(presetId ? { presetId } : {}),
+    ...(route.presetId ? { presetId: route.presetId } : {}),
+    ...(route.credentialId ? { credentialId: route.credentialId } : {}),
+    ...(route.requiresLocalKey ? { requiresLocalKey: true } : {}),
   };
 }
 

@@ -7285,8 +7285,19 @@ describe("ADE Cloud without a computer", () => {
     // The picked size, kept as picked: ADE's own sizing never changes it.
     expect([launch.size_id, JSON.parse(String(launch.request_json)).sizeChoice]).toEqual(["medium", "picked"]);
 
+    // A later message cannot switch the route while the first one is
+    // restoring the chat. A refusal writes neither queue and leaves the id free.
+    for (const change of [
+      { provider: "opencode" }, { modelId: "different-model" },
+      { settings: { presetId: "custom" } }, { settings: { presetId: null } },
+    ]) {
+      const refused = await send("m2", change);
+      expect([refused.status, ((await refused.json()) as { error: { code: string } }).error.code]).toEqual([409, "route_needs_computer"]);
+    }
+    expect(harness.rows("select message_id from cloud_launch_messages where launch_id = ?", wake.launchId)).toEqual([{ message_id: "m1" }]);
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([{ message_id: "m1" }]);
     // The second send finds the launch already continuing this chat: no second computer.
-    const second = await send("m2");
+    const second = await send("m2", { provider: "claude", modelId: "claude-sonnet" });
     expect([second.status, ((await second.json()) as { wake: unknown }).wake]).toEqual([201, { state: "launching", launchId: wake.launchId }]);
     expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(1);
     expect(harness.rows("select message_id from cloud_launch_messages where launch_id = ? order by seq", wake.launchId)).toEqual([{ message_id: "m1" }, { message_id: "m2" }]);

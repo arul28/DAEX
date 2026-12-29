@@ -1138,6 +1138,7 @@ func workChatTranscriptRowRevision(
 /// property on `WorkChatSessionView`), so any host-capability or action flip
 /// between `nil` and non-`nil` always invalidates `Equatable`.
 final class WorkChatSessionActions {
+  var onReviewCloudKey: (() -> Void)?
   var onOpenLane: (() -> Void)?
   var onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool
   var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)?
@@ -1559,6 +1560,7 @@ struct WorkChatSessionView: View, Equatable {
   /// chat whose deleted computer ADE can't make again). The composer can't
   /// send and says this; the same sentence is the line above the chat.
   var sendBlockedReason: String? = nil
+  var cloudBillingFailure: WorkBillingFailure? = nil
   /// Stable reference box for action closures so `WorkChatSessionView: Equatable`
   /// skips `body` when parent re-evaluates with identical data and capabilities.
   let actions: WorkChatSessionActions
@@ -1634,6 +1636,7 @@ struct WorkChatSessionView: View, Equatable {
   var providerSignInInstanceId: String? = nil
   /// Kept for existing callers. Sign-in uses the chat's own host on every computer.
   var providerSignInIsAdeCloud: Bool = false
+  var cloudChatUsesKey = false
   /// The chat's DAEX Cloud computer, which the sign-in card wakes on a tap.
   var providerSignInCloudInstanceId: String? = nil
   var adeCloudSignInReadHosts: [ProviderAccountsHost] = []
@@ -2146,6 +2149,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.composerSync == rhs.composerSync,
           lhs.inputLockMessage == rhs.inputLockMessage,
           lhs.sendBlockedReason == rhs.sendBlockedReason,
+          lhs.cloudBillingFailure == rhs.cloudBillingFailure,
           lhs.resolvedSessionStatus == rhs.resolvedSessionStatus,
           lhs.modelPickerCloudCatalog == rhs.modelPickerCloudCatalog,
           lhs.modelPickerCatalogProject == rhs.modelPickerCatalogProject,
@@ -2172,6 +2176,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.providerSignInMachineName == rhs.providerSignInMachineName,
           lhs.providerSignInInstanceId == rhs.providerSignInInstanceId,
           lhs.providerSignInIsAdeCloud == rhs.providerSignInIsAdeCloud,
+          lhs.cloudChatUsesKey == rhs.cloudChatUsesKey,
           lhs.providerSignInCloudInstanceId == rhs.providerSignInCloudInstanceId,
           lhs.adeCloudSignInReadHosts.elementsEqual(rhs.adeCloudSignInReadHosts) { $0 === $1 },
           lhs.duoPane === rhs.duoPane,
@@ -2274,8 +2279,20 @@ struct WorkChatSessionView: View, Equatable {
   /// The CTO greeting's starters need a prompt box on screen to land in.
   var ctoStartersEnabled: Bool { canComposeMessages && shownProviderSignIn == nil }
 
+  // CLI login status cannot resolve an API-key failure or unlock a native
+  // Cloud subscription in Chat. Keep device and approval actions independent.
+  private var canOfferProviderLogin: Bool {
+    guard providerSignInAllowed, !isPersonalChat, cloudBillingFailure == nil else { return false }
+    guard providerSignInIsAdeCloud else { return true }
+    switch chatSummaryContext.provider {
+    case "claude", "codex": return false
+    case "antigravity": return !cloudChatUsesKey
+    default: return true
+    }
+  }
+
   var shownProviderSignIn: (key: String, reason: WorkProviderSignInReason)? {
-    guard providerSignInAllowed, !isStreamingTurn, !isPersonalChat else { return nil }
+    guard canOfferProviderLogin, !isStreamingTurn else { return nil }
     let shown: (key: String, reason: WorkProviderSignInReason)
     if let id = workLatestSignInFailure(transcript, provider: chatSummaryContext.provider) {
       shown = (id, .failedTurn)
@@ -2298,7 +2315,7 @@ struct WorkChatSessionView: View, Equatable {
   /// disconnect (such as switching to Safari mid-sign-in) never changes the
   /// card's `.id` or unmounts it and cancels the running flow.
   var providerSignInCardKey: String? {
-    guard providerSignInAllowed, !isPersonalChat, let host = providerSignInHost,
+    guard canOfferProviderLogin, let host = providerSignInHost,
           workProviderSignInKind(chatSummaryContext.provider) != .settings else { return nil }
     return "\(ObjectIdentifier(host)):\(chatSummaryContext.provider)"
   }
@@ -4947,7 +4964,19 @@ struct WorkChatSessionView: View, Equatable {
 
   @ViewBuilder
   private func blockedNotice(_ text: String, maxHeight: CGFloat?) -> some View {
-    let notice = composerFeedbackNotice(text)
+    let notice = VStack(alignment: .leading, spacing: 4) {
+      composerFeedbackNotice(text)
+      if inputLockMessage == nil, let cloudBillingFailure {
+        HStack(spacing: 14) {
+          if cloudBillingFailure != .subscription, let review = actions.onReviewCloudKey {
+            Button("Provider settings", action: review)
+          }
+          if let openModelPicker { Button("Switch model", action: openModelPicker) }
+        }
+        .font(.subheadline.weight(.medium))
+        .buttonStyle(.borderless)
+      }
+    }
       .fixedSize(horizontal: false, vertical: true)
       .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
         guard abs(blockedNoticeHeight - height) > 0.5 else { return }

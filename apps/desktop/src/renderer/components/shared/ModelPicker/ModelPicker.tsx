@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { CaretDown, Lightning } from "@phosphor-icons/react";
@@ -203,10 +204,10 @@ export type ModelPickerProps = {
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   /** A DAEX Cloud chat: one line per provider above the models says how Chat can run Claude and Codex there. */
   cloudChatMode?: boolean;
-  /** The saved key can be picked for this chat, also one that is not on by default. */
+  /** Account and revision scope for a one-time key choice. */
   cloudKeyScope?: string;
-  cloudClaudeKeySaved?: boolean;
-  cloudCodexKeySaved?: boolean;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
   /** A new chat starts on the key without a pick. Never set for a chat that already runs. */
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
@@ -326,8 +327,8 @@ export const ModelPicker = memo(function ModelPicker({
   onCopilotContextTierChange,
   cloudChatMode = false,
   cloudKeyScope,
-  cloudClaudeKeySaved = false,
-  cloudCodexKeySaved = false,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
   allowCliOnlyModels = false,
@@ -896,8 +897,8 @@ export const ModelPicker = memo(function ModelPicker({
                 hidePermissionRail={hidePermissionRail}
                 cloudChatMode={cloudChatMode}
                 cloudKeyScope={cloudKeyScope}
-                cloudClaudeKeySaved={cloudClaudeKeySaved}
-                cloudCodexKeySaved={cloudCodexKeySaved}
+                cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+                cloudCodexKeyStatus={cloudCodexKeyStatus}
                 cloudClaudeKeyDefault={cloudClaudeKeyDefault}
                 cloudCodexKeyDefault={cloudCodexKeyDefault}
                 allowCliOnlyModels={allowCliOnlyModels}

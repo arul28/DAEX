@@ -1,9 +1,10 @@
-import { useId, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
 import { defaultUnattendedModelId as defaultModelId } from "../../../../shared/unattendedModel";
 import type { ModelConfig, OpenProjectBinding, ThinkingLevel } from "../../../../shared/types";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
 import { useAccountScope } from "../../../state/accountScopedStorage";
+import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
 import { useAppStore } from "../../../state/appStore";
 import { AutomationKeyLine, UnattendedKeySheet, unattendedProviderOf, type UnattendedProvider } from "../../shared/UnattendedSignIn";
 import { ModelPicker, type ModelPickerOpenTarget } from "../../shared/ModelPicker/ModelPicker";
@@ -114,19 +115,23 @@ export function AgentStepEditor({
   step,
   triggerType,
   runtimePin,
+  onCloud = false,
   onChange,
 }: {
   step: WorkflowStep;
   triggerType: string;
   /** The computer the automation runs on. Without it, the window's own. */
   runtimePin?: OpenProjectBinding | null;
+  onCloud?: boolean;
   onChange: (next: WorkflowStep) => void;
 }) {
   const modelId = step.modelConfig?.modelId ?? defaultModelId();
   const fieldId = useId();
 
   const tabPin = useAppStore(state => state.projectBinding);
-  const home = runtimePin ?? tabPin;
+  const home = onCloud ? "cloud" : runtimePin ?? tabPin;
+  const { catalog } = useCloudModelCatalog(onCloud);
+  const cloudModelIds = useMemo(() => onCloud ? resolveAdeCloudDraftModelIds(catalog) : [], [catalog, onCloud]);
   // A lane named by a trigger variable is known only when the rule runs.
   const laneId = step.targetLaneId && !step.targetLaneId.includes("{{") ? step.targetLaneId : null;
   const credentialId = step.modelConfig?.credentialId;
@@ -135,7 +140,7 @@ export function AgentStepEditor({
   const keyProvider = step.modelConfig?.presetId || (credentialId && !usesDefaultKey) ? null : unattendedProviderOf(modelId);
   const [keySheet, setKeySheet] = useState<{ provider: UnattendedProvider; scope: string; fromPicker: boolean } | null>(null);
   // An open sheet and a chosen key belong to one account and computer: neither follows the step to another.
-  const keyScope = JSON.stringify([useAccountScope(), home?.key ?? null]);
+  const keyScope = JSON.stringify([useAccountScope(), home === "cloud" ? home : home?.key ?? null]);
   const [chosenKeys, setChosenKeys] = useState<{ scope: string; providers: readonly UnattendedProvider[] }>({ scope: keyScope, providers: [] });
   const keysInUse = [...new Set([
     ...(chosenKeys.scope === keyScope ? chosenKeys.providers : []),
@@ -200,7 +205,10 @@ export function AgentStepEditor({
             value={modelId}
             onChange={setModel}
             hidePermissionRail
-            {...(runtimePin ? { runtimePin } : {})}
+            {...(onCloud ? {
+              modelsFromAccount: true, skipRuntimeCatalogFilter: true,
+              availableModelIds: cloudModelIds, constrainToAvailableModelIds: cloudModelIds.length > 0,
+            } : runtimePin ? { runtimePin } : {})}
             unattendedKeys={{
               home,
               laneId,

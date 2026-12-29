@@ -24332,6 +24332,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .queued:
         return .heldByServer
       case .botComputerGone:
+        if cloudPicks?.modelId != nil {
+          throw NSError(domain: "ADE", code: 46, userInfo: [
+            NSLocalizedDescriptionKey: "This Scout needs a new computer. Set its model in General before sending again.",
+          ])
+        }
         try await handleBotComputerGone(botId: botId, text: text, messageId: messageId, hasFiles: !cloudFiles.isEmpty)
         return .heldByServer
       case .refused(let message), .failed(let message):
@@ -24355,7 +24360,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     // No queue took the picks. Also when `flushThreadCommentsForSend` woke the
     // computer already, and the chat reads live by now.
-    if let key = chatThreadKey(for: sessionId) {
+    if let cloudPicks, !cloudPicks.isEmpty {
+      guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) == nil else {
+        throw NSError(domain: "ADE", code: 46, userInfo: [
+          NSLocalizedDescriptionKey: "The computer couldn’t apply your model settings. Your message is still here.",
+        ])
+      }
       try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
     }
     if let sendingThreadComments {

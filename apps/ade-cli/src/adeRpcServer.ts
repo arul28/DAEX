@@ -9588,7 +9588,13 @@ async function runTool(args: {
       if (nonDesktopLeadCreate) {
         const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
         const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
-        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs, byAutomation ? withoutLeadConfig : withAgentMadeLead);
+        // A script or an agent's shell can have no chat/run identity. Only
+        // interactive clients may inherit the person's Cloud billing choice.
+        const disableAutomaticApiKey = isAdeCloudComputer();
+        scopedObjectArgs = LEAD_CREATE_READERS[action]!(scopedObjectArgs, (create) => {
+          const scoped = byAutomation ? withoutLeadConfig(create) : withAgentMadeLead(create);
+          return disableAutomaticApiKey ? { ...scoped, disableAutomaticApiKey: true } : scoped;
+        });
       }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);

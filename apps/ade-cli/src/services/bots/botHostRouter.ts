@@ -2457,8 +2457,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       logger.warn("bots.brain_memo_write_failed", { botId, error: errorText(error) });
     }
   };
+  // Keep the persisted model|effort shape for an unchanged non-key Scout.
+  // Otherwise the first boot after upgrade looks like a fresh local edit.
   const brainKey = (brain: { modelId?: string | null; reasoningEffort?: string | null; useApiKey?: boolean } | null | undefined): string =>
-    `${brain?.modelId?.trim() ?? ""}|${brain?.reasoningEffort?.trim() ?? ""}|${brain?.useApiKey === true ? "default-key" : ""}`;
+    `${brain?.modelId?.trim() ?? ""}|${brain?.reasoningEffort?.trim() ?? ""}${brain?.useApiKey === true ? "|default-key" : ""}`;
   const prefsKeyOf = (prefs: CtoModelPreferences | null | undefined): string => brainKey({
     modelId: prefs?.modelId ?? null,
     reasoningEffort: prefs?.reasoningEffort ?? null,

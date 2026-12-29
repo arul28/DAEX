@@ -6873,6 +6873,7 @@ function keptLaneRestoreActions(runtime: AccountDomainRuntime): {
       }),
       hasSession: async (sessionId) => Boolean(sessionService.get(sessionId)),
       preflightChat: (modelId, route) => agentChatService.preflightSavedCloudChat(modelId, route),
+      preflightCli: (tool, route, capsule) => agentChatService.preflightSavedCloudCli(tool, route, capsule),
       restore: (args) => agentChatService.restoreSavedCloudChat(args),
       restoreCli: (args) => agentChatService.restoreSavedCloudCli(args),
       adopt: uploader.adoptRestoredCloudChat,

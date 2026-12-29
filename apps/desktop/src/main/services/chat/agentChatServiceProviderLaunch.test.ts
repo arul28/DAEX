@@ -1,31 +1,22 @@
 import {
   AgentChatEventEnvelope,
   acquireCursorSdkConnection,
-  claudeSdkCreateSessionCompat,
-  claudeSdkSession,
   clearCursorCliModelsCache,
   codexAppServerSpawns,
-  createAcpRuntime,
-  createAcpSessionPool,
   createDynamicPiModelDescriptor,
-  createMockAcpAgent,
   createService,
   cursorModelsListMock,
   expectProcessTreeSignalled,
   fs,
-  installClaudeResponseFixture,
   mockState,
   os,
   parkCursorSend,
   path,
   probeCursorSdkModelDiscovery,
-  query,
   readPersistedChatState,
   releaseCursorSdkConnection,
   replaceDynamicPiModelDescriptors,
-  respondWithSession,
   spawn,
-  startup,
   tmpRoot,
   waitFor,
   waitForEvent,
@@ -36,186 +27,6 @@ import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
 import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
-
-it("checks the inherited Claude CLI model before either automation handoff path", async () => {
-  const { service, sessionService } = createService();
-  sessionService.create({ sessionId: "cli", laneId: "lane-1", toolType: "claude", tracked: true });
-  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
-  try {
-    for (const mode of ["brief", "fork"] as const) {
-      await expect(service.handoffSession({
-        sourceSessionId: "cli", mode, targetModelId: "", automationId: "rule", automationRunId: "run",
-      })).rejects.toThrow(/Claude subscription/);
-    }
-    expect(sessionService.create).toHaveBeenCalledTimes(1);
-    const { session } = await service.handoffSession({
-      sourceSessionId: "cli", mode: "brief", targetModelId: "opencode/openai/gpt-5.4-mini", automationId: "rule", automationRunId: "run",
-    });
-    expect(session).toMatchObject({ automationId: "rule", automationRunId: "run", surface: "automation" });
-  } finally { vi.unstubAllEnvs(); }
-});
-
-it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPENAI_API_KEY, while allowing pure API-key routes", async () => {
-  const { service } = createService();
-  const codexHome = fs.mkdtempSync(path.join(tmpRoot, "codex-cloud-sub-"));
-  vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
-  vi.stubEnv("CODEX_HOME", codexHome);
-  vi.stubEnv("OPENAI_API_KEY", "");
-  try {
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
-    const source = await service.createSession({
-      laneId: "lane-1", provider: "opencode", model: "openai/gpt-5.4-mini", modelId: "opencode/openai/gpt-5.4-mini",
-    });
-    const change = { sessionId: source.id, modelId: "openai/gpt-5.4" };
-    await expect(service.updateSession(change)).rejects.toThrow(/only run in a CLI session/);
-    expect(await service.getSessionSummary(source.id)).toMatchObject({
-      provider: "opencode", modelId: source.modelId,
-    });
-
-    // Saved ChatGPT auth.json must still be refused even when an ambient OPENAI_API_KEY exists.
-    fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "t" } }));
-    vi.stubEnv("OPENAI_API_KEY", "sk-ambient");
-    await expect(service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" }))
-      .rejects.toThrow(/ChatGPT and Codex subscriptions on DAEX Cloud can only run in a CLI session/);
-
-    // A restart can lose the old provisioning fingerprint. Do not adopt
-    // this file as a new chat route or change the original login.
-    const oldLogin = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "fixture-untracked" });
-    fs.writeFileSync(path.join(codexHome, "auth.json"), oldLogin);
-    await expect(service.updateSession(change)).rejects.toThrow(/API key in its login file/);
-    expect(fs.readFileSync(path.join(codexHome, "auth.json"), "utf8")).toBe(oldLogin);
-    expect((await service.getSessionSummary(source.id))?.provider).toBe("opencode");
-
-    // A provisioning variable alone cannot authorize spend, even without a login.
-    fs.unlinkSync(path.join(codexHome, "auth.json"));
-    await expect(service.updateSession(change)).rejects.toThrow(/only run in a CLI session/);
-    vi.stubEnv("ANTHROPIC_API_KEY", "fixture-ambient");
-    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "fixture-token");
-    vi.stubEnv("CLAUDE_CONFIG_DIR", codexHome);
-    vi.stubEnv("ANTHROPIC_BASE_URL", "https://api.anthropic.com");
-    await expect(service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" }))
-      .rejects.toThrow(/only run in a CLI session/);
-    // A configured custom endpoint remains available.
-    vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example.invalid/v1");
-    const allowed = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
-    expect(allowed.provider).toBe("codex");
-    await service.updateSession(change);
-    expect((await service.getSessionSummary(source.id))?.provider).toBe("codex");
-  } finally {
-    vi.unstubAllEnvs();
-    service.forceDisposeAll();
-  }
-});
-
-it.each(["claude", "codex"] as const)("pins the %s key only for new chats that select it", async provider => {
-  const { service } = createService({ getAdeCliAgentEnv: () => ({ ...process.env }) });
-  const home = fs.mkdtempSync(path.join(tmpRoot, "native-chat-selection-"));
-  vi.stubEnv("ADE_HOME", home);
-  vi.stubEnv("CODEX_HOME", home);
-  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
-  fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ tokens: { access_token: "subscription" } }));
-  const accounts = await import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore");
-  const keys = await import("../ai/apiKeyStore");
-  const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
-    provider: provider === "codex" ? "openai" : "anthropic", credentialId: "default",
-    label: "Native", source: "store", createdAt: "", updatedAt: "",
-  });
-  const secret = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("saved-native-key");
-  const launch = await import("./harnessPresetLaunch");
-  const create = () => service.createSession({ laneId: "lane-1", provider, model: provider === "claude" ? "opus" : "gpt-5.4" });
-  try {
-    const store = accounts.getMachineProviderInstanceStore();
-    const cloudArgs = { laneId: "lane-1", provider, model: provider === "claude" ? "opus" : "gpt-5.4",
-      credentialId: "default", cloudKeyVersion: "a".repeat(32) };
-    const original = keys.getApiCredentialSummary(provider === "codex" ? "openai" : "anthropic", "default")!;
-    summary.mockReturnValue({ ...original, keyVersion: "b".repeat(32) });
-    await expect(service.createSession(cloudArgs)).rejects.toThrow(/key changed/);
-    summary.mockReturnValue({ ...original, keyVersion: cloudArgs.cloudKeyVersion });
-    const opening = await service.createSession(cloudArgs);
-    expect(opening.credentialId).toBe("default");
-    summary.mockReturnValue({ ...original, keyVersion: "b".repeat(32) });
-    await expect(service.sendMessage({ sessionId: opening.id, text: "Continue", cloudKeyVersion: cloudArgs.cloudKeyVersion },
-      { awaitDispatch: true })).rejects.toThrow(/key changed/);
-    expect((await service.getSessionSummary(opening.id))?.status).not.toBe("active");
-    summary.mockReturnValue(original);
-    expect((await create()).credentialId).toBeFalsy();
-    store.setProviderSettings(provider, { preferApiKey: true });
-    if (provider === "claude") vi.stubEnv("ANTHROPIC_BASE_URL", "https://gateway.example");
-    const selected = await create();
-    expect(selected.credentialId).toBe("default");
-    const plan = launch.resolveLaunchBrain(selected, { writeConfig: false });
-    expect(plan?.status === "ready" && plan.env[provider === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"]).toBe("saved-native-key");
-    if (provider === "claude") {
-      expect(plan?.status === "ready" && plan.env.ANTHROPIC_BASE_URL).toBe("");
-      store.setProviderSettings(provider, { smartBalance: true });
-      expect((await create()).credentialId).toBeFalsy();
-      store.setProviderSettings(provider, { smartBalance: false });
-    }
-    store.setDefault(provider);
-    expect((await create()).credentialId).toBeFalsy();
-    expect(selected.credentialId).toBe("default");
-    if (provider === "claude") {
-      vi.stubEnv("CLAUDE_CONFIG_DIR", home);
-      vi.stubEnv("ANTHROPIC_BASE_URL", "");
-      const settings = (env: Record<string, string>) => fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ env }));
-      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "gateway-token");
-      vi.stubEnv("ANTHROPIC_API_KEY", "ambient-key");
-      const launchWith = async (env: Record<string, string>) => {
-        settings(env);
-        installClaudeResponseFixture({ sdkSessionId: "sdk-" + env.ANTHROPIC_BASE_URL, responseText: "OK" });
-        await service.runSessionTurn({ sessionId: (await create()).id, text: "check route", timeoutMs: 15_000 });
-        return vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0].env;
-      };
-      expect((await launchWith({ ANTHROPIC_BASE_URL: "https://gateway.example" })).ANTHROPIC_AUTH_TOKEN).toBe("gateway-token");
-      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
-      const official = await launchWith({ ANTHROPIC_BASE_URL: "https://api.anthropic.com", CLAUDE_CODE_OAUTH_TOKEN: "subscription" });
-      expect(official).not.toHaveProperty("ANTHROPIC_API_KEY");
-      vi.stubEnv("ANTHROPIC_API_KEY", "");
-      settings({ ANTHROPIC_BASE_URL: "https://gateway.example" });
-      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
-      expect((await create()).credentialId).toBeFalsy();
-      settings({ CLAUDE_CODE_USE_BEDROCK: "1" });
-      expect((await create()).credentialId).toBeFalsy();
-    } else {
-      vi.stubEnv("OPENAI_API_KEY", "gateway-token");
-      fs.writeFileSync(path.join(home, "config.toml"), 'model_provider = "gateway"\n[model_providers.gateway]\nenv_key = "OPENAI_API_KEY"');
-      await service.sendMessage({ sessionId: (await create()).id, text: "check route" });
-      await vi.waitFor(() => expect(codexAppServerSpawns()[0]?.options?.env?.OPENAI_API_KEY).toBe("gateway-token"));
-      fs.unlinkSync(path.join(home, "config.toml"));
-      vi.stubEnv("OPENAI_API_KEY", "");
-      fs.unlinkSync(path.join(home, "auth.json"));
-      vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example/v1");
-      expect((await create()).credentialId).toBeFalsy();
-      vi.stubEnv("OPENAI_BASE_URL", "");
-      expect((await create()).credentialId).toBe("default");
-      const key = { provider: "openai", credentialId: "default", label: "Native", source: "store" as const, createdAt: "", updatedAt: "" };
-      summary.mockReturnValue({ ...key, useWhenSignedOut: false });
-      expect((await create()).credentialId).toBeFalsy();
-      const args = { laneId: "lane-1", provider, model: "gpt-5.4" };
-      expect((await service.createSession({ ...args, credentialId: "default" })).credentialId).toBe("default");
-      store.setProviderSettings(provider, { preferApiKey: true });
-      expect((await create()).credentialId).toBe("default");
-      store.setDefault(provider);
-      summary.mockReturnValue({ ...key, rejectedAt: new Date().toISOString() });
-      expect((await create()).credentialId).toBeFalsy();
-      summary.mockReturnValue(key);
-      expect((await service.createSession({ ...args, automationId: "job" })).credentialId).toBeFalsy();
-      const subscription = await service.createSession({ ...args, instanceId: "codex" });
-      const kept = await service.handoffSession({ sourceSessionId: subscription.id, mode: "brief", targetModelId: "openai/gpt-5.5" });
-      expect(kept.session.credentialId).toBeFalsy();
-      const moved = await service.handoffSession({ sourceSessionId: selected.id, mode: "brief", targetModelId: "openai/gpt-5.5" });
-      expect(moved.session.credentialId).toBe("default");
-    }
-  } finally {
-    summary.mockRestore();
-    secret.mockRestore();
-    accounts.resetSharedProviderInstanceStoresForTests();
-    vi.unstubAllEnvs();
-    service.forceDisposeAll();
-  }
-});
 
 describe("Cursor runs what the user picked", () => {
   type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
@@ -460,6 +271,21 @@ describe("Cursor runs what the user picked", () => {
     await waitForEvent(events, doneFor(session.id));
     const created = mockState.cursorSdkCloudRequests.find((request) => request.type === "cloud.send.stream");
     expect(created?.payload.modelParams).toEqual([{ id: "verbosity", value: "terse" }]);
+  });
+
+  it("carries an SDK-only model choice through a delegation and into Cursor's model params", async () => {
+    const model = "gemini-4-neon";
+    const modelId = `cursor/${model}`;
+    cursorModelsListMock.mockResolvedValue([{ ...composer2, id: model, displayName: "Gemini Neon" }]);
+    await probeCursorSdkModelDiscovery("cursor-test-key");
+    const { service } = createService();
+    const session = await service.createSession({ laneId: "lane-1", provider: "cursor", model, modelId, reasoningEffort: "high" });
+    await service.sendMessage({
+      sessionId: session.id, text: `Review with @model:${modelId}?effort=high&perm=full-auto`,
+    }, { awaitDispatch: true });
+    const send = mockState.cursorSdkSendCalls.at(-1);
+    expect(send?.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
+    expect(JSON.stringify(send)).toContain(`--model ${modelId} --reasoning-effort high --permissions full-auto`);
   });
 
   it("shows a model option the chat never set as Cursor's default, not as an explicit value", async () => {

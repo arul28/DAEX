@@ -681,8 +681,10 @@ The link, `state`, code and tokens are never logged.
 - Each computer keeps its own Google login. DAEX never copies it into the
   account vault or to another computer. Explicit sign-out on that computer
   removes the local login. Cancelling a sign-in leaves existing logins alone.
-- agy uses the OS keyring (service `gemini`, user `antigravity`) or a file
-  under `~/.gemini/antigravity-cli/` on headless hosts. DAEX recognizes
+- agy uses the OS keyring (service `gemini`, user `antigravity-unified` or
+  `antigravity`) or a file under `~/.gemini/antigravity-cli/` on headless
+  hosts. DAEX checks both item names without requesting their contents.
+  An explicit sign-out removes both copies on that computer. DAEX recognizes
   `antigravity-oauth-token` and `antigravity-oauth-token-unified`.
 - agy's `settings.json` takes precedence over `cache/acp-auth-state.json`.
   A Google sign-in switches a stale key method to `oauth-personal`

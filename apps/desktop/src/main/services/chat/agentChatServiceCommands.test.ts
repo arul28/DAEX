@@ -1317,40 +1317,6 @@ describe("createAgentChatService", () => {
       if (viaOtherProvider) expect(call.text).toContain("Said on Claude again.");
     });
 
-    it("keeps the missed turns for the next send when the first turn after a switch back fails before Claude gets it", async () => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-      const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      await service.sendMessage({ sessionId: session.id, text: "Said on Claude." }, { awaitDispatch: true });
-      await vi.waitFor(() => expect(events.some((entry) => entry.event.type === "done")).toBe(true));
-      await service.updateSession({ sessionId: session.id, modelId: "opencode/openai/gpt-5.4" });
-      mockState.openCodePromptCalls.length = 0;
-      const doneBefore = events.filter((entry) => entry.event.type === "done").length;
-      await service.sendMessage({ sessionId: session.id, text: "Carry this across." }, { awaitDispatch: true });
-      await vi.waitFor(() => expect(events.filter((entry) => entry.event.type === "done").length).toBeGreaterThan(doneBefore));
-      // Claude cannot start: the turn fails before its message is written.
-      let launchFailures = 0;
-      const failLaunch = () => {
-        launchFailures += 1;
-        throw new Error("Claude Code failed to start.");
-      };
-      vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(failLaunch);
-      vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(failLaunch);
-      await service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
-
-      await service.sendMessage({ sessionId: session.id, text: "First turn on Claude." }).catch(() => undefined);
-      await vi.waitFor(() => expect(session.status).toBe("idle"));
-      // The injected launch failure is what this turn hit.
-      expect(launchFailures).toBeGreaterThan(0);
-
-      // The next launch succeeds and still carries what the Claude thread missed.
-      const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-after-failure", responseText: "Noted." });
-      await service.sendMessage({ sessionId: session.id, text: "Second try." }, { awaitDispatch: true });
-      await vi.waitFor(() => expect(send.mock.calls.some((call) => JSON.stringify(call[0]).includes("Second try."))).toBe(true));
-      const prompt = send.mock.calls.map((call) => JSON.stringify(call[0])).find((sent) => sent.includes("Second try."));
-      expect(prompt).toContain("Carry this across.");
-    });
-
     it("does not clobber a manual rename that lands while auto-titling is in flight", async () => {
       const events: AgentChatEventEnvelope[] = [];
       installAutoTitleClaudeStream();

@@ -282,6 +282,8 @@ import { ChatUserMinimap } from "./ChatUserMinimap";
 import { promptHistoryEventKey } from "./chatPromptHistory";
 import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
+import { isInvalidProviderKey } from "../../../shared/types/apiCredentials";
+import { isCloudSubscriptionRefusal } from "../../../shared/cloudSignIns";
 import { ProviderSignInReceipt } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
 import { liveTranscriptTurnId, parentChatEvents, underfillPageBytes } from "./chatHistoryWindow";
@@ -4466,6 +4468,9 @@ function renderEvent(
 
   /* ── System Notice ── */
   if (event.type === "system_notice") {
+    // Older Codex hosts copied the rejected key and request details into a
+    // transport warning before the actual error. Never render that echo.
+    if (isInvalidProviderKey(event.message) && /websockets?|https transport/i.test(event.message)) return null;
     // The CTO got a fresh provider thread: a hairline, not a card.
     if (event.status === CTO_CONTEXT_REFRESHED_STATUS) return <CtoFreshContextDivider message={event.message} />;
     if (event.status === "model_switched") {
@@ -5132,6 +5137,27 @@ function renderEvent(
 
   /* ── Error ── */
   if (event.type === "error") {
+    // The provider's specific rejection wins over old generic login and
+    // retry classifications. Keep the receipt even when a later turn succeeds.
+    const failureText = event.message + " " + (event.detail ?? "");
+    const rejectedKey = (typeof event.errorInfo === "object" && event.errorInfo?.credentialFailure === "invalid_api_key")
+      || isInvalidProviderKey(failureText);
+    const cliOnly = isCloudSubscriptionRefusal(failureText);
+    if (rejectedKey || cliOnly) {
+      const title = rejectedKey ? "The provider rejected the API key."
+        : `This subscription requires a CLI session on ${BRAND.CLOUD_NAME}.`;
+      // Retry becomes available only after the composer has a usable route.
+      if (options?.onRetryProviderFailure && event.turnId) {
+        return (
+          <TurnFailureCard
+            presentation={{ title, body: "" }}
+            disabled={Boolean(options.sessionTurnActive)}
+            onRetry={() => options.onRetryProviderFailure!(event.turnId ?? null)}
+          />
+        );
+      }
+      return <div className="py-1 text-xs leading-5 text-fg/65">{title}</div>;
+    }
     const agentCliInfo: AgentCliAuthCardInfo | null =
       typeof event.errorInfo === "object" && event.errorInfo?.agentCli
         ? event.errorInfo.agentCli

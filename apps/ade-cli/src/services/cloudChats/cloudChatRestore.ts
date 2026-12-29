@@ -24,7 +24,8 @@ import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import type { SessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
-import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
+import type { CliSessionRoute } from "../../../../desktop/src/shared/cliSessionRoute";
+import type { CloudCapsuleManifest, CloudChatRow, CloudSessionRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
@@ -45,7 +46,7 @@ const PAGE_LIMIT = 50;
 
 export type SavedChatRoute = { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true };
 
-function modelProvider(modelId: string | null | undefined) {
+export function modelProvider(modelId: string | null | undefined) {
   const model = modelId && (getModelById(modelId) ?? resolveModelAlias(modelId));
   return model ? resolveProviderGroupForModel(model) : null;
 }
@@ -89,6 +90,7 @@ export type CloudChatRestoreDeps = {
   release: (sessionId: string) => void;
   /** Restores a CLI row and types the message into it; left out, a CLI row can't continue. */
   restoreCli?: (args: {
+    cliRoute?: CliSessionRoute;
     sessionId: string;
     laneId: string;
     toolType: string;
@@ -215,10 +217,14 @@ async function readSavedTranscript(
 }
 
 /** A capsule as saved at rest, with where its chat stood then (left out by an older ADE). */
-type SavedCapsule = { capsule: AgentChatCrossMachineHandoffCapsule; transcriptEnd: CapsuleTranscriptEnd | null };
+type SavedCapsule = {
+  capsule: AgentChatCrossMachineHandoffCapsule;
+  transcriptEnd: CapsuleTranscriptEnd | null;
+  cliHistoryRevision?: string;
+};
 
 /** The capsule saved at rest; null when there is none or it cannot be read (the restore replays). */
-async function readCapsule(
+export async function readCapsule(
   api: CloudApiClient,
   machineKey: string,
   chatId: string,
@@ -253,7 +259,7 @@ async function readCapsule(
     downloaded = true;
     if (total !== manifest.bytes) throw new Error("The capsule is shorter than its manifest says.");
     const json = gunzipSync(Buffer.concat(parts), { maxOutputLength: MAX_CAPSULE_JSON_BYTES }).toString("utf8");
-    const parsed = JSON.parse(json) as { v?: unknown; capsule?: AgentChatCrossMachineHandoffCapsule; transcriptEnd?: unknown };
+    const parsed = JSON.parse(json) as { v?: unknown; capsule?: AgentChatCrossMachineHandoffCapsule; transcriptEnd?: unknown; cliHistoryRevision?: unknown };
     const capsule = parsed?.v === 1 ? parsed.capsule : null;
     if (!capsule || capsule.version !== 1 || typeof capsule.source?.provider !== "string") return null;
     if (kind === "chat" ? !capsule.forkTransport : !capsule.cli) return null;
@@ -261,7 +267,7 @@ async function readCapsule(
     const transcriptEnd = end && typeof end === "object"
       ? { at: typeof end.at === "string" ? end.at : null, sequence: typeof end.sequence === "number" ? end.sequence : null }
       : null;
-    return { capsule, transcriptEnd };
+    return { capsule, transcriptEnd, cliHistoryRevision: typeof parsed.cliHistoryRevision === "string" ? parsed.cliHistoryRevision : undefined };
   } catch (error) {
     if (overLimit || downloaded) reportBrainServiceProblem("cloud_restore", "capsule_corrupt");
     logger.warn("cloud.restore_capsule_unreadable", { chatId, error: errorText(error) });
@@ -282,6 +288,26 @@ export type CloudChatRestoreArgs = {
   kind?: "chat" | "cli";
 };
 
+/** CLI screens cannot be replayed as chat transcripts. A partial save must
+ * not turn a continuation into an older conversation or a fresh prompt. */
+export function assertCliHistoryCurrent(session: CloudSessionRow | undefined, saved: SavedCapsule | null): void {
+  const cli = saved?.capsule.cli;
+  const tool = session?.toolType ?? cli?.toolType;
+  if (tool !== "claude" && tool !== "codex" && !session?.cliHistoryRevision && !cli) return;
+  if (!saved || cli?.continuation !== "resume" || !cli.conversation || cli.toolType !== tool) {
+    throw new Error("The CLI’s saved conversation is unavailable. Retry the restore or start a new CLI.");
+  }
+  // Only a confirmed missing (pruned) screen permits a capsule-only restore.
+  if (!session) return;
+  // Older writers had no revision. Both timestamps come from the same computer.
+  const current = session.cliHistoryRevision
+    ? saved.cliHistoryRevision === session.cliHistoryRevision
+    : Date.parse(saved.capsule.createdAt) >= Date.parse(session.lastActivityAt ?? "");
+  if (!current) {
+    throw new Error("The CLI’s saved conversation may be older than its screen. Retry the restore or review the saved screen and start a new CLI.");
+  }
+}
+
 /**
  * A CLI row: the session copy names its CLI; a CLI capsule (Claude Code,
  * Codex) carries its conversation. Null when neither is saved.
@@ -290,27 +316,34 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
   const { api, logger, machineKey } = deps;
   if (!deps.restoreCli) return null;
   const keys = args.fromMachineKey === machineKey ? [machineKey] : [args.fromMachineKey, machineKey];
+  let previousCapsule: SavedCapsule | null = null;
   for (const key of keys) {
-    let copyUnread = false;
     const readCopy = () => api.savedSession(key, args.chatId);
-    const [copy, foundCapsule] = await Promise.all([
+    const [copy, localCapsule] = await Promise.all([
       readCopy().catch(readCopy).catch((error: unknown) => {
-        copyUnread = true;
         logger.warn("cloud.restore_copy_unreadable", { chatId: args.chatId, kind: "cli", error: errorText(error) });
-        return null;
+        throw new Error("Couldn’t check the latest CLI history. Try restoring the CLI again.");
       }),
       readCapsule(api, key, args.chatId, logger, "cli"),
     ]);
+    // A prior move rekeys the screen but leaves the old capsule behind.
+    // Check the destination before treating a missing source screen as pruned.
+    if (!copy && key !== machineKey) {
+      previousCapsule = localCapsule;
+      continue;
+    }
+    const foundCapsule = localCapsule ?? previousCapsule;
     const capsule = foundCapsule?.capsule ?? null;
     const toolType = (copy?.session.kind === "cli" ? copy.session.toolType : null) ?? capsule?.cli?.toolType ?? null;
     if (!toolType) continue;
+    assertCliHistoryCurrent(copy?.session, foundCapsule);
     const restored = await deps.restoreCli({
+      cliRoute: copy?.session.cliRoute,
       sessionId: args.chatId,
       laneId: args.laneId,
       toolType,
       title: copy?.session.title ?? capsule?.source.title ?? null,
-      // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
-      workGroup: copyUnread ? null : copy?.session.workGroup,
+      workGroup: copy?.session.workGroup,
       startedAt: copy?.session.startedAt,
       statusNote: copy?.session.statusNote,
       ...(copy

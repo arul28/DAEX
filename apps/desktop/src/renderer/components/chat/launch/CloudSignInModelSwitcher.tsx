@@ -167,8 +167,6 @@ export function CloudSignInModelSwitcher({
         skipRuntimeCatalogFilter={true}
         offersAdeFreeModels={!cli}
         allowCliOnlyModels={cli}
-        cloudClaudeKeySaved={claudeAllowedInChat}
-        cloudCodexKeySaved={codexAllowedInChat}
         compact={true}
         disabled={triggerDisabled}
         onChange={(nextModelId) => { void handleSelectModel(nextModelId); }}

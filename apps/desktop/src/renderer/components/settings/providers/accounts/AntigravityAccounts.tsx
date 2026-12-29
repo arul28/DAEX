@@ -261,7 +261,9 @@ export function AntigravityAccounts({ signIn, keys, onChanged }: {
         {keys.error ? (
           <Banner layout="inline" model={{
             id: "antigravity-key-read", tone: "warning", title: keys.error,
-            actions: [{ label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
+            actions: [keys.cloudReplacementId || keys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() }],
           }} />
         ) : null}
 

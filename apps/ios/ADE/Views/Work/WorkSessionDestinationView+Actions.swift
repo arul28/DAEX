@@ -199,6 +199,10 @@ extension WorkSessionDestinationContent {
     // with the held message (the computer has no live link to upload to).
     var cloudFiles: [CloudQueuedFile] = []
     let sendsThroughCloudAccount = !useSteer && syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    // Pin the model at Send. A wake or a new pick during file upload must
+    // never deliver this message on the route that just failed.
+    let carriedPick = sendsThroughCloudAccount ? heldModelPick(for: sessionId) : nil
+    let cloudPicks = carriedPick.map { cloudPicksForSend($0) }
     let computerWasLive = showsHostLive
     do {
       if sendsThroughCloudAccount {
@@ -286,7 +290,6 @@ extension WorkSessionDestinationContent {
         }
       } else {
         do {
-          let carriedPick = sendsThroughCloudAccount ? heldModelPick(for: sessionId) : nil
           delivery = try await syncService.sendChatMessage(
             sessionId: sessionId,
             text: text,
@@ -294,11 +297,9 @@ extension WorkSessionDestinationContent {
             sendingThreadComments: sendingCommentsToken,
             compactFirst: compactFirst,
             cloudFiles: cloudFiles,
-            cloudPicks: carriedPick.map { cloudPicksForSend($0) },
+            cloudPicks: cloudPicks,
             clientSendId: echoId
           )
-          // The queue (or the woken computer) took the picks with the message.
-          if let carriedPick, heldModelPick == carriedPick { heldModelPick = nil }
         } catch is CloudChatFilesNeedLiveLink {
           // A sleeping ADE Cloud chat with files whose computer runs an older
           // ADE with no queue: it was just woken. Upload the files over its
@@ -318,7 +319,7 @@ extension WorkSessionDestinationContent {
               compactFirst: compactFirst,
               clientSendId: echoId
             )
-          } catch where workChatErrorIndicatesActiveTurn(error) {
+          } catch where cloudPicks?.modelId == nil && workChatErrorIndicatesActiveTurn(error) {
             // The woken computer is mid-turn: steer, as below.
             if atomicDispatchMode == nil {
               updateLocalEchoDeliveryState(echoId: echoId, deliveryState: "queued")
@@ -331,7 +332,7 @@ extension WorkSessionDestinationContent {
               sendingThreadComments: sendingCommentsToken
             )
           }
-        } catch where workChatErrorIndicatesActiveTurn(error) {
+        } catch where cloudPicks?.modelId == nil && workChatErrorIndicatesActiveTurn(error) {
           if workChatIsManualCompactCommand(text) {
             ADEHaptics.error()
             localEchoMessages.removeAll { $0.id == echoId }
@@ -445,6 +446,8 @@ extension WorkSessionDestinationContent {
         // sent message with the working line: one copy, so no echo as well.
         localEchoMessages.removeAll { $0.id == echoId }
       }
+      // Only clear a pick taken by the host or queue, and preserve any newer pick.
+      if let carriedPick, heldModelPick == carriedPick { heldModelPick = nil }
       if case .heldByServer = delivery {
         // Server queue holds text only; leave any hidden comments to restore.
       } else if let token = sendingCommentsToken {

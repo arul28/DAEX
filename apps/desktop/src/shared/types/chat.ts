@@ -6196,8 +6196,11 @@ export type AgentChatCrossMachineCliMove = {
     droidPermissionMode?: AgentChatDroidPermissionMode | null;
     musePermissionMode?: AgentChatMusePermissionMode | null;
     devinPermissionMode?: AgentChatDevinPermissionMode | null;
-    /** A saved harness preset (synced with the account; a missing one falls back to the CLI's own sign-in). */
+    /** A saved harness preset. A restore must resolve it before launching. */
     presetId?: string | null;
+    /** Cloud rest saves carry only the account slot or a refusal for a device-local key. */
+    credentialId?: "default";
+    requiresLocalKey?: true;
   };
   /** The signed-in workspace id, independent of the local instance id. */
   accountId?: string | null;

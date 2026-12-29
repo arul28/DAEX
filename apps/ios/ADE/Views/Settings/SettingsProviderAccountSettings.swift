@@ -460,12 +460,7 @@ struct ProviderAccountsInlineSection: View {
         )
       }
       if let keyError = apiKeys.keyReadError(for: nativeKeyProvider) {
-        ADESettingsNotice(
-          message: keyError,
-          tone: .crit,
-          actionTitle: "Retry",
-          action: { Task { await apiKeys.load(using: machine.host) } }
-        )
+        ProviderKeyReadNotice(store: apiKeys, provider: nativeKeyProvider, host: machine.host, message: keyError)
       }
       ADESettingsRows {
         if !store.loaded {

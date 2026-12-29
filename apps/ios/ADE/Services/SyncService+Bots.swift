@@ -232,7 +232,7 @@ enum BotCloudKeys {
     #endif
     let store = AccountCloudLaunchStore.shared
     guard store.hasCurrentAccountSignIns else { return .unknown }
-    return store.accountSignIns?.keyState(provider.rawValue) ?? .unknown
+    return store.accountSignIns?.launchKeyState(provider.rawValue) ?? .unknown
   }
 
   static func route(_ brain: BotBrain?) -> BotCloudRoute { BotCloudRoute(brain, keyState: { state($0) }) }

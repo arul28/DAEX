@@ -1417,8 +1417,7 @@ struct AntigravityComputerSection: View {
         ADESettingsNotice(message: note.text, tone: note.tone, dismiss: { self.note = nil })
       }
       if let error = apiKeys.keyReadError(for: .antigravityGemini), host != nil {
-        ADESettingsNotice(message: error, tone: .crit, actionTitle: "Retry",
-          action: { Task { await apiKeys.load(using: host) } })
+        ProviderKeyReadNotice(store: apiKeys, provider: .antigravityGemini, host: host, message: error)
       }
       if host == nil {
         ADESettingsNotice(

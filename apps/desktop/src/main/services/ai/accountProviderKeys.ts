@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isCloudKeyVersion } from "../../../../../account-directory/src/cloud/contract";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { whereAllowsLocalMachine } from "../account/localMachineIdentity";
@@ -76,6 +76,41 @@ async function accountRows(account: Account) {
   return rows.value.filter(item => item.scope === "all");
 }
 
+type CloudSlot = NonNullable<ReturnType<typeof cloudNativeKeySlot>>;
+const cloudAllowed = (row: CloudSlot["primary"]) => !row || whereAllowsMachine(row.where ?? DEFAULT_WHERE_SCOPE, null, true);
+const slotAllowed = (slot: CloudSlot) => cloudAllowed(slot.dedicated) && cloudAllowed(slot.primary)
+  && !(isAdeCloudComputer() && slot.blocked)
+  && (!slot.primary || isAccountVaultItemUploaded(slot.primary));
+
+function personalCloudAccess(account: Account, slot: CloudSlot) {
+  const { primary, dedicated } = slot;
+  if (!primary?.revision || !dedicated.revision || !account.vault.setWhere
+    || !isAccountVaultItemUploaded(primary) || !isAccountVaultItemUploaded(dedicated)) return undefined;
+  const id = createHash("sha256").update(JSON.stringify([account.userId, primary.key,
+    primary.revision, primary.keyRevision, primary.where, dedicated.revision, dedicated.keyRevision, dedicated.where,
+  ])).digest("hex");
+  return { id, allowed: cloudAllowed(primary) };
+}
+
+/** Never send a vault value or an account id to the editor. A withheld slot
+ * has no checked-write base here. Use a computer that holds it instead. */
+function cloudReplacement(account: Account, rows: Awaited<ReturnType<typeof accountRows>>, provider: NativeKeyProvider) {
+  const slot = cloudNativeKeySlot(rows, provider);
+  if (!slot || provider === "anthropic") return null;
+  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : "antigravity");
+  const legacy = rows.find(row => row.kind === "integration" && row.key === legacyName);
+  const meta = rows.find(row => row.kind === "integration" && row.key === slot.metadata);
+  const revisions = [slot.dedicated, meta, legacy];
+  if (revisions.some(row => row && (!row.revision || !isAccountVaultItemUploaded(row)
+    || (!row.deleted && (row.withheld || row.readable === false))))) return null;
+  if (!slotAllowed(slot)) return null;
+  const id = createHash("sha256").update(JSON.stringify([
+    account.userId, provider, slot.primary?.revision, slot.primary?.keyRevision, slot.primary?.where,
+    slot.dedicated.where, ...revisions.map(row => [row?.revision, row?.keyRevision]),
+  ])).digest("hex");
+  return { ...slot, legacy, meta, id };
+}
+
 async function summaries(account: Account): Promise<AccountProviderKeySummary[]> {
   const { vault } = account;
   const result: AccountProviderKeySummary[] = [];
@@ -83,6 +118,12 @@ async function summaries(account: Account): Promise<AccountProviderKeySummary[]>
   for (const provider of Object.keys(labels).filter(isNative)) {
     const primary = rows.find(row => row.kind === "provider_api_key" && row.key === provider && !row.deleted);
     const separate = cloudNativeKeySlot(rows, provider);
+    const separateSettings = separate ? {
+      settingsIssue: "separate_cloud_key" as const,
+      cloudReplacementId: cloudReplacement(account, rows, provider)?.id,
+      personalCloudAccess: personalCloudAccess(account, separate),
+      cloudSlotExcluded: !cloudAllowed(separate.dedicated),
+    } : {};
     const slot = isAdeCloudComputer() ? separate : null;
     const item = slot?.dedicated ?? primary;
     if (!item) {
@@ -91,7 +132,7 @@ async function summaries(account: Account): Promise<AccountProviderKeySummary[]>
       if (separate) result.push({
         provider, credentialId: "default", label: labels[provider], maskedTail: null,
         where: { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] }, availableHere: false, availableOnCloud: false,
-        useWhenSignedOut: false, settingsIssue: "separate_cloud_key",
+        useWhenSignedOut: false, ...separateSettings,
       });
       continue;
     }
@@ -114,7 +155,7 @@ async function summaries(account: Account): Promise<AccountProviderKeySummary[]>
     } catch (error) {
       warnProviderKeyFailure("metadata_unreadable", error);
       result.push({ provider, credentialId: "default", label: labels[provider], maskedTail: null, where,
-        availableHere: false, availableOnCloud: false, useWhenSignedOut: false, settingsIssue: "unreadable" });
+        availableHere: false, availableOnCloud: false, useWhenSignedOut: false, settingsIssue: "unreadable", ...separateSettings });
       continue;
     }
     let label: string = labels[provider];
@@ -146,9 +187,9 @@ async function summaries(account: Account): Promise<AccountProviderKeySummary[]>
       }
     }
     result.push({ ...settings, provider, credentialId: "default", label, maskedTail, where, availableHere,
-      ...(separate ? { settingsIssue: "separate_cloud_key" as const } : {}),
+      ...separateSettings,
       ...(localKeyHint !== undefined ? { localDiffers: true, localKeyHint } : {}),
-      availableOnCloud: !slot?.blocked && whereAllowsMachine(where, null, true) });
+      availableOnCloud: !slot?.blocked && (!separate || slotAllowed(separate)) && whereAllowsMachine(where, null, true) });
   }
   return result;
 }
@@ -161,10 +202,12 @@ export async function listAccountProviderApiKeys(): Promise<AccountProviderKeySu
 
 async function changed(account: Account, provider: NativeKeyProvider, where: WhereScope, replace: boolean) {
   await refresh(account);
-  if (replace) await removeRows(account, provider, false);
+  // A concurrent Cloud save owns its slot. Never clean it up as a side effect
+  // of a shared-key write, even if the editor opened before it was created.
+  if (replace && cloudNativeKeySlot(await accountRows(account), provider)) throw staleKey();
   await hydrateApiKeysFromVault(replace ? { replacing: provider } : { refreshing: provider });
   const summary = (await summaries(account)).find(row => row.provider === provider);
-  if (!summary || summary.where.mode !== where.mode || summary.where.machines.length !== where.machines.length
+  if (!summary || (replace && summary.settingsIssue) || summary.where.mode !== where.mode || summary.where.machines.length !== where.machines.length
     || !where.machines.every(machine => summary.where.machines.includes(machine))) {
     throw codedError("Update DAEX or refresh account keys to confirm the change.", "unsupported_action");
   }
@@ -176,17 +219,18 @@ async function changed(account: Account, provider: NativeKeyProvider, where: Whe
   return summary;
 }
 
-/** Dedicated Cloud rows take precedence over the shared default at launch.
- * Also retire the older integration row so migration cannot recreate them. */
-async function removeRows(account: Account, provider: NativeKeyProvider, includeDefault: boolean): Promise<boolean> {
+/** A stale shared editor has no permission to remove a separate Cloud slot. */
+async function removeRows(account: Account, provider: NativeKeyProvider): Promise<boolean> {
   const cloudId = provider === "openai" ? "codex" : provider === "antigravity-gemini" ? "antigravity" : null;
   const legacyKey = cloudId ? cloudSignInVaultKey(cloudId) : null;
-  const targets = (await accountRows(account)).filter(row => {
+  const rows = await accountRows(account);
+  if (cloudNativeKeySlot(rows, provider)) throw staleKey();
+  const targets = rows.filter(row => {
     if (row.deleted) return false;
-    if (row.kind === "provider_api_key") return row.key === provider + "#ade-cloud" || (includeDefault && row.key === provider);
+    if (row.kind === "provider_api_key") return row.key === provider + "#ade-cloud" || row.key === provider;
     return row.kind === "integration" && (row.key === legacyKey
       || row.key === metadataKey(provider + "#ade-cloud")
-      || (includeDefault && row.key === metadataKey(provider)));
+      || row.key === metadataKey(provider));
   });
   if (!targets.length) return false;
   for (const row of targets) {
@@ -218,7 +262,7 @@ export async function removeProviderApiKey(provider: string, credentialId = "def
       const account = currentProviderKeyAccount();
       if (account) {
         await refresh(account);
-        removed = await removeRows(account, native, true);
+        removed = await removeRows(account, native);
         account.checkOwner();
       }
     }
@@ -238,7 +282,69 @@ export async function removeProviderApiKey(provider: string, credentialId = "def
   return { removed, credentialId };
 }
 
+/** A generic save or Cloud sign-in deletion can overwrite or uncover a
+ * separate personal key. Rotate only the named Cloud row and its companion. */
+async function replaceCloudKey(input: Record<string, unknown>): Promise<AccountProviderKeySummary> {
+  const { provider, expectedCloudReplacementId } = input;
+  const key = typeof input.key === "string" ? input.key.trim() : "";
+  if (!isNative(provider) || !key || key.length <= 4 || key.length > 8192 || /\s/.test(key)
+    || input.where !== undefined || input.useForCloudChats !== undefined || input.useWhenSignedOut !== undefined) {
+    throw codedError("Enter a new Cloud API key.", "invalid_argument");
+  }
+  const account = providerKeyAccount();
+  await refresh(account);
+  const slot = cloudReplacement(account, await accountRows(account), provider);
+  if (!slot || slot.id !== expectedCloudReplacementId) throw staleKey();
+  const expectedAccountUserId = account.userId;
+  const keyVersion = randomUUID();
+  const where: WhereScope = { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] };
+  const saved = await account.vault.set("all", "provider_api_key", slot.dedicated.key, key, {
+    expectedAccountUserId, expectedRevision: slot.dedicated.revision, refreshOwner: keyVersion, where,
+  });
+  account.checkOwner();
+  if (!saved.ok) throw staleKey();
+  await refresh(account);
+  const after = cloudNativeKeySlot(await accountRows(account), provider);
+  if (!after || !slotAllowed(after)) throw staleKey();
+  const current = after.dedicated;
+  if (!isAccountVaultItemUploaded(current) || current.refreshOwner !== keyVersion
+    || !isCloudKeyVersion("vault:" + current.keyRevision) || current.where?.mode !== "only"
+    || current.where.machines.length !== 1 || current.where.machines[0] !== DAEX_CLOUD_WHERE_KEY) throw staleKey();
+  const settings = { keyVersion, keyRevision: current.keyRevision, keyUpdatedAt: current.updatedAt,
+    useForCloudChats: false, useWhenSignedOut: false, rejectedAt: null, rejectedReason: null };
+  const written = await account.vault.set("all", "integration", slot.metadata, JSON.stringify(settings), {
+    expectedAccountUserId, expectedRevision: slot.meta?.revision ?? ACCOUNT_VAULT_NO_REVISION,
+  });
+  account.checkOwner();
+  if (!written.ok) throw staleKey();
+  // Retire the pre-migration copy, never the shared key or its description.
+  if (slot.legacy && !slot.legacy.deleted) {
+    const removed = await account.vault.remove("all", "integration", slot.legacy.key, {
+      expectedAccountUserId, expectedRevision: slot.legacy.revision,
+    });
+    account.checkOwner();
+    if (!removed.ok) throw staleKey();
+  }
+  await refresh(account);
+  const rows = await accountRows(account);
+  const confirmed = cloudNativeKeySlot(rows, provider);
+  const description = rows.find(row => row.kind === "integration" && row.key === slot.metadata && !row.deleted);
+  const meta = await account.vault.get("all", "integration", slot.metadata);
+  account.checkOwner();
+  if (!confirmed || !slotAllowed(confirmed) || confirmed.dedicated.keyRevision !== current.keyRevision || !isAccountVaultItemUploaded(confirmed.dedicated)
+    || confirmed.dedicated.where?.mode !== "only" || confirmed.dedicated.where.machines.length !== 1
+    || !description || !isAccountVaultItemUploaded(description) || !meta.ok || meta.value !== JSON.stringify(settings)
+    || rows.some(row => row.kind === "integration" && row.key === slot.legacy?.key && (!row.deleted || !isAccountVaultItemUploaded(row)))) throw staleKey();
+  if (isAdeCloudComputer()) await hydrateApiKeysFromVault({ refreshing: current.key });
+  account.checkOwner();
+  notifyProviderLoginsChanged();
+  return { provider, credentialId: "default", settingsIssue: "separate_cloud_key", label: labels[provider],
+    maskedTail: null, where, availableHere: false, availableOnCloud: true,
+    keyVersion, useWhenSignedOut: false, useForCloudChats: false };
+}
+
 export async function saveAccountProviderApiKey(input: unknown): Promise<AccountProviderKeySummary> {
+  if (isRecord(input) && input.credentialId === "cloud-only") return replaceCloudKey(input);
   const { provider, where, useWhenSignedOut, useForCloudChats } = checkedArgs(input);
   const key = isRecord(input) && typeof input.key === "string" ? input.key.trim() : "";
   const label = isRecord(input) && typeof input.label === "string" ? input.label.trim() || labels[provider] : labels[provider];
@@ -246,6 +352,10 @@ export async function saveAccountProviderApiKey(input: unknown): Promise<Account
     throw codedError("Enter a valid API key and label.", "invalid_argument");
   }
   const account = providerKeyAccount();
+  if (provider !== "anthropic") {
+    await refresh(account);
+    if (cloudNativeKeySlot(await accountRows(account), provider)) throw staleKey();
+  }
   const options = { expectedAccountUserId: account.userId };
   const keyVersion = randomUUID();
   // Scope can withhold even the key just saved. Native API keys never
@@ -258,6 +368,7 @@ export async function saveAccountProviderApiKey(input: unknown): Promise<Account
   account.checkOwner();
   await refresh(account);
   const rows = await accountRows(account);
+  if (cloudNativeKeySlot(rows, provider)) throw staleKey();
   const savedRow = rows.find(row => row.kind === "provider_api_key" && row.key === provider && !row.deleted);
   if (useForCloudChats && (!savedRow || !isAccountVaultItemUploaded(savedRow)
     || savedRow.refreshOwner !== keyVersion || !isCloudKeyVersion("vault:" + savedRow.keyRevision))) throw staleKey();
@@ -275,7 +386,54 @@ export async function saveAccountProviderApiKey(input: unknown): Promise<Account
   return result;
 }
 
+/** Change just Cloud access to the primary. The relay preserves all other
+ * computers, including changes made elsewhere while this dialog was open. */
+async function changePersonalCloudAccess(input: Record<string, unknown>) {
+  const { provider, allowCloud, expectedAccessId } = input;
+  if (!isNative(provider) || typeof allowCloud !== "boolean" || typeof expectedAccessId !== "string") throw staleKey();
+  const account = providerKeyAccount();
+  if (!account.vault.setWhere) throw staleKey();
+  await refresh(account);
+  const rows = await accountRows(account);
+  const slot = cloudNativeKeySlot(rows, provider);
+  const access = slot && personalCloudAccess(account, slot);
+  if (!slot || !access || access.id !== expectedAccessId || allowCloud === access.allowed) throw staleKey();
+  if (allowCloud) {
+    if (!cloudAllowed(slot.dedicated)) throw staleKey();
+    // Reinstating access must never silently reactivate automatic spend.
+    const meta = rows.find(row => row.kind === "integration" && row.key === slot.metadata && !row.deleted);
+    const read = await account.vault.get("all", "integration", slot.metadata);
+    account.checkOwner();
+    if (!read.ok || (meta && (!meta.revision || !isAccountVaultItemUploaded(meta) || !read.value))) throw staleKey();
+    if (readProviderKeySettings(read.value, slot.dedicated, meta).useForCloudChats) {
+      if (!meta?.revision || !read.value) throw staleKey();
+      const off = JSON.stringify({ ...JSON.parse(read.value), useForCloudChats: false });
+      const written = await account.vault.set("all", "integration", slot.metadata, off, {
+        expectedAccountUserId: account.userId, expectedRevision: meta.revision,
+      });
+      account.checkOwner();
+      if (!written.ok) throw staleKey();
+      await refresh(account);
+      const confirmed = await account.vault.get("all", "integration", slot.metadata);
+      account.checkOwner();
+      if (!confirmed.ok || confirmed.value !== off) throw staleKey();
+    }
+    const latest = cloudNativeKeySlot(await accountRows(account), provider);
+    if (!latest || personalCloudAccess(account, latest)?.id !== expectedAccessId) throw staleKey();
+  }
+  const answer = await account.vault.setWhere([{ scope: "all", kind: "provider_api_key", key: provider }],
+    { machine: DAEX_CLOUD_WHERE_KEY, on: allowCloud });
+  account.checkOwner();
+  if (!answer.ok || answer.value !== "ok") throw staleKey();
+  await refresh(account);
+  const summary = (await summaries(account)).find(row => row.provider === provider);
+  if (summary?.personalCloudAccess?.allowed !== allowCloud) throw staleKey();
+  notifyProviderLoginsChanged();
+  return summary;
+}
+
 export async function setProviderApiKeyWhere(input: unknown): Promise<AccountProviderKeySummary> {
+  if (isRecord(input) && input.credentialId === "personal-cloud-access") return changePersonalCloudAccess(input);
   const { provider, where, useWhenSignedOut, useForCloudChats } = checkedArgs(input);
   const account = providerKeyAccount();
   if (!account.vault.setWhere) throw codedError("Update DAEX on this computer.", "unsupported_action");
@@ -301,8 +459,8 @@ export async function setProviderApiKeyWhere(input: unknown): Promise<AccountPro
   account.checkOwner();
   // Never edit a unified key on behalf of a different Cloud-only credential.
   const slot = cloudNativeKeySlot(await accountRows(account), provider);
-  if (slot && (isAdeCloudComputer() || useForCloudChats === true)) {
-    throw codedError("DAEX Cloud has a separate key. Replace it to use one key across computers.", "invalid_where");
+  if (slot) {
+    throw codedError("DAEX Cloud has a separate key. Reopen Providers to review personal key access.", "invalid_where");
   }
   const answer = await account.vault.setWhere([{ scope: "all", kind: "provider_api_key", key: provider }], { where });
   account.checkOwner();

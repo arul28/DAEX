@@ -51,7 +51,7 @@ function cliOnlyWords(provider: CloudChatRecoveryProvider): { title: string; why
   const { plan, cli } = PROVIDERS[provider];
   return {
     title: `${plan} sign-in runs in ${cli} on ${BRAND.CLOUD_NAME}`,
-    why: "Your plan works there, not in Chat.",
+    why: "To stay in Chat, use an API key or switch models.",
   };
 }
 
@@ -225,9 +225,7 @@ function recoveryWords(
     case "cli-only":
       return cliOnlyWords(provider);
     case "rejected":
-      return onKeyNow
-        ? { title: `${maker} rejected the API key`, why: "Test or replace it, or continue another way." }
-        : { title: `${maker} didn’t accept this chat’s sign-in`, why: "Choose another way to continue." };
+      return { title: `${maker} rejected the API key`, why: "Test or replace it, or continue another way." };
     case "sign-in":
       return onKeyNow
         ? { title: "This chat’s API key isn’t working", why: "Test or replace it, or continue another way." }
@@ -360,6 +358,27 @@ export function CloudDraftSignInStrip({ provider, paused, keyStatus, onCli, onOf
       ways={[...(rejected ? [keyWay, cliWay] : [cliWay, keyWay]), ...rest].filter((way) => way !== null)}
       testId={`${provider}-cloud-cli`}
       dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
+    />
+  );
+}
+
+export function GeminiCloudKeyRecovery({ title, onKey, onSwitchModel }: {
+  title: string;
+  onKey: () => void;
+  onSwitchModel: () => void;
+}) {
+  return (
+    <CloudWaysStrip
+      provider="antigravity"
+      title={title}
+      why="Test or replace the key, or choose another model."
+      testId="gemini-cloud-key-recovery"
+      ways={[
+        { id: "key", label: "Manage API key", icon: <Key aria-hidden />, opensDialog: true,
+          hint: "Check the Gemini key this Cloud chat uses.", run: onKey },
+        { id: "model", label: "Switch model", icon: <ArrowsLeftRight aria-hidden />, opensDialog: true,
+          hint: "Stay in this chat with another model.", run: onSwitchModel },
+      ]}
     />
   );
 }

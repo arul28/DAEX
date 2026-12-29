@@ -33,6 +33,20 @@ function fullClaudeLoginMenu(compact: string): boolean {
     && compact.includes("2.anthropicconsoleaccount");
 }
 
+// Claude echoes typed input before Enter. A draft can mention both themes
+// on one line, so a cropped menu needs two distinct option rows.
+function croppedClaudeThemeMenu(screen: string): boolean {
+  const rows = screen.toLowerCase().replace(/[^\S\r\n]/gu, "").split(/[\r\n]+/u);
+  const choice = /^(❯)?(?:\d+\.)?✔?(auto\(matchterminal\)|darkmode|lightmode)(?:\([^)]*\))?✔?$/u;
+  let previous: RegExpExecArray | null = null;
+  for (const row of rows) {
+    const current = choice.exec(row);
+    if (current && previous && current[2] !== previous[2] && (current[1] || previous[1])) return true;
+    previous = current;
+  }
+  return false;
+}
+
 export function claudeLoginMenuOnScreen(screen: string): boolean {
   return fullClaudeLoginMenu(screen.toLowerCase().replace(/\s+/gu, ""));
 }
@@ -59,11 +73,9 @@ export function vendorFirstRunPromptOnScreen(provider: string | null | undefined
       || (beforeFirstTurn && /❯(?:1\.claudeaccountwithsubscription|2\.anthropicconsoleaccount|3\.3rd-partyplatform)/u.test(compact))) {
       return "Choose how to sign in to Claude in the terminal.";
     }
-    // An ordinary first message can start with "Dark mode". Look for
-    // adjacent choices when only the bottom of the menu is visible.
     if (compact.includes("darkmode") && compact.includes("lightmode")
       && (compact.includes("choosethetextstylethatlooksbestwithyourterminal")
-        || (beforeFirstTurn && /❯(?:\d+\.)?✔?(?:auto\(matchterminal\)|darkmode|lightmode)/u.test(compact)))) {
+        || (beforeFirstTurn && croppedClaudeThemeMenu(screen)))) {
       return "Choose a theme in the Claude terminal.";
     }
     if ((compact.includes("detectedacustomapikeyinyourenvironment") && compact.includes("doyouwanttousethisapikey?"))

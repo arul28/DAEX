@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import {
   memo,
   useCallback,
@@ -243,8 +244,8 @@ export type ModelPickerContentProps = {
   hideSignInFamilies?: readonly ProviderFamily[];
   cloudChatMode?: boolean;
   cloudKeyScope?: string;
-  cloudClaudeKeySaved?: boolean;
-  cloudCodexKeySaved?: boolean;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
   allowCliOnlyModels?: boolean;
@@ -394,12 +395,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   refreshingProvider,
   refreshErrorProvider,
   onOpenSignIn,
-  hideSignInFamilies,
+  hideSignInFamilies: hiddenSignInFamilies,
   hidePermissionRail = false,
   cloudChatMode = false,
   cloudKeyScope,
-  cloudClaudeKeySaved = false,
-  cloudCodexKeySaved = false,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
   allowCliOnlyModels = false,
@@ -433,6 +434,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   accountModels = null,
   unattendedKeys = null,
 }: ModelPickerContentProps) {
+  // A plan sign-in cannot make these two families available in Cloud Chat.
+  // This includes the setup banner and keyboard paths as well as each row.
+  const hideSignInFamilies = useMemo<readonly ProviderFamily[] | undefined>(() =>
+    cloudChatMode ? [...(hiddenSignInFamilies ?? []), "anthropic", "openai"] : hiddenSignInFamilies,
+  [cloudChatMode, hiddenSignInFamilies]);
   // hidePermissionRail is currently a forward-compat hook (see prop docs).
   // Reference it so unused-var lint stays quiet, and so future code paths
   // that branch on the flag can drop in here without touching the signature.
@@ -1150,17 +1156,21 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // provider; every other pick goes through without one, and the chat then asks.
   const { chosen: chosenCloudKeys, setChosen: setCloudKeyChosen } = useCloudKeyChoice(JSON.stringify([
     catalogScopeKey, runtimePin?.key, cloudChatMode, cloudKeyScope,
-    cloudClaudeKeySaved, cloudCodexKeySaved, cloudClaudeKeyDefault, cloudCodexKeyDefault,
+    cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault,
   ]));
   const cloudKeyStates = useMemo(() => {
     if (harnessesActive) return [];
     const listed = new Set(visibleModels.map(cloudKeyProviderOf));
     return [
-      { provider: "claude" as const, isDefault: cloudClaudeKeyDefault, canUse: cloudClaudeKeySaved },
-      { provider: "codex" as const, isDefault: cloudCodexKeyDefault, canUse: cloudCodexKeySaved },
+      { provider: "claude" as const, isDefault: cloudClaudeKeyDefault, status: cloudClaudeKeyStatus },
+      { provider: "codex" as const, isDefault: cloudCodexKeyDefault, status: cloudCodexKeyStatus },
     ].filter((key) => listed.has(key.provider))
-      .map((key) => ({ ...key, chosen: chosenCloudKeys.includes(key.provider) }));
-  }, [chosenCloudKeys, cloudClaudeKeyDefault, cloudClaudeKeySaved, cloudCodexKeyDefault, cloudCodexKeySaved, cloudKeyProviderOf, harnessesActive, visibleModels]);
+      .map((key) => ({
+        ...key,
+        canUse: key.status === "saved" || key.status === "manual",
+        chosen: chosenCloudKeys.includes(key.provider),
+      }));
+  }, [chosenCloudKeys, cloudClaudeKeyDefault, cloudClaudeKeyStatus, cloudCodexKeyDefault, cloudCodexKeyStatus, cloudKeyProviderOf, harnessesActive, visibleModels]);
   const usesChosenCloudKey = useCallback((m: ModelDescriptor) => {
     const provider = cloudKeyProviderOf(m);
     return provider !== null && chosenCloudKeys.includes(provider);

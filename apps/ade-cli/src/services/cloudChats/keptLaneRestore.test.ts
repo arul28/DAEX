@@ -37,7 +37,7 @@ describe("kept lane restore", () => {
   const CLI_BOX = "boxid12345";
   const setup = (options: {
     laneFails?: boolean; chatFailsOnce?: string; alsoOnAnotherMachine?: boolean; asleep?: Asleep; cliOn?: CliBox;
-    notBack?: string;
+    notBack?: string; cliTool?: string;
     originUrl?: string; keptOrigin?: string; provedRepositoryKeys?: (own: string) => readonly string[];
   } = {}) => {
     const steps: string[] = [];
@@ -59,7 +59,10 @@ describe("kept lane restore", () => {
         computer: machineKey === "key-old" ? { state: "deleted", deletedAt: 1, reason: "idle" } : null,
       };
     };
-    const cliCopy = { sessionId: "cli-1", laneId: LANE, kind: "cli", toolType: "claude-code", title: "cli-1", machineKey: "key-box", instanceId: CLI_BOX, updatedAt: 15 };
+    const cliCopy = {
+      sessionId: "cli-1", laneId: LANE, kind: "cli", toolType: options.cliTool ?? "opencode", title: "cli-1",
+      machineKey: "key-box", instanceId: CLI_BOX, updatedAt: 15, cliRoute: { credentialId: "default" },
+    };
     const api = {
       listComputers: async () => [],
       savedSession: async (machineKey: string, sessionId: string) => (options.cliOn && machineKey === cliCopy.machineKey && sessionId === cliCopy.sessionId ? { session: cliCopy } : null),
@@ -113,6 +116,8 @@ describe("kept lane restore", () => {
         return { localLaneId: LANE, keepBackups: false, notBack: options.notBack ?? null };
       },
       hasSession: async (sessionId) => here.has(sessionId),
+      preflightChat: async () => {},
+      preflightCli: async () => {},
       restore: async (args) => {
         if (failing === args.sessionId) {
           failing = null;
@@ -276,10 +281,21 @@ describe("kept lane restore", () => {
     expect([computerDeleted(), keptOnServer()]).toEqual([true, false]);
   });
 
-  it("leaves the sleeping computer intact when a chat cannot use its saved route here", async () => {
-    const { store, project, steps, computerDeleted, keptOnServer } = setup({ asleep: { saved: true } });
-    const target = { ...project, preflightChat: async () => { throw new Error("This key is unavailable"); } };
-    await expect(store.start(target, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/key is unavailable/);
+  it.each(["chat", "cli"])("leaves the sleeping computer intact when a %s cannot use its saved route here", async (kind) => {
+    const { store, project, steps, computerDeleted, keptOnServer } = setup({ asleep: { saved: true }, cliOn: "deleted" });
+    project.preflightChat = async () => {
+      if (kind === "chat") throw new Error("This key is unavailable");
+    };
+    project.preflightCli = async (tool, route) => {
+      if (kind === "cli" && tool === "opencode" && route?.credentialId === "default") throw new Error("This key is unavailable");
+    };
+    await expect(store.start(project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/key is unavailable/);
+    expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
+  });
+
+  it("keeps the sleeping computer when the Codex screen has a route but no resumable history", async () => {
+    const { store, project, steps, computerDeleted, keptOnServer } = setup({ asleep: { saved: true }, cliOn: "deleted", cliTool: "codex" });
+    await expect(store.start(project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/conversation/);
     expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
   });
 

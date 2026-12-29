@@ -657,7 +657,9 @@ function ProviderAccountsView({
         {machineKeys?.error ? (
           <Banner layout="inline" model={{
             id: "provider-key-read", tone: "warning", title: machineKeys.error,
-            actions: [{ label: "Try again", variant: "secondary", onClick: () => void machineKeys.reload() }],
+            actions: [machineKeys.cloudReplacementId || machineKeys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: keySheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void machineKeys.reload() }],
           }} />
         ) : null}
 

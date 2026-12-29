@@ -12,6 +12,12 @@ export function cliOnlySubscriptionSentence(provider: string): string {
     : `Claude subscriptions on ${BRAND.CLOUD_NAME} can only run in a CLI session. Start a Claude CLI session or switch this chat to another model.`;
 }
 
+/** Also recognize a refusal saved by a host before the current wording. */
+export function isCloudSubscriptionRefusal(text: string): boolean {
+  return text.includes(cliOnlySubscriptionSentence("claude")) || text.includes(cliOnlySubscriptionSentence("codex"))
+    || /subscriptions on (?:DAEX|ADE) Cloud can only run in a CLI session/i.test(text);
+}
+
 /** Carry work restrictions across the Cloud boundary independently of who may approve a computer. */
 export function cloudLaunchIsUnattended(request: {
   madeBy?: { kind: string; agent?: string };

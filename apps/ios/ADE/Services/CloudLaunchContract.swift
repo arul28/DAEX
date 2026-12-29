@@ -539,6 +539,11 @@ enum CloudSignInKeyState: Equatable {
 /// Opaque vault revision only. Matches the account server's isCloudKeyVersion.
 struct CloudKeyVersion: Equatable, Sendable {
   let value: String
+  /// Starts and model switches send both fields together. The account server
+  /// verifies this choice before it provisions a computer or starts a turn.
+  var launchFields: [String: String] {
+    ["credentialId": "default", "expectedCloudKeyVersion": value]
+  }
   init?(_ raw: String?) {
     guard let raw, [32, 36, 70].contains(raw.utf8.count),
           raw.range(of: #"\A(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|vault:[a-f0-9]{64})\z"#,
@@ -775,10 +780,7 @@ extension CloudServerClient {
   /// Refusals: `launch_not_waiting`, `free_models_unavailable`, `free_models_consent`.
   func switchLaunchModel(_ launchId: String, provider: String, modelId: String, expectedCloudKeyVersion: CloudKeyVersion? = nil) async throws -> CloudLaunchRecord {
     var fields = ["provider": provider, "modelId": modelId]
-    if let expectedCloudKeyVersion {
-      fields["credentialId"] = "default"
-      fields["expectedCloudKeyVersion"] = expectedCloudKeyVersion.value
-    }
+    for (key, value) in expectedCloudKeyVersion?.launchFields ?? [:] { fields[key] = value }
     let body = try JSONEncoder().encode(fields)
     return try decode(CloudLaunchRecord.self, from: try await send("POST", "cloud/launches/\(segment(launchId))/model", query: Self.launchQuery(), body: body))
   }

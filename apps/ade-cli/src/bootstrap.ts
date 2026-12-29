@@ -5781,6 +5781,11 @@ export async function createAdeRuntime(args: {
         projectConfigService,
         laneService,
         automationService,
+        readCloudKeys: async () => {
+          const baseUrl = getSharedAccountDirectoryBaseUrl();
+          if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
+          return createCloudApiClient({ baseUrl, accessToken: async options => (await getAccountAccessToken(options)) ?? null }).accountSignIns();
+        },
       })
       : null;
 

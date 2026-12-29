@@ -51,7 +51,87 @@ function keyProblem(key: string, label: string): string | null {
   return null;
 }
 
-export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing = false, onSaved, onDeleted, onClose, onCustomEndpoint }: {
+export function ApiKeySheetView(props: Parameters<typeof SharedKeySheet>[0]) {
+  // Pin the choice made on open. A refresh must never turn a Cloud-only
+  // replacement into the ordinary account editor while a key is being typed.
+  const [replacementId] = useState(props.keys.cloudReplacementId);
+  const [access] = useState(props.keys.personalCloudAccess);
+  if (replacementId || access) return <CloudKeyReplacement keys={props.keys} replacementId={replacementId}
+    access={access} onClose={props.onClose} onRepaired={props.onRepaired} />;
+  return <SharedKeySheet {...props} />;
+}
+
+function CloudKeyReplacement({ keys, replacementId, access, onClose, onRepaired }: {
+  keys: ProviderKeyState; replacementId?: string; access?: ProviderKeyState["personalCloudAccess"]; onClose: () => void;
+  onRepaired?: (keyVersion: string) => void;
+}) {
+  const [key, setKey] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const keyRef = useRef<HTMLInputElement>(null);
+  const save = async () => {
+    if (busy || !replacementId) return;
+    const problem = keyProblem(key.trim(), "");
+    if (problem) return setError(problem);
+    setBusy(true);
+    try {
+      const saved = await keys.replaceCloudKey(key.trim(), replacementId);
+      if (saved.keyVersion) onRepaired?.(saved.keyVersion);
+      onClose();
+    } catch (err) {
+      setError(providerActionMessage(err, "Couldn't replace the Cloud key. Reopen its settings to check it."));
+      setBusy(false);
+    }
+  };
+  const changeAccess = async () => {
+    if (busy || !access) return;
+    const confirmed = await confirmDialog({
+      title: access.allowed ? "Remove Cloud access?" : "Share your personal key with Cloud?",
+      message: access.allowed
+        ? "Both keys will stop working on Cloud computers. Your other computers keep their current access."
+        : "All your Cloud computers will receive your personal key. The separate Cloud key takes priority. Automatic use of that key will be off.",
+      confirmLabel: access.allowed ? "Remove access" : "Share personal key",
+    });
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      await keys.changePersonalAccess(access.id, !access.allowed);
+      onClose();
+    } catch (err) {
+      setError(providerActionMessage(err, "Couldn't change Cloud access. Reopen Providers to check the key."));
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }} title={`${BRAND.CLOUD_NAME} key settings`}
+      closeLabel="Close API key" width={480} initialFocusRef={keyRef} dismissible={!busy}
+      actions={[
+        { label: "Cancel", onClick: onClose, disabled: busy, variant: "secondary" },
+        ...(replacementId ? [{ label: "Replace Cloud key", onClick: () => void save(), disabled: busy || !key.trim(), variant: "solid" as const }] : []),
+      ]}>
+      <div className="ade-pv-keysheet">
+        {access ? <>
+          <p className="ade-sif-hint">{access.allowed ? "Your personal key allows Cloud access. Removing access also disables the separate Cloud key."
+            : "Your personal key excludes Cloud. To use the separate Cloud key, you must also allow Cloud computers to receive your personal key."}</p>
+          <button type="button" className="kit-btn" disabled={busy || !!key} onClick={() => void changeAccess()}>
+            {access.allowed ? "Remove Cloud access" : "Review personal key sharing"}
+          </button>
+        </> : null}
+        {replacementId ? <>
+          <p className="ade-sif-hint">Replacing the separate key changes it on all your Cloud computers. Your personal key stays unchanged. Automatic use for new Cloud chats will be off.</p>
+          <label className="ade-sif-field">
+            <span className="ade-sif-label">New {keys.spec.name}</span>
+            <input ref={keyRef} type="password" className="ade-sif-input" data-code="true" data-ph-mask="" autoComplete="off" spellCheck={false}
+              placeholder="Paste your key" disabled={busy} value={key} onChange={(event) => { setKey(event.target.value); setError(null); }} />
+          </label>
+        </> : null}
+        {error ? <p role="alert" className="ade-sif-hint">{error}</p> : null}
+      </div>
+    </Dialog>
+  );
+}
+
+function SharedKeySheet({ keys, placeName, defaultWhere, startReplacing = false, onSaved, onRepaired, onDeleted, onClose, onCustomEndpoint }: {
   keys: ProviderKeyState;
   /** The place in a sentence: "this computer", a computer's name, DAEX Cloud. */
   placeName: string;
@@ -61,6 +141,7 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
   startReplacing?: boolean;
   /** After a key was added, replaced or changed: the key as the host saved it. */
   onSaved?: (saved: AccountProviderKeySummary) => void;
+  onRepaired?: (keyVersion: string) => void;
   onDeleted?: () => void;
   onClose: () => void;
   /** Claude Code and Codex on a computer: a key for a gateway, kept on that computer. */
@@ -95,7 +176,7 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState<"save" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const test = useKeyConnectionTest(keys);
+  const test = useKeyConnectionTest(keys, onRepaired);
   const keyRef = useRef<HTMLInputElement>(null);
 
   const trimmed = key.trim();
@@ -161,7 +242,10 @@ export function ApiKeySheetView({ keys, placeName, defaultWhere, startReplacing 
       keyRef.current?.focus();
       return;
     }
-    void run("save", () => keys.save({ key: trimmed, label, where, useWhenSignedOut: automatic, useForCloudChats }), onSaved, "That key could not be saved.");
+    void run("save", () => keys.save({ key: trimmed, label, where, useWhenSignedOut: automatic, useForCloudChats }), (replacement) => {
+      onSaved?.(replacement);
+      if (replacement.availableOnCloud && !replacement.rejectedAt && replacement.keyVersion) onRepaired?.(replacement.keyVersion);
+    }, "That key could not be saved.");
   };
 
   const remove = async () => {
@@ -373,6 +457,8 @@ export type ProviderApiKeySheetProps = {
    * - `keyStartsChats(place, saved)`, or `providerKeyEligible(saved, true)` for a key the person picked
    */
   onSaved?: (saved: AccountProviderKeySummary) => void;
+  /** Only a successful test or a replacement clears a failed turn. Changing where the existing key is saved never does. */
+  onRepaired?: (keyVersion: string) => void;
   /** After the key was deleted from the account and every computer. */
   onDeleted?: () => void;
 };
@@ -383,7 +469,7 @@ export function ProviderApiKeySheet({ open, ...props }: ProviderApiKeySheetProps
   return open ? <OpenSheet key={`${props.provider}:${props.pin?.key ?? ""}`} {...props} /> : null;
 }
 
-function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSaved, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open">) {
+function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open">) {
   const scope = useSettingsMachineScope();
   const pagePlace = useKeyPlace();
   const samePin = (scope.pin?.key ?? null) === (pin?.key ?? null);
@@ -404,7 +490,7 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
   if (keys.loading || (own && !remote && !thisComputer.settled)) return <ReadingSheet title={NATIVE_KEYS[page].name} onClose={onClose} />;
   // A chat or sign-in link can open this sheet without the provider page.
   // Never initialize it as a new Cloud key when the account hasn't answered.
-  if (keys.error && !keys.saved) {
+  if (keys.error && !keys.saved && !keys.cloudReplacementId && !keys.personalCloudAccess) {
     return (
       <Dialog open onOpenChange={(open) => { if (!open) onClose(); }} title={keys.spec.name} closeLabel="Close API key" width={480}
         actions={[{ label: "Cancel", onClick: onClose, variant: "secondary" }, { label: "Try again", onClick: () => void keys.reload(), variant: "solid" }]}>
@@ -415,7 +501,7 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, onSave
   const placeName = wholeCloud ? BRAND.CLOUD_NAME
     : samePin && !(scope.isThisMachine && isWebClientMode()) ? signInMachineWords(scope.isThisMachine, scope.machineName)
       : remote ? remote.runtimeName || remote.displayName : isWebClientMode() ? "the connected computer" : "this computer";
-  return <ApiKeySheetView keys={keys} placeName={placeName} defaultWhere={defaultWhere} onSaved={onSaved} onDeleted={onDeleted} onClose={onClose} />;
+  return <ApiKeySheetView keys={keys} placeName={placeName} defaultWhere={defaultWhere} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
 }
 
 /** Another computer can take seconds to answer. A quick answer shows nothing in between. */

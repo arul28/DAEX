@@ -8769,6 +8769,12 @@ app.whenReady().then(async () => {
           projectConfigService,
           laneService,
           automationService,
+          readCloudKeys: async () => {
+            const baseUrl = getSharedAccountDirectoryBaseUrl();
+            if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
+            const { createCloudApiClient } = await import("../shared/cloudApiClient");
+            return createCloudApiClient({ baseUrl, accessToken: async options => (await getAccountAccessToken(options)) ?? null }).accountSignIns();
+          },
         })
       : null;
 

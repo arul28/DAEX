@@ -656,7 +656,7 @@ import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { BrowserHandBackBanner, browserHandBackPrompt, latestHandoffCards, useHandoffCardFeed } from "./ToolHandoffCard";
 import { useCloudChatRecovery, useCloudKeyStatus } from "./useCloudChatRecovery";
 import { ChatAccountRecovery } from "./ChatAccountRecovery";
-import { CloudChatRecovery, CloudDraftBilling } from "./CloudChatRecovery";
+import { CloudChatRecovery, CloudDraftBilling, GeminiCloudKeyRecovery } from "./CloudChatRecovery";
 import { ONLY_CLOUD } from "../settings/providers/keys/useAccountProviderKeys";
 const CloudProviderKeySheet = lazy(() => import("../settings/providers/keys/ProviderApiKeySheet").then(m => ({ default: m.ProviderApiKeySheet })));
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
@@ -10649,7 +10649,7 @@ function AgentChatPaneContent({
   const cloudSubscriptionProvider: "claude" | "codex" | null =
     (sessionProvider === "claude" || sessionProvider === "codex")
     && (selectedSessionId || !draftCredentialId || draftCredentialId === "default")
-    && (!activeHarnessPresetId || isProviderSubscriptionSource(sessionProvider, draftLaunchTarget?.source))
+    && (!activeHarnessPresetId || isProviderSubscriptionSource(sessionProvider, activeLaunchTarget?.source))
       ? (sessionProvider === "codex" ? "codex" : "claude")
       : null;
   const cloudDraftBlocked = useRef(false);
@@ -18940,9 +18940,9 @@ function AgentChatPaneContent({
       // the runtime that owns the lane is the one that can read this
       // machine's preset list and key store, so nothing resolved travels.
       ...draftLaunchBrainRef.current,
-      ...(adeCloudModeRef.current && draftCloudKeyRef.current?.provider === provider
+      ...(draftCloudKeyRef.current?.provider === provider
         ? { credentialId: "default", cloudKeyVersion: draftCloudKeyRef.current.version } : {}),
-      ...(adeCloudModeRef.current && provider === "antigravity" && draftGoogleRef.current ? { disableAutomaticApiKey: true } : {}),
+      ...(provider === "antigravity" && draftGoogleRef.current ? { disableAutomaticApiKey: true } : {}),
       // The account the composer's ⋯ menu named. A saved preset or stored key
       // carries its own sign-in, so those win.
       ...(draftAccountId && !draftCloudKeyRef.current && !draftLaunchBrainRef.current.presetId && !draftLaunchBrainRef.current.credentialId
@@ -20678,7 +20678,7 @@ function AgentChatPaneContent({
     // A chat or a CLI session: a draft ADE Cloud can't run never falls through
     // to another machine (`cloudSend.notice` below keeps Send off).
     const cloudSend = adeCloudModeRef.current ? adeCloudSendRef.current : null;
-    if (cloudSend && kind === "chat" && cloudDraftBlocked.current) return;
+    if (kind === "chat" && cloudDraftBlocked.current) return;
     // A picked computer with no copy of the project yet: the tab's machine and its lanes do not apply.
     const copyTarget = cloudSend ? null : draftCopyTargetRef.current;
     if (!cloudSend && !copyTarget && draftMachineUnavailableRef.current) {
@@ -23057,10 +23057,14 @@ function AgentChatPaneContent({
     && (ownCloudInstanceId || isCloudChatPin(chatEffectiveBinding)) ? selectedSession : null;
   const recovery = useCloudChatRecovery({
     session: cloudWorkChat,
-    explicit: Boolean(cloudWorkChat && sessionRoutePick?.sessionId === cloudWorkChat.sessionId && sessionRoutePick.cloudApiKey === sessionProvider),
+    explicit: cloudWorkChat && sessionRoutePick?.sessionId === cloudWorkChat.sessionId && sessionRoutePick.cloudApiKey === sessionProvider
+      ? sessionRoutePick.cloudKeyVersion ?? "unverified" : null,
     visible: isTileVisible,
     provider: sessionProvider,
     nativePick: cloudSubscriptionProvider !== null,
+    machineRoute: Boolean(cloudWorkChat && cloudSubscriptionProvider
+      && (!cloudWorkChat.instanceId || isDefaultProviderInstanceId(cloudWorkChat.instanceId))
+      && connectionsByProvider?.[cloudSubscriptionProvider]?.authMethod === "custom"),
     active: turnActive,
     events: selectedEventsForDisplay,
     authFailure: chatSignInFailure?.eventKey,
@@ -23173,7 +23177,7 @@ function AgentChatPaneContent({
     activeTurnDispatchMode?: AgentChatDispatchSteerMode,
     homeCloud: HomeCloudLaunchOptions | null = null,
   ) => {
-    if (recoveryBlockRef.current) return;
+    if (recoveryBlockRef.current || cloudDraftBlocked.current) return;
     homeHandoffSubmitSeqRef.current += 1;
     // An existing chat can wait behind an earlier send. It belongs to the
     // account at Enter just as much as a first message does.
@@ -26124,6 +26128,7 @@ function AgentChatPaneContent({
   const handleListRetryProviderFailure = useCallback(
     async (failedTurnId: string | null, scheduleId?: string, reviewConsent?: boolean) => {
       if (!selectedSessionId) return "This chat is no longer selected.";
+      if (recoveryBlockRef.current) return recoveryBlockRef.current;
       if (turnActive) return "A turn is already active in this chat. Wait for it to finish before retrying.";
       // Retry runs on the model the composer shows now. A pick after the
       // failure (Gemini refused, Grok chosen) is still deferred to the next
@@ -26853,6 +26858,14 @@ function AgentChatPaneContent({
     return Object.keys(status).length > 0 ? status : null;
   }, [adeCloudModelIds, modelCatalogScopeKey]);
   const adeCloudIndex = adeCloud.index;
+  // A tab already bound to a Cloud computer can create a chat directly on
+  // that host. It needs the same billing decision as a new Cloud launch.
+  const directCloudDraft = !adeCloudMode && !draftCopyPicked && !cursorCloudMode && !devinCloudMode
+    && draftExecutionBinding?.kind === "remote" && isAdeCloudComputer({
+      hostname: draftExecutionBinding.hostname,
+      targetId: draftExecutionBinding.targetId,
+      machineKey: draftMachineKeyByTargetId.get(draftExecutionBinding.targetId) ?? null,
+    }, cloudLaneIndex);
   // Every ADE Cloud computer (a lane's, a CTO home, one made without a lane)
   // is part of ADE Cloud, not a computer to pick: ADE Cloud is one Run on
   // entry (matched by host name or machine key, as every other picker does).
@@ -27606,7 +27619,7 @@ function AgentChatPaneContent({
     && workDraftKind === "chat"
     && !selectedSessionId
     && !draftLaunchTargetIsAutoCreate
-    && !adeCloudMode
+    && !adeCloudMode && !directCloudDraft
     && Boolean(laneId)
     && Boolean(modelId)
     && !constrainedModelSelectionError
@@ -27864,7 +27877,52 @@ function AgentChatPaneContent({
   const launchRunsOnAdeCloud = Boolean(chatLaunch?.cloud != null && (launchAwaitingSession || !selectedSession));
   launchRunsOnAdeCloudRef.current = launchRunsOnAdeCloud;
   const holdCloudFilesOnDevice = (!selectedSessionId && adeCloudMode) || launchRunsOnAdeCloud;
+  const cloudChatDraft = (adeCloudMode || directCloudDraft) && showDraftLaunchControls && !selectedSessionId
+    && !parallelChatMode && workDraftKind !== "cli";
+  const nativeCloudDraft = cloudChatDraft ? cloudSubscriptionProvider : null;
+  // The picker can show both providers even when a different model is selected.
+  const draftKeys = useCloudKeyStatus(cloudChatDraft && isTileVisible ? "draft" : null);
+  const pickerKeys = cloudWorkChat ? recovery : draftKeys;
+  const cloudScopeFor = (provider: string, selectedModel: string) => JSON.stringify([
+    recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, provider, selectedModel, cloudChatDraft, draftAccountId,
+    adeCloudMode ? ["cloud", adeCloud.os, adeCloudSelectedLane?.laneId] : draftExecutionBindingKey,
+  ]);
+  const keySheetScope = cloudScopeFor(sessionProvider, modelId);
+  const googleDraft = cloudChatDraft && sessionProvider === "antigravity" && !activeHarnessPresetId
+    && (!draftCredentialId || draftCredentialId === "default");
+  const billingProvider = googleDraft ? "antigravity" as const : nativeCloudDraft;
+  const draftKeyStatus = billingProvider ? draftKeys[billingProvider] : "unknown";
+  const draftKeyVersion = billingProvider ? draftKeys.versions?.[billingProvider] : undefined;
+  const requestedCloudKey = chosenCloudKey?.scope === keySheetScope;
+  const canUseKey = draftKeyStatus === "manual" || draftKeyStatus === "saved";
+  const pickedCloudKey = requestedCloudKey && !!draftKeyVersion && chosenCloudKey.version === draftKeyVersion && canUseKey;
+  const useCloudKey = requestedCloudKey ? pickedCloudKey : draftKeyStatus === "saved" && !draftAccountId
+    && (!googleDraft || cloudGoogleOverride !== keySheetScope);
+  // A default must be rechecked by the host at launch. Only a one-time
+  // selection is allowed to opt in when that default has since been turned off.
+  draftCloudKeyRef.current = pickedCloudKey && billingProvider ? { provider: billingProvider, version: draftKeyVersion } : null;
+  draftGoogleRef.current = googleDraft && !useCloudKey;
+  const googleKeyBlocked = googleDraft && requestedCloudKey && !pickedCloudKey;
+  const showCloudBilling = Boolean(billingProvider && (useCloudKey || (googleDraft && (canUseKey || googleKeyBlocked))));
+  const directMachineRoute = directCloudDraft && nativeCloudDraft && !draftAccountId && !activeHarnessPresetId
+    && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
+  const cloudClaudeCli = Boolean(nativeCloudDraft && !useCloudKey && (!directMachineRoute || requestedCloudKey));
+  const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
+  const cloudClaudeBlock = !cloudClaudeCli && !googleKeyBlocked ? null : draftKeyStatus === "loading"
+    ? "Checking saved API keys…" : "Choose how to continue above.";
+  cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
+  useEffect(() => {
+    setChosenCloudKey(current => current?.scope === keySheetScope ? current : null);
+    setCloudGoogleOverride(current => current === keySheetScope ? current : null);
+    setCloudKeySheet(current => current?.scope === keySheetScope ? current : null);
+    // A personal key selected before changing computers never opts Cloud in.
+    if (cloudChatDraft && billingProvider && draftLaunchBrainRef.current.credentialId === "default") {
+      draftLaunchBrainRef.current = {};
+      setDraftCredentialId(null);
+    }
+  }, [keySheetScope, cloudChatDraft, billingProvider]);
   const draftSkipsLocalSignIn = launchRunsOnAdeCloud
+    || (directCloudDraft && (Boolean(nativeCloudDraft) || (googleDraft && (useCloudKey || googleKeyBlocked))))
     || (!selectedSessionId && (adeCloudMode || cursorCloudMode || devinCloudMode || draftCopyPicked || isWorkCliLaunchDraft));
   // An open Cursor Cloud or Devin chat runs in its cloud too: this computer's
   // missing login does not hold it off (a failed turn still shows its card).
@@ -27873,6 +27931,9 @@ function AgentChatPaneContent({
     // A chat whose ADE Cloud computer was deleted has no computer to sign in
     // on: its next message goes through the account to a new computer.
     if (!signInProvider || awaitingTerminalSignIn === signInProvider || turnActive || subagentView || chatScope || draftSkipsLocalSignIn || chatComputerDeleted) return null;
+    // Signing in on the computer cannot unblock a subscription in Cloud Chat.
+    // The Cloud strip handles missing, rejected and unselected keys instead.
+    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider) return null;
     const machineKey = activeComposerRuntimeBinding?.key ?? "tab";
     // A failed sign-in asks for a login only when this chat runs on that login:
     // a custom provider or a key brings its own, so the harness's sign-out is
@@ -27894,7 +27955,7 @@ function AgentChatPaneContent({
       return { provider: signInLoginProvider, reason: "no-login", key: `${machineKey}:${signInLoginProvider}:no-login` };
     }
     return null;
-  }, [activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
+  }, [activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
   /**
    * The same card for a draft bound for ADE Cloud, asked of the account's ADE
    * Cloud sign-ins (`useAdeCloudSignInNeed`), not of this computer. Send stays
@@ -27915,47 +27976,6 @@ function AgentChatPaneContent({
     modelId,
     navigate,
   });
-  const cloudChatDraft = adeCloudMode && showDraftLaunchControls && !selectedSessionId
-    && !parallelChatMode && workDraftKind !== "cli";
-  const nativeCloudDraft = cloudChatDraft ? cloudSubscriptionProvider : null;
-  // The picker can show both providers even when a different model is selected.
-  const draftKeys = useCloudKeyStatus(cloudChatDraft && isTileVisible ? "draft" : null);
-  const pickerKeys = cloudWorkChat ? recovery : draftKeys;
-  const cloudScopeFor = (provider: string, selectedModel: string) => JSON.stringify([
-    recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, provider, selectedModel, cloudChatDraft, draftAccountId, adeCloud.os,
-  ]);
-  const keySheetScope = cloudScopeFor(sessionProvider, modelId);
-  const googleDraft = cloudChatDraft && sessionProvider === "antigravity" && !activeHarnessPresetId
-    && (!draftCredentialId || draftCredentialId === "default");
-  const billingProvider = googleDraft ? "antigravity" as const : nativeCloudDraft;
-  const draftKeyStatus = billingProvider ? draftKeys[billingProvider] : "unknown";
-  const draftKeyVersion = billingProvider ? draftKeys.versions?.[billingProvider] : undefined;
-  const requestedCloudKey = chosenCloudKey?.scope === keySheetScope;
-  const canUseKey = draftKeyStatus === "manual" || draftKeyStatus === "saved";
-  const pickedCloudKey = requestedCloudKey && !!draftKeyVersion && chosenCloudKey.version === draftKeyVersion && canUseKey;
-  const useCloudKey = requestedCloudKey ? pickedCloudKey : draftKeyStatus === "saved" && !draftAccountId
-    && (!googleDraft || cloudGoogleOverride !== keySheetScope);
-  // A default must be rechecked by the host at launch. Only a one-time
-  // selection is allowed to opt in when that default has since been turned off.
-  draftCloudKeyRef.current = pickedCloudKey && billingProvider ? { provider: billingProvider, version: draftKeyVersion } : null;
-  draftGoogleRef.current = googleDraft && !useCloudKey;
-  const googleKeyBlocked = googleDraft && requestedCloudKey && !pickedCloudKey;
-  const showCloudBilling = Boolean(billingProvider && (useCloudKey || (googleDraft && (canUseKey || googleKeyBlocked))));
-  const cloudClaudeCli = Boolean(nativeCloudDraft && !useCloudKey);
-  const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
-  const cloudClaudeBlock = !cloudClaudeCli && !googleKeyBlocked ? null : draftKeyStatus === "loading"
-    ? "Checking saved API keys…" : "Choose how to continue above.";
-  cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
-  useEffect(() => {
-    setChosenCloudKey(current => current?.scope === keySheetScope ? current : null);
-    setCloudGoogleOverride(current => current === keySheetScope ? current : null);
-    setCloudKeySheet(current => current?.scope === keySheetScope ? current : null);
-    // A personal key selected before changing computers never opts Cloud in.
-    if (cloudChatDraft && billingProvider && draftLaunchBrainRef.current.credentialId === "default") {
-      draftLaunchBrainRef.current = {};
-      setDraftCredentialId(null);
-    }
-  }, [keySheetScope, cloudChatDraft, billingProvider]);
   // A new chat bound for DAEX Cloud, in Chat mode: its free default comes from
   // the account (its DAEX Cloud sign-ins, the read above; its `freeModels`;
   // DAEX Cloud's model list), never from a computer. ADE Web reads the
@@ -28420,6 +28440,15 @@ function AgentChatPaneContent({
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const primarySignInSlot = useMemo(() => {
     const { provider, reason } = recovery;
+    if (cloudWorkChat && recovery.geminiBlock) {
+      return (
+        <GeminiCloudKeyRecovery
+          title={recovery.geminiBlock}
+          onKey={() => setCloudKeySheet({ provider: "antigravity", scope: keySheetScope })}
+          onSwitchModel={handleListChooseProviderFailureModel}
+        />
+      );
+    }
     if (cloudWorkChat && provider && reason && awaitingTerminalSignIn !== provider) {
       const ready = !chatComputerAway && chatEffectiveBinding && !selectedSessionAwaitingInput;
       return (
@@ -28427,9 +28456,9 @@ function AgentChatPaneContent({
           provider={provider}
           reason={reason}
           keyAction={recovery.availability === "elsewhere" ? "enable" : recovery.availability === "absent" ? "add"
-            : reason === "rejected" || recovery.onKey ? "review" : recovery.ready ? "use" : "manage"}
+            : recovery.reviewKey || reason === "rejected" || recovery.onKey ? "review" : recovery.ready ? "use" : "manage"}
           onKey={() => {
-            if (recovery.ready && reason !== "rejected" && !recovery.onKey) {
+            if (recovery.ready && reason !== "rejected" && !recovery.reviewKey && !recovery.onKey) {
               setSessionRoutePick({ sessionId: cloudWorkChat.sessionId, presetId: null, cloudApiKey: provider, cloudKeyVersion: recovery.versions?.[provider] });
             } else {
               setCloudKeySheet({ provider, scope: keySheetScope });
@@ -31521,15 +31550,14 @@ function AgentChatPaneContent({
             onJumpToThreadComment={requestThreadCommentFocus}
             surfaceMode={surfaceMode}
             fixedModelLabel={selectedSession?.devinCloud ? devinCloudVersionLabel(selectedSession.devinCloud.version) : null}
-            cloudChatMode={Boolean(cloudWorkChat || cloudChatDraft)
-              && ![pickerKeys.claude, pickerKeys.codex].some(status => status === "unknown" || status === "loading")}
+            cloudChatMode={Boolean(cloudWorkChat || cloudChatDraft)}
             cloudKeyScope={JSON.stringify([recoverAccount, draftAccountId, adeCloud.os, pickerKeys.versions])}
             cloudClaudeKeyDefault={pickerKeys.claude === "saved" && cloudChatDraft && !draftAccountId
               || Boolean(recovery.onKey && recovery.provider === "claude" && recovery.ready)}
             cloudCodexKeyDefault={pickerKeys.codex === "saved" && cloudChatDraft && !draftAccountId
               || Boolean(recovery.onKey && recovery.provider === "codex" && recovery.ready)}
-            cloudClaudeKeySaved={pickerKeys.claude === "saved" || pickerKeys.claude === "manual"}
-            cloudCodexKeySaved={pickerKeys.codex === "saved" || pickerKeys.codex === "manual"}
+            cloudClaudeKeyStatus={recovery.reviewProvider === "claude" ? "rejected" : pickerKeys.claude}
+            cloudCodexKeyStatus={recovery.reviewProvider === "codex" ? "rejected" : pickerKeys.codex}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.
@@ -31748,8 +31776,8 @@ function AgentChatPaneContent({
             sendBlockedReason={selectedSession?.sessionId === selectedSessionId && selectedSession?.crossMachineHandoff?.state === "sending"
               ? "This chat is moving. Send your draft when the move finishes."
               : recovery.blocked ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
-            onSendBlocked={cloudClaudePaused ? undefined : handleSendBlocked}
-            sendBlockExempt={cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
+            onSendBlocked={recovery.blocked || cloudClaudePaused ? undefined : handleSendBlocked}
+            sendBlockExempt={recovery.blocked || cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
             launchPromptClipboardEnabled={launchPromptClipboardEnabled}
             launchPromptClipboardNoticeEnabled={launchPromptClipboardNoticeEnabled}
@@ -32879,7 +32907,7 @@ function AgentChatPaneContent({
                         onEditUnprocessedMessage={listEditUnprocessedMessage}
                         onDismissUnprocessedMessage={handleDismissUnprocessedMessage}
                         onReactToMessage={!subagentView && (renderedSession?.identityKey === "cto" || isPersistentIdentitySurface) && !renderedSession?.archivedAt ? handleReactToMessage : undefined}
-                        onRetryProviderFailure={listRetryProviderFailure}
+                        onRetryProviderFailure={recovery.blocked ? undefined : listRetryProviderFailure}
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
                         retriesOnAdeFreeModel={isAdeFreeModelId(modelId)}
@@ -33299,9 +33327,14 @@ function AgentChatPaneContent({
             open
             provider={cloudKeySheet.provider === "claude" ? "anthropic" : cloudKeySheet.provider === "antigravity" ? "antigravity-gemini" : "openai"}
             defaultWhere={ONLY_CLOUD}
-            onSaved={saved => {
-              if (saved.availableOnCloud && !saved.rejectedAt && recovery.onKey) recovery.acknowledgeRepair();
-            }}
+            onRepaired={cloudWorkChat ? (version) => {
+              recovery.acknowledgeRepair(version);
+              // Keep an existing one-time pick on this chat, without choosing
+              // a key for a draft, a different route, or another session.
+              setSessionRoutePick(current => current && current === sessionRoutePick
+                && current.sessionId === cloudWorkChat.sessionId && current.cloudApiKey === cloudKeySheet.provider
+                ? { ...current, cloudKeyVersion: version } : current);
+            } : undefined}
             onClose={() => {
               setCloudKeySheet(null);
               if (cloudWorkChat) recovery.refresh();

@@ -282,6 +282,11 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
 /// Wire summary returned by `ai.listAccountProviderApiKeys`,
 /// `ai.saveAccountProviderApiKey`, and `ai.setProviderApiKeyWhere`.
 struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
+  struct PersonalCloudAccess: Codable, Equatable {
+    let id: String
+    let allowed: Bool
+  }
+
   var provider: String
   var credentialId: String
   var label: String
@@ -297,6 +302,9 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   var useForCloudChats: Bool = false
   var keyVersion: String? = nil
   var settingsIssue: String? = nil
+  var cloudReplacementId: String? = nil
+  var personalCloudAccess: PersonalCloudAccess? = nil
+  var cloudSlotExcluded: Bool? = nil
   var rejectedAt: String? = nil
   var rejectedReason: String? = nil
   /// The computer that answered uses a different key of its own.
@@ -363,7 +371,8 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     case provider, credentialId, label, maskedTail
     case whereScope = "where"
     case availableHere, availableOnCloud
-    case useWhenSignedOut, useForCloudChats, keyVersion, rejectedAt, rejectedReason, settingsIssue
+    case useWhenSignedOut, useForCloudChats, keyVersion, rejectedAt, rejectedReason, settingsIssue, cloudReplacementId
+    case personalCloudAccess, cloudSlotExcluded
     case localDiffers, localKeyHint
   }
 
@@ -413,6 +422,9 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     useForCloudChats = try container.decodeIfPresent(Bool.self, forKey: .useForCloudChats) ?? false
     keyVersion = try container.decodeIfPresent(String.self, forKey: .keyVersion)
     settingsIssue = try container.decodeIfPresent(String.self, forKey: .settingsIssue)
+    cloudReplacementId = try container.decodeIfPresent(String.self, forKey: .cloudReplacementId)
+    personalCloudAccess = try container.decodeIfPresent(PersonalCloudAccess.self, forKey: .personalCloudAccess)
+    cloudSlotExcluded = try container.decodeIfPresent(Bool.self, forKey: .cloudSlotExcluded)
     rejectedAt = try container.decodeIfPresent(String.self, forKey: .rejectedAt)
     rejectedReason = try container.decodeIfPresent(String.self, forKey: .rejectedReason)
     localDiffers = try container.decodeIfPresent(Bool.self, forKey: .localDiffers)
@@ -1527,9 +1539,75 @@ final class AccountProviderKeysStore: ObservableObject {
   func keyReadError(for provider: NativeApiKeyProvider) -> String? {
     guard let issue = keys[provider]?.settingsIssue else { return errorMessage }
     if issue == "separate_cloud_key" {
-      return "Your account has a separate \(Brand.cloudName) key. This computer can't manage it as a shared key."
+      if keys[provider]?.cloudSlotExcluded == true {
+        return "The separate key excludes \(Brand.cloudName). Restore its access before replacing it."
+      }
+      if keys[provider]?.personalCloudAccess?.allowed == false {
+        return "Your personal key excludes \(Brand.cloudName). This also blocks your separate Cloud key."
+      }
+      if keys[provider]?.cloudReplacementId != nil {
+        return "Your account has a separate \(Brand.cloudName) key. You can replace it without changing your personal key."
+      }
+      return "Your account has a separate \(Brand.cloudName) key. To replace it, open Providers on an updated Cloud computer with access to the key."
     }
     return "Couldn't confirm which \(provider.keyName) is saved. Check again before changing it."
+  }
+
+  func changePersonalCloudAccess(provider: NativeApiKeyProvider, access: AccountProviderKeySummary.PersonalCloudAccess,
+                                 using host: ProviderAccountsHost) async -> Bool {
+    let wanted = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
+    guard !busy, loaded, target == wanted, host.providerAccountsConnected, host.canChangeProviderAccounts,
+          host.supportsProviderAccountsAction("ai.setProviderApiKeyWhere"), !access.id.isEmpty,
+          keys[provider]?.settingsIssue == "separate_cloud_key", keys[provider]?.personalCloudAccess == access,
+          keys[provider]?.cloudSlotExcluded != true else { return false }
+    busy = true
+    defer { busy = false }
+    do {
+      let raw = try await host.runProviderAccountsCommand("ai.setProviderApiKeyWhere", args: [
+        "provider": provider.rawValue, "credentialId": "personal-cloud-access",
+        "expectedAccessId": access.id, "allowCloud": !access.allowed,
+      ])
+      let saved = try JSONDecoder().decode(AccountProviderKeySummary.self, from: JSONSerialization.data(withJSONObject: raw))
+      guard target == wanted, currentUserId() == wanted.userId else { return false }
+      await load(using: host)
+      return saved.nativeProvider == provider && saved.settingsIssue == "separate_cloud_key"
+        && saved.personalCloudAccess?.allowed == !access.allowed
+    } catch {
+      if target == wanted && currentUserId() == wanted.userId { await load(using: host) }
+      return false
+    }
+  }
+
+  /// A Cloud-only replacement never uses the default credential or a generic account write.
+  func replaceCloudKey(provider: NativeApiKeyProvider, key: String, replacementId: String, using host: ProviderAccountsHost) async -> Bool {
+    let wanted = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
+    guard !busy, loaded, target == wanted, host.providerAccountsConnected, host.canChangeProviderAccounts,
+          host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey"),
+          keys[provider]?.settingsIssue == "separate_cloud_key", !replacementId.isEmpty,
+          keys[provider]?.cloudSlotExcluded != true, keys[provider]?.personalCloudAccess?.allowed != false,
+          keys[provider]?.cloudReplacementId == replacementId else { return false }
+    busy = true
+    defer { busy = false }
+    do {
+      let raw = try await host.runProviderAccountsCommand("ai.saveAccountProviderApiKey", args: [
+        "provider": provider.rawValue, "credentialId": "cloud-only",
+        "key": key, "expectedCloudReplacementId": replacementId,
+      ])
+      let saved = try JSONDecoder().decode(AccountProviderKeySummary.self, from: JSONSerialization.data(withJSONObject: raw))
+      guard target == wanted, currentUserId() == wanted.userId,
+            saved.nativeProvider == provider, saved.settingsIssue == "separate_cloud_key",
+            saved.availableOnCloud, !saved.useForCloudChats,
+            saved.whereScope == IntegrationWhereScope(whereMode: .only, machines: [IntegrationWhereScope.cloudKey])
+        else { return false }
+      if let user = wanted.userId, user == AccountService.shared.identity?.userId {
+        AccountCloudLaunchStore.shared.confirmKeyVersion(saved.keyVersion, for: provider)
+      }
+      await load(using: host)
+      return true
+    } catch {
+      if target == wanted && currentUserId() == wanted.userId { await load(using: host) }
+      return false
+    }
   }
 
   /// Only a successful list can confirm that adding a key won't replace one.
@@ -1726,7 +1804,12 @@ final class AccountProviderKeysStore: ObservableObject {
       clearDismissals(for: provider)
       await applyWrite(provider, saved, writtenFor: written, using: host)
       let cloudDropped = droppedCloudChats(useForCloudChats.map { $0 && whereScope.allowsCloud }, saved)
-      return droppedManualOnly(useWhenSignedOut, saved) || cloudDropped ? nil : saved
+      guard !droppedManualOnly(useWhenSignedOut, saved), !cloudDropped else { return nil }
+      if saved.availableOnCloud, saved.nativeProvider == provider, let user = written.userId,
+         user == currentUserId(), user == AccountService.shared.identity?.userId {
+        AccountCloudLaunchStore.shared.confirmKeyVersion(saved.keyVersion, for: provider)
+      }
+      return saved
     } catch {
       errorMessage = signInFailureMessage(error)
       return nil
@@ -1780,6 +1863,11 @@ final class AccountProviderKeysStore: ObservableObject {
     defer { busy = false }
     do {
       let result = try await host.testProviderApiKey(provider: provider, credentialId: credentialId)
+      if credentialId == "default", let user = tested.userId, user == currentUserId(),
+         user == AccountService.shared.identity?.userId {
+        let version = result.ok && result.kind == .ok ? result.keyVersion : nil
+        AccountCloudLaunchStore.shared.confirmKeyVersion(version, for: provider)
+      }
       // The page may show another computer by now.
       if target == nil || target == tested { await load(using: host) }
       return result

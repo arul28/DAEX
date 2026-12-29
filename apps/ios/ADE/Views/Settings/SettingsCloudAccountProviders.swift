@@ -1,5 +1,77 @@
 import SwiftUI
 
+struct ProviderKeyReadNotice: View {
+  @ObservedObject var store: AccountProviderKeysStore
+  let provider: NativeApiKeyProvider
+  let host: ProviderAccountsHost?
+  let message: String
+  @State private var reviewing = false
+  @State private var replacementId = ""
+  @State private var key = ""
+  @State private var result: String?
+  @State private var pendingAccess: AccountProviderKeySummary.PersonalCloudAccess?
+  @State private var confirmAccess = false
+
+  var body: some View {
+    let row = store.keys[provider]
+    let canEditAccess = host?.canChangeProviderAccounts == true && store.loaded && row?.settingsIssue == "separate_cloud_key"
+      && row?.cloudSlotExcluded != true && host?.supportsProviderAccountsAction("ai.setProviderApiKeyWhere") == true
+    if canEditAccess, let host, let access = row?.personalCloudAccess {
+      ADESettingsNotice(message: access.allowed ? "Your personal key allows Cloud access." : result ?? message,
+                        tone: .warn, actionTitle: access.allowed ? "Remove Cloud access" : "Review personal key sharing", action: {
+        pendingAccess = access
+        confirmAccess = true
+      })
+      .disabled(store.busy)
+      .alert(pendingAccess?.allowed == true ? "Remove Cloud access?" : "Share your personal key with \(Brand.cloudName)?",
+             isPresented: $confirmAccess) {
+        Button("Cancel", role: .cancel) {}
+        Button(pendingAccess?.allowed == true ? "Remove Cloud access" : "Share personal key") {
+          guard let reviewed = pendingAccess else { return }
+          Task {
+            let saved = await store.changePersonalCloudAccess(provider: provider, access: reviewed, using: host)
+            result = saved ? nil : "Couldn't confirm Cloud access. Check Providers again."
+          }
+        }
+      } message: {
+        Text(pendingAccess?.allowed == true
+          ? "Cloud computers will lose access to both keys. Other computer selections stay the same."
+          : "All your Cloud computers will receive your personal key. The separate key takes priority. Automatic use for new Cloud chats will be off. Other computer selections stay the same.")
+      }
+    }
+    if let host, host.canChangeProviderAccounts, store.loaded, store.keys[provider]?.settingsIssue == "separate_cloud_key",
+       row?.cloudSlotExcluded != true, row?.personalCloudAccess?.allowed != false,
+       let id = store.keys[provider]?.cloudReplacementId, host.supportsProviderAccountsAction("ai.saveAccountProviderApiKey") {
+      ADESettingsNotice(message: result ?? message, tone: .warn, actionTitle: "Replace Cloud key", action: {
+        key = ""
+        replacementId = id
+        reviewing = true
+      })
+      .disabled(store.busy)
+      .alert("Replace \(Brand.cloudName) key?", isPresented: $reviewing) {
+        SecureField("New \(provider.keyName)", text: $key)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+        Button("Cancel", role: .cancel) { key = "" }
+        Button("Replace Cloud key", role: .destructive) {
+          let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+          key = ""
+          Task {
+            let saved = await store.replaceCloudKey(provider: provider, key: value, replacementId: replacementId, using: host)
+            result = saved ? "Cloud key replaced. Automatic use for new Cloud chats is off."
+              : "Couldn't confirm replacement. Check the saved key before trying again."
+          }
+        }
+        .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).count <= 4)
+      } message: {
+        Text("This replaces the separate key on all your Cloud computers. Your personal key stays unchanged. Automatic use for new Cloud chats will be off.")
+      }
+    } else if !canEditAccess || row?.personalCloudAccess?.allowed != false {
+      ADESettingsNotice(message: result ?? message, tone: .crit, actionTitle: "Refresh", action: { Task { await store.load(using: host) } })
+    }
+  }
+}
+
 /// Pure grouping of Cloud computers for `SettingsProviderCloudComputers`:
 /// Awake computers stay at the top; sleeping computers collapse into a
 /// `DisclosureGroup` by default whenever awake computers exist or there are
@@ -175,8 +247,7 @@ struct SettingsCloudNativeApiKeySection: View {
       tint: .amber
     ) {
       if let error = apiKeys.keyReadError(for: nativeProvider) {
-        ADESettingsNotice(message: error, tone: .crit, actionTitle: "Try again",
-          action: { Task { await apiKeys.load(using: host) } })
+        ProviderKeyReadNotice(store: apiKeys, provider: nativeProvider, host: host, message: error)
       }
       ADESettingsRows {
         if apiKeys.loading && summary == nil {

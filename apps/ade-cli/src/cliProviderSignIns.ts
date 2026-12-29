@@ -180,6 +180,9 @@ function apiKeyFor(provider: string, apiKeys: Record<string, unknown>[] | null):
   if (!apiKeys) return { state: "unknown", availableOnCloud: null, useForCloudChats: null, availableHere: null };
   const row = apiKeys.find((key) => key.provider === vendor);
   if (!row) return null;
+  // A separate Cloud slot wins on the server. Its settings cannot be
+  // inferred from the key this computer uses.
+  if (row.settingsIssue) return { state: "unknown", availableOnCloud: null, useForCloudChats: null, availableHere: null };
   return {
     state: text(row.rejectedAt) ? "rejected" : "saved",
     availableOnCloud: row.availableOnCloud === true,
@@ -267,7 +270,7 @@ function initializingWords(percent: unknown, signIn: string | null): string {
 function apiKeyLine(apiKey: Record<string, unknown>): string {
   const key = "API key";
   if (apiKey.state === "rejected") return `${key} refused by the provider. Not used. Replace it in Settings › Providers.`;
-  if (apiKey.state === "unknown") return "API key unknown (the account's key list did not answer).";
+  if (apiKey.state === "unknown") return "Couldn’t confirm the Cloud API key. Check Settings › Providers.";
   return `${key} saved, not tested here · ${!apiKey.availableOnCloud ? "not on Cloud" : apiKey.useForCloudChats ? "default for new interactive Cloud chats" : "Cloud use requires a selection"}`;
 }
 

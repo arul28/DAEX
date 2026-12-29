@@ -15,22 +15,32 @@ import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from ".
  * contract: the saved address moves only once the CLI runs here.
  */
 describe("restoreCloudChat for a CLI", () => {
-  const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
-    v: 1,
-    capsule: { version: 1, source: { provider: "claude", title: "Fix the login page", workGroup: { id: "wg-old", name: "Old group" } }, cli: { toolType: "claude" } },
-  })));
-
-  const setup = (saved: { copy: boolean; moveFails?: boolean; failedReads?: number }) => {
+  const setup = (saved: { copy: boolean; moved?: boolean; moveFails?: boolean; failedReads?: number; activity?: string; screenRevision?: string; capsuleRevision?: string }) => {
+    const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
+      v: 1,
+      cliHistoryRevision: saved.capsuleRevision,
+      capsule: {
+        version: 1,
+        createdAt: "2026-07-01T00:02:00.000Z",
+        source: { provider: "claude", title: "Fix the login page", workGroup: { id: "wg-old", name: "Old group" } },
+        cli: { toolType: "claude", provider: "claude", continuation: "resume", conversation: { kind: "claude-jsonl" } },
+      },
+    })));
     const steps: string[] = [];
     const groups: unknown[] = [];
+    const routes: unknown[] = [];
     const places: unknown[] = [];
     let failedReads = saved.failedReads ?? 0;
     const warnings: string[] = [];
     const api = {
       savedSession: async (machineKey: string) => {
         if (failedReads-- > 0) throw new Error("DAEX Cloud is busy.");
-        return saved.copy && machineKey === "key-old"
-          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading" }, format: "text", text: "$ ready\n" }
+        return saved.copy && machineKey === (saved.moved ? "key-new" : "key-old")
+          ? { session: {
+            kind: "cli", toolType: "claude", title: "Fix the login page", cliRoute: { credentialId: "default", inheritedUnattended: true },
+            workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading",
+            lastActivityAt: saved.activity ?? "2026-07-01T00:01:00.000Z", cliHistoryRevision: saved.screenRevision,
+          }, format: "text", text: "$ ready\n" }
           : null;
       },
       capsuleManifest: async (machineKey: string) => (machineKey === "key-old"
@@ -52,7 +62,8 @@ describe("restoreCloudChat for a CLI", () => {
       adopt: async () => true,
       hold: () => {},
       release: () => {},
-      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown; parentChatId?: unknown; spawnKind?: unknown; startedAt?: unknown; statusNote?: unknown }) => {
+      restoreCli: async (args) => {
+        routes.push(args.cliRoute);
         groups.push(args.workGroup);
         places.push([args.parentChatId, args.spawnKind, args.startedAt, args.statusNote]);
         steps.push(`restore ${args.sessionId} ${args.capsule ? "with capsule" : "fresh"}`);
@@ -60,26 +71,44 @@ describe("restoreCloudChat for a CLI", () => {
       },
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "cli-1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "cli" as const };
-    return { api, steps, groups, places, warnings, run: () => restoreCloudChat(deps, args) };
+    return { api, capsuleBytes, steps, groups, places, routes, warnings, run: () => restoreCloudChat(deps, args) };
   };
 
-  it("falls back to a fresh CLI after an unavailable or corrupt capsule, reporting only the corrupt one", async () => {
+  it("never types into a fresh CLI after an unavailable or corrupt history, reporting only corruption", async () => {
     await withBrainIssueRecorder(async (issues) => {
       const busy = setup({ copy: true });
       busy.api.readCapsulePart = async () => { throw new Error("busy"); };
-      await busy.run();
+      await expect(busy.run()).rejects.toThrow();
+      expect(busy.steps).toEqual([]);
       expect(issues).toEqual([]);
       const damaged = setup({ copy: true });
-      damaged.api.readCapsulePart = async () => Buffer.alloc(capsuleBytes.length);
-      await damaged.run();
-      expect(damaged.steps[0]).toBe("restore cli-1 fresh");
+      damaged.api.readCapsulePart = async () => Buffer.alloc(damaged.capsuleBytes.length);
+      await expect(damaged.run()).rejects.toThrow();
+      expect(damaged.steps).toEqual([]);
       expect(issues).toEqual([["brain", "cloud_restore", "capsule_corrupt"]]);
     });
+  });
+
+  it("neither launches nor moves a CLI when a later screen survived a failed history upload", async () => {
+    const screenRevision = "b".repeat(32);
+    for (const pair of [
+      { screenRevision, capsuleRevision: "a".repeat(32) },
+      { screenRevision, capsuleRevision: "a".repeat(32), moved: true },
+      { screenRevision },
+      { activity: "2026-07-01T00:03:00.000Z" }, // Both saved by an older computer.
+    ]) {
+      const stale = setup({ copy: true, ...pair });
+      await expect(stale.run()).rejects.toThrow();
+      expect(stale.steps).toEqual([]);
+    }
+    const current = setup({ copy: true, screenRevision, capsuleRevision: screenRevision });
+    expect(await current.run()).toMatchObject({ promptSent: true, moved: true });
   });
 
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
     const withCopy = setup({ copy: true });
     expect(await withCopy.run()).toMatchObject({ sessionId: "cli-1", promptSent: true, moved: true });
+    expect(withCopy.routes).toEqual([{ credentialId: "default", inheritedUnattended: true }]);
     expect(withCopy.places).toEqual([["lead-1", "peer", "2026-07-01T00:00:00.000Z", "Reading"]]);
     expect(withCopy.steps).toEqual(["restore cli-1 with capsule", "move key-old/cli-1 -> key-new by newbox1234"]);
 
@@ -96,14 +125,17 @@ describe("restoreCloudChat for a CLI", () => {
   });
 
   it("never brings back the capsule's older Workstream Group when the saved copy can't be read", async () => {
-    // Read on the second try; not readable at all; no copy there, so the capsule's own group stands.
+    const unreadable = setup({ copy: true, failedReads: 2 });
+    await expect(unreadable.run()).rejects.toThrow();
+    expect(unreadable.steps).toEqual([]);
+    // Read on the second try, or no copy there, so the capsule's own group stands.
     const groups: unknown[] = [];
-    for (const saved of [{ copy: true, failedReads: 1 }, { copy: true, failedReads: 2 }, { copy: false }]) {
+    for (const saved of [{ copy: true, failedReads: 1 }, { copy: false }]) {
       const cli = setup(saved);
       await cli.run();
       groups.push(...cli.groups);
     }
-    expect(groups).toEqual([{ id: "wg-1", name: "Group" }, null, undefined]);
+    expect(groups).toEqual([{ id: "wg-1", name: "Group" }, undefined]);
   });
 });
 

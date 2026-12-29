@@ -13683,6 +13683,8 @@ export function createPtyService({
          * provider's own files say.
          */
         neverPrompted?: boolean;
+        /** Only a Cloud restore with an already placed conversation sets this. */
+        requireResume?: boolean;
         signInHold?: CliReopenEntry["signInHold"];
       },
     ): Promise<PtyResumeSessionResult & { neverPrompted?: boolean }> {
@@ -13758,6 +13760,9 @@ export function createPtyService({
       }
 
       const reopensNeverPrompted = neverPrompted || options?.neverPrompted === true;
+      if (options?.requireResume && reopensNeverPrompted) {
+        throw new Error("The saved CLI conversation is missing from the selected sign-in.");
+      }
       const { flight } = getOrCreateResumeFlight(resumableSession, resumeLaunch, args, false, reopensNeverPrompted, undefined, undefined, held ? held.prompt : undefined);
       const created = await flight;
       return {

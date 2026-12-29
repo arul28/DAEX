@@ -583,13 +583,30 @@ export function ChatToCliDialog({
     [currentAccounts, provider],
   );
 
+  // Older Cloud chats could run on a machine-wide key without recording a
+  // credential id on the chat. Do not preselect a different login, or fork
+  // that provider thread under the account that signed in after the failure.
+  const lastTurnUsedKey = useMemo(() => {
+    for (let index = events.length - 1; index >= 0; index--) {
+      const row = events[index]!;
+      if (row.sessionId !== session.sessionId) continue;
+      if (row.event.type === "model_handoff") break;
+      if (row.event.type === "done" && row.event.account?.provider === session.provider) {
+        if (row.event.account.kind === "api_key") return true;
+        // A refused CLI-only retry can report the current subscription even
+        // though no turn was appended to a provider thread on that account.
+        if (row.event.status !== "failed") return false;
+      }
+    }
+    return false;
+  }, [events, session.provider, session.sessionId]);
   const preferredAccount = useMemo(() => {
     // Only this chat's own sign-in is carried over. A chat on an API key, a
     // preset or another provider asks for an explicit choice.
-    if (session.provider !== provider || session.presetId || session.credentialId) return null;
+    if (session.provider !== provider || session.presetId || session.credentialId || lastTurnUsedKey) return null;
     const sourceInstanceId = session.instanceId?.trim() ?? "";
     return usableAccounts.find((account) => sourceInstanceId ? account.id === sourceInstanceId : account.isDefault) ?? null;
-  }, [provider, session.credentialId, session.instanceId, session.presetId, session.provider, usableAccounts]);
+  }, [lastTurnUsedKey, provider, session.credentialId, session.instanceId, session.presetId, session.provider, usableAccounts]);
 
   const selectedAccount = useMemo(
     () => selectedAccountId ? usableAccounts.find(account => account.id === selectedAccountId) ?? null : preferredAccount,
@@ -613,7 +630,7 @@ export function ChatToCliDialog({
   const recovery = session.continuityRecovery;
   const nativeBlockedReason = session.provider !== provider
     ? `This isn\u2019t a ${providerLabel} chat, so its messages carry over as text.`
-    : session.presetId || session.credentialId
+    : session.presetId || session.credentialId || lastTurnUsedKey
       ? `This chat runs on ${session.presetId ? "a preset" : "an API key"}, so its messages carry over as text.`
       : recovery?.state === "required" && recovery.provider === provider
         ? `The original ${providerLabel} session can\u2019t be opened. The messages saved in this chat carry over as text.`
@@ -849,7 +866,7 @@ export function ChatToCliDialog({
   const tabStopId = selectedAccount?.id ?? usableAccounts[0]?.id ?? null;
 
   // The chat's own key or preset is not an account, so it never picks one.
-  const keySource = session.presetId ? "preset" : session.credentialId ? "API key" : null;
+  const keySource = session.presetId ? "preset" : session.credentialId || lastTurnUsedKey ? "API key" : null;
 
   const hasNotice = Boolean(launchError) || blockerMessages.length > 0;
   const headingClass = "m-0 font-sans text-[12px] font-semibold text-fg";

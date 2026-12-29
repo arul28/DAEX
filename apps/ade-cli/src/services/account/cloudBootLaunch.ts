@@ -928,6 +928,19 @@ function beginLaunchSignIn(
       }
       return signal.aborted || cancelled === true;
     };
+    const syncLogin = async () => {
+      if (!deps.waitForProviderLoginSync || signal.aborted) return;
+      const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
+      await withTimeout(
+        deps.waitForProviderLoginSync(target.provider).catch((error: unknown) => {
+          deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
+            launchId: deps.launchId, provider: target.provider, error: errorText(error),
+          });
+        }),
+        syncWaitMs,
+      );
+      if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
+    };
     if (isNativeSdkChat) {
       const controls = target.switchedFrom ? undefined : launch?.chat?.create;
       // A continued chat restores on its saved route only (`continueChat` names no account), so a named
@@ -946,22 +959,17 @@ function beginLaunchSignIn(
           if (!signal.aborted) storedKey = credentialId;
         },
       };
-      const initial = deps.providerReady
+      // A wake request often has only the model. The key or preset lives
+      // in the saved chat. Sync it before restore, but never probe the
+      // machine's unrelated default subscription in its place.
+      const savedRoute = request.continueChat && !route.credentialId && !route.presetId && !route.cloudKeyVersion;
+      const initial = !savedRoute && deps.providerReady
         ? await deps.providerReady(target.provider, { ...route, fresh: true, model: target.modelId })
         : "missing";
       let result = initial;
       if (initial !== "ready" && deps.waitForProviderLoginSync && !signal.aborted) {
-        const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
-        await withTimeout(
-          deps.waitForProviderLoginSync(target.provider).catch((error: unknown) => {
-            deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
-              launchId: deps.launchId, provider: target.provider, error: errorText(error),
-            });
-          }),
-          syncWaitMs,
-        );
-        if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
-        if (deps.providerReady) {
+        await syncLogin();
+        if (!savedRoute && deps.providerReady) {
           result = await deps.providerReady(target.provider, { ...route, fresh: true, model: target.modelId });
         }
       }
@@ -990,12 +998,37 @@ function beginLaunchSignIn(
           const refusal = unattendedCloudCliRefusal(target.provider, controls);
           if (refusal) throw new Error(refusal);
         }
+        // A continued CLI or Gemini chat can need an interactive sign-in.
+        // Probe the saved route before offering one, without copying a key
+        // choice onto a switched model. Restore reads the authoritative row.
+        let presetId = controls?.presetId;
+        let credentialId = request.chat?.credentialId ?? controls?.credentialId;
+        const pending = request.continueChat;
+        if (pending && !target.switchedFrom && !credentialId && !presetId && !controls?.instanceId) {
+          const readRoute = async () => {
+            const api = deps.api();
+            if (!api) return null;
+            const { machineKey, chatId } = pending;
+            if (pending.kind === "cli") {
+              const copy = await api.savedSession(machineKey, chatId);
+              return copy?.session.toolType === target.provider ? copy.session.cliRoute : null;
+            }
+            const copy = await api.savedChat({ machineKey, chatId, limit: 1 });
+            return copy?.chat.provider === target.provider ? copy.chat.settings : null;
+          };
+          const route = await withTimeout(readRoute(), Math.max(0, Math.min(5_000, deadline - Date.now())));
+          if (signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
+          if (route?.requiresLocalKey) throw new Error("Choose a sign-in on this computer before continuing.");
+          presetId = route?.presetId ?? undefined;
+          credentialId = route?.credentialId ?? undefined;
+          if (credentialId || presetId) await syncLogin();
+        }
         storedKey = undefined;
         const outcome: SignInWait = await waitForProviderSignIn(deps, target.provider, signInReport,
           startStages, sleep, target.modelId, Math.max(0, deadline - Date.now()), signal, {
             ...keyRoute(),
             cli: cliRoute,
-            presetId: controls?.presetId, credentialId: request.chat?.credentialId ?? controls?.credentialId, instanceId: controls?.instanceId,
+            presetId, credentialId, instanceId: controls?.instanceId,
             useStoredKey: !allowNewKey || switches > 0 ? undefined : (credentialId) => {
               // Launch on the route that actually passed readiness, even when the key arrived mid-wait.
               if (!signal.aborted) storedKey = credentialId;
@@ -1020,18 +1053,7 @@ function beginLaunchSignIn(
           request.chat.fast = false;
           if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex")) {
             storedKey = undefined;
-            if (deps.waitForProviderLoginSync) {
-              const syncWaitMs = Math.max(0, Math.min(INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, deadline - Date.now()));
-              await withTimeout(
-                deps.waitForProviderLoginSync(target.provider).catch((error: unknown) => {
-                  deps.logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", {
-                    launchId: deps.launchId, provider: target.provider, error: errorText(error),
-                  });
-                }),
-                syncWaitMs,
-              );
-              if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
-            }
+            await syncLogin();
             const nextState = await providerReady(target.provider, {
               fresh: true,
               cli: false,

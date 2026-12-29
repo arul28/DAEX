@@ -3663,7 +3663,8 @@ describe("ptyService", () => {
       vi.useFakeTimers();
       try {
         const { service, mockPty } = createHarness();
-        const { ptyId, sessionId } = await service.create(claudeWithInitialInput("Review the diff"));
+        const draft = "Dark mode looks wrong compared to light mode";
+        const { ptyId, sessionId } = await service.create(claudeWithInitialInput(draft));
         const draw = async (screen: string) => {
           mockPty._emitter.emit("data", "\x1b[2J\x1b[H" + screen);
           await vi.advanceTimersByTimeAsync(1_500);
@@ -3685,9 +3686,13 @@ describe("ptyService", () => {
           expect(vi.mocked(mockPty.write).mock.calls).toEqual([["\x1b[B"], ["\r"]]);
           vi.mocked(mockPty.write).mockClear();
         }
+        // Claude echoes the draft before Enter. Its text is not a theme menu.
+        vi.mocked(mockPty.write).mockImplementation((data) => {
+          if (data === draft) mockPty._emitter.emit("data", `\x1b[2J\x1b[H❯ ${draft}`);
+        });
         mockPty._emitter.emit("data", "\x1b[2J\x1b[H❯ ");
         await vi.advanceTimersByTimeAsync(21_000);
-        expect(vi.mocked(mockPty.write).mock.calls).toEqual([["\x05"], ["\x15"], ["Review the diff"], ["\r"]]);
+        expect(vi.mocked(mockPty.write).mock.calls).toEqual([["\x05"], ["\x15"], [draft], ["\r"]]);
       } finally {
         vi.useRealTimers();
       }

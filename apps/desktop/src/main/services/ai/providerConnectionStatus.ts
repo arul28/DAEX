@@ -19,7 +19,7 @@ import {
   type ProviderAccountIdentity,
 } from "../usage/providerAccountIdentity";
 import { antigravityAccountLabel } from "./antigravityStatusEmail";
-import { readAntigravitySettings } from "./antigravityAuth";
+import { peekAntigravityKeyringPresent, readAntigravitySettings } from "./antigravityAuth";
 import { getAllApiKeys } from "./apiKeyStore";
 import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
@@ -40,6 +40,7 @@ import {
 } from "../../../shared/acpProviderMetadata";
 import { codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
 import { claudeApiKeyHelperConfigured, claudeRouteSettings, claudeRouteSettingsSync, customAnthropicEndpoint } from "./claudeApiKeyHelper";
+import { claudeRouteAllowed } from "../bots/unattendedClaude";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isLiveLockTimeout, pinnedToolForProvider, pinnedToolState } from "./pinnedProviderTools";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
@@ -369,14 +370,14 @@ export async function buildProviderConnections(
   const checkedAt = nowIso();
   const claudeCli = cliStatuses.find((entry) => entry.cli === "claude") ?? null;
   const codexCli = cliStatuses.find((entry) => entry.cli === "codex") ?? null;
-  const [claudeLocalCreds, accountIdentities, codexAuthFile, claudeApiKeyHelper, codexCustomRoute] = await Promise.all([
+  const [claudeLocalCreds, accountIdentities, codexAuthFile, claudeSettings, codexCustomRoute] = await Promise.all([
     readClaudeFileLogin(baseClaudeLoginHome()),
     // The same reader the usage poller uses, so Settings > Providers and the
     // Limits cards can never name two different accounts for one provider. It
     // is total by construction, so there is no catch here.
     resolveProviderAccounts(),
     codexAuthFilePresent(process.env),
-    claudeApiKeyHelperConfigured(process.env, options?.projectRoot),
+    claudeRouteSettings(process.env, options?.projectRoot),
     codexCustomProviderRouteConfigured(process.env),
   ]);
   const signedInAccounts = options?.signedInAccountProviders ?? null;
@@ -403,12 +404,17 @@ export async function buildProviderConnections(
     ? await probeClaudeKeychainLogin(baseClaudeLoginHome())
     : null;
   const claudeLocalSource = claudeDefaultCreds ?? (claudeKeychain === "present" ? { source: "macos-keychain" as const } : null);
-  const claudeEnvAuth = claudeAuthEnvPresent(process.env);
+  // Reflect the settings-file route the launch host actually uses. A shell
+  // key alone must not make an unbound Cloud subscription look runnable.
+  const claudeCustom = claudeRouteAllowed({
+    ...process.env, ANTHROPIC_API_KEY: undefined, ANTHROPIC_AUTH_TOKEN: undefined, ...claudeSettings.env,
+  }, claudeSettings.helper === true);
+  const claudeEnvAuth = claudeAuthEnvPresent({ ...process.env, ...claudeSettings.env });
   const claudeSavedLogin = Boolean(claudeLocalSource) || claudeEnvAuth || signedInAccounts?.has("claude") === true;
   // A helper alone keeps Claude usable, but the read cannot say whether its
   // key works, so the tile reads "Unknown" until a chat or a Re-check runs it.
-  const claudeHelperOnly = claudeApiKeyHelper && !claudeSavedLogin;
-  const claudeDiskEvidence = claudeSavedLogin || claudeApiKeyHelper;
+  const claudeHelperOnly = claudeSettings.helper && !claudeSavedLogin;
+  const claudeDiskEvidence = claudeSavedLogin || claudeCustom;
   // Codex keeps the file and reports a local login even after account/read
   // says it was revoked. Other accounts on the machine still count.
   const ignoreBaseLogin = (provider: string) => provider === "codex"
@@ -597,11 +603,10 @@ export async function buildProviderConnections(
 
   // A healthy executable and a saved key say nothing about a subscription.
   // The method is a routing hint for Leads, never evidence of a passed test.
-  if (claude.signInState === "signed-in") {
-    claude.authMethod = claudeApiKeyHelper || customAnthropicEndpoint(process.env.ANTHROPIC_BASE_URL)
-      || /^(1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_USE_BEDROCK?.trim() ?? "")
-      || /^(1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_USE_VERTEX?.trim() ?? "") ? "custom"
-      : process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim() ? "api_key"
+  if (claudeCustom) {
+    claude.authMethod = "custom";
+  } else if (claude.signInState === "signed-in") {
+    claude.authMethod = process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_AUTH_TOKEN?.trim() ? "api_key"
       : claudeLocalSource || claude.accountPlan || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() ? "subscription" : "unknown";
   }
   if (codex.signInState === "signed-in") {
@@ -905,11 +910,14 @@ export async function buildProviderConnections(
         : authAvailable ? "signed-in" : "signed-out",
     };
     if (provider === "antigravity" && authAvailable) {
-      const method = readAntigravitySettings().method;
+      const method = readAntigravitySettings().method ?? (peekAntigravityKeyringPresent() ? "oauth-personal" : null);
       status.authMethod = method === "gemini-api-key" ? "api_key" : method === "agent-platform" ? "custom"
         : method === "oauth-personal" || method === "oauth-business" ? "google" : "unknown";
       const { accountEmail } = antigravityAccountLabel(true, method, true);
-      if (accountEmail) status.accountEmail = accountEmail;
+      if (accountEmail) {
+        status.accountEmail = accountEmail;
+        status.authMethod = "google";
+      }
     }
     applyRuntimeHealth(status, health);
     // Kimi's Windows binary runs every command through Git Bash, and its chat

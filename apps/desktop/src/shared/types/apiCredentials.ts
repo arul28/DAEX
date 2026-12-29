@@ -87,6 +87,11 @@ export function cloudProviderKeyEligible(settings: Partial<ProviderKeySettings>,
 export type AccountProviderKeySummary = ProviderKeySettings & {
   /** A key exists, but this host cannot safely present it as a single editable key. */
   settingsIssue?: "unreadable" | "separate_cloud_key";
+  /** Opaque account and revision check for a separate, replaceable Cloud slot. */
+  cloudReplacementId?: string;
+  /** Controls only the Cloud entry on the personal key's computer list. */
+  personalCloudAccess?: { id: string; allowed: boolean };
+  cloudSlotExcluded?: boolean;
   provider: NativeKeyProvider;
   credentialId: "default";
   label: string;
@@ -99,7 +104,7 @@ export type AccountProviderKeySummary = ProviderKeySettings & {
   /** Masked tail of that local default, never the credential. */
   localKeyHint?: string | null;
 };
-export type AccountProviderKeyWhereArgs = {
+type SharedProviderKeyWhereArgs = {
   useWhenSignedOut?: boolean;
   useForCloudChats?: boolean;
   /** Required when enabling Cloud billing for an existing key. */
@@ -108,7 +113,12 @@ export type AccountProviderKeyWhereArgs = {
   credentialId?: "default";
   where: WhereScope;
 };
-export type AccountProviderKeySaveArgs = Omit<AccountProviderKeyWhereArgs, "expectedKeyVersion"> & { key: string; label?: string };
+export type AccountProviderKeyWhereArgs = SharedProviderKeyWhereArgs
+  | { provider: NativeKeyProvider; credentialId: "personal-cloud-access"; expectedAccessId: string; allowCloud: boolean };
+export type AccountProviderKeySaveArgs =
+  | (Omit<SharedProviderKeyWhereArgs, "expectedKeyVersion"> & { key: string; label?: string })
+  // A distinct id makes an older host reject this request before any default-key write.
+  | { provider: NativeKeyProvider; credentialId: "cloud-only"; expectedCloudReplacementId: string; key: string };
 
 /** The id used by the legacy one-key-per-provider store. */
 export const DEFAULT_API_CREDENTIAL_ID = "default";

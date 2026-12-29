@@ -32,8 +32,6 @@ import { whereAllowsMachine } from "../../../shared/whereScope";
 import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
-  applyAntigravityKey,
-  applyCodexKey,
   applyQwenKey,
   appliedEntryState,
   appliedEntryUnchanged,
@@ -853,11 +851,9 @@ export function createApplyPass(s: SyncShared) {
         if (policy.copilot && applyCopilot(vault, state, place, want, have, pickedBefore, noteSwitch)) changed.add(provider);
         continue;
       }
-      // Finish retiring an old token before considering a key for this place.
-      // A native token (including a changed copy) wins on the next pass.
-      if (provider === "antigravity" && have && !isSavedKeySource(have.source)) want = null;
-      // Codex, Qwen and Antigravity each require a file or a method selector.
-      const fileLess = want?.kind === "key" && want.provider !== "codex" && want.provider !== "qwen" && want.provider !== "antigravity";
+      // Qwen is the only saved key installed into a provider settings file.
+      // Old Codex and Gemini installations flow through removal below.
+      const fileLess = want?.kind === "key" && want.provider !== "qwen";
       if (!want || fileLess) {
         applyStates.set(place, { state: want ? "key" : "none", key: want ? "key" : null });
         if (!have) continue;
@@ -892,7 +888,6 @@ export function createApplyPass(s: SyncShared) {
       const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
       if (
         have
-        && provider !== "antigravity" // An OAuth login can appear without changing settings.json.
         && have.source === wantSource
         && have.contentHash === want.contentHash
         && Boolean(have.owned) === owned
@@ -937,34 +932,9 @@ export function createApplyPass(s: SyncShared) {
       }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
-        if (want.provider === "antigravity") {
-          const applied = await applyAntigravityKey(wantSource, want.token, ctx, have, now());
-          if (!applied) {
-            // A native login takes precedence. An unreadable keyring alone
-            // never displaces an existing key selection.
-            // Withdraw only our selector, never the CLI's own sign-in.
-            applyStates.set(place, { state: "kept_local", key: "key" });
-            if (have) {
-              try {
-                await removeCopy(have, place, "local_sign_in");
-                delete state.applied[place];
-                changed.add(provider);
-              } catch (error) {
-                deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException).code });
-              }
-            }
-            continue;
-          }
-          if (applied.ok && applied.entry === have) {
-            applyStates.set(place, { state: "key", key: "key" });
-            continue;
-          }
-          result = applied;
-        } else {
-          result = want.provider === "qwen"
-            ? applyQwenKey(wantSource, want.token, ctx, have, now())
-            : applyCodexKey(wantSource, want.token, ctx, have, now());
-        }
+        result = want.provider === "qwen"
+          ? applyQwenKey(wantSource, want.token, ctx, have, now())
+          : { ok: false, reason: "refused_path" };
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
         result = payload && payload.provider === provider
@@ -1034,7 +1004,7 @@ export function createApplyPass(s: SyncShared) {
         // An old value apply set here leaves.
         // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
         const token = spec.id === "copilot" || spec.id === "qwen"
-          || (spec.id === "antigravity" && applyStates.get("antigravity")?.state !== "key") ? null
+          || spec.id === "codex" || spec.id === "antigravity" || spec.id === "claude" ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);

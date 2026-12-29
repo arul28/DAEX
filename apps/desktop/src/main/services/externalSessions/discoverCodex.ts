@@ -642,13 +642,26 @@ export async function findCodexRolloutPathBySessionIdAsync(
   sessionId: string,
   args: ExternalSessionDiscoveryArgs = {},
 ): Promise<string | null> {
+  return lookupCodexRollout(sessionId, codexHomeDir(args));
+}
+
+async function lookupCodexRollout(
+  sessionId: string,
+  home: string,
+  resume?: { createdAt: number | null },
+): Promise<string | null> {
   const lookupId = sessionId.trim();
   if (!lookupId) return null;
-  const sessionsDir = path.join(codexHomeDir(args), "sessions");
+  const sessionsDir = path.join(home, "sessions");
+  // UUIDv7 gives the earliest possible creation day (allow a timezone
+  // boundary). A restore can put another copy on any later day.
+  const firstDay = resume?.createdAt == null ? null
+    : new Date(resume.createdAt - 86_400_000).toISOString().slice(0, 10);
   const readDir = async (directory: string): Promise<fs.Dirent[]> => {
     try {
       return await fs.promises.readdir(directory, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (resume) throw error;
       return [];
     }
   };
@@ -663,10 +676,13 @@ export async function findCodexRolloutPathBySessionIdAsync(
   const matches: Array<{ filePath: string; mtimeMs: number }> = [];
   let scannedEntries = 0;
   for (const year of await sortedDirs(sessionsDir, /^\d{4}$/u)) {
+    if (firstDay && year < firstDay.slice(0, 4)) break;
     const yearDir = path.join(sessionsDir, year);
     for (const month of await sortedDirs(yearDir, /^\d{2}$/u)) {
+      if (firstDay && `${year}-${month}` < firstDay.slice(0, 7)) break;
       const monthDir = path.join(yearDir, month);
       for (const day of await sortedDirs(monthDir, /^\d{2}$/u)) {
+        if (firstDay && `${year}-${month}-${day}` < firstDay) break;
         const dayDir = path.join(monthDir, day);
         for (const entry of await readDir(dayDir)) {
           scannedEntries += 1;
@@ -680,8 +696,9 @@ export async function findCodexRolloutPathBySessionIdAsync(
           try {
             const stat = await fs.promises.stat(filePath);
             matches.push({ filePath, mtimeMs: stat.mtimeMs });
-          } catch {
+          } catch (error) {
             // A rollout can be pruned while its directory is being scanned.
+            if (resume) throw error;
           }
         }
         if (scannedEntries > 10_000) break;
@@ -691,7 +708,15 @@ export async function findCodexRolloutPathBySessionIdAsync(
     if (scannedEntries > 10_000) break;
   }
   matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // An incomplete search or a tie has no safe winner. Let the caller
+  // recover from the transcript instead of reviving an arbitrary copy.
+  if (resume && (scannedEntries > 10_000 || (matches.length > 1 && matches[0]!.mtimeMs === matches[1]!.mtimeMs))) return null;
   return matches[0]?.filePath ?? null;
+}
+
+export function codexRolloutStartsWithThread(prefix: string, threadId: string): boolean {
+  const first = safeParseJson(prefix.split("\n", 1)[0] ?? "");
+  return parseCodexSessionMetaFromRecord(first)?.id === threadId;
 }
 
 /**
@@ -703,10 +728,10 @@ export async function findCodexRolloutPathBySessionIdAsync(
 export async function verifiedCodexResumePath(
   threadId: string,
   codexHome: string,
-  dayHint?: string | null,
+  createdAt: number | null,
 ): Promise<string | null> {
   try {
-    const file = dayHint ?? await findCodexRolloutPathBySessionIdAsync(threadId, { env: { CODEX_HOME: codexHome } });
+    const file = await lookupCodexRollout(threadId, codexHome, { createdAt });
     if (!file || !matchesCodexLookup(path.basename(file), threadId)) return null;
     const [root, actual, stat] = await Promise.all([
       fs.promises.realpath(codexHome), fs.promises.realpath(file), fs.promises.lstat(file),
@@ -730,8 +755,7 @@ export async function verifiedCodexResumePath(
         await handle.close();
       }
     }
-    const first = safeParseJson(prefix.split("\n", 1)[0] ?? "");
-    return parseCodexSessionMetaFromRecord(first)?.id === threadId ? actual : null;
+    return codexRolloutStartsWithThread(prefix, threadId) ? actual : null;
   } catch {
     // An unreadable or concurrently removed rollout is never a resume target.
     return null;
