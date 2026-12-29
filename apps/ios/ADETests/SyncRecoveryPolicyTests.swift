@@ -2903,4 +2903,64 @@ extension SyncRecoveryPolicyTests {
     let real = SyncDomainStatus(phase: .failed, lastError: "The host sent an unreadable work session list.")
     XCTAssertNotNil(real.inlineHydrationFailureNotice(for: .work))
   }
+
+  func testIdempotentChatDeleteRetryContract() async throws {
+    let lostReply = NSError(
+      domain: "ADE", code: 24,
+      userInfo: [NSLocalizedDescriptionKey: "Connection lost — outcome unknown.", "ADEErrorCode": "connection_lost_outcome_unknown"]
+    )
+    let disconnected = NSError(
+      domain: "ADE", code: 15,
+      userInfo: [NSLocalizedDescriptionKey: "Not connected.", "ADEErrorCode": "not_connected"]
+    )
+    let ownershipChanged = NSError(
+      domain: "ADE", code: 50,
+      userInfo: [NSLocalizedDescriptionKey: "This Lead moved to another lane."]
+    )
+
+    // 1. Reconciled Recently Deleted entry succeeds without replaying chat.delete.
+    var sendAttempts = 0
+    var preflightCalls = 0
+    try await performIdempotentChatDelete(
+      retryWaitsMs: [10, 20, 30], sleep: { _ in },
+      beforeRetry: { preflightCalls += 1; return .alreadyDeleted },
+      send: { sendAttempts += 1; throw lostReply }
+    )
+    XCTAssertEqual(sendAttempts, 1)
+    XCTAssertEqual(preflightCalls, 1)
+
+    // 2. Transient disconnect inside preflight retries across backoff slots, then replays.
+    sendAttempts = 0
+    preflightCalls = 0
+    try await performIdempotentChatDelete(
+      retryWaitsMs: [10, 20, 30], sleep: { _ in },
+      beforeRetry: {
+        preflightCalls += 1
+        if preflightCalls == 1 { throw disconnected }
+        return .proceed
+      },
+      send: {
+        sendAttempts += 1
+        if sendAttempts == 1 { throw lostReply }
+      }
+    )
+    XCTAssertEqual(preflightCalls, 2)
+    XCTAssertEqual(sendAttempts, 2)
+
+    // 3. Non-retryable verification error (code 50) aborts immediately without burning retries.
+    sendAttempts = 0
+    preflightCalls = 0
+    do {
+      try await performIdempotentChatDelete(
+        retryWaitsMs: [10, 20, 30], sleep: { _ in },
+        beforeRetry: { preflightCalls += 1; throw ownershipChanged },
+        send: { sendAttempts += 1; throw lostReply }
+      )
+      XCTFail("Expected non-retryable verification error to abort replay.")
+    } catch {
+      XCTAssertEqual((error as NSError).code, 50)
+    }
+    XCTAssertEqual(sendAttempts, 1)
+    XCTAssertEqual(preflightCalls, 1)
+  }
 }

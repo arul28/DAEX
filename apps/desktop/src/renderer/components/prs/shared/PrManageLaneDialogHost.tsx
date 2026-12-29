@@ -84,9 +84,10 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
   const cloud = useCloudLaneDelete();
   const deleteTargets = useLaneDeleteTargets(lane, runtimePin);
   const runDelete = useLaneDeleteRun();
-  const handleDelete = useCallback(async (picks: LaneDeletePick[]) => {
-    return await runDelete(picks, undefined, { preflight: true, inlineFailures: true });
-  }, [runDelete]);
+  const handleDelete = useCallback((picks: LaneDeletePick[]) => {
+    onOpenChange(false);
+    void runDelete(picks);
+  }, [onOpenChange, runDelete]);
 
   const cloudLaneIds = useMemo(
     () => (lane && cloud.isCloudLane(runtimePinRef.current, lane.id) ? new Set([lane.id]) : null),

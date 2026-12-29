@@ -129,9 +129,10 @@ export const WorkManageLaneDialogHost = memo(function WorkManageLaneDialogHost({
   const cloud = useCloudLaneDelete();
   const deleteTargets = useLaneDeleteTargets(lane, runtimePin);
   const runDelete = useLaneDeleteRun();
-  const handleDelete = useCallback(async (picks: LaneDeletePick[]) => {
-    return await runDelete(picks, undefined, { preflight: true, inlineFailures: true });
-  }, [runDelete]);
+  const handleDelete = useCallback((picks: LaneDeletePick[]) => {
+    onClose();
+    void runDelete(picks);
+  }, [onClose, runDelete]);
 
   const cloudLaneIds = useMemo(
     () => (lane && cloud.isCloudLane(runtimePinRef.current, lane.id) ? new Set([lane.id]) : null),

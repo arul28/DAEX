@@ -1583,32 +1583,22 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   }, [active, activeProjectRoot, appStore, moveAwayFromDeletingLanes, queueLaneDeleteRefresh, setDeleteProgressByLaneId]);
 
   const runLaneDelete = useLaneDeleteRun();
-  const deleteLanes = async (picks: LaneDeletePick[]) => {
+  const deleteLanes = (picks: LaneDeletePick[]) => {
+    // Close the dialog before any async work: each lane's row shows that it goes, a toast says how it
+    // ended, and the person can leave the page meanwhile.
+    setManageOpen(false);
+    setForeignManageKey(null);
+    setLaneActionBusy(false);
+    setLaneActionStatus(null);
     setLaneActionError(null);
+    setMultiSelectedLaneIds(EMPTY_LANE_ID_SET);
     const laneIds = picks.map((pick) => pick.target.key);
     completedLaneDeleteRefreshesRef.current = new Set(
       Array.from(completedLaneDeleteRefreshesRef.current).filter((laneId) => !laneIds.includes(laneId)),
     );
     laneDeleteWarningMessagesRef.current.clear();
-    const result = await runLaneDelete(picks, undefined, { preflight: true, inlineFailures: true });
-    const deletedKeys = result.outcomes.filter((outcome) => outcome.deleted).map((outcome) => outcome.pick.target.key);
-    if (deletedKeys.length) {
-      moveAwayFromDeletingLanes(deletedKeys);
-      setMultiSelectedLaneIds((prev) => {
-        if (!prev.size) return prev;
-        const next = new Set(prev);
-        for (const key of deletedKeys) next.delete(key);
-        return next.size ? next : EMPTY_LANE_ID_SET;
-      });
-    }
-    if (result.done) {
-      setManageOpen(false);
-      setForeignManageKey(null);
-      setLaneActionBusy(false);
-      setLaneActionStatus(null);
-      setMultiSelectedLaneIds(EMPTY_LANE_ID_SET);
-    }
-    return result;
+    moveAwayFromDeletingLanes(laneIds);
+    void runLaneDelete(picks);
   };
 
   // Why a bulk action leaves a lane out, or null when it acts on it: lanes must

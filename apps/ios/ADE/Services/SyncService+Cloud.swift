@@ -1678,7 +1678,15 @@ extension SyncService {
   private func showSavedCloudSessionEdit(accountKey: String, sessionId: String, _ edit: CloudSessionEdit) {
     let settledAt = edit == .settled(true) ? Self.cloudRosterISOFormatter.string(from: Date()) : nil
     if edit.isDelete {
-      let gone = cloudSavedChatFamily(sessionId, chats: cloudSavedChats)
+      // Only hide descendants that actually cascade on the account server:
+      // same machineKey or deleted computers (never protected descendants on other sleeping computers).
+      let liveCloudMachineKeys = Set(cloudServerInstances.compactMap { $0.machineKey?.lowercased() })
+      let gone = cloudSavedChatFamily(
+        sessionId,
+        chats: cloudSavedChats,
+        cascadeMachineKey: accountKey,
+        liveMachineKeys: liveCloudMachineKeys
+      )
       for id in gone { cloudDeletesWaiting[id] = CloudDeleteWaiting(accountKey: accountKey) }
       for id in gone { CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: id) { _ in nil } }
       noteCloudLaneDeleted("", onlyChats: gone)
@@ -3046,12 +3054,25 @@ struct CloudDeleteWaiting: Equatable {
 }
 
 /// A saved chat and every saved subagent below it: a delete takes them all, as on its computer.
-func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<String> {
+func cloudSavedChatFamily(
+  _ chatId: String,
+  chats: [CloudSavedChatRow],
+  cascadeMachineKey: String? = nil,
+  liveMachineKeys: Set<String>? = nil
+) -> Set<String> {
+  let normalizedOrigin = cascadeMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   var family: Set<String> = [chatId]
   var grew = true
   while grew {
     grew = false
     for row in chats where row.spawnKind == "subagent" || row.spawnKind == "native_subagent" {
+      if let normalizedOrigin, let liveMachineKeys {
+        let rowMachine = row.machineKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Protected descendants live on another existing (live or sleeping) cloud computer.
+        if rowMachine != normalizedOrigin && liveMachineKeys.contains(rowMachine) {
+          continue
+        }
+      }
       if let parent = row.parentChatId, family.contains(parent), family.insert(row.chatId).inserted { grew = true }
     }
   }

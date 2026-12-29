@@ -3079,8 +3079,8 @@ struct WorkRootListScreen: View, Equatable {
       .id(route.openId)
     } else if let remoteTerminal = route.remoteTerminal {
       // Another machine's terminal: it streams from its own machine.
-      terminalDestination(remoteTerminal.session, context: remoteTerminal.commandContext, inColumn: inColumn)
-        .machineVersionGate(machineKey: remoteTerminal.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
+      terminalDestination(remoteTerminal.session, context: remoteTerminal.commandContext, routeOpenId: route.openId, inColumn: inColumn)
+        .machineVersionGate(machineKey: remoteTerminal.machineKey, onLeave: inColumn ? { if openRoute?.openId == route.openId { duoClearSelection() } } : nil)
         .environment(\.workSessionActionsMenu, sessionActionsProvider)
         .environmentObject(syncService)
         .environmentObject(dictationController)
@@ -3104,13 +3104,13 @@ struct WorkRootListScreen: View, Equatable {
 
   /// The terminal a CLI start this phone ran made, in place of its page.
   @ViewBuilder
-  private func phoneLaunchTerminalView(_ session: TerminalSessionSummary, handOver: WorkPhoneLaunchHandOver, inColumn: Bool) -> some View {
+  private func phoneLaunchTerminalView(_ session: TerminalSessionSummary, handOver: WorkPhoneLaunchHandOver, routeOpenId: UUID, inColumn: Bool) -> some View {
     switch phoneLaunchTerminalOpening(handOver, session: session) {
     case .projectLink:
-      terminalDestination(session, context: nil, inColumn: inColumn)
+      terminalDestination(session, context: nil, routeOpenId: routeOpenId, inColumn: inColumn)
     case .streamed(let remote):
-      terminalDestination(remote.session, context: remote.commandContext, inColumn: inColumn)
-        .machineVersionGate(machineKey: remote.machineKey, onLeave: inColumn ? { duoClearSelection() } : nil)
+      terminalDestination(remote.session, context: remote.commandContext, routeOpenId: routeOpenId, inColumn: inColumn)
+        .machineVersionGate(machineKey: remote.machineKey, onLeave: inColumn ? { if openRoute?.openId == routeOpenId { duoClearSelection() } } : nil)
         .environmentObject(syncService)
     case .throughRow(let laneId):
       ADEEmptyStateView(symbol: "terminal", title: "CLI started", message: "It runs on its machine.", centered: true) {
@@ -3130,7 +3130,7 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private func terminalDestination(
-    _ session: TerminalSessionSummary, context: WorkChatCrossProjectContext?, inColumn: Bool
+    _ session: TerminalSessionSummary, context: WorkChatCrossProjectContext?, routeOpenId: UUID, inColumn: Bool
   ) -> some View {
     WorkSessionDestinationView(
       sessionId: session.id,
@@ -3145,7 +3145,7 @@ struct WorkRootListScreen: View, Equatable {
       duoPaneOpen: inColumn && duoPane.isOpen,
       duoShowsSidebar: inColumn && duoShowsSessionList,
       onDuoToggleSidebar: inColumn ? { toggleDuoSessionsColumn() } : nil,
-      onDuoBack: inColumn ? { duoClearSelection() } : nil
+      onDuoBack: inColumn ? { if openRoute?.openId == routeOpenId { duoClearSelection() } } : nil
     )
   }
 
@@ -3184,7 +3184,7 @@ struct WorkRootListScreen: View, Equatable {
     // place of its page.
     WorkChatLaunchGate(sessionId: route.sessionId) { handOver in
       if let handOver, let terminal = handOver.terminal {
-        phoneLaunchTerminalView(terminal, handOver: handOver, inColumn: inColumn)
+        phoneLaunchTerminalView(terminal, handOver: handOver, routeOpenId: route.openId, inColumn: inColumn)
       } else {
         focusedChatDestination(
           route,
@@ -3276,10 +3276,10 @@ struct WorkRootListScreen: View, Equatable {
       duoPaneOpen: inColumn && duoPane.isOpen,
       duoShowsSidebar: inColumn && duoShowsSessionList,
       onDuoToggleSidebar: inColumn ? { toggleDuoSessionsColumn() } : nil,
-      onDuoBack: inColumn ? { duoClearSelection() } : nil
+      onDuoBack: inColumn ? { if openRoute?.openId == route.openId { duoClearSelection() } } : nil
     )
     .equatable()
-    .machineVersionGate(laneId: initialSession?.laneId, onLeave: inColumn ? { duoClearSelection() } : nil)
+    .machineVersionGate(laneId: initialSession?.laneId, onLeave: inColumn ? { if openRoute?.openId == route.openId { duoClearSelection() } } : nil)
   }
 
   /// Where a chat just started from this phone lives, when that is not the open

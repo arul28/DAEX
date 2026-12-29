@@ -1,23 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
+import { captureError } from "../../../shared/sentry/capture";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
-import { rootAppStoreApi, useAppStoreApi } from "../../state/appStore";
+import { rootAppStoreApi, useAppStoreApi, type AppStoreApi } from "../../state/appStore";
 import { cancelCrossMachineOptimisticChatSession } from "../../state/crossMachineLanes";
+import { dismissToast, showToast } from "../app/toast/toastStore";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { useLaneDeleteRun } from "../lanes/laneDelete/LaneDeleteDialog";
 import {
-  jumpToLaneDeleteBlocker,
   LaneDeleteFooterStatus,
   LaneDeleteForm,
 } from "../lanes/laneDelete/LaneDeleteForm";
-import { useLaneDelete, type LaneDeleteTarget } from "../lanes/laneDelete/laneDeletePlan";
+import { useLaneDelete, type LaneDeletePick, type LaneDeleteTarget } from "../lanes/laneDelete/laneDeletePlan";
 import { Dialog } from "../ui/dialog";
 import { LeadAvatar } from "./LeadAvatar";
 import { chatKey, leadAttempt, leadProgress } from "./deleteLeadAttempt";
 import {
-  buildLeadLaneRows, isTerminal, leadSources, parentOf, readLeadSource, requireSource, resolveLeadSourcesForDelete,
+  buildLeadLaneRows, isTerminal, leadSources, parentOf, readLeadSource, resolveLeadSourcesForDelete,
   type LeadLaneRow, type LeadSource,
 } from "./deleteLeadPlan";
 
@@ -27,45 +28,225 @@ type DeleteLeadDialogProps = {
   binding: OpenProjectBinding | null;
   localSessions: readonly TerminalSessionSummary[];
   localLanes: readonly LaneSummary[];
+  /** Live reader for the active tab's lanes and sessions so background deletion stays fresh after the dialog unmounts. */
+  getLocalState?: () => { lanes: readonly LaneSummary[]; sessions: readonly TerminalSessionSummary[] };
   onClose: () => void;
   /** Deletes the Lead chat itself, with no question of its own. Throws when it could not. */
   onDeleteLeadChat: (
     session: TerminalSessionSummary,
     binding: OpenProjectBinding | null,
-    options: { keepSubagents: boolean },
+    options: { keepSubagents: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void> },
   ) => Promise<void>;
+  /** Finalizes local UI state when a Lead delete with a lost reply is confirmed in Recently Deleted. */
+  onLeadReconciledDeleted?: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => Promise<void> | void;
 };
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const count = (n: number, noun: string) => n ? `${n} ${noun}${n === 1 ? "" : "s"}` : null;
 
+/** Tracks Lead deletes currently running in the background so reopening the dialog never spawns a duplicate delete. */
+const inFlightLeadDeletes = new Set<string>();
+const leadDeleteKey = (pinKey: string, sessionId: string) => `${pinKey}\u0000${sessionId}`;
+
+/**
+ * Decides whether a Lead on a sleeping cloud computer can safely be deleted at
+ * rest (without waking the computer) and which other cloud computers must stay
+ * alive to protect kept descendants from account-side saved-delete cascades.
+ */
+export function evaluateSleepingLeadAtRest(input: {
+  own: LeadLaneRow | undefined;
+  rows: readonly LeadLaneRow[];
+  selectedChats: ReadonlySet<string>;
+  deletingCloudRowKeys: ReadonlySet<string>;
+}): { leadDeletesAtRest: boolean; extraProtectedComputers: LeadSource[] } {
+  const { own, rows, selectedChats, deletingCloudRowKeys } = input;
+  if (own?.source.state !== "asleep") {
+    return { leadDeletesAtRest: false, extraProtectedComputers: [] };
+  }
+  const extraProtectedComputers: LeadSource[] = [];
+  for (const row of rows) {
+    const { source } = row;
+    for (const { session: item, role } of row.chats) {
+      if (role !== "crew") continue;
+      const key = chatKey(row, item.id);
+      if (selectedChats.has(key)) continue;
+      // A kept descendant on the same sleeping computer, on a gone computer, or
+      // on a cloud computer scheduled for deletion in this same operation would
+      // lose other-computer protection and cascade if the Lead deleted at rest.
+      const sameSleepingComputer = source.state === "asleep"
+        && own.source.savedKey != null
+        && source.savedKey === own.source.savedKey;
+      const cloudComputerBeingDeleted = row.kind === "cloud" && deletingCloudRowKeys.has(row.key);
+      const unverifiedCloudComputer = source.cloud != null && (source.state === "off" || source.state === "unavailable");
+      if (source.state === "gone" || sameSleepingComputer || cloudComputerBeingDeleted || unverifiedCloudComputer) {
+        return { leadDeletesAtRest: false, extraProtectedComputers: [] };
+      }
+      if (source.cloud) {
+        extraProtectedComputers.push(source);
+      }
+    }
+  }
+  return { leadDeletesAtRest: true, extraProtectedComputers };
+}
+
+/**
+ * Runs a confirmed Lead delete after the dialog has closed, completely detached
+ * from the dialog's React lifecycle so unmounting never freezes live source
+ * snapshots or triggers stale component state writes.
+ */
+async function runDeleteLeadInBackground(input: {
+  session: TerminalSessionSummary;
+  title: string;
+  pin: OpenProjectBinding;
+  store: AppStoreApi;
+  getLocalState: () => { lanes: readonly LaneSummary[]; sessions: readonly TerminalSessionSummary[] };
+  sources: readonly LeadSource[];
+  rows: readonly LeadLaneRow[];
+  picks: readonly LaneDeletePick[];
+  selected: ReadonlySet<string>;
+  locked: ReadonlyMap<string, string>;
+  protectedComputers: ReadonlySet<LeadSource>;
+  leadGone: boolean;
+  leadDeletesAtRest: boolean;
+  onDeleteLeadChat: DeleteLeadDialogProps["onDeleteLeadChat"];
+  onLeadReconciledDeleted?: DeleteLeadDialogProps["onLeadReconciledDeleted"];
+  deleteLanes: ReturnType<typeof useLaneDeleteRun>;
+}): Promise<void> {
+  const {
+    session, title, pin, store, getLocalState, sources, rows, picks, selected, locked,
+    protectedComputers, leadGone, leadDeletesAtRest, onDeleteLeadChat, onLeadReconciledDeleted, deleteLanes,
+  } = input;
+  const flightKey = leadDeleteKey(pin.key, session.id);
+  if (inFlightLeadDeletes.has(flightKey)) return;
+  inFlightLeadDeletes.add(flightKey);
+  const toastId = `lead-delete:${session.id}`;
+  const progress = leadProgress();
+  const current = () => {
+    const tab = store.getState().projectBinding;
+    const local = getLocalState();
+    return leadSources(tab, local.lanes, local.sessions, rootAppStoreApi.getState().crossMachineLanesByMachineId);
+  };
+
+  showToast({
+    id: toastId,
+    tone: "info",
+    busy: true,
+    title: `Deleting ${title}`,
+    durationMs: 0,
+    dismissible: false,
+    replayMask: { title: true },
+  });
+
+  try {
+    const attempt = leadAttempt({
+      lead: session,
+      pin,
+      sources,
+      rows,
+      current,
+      picks,
+      selected,
+      locked,
+      progress,
+      protectedComputers,
+      leadDeletesAtRest,
+      deleteLead: (beforeRetry) => onDeleteLeadChat(session, pin, {
+        keepSubagents: !leadGone,
+        allowAtRest: leadDeletesAtRest,
+        beforeRetry,
+      }),
+      onLeadReconciledDeleted: onLeadReconciledDeleted ? () => onLeadReconciledDeleted(session, pin) : undefined,
+      deleteOwnLane: async (ownPick) => {
+        const res = await deleteLanes([ownPick], undefined, { preflight: false, inlineFailures: true });
+        if (!res.done) {
+          const firstStays = res.outcomes[0]?.stays.join(" ");
+          throw new Error(firstStays || `Couldn't delete ${ownPick.target.laneName}.`);
+        }
+      },
+    });
+
+    // 1. Preflight ALL selected lanes and affected computers BEFORE deleting anything.
+    const pre = await attempt.preflight();
+    if (!pre.ok) {
+      const why = [...new Set([
+        ...(pre.leadError ? [pre.leadError] : []),
+        ...Object.values(pre.issues),
+        ...(attempt.added.size ? ["New chats arrived. Open Delete Lead again to review them."] : []),
+      ].filter(Boolean))].join(" ");
+      showToast({
+        id: toastId,
+        tone: "error",
+        title: `Couldn't delete ${title}`,
+        message: why || "Check it again and try once more.",
+        durationMs: 0,
+        replayMask: { title: true, message: true },
+      });
+      return;
+    }
+
+    // 2. Preflight passed — run deletions (with execution-time checks still active for races).
+    const result = await deleteLanes(
+      attempt.picks,
+      { name: title, remove: attempt.removeLead },
+      { preflight: false, toastId },
+    );
+    if (!result.done) {
+      await attempt.reconcileConfirmedDeleted();
+      for (const row of rows) {
+        if (row.source.state !== "live") continue;
+        for (const chat of row.chats) {
+          if (attempt.confirmedDeleted.has(chatKey(row, chat.session.id))) {
+            cancelCrossMachineOptimisticChatSession(row.source.pin, chat.session.id);
+          }
+        }
+      }
+      if (progress.leadDeleted) {
+        cancelCrossMachineOptimisticChatSession(pin, session.id);
+      }
+    }
+  } catch (error) {
+    captureError(error, { fingerprint: ["leads", "delete-lead-background"] });
+    const why = message(error);
+    dismissToast(toastId);
+    showToast({
+      id: toastId,
+      tone: "error",
+      title: `Couldn't delete ${title}`,
+      message: why,
+      durationMs: 0,
+      replayMask: { title: true, message: true },
+    });
+  } finally {
+    inFlightLeadDeletes.delete(flightKey);
+  }
+}
+
 export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
-  const { binding, onClose, onDeleteLeadChat } = props;
+  const { binding, onClose, onDeleteLeadChat, onLeadReconciledDeleted } = props;
   const [session] = useState(props.session);
   const title = primarySessionLabel(session);
   const store = useAppStoreApi();
   const latest = useRef(props);
   latest.current = props;
   const [pin] = useState(() => binding ?? store.getState().projectBinding);
+  const getLocalState = () => (
+    latest.current.getLocalState
+      ? latest.current.getLocalState()
+      : { lanes: latest.current.localLanes, sessions: latest.current.localSessions }
+  );
   const current = () => {
     const tab = store.getState().projectBinding;
     const now = latest.current;
     if (now.session.id !== session.id || (now.binding ?? tab)?.key !== pin?.key) return [];
-    return leadSources(tab, now.localLanes, now.localSessions, rootAppStoreApi.getState().crossMachineLanesByMachineId);
+    const local = getLocalState();
+    return leadSources(tab, local.lanes, local.sessions, rootAppStoreApi.getState().crossMachineLanesByMachineId);
   };
   const [sources, setSources] = useState<LeadSource[]>([]);
   const [loadError, setLoadError] = useState("");
   const [alreadyDeleted, setAlreadyDeleted] = useState(false);
   const [load, setLoad] = useState(0);
-  const [running, setRunning] = useState(false);
-  const busy = useRef(false);
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [retry, setRetry] = useState(false);
   const [ticks, setTicks] = useState<Record<string, boolean>>({});
-  const [arrivals, setArrivals] = useState<Set<string>>(new Set());
-  const [progress] = useState(leadProgress);
-  // Bumped whenever `progress` mutates (partial deletes or confirmed-deleted reconciliation).
-  const [, setProgressVersion] = useState(0);
+  const submitted = useRef(false);
   const deleteLanes = useLaneDeleteRun();
 
   useEffect(() => {
@@ -114,7 +295,6 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
     const base = { key, laneId, laneName, branchRef, usedBy: null, machineName: source.name };
     const chats = { kind: "chats" as const, remove: async () => { throw new Error("Confirm which chats to delete."); } };
     const stays = (why: string) => ({ ...base, place: chats, fixed: { ticked: false, why } });
-    if (progress.lanes.has(key)) return stays("Deleted");
     if (source.state === "off") return stays(`Nothing on ${source.name} goes. Its chats stay.`);
     if (row.kind === "unknown") return stays("This lane isn't loaded, so it stays.");
     if (row.kind === "chats") {
@@ -130,7 +310,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
     const shared = row.chats.some(({ role }) => role === "other");
     return {
       ...base,
-      usedBy: shared ? "Also used outside this Lead." : arrivals.has(key) ? "New lane" : null,
+      usedBy: shared ? "Also used outside this Lead." : null,
       ...(row.kind === "cloud" && source.cloud
         ? {
           place: { kind: "cloud" as const, instanceId: source.cloud.instanceId, hasLane: true, pin: source.pin },
@@ -147,7 +327,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
   const planned = new Map(plan.rows.map((row) => [row.target.key, row]));
   const picked = plan.picks();
   // Use `plan.picked` for live counts and borrowed warnings even while blockers are still unconfirmed.
-  const selectedLaneRows = plan.picked.filter((row) => row.target.place.kind !== "chats" && !progress.lanes.has(row.target.key));
+  const selectedLaneRows = plan.picked.filter((row) => row.target.place.kind !== "chats");
   const selected = new Set<string>();
   const chatIds: string[] = [];
   let terminals = 0;
@@ -162,9 +342,11 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       const parent = parentOf(chat);
       if (role !== "crew" || !parent) continue;
       parents.set(chat.id, parent);
-      if (progress.chats.has(key)) continue;
-      if (row.kind === "chats" && (row.source.state === "gone" || row.source.state === "asleep")
-        && state.ticked && !state.choices.keepChats.on && (ticks[key] ?? !arrivals.has(key))) {
+      if ((row.kind === "chats" || (row.own && !state.ticked))
+        && (row.source.state === "gone" || row.source.state === "asleep")
+        && (row.kind !== "chats" || state.ticked)
+        && !state.choices.keepChats.on
+        && (ticks[key] ?? true)) {
         forced.set(chat.id, row.source);
       }
     }
@@ -176,7 +358,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
   const protectedComputers = new Set<LeadSource>();
   for (const row of rows) for (const { session: chat } of row.chats) {
     const state = planned.get(row.key)!;
-    if (!forced.size || progress.chats.has(chatKey(row, chat.id))) continue;
+    if (!forced.size) continue;
     const visited = new Set<string>();
     for (let id = parents.get(chat.id); id && !visited.has(id); id = parents.get(id)) {
       visited.add(id);
@@ -184,7 +366,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       if (!parent) continue;
       // A kept copy loses the account's other-computer protection once the
       // computer is deleted. Don't promise Keep under a saved parent then.
-      if (row.kind === "cloud" && (progress.lanes.has(row.key) || (state.ticked && state.choices.keepChats.on))) {
+      if (row.kind === "cloud" && state.ticked && state.choices.keepChats.on) {
         conflict = `Keep the parent chat too or leave ${row.laneName} on its computer. Its saved chats go with their parent.`;
         continue;
       }
@@ -192,34 +374,31 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         if (row.source.cloud && (!state.ticked || state.choices.keepChats.on || row.kind === "chats")) protectedComputers.add(row.source);
         continue;
       }
-      if (!state.ticked || state.choices.keepChats.on) {
+      const childKey = chatKey(row, chat.id);
+      const childIndividual = row.kind === "chats" || (row.own && !state.ticked);
+      const childDeleted = (row.kind !== "chats" && state.ticked && !state.choices.keepChats.on)
+        || (childIndividual && !state.choices.keepChats.on && (ticks[childKey] ?? true));
+      if (!childDeleted) {
         conflict = `A saved chat in ${row.laneName} goes with its parent. Keep the parent too or turn off Keep chats here.`;
       }
-      locked.set(chatKey(row, chat.id), id);
+      locked.set(childKey, id);
     }
   }
+  const deletingCloudRowKeys = new Set<string>();
   const display = rows.map((row) => {
     const state = planned.get(row.key)!;
     const { source } = row;
-    const done = progress.lanes.has(row.key);
+    if (row.kind === "cloud" && state.ticked) deletingCloudRowKeys.add(row.key);
     const chats = row.chats.map((chat) => {
       const { session: item, role } = chat;
       const key = chatKey(row, item.id);
-      const chatDeleted = progress.chats.has(key);
-      const finished = done || chatDeleted;
       // Only helper ("crew") chats are individually toggleable in chats-only rows or when the Lead's own worktree lane stays.
       const individual = role === "crew" && (row.kind === "chats" || (row.own && !state.ticked));
-      const released = progress.released.has(key);
-      if (released && !individual && state.ticked && !state.choices.keepChats.on) {
-        conflict = `A chat in ${row.laneName} was already released. Keep chats or untick the lane.`;
-      }
       const fixed = locked.has(key) || (leadGone && pin?.key === source.pin.key);
       const laneDeleting = row.kind !== "chats" && state.ticked;
-      const checked = !finished && !released && (
-        role === "lead"
+      const checked = role === "lead"
         || (laneDeleting && !state.choices.keepChats.on)
-        || (individual && !state.choices.keepChats.on && (fixed || (ticks[key] ?? !arrivals.has(key))))
-      );
+        || (individual && !state.choices.keepChats.on && (fixed || (ticks[key] ?? true)));
       if (role !== "lead" && checked && !state.choices.keepChats.on && (state.ticked || row.own)) {
         selected.add(key);
         if (individual) chatIds.push(item.id);
@@ -228,9 +407,9 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       return {
         ...chat,
         checked,
-        done: chatDeleted,
-        isNew: arrivals.has(key),
-        onChange: individual && !finished && !released && !fixed && !state.choices.keepChats.on
+        done: false,
+        isNew: false,
+        onChange: individual && !fixed && !state.choices.keepChats.on
           ? (on: boolean) => setTicks((prev) => ({ ...prev, [key]: on })) : undefined,
       };
     });
@@ -239,13 +418,19 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       mark: row.mark,
       still: source.state !== "live",
       permanent: source.state === "gone",
-      done,
+      done: false,
       chats,
-      error: errors[row.key],
       computer: (source.cloud ? BRAND.CLOUD_NAME : source.name) + (source.state === "off" ? ", off" : ""),
     };
     return { ...state, target: { ...state.target, leadDetails } };
   });
+  const { leadDeletesAtRest, extraProtectedComputers } = evaluateSleepingLeadAtRest({
+    own,
+    rows,
+    selectedChats: selected,
+    deletingCloudRowKeys,
+  });
+  for (const protectedSource of extraProtectedComputers) protectedComputers.add(protectedSource);
 
   const borrowedWarning = useBorrowedWarning(sources.filter((s) => s.state === "live").map((s) => s.pin), () =>
     borrowedRunnersWarningForLead(session.id, {
@@ -255,132 +440,34 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       leadComputerGone: leadGone,
     }, sources.flatMap((source) => source.sessions)));
 
-  const blocked = loadError || conflict || (!own ? "Checking chats…" : plan.blocked);
+  const alreadyDeleting = pin != null && inFlightLeadDeletes.has(leadDeleteKey(pin.key, session.id));
+  const blocked = alreadyDeleting ? "Already deleting this Lead…" : loadError || conflict || (!own ? "Checking chats…" : plan.blocked);
 
-  const mergeAdded = (addedMap: Map<string, Map<string, TerminalSessionSummary>>, failure: Record<string, string>) => {
-    if (!addedMap.size || !pin) return;
-    const next = sources.map((source) => {
-      const extras = addedMap.get(source.pin.key);
-      return extras ? { ...source, sessions: [...source.sessions, ...extras.values()] } : source;
+  const confirm = () => {
+    if (!pin || !own || blocked || submitted.current) return;
+    submitted.current = true;
+    // Capture a live getter bound to the parent (when provided) before unmounting.
+    const liveLocalState = props.getLocalState ?? (() => ({ lanes: props.localLanes, sessions: props.localSessions }));
+    // Close before any async work: the toast follows the delete and the person can walk away.
+    onClose();
+    void runDeleteLeadInBackground({
+      session,
+      title,
+      pin,
+      store,
+      getLocalState: liveLocalState,
+      sources,
+      rows,
+      picks: picked,
+      selected,
+      locked,
+      protectedComputers,
+      leadGone,
+      leadDeletesAtRest,
+      onDeleteLeadChat,
+      onLeadReconciledDeleted,
+      deleteLanes,
     });
-    const fresh = new Set<string>();
-    let addedCount = 0;
-    for (const row of buildLeadLaneRows(session, pin, next)) {
-      const previous = rows.find((entry) => entry.key === row.key);
-      if (!previous) fresh.add(row.key);
-      for (const { session: item } of row.chats) {
-        if (previous?.chats.some((chat) => chat.session.id === item.id)) continue;
-        fresh.add(chatKey(row, item.id));
-        addedCount++;
-        if (row.kind !== "chats") plan.setTicked(row.key, false);
-      }
-    }
-    setSources(next);
-    setArrivals((before) => new Set([...before, ...fresh]));
-    failure.lead = `${count(addedCount, "new chat")} arrived. Review ${addedCount === 1 ? "it" : "them"}, then try again.`;
-  };
-
-  const confirm = async () => {
-    if (!pin || !own || blocked || busy.current) return;
-    busy.current = true;
-    setRunning(true);
-    setErrors({});
-    const failure: Record<string, string> = {};
-    try {
-      const attempt = leadAttempt({
-        lead: session, pin, sources, rows, current, picks: picked, selected, locked, progress, protectedComputers,
-        deleteLead: () => onDeleteLeadChat(session, pin, { keepSubagents: !leadGone }),
-        deleteOwnLane: async (ownPick) => {
-          const res = await deleteLanes([ownPick], undefined, { preflight: false, inlineFailures: true });
-          if (!res.done) {
-            const firstStays = res.outcomes[0]?.stays.join(" ");
-            throw new Error(firstStays || `Couldn't delete ${ownPick.target.laneName}.`);
-          }
-        },
-      });
-
-      // 1. Preflight ALL selected lanes and affected computers BEFORE deleting anything.
-      const pre = await attempt.preflight();
-      if (Object.keys(pre.freshWork).length) plan.applyFreshWork(pre.freshWork);
-      if (attempt.confirmedDeleted.size > 0) setProgressVersion((n) => n + 1);
-      if (!pre.ok) {
-        Object.assign(failure, pre.issues);
-        if (pre.leadError) failure.lead = pre.leadError;
-        mergeAdded(attempt.added, failure);
-        // Freeze choices on blocked lanes so retry never silently changes scope.
-        for (const pick of picked) {
-          if (pre.issues[pick.target.key] && pick.target.place.kind !== "chats") {
-            plan.setChoice("localBranch", pick.choices.localBranch, pick.target.key);
-            plan.setChoice("githubBranch", pick.choices.githubBranch, pick.target.key);
-            plan.setChoice("keepChats", pick.choices.keepChats, pick.target.key);
-          }
-        }
-        const jumpKey = Object.keys(pre.issues)[0];
-        if (jumpKey) window.requestAnimationFrame(() => jumpToLaneDeleteBlocker(jumpKey));
-        return;
-      }
-
-      // 2. Preflight passed — run deletions (with execution-time checks still active for races).
-      const result = await deleteLanes(
-        attempt.picks,
-        { name: title, remove: attempt.removeLead },
-        { preflight: false, inlineFailures: true },
-      );
-      if (result.done) return onClose();
-      for (const { pick, deleted, stays } of result.outcomes) {
-        const { key, place } = pick.target;
-        if (deleted) {
-          if (place.kind !== "chats") {
-            progress.lanes.add(key);
-            if (!pick.choices.keepChats) {
-              const row = rows.find((entry) => entry.key === key)!;
-              for (const chat of row.chats) progress.chats.add(chatKey(row, chat.session.id));
-            }
-          }
-          continue;
-        }
-        failure[key] = stays.join(" ") || "This lane stayed.";
-        if (place.kind !== "chats") {
-          // Freeze effective choices before another work check so retry never silently changes scope.
-          plan.setChoice("localBranch", pick.choices.localBranch, key);
-          plan.setChoice("githubBranch", pick.choices.githubBranch, key);
-          plan.setChoice("keepChats", pick.choices.keepChats, key);
-          const source = rows.find((row) => row.key === key)!.source;
-          try {
-            requireSource(source, current());
-            plan.checkAgain(key);
-          } catch (error) {
-            failure[key] = message(error);
-          }
-        }
-      }
-      // Cross-check live sources against Recently Deleted so any chats confirmed already
-      // deleted on a remote machine immediately drop from pending counts on Retry.
-      await attempt.reconcileConfirmedDeleted();
-      for (const row of rows) {
-        if (row.source.state !== "live") continue;
-        for (const chat of row.chats) {
-          if (attempt.confirmedDeleted.has(chatKey(row, chat.session.id))) {
-            cancelCrossMachineOptimisticChatSession(row.source.pin, chat.session.id);
-          }
-        }
-      }
-      setProgressVersion((n) => n + 1);
-      if (attempt.added.size) {
-        mergeAdded(attempt.added, failure);
-      } else if (!Object.keys(failure).length) {
-        failure.lead = result.subjectError || "The Lead couldn't be deleted.";
-      }
-      const firstRowFailure = Object.keys(failure).find((key) => key !== "lead");
-      if (firstRowFailure) window.requestAnimationFrame(() => jumpToLaneDeleteBlocker(firstRowFailure));
-    } catch (error) {
-      failure.lead = message(error);
-    } finally {
-      setErrors(failure);
-      setRetry(true);
-      setRunning(false);
-      busy.current = false;
-    }
   };
 
   const notes = [
@@ -389,7 +476,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
   ].filter(Boolean).join(" ");
 
   const stayedLanes = rows.filter((row) =>
-    row.kind !== "chats" && !progress.lanes.has(row.key) && !(planned.get(row.key)?.ticked ?? false),
+    row.kind !== "chats" && !(planned.get(row.key)?.ticked ?? false),
   ).length;
   const helperChatCount = selected.size - terminals;
   const liveParts = [
@@ -402,22 +489,11 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
     ? `Deletes ${liveParts.join(", ")}${stayedLanes > 0 ? ` · ${stayedLanes} ${stayedLanes === 1 ? "lane stays" : "lanes stay"}` : ""}`
     : null;
 
-  const deletedCount = progress.lanes.size + progress.chats.size;
-  const remainingCount = 1 + selectedLaneRows.length + selected.size;
-  const progressSummary = retry && deletedCount > 0
-    ? { deleted: deletedCount, remaining: remainingCount, noun: deletedCount === 1 ? "item" : "items" }
-    : null;
-
-  const firstErrorKey = Object.keys(errors).find((key) => key !== "lead" && !progress.lanes.has(key));
   const extraBlocker = loadError
     ? { text: loadError, tone: "blocker" as const }
     : conflict
       ? { text: conflict, tone: "blocker" as const }
-      : !plan.blockers.length && firstErrorKey
-        ? { key: firstErrorKey, text: errors[firstErrorKey]!, tone: "blocker" as const }
-        : !plan.blockers.length && errors.lead
-          ? { text: errors.lead, tone: "blocker" as const }
-          : null;
+      : null;
 
   const ownLaneWillDelete = own != null && own.kind !== "chats" && (planned.get(own.key)?.ticked ?? false);
   const dialogDescription = ownLaneWillDelete
@@ -427,13 +503,12 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
   return (
     <Dialog
       open
-      onOpenChange={(open) => { if (!open && !busy.current) onClose(); }}
+      onOpenChange={(open) => { if (!open) onClose(); }}
       title={`Delete ${title}?`}
       description={dialogDescription}
       icon={session.lead ? <LeadAvatar lead={session.lead} seed={title} size={24} /> : <Trash size={16} weight="duotone" />}
       tone="error"
       width={660}
-      dismissible={!running}
       testId="delete-lead-dialog"
       footerStart={(
         <LaneDeleteFooterStatus
@@ -448,30 +523,19 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
           loadError
             ? { label: "Check again", onClick: () => setLoad((n) => n + 1), variant: "solid" }
             : {
-              label: running ? "Deleting…" : retry ? "Retry remaining" : "Delete Lead",
-              onClick: () => { void confirm(); },
-              disabled: running || !!blocked,
+              label: "Delete Lead",
+              onClick: confirm,
+              disabled: !!blocked,
               variant: "solid",
             },
-          { label: "Cancel", onClick: onClose, disabled: running, variant: "secondary" },
+          { label: "Cancel", onClick: onClose, variant: "secondary" },
         ]}
     >
-      {retry && !running && errors.lead ? (
-        <div className="lane-del-notice" data-tone="error" role="alert" style={{ marginBottom: 12 }}>
-          <div className="lane-del-notice-line">
-            <span className="lane-del-notice-text"><strong>Lead wasn&apos;t deleted</strong> — {errors.lead}</span>
-          </div>
-        </div>
-      ) : null}
       <LaneDeleteForm
         plan={{ ...plan, rows: display, picked: display.filter((row) => row.ticked) }}
-        disabled={running}
-        onLeave={() => { if (!busy.current) onClose(); }}
+        onLeave={onClose}
         borrowedWarning={borrowedWarning}
         alwaysList
-        completedKeys={progress.lanes}
-        rowErrors={errors}
-        progressSummary={progressSummary}
         note={notes || undefined}
       />
     </Dialog>
