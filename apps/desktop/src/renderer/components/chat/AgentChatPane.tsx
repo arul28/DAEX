@@ -5054,6 +5054,8 @@ type PersonalFirstSend = {
    * (`writeComposerDraftSnapshot` follows that).
    */
   saved?: Map<string, string | null>;
+  /** Reopening the draft must not make newer compatibility copies look old. */
+  primaryTimeAtDispatch?: number;
 };
 /** What a box still shows of a draft that was sent, and that no save may bring back. */
 type RetiredPersonalDraft = Pick<PersonalFirstSend, "storageKey" | "sent" | "files">;
@@ -8394,6 +8396,8 @@ function AgentChatPaneContent({
   // sourced from here would classify every terminal key as garbage.
 
   const removeIosElementContext = useCallback((id: string) => {
+    if (!iosElementContextItems.some((item) => item.id === id)) return;
+    notePersonalDraftEdit();
     let linkedAttachmentPath: string | null = null;
     setIosElementContextItems((current) => {
       const item = current.find((entry) => entry.id === id);
@@ -8404,8 +8408,10 @@ function AgentChatPaneContent({
       linkedIosAttachmentPathsRef.current.delete(linkedAttachmentPath);
       setAttachmentsRenumbered((current) => current.filter((entry) => entry.path !== linkedAttachmentPath));
     }
-  }, [setAttachmentsRenumbered]);
+  }, [iosElementContextItems, notePersonalDraftEdit, setAttachmentsRenumbered]);
   const removeAppControlContext = useCallback((id: string) => {
+    if (!appControlContextItems.some((item) => item.id === id)) return;
+    notePersonalDraftEdit();
     let linkedAttachmentPath: string | null = null;
     setAppControlContextItems((current) => {
       const item = current.find((entry) => entry.id === id);
@@ -8416,8 +8422,10 @@ function AgentChatPaneContent({
       linkedAppControlAttachmentPathsRef.current.delete(linkedAttachmentPath);
       setAttachmentsRenumbered((current) => current.filter((entry) => entry.path !== linkedAttachmentPath));
     }
-  }, [setAttachmentsRenumbered]);
+  }, [appControlContextItems, notePersonalDraftEdit, setAttachmentsRenumbered]);
   const removeBuiltInBrowserContext = useCallback((id: string) => {
+    if (!builtInBrowserContextItems.some((item) => item.id === id)) return;
+    notePersonalDraftEdit();
     let linkedAttachmentPath: string | null = null;
     setBuiltInBrowserContextItems((current) => {
       const item = current.find((entry) => entry.id === id);
@@ -8428,7 +8436,7 @@ function AgentChatPaneContent({
       linkedBuiltInBrowserAttachmentPathsRef.current.delete(linkedAttachmentPath);
       setAttachmentsRenumbered((current) => current.filter((entry) => entry.path !== linkedAttachmentPath));
     }
-  }, [setAttachmentsRenumbered]);
+  }, [builtInBrowserContextItems, notePersonalDraftEdit, setAttachmentsRenumbered]);
   const updateSubmittedDraftTextEdit = useCallback((value: SubmittedDraftTextEdit | null) => {
     // Every keystroke calls this, nearly always with null again. React cannot
     // drop a same-value write while the pane has other updates queued (a
@@ -8467,7 +8475,7 @@ function AgentChatPaneContent({
       updateSubmittedDraftTextEdit(null);
     }
     // Typing the same prompt again makes a new draft, even if its final text matches.
-    if (value !== draftStore.get()) {
+    if (!fromBox && value !== draftStore.get()) {
       notePersonalDraftEdit();
       personalFirstSends.delete(composerDraftStorageKeyRef.current);
       retiredPersonalDraftRef.current = null;
@@ -16648,6 +16656,7 @@ function AgentChatPaneContent({
       attachmentPath = saved.path;
     }
     if (!claimDraftAttachmentOwner()) return;
+    notePersonalDraftEdit();
     const instanceId = createIosContextInstanceId(item);
     if (attachmentPath) {
       linkedIosAttachmentPathsRef.current.add(attachmentPath);
@@ -16672,7 +16681,7 @@ function AgentChatPaneContent({
       },
       ...current.filter((entry) => iosContextSurface(entry) === nextSurface),
     ]);
-  }, [claimDraftAttachmentOwner, iosElementContextItems, saveContextScreenshot, setAttachmentsRenumbered]);
+  }, [claimDraftAttachmentOwner, iosElementContextItems, notePersonalDraftEdit, saveContextScreenshot, setAttachmentsRenumbered]);
 
   const addAppControlContext = useCallback(async (item: AppControlContextItem) => {
     let attachmentPath = getAppControlContextAttachmentPath(item);
@@ -16686,6 +16695,7 @@ function AgentChatPaneContent({
       attachmentPath = saved.path;
     }
     if (!claimDraftAttachmentOwner()) return;
+    notePersonalDraftEdit();
     const instanceId = createAppControlContextInstanceId(item);
     if (attachmentPath) {
       linkedAppControlAttachmentPathsRef.current.add(attachmentPath);
@@ -16703,7 +16713,7 @@ function AgentChatPaneContent({
       },
       ...current.slice(0, 4),
     ]);
-  }, [claimDraftAttachmentOwner, saveContextScreenshot]);
+  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, saveContextScreenshot]);
 
   const addBuiltInBrowserContext = useCallback(async (rawItem: unknown) => {
     const item = normalizeBuiltInBrowserContextItem(rawItem);
@@ -16720,6 +16730,7 @@ function AgentChatPaneContent({
     }
 
     if (!claimDraftAttachmentOwner()) return;
+    notePersonalDraftEdit();
     const instanceId = createBuiltInBrowserContextInstanceId(item);
     if (attachmentPath) {
       linkedBuiltInBrowserAttachmentPathsRef.current.add(attachmentPath);
@@ -16740,7 +16751,7 @@ function AgentChatPaneContent({
       },
       ...current.filter((existing) => existing.metadata.originalElementId !== originalElementId).slice(0, 4),
     ]);
-  }, [claimDraftAttachmentOwner, saveContextScreenshot, selectedSessionId]);
+  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, saveContextScreenshot, selectedSessionId]);
 
   const handleAddAttachment = useLatestCallback(addAttachment);
   const handleAddBuiltInBrowserContext = useLatestCallback((item: unknown) => {
@@ -16973,6 +16984,7 @@ function AgentChatPaneContent({
       const detail = composerDetail(event);
       const incoming = normalizeChatContextAttachments([detail?.attachment]);
       if (incoming.length === 0) return;
+      notePersonalDraftEdit();
       setContextAttachments((prev) => mergeChatContextAttachments(prev, incoming));
     };
     const onInsertBrowserTab = (event: Event) => {
@@ -17007,6 +17019,7 @@ function AgentChatPaneContent({
     draftContextTargetId,
     forceDraft,
     insertComposerDraft,
+    notePersonalDraftEdit,
   ]);
 
   /**
@@ -24460,7 +24473,11 @@ function AgentChatPaneContent({
           firstSend.saved = new Map();
           for (const key of composerDraftStorageKeyValues) {
             try {
-              firstSend.saved.set(key, window.localStorage.getItem(key));
+              const raw = window.localStorage.getItem(key);
+              firstSend.saved.set(key, raw);
+              if (key === firstSend.storageKey && raw) {
+                firstSend.primaryTimeAtDispatch = Date.parse(JSON.parse(raw)?.updatedAt);
+              }
             } catch { /* unavailable storage cannot be retired */ }
           }
         }
@@ -24621,7 +24638,8 @@ function AgentChatPaneContent({
             if (!saved) continue;
             const savedAt = Date.parse(saved.updatedAt);
             const olderMirror = current === raw && key !== send.storageKey
-              && retiredAt != null && savedAt > 0 && savedAt < retiredAt;
+              && retiredAt != null && savedAt > 0 && savedAt < retiredAt
+              && savedAt < (send.primaryTimeAtDispatch ?? 0);
             if (!olderMirror && !storedDraftIsSent(saved, send.sent, send.files)) continue;
             if (window.localStorage.getItem(key) !== current) continue;
             window.localStorage.removeItem(key);
