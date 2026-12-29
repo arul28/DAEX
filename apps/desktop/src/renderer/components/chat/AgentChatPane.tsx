@@ -23716,7 +23716,6 @@ function AgentChatPaneContent({
       ? sessionRoutePickRef.current
       : routePickAtSendInitial;
     const deferredUpdate = selectedSessionId ? buildDeferredSessionUpdate(selectedSessionId, nativeControlsAtSend, false, routePickAtSend) : null;
-    const effortPickAtSend = pickedEffortRef.current;
     try {
       // Behind the chat's earlier messages, before anything of this one
       // changes the chat: its model pick is not theirs. They may have started a turn.
@@ -23838,7 +23837,8 @@ function AgentChatPaneContent({
         // Only this chat's picks: the pane may show another chat by now.
         if (deferredComposerSessionIdRef.current === updateSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick((current) => (current?.sessionId === updateSessionId ? null : current));
-        retirePickedEffort(effortPickAtSend);
+        // The pick from when Send was pressed: another chat can be open by now.
+        if (effortPicked) retirePickedEffort(pickedEffort);
         void refreshSessions().catch(() => {});
       } else if (!sessionId) {
         // No session yet — create one. The empty-state composer holds the
@@ -24546,6 +24546,7 @@ function AgentChatPaneContent({
   }, [
     confirmExistingChatFreeModelConsent,
     effortPicked,
+    pickedEffort,
     retirePickedEffort,
     setChatSending,
     buildDeferredSessionUpdate,
