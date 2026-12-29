@@ -249,9 +249,11 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
       if (!credentialId) throw new Error("Update DAEX on that computer to confirm which key was saved.");
       return apiCredentials.get({ provider: args.provider, credentialId }, pin);
     },
-    async remove({ provider, credentialId = DEFAULT_API_CREDENTIAL_ID }, pin) {
+    async remove({ provider, credentialId = DEFAULT_API_CREDENTIAL_ID, accountOnly }, pin) {
       assertWebMachinePinRoutable("ai.removeProviderApiKey", pin, client);
-      const result = await commands.call<ApiCredentialRemoveResult>("ai.removeProviderApiKey", { provider, credentialId }, mutation);
+      const result = await commands.call<ApiCredentialRemoveResult>("ai.removeProviderApiKey", {
+        provider, credentialId, ...(accountOnly !== undefined ? { accountOnly } : {}),
+      }, mutation);
       return { removed: result?.removed === true, credentialId };
     },
   };

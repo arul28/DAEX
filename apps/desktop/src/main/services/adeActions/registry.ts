@@ -4198,11 +4198,12 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       requestSavedKeyAgentTool(provider);
       return getApiCredentialSummary(provider, credentialId);
     },
-    removeApiCredential: async (args?: { provider?: string; credentialId?: string }) => {
+    removeApiCredential: async (args?: { provider?: string; credentialId?: string; accountOnly?: boolean }) => {
       const provider = requireNonEmptyString(args?.provider, "provider");
       const result = await removeProviderApiKey(
         provider,
         typeof args?.credentialId === "string" && args.credentialId ? args.credentialId : undefined,
+        args?.accountOnly,
       );
       invalidateReadiness(provider);
       return result;

@@ -240,6 +240,8 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
     const id: CloudAccountSignInId = spec.id;
     const keyOf = cloudSignInVaultKey(id);
     const rows = cloudKeyApiStoreRows(id);
+    // Match savedKeyToken on the computer. A unified scope exclusion
+    // revokes Cloud use even if a legacy mirror is still readable.
     const excluded = (id === "codex" || id === "antigravity") && rows && withheld.has(rows.own);
     const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     return {

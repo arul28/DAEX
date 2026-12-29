@@ -143,6 +143,8 @@ export type ApiCredentialGetArgs = {
 export type ApiCredentialRemoveResult = { removed: boolean; credentialId: string };
 
 export type ApiCredentialRemoveArgs = {
+  /** Remove the account copy only. Explicit false confirms removal of a different device key too. */
+  accountOnly?: boolean;
   provider: string;
   credentialId?: string;
 };

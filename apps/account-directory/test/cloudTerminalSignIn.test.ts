@@ -329,6 +329,17 @@ describe("Claude CLI launch sign-in", () => {
       expect(JSON.parse(await response.text()).signIns).toContainEqual(expect.objectContaining({ id, eligibleForAutomaticUse: true, rejectedAt: null }));
       expect(store.get(rowId("integration", key))?.value).toBe(value);
       expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id)).toBe(true);
+      // Removing Cloud from the unified scope must also fence the
+      // dedicated key and the integration fallback left by older clients.
+      const primary = store.get(rowId("provider_api_key", native))!;
+      Object.assign(primary, { withheld: true, value: null });
+      const status = await harness.send(OWNER, "GET", "/cloud/sign-ins");
+      expect(JSON.parse(await status.text()).signIns).toContainEqual(expect.objectContaining({
+        id, saved: false, eligibleForAutomaticUse: false, eligibleForExplicitUse: false,
+      }));
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id, true)).toBe(false);
+      Object.assign(primary, { withheld: false, value: "computer-key" });
+      expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id)).toBe(true);
       const cloud = store.get(rowId("integration", key + "#ade-cloud"))!;
       cloud.value = JSON.stringify({ ...JSON.parse(cloud.value), rejectedAt: updatedAt });
       expect(await hasSavedCloudSignInKey(harness.env, "Bearer test-token", id, true)).toBe(false);

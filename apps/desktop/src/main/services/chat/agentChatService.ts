@@ -19107,8 +19107,8 @@ export function createAgentChatService(args: {
   };
 
   const managedSessions = new Map<string, ManagedChatSession>();
-  if (db?.all) {
-    void sweepAntigravityChatHomes(resolveMachineAdeDir(), projectRoot, () => [
+  if (db?.all && laneService.projectId) {
+    void sweepAntigravityChatHomes(resolveMachineAdeDir(), laneService.projectId, () => [
       ...managedSessions.keys(),
       ...db.all!<{ id: string }>("select id from terminal_sessions").map(row => row.id),
     ]).catch((error: unknown) => {
@@ -50766,7 +50766,7 @@ export function createAgentChatService(args: {
       }
     }
     const spawnPlan = dialect.buildSpawnPlan({
-      ...(geminiKeyChat ? { geminiKeyDir: prepareAntigravityChatHome(resolveMachineAdeDir(), managed.session.id, projectRoot) } : {}),
+      ...(geminiKeyChat ? { geminiKeyDir: prepareAntigravityChatHome(resolveMachineAdeDir(), managed.session.id, laneService.projectId) } : {}),
       binaryPath: executable.path,
       ...(executable.args?.length ? { binaryArgs: executable.args } : {}),
       ...(executable.files ? { binaryFiles: executable.files } : {}),
@@ -74499,7 +74499,7 @@ export function createAgentChatService(args: {
       ensureRuntime: (managed) => ensureAcpSessionRuntime(managed),
       copyAntigravityHistory: async (source, created, forkId) => {
         if (source.session.credentialId === DEFAULT_API_CREDENTIAL_ID) {
-          await copyAntigravityForkHistory(resolveMachineAdeDir(), source.session.id, created.session.id, forkId, projectRoot);
+          await copyAntigravityForkHistory(resolveMachineAdeDir(), source.session.id, created.session.id, forkId, laneService.projectId);
         }
       },
     },
@@ -109380,7 +109380,7 @@ export function createAgentChatService(args: {
 
     sessionService.deleteSession(trimmedSessionId);
     if ((deletedManaged?.session.provider ?? providerFromToolType(existing.toolType)) === "antigravity") {
-      await removeAntigravityChatHome(resolveMachineAdeDir(), trimmedSessionId).catch((error: unknown) => {
+      await removeAntigravityChatHome(resolveMachineAdeDir(), trimmedSessionId, laneService.projectId).catch((error: unknown) => {
         logger.warn("agent_chat.antigravity_home_cleanup_failed", { sessionId: trimmedSessionId, name: error instanceof Error ? error.name : "unknown" });
       });
     }
@@ -114188,7 +114188,7 @@ export function createAgentChatService(args: {
     const storedAcpTranscript = acpDialect?.storedSubagentTranscript;
     if (provider && storedAcpTranscript) {
       const cliDir = provider === "antigravity"
-        ? antigravityChatCliDir(resolveMachineAdeDir(), normalizedSessionId, managed?.session.credentialId ?? offline?.credentialId)
+        ? antigravityChatCliDir(resolveMachineAdeDir(), normalizedSessionId, laneService.projectId, managed?.session.credentialId ?? offline?.credentialId)
         : undefined;
       // Only a subagent this chat lists: the agent's folder holds every
       // conversation on this machine, other chats' included. Check live
@@ -114555,7 +114555,7 @@ export function createAgentChatService(args: {
       // not known here, so there a worker's last step alone decides.
       const work = managed?.runtime?.kind === "acp" ? managed.runtime.backgroundWork : null;
       return readAntigravitySwarmBoard({
-        cliDir: antigravityChatCliDir(resolveMachineAdeDir(), normalizedSessionId, managed?.session.credentialId ?? persisted?.credentialId),
+        cliDir: antigravityChatCliDir(resolveMachineAdeDir(), normalizedSessionId, laneService.projectId, managed?.session.credentialId ?? persisted?.credentialId),
         coordinatorId,
         cursor: boardCursor,
         liveState: (conversationId) => work?.swarmWorkerState?.(conversationId) ?? null,

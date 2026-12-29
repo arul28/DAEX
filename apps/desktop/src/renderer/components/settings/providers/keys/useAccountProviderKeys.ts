@@ -18,6 +18,7 @@ import type { CloudSignInId } from "../../../../../shared/cloudSignIns";
 import {
   DEFAULT_API_CREDENTIAL_ID,
   type AccountProviderKeySummary,
+  type ApiCredentialRemoveArgs,
   type ApiCredentialSummary,
   type NativeKeyProvider,
   type ProviderKeyTestResult,
@@ -166,7 +167,7 @@ function reportKeyFailure(step: "legacy_cloud_cleanup" | "delete_confirmation", 
 }
 
 /** Deletes a key on the computer behind `pin`. Some hosts answer that nothing was deleted instead of failing. */
-async function removeKeyOn(args: { provider: string; credentialId: string }, name: string, pin: OpenProjectBinding | null): Promise<void> {
+async function removeKeyOn(args: ApiCredentialRemoveArgs, name: string, pin: OpenProjectBinding | null): Promise<void> {
   const answer = await window.ade.apiCredentials.remove(args, pin);
   // An older host answers nothing: the account's list says whether the key is gone.
   if (answer?.removed === false) throw new Error(`${name} was not deleted. Try again.`);
@@ -353,8 +354,8 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
         onAccount: true,
         otherKeyWhere: null,
         ...keySettings(account),
-        // For DAEX Cloud as a whole, the computer that answers may not have the key itself.
-        testable: account.availableHere && !localDefault?.baseUrl,
+        // For DAEX Cloud as a whole, the computer that answers may not have the key itself, or use its own different one.
+        testable: account.availableHere && !account.localDiffers && !localDefault?.baseUrl,
       };
     }
     if (localDefault) {
@@ -451,7 +452,13 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
       if (account || localDefault) {
         if (!api?.remove) throw new Error("This window cannot remove API keys.");
         // A host that lists the account's keys also deletes one it can't use itself (a key only for DAEX Cloud).
-        await removeKeyOn({ provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID }, `The ${spec.name}`, to);
+        // The computer's own different key goes only when the dialog named it: never from DAEX Cloud's page, nor when no key was seen here.
+        const accountOnly = account !== null && ((wholeCloud && account.localDiffers === true) || (!account.availableHere && !localDefault));
+        await removeKeyOn({
+          provider: spec.store, credentialId: DEFAULT_API_CREDENTIAL_ID,
+          // Left out, the host keeps a key of its own; `false` is the person's yes to delete both.
+          accountOnly,
+        }, `The ${spec.name}`, to);
       }
       if (spec.cloudId && (legacyCloud || account?.availableOnCloud)) {
         const cleared = removeLegacyCloudKey(spec.cloudId);
@@ -478,7 +485,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
     } finally {
       await settled();
     }
-  }, [account, legacyCloud, localDefault, settled, spec]);
+  }, [account, legacyCloud, localDefault, settled, spec, wholeCloud]);
 
   const removeExtra = useCallback(async (credential: ApiCredentialSummary) => {
     try {

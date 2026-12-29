@@ -217,6 +217,8 @@ describe("provider settings pin routing", () => {
     await expect(apiCredentials.remove(args, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
     await expect(apiCredentials.store({ ...args, label: "Key", key: "test" }, foreign)).rejects.toThrow(WebRuntimePinUnroutableError);
     expect(call).not.toHaveBeenCalled();
+    await apiCredentials.remove({ ...args, accountOnly: true }, machine);
+    expect(call).toHaveBeenCalledWith("ai.removeProviderApiKey", { ...args, accountOnly: true }, expect.anything());
     await expect(ai.antigravitySignInStatus!(machine)).rejects.toMatchObject({ code: "host_unavailable" });
     const sendCommand = vi.fn(async (action: string) => {
       if (action === "ai.listProviderApiKeys") return [{ ...args, source: "store" }];

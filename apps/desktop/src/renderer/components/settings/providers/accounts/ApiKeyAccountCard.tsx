@@ -111,6 +111,8 @@ export function useApiKeySheet(keys: ProviderKeyState | null, placeName: string,
       ...(envVar ? { envVar } : {}),
       ...(draft.baseUrl ? { baseUrl: draft.baseUrl } : {}),
       ...(draft.models.length ? { models: draft.models } : {}),
+      // A gateway's key stays on this computer: it never goes to the account's vault.
+      deviceOnly: true,
     }, keys.pin);
     await keys.reload();
     // New chats never start by themselves on a key with its own endpoint, so nothing switches to it.

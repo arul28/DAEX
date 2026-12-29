@@ -362,7 +362,7 @@ struct AccountProviderApiKeySheet: View {
                 if supportsTest {
                   ADESettingsRow(
                     title: "Connection check",
-                    hint: current.availableHere
+                    hint: current.canTest
                       ? "Verifies this saved key directly with the provider."
                       : ProviderKeyTestResult.needsComputerWithKey,
                     symbol: "checkmark.shield",
@@ -377,7 +377,7 @@ struct AccountProviderApiKeySheet: View {
                       }
                     }
                     .buttonStyle(ADEKitButtonStyle())
-                    .disabled(busy || testing || !current.availableHere)
+                    .disabled(busy || testing || !current.canTest)
                   }
                 }
                 ADESettingsRow(
@@ -621,7 +621,7 @@ struct AccountProviderApiKeySheet: View {
     busy = true
     problem = nil
     defer { busy = false }
-    if await store.remove(provider: provider, using: host) {
+    if await store.remove(provider: provider, fromCloud: place.isCloud, using: host) {
       ADEHaptics.success()
       dismiss()
       onRemoved?()
@@ -712,7 +712,7 @@ struct AccountProviderApiKeyCard: View {
             if let onTestConnection {
               Button("Test", action: onTestConnection)
                 .buttonStyle(ADEKitButtonStyle())
-                .disabled(!summary.availableHere)
+                .disabled(!summary.canTest)
             }
             if canManage {
               Button("Manage", action: onManage)
@@ -721,7 +721,7 @@ struct AccountProviderApiKeyCard: View {
           }
           .disabled(busy)
           .padding(.top, 4)
-          if onTestConnection != nil, !summary.availableHere {
+          if onTestConnection != nil, !summary.canTest {
             Text(ProviderKeyTestResult.needsComputerWithKey)
               .font(.system(size: 12))
               .foregroundStyle(ADEColor.textMuted)

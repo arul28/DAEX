@@ -5362,7 +5362,7 @@ export function createLaneService({
     failed += forgetCliReopenState(projectRoot, collected.sessionIds);
     await Promise.all(collected.antigravityIds.map(async id => {
       try {
-        await removeAntigravityChatHome(resolveMachineAdeDir(), id);
+        await removeAntigravityChatHome(resolveMachineAdeDir(), id, projectId);
       } catch (error) {
         failed++;
         logger.warn("lane.delete.antigravity_cleanup_failed", { laneId, sessionId: id, name: error instanceof Error ? error.name : "unknown" });
@@ -7619,6 +7619,9 @@ export function createLaneService({
   };
 
   const laneServiceApi = {
+    /** Stable identity from the project database, including after a folder move. */
+    get projectId(): string { return projectId; },
+
     async ensurePrimaryLane(): Promise<void> {
       await ensurePrimaryLane();
     },

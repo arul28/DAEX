@@ -179,7 +179,7 @@ async function removeRows(account: Account, provider: NativeKeyProvider, include
   return targets.some(row => row.kind === "provider_api_key" || row.key === legacyKey);
 }
 
-export async function removeProviderApiKey(provider: string, credentialId = "default"): Promise<ApiCredentialRemoveResult> {
+export async function removeProviderApiKey(provider: string, credentialId = "default", accountOnly?: boolean): Promise<ApiCredentialRemoveResult> {
   provider = provider.trim().toLowerCase();
   credentialId = credentialId.trim();
   const native = credentialId === "default" && isNative(provider) ? provider : null;
@@ -193,7 +193,11 @@ export async function removeProviderApiKey(provider: string, credentialId = "def
         account.checkOwner();
       }
     }
-    const local = removeApiCredential(provider, credentialId, { notifyVault: !native });
+    // A synced copy belongs to the account. Never infer consent to remove
+    // a device-owned key from an account removal, even on an excluded host.
+    const scoped = accountOnly === true || (removed && accountOnly !== false);
+    const preserveLocal = scoped && (!removed || !native || getApiKeyProvenance(provider).source !== "account");
+    const local = !preserveLocal && removeApiCredential(provider, credentialId, { notifyVault: !native });
     if (removed && !local) recordApiCredentialRemoved(provider);
     removed ||= local;
   } catch (error) {

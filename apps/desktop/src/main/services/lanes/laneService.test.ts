@@ -2627,7 +2627,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     stubSuccessfulDeleteGit();
     const { prepareAntigravityChatHome } = await import("../chat/antigravityChatHome");
     const userHome = path.join(repoRoot, "test-home");
-    const privateHome = prepareAntigravityChatHome(path.join(userHome, ".daex"), "chat-agy", repoRoot);
+    const privateHome = prepareAntigravityChatHome(path.join(userHome, ".daex"), "chat-agy", service.projectId);
     db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
             values ('chat-agy', 'lane-child', 'Gemini', 'exited', '2026-03-12T10:00:00.000Z', 'antigravity-chat')`);
     const threadId = "11111111-2222-4333-8444-555555555555";

@@ -331,23 +331,59 @@ describe("Antigravity chats", () => {
     return { agent, service, ofType, prompts, turn };
   }
 
+  it("recovers interrupted private home setup without claiming unknown history or links", async () => {
+    const { antigravityChatCliDir, prepareAntigravityChatHome } = await import("./antigravityChatHome");
+    const machine = path.join(tmpRoot, "interrupted");
+    const home = path.dirname(antigravityChatCliDir(machine, "session", "project-1", "default")!);
+    const prepare = () => prepareAntigravityChatHome(machine, "session", "project-1");
+    const failure = Object.assign(new Error("marker write failed"), { code: "EACCES" });
+    const write = vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw failure; });
+    try {
+      expect(prepare).toThrow(failure);
+      expect(fs.existsSync(home)).toBe(false);
+    } finally {
+      write.mockRestore();
+    }
+
+    const other = fs.mkdtempSync(path.join(machine, "other-"));
+    fs.symlinkSync(other, home, process.platform === "win32" ? "junction" : "dir");
+    expect(prepare).toThrow();
+    expect(fs.readdirSync(other)).toEqual([]);
+    fs.unlinkSync(home);
+    fs.mkdirSync(home);
+    const history = path.join(home, "unknown");
+    fs.writeFileSync(history, "keep");
+    expect(prepare).toThrow();
+    expect(fs.readFileSync(history, "utf8")).toBe("keep");
+    fs.unlinkSync(history);
+    expect(prepare()).toBe(home);
+    expect(fs.readdirSync(home)).toHaveLength(1);
+    expect(prepare()).toBe(home);
+  });
+
   it("sweeps only stale private Antigravity homes owned by this project and missing their session", async () => {
-    const { prepareAntigravityChatHome, sweepAntigravityChatHomes } = await import("./antigravityChatHome");
+    const { prepareAntigravityChatHome, removeAntigravityChatHome, sweepAntigravityChatHomes } = await import("./antigravityChatHome");
     const machine = path.join(tmpRoot, "sweep");
-    const oldHome = (id: string, project = tmpRoot) => {
+    const oldHome = (id: string, project = "project-1") => {
       const home = prepareAntigravityChatHome(machine, id, project);
       for (const marker of fs.readdirSync(home)) fs.utimesSync(path.join(home, marker), 1, 1);
       return home;
     };
     const stale = oldHome("stale");
     const active = oldHome("active");
-    const other = oldHome("other", path.join(tmpRoot, "other-project"));
-    const recent = prepareAntigravityChatHome(machine, "recent", tmpRoot);
+    const other = oldHome("stale", "project-2");
+    expect(other).not.toBe(stale);
+    const shared = oldHome("shared");
+    fs.writeFileSync(path.join(shared, ".daex-project-other"), "");
+    await removeAntigravityChatHome(machine, "shared", "project-1");
+    await removeAntigravityChatHome(machine, "stale", "unrelated");
+    expect(fs.existsSync(stale)).toBe(true);
+    const recent = prepareAntigravityChatHome(machine, "recent", "project-1");
     const linked = oldHome("linked");
     fs.symlinkSync(active, path.join(linked, "antigravity-cli"), process.platform === "win32" ? "junction" : "dir");
-    await sweepAntigravityChatHomes(machine, tmpRoot, () => ["active"]);
+    await sweepAntigravityChatHomes(machine, "project-1", () => ["active"]);
     expect(fs.existsSync(stale)).toBe(false);
-    expect([active, other, recent, linked].every(dir => fs.existsSync(dir))).toBe(true);
+    expect([active, other, recent, linked, shared].every(dir => fs.existsSync(dir))).toBe(true);
   });
 
   it("keeps the project marker through a locked Antigravity delete and retries without blocking other orphans", async () => {
@@ -355,7 +391,7 @@ describe("Antigravity chats", () => {
     const { getMachineMainLogger } = await import("../logging/machineLogger");
     const machine = path.join(tmpRoot, "locked-homes");
     const homes = ["first", "second"].map(id => {
-      const home = prepareAntigravityChatHome(machine, id, tmpRoot);
+      const home = prepareAntigravityChatHome(machine, id, "project-1");
       const marker = path.join(home, fs.readdirSync(home)[0]!);
       fs.utimesSync(marker, 1, 1);
       fs.mkdirSync(path.join(home, "antigravity-cli"));
@@ -373,12 +409,12 @@ describe("Antigravity chats", () => {
       return rm(file, options);
     });
     try {
-      await expect(removeAntigravityChatHome(machine, "first")).rejects.toMatchObject({ code: "EACCES" });
+      await expect(removeAntigravityChatHome(machine, "first", "project-1")).rejects.toMatchObject({ code: "EACCES" });
       expect(fs.existsSync(homes[0]!.marker)).toBe(true);
-      await sweepAntigravityChatHomes(machine, tmpRoot, () => []);
+      await sweepAntigravityChatHomes(machine, "project-1", () => []);
       expect(warn).toHaveBeenCalledWith("agent_chat.antigravity_home_sweep_entry_failed", { reason: "EACCES" });
       expect(homes.filter(({ marker }) => fs.existsSync(marker))).toHaveLength(1);
-      await sweepAntigravityChatHomes(machine, tmpRoot, () => []);
+      await sweepAntigravityChatHomes(machine, "project-1", () => []);
       expect(homes.some(({ home }) => fs.existsSync(home))).toBe(false);
     } finally {
       remove.mockRestore();
@@ -409,7 +445,7 @@ describe("Antigravity chats", () => {
     const source = await service.createSession({
       laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId, credentialId: "default",
     });
-    const parent = antigravityChatCliDir(machineDir, source.id, source.credentialId)!;
+    const parent = antigravityChatCliDir(machineDir, source.id, "project-1", source.credentialId)!;
     const forkId = "8d0c5a1e-0000-4000-8000-000000000003";
     agent.on("session/fork", () => {
       fs.mkdirSync(path.join(parent, "conversations"), { recursive: true });
@@ -420,7 +456,7 @@ describe("Antigravity chats", () => {
     });
     await turn(source.id, "start");
     const { session } = await service.handoffSession({ sourceSessionId: source.id, mode: "fork", targetModelId: modelId });
-    const fork = antigravityChatCliDir(machineDir, session.id, session.credentialId)!;
+    const fork = antigravityChatCliDir(machineDir, session.id, "project-1", session.credentialId)!;
     let parentPresentAtExit = false;
     agent.child.once("exit", () => { parentPresentAtExit = fs.existsSync(parent); });
     await service.deleteSession({ sessionId: source.id });

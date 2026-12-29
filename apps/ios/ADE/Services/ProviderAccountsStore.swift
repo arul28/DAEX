@@ -302,6 +302,13 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
   /// The settings of that key. The account's settings are for the account's key.
   /// Read apart from this summary, so never on the wire.
   var localSettings: LocalProviderKeySettings? = nil
+  /// This copy shows the account's key while the computer that answered uses a
+  /// different one (`keyInUse(isCloud: true)`). Never on the wire.
+  private(set) var hidesLocalKey = false
+
+  /// A test runs on the key of the computer that answers, so it speaks for this
+  /// key only when that computer has it and uses no other.
+  var canTest: Bool { availableHere && !hidesLocalKey }
 
   var id: String { "\(provider):\(credentialId)" }
   var nativeProvider: NativeApiKeyProvider? { NativeApiKeyProvider(rawValue: provider) }
@@ -330,6 +337,7 @@ struct AccountProviderKeySummary: Codable, Equatable, Identifiable {
     var used = self
     guard localDiffers == true, !isCloud else {
       used.localDiffers = nil
+      used.hidesLocalKey = hidesLocalKey || localDiffers == true
       return used
     }
     used.label = localSettings?.label ?? nativeProvider?.defaultLabel ?? label
@@ -606,12 +614,19 @@ extension ProviderAccountsHost {
 
   /// Removes a saved default API key for a native provider. Decodes the
   /// host's `{ removed: Bool }` confirmation so callers never drop local UI
-  /// state unless the host confirmed deletion.
+  /// state unless the host confirmed deletion. `accountOnly` keeps a different
+  /// key that only the answering computer holds. It is always sent: the host
+  /// keeps that key too when the field is missing, as older apps leave it out.
   @discardableResult
-  func removeProviderApiKey(provider: NativeApiKeyProvider, credentialId: String = "default") async throws -> Bool {
+  func removeProviderApiKey(
+    provider: NativeApiKeyProvider,
+    credentialId: String = "default",
+    accountOnly: Bool = false
+  ) async throws -> Bool {
     let raw = try await runProviderAccountsCommand("ai.removeProviderApiKey", args: [
       "provider": provider.rawValue,
       "credentialId": credentialId,
+      "accountOnly": accountOnly,
     ])
     if let dict = raw as? [String: Any], let removed = dict["removed"] as? Bool {
       return removed
@@ -1687,14 +1702,18 @@ final class AccountProviderKeysStore: ObservableObject {
     }
   }
 
+  /// `fromCloud`: the person deletes the cloud's key, and `host` only answers
+  /// for the account. A key that `host` holds for itself goes only when the
+  /// person saw it: never from the cloud's page, nor where no key was available.
   @discardableResult
-  func remove(provider: NativeApiKeyProvider, using host: ProviderAccountsHost) async -> Bool {
+  func remove(provider: NativeApiKeyProvider, fromCloud: Bool = false, using host: ProviderAccountsHost) async -> Bool {
     let written = Target(hostId: ObjectIdentifier(host), userId: currentUserId())
+    let accountOnly = keys[provider]?.keyInUse(isCloud: fromCloud).canTest != true
     busy = true
     errorMessage = nil
     defer { busy = false }
     do {
-      let removed = try await host.removeProviderApiKey(provider: provider, credentialId: "default")
+      let removed = try await host.removeProviderApiKey(provider: provider, accountOnly: accountOnly)
       guard removed else {
         errorMessage = "Couldn't remove \(provider.keyName). Try again."
         return false

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { ensurePrivateDirectory } from "../shared/trustedWindowsTools";
@@ -12,8 +13,14 @@ import { isAgentConversationId } from "../../../shared/types/teamBoard";
 // directory removed on delete. Reject junctions as well as POSIX symlinks.
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
-function managedHome(machineDir: string, sessionId: string): string {
-  return checkedHome(machineDir, digest(sessionId));
+// The database project id survives moves, unlike the root and registry id.
+function homeHash(projectId: string, sessionId: string): string {
+  if (!projectId) throw new Error("Missing Antigravity project identity.");
+  return digest(projectId + "\0" + sessionId);
+}
+
+function managedHome(machineDir: string, sessionId: string, projectId: string): string {
+  return checkedHome(machineDir, homeHash(projectId, sessionId));
 }
 
 function checkedHome(machineDir: string, hash: string): string {
@@ -28,29 +35,55 @@ function checkedHome(machineDir: string, hash: string): string {
   return home;
 }
 
-export function antigravityKeyHome(machineDir: string, sessionId: string, credentialId?: string | null): string | undefined {
-  return credentialId === DEFAULT_API_CREDENTIAL_ID ? managedHome(machineDir, sessionId) : undefined;
-}
-
-export function antigravityChatCliDir(machineDir: string, sessionId: string, credentialId?: string | null): string | undefined {
-  const home = antigravityKeyHome(machineDir, sessionId, credentialId);
-  return home && path.join(home, "antigravity-cli");
+export function antigravityChatCliDir(machineDir: string, sessionId: string, projectId: string, credentialId?: string | null): string | undefined {
+  if (credentialId !== DEFAULT_API_CREDENTIAL_ID) return undefined;
+  return path.join(managedHome(machineDir, sessionId, projectId), "antigravity-cli");
 }
 
 // Multiple projects share this machine root. Only a project that tagged a
 // home can infer its chat is gone from the absence of a local database row.
-function ownerMarker(projectRoot: string): string {
-  return ".daex-project-" + digest(path.resolve(projectRoot));
+function ownerMarker(projectId: string): string {
+  // Session-only homes have a different marker and may contain more than
+  // one project's history. Never claim or sweep those legacy directories.
+  return ".daex-project-v2-" + digest(projectId);
 }
 
-export function prepareAntigravityChatHome(machineDir: string, sessionId: string, projectRoot: string): string {
-  const home = managedHome(machineDir, sessionId);
-  ensurePrivateDirectory(home);
-  const marker = path.join(home, ownerMarker(projectRoot));
-  if (!fs.lstatSync(marker, { throwIfNoEntry: false })) {
-    fs.writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+function exclusivelyOwned(machineDir: string, home: string, projectId: string): boolean {
+  if (!isAtOwnPlace(machineDir, home)) return false;
+  const owners = fs.readdirSync(home).filter(name => name.startsWith(".daex-project-"));
+  return owners.length === 1 && owners[0] === ownerMarker(projectId)
+    && fs.lstatSync(path.join(home, owners[0]), { throwIfNoEntry: false })?.isFile() === true;
+}
+
+export function prepareAntigravityChatHome(machineDir: string, sessionId: string, projectId: string): string {
+  const home = managedHome(machineDir, sessionId, projectId);
+  const existed = fs.lstatSync(home, { throwIfNoEntry: false }) !== undefined;
+  const owned = existed && exclusivelyOwned(machineDir, home, projectId);
+  if (existed && !owned && (!isAtOwnPlace(machineDir, home) || fs.readdirSync(home).length)) {
+    throw new Error("Unverified Antigravity chat directory.");
   }
-  return home;
+  try {
+    ensurePrivateDirectory(home);
+    if (!owned) {
+      // An interrupted setup can leave an empty directory. Never adopt
+      // unmarked history, including anything added during setup.
+      if (!isAtOwnPlace(machineDir, home) || fs.readdirSync(home).length) {
+        throw new Error("Unverified Antigravity chat directory.");
+      }
+      fs.writeFileSync(path.join(home, ownerMarker(projectId)), "", { flag: "wx", mode: 0o600 });
+    }
+    return home;
+  } catch (error) {
+    if (!existed && isAtOwnPlace(machineDir, home)) {
+      // Non-recursive so concurrent setup or provider writes always win.
+      try {
+        fs.rmdirSync(home);
+      } catch {
+        getMachineMainLogger().warn("agent_chat.antigravity_home_setup_cleanup_failed", { reason: "directory_retained" });
+      }
+    }
+    throw error;
+  }
 }
 
 // The pool can release a session before its process exits. Track all processes
@@ -69,38 +102,43 @@ export function trackAntigravityExit(cliDir: string, exit: Promise<unknown>): vo
 
 // A recursive delete of the whole home can unlink the project marker before
 // hitting a locked database. Keep the marker so a later sweep can retry.
-async function removeCheckedHome(machineDir: string, hash: string): Promise<void> {
+async function removeCheckedHome(machineDir: string, hash: string, projectId: string): Promise<void> {
   const home = checkedHome(machineDir, hash);
+  if (!exclusivelyOwned(machineDir, home, projectId)) return;
+  const cli = path.join(home, "antigravity-cli");
   const options = { force: true, recursive: true, maxRetries: 3 };
-  await fs.promises.rm(path.join(home, "antigravity-cli"), options);
+  if (fs.lstatSync(cli, { throwIfNoEntry: false })) {
+    if (!isAtOwnPlace(machineDir, cli)) return;
+    await fs.promises.rm(cli, options);
+  }
   if (exits.has(home)) throw new Error("Antigravity reopened the chat directory.");
-  await fs.promises.rm(checkedHome(machineDir, hash), options);
+  if (exclusivelyOwned(machineDir, checkedHome(machineDir, hash), projectId)) await fs.promises.rm(home, options);
 }
 
-export async function removeAntigravityChatHome(machineDir: string, sessionId: string): Promise<void> {
-  const home = managedHome(machineDir, sessionId);
+export async function removeAntigravityChatHome(machineDir: string, sessionId: string, projectId: string): Promise<void> {
+  const home = managedHome(machineDir, sessionId, projectId);
   const pending = exits.get(home);
   if (pending) {
     await withTimeout(Promise.all(pending), 3000);
     // A hung or newly opened writer is left for a later sweep.
     if (exits.has(home)) throw new Error("Antigravity is still using the chat directory.");
   }
-  await removeCheckedHome(machineDir, digest(sessionId));
+  await removeCheckedHome(machineDir, homeHash(projectId, sessionId), projectId);
 }
 
 export async function sweepAntigravityChatHomes(
-  machineDir: string, projectRoot: string, sessionIds: () => Iterable<string>,
+  machineDir: string, projectId: string, sessionIds: () => Iterable<string>,
 ): Promise<void> {
   const root = path.join(machineDir, "provider-homes", "antigravity");
   for (const dir of [path.dirname(root), root]) {
     if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
   }
-  const marker = ownerMarker(projectRoot);
+  const marker = ownerMarker(projectId);
   const candidates = await fs.promises.readdir(root, { withFileTypes: true });
   let live: Set<string> | undefined;
   for (const entry of candidates) {
     if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name)) continue;
-    live ??= new Set(Array.from(sessionIds(), digest));
+    live ??= new Set(Array.from(sessionIds(), id => homeHash(projectId, id)));
     if (live.has(entry.name)) continue;
     try {
       const home = path.join(root, entry.name);
@@ -108,7 +146,7 @@ export async function sweepAntigravityChatHomes(
       const tag = fs.lstatSync(path.join(home, marker), { throwIfNoEntry: false });
       // Skip fresh directories while a new chat or fork is being published.
       if (!tag?.isFile() || Date.now() - tag.mtimeMs < 60 * 60_000) continue;
-      await removeCheckedHome(machineDir, entry.name);
+      await removeCheckedHome(machineDir, entry.name, projectId);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       const reason = code === "EACCES" || code === "EPERM" || code === "EBUSY" ? code : "cleanup_failed";
@@ -120,9 +158,9 @@ export async function sweepAntigravityChatHomes(
 // session/fork writes its new conversation under the parent's --gemini-dir.
 // Snapshot the history (including live SQLite WAL contents), never credentials,
 // settings or links. The two homes can then be deleted independently.
-export async function copyAntigravityForkHistory(machineDir: string, sourceId: string, targetId: string, forkId: string, projectRoot: string): Promise<void> {
-  const source = path.join(managedHome(machineDir, sourceId), "antigravity-cli");
-  const home = prepareAntigravityChatHome(machineDir, targetId, projectRoot);
+export async function copyAntigravityForkHistory(machineDir: string, sourceId: string, targetId: string, forkId: string, projectId: string): Promise<void> {
+  const source = path.join(managedHome(machineDir, sourceId, projectId), "antigravity-cli");
+  const home = prepareAntigravityChatHome(machineDir, targetId, projectId);
   const target = path.join(home, "antigravity-cli");
   if (!isAgentConversationId(forkId) || source === target) throw new Error("Invalid Antigravity fork.");
   const fork = path.join(target, "conversations", forkId + ".db");

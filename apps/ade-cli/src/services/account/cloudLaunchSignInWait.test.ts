@@ -124,7 +124,10 @@ describe("Cloud boot sign-in wait contracts", () => {
     const auth = await import("../../../../desktop/src/main/services/ai/antigravityAuth");
     const spawn = await import("../../../../desktop/src/main/services/shared/offThreadSpawn");
     vi.spyOn(os, "homedir").mockReturnValue(dir);
-    vi.spyOn(spawn, "execFileAuto").mockResolvedValue({ exitCode: process.platform === "win32" ? 0 : 44, timedOut: false, stdout: "", stderr: "", error: null });
+    vi.spyOn(spawn, "execFileAuto").mockImplementation(async command => ({
+      exitCode: command === "/usr/bin/security" ? 44 : 0, timedOut: false,
+      stdout: command === "gdbus" ? "(@ao [], @ao [])" : "", stderr: "", error: null,
+    }));
     auth.invalidateAntigravityAuthCache();
     const ready = createProviderReady(async () => [], { HOME: dir, GEMINI_API_KEY: "test-key" });
     const settings = path.join(auth.antigravityCliDir(), "settings.json");
@@ -151,8 +154,18 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(await cloud("antigravity", { cli: false })).toBe("ready");
     summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
     expect(await ready("antigravity", selected)).toMatchObject({ kind: "failed" });
-    expect(await cloud("antigravity", selected)).toBe("ready");
+    const useStoredKey = vi.fn();
+    expect(await cloud("antigravity", { ...selected, useStoredKey })).toBe("ready");
     expect(await cloud("antigravity", { cli: false })).toBe("ready");
+    expect(useStoredKey).not.toHaveBeenCalled();
+    expect(await cloud("antigravity", { cli: false, useStoredKey })).toBe("ready");
+    expect(useStoredKey).toHaveBeenCalledWith("default");
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "oauth-personal" } }));
+    expect(await cloud("antigravity", { cli: false, useStoredKey })).toBe("ready");
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "agent-platform" } }));
+    expect(await cloud("antigravity", { cli: false, useStoredKey })).toBe("ready");
+    expect(useStoredKey).toHaveBeenCalledOnce();
+    fs.writeFileSync(settings, JSON.stringify({ auth: { type: "gemini-api-key" } }));
     cloudEnv.GEMINI_API_KEY = "computer-key";
     expect(await cloud("antigravity", selected)).toMatchObject({ kind: "failed" });
     auth.invalidateAntigravityAuthCache();
@@ -313,7 +326,7 @@ describe("Cloud boot sign-in wait contracts", () => {
     vi.spyOn(sources, "probeClaudeKeychainLogin").mockResolvedValue("absent");
     const ready = createProviderReady(async () => [], env);
     const route = { cli: false, useStoredKey: vi.fn() };
-    expect(await ready(provider, route)).toMatchObject({ kind: "failed" });
+    expect(await ready(provider, route)).toBe("missing");
     expect(route.useStoredKey).not.toHaveBeenCalled();
     expect(await ready(provider, { ...route, preferApiKey: true })).toBe("ready");
     expect(route.useStoredKey).toHaveBeenCalledWith("default");

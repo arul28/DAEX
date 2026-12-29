@@ -1135,6 +1135,32 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(cloud.maskedTail, "••••acct")
     XCTAssertTrue(cloud.isRejected)
 
+    // A test or a delete for the cloud must not reach this computer's own key.
+    XCTAssertFalse(cloud.canTest)
+    XCTAssertTrue(here.canTest)
+    host.responses["ai.removeProviderApiKey"] = ["removed": true]
+    func removeArgs(_ row: [String: Any], fromCloud: Bool) async -> [String: Any]? {
+      host.responses["ai.listAccountProviderApiKeys"] = [row]
+      await store.load(using: host)
+      let removed = await store.remove(provider: .anthropic, fromCloud: fromCloud, using: host)
+      XCTAssertTrue(removed)
+      return host.calls.last { $0.action == "ai.removeProviderApiKey" }?.args
+    }
+    let differs = keyRow("••••acct", extra: ["localDiffers": true, "localKeyHint": "••••mine"])
+    let fromCloud = await removeArgs(differs, fromCloud: true)
+    XCTAssertEqual(fromCloud?["accountOnly"] as? Bool, true)
+    // Nor from a page that showed no key of this computer.
+    for cloudPage in [true, false] {
+      let notHere = await removeArgs(keyRow("••••acct", extra: ["availableHere": false]), fromCloud: cloudPage)
+      XCTAssertEqual(notHere?["accountOnly"] as? Bool, true)
+    }
+    // The same key on both, or a delete on the computer itself, is a full delete.
+    // The host keeps a different key unless the field says false.
+    let sameKey = await removeArgs(keyRow("••••acct"), fromCloud: true)
+    XCTAssertEqual(sameKey?["accountOnly"] as? Bool, false)
+    let onComputer = await removeArgs(differs, fromCloud: false)
+    XCTAssertEqual(onComputer?["accountOnly"] as? Bool, false)
+
     // An older host sends neither field.
     XCTAssertNil(try decodedKey(keyRow("••••old")).localDiffers)
   }

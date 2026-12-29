@@ -6616,7 +6616,7 @@ export function registerIpc({
     async (_event, arg: ApiCredentialRemoveArgs) => {
       const ctx = getCtx();
       const { removeProviderApiKey } = await import("../ai/accountProviderKeys");
-      const result = await removeProviderApiKey(arg.provider, arg.credentialId);
+      const result = await removeProviderApiKey(arg.provider, arg.credentialId, arg.accountOnly);
       try {
         ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
       } catch (error) {

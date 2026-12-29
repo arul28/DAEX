@@ -9495,7 +9495,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("ai.removeProviderApiKey", claudeController, async payload => {
     const provider = requireKeyProvider(payload.provider);
     const credentialId = requireCredentialId(provider, payload.credentialId);
-    const result = await removeProviderApiKey(provider, credentialId);
+    const result = await removeProviderApiKey(provider, credentialId, typeof payload.accountOnly === "boolean" ? payload.accountOnly : undefined);
     invalidateReadinessAfterSignIn();
     return result;
   }, "runtime");
@@ -9519,13 +9519,14 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     const defaultSlot = singleKey || provider === "anthropic" || provider === "openai";
     const hasDefault = !defaultSlot && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
     if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
-    const target = singleKey ? DEFAULT_API_CREDENTIAL_ID : requestedId ?? (hasDefault ? undefined : DEFAULT_API_CREDENTIAL_ID);
+    const baseUrl = asTrimmedString(payload.baseUrl);
+    const target = baseUrl ? requestedId : singleKey ? DEFAULT_API_CREDENTIAL_ID : requestedId ?? (hasDefault ? undefined : DEFAULT_API_CREDENTIAL_ID);
     const credentialId = storeApiCredential({
       provider, label, key,
       ...(target ? { credentialId: target } : {}),
-      ...(payload.deviceOnly === true ? { deviceOnly: true } : {}),
+      ...(baseUrl || payload.deviceOnly === true ? { deviceOnly: true } : {}),
       ...(envVar ? { envVar } : {}),
-      ...(typeof payload.baseUrl === "string" ? { baseUrl: payload.baseUrl } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
       ...(protocol === "anthropic" || protocol === "openai-compatible" || protocol === "openai-responses" ? { protocol } : {}),
       ...(Array.isArray(payload.models) ? { models: payload.models.filter((model): model is string => typeof model === "string") } : {}),
     });

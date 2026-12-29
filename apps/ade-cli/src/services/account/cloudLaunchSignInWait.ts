@@ -190,7 +190,9 @@ export function createProviderReady(
       ? (await import("../../../../desktop/src/main/services/ai/antigravityAuth")).geminiLaunchKeyPolicy(env, storedKey)
       : storedKey;
     let explicit = Boolean(selected || options?.preferApiKey);
-    let automaticKeyAllowed = false;
+    // Boot supplies useStoredKey only for fresh, user-initiated launches.
+    let automaticKeyAllowed = provider === "antigravity" && !explicit && !!options?.useStoredKey
+      && !options.presetId && !instanceId && (key?.source === "store" || key?.source === "cloud");
     if (!explicit && options?.useStoredKey && !instanceId && (provider === "claude" || provider === "codex")) {
       const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
       const store = getMachineProviderInstanceStore(env);
@@ -230,6 +232,12 @@ export function createProviderReady(
       if (auth.effectiveMethod === "gemini-api-key" && blocked) return refusal;
       if (explicit && ((key?.source !== "store" && key?.source !== "cloud") || auth.effectiveMethod !== "gemini-api-key" || !auth.authenticated)) {
         return { kind: "failed", error: "Select an available Gemini API key in Antigravity settings first." };
+      }
+      if (auth.authenticated && auth.effectiveMethod === "gemini-api-key") {
+        // A saved-key fallback without a recorded method is not a machine
+        // login. Never silently bind it on a continuation or unattended run.
+        if (!explicit && !auth.method && !automaticKeyAllowed) return "missing";
+        if (automaticKeyAllowed) options?.useStoredKey?.(DEFAULT_API_CREDENTIAL_ID);
       }
       if (auth.authenticated && (auth.effectiveMethod === "gemini-api-key" || auth.effectiveMethod === "agent-platform")) {
         options?.onAntigravityKeyReady?.();
@@ -318,7 +326,9 @@ export function createProviderReady(
         if (await codexCustomProviderRouteConfigured(routeEnv)) return "ready";
       }
       if (provider === "claude" && await claudeRouteConfigured(loginEnv)) return "missing";
-      if (blocked && !instanceId && !options?.presetId) return refusal;
+      // An unused key must not prevent a signed-out caller from signing in.
+      // Explicit selections have already been checked above.
+      if (blocked && !instanceId && !options?.presetId) return "missing";
       if (automaticKeyAllowed) {
         // A locked keyring or broken login is not proof of sign-out.
         const login = provider === "claude"

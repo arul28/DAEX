@@ -130,8 +130,13 @@ describe("Antigravity sign-in", () => {
   it("selects a saved Gemini key at new-chat launch only after ruling out a Google login", async () => {
     vi.mocked(auth.inspectAntigravityCredentials).mockRestore();
     const spawn = await import("../shared/offThreadSpawn");
-    vi.spyOn(spawn, "execFileAuto").mockResolvedValue({ exitCode: process.platform === "win32" ? 0 : 44,
-      timedOut: false, stdout: "", stderr: "", error: null });
+    // Only macOS uses exit 44 for absence. Exercise Linux's Secret Service
+    // probe even on headless hosts, without consulting the real session bus.
+    vi.stubEnv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture");
+    vi.spyOn(spawn, "execFileAuto").mockImplementation(async command => ({
+      exitCode: command === "/usr/bin/security" ? 44 : 0, timedOut: false,
+      stdout: command === "gdbus" ? "(@ao [], @ao [])" : "", stderr: "", error: null,
+    }));
     vi.stubEnv("ADE_HOME", home);
     vi.stubEnv("GEMINI_API_KEY", "");
     const keys = await import("./apiKeyStore");
@@ -140,9 +145,13 @@ describe("Antigravity sign-in", () => {
     auth.invalidateAntigravityAuthCache();
     const token = path.join(auth.antigravityCliDir(), auth.ANTIGRAVITY_TOKEN_FILE);
     fs.writeFileSync(token, "google");
-    await prepareAntigravityNewChat();
+    expect(await prepareAntigravityNewChat()).toBe(false);
     expect(fs.existsSync(settings)).toBe(false);
     fs.unlinkSync(token);
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      expect(await auth.inspectAntigravityCredentials(process.env, { platform }))
+        .toMatchObject({ effectiveMethod: "gemini-api-key", authenticated: true });
+    }
     const summary = vi.spyOn(keys, "getApiCredentialSummary");
     const row = { provider: "antigravity-gemini", credentialId: "default", label: "Gemini", source: "store" as const,
       createdAt: "", updatedAt: "" };
@@ -150,9 +159,8 @@ describe("Antigravity sign-in", () => {
     await prepareAntigravityNewChat();
     expect(fs.existsSync(settings)).toBe(false);
     summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
-    await prepareAntigravityNewChat();
-    expect(fs.existsSync(settings)).toBe(false);
-    await prepareAntigravityNewChat(true);
+    expect(await prepareAntigravityNewChat()).toBe(false);
+    expect(await prepareAntigravityNewChat(true)).toBe(false);
     expect(fs.existsSync(settings)).toBe(false);
     summary.mockReturnValue({ ...row, useWhenSignedOut: false });
     expect(await prepareAntigravityNewChat(true)).toBe(true);

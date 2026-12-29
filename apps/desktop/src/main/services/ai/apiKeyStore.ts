@@ -1523,9 +1523,16 @@ export function getApiKey(provider: string): string | null {
 }
 
 export function storeApiCredential(args: ApiCredentialStoreArgs): string {
-  const storageKey = storeApiCredentialIn(projectScope, args.credentialId === undefined && isAntigravityKeyProvider(args.provider)
-    ? { ...args, credentialId: DEFAULT_CREDENTIAL_ID }
-    : args);
+  // The vault carries only a secret, never its endpoint. Keep gateways
+  // outside the default slot (including legacy callers that pass "default")
+  // so neither automatic native launches nor account migration can pick it up.
+  if (args.baseUrl?.trim()) {
+    args = { ...args, deviceOnly: true,
+      credentialId: args.credentialId?.trim().toLowerCase() === DEFAULT_CREDENTIAL_ID ? undefined : args.credentialId };
+  } else if (args.credentialId === undefined && isAntigravityKeyProvider(args.provider)) {
+    args = { ...args, credentialId: DEFAULT_CREDENTIAL_ID };
+  }
+  const storageKey = storeApiCredentialIn(projectScope, args);
   captureApiCredentialAnalytics({
     analytics: productAnalytics,
     surface: "api",
@@ -1998,11 +2005,14 @@ export function getCursorApiKeyOrigin(): "oauth" | "pasted" | null {
 export function getAllApiKeys(): Record<string, string> {
   ensureStore(projectScope);
   purgeForeignAccountApiKeys(projectScope);
+  // Older hosts could write a gateway directly to a default slot.
+  const gateways = new Set(projectScope.summaries?.filter(row => row.baseUrl).map(summaryStorageKey));
   return Object.fromEntries(
     Object.entries(ensureStore(projectScope))
       .map(([storageKey, key]) => {
         const parsed = parseCredentialStorageKey(storageKey);
-        return parsed?.credentialId === DEFAULT_CREDENTIAL_ID ? [parsed.provider, key] : null;
+        if (parsed?.credentialId !== DEFAULT_CREDENTIAL_ID || gateways.has(storageKey)) return null;
+        return [parsed.provider, key];
       })
       .filter((entry): entry is [string, string] => entry !== null),
   );

@@ -137,5 +137,12 @@ describe("Antigravity machine sign-in contracts", () => {
       await expect(sync.execute({ commandId: "remove", action: "ai.removeProviderApiKey", args: { provider } })).rejects.toThrow();
       expect(listApiCredentials(provider)).toHaveLength(1);
     }
+    const gateway = await sync.execute({ commandId: "gateway", action: "ai.addProviderApiKey",
+      args: { provider: "openai", label: "Proxy", baseUrl: "https://gateway.example", key: "proxy-key" } }) as { credentialId: string };
+    expect(getApiCredentialKey("openai", gateway.credentialId)).toBe("proxy-key");
+    expect(getApiCredentialKey("openai")).toBe("test-two");
+    expect(await sync.execute({ commandId: "cloud-only", action: "ai.removeProviderApiKey",
+      args: { provider: "openai", credentialId: "default", accountOnly: true } })).toMatchObject({ removed: false });
+    expect(getApiCredentialKey("openai")).toBe("test-two");
   });
 });

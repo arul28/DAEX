@@ -597,6 +597,23 @@ describe("apiKeyStore", () => {
     expect(credentialStore.values.has(`ai.api_key.openai#${credentialId}.v1`)).toBe(false);
   });
 
+  it("keeps gateway credentials out of both vault writes and default-key migration", async () => {
+    const store = await loadStoreModule();
+    const vault = createVaultMock();
+    store.initApiKeyStore(tempRoot, {
+      credentialStore: new MemoryCredentialStore(), getAccountVault: () => vault as never, getAccountUserId: () => "owner",
+    });
+    for (const provider of ["anthropic", "openai", "antigravity-gemini"]) {
+      store.storeApiKey(provider, "native", { deviceOnly: true });
+      const id = store.storeApiCredential({ provider, credentialId: "default", label: "Gateway",
+        key: "gateway", baseUrl: "https://gateway.example", deviceOnly: false });
+      expect(id).not.toBe("default");
+      expect(store.getApiCredentialKey(provider, id)).toBe("gateway");
+      expect(store.getAllApiKeys()[provider]).toBe("native");
+    }
+    expect(vault.set).not.toHaveBeenCalled();
+  });
+
   // A key found in plain text (`local.yaml`) leaves the file only on
   // `stored` or `already_stored`, so those two must mean the provider's
   // default credential holds that very key.
@@ -1071,13 +1088,15 @@ describe("apiKeyStore", () => {
     expect(await keys.listAccountProviderApiKeys()).toMatchObject([{ provider: "anthropic" }]);
   });
 
-  it("distinguishes a retained device key even when its tail matches the account key", async () => {
+  it.each([true, undefined])("preserves the differing device key on account deletion (accountOnly %s)", async accountOnly => {
     const store = await loadStoreModule();
     const keys = await import("./accountProviderKeys");
+    let deleted = false;
     const vault = {
       ...createVaultMock(),
       sync: async () => ({ ok: true, value: "ready" }),
-      list: async () => ({ ok: true, value: [{
+      remove: async () => { deleted = true; return { ok: true }; },
+      list: async () => ({ ok: true, value: deleted ? [] : [{
         scope: "all", kind: "provider_api_key", key: "anthropic", value: "account-1234",
       }] }),
     };
@@ -1090,6 +1109,9 @@ describe("apiKeyStore", () => {
     const rows = await keys.listAccountProviderApiKeys();
     expect(rows).toMatchObject([{ availableHere: true, localDiffers: true, localKeyHint: "••••1234", maskedTail: "••••1234" }]);
     expect(JSON.stringify(rows)).not.toMatch(/device-1234|account-1234/);
+    expect(await keys.removeProviderApiKey("anthropic", "default", accountOnly)).toEqual({ removed: true, credentialId: "default" });
+    expect(deleted).toBe(true);
+    expect(store.getApiKey("anthropic")).toBe("device-1234");
   });
 
   it.each(["anthropic", "openai", "antigravity-gemini"])("removes a Cloud-only %s default without a local copy", async provider => {
@@ -1138,6 +1160,10 @@ describe("apiKeyStore", () => {
     expect(values.size).toBe(0);
     expect(captureInternal).toHaveBeenCalledWith(expect.objectContaining({ properties: expect.objectContaining({ action: "credential_removed" }) }));
     expect(await keys.removeProviderApiKey(provider)).toEqual({ removed: false, credentialId: "default" });
+    store.storeApiKey(provider, "separate-device", { deviceOnly: true });
+    values.set(provider, "excluded-account");
+    expect(await keys.removeProviderApiKey(provider, "default", true)).toEqual({ removed: true, credentialId: "default" });
+    expect(store.getApiKey(provider)).toBe("separate-device");
   });
 
   it("reports a partial delete when the vault removal lands but the device key cannot be removed", async () => {
@@ -1155,7 +1181,7 @@ describe("apiKeyStore", () => {
     store.initApiKeyStore(tempRoot, { credentialStore, logger, getAccountVault: () => vault as never, getAccountUserId: () => "owner" });
     store.storeApiCredential({ provider: "openai", credentialId: "default", key: "test-local-key", label: "Local", deviceOnly: true });
     vi.spyOn(credentialStore, "deleteSync").mockImplementation(() => { throw new Error("test-local-key"); });
-    await expect(keys.removeProviderApiKey("openai")).rejects.toMatchObject({ code: "account_change_failed" });
+    await expect(keys.removeProviderApiKey("openai", "default", false)).rejects.toMatchObject({ code: "account_change_failed" });
     expect(deleted).toBe(true);
     expect(logger.warn).toHaveBeenCalledWith("ai.provider_key_failure", { reason: "remove_failed", name: "Error" });
     expect(JSON.stringify(logger.warn.mock.calls)).not.toContain("test-local-key");
