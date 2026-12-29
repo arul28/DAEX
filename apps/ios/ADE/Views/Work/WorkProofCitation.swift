@@ -91,6 +91,7 @@ enum WorkProofShapes {
     loaded = []
     UserDefaults.standard.removeObject(forKey: defaultsKey)
     WorkChatProofMetadataCache.shared.removeAll()
+    WorkProofOwners.shared.removeAll()
     WorkProofCitationView.clearSavedImageCache()
   }
 

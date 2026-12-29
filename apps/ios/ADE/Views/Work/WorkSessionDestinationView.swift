@@ -299,6 +299,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var shouldSuppressDomainHydrationNotices: Bool
   var remoteChatConnectionId: ObjectIdentifier?
   var remoteLinkRevision: UInt64 = 0
+  var proofPeerLinks: Set<String> = []
   var hostDisplayName: String?
   /// Explicit target project on the workspace owner for `chat.modelCatalog`
   /// when this chat belongs to another project/checkout or an account project
@@ -557,6 +558,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       shouldSuppressDomainHydrationNotices: syncService.shouldSuppressDomainHydrationNotices,
       remoteChatConnectionId: remoteConnection.map(ObjectIdentifier.init),
       remoteLinkRevision: remoteConnection?.linkRevision ?? 0,
+      proofPeerLinks: personalChat ? [] : syncService.proofPeerLinks,
       hostDisplayName: remoteConnection?.hostName ?? syncService.hostName,
       modelPickerCatalogProject: modelPickerCatalogProject,
       modelPickerUsesPersonalScope: botChatActive && syncService.isAccountProjectScope,
@@ -844,6 +846,8 @@ private final class WorkDestinationRefreshTimestamps {
   /// Proof ids already observed in transcript frames for the current owner so
   /// streaming frames only trigger a refresh when a brand-new proof id appears.
   var seenFrameProofIds: Set<String> = []
+  /// Cited ids that no connected computer had, asked again when one connects.
+  var proofIdsNotFound: Set<String> = []
   /// See `WorkSessionDestinationContent.firstLinkAttemptRuns`.
   var linkAttemptEnded = false
   /// The chat's computer has answered for its details since this page opened.
@@ -3878,6 +3882,7 @@ struct WorkSessionDestinationContent: View {
       headerMenuPrLookupKey: column.wrappedValue.headerMenuPrLookupKey,
       pollingKey: column.wrappedValue.pollingKey,
       proofRefreshKey: column.wrappedValue.proofRefreshKey,
+      proofPeerLinks: column.wrappedValue.syncInputs.proofPeerLinks,
       proofOwnerKey: column.wrappedValue.syncInputs.proofOwnerKey,
       artifactDrawerPresented: column.wrappedValue.artifactDrawerPresented,
       threadCommentsRefreshKey: column.wrappedValue.threadCommentsRefreshKey,
@@ -3935,6 +3940,7 @@ struct WorkSessionDestinationContent: View {
         Task { await column.wrappedValue.refreshSessionRowFromLocalStore() }
       },
       onProofRefresh: { await column.wrappedValue.handleProofRefreshTrigger() },
+      onProofPeerConnected: { column.wrappedValue.handleProofPeerConnected() },
       onProofInvalidation: { owner in
         let chat = column.wrappedValue
         guard chat.currentProofOwnerKey == owner, chat.isLiveAndReachable, chat.syncInputs.supportsProofList else { return }
@@ -5709,7 +5715,12 @@ struct WorkSessionDestinationContent: View {
   /// project on this one from that project.
   @MainActor
   func loadThisChatArtifact(_ artifact: ComputerUseArtifactSummary, _ intent: WorkArtifactLoadIntent) async {
-    if readsProofFromScoutHome {
+    if let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id),
+       !artifacts.contains(where: { $0.id == artifact.id }) {
+      await SyncFleetTaskRoute.$chat.withValue(owner.place) {
+        await loadArtifactContent(artifact, intent)
+      }
+    } else if readsProofFromScoutHome {
       await SyncFleetTaskRoute.$botChat.withValue(sessionId) {
         await loadArtifactContent(artifact, intent)
       }
@@ -5738,6 +5749,7 @@ struct WorkSessionDestinationContent: View {
     cleanupLoadedArtifactContent()
     missingProofErrors.removeAll()
     refreshTimestamps.seenFrameProofIds.removeAll()
+    refreshTimestamps.proofIdsNotFound.removeAll()
     lastArtifactRefreshAt = .distantPast
     artifactRefreshError = nil
     if let newOwner, let cached = WorkChatProofMetadataCache.shared.cachedEntry(for: newOwner) {
@@ -5768,6 +5780,22 @@ struct WorkSessionDestinationContent: View {
     }
 
     await refreshArtifacts(force: isSubsequentChange)
+  }
+
+  /// Another computer connected: it may hold a cited proof that nobody had, or
+  /// one whose file did not load while that computer was away.
+  @MainActor
+  func handleProofPeerConnected() {
+    guard !personalChat else { return }
+    let failed = artifactContent.filter { id, content in
+      guard case .error = content else { return false }
+      return syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id) != nil
+    }.map(\.key)
+    guard !failed.isEmpty || !refreshTimestamps.proofIdsNotFound.isEmpty else { return }
+    for id in failed { removeArtifactContent(for: id) }
+    for id in refreshTimestamps.proofIdsNotFound { missingProofErrors.removeValue(forKey: id) }
+    refreshTimestamps.proofIdsNotFound.removeAll()
+    proofRetryGeneration &+= 1
   }
 
   /// Opening the Proof sheet refreshes if an earlier attempt failed or if the
@@ -5827,6 +5855,13 @@ struct WorkSessionDestinationContent: View {
       return
     }
 
+    // Another computer is known to hold it: nobody is asked.
+    if let owner = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: trimmedId) {
+      missingProofErrors.removeValue(forKey: trimmedId)
+      citedProofArtifacts[trimmedId] = owner.artifact
+      return
+    }
+
     // Every visible citation awaits the shared request. Scrolling one row off
     // screen must not cancel delivery to a second row citing the same id.
     missingProofErrors.removeValue(forKey: trimmedId)
@@ -5850,7 +5885,10 @@ struct WorkSessionDestinationContent: View {
         return
       }
       // Avoid fanning out a timed-out list into one more timeout per image.
-      if artifactRefreshError != nil { return }
+      if let artifactRefreshError {
+        await findProofElsewhere(trimmedId, ownAnswer: .failed(artifactRefreshError), requestOwnerKey: requestOwnerKey)
+        return
+      }
       if let cached = syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: trimmedId) {
         missingProofErrors.removeValue(forKey: trimmedId)
         WorkChatProofMetadataCache.shared.storeCitedArtifact(cached, for: requestOwnerKey)
@@ -5878,18 +5916,68 @@ struct WorkSessionDestinationContent: View {
         // if the citation reappears after new proof is filed, and do not flag
         // a transport retry error.
         missingProofErrors.removeValue(forKey: trimmedId)
+        await findProofElsewhere(trimmedId, ownAnswer: .absent, requestOwnerKey: requestOwnerKey)
       case .unsupported:
-        missingProofErrors[trimmedId] = proofUnsupportedMessage()
+        await findProofElsewhere(trimmedId, ownAnswer: .failed(proofUnsupportedMessage()), requestOwnerKey: requestOwnerKey)
       case .unavailable:
-        if savedCloudCopyAccountKey == nil, !syncInputs.hostIsConnecting {
-          missingProofErrors[trimmedId] = proofUnavailableMessage()
-        }
+        let shows = savedCloudCopyAccountKey == nil && !syncInputs.hostIsConnecting
+        await findProofElsewhere(
+          trimmedId,
+          ownAnswer: .failed(shows ? proofUnavailableMessage() : nil),
+          requestOwnerKey: requestOwnerKey
+        )
       }
     } catch is CancellationError {
       return
     } catch {
       guard currentProofOwnerKey == requestOwnerKey else { return }
-      missingProofErrors[trimmedId] = error.localizedDescription
+      await findProofElsewhere(trimmedId, ownAnswer: .failed(error.localizedDescription), requestOwnerKey: requestOwnerKey)
+    }
+  }
+
+  /// What the chat's own computer said of a cited proof.
+  private enum OwnProofAnswer {
+    case absent
+    /// No answer, and what the card says of it.
+    case failed(String?)
+  }
+
+  /// The chat's own computer did not give the proof: the other connected
+  /// computers with a copy of the project are asked, its helpers' first.
+  @MainActor
+  private func findProofElsewhere(
+    _ artifactId: String,
+    ownAnswer: OwnProofAnswer,
+    requestOwnerKey: WorkChatProofOwnerKey
+  ) async {
+    // A scout's proof is only on its home.
+    if readsProofFromScoutHome {
+      if case .failed(let message) = ownAnswer { missingProofErrors[artifactId] = message }
+      return
+    }
+    var ownFailed = false
+    if case .failed = ownAnswer { ownFailed = true }
+    // Before the search: a computer that connects during it starts it again.
+    refreshTimestamps.proofIdsNotFound.insert(artifactId)
+    guard let answer = try? await syncService.findProofElsewhere(
+      sessionId: sessionId,
+      artifactId: artifactId,
+      ownFailed: ownFailed
+    ), !Task.isCancelled, currentProofOwnerKey == requestOwnerKey else { return }
+    if let owner = answer.owner {
+      missingProofErrors.removeValue(forKey: artifactId)
+      refreshTimestamps.proofIdsNotFound.remove(artifactId)
+      if !artifacts.contains(where: { $0.id == artifactId }) {
+        citedProofArtifacts[artifactId] = owner.artifact
+      }
+      return
+    }
+    switch ownAnswer {
+    case .absent:
+      missingProofErrors[artifactId] = answer.message ?? "\(Brand.name) found no proof with this id on your computers."
+    case .failed(let message):
+      let sentences = [message, answer.message].compactMap { $0 }
+      missingProofErrors[artifactId] = sentences.isEmpty ? nil : sentences.joined(separator: " ")
     }
   }
 
@@ -5990,6 +6078,11 @@ struct WorkSessionDestinationContent: View {
     // Sync cross-chat refs from the owner cache and promote any previously
     // cited proof that now appears in this chat's own authoritative list.
     var mergedCited = WorkChatProofMetadataCache.shared.cachedEntry(for: ownerKey)?.citedById ?? previousCited
+    // Proof on another computer is not in the chat's own cache.
+    for (id, artifact) in previousCited where mergedCited[id] == nil
+      && syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id)?.artifact == artifact {
+      mergedCited[id] = artifact
+    }
     for id in refreshedIds {
       mergedCited.removeValue(forKey: id)
       missingProofErrors.removeValue(forKey: id)
@@ -6930,7 +7023,8 @@ extension WorkSessionDestinationContent {
         for id in ids where refreshTimestamps.seenFrameProofIds.insert(id).inserted {
           if !artifacts.contains(where: { $0.id == id }),
              citedProofArtifacts[id] == nil,
-             syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id) == nil {
+             syncService.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id) == nil,
+             syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: id) == nil {
             hasNewUnknownProof = true
           }
         }
@@ -7143,6 +7237,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let headerMenuPrLookupKey: String
   let pollingKey: String
   let proofRefreshKey: String
+  let proofPeerLinks: Set<String>
   let proofOwnerKey: WorkChatProofOwnerKey?
   let artifactDrawerPresented: Bool
   let threadCommentsRefreshKey: String
@@ -7165,6 +7260,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onTurnStatusChanged: (String, String) -> Void
   let onWorkProjectionTick: @MainActor () -> Void
   let onProofRefresh: () async -> Void
+  let onProofPeerConnected: () -> Void
   let onProofInvalidation: (WorkChatProofOwnerKey) async -> Void
   let onProofOwnerChanged: (WorkChatProofOwnerKey?, WorkChatProofOwnerKey?) -> Void
   let onProofDrawerPresented: (Bool) -> Void
@@ -7266,6 +7362,9 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
         onProofOwnerChanged(old, new)
       }
       .task(id: proofRefreshKey) { await onProofRefresh() }
+      .onChange(of: proofPeerLinks) { old, new in
+        if !new.isSubset(of: old) { onProofPeerConnected() }
+      }
       .onChange(of: artifactDrawerPresented) { _, presented in
         onProofDrawerPresented(presented)
       }

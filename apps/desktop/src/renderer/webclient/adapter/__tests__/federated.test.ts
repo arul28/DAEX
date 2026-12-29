@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { OpenProjectBinding } from "../../../../shared/types";
+import type { ComputerUseArtifactView, OpenProjectBinding } from "../../../../shared/types";
 import type { BrowserAccountClient } from "../../account/client";
 import type { AdeSyncClient } from "../../sync";
 import type { WebMachineEnvironmentInvalidation, WebMachineSessionManager } from "../../workspace/WebMachineSessionManager";
@@ -10,6 +10,7 @@ import { getWebHostCapabilities } from "../hostCapabilities";
 import { createReconnectHold } from "../reconnectHold";
 import type * as WebCloudMachines from "../../workspace/webCloudMachines";
 import { noteCloudLaneMachines } from "../../../state/adeCloudLaneIndex";
+import { findProofOwner, proofOwnerNow } from "../../../state/proofOwners";
 import type { CloudMachine } from "../../../../shared/adeCloud";
 import { ADE_CLOUD_MACHINE_ID } from "../../../../shared/adeCloud/binding";
 
@@ -332,6 +333,48 @@ describe("createFederatedWebAdapter", () => {
 
     expect(fixture.targetA.createDraft).toHaveBeenCalledOnce();
     expect(nextProjectAdapter.createDraft).not.toHaveBeenCalled();
+  });
+
+  it("finds a cited proof on the computer that made it, then reads its file only there", async () => {
+    const fixture = managerFixture();
+    const proof = { id: "cited-by-a-lead", uri: ".ade/artifacts/computer-use/card.png" } as ComputerUseArtifactView;
+    const onMachine = (rows: ComputerUseArtifactView[], bytes: string) => ({
+      listArtifacts: vi.fn(async () => rows),
+      readArtifactPreview: vi.fn(async () => bytes),
+    });
+    const lead = onMachine([], "wrong computer");
+    const helper = onMachine([proof], "data:image/png;base64,cHJvb2Y=");
+    Object.assign(fixture.targetA.adapter.ade, { computerUse: lead });
+    Object.assign(fixture.targetB.adapter.ade, { computerUse: helper });
+    Object.assign(fixture.fallback.adapter.ade, { computerUse: onMachine([], "wrong computer") });
+    const federated = createFederatedWebAdapter({
+      manager: fixture.manager,
+      accountClient,
+      accountKey: "proof-on-another-computer",
+      fallbackClient: fixture.fallbackClient,
+    });
+    await federated.openProject("machine-a", "project-machine-a");
+    const active = federated.getActiveBinding();
+    vi.stubGlobal("ade", federated.ade);
+    try {
+      const pin = binding("machine-b");
+      const search = await findProofOwner(proof.id, [{ pin, machineName: "Windows PC", tier: 1 }]);
+      expect(search).toMatchObject({ status: "found", owner: { pin, artifact: proof } });
+      const owner = proofOwnerNow(proof.id)!;
+
+      // The picture, the full-size view and Save all read with the owner's pin.
+      await expect(window.ade.computerUse.readArtifactPreview({ uri: owner.artifact.uri }, owner.pin))
+        .resolves.toBe("data:image/png;base64,cHJvb2Y=");
+      expect(helper.readArtifactPreview).toHaveBeenCalledTimes(1);
+      expect(lead.readArtifactPreview).not.toHaveBeenCalled();
+      expect(lead.listArtifacts).not.toHaveBeenCalled();
+      // The open project stays as it was: nothing was opened or connected for the read.
+      expect(federated.getActiveBinding()).toBe(active);
+      expect(fixture.manager.openProject).toHaveBeenCalledTimes(1);
+      expect(fixture.manager.connectEnvironment).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("finds a pinned binding before trailing call options", async () => {

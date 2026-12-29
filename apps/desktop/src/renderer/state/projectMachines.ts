@@ -139,6 +139,11 @@ function linkEpoch(targetId: string | null): number {
   return targetId ? linkReadiness.get(targetId)?.epoch ?? 0 : 0;
 }
 
+/** False while a dropped link still shows as connected (`reconnectHold`): a read sent now only waits. */
+export function linkReadyNow(targetId: string): boolean {
+  return linkReadiness.get(targetId)?.ready ?? true;
+}
+
 /** The read lost its way to the machine (the link dropped, or was not up yet), not an answer from it. */
 export function isLinkLostReadError(error: unknown): boolean {
   return isRemoteMachineAwayError(error) || isProjectHostTransportDrop(error) || isRelayHostOfflineError(error);
@@ -239,6 +244,29 @@ export function useRemoteTargetState(targetId: string | null): "online" | "offli
     subscribe,
     () => (targetId ? remoteTargetState(sharedSnapshot, targetId) : "unknown"),
     () => "unknown",
+  );
+}
+
+/** True once a snapshot is in and does not list the target: it was removed, or paired again under another id. */
+export function useRemoteTargetRemoved(targetId: string | null): boolean {
+  return useSyncExternalStore(
+    targetId ? subscribeSharedSnapshot : subscribeNothing,
+    () => targetId != null && sharedSnapshotState.loaded && sharedSnapshot != null
+      && remoteTargetState(sharedSnapshot, targetId) === "unknown",
+    () => false,
+  );
+}
+
+/**
+ * One string that changes each time a link to one of the targets drops or comes
+ * back. A read of several machines lists it in its effect's deps, to ask again
+ * the ones whose link was lost.
+ */
+export function useLinkEpochs(targetIds: readonly string[]): string {
+  return useSyncExternalStore(
+    targetIds.length > 0 ? subscribeSharedSnapshot : subscribeNothing,
+    () => targetIds.map((targetId) => `${linkEpoch(targetId)}${linkReadyNow(targetId) ? "" : "-"}`).join(","),
+    () => "",
   );
 }
 

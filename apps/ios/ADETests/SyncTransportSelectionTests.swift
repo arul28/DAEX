@@ -723,6 +723,114 @@ extension SyncTransportSelectionTests {
     XCTAssertTrue(service.cachedChatProofArtifacts(sessionId: chat).isEmpty)
   }
 
+  /// A Lead cites a proof that its helper made on another computer.
+  @MainActor
+  func testCitedProofIsFoundOnAnotherCopyThenReadOnlyThere() async throws {
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.remoteCommandDescriptors"]
+    let defaults = UserDefaults.standard
+    let previous = keys.map { defaults.data(forKey: $0) }
+    keys.forEach { defaults.removeObject(forKey: $0) }
+    let (service, database, baseURL) = try makeService()
+    let owners = WorkProofOwners()
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+      for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) }
+    }
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "win", "deviceName": "Windows"],
+      "serverDbSiteId": "test-site", "serverDbVersion": 80,
+      "features": ["mobileCacheV1": ["enabled": true]],
+    ])
+    service.setActiveProjectForTesting(projectId: "open-project", rootPath: "/open")
+    service.setRemoteCommandDescriptorsForTesting([
+      SyncRemoteCommandDescriptor(action: "computerUse.listArtifacts", scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)),
+    ])
+    func nextRequest(_ type: String, after count: Int = 0) async throws -> String {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while service.capturedOutboundRequestIdsForTesting(type: type).count <= count, ContinuousClock.now < deadline {
+        await Task.yield()
+      }
+      return try XCTUnwrap(service.capturedOutboundRequestIdsForTesting(type: type).dropFirst(count).first)
+    }
+
+    let id = UUID().uuidString
+    let helperCopy = WorkProofPeer(
+      place: SyncRemoteMachineChat(machineKey: "machine:win", projectId: "helper-project", rootPath: "/helper"),
+      machineName: "Windows", tier: 0
+    )
+    let otherCopy = WorkProofPeer(
+      place: SyncRemoteMachineChat(machineKey: "machine:mac", projectId: "mac-project", rootPath: "/mac"),
+      machineName: "Mac", tier: 1
+    )
+    var asked: [String] = []
+    let ask: WorkProofOwners.Ask = { peer in
+      asked.append(peer.machineName)
+      return try await service.readCitedProof(id, at: peer, sessionId: "lead-chat")
+    }
+    let commandsBefore = service.capturedOutboundRequestIdsForTesting(type: "command").count
+    let search = Task { @MainActor in try await owners.find(id, peers: [otherCopy, helperCopy], ask: ask) }
+    let request = try await nextRequest("command", after: commandsBefore)
+    XCTAssertEqual(service.capturedCommandForTesting(requestId: request)?.projectId, "helper-project")
+    XCTAssertEqual(service.capturedCommandArgsForTesting(requestId: request)?["artifactId"] as? String, id)
+    service.completeCapturedRequestForTesting(requestId: request, result: [
+      ["id": id, "uri": "proof/card.png", "kind": "screenshot"],
+    ])
+    guard case .found(let owner) = try await search.value else { return XCTFail("The proof was not found") }
+    XCTAssertEqual(owner.place, helperCopy.place)
+    XCTAssertEqual(asked, ["Windows"], "The helper's copy has it, so no other computer is asked")
+
+    // Known now: the next citation asks nobody.
+    let again = try await owners.find(id, peers: [otherCopy, helperCopy], ask: ask)
+    XCTAssertEqual(again, .found(owner))
+    XCTAssertEqual(asked, ["Windows"])
+
+    // The file comes from the owner's project, not from the open one.
+    let filesBefore = service.capturedOutboundRequestIdsForTesting(type: "file_request").count
+    let read = Task { @MainActor in
+      try await SyncFleetTaskRoute.$chat.withValue(owner.place) {
+        try await service.readArtifact(artifactId: id, uri: owner.artifact.uri)
+      }
+    }
+    let fileRequest = try await nextRequest("file_request", after: filesBefore)
+    XCTAssertEqual(service.capturedOutboundProjectIdForTesting(requestId: fileRequest), "helper-project")
+    service.failCapturedRequestForTesting(requestId: fileRequest, error: CancellationError())
+    _ = try? await read.value
+
+    // Another account never sees who had it.
+    owners.removeAll()
+    XCTAssertNil(owners.owner(of: id))
+  }
+
+  @MainActor
+  func testCitedProofThatNoCopyHasIsNotAskedForAgainAtOnce() async throws {
+    func peer(_ name: String) -> WorkProofPeer {
+      WorkProofPeer(
+        place: SyncRemoteMachineChat(machineKey: "machine:\(name)", projectId: "p", rootPath: ""), machineName: name, tier: 1
+      )
+    }
+    let owners = WorkProofOwners()
+    var asked: [String] = []
+    var failing: Set<String> = ["Mac"]
+    let ask: WorkProofOwners.Ask = { peer in
+      asked.append(peer.machineName)
+      if failing.contains(peer.machineName) { throw URLError(.timedOut) }
+      return nil
+    }
+    let first = try await owners.find("bogus", peers: [peer("Windows"), peer("Mac")], ask: ask)
+    XCTAssertEqual(first, .unanswered(machineNames: ["Mac"]))
+    failing = []
+    // Only the computer that gave no answer is asked again.
+    let second = try await owners.find("bogus", peers: [peer("Windows"), peer("Mac")], ask: ask)
+    XCTAssertEqual(second, .absent)
+    XCTAssertEqual(asked.sorted(), ["Mac", "Mac", "Windows"])
+  }
+
   @MainActor
   func testQueuePolicyFollowsItsMachineWhenAnotherCheckoutOpens() throws {
     let defaults = UserDefaults.standard

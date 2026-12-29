@@ -1,7 +1,7 @@
 import { Clipboard, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { SlowLinkHeldPicture } from "./SlowLinkHeldPicture";
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import type { ComputerUseArtifactView } from "../../../shared/types";
+import type { ComputerUseArtifactView, OpenProjectBinding } from "../../../shared/types";
 import type { ProofCompareBlock } from "../../../shared/proofCitation";
 import { proofRecordedBeforeRequestLine, readProofProvenance } from "../../../shared/proofProvenance";
 import { projectArtifactAbsolutePath } from "../../../shared/artifactStreamUrl";
@@ -15,9 +15,9 @@ const ArtifactLightbox = React.lazy(() =>
 const ProofPreviewFailureNotice = React.lazy(() =>
   import("./ChatComputerUsePanel").then((m) => ({ default: m.ProofPreviewFailureNotice })),
 );
-import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { ChatRuntimeScopeProvider, useChatRuntimeScope } from "./ChatRuntimeScope";
 import { threadMediaAttributes } from "./threadCommentAnchors";
-import { chatMachineMediaSentence, chatMachineReach, useChatMachineWake } from "./useChatMachineWake";
+import { ChatMachineWakeProvider, chatMachineMediaSentence, chatMachineReach, useChatMachineWake } from "./useChatMachineWake";
 import {
   externalArtifactUrl,
   isImageArtifact,
@@ -30,6 +30,9 @@ import { BRAND } from "../../../shared/brand";
 import { SavedProofPicture, useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
 import { useProofFileSource } from "./proofFileSource";
 import { runFileCopy } from "../files/v2/fileTransfer";
+import { forgetProofOwner, type ProofOwner } from "../../state/proofOwners";
+import { useRemoteTargetRemoved, useRemoteTargetState } from "../../state/projectMachines";
+import { proofElsewhereSentence, useKnownProofOwner, useProofOwnerSearch, type ProofElsewhere } from "./useProofOwner";
 import {
   proofImageDimensionsKey,
   rememberChatImageDimensions,
@@ -43,6 +46,8 @@ import {
 type ProofCitationContextValue = {
   artifactsById: ReadonlyMap<string, ComputerUseArtifactView>;
   allowLocalArtifactProtocol: boolean;
+  /** The proof is on another computer than the chat: a path there is no path for the chat's agent. */
+  onOtherComputer?: boolean;
 };
 
 const EMPTY_CONTEXT: ProofCitationContextValue = {
@@ -215,7 +220,7 @@ function CitedProofMedia({
   /** Shown in place of the failure notice when this machine cannot load the file. */
   fallback?: React.ReactNode;
 }) {
-  const { allowLocalArtifactProtocol } = useContext(ProofCitationContext);
+  const { allowLocalArtifactProtocol, onOtherComputer } = useContext(ProofCitationContext);
   const scope = useChatRuntimeScope();
   const { containerRef, preview, fullPreview, loading, failed, explanation, onMediaError, retry, retryLabel, held, showHeld } = useArtifactPreview<HTMLSpanElement>(
     artifact,
@@ -245,7 +250,7 @@ function CitedProofMedia({
       kind: image ? "image" : "video",
       source: `ade-proof://${artifact.id}`,
       label: text,
-      attachPath: preview && !failed ? proofAttachPath(artifact, scope.rootPath, image) : null,
+      attachPath: preview && !failed ? proofAttachPath(artifact, onOtherComputer ? null : scope.rootPath, image) : null,
     })
     : null;
   // By the caption: the media's top corner holds the thread's own actions.
@@ -346,6 +351,65 @@ function CitedProofMedia({
   );
 }
 
+type RenderNonMedia = (artifact: ComputerUseArtifactView, pin: OpenProjectBinding | null) => React.ReactNode;
+
+/**
+ * A proof that another of the person's computers holds. Everything below reads
+ * its computer from the chat scope (the picture, the full-size view, Copy,
+ * Save, the offline line and its retry), so the scope here names the proof's
+ * computer in place of the chat's.
+ */
+function ProofOnOtherComputer({ owner, caption, compact, renderNonMedia }: {
+  owner: ProofOwner;
+  caption: string | null;
+  compact?: boolean;
+  renderNonMedia?: RenderNonMedia;
+}) {
+  const { artifact, pin } = owner;
+  const targetId = pin.kind === "remote" ? pin.targetId : null;
+  // From the same connection list as the search that found it.
+  const online = useRemoteTargetState(targetId) !== "offline";
+  const removed = useRemoteTargetRemoved(targetId);
+  useEffect(() => {
+    if (removed) forgetProofOwner(owner);
+  }, [owner, removed]);
+  const context = useMemo<ProofCitationContextValue>(() => ({
+    artifactsById: new Map([[artifact.id, artifact]]),
+    allowLocalArtifactProtocol: pin.kind === "local",
+    onOtherComputer: true,
+  }), [artifact, pin.kind]);
+  if (renderNonMedia && !isImageArtifact(artifact) && !isVideoArtifact(artifact)) return <>{renderNonMedia(artifact, pin)}</>;
+  // The chat that made it: a cloud computer's saved copy is under that chat.
+  const madeBy = artifact.links?.find((link) => link.ownerKind === "chat_session")?.ownerId ?? null;
+  return (
+    <ChatRuntimeScopeProvider pin={pin} binding={pin} laneId={null} sessionId={madeBy} onlineOverride={online}>
+      <ChatMachineWakeProvider>
+        <ProofCitationContext.Provider value={context}>
+          <CitedProofMedia artifact={artifact} caption={caption} compact={compact} />
+        </ProofCitationContext.Provider>
+      </ChatMachineWakeProvider>
+    </ChatRuntimeScopeProvider>
+  );
+}
+
+/** Asks the person's other computers for the proof while it shows; `children` draws what is known so far. */
+function ProofOwnerSearching({ artifactId, children }: { artifactId: string; children: (elsewhere: ProofElsewhere) => React.ReactNode }) {
+  return <>{children(useProofOwnerSearch(artifactId))}</>;
+}
+
+function ProofLoadingFigure({ artifactId, caption, compact }: { artifactId: string; caption: string | null; compact?: boolean }) {
+  return (
+    <span data-proof-citation={artifactId} className="block min-w-0">
+      <ProofLoadingTile reservedStyle={reservedProofImageStyle(artifactId, compact)} />
+      {caption?.trim() ? (
+        <span className="mt-1.5 block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
+          {caption.trim()}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 /**
  * One cited artifact. `fallback` is another copy of the same proof (a pull
  * request's uploaded picture): it shows while the record is read and when this
@@ -358,23 +422,31 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
   compact?: boolean;
   fallback?: React.ReactNode;
   /** A standalone viewer may have no surrounding chat or proof drawer. */
-  renderNonMedia?: (artifact: ComputerUseArtifactView) => React.ReactNode;
+  renderNonMedia?: RenderNonMedia;
 }) {
   const scope = useChatRuntimeScope();
   const paneScope = useChatPaneScope();
   const machine = useChatMachineWake();
   const reach = chatMachineReach(machine);
+  // A project chat's proof can be on any computer with the project. A scout's,
+  // a personal or a shared chat's is only where that chat lives.
+  const searchable = fallback == null && paneScope == null && scope.binding != null;
+  // Found on another computer before: read there at once, and ask nobody else.
+  const owner = useKnownProofOwner(artifactId, searchable);
   // A cloud chat's picture comes from the account's saved copy first, its
   // computer awake or not, so viewing it never wakes the computer or keeps it
   // awake. The computer is asked only when no copy is saved (not cited yet,
   // or a file the save could not make small enough), and for a video while
   // the computer is awake, since only the computer plays it.
-  const saved = useSavedChatProof(artifactId, fallback == null);
+  const saved = useSavedChatProof(artifactId, fallback == null && owner == null);
   const savedShown = saved.status === "ready" && !(saved.proof.source === "video" && reach == null);
-  const state = useCitedProofArtifact(artifactId, !(saved.status === "loading" || savedShown));
+  const state = useCitedProofArtifact(artifactId, !(owner != null || saved.status === "loading" || savedShown));
   // Neither has it: a chat this one started may have made it, on another computer (a Lead's helper).
   const ownMissed = saved.status !== "ready" && (state.status === "missing" || state.status === "unreadable");
-  const helper = useHelperSavedProof(artifactId, fallback == null && ownMissed);
+  const helper = useHelperSavedProof(artifactId, fallback == null && owner == null && ownMissed);
+  if (owner && state.status !== "ready") {
+    return <ProofOnOtherComputer key={owner.pin.key} owner={owner} caption={caption} compact={compact} renderNonMedia={renderNonMedia} />;
+  }
   if (fallback != null && state.status !== "ready") return <>{fallback}</>;
   // Shown first, or (a video while the computer is awake) when the live read has nothing.
   const shown = saved.status === "ready" && (savedShown || state.status === "unreadable" || state.status === "missing")
@@ -411,28 +483,30 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     );
   }
   if (saved.status === "loading" || state.status === "loading" || helper.status === "loading") {
-    const reservedStyle = reservedProofImageStyle(artifactId, compact);
-    return (
-      <span data-proof-citation={artifactId} className="block min-w-0">
-        <ProofLoadingTile reservedStyle={reservedStyle} />
-        {caption?.trim() ? (
-          <span className="mt-1.5 block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
-            {caption.trim()}
-          </span>
-        ) : null}
-      </span>
-    );
+    return <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />;
   }
+  const cited = caption?.trim() ? ` It was cited as "${caption.trim()}".` : "";
   if (state.status === "missing") {
-    return (
-      <CitationPlaceholder tone="warning">
-        <WarningCircle size={14} aria-hidden />
-        {`${BRAND.NAME} has no proof with the id ${artifactId}.${caption?.trim() ? ` It was cited as "${caption.trim()}".` : ""}`}
-      </CitationPlaceholder>
-    );
+    const missing = (elsewhere: ProofElsewhere) => {
+      if (elsewhere.status === "searching") return <ProofLoadingFigure artifactId={artifactId} caption={caption} compact={compact} />;
+      return (
+        <CitationPlaceholder tone="warning">
+          <WarningCircle size={14} aria-hidden />
+          <span className="min-w-0">
+            {`${proofElsewhereSentence(elsewhere) ?? `${BRAND.NAME} has no proof with the id ${artifactId}.`}${cited}`}
+          </span>
+          {elsewhere.status === "unanswered" ? (
+            <Button type="button" variant="outline" size="sm" casing="sentence" className="ml-auto shrink-0" onClick={elsewhere.retry}>
+              Retry
+            </Button>
+          ) : null}
+        </CitationPlaceholder>
+      );
+    };
+    if (!searchable) return missing({ status: "absent", helperNames: [], awayNames: [] });
+    return <ProofOwnerSearching artifactId={artifactId}>{missing}</ProofOwnerSearching>;
   }
   if (state.status === "unreadable") {
-    const cited = caption?.trim() ? ` It was cited as "${caption.trim()}".` : "";
     const { retry } = state;
     // A cloud computer asleep or deleted says so; anything else is a failed read.
     const text = reach
@@ -442,21 +516,30 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     const action = reach === "asleep"
       ? { label: machine.mac ? "Start" : "Wake", run: () => void machine.wakeThen(retry, { pressed: true }) }
       : reach == null ? { label: "Retry", run: retry } : null;
-    return (
-      <CitationPlaceholder tone="warning">
-        {reach === "waking" ? <SpinnerGap size={14} className="animate-spin" aria-hidden /> : <WarningCircle size={14} aria-hidden />}
-        <span className="min-w-0">{text}</span>
-        {action ? (
-          // A button, not a notice: the citation sits inside a paragraph, where a block is invalid HTML.
-          <Button type="button" variant="outline" size="sm" casing="sentence" className="ml-auto shrink-0" onClick={action.run}>
-            {action.label}
-          </Button>
-        ) : null}
-      </CitationPlaceholder>
-    );
+    const unreadable = (elsewhere: ProofElsewhere | null) => {
+      // Only what helps: a computer that probably has it, or one to ask again.
+      const hint = !elsewhere || elsewhere.status === "searching" ? null
+        : proofElsewhereSentence(elsewhere.status === "absent" ? { ...elsewhere, awayNames: [] } : elsewhere);
+      const askAgain = elsewhere?.status === "unanswered" ? elsewhere.retry : null;
+      const button = action ?? (askAgain ? { label: "Retry", run: () => undefined } : null);
+      return (
+        <CitationPlaceholder tone="warning">
+          {reach === "waking" ? <SpinnerGap size={14} className="animate-spin" aria-hidden /> : <WarningCircle size={14} aria-hidden />}
+          <span className="min-w-0">{hint ? `${text} ${hint}` : text}</span>
+          {button ? (
+            // A button, not a notice: the citation sits inside a paragraph, where a block is invalid HTML.
+            <Button type="button" variant="outline" size="sm" casing="sentence" className="ml-auto shrink-0" onClick={() => { button.run(); askAgain?.(); }}>
+              {button.label}
+            </Button>
+          ) : null}
+        </CitationPlaceholder>
+      );
+    };
+    // The chat's computer can't say, and another one may hold it: its card stays up while they are asked.
+    return searchable ? <ProofOwnerSearching artifactId={artifactId}>{unreadable}</ProofOwnerSearching> : unreadable(null);
   }
   if (renderNonMedia && !isImageArtifact(state.artifact) && !isVideoArtifact(state.artifact)) {
-    return <>{renderNonMedia(state.artifact)}</>;
+    return <>{renderNonMedia(state.artifact, scope.pin)}</>;
   }
   return <CitedProofMedia artifact={state.artifact} caption={caption} compact={compact} fallback={fallback} />;
 }

@@ -243,6 +243,16 @@ id through the chat's runtime if not in the list); iOS through
 `readArtifactRange` slices into a blob URL (≤ 256 MiB); its CSP allows
 `media-src 'self' data: blob:`.
 
+**Proof on another computer.** A Lead cites a proof that its helper made on
+another computer. The chat's own computer is asked first. If it has no such
+proof, clients ask the other connected computers with a copy of the project:
+helpers' computers first, DAEX Cloud last. They keep the owner per account and
+artifact id, and send every read of the file (preview, full size, download) to
+that owner. Desktop and web: `state/proofOwners.ts`, `useProofOwner.ts`; iOS:
+`WorkProofOwners` (`SyncService+Artifacts.swift`). A computer that is off or
+asleep is never asked or woken: the card names it, and asks once it connects.
+Scout, personal and shared chats do not search.
+
 ### Proof in the CTO's answer
 
 Clients resolve the CTO's citations through the CTO chat on its home machine,

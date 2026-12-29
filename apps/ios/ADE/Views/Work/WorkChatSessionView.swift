@@ -4427,6 +4427,7 @@ struct WorkChatSessionView: View, Equatable {
       lookup: { [syncServiceReference, citedProofArtifacts, sessionId = session.id] id in
         citedProofArtifacts[id]
           ?? syncServiceReference.service?.cachedOwnerProofArtifact(sessionId: sessionId, artifactId: id)
+          ?? syncServiceReference.service?.proofOwnerElsewhere(sessionId: sessionId, artifactId: id)?.artifact
       },
       content: artifactContent,
       load: onLoadArtifact,

@@ -115,9 +115,8 @@ export function useBindingOriginUrl(binding: OpenProjectBinding | null): string 
   return useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
 }
 
-/** The repository the window shows, held by identity so effects keyed on it do not restart. */
-export function useActiveRepositoryTab(): RepositoryTab | null {
-  const binding = useAppStore((state) => state.projectBinding);
+/** The repository of a binding, held by identity so effects keyed on it do not restart. */
+export function useRepositoryTabForBinding(binding: OpenProjectBinding | null): RepositoryTab | null {
   const list = useAccountProjectList();
   const originUrl = useBindingOriginUrl(binding);
   const machineKey = useBindingMachineKey(binding);
@@ -128,6 +127,11 @@ export function useActiveRepositoryTab(): RepositoryTab | null {
   const held = useRef(tab);
   if (tabIdentity(held.current) !== tabIdentity(tab)) held.current = tab;
   return held.current;
+}
+
+/** The repository the window shows. */
+export function useActiveRepositoryTab(): RepositoryTab | null {
+  return useRepositoryTabForBinding(useAppStore((state) => state.projectBinding));
 }
 
 /**

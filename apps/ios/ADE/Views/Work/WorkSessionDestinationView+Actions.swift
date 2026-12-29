@@ -1503,6 +1503,12 @@ extension WorkSessionDestinationContent {
       }
       return true
     }
+    // Never in the chat's own metadata cache: that one names the chat's copy.
+    if let elsewhere = syncService.proofOwnerElsewhere(sessionId: sessionId, artifactId: artifact.id)?.artifact {
+      guard elsewhere.uri == artifact.uri, elsewhere.createdAt == artifact.createdAt else { return false }
+      if registerLookup { citedProofArtifacts[artifact.id] = elsewhere }
+      return true
+    }
     return false
   }
 
