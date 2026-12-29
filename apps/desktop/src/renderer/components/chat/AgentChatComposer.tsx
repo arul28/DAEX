@@ -377,11 +377,13 @@ import {
   projectStateKeyForBinding,
   selectActiveProjectStateKey,
   useAppStore,
+  rootAppStoreApi,
   useRootAppStore,
 } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { AccountModelsSource, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
@@ -2737,7 +2739,7 @@ function AgentChatComposerImpl({
   hideModelControls = false,
   messagePlaceholder,
   inputLockMessage,
-  onModelChange,
+  onModelChange: applyModelChange,
   onReasoningEffortChange,
   onFastModeChange,
   onCursorCloudServiceTierChange,
@@ -2812,7 +2814,7 @@ function AgentChatComposerImpl({
   onParallelConfiguringIndexChange,
   onParallelAddModel,
   onParallelRemoveModel,
-  onParallelSlotModelChange,
+  onParallelSlotModelChange: applyParallelSlotModelChange,
   onParallelSlotReasoningChange,
   onParallelSlotFastModeChange,
   parallelLaunchBusy = false,
@@ -3867,6 +3869,39 @@ function AgentChatComposerImpl({
   // DOM callbacks (chip hydration) read the latest lookup without re-binding.
   const describeChipModelRef = useRef(describeChipModel);
   describeChipModelRef.current = describeChipModel;
+  // A pick or an `@` model mention gets that model's agent ready on the chat's
+  // machine before Send. Never on a computer that rests, is out of reach or
+  // does not exist yet (a new DAEX Cloud lane gets its agent when it starts).
+  const prefetchAgentTool = useAgentToolPrefetch(
+    modelRuntimePin ?? null,
+    sessionId ?? null,
+    !modelsFromAccount
+      && !chatRuntimeScope.machineRests
+      && (modelRuntimePin != null || chatRuntimeScope.online),
+  );
+  const prefetchForModel = useCallback((nextModelId: string, presetId?: string) => {
+    const harness = resolveHarnessLaunchTarget(presetId, rootAppStoreApi.getState().harnessPresets, modelCatalogScopeKey)?.harness;
+    const descriptor = harness
+      ? null
+      : resolveModelDescriptorWithRuntimeCatalog(nextModelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(nextModelId);
+    prefetchAgentTool(
+      harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null),
+      { cli: allowCliOnlyModels },
+    );
+  }, [allowCliOnlyModels, modelCatalogScopeKey, modelsFromAccount, prefetchAgentTool]);
+  const onModelChange = useCallback<typeof applyModelChange>((nextModelId, options, onApplied) => {
+    const prefetch = () => prefetchForModel(nextModelId, options?.presetId);
+    const result = applyModelChange(nextModelId, options, () => {
+      prefetch();
+      onApplied?.();
+    });
+    if (result !== false && result !== "pending") prefetch();
+    return result;
+  }, [applyModelChange, prefetchForModel]);
+  const onParallelSlotModelChange = useCallback<NonNullable<typeof applyParallelSlotModelChange>>((index, nextModelId, options) => {
+    applyParallelSlotModelChange?.(index, nextModelId, options);
+    prefetchForModel(nextModelId);
+  }, [applyParallelSlotModelChange, prefetchForModel]);
   // The model picker's synced recents (desktop, iOS); the `@` menu leads with them.
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
   const modelMentionOptions = useMemo(() => {
@@ -9061,6 +9096,7 @@ function AgentChatComposerImpl({
     } else if (item.type === "model" && commandMenuTrigger) {
       // Shared with the model picker's Recents, so the next `@` leads with it.
       recordModelRecent(item.model.modelId);
+      prefetchAgentTool(item.model.provider);
       const mention = initialModelMention(item.model);
       const token = formatModelMentionToken(mention);
       if (useRichComposer) {
@@ -9145,7 +9181,7 @@ function AgentChatComposerImpl({
       }
     }
     closeCommandMenu();
-  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
+  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, prefetchAgentTool, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
 
   const handleRichEditorInput = useCallback((event?: React.FormEvent<HTMLDivElement>) => {
     if (suppressRichInputSyncRef.current) return;
@@ -10090,7 +10126,7 @@ function AgentChatComposerImpl({
             cloudCodexKeySaved={cloudCodexKeySaved}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
-              onParallelSlotModelChange?.(parallelConfiguringIndex, next, options)}
+              onParallelSlotModelChange(parallelConfiguringIndex, next, options)}
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
             {...(skipRuntimeCatalogFilter ? { skipRuntimeCatalogFilter: true } : {})}

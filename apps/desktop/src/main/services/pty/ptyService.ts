@@ -11877,7 +11877,7 @@ export function createPtyService({
           const parts = { directCommand, directArgs, startupCommand };
           const probeCli: PinnedProviderCli = { provider: pinnedCliProvider, command: PROBE_ENTRY, leadingArgs: [], env: {} };
           if (!pinnedLaunchShellLine(parts, probeCli)) {
-            throw new Error(`${BRAND.NAME} is downloading ${pinnedCliState.label} for this machine. Open this terminal again when it finishes.`);
+            throw new Error(`${BRAND.NAME} is initializing ${pinnedCliState.label} for this machine. Open this terminal again when it is ready.`);
           }
           // Nothing runs until ADE's copy lands: a clean shell opens with the
           // download's line, and the launch is typed into it afterwards.

@@ -9,6 +9,8 @@
  * expiry is not a sign-in. A provider whose login ADE cannot read without a
  * process (an OS keychain that did not answer, Droid's encrypted login until
  * `droid doctor` answers in the background) is "unknown", never guessed.
+ * A provider whose agent downloads right now also reads "initializing", with
+ * the percentage when the download reports its size.
  */
 import { CHAT_PROVIDER_IDS } from "../../desktop/src/shared/types/chat";
 import { buildDeeplink } from "../../desktop/src/shared/deeplinks";
@@ -23,6 +25,8 @@ export type ProviderSignInRow = {
   state: ProviderSignInState;
   /** One short sentence: why, when ADE knows. */
   detail: string | null;
+  /** Set while its agent is being set up on that machine. `percent` is null until the size is known. */
+  initializing?: { percent: number | null };
   /** The signed-in account, when the provider records one locally. */
   account: string | null;
   /** Opens the provider's Settings page (sign in there). Null when ADE has no page for it. */
@@ -40,6 +44,18 @@ function text(value: unknown): string | null {
 function signInLinkFor(provider: string): string | null {
   const entryId = `agents.provider.${provider}`;
   return settingsEntryById(entryId) ? buildDeeplink({ kind: "settings", entryId }) : null;
+}
+
+/** Set while the machine downloads the provider's agent (`initializingProviders`). */
+function initializingFor(status: Record<string, unknown>, provider: string): { percent: number | null } | null {
+  const all = isRecord(status.initializingProviders) ? status.initializingProviders : {};
+  const progress = all[provider];
+  if (!isRecord(progress)) return null;
+  const { receivedBytes, totalBytes } = progress;
+  const percent = typeof receivedBytes === "number" && typeof totalBytes === "number" && totalBytes > 0
+    ? Math.min(100, Math.floor((receivedBytes / totalBytes) * 100))
+    : null;
+  return { percent };
 }
 
 /** One CLI-backed provider's row, from its `providerConnections` arm. */
@@ -90,16 +106,22 @@ export function providerSignInRows(status: unknown): ProviderSignInRow[] {
   const connections = isRecord(record.providerConnections) ? record.providerConnections : {};
   return CHAT_PROVIDER_IDS.map((provider) => {
     const connection = isRecord(connections[provider]) ? connections[provider] as Record<string, unknown> : null;
-    const { state, detail } = provider === "opencode"
+    const initializing = initializingFor(record, provider);
+    const read = provider === "opencode"
       ? openCodeState(record)
       : connection
         ? connectionState(connection)
         : { state: "unknown" as const, detail: `This machine's ${BRAND.NAME} does not report this provider (an older version).` };
+    // Its agent is on its way: "not installed" and "not downloaded yet" (a
+    // cached reason from before the download) would both be wrong.
+    const state = initializing && read.state === "not_installed" ? "unknown" : read.state;
+    const detail = initializing ? "Chats with it start when it is ready." : read.detail;
     return {
       provider,
       label: settingsEntryById(`agents.provider.${provider}`)?.label ?? provider,
       state,
       detail,
+      ...(initializing ? { initializing } : {}),
       account: connection ? text(connection.accountEmail) : null,
       signInLink: signInLinkFor(provider),
     };
@@ -113,14 +135,22 @@ const STATE_WORDS: Record<ProviderSignInState, string> = {
   unknown: "unknown",
 };
 
+/** "initializing 42%, signed in". */
+function initializingWords(percent: unknown, signIn: string | null): string {
+  const progress = typeof percent === "number" ? `initializing ${percent}%` : "initializing";
+  return signIn ? `${progress}, ${signIn}` : progress;
+}
+
 /** `--text`: one line per provider, the link on the rows a person has to act on. */
 export function formatProviderSignIns(value: unknown, machineName: string | null): string {
   const rows = isRecord(value) && Array.isArray(value.providers) ? value.providers.filter(isRecord) : [];
   const lines = rows.map((row) => {
-    const state = STATE_WORDS[row.state as ProviderSignInState] ?? String(row.state);
+    const signIn = STATE_WORDS[row.state as ProviderSignInState] ?? String(row.state);
+    const state = isRecord(row.initializing) ? initializingWords(row.initializing.percent, row.state === "unknown" ? null : signIn) : signIn;
     const account = text(row.account) ? ` (${text(row.account)})` : "";
     const detail = text(row.detail) ? `  ${text(row.detail)}` : "";
-    const link = row.state !== "signed_in" && text(row.signInLink) ? `  ${text(row.signInLink)}` : "";
+    const waits = row.state === "signed_in" || (row.state === "unknown" && isRecord(row.initializing));
+    const link = !waits && text(row.signInLink) ? `  ${text(row.signInLink)}` : "";
     return `${String(row.label).padEnd(16)} ${state}${account}${detail}${link}`;
   });
   const where = machineName ? `on ${machineName}` : "on this machine";

@@ -562,6 +562,7 @@ import type {
   AdeCliStatus,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -7955,7 +7956,7 @@ const adeBridge = {
     // ADE's pinned copy of a provider's tool lives in the tools cache of the
     // machine that runs the provider, so its status and Download/Retry go to
     // the machine that owns the chat, lane or Settings page.
-    pinnedToolStatus: bindScopedInvoke<{ provider: string; open?: boolean }, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus, toolsCachePin),
+    pinnedToolStatus: bindScopedInvoke<PinnedToolStatusArgs, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus, toolsCachePin),
     // What a provider's agent receives when a lane chat starts on the machine
     // `pin` names (a provider page's Initial context window). The service reads that
     // machine's files, so a pin always goes to its brain.

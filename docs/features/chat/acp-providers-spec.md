@@ -686,7 +686,7 @@ the user's install.
   command). `AcpExecutableResolution` carries `args` and `files`; callers pass
   `binaryArgs` to the dialect (Qwen uses them).
 - **Download before use.** Chat start, auth probe and diagnostics await the
-  download and report its state ("DAEX is downloading <Tool>…", "Couldn't
+  download and report its state ("DAEX is initializing <Tool>…", "Couldn't
   download…", "not available on this machine"). Settings and the chat card use
   `ai.pinnedToolStatus` / `ai.pinnedToolDownload` against the row's or chat's
   machine. Sign-in is read from disk even before the download.

@@ -2260,6 +2260,9 @@ final class WorkComposerSuggestionController: ObservableObject {
     }
   }
   weak var syncService: SyncService?
+  /// Gets a mentioned model's agent ready on the chat's own machine, which is
+  /// not always the one `syncService` is connected to. Nil: nothing to ask.
+  var prefetchAgent: ((String) -> Void)?
   /// ADE's own `/side` command leads the `/` menu when this chat can open a
   /// side chat. It is not a provider command, so no host registry lists it.
   var offersSideChat = false
@@ -2611,6 +2614,9 @@ final class WorkComposerSuggestionController: ObservableObject {
         available: WorkModelMentionDirectory.shared.availableEntries.map(\.modelId)
       )
       let revision = WorkModelMentionDirectory.shared.recentsRevisionSnapshot
+      if let provider = WorkModelMentionDirectory.shared.entry(for: modelId)?.provider {
+        prefetchAgent?(provider)
+      }
       if let syncService {
         Task {
           if let recents = try? await syncService.pushModelRecent(modelId) {

@@ -3940,7 +3940,9 @@ struct WorkChatSessionView: View, Equatable {
         toolCount: turnToolActivity.active?.count ?? 0,
         onOpenActivity: turnToolActivity.active.map { _ in
           { toolActivitySheet = .active }
-        }
+        },
+        agentSetupHost: providerSignInHost,
+        agentSetupProvider: chatSummaryContext.provider
       )
       .id("chat-streaming-status")
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -4125,6 +4127,9 @@ struct WorkChatSessionView: View, Equatable {
       runComposerSettingMutation {
         await onSelectRuntimeMode(mode)
       }
+    }
+    actions.prefetchAgent = providerSignInHost.map { host in
+      { provider in Task { _ = await workPinnedToolStatus(provider: provider, host: host, picked: true) } }
     }
     actions.send = onSend
     actions.sendWithCompaction = onSendWithCompaction
@@ -5839,6 +5844,9 @@ final class WorkChatComposerActions {
   var interrupt: @MainActor (AgentChatStopMode) async -> Void = { _ in }
   var openModelPicker: (() -> Void)?
   var selectRuntimeMode: ((String) -> Void)?
+  /// Gets a provider's agent ready on the chat's machine. Nil when the phone
+  /// has no connection to it, or it rests.
+  var prefetchAgent: ((String) -> Void)?
   var send: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool = { _, _, _ in false }
   var sendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)?
   /// A send begins; `sent` follows when the machine took it.
@@ -5865,6 +5873,7 @@ final class WorkChatComposerActions {
     interrupt = { _ in }
     openModelPicker = nil
     selectRuntimeMode = nil
+    prefetchAgent = nil
     send = { _, _, _ in false }
     sendWithCompaction = nil
     sendStarts = {}
@@ -7109,6 +7118,7 @@ private struct WorkChatComposerDraftInput: View {
     suggestionController.offersSideChat = chatSummary.offersSideChat
     suggestionController.laneId = laneId.isEmpty ? nil : laneId
     suggestionController.syncService = syncService
+    suggestionController.prefetchAgent = { [actions] provider in actions.prefetchAgent?(provider) }
     suggestionController.sessionId = sessionId.isEmpty ? nil : sessionId
   }
 

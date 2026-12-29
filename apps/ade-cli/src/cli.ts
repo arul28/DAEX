@@ -5878,6 +5878,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
     $ daex providers status --text                  Every provider here: signed in, needs sign-in, not installed
                                                     or unknown, with the link that opens its sign-in page.
+                                                    "initializing 42%": its agent downloads now.
                                                     Read-only; starts no provider. --provider <p>, --machine <name>
     $ daex providers accounts list --text           All accounts, both providers
     $ daex providers accounts list --provider claude --text

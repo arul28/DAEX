@@ -848,6 +848,28 @@ struct WorkPinnedToolStatus: Decodable, Equatable {
   var failureReason: String?
   var message: String?
   var fetchAllowed: Bool?
+
+  /// Percent of a download that reports its size, else nil.
+  var percent: Int? {
+    guard let receivedBytes, let totalBytes, totalBytes > 0 else { return nil }
+    return min(100, max(0, Int(receivedBytes / totalBytes * 100)))
+  }
+}
+
+/// Where a provider's agent stands on `host`, or nil when the machine is out of
+/// reach or too old to say. `picked`: the person just chose one of its models,
+/// so the machine starts to get a missing agent before the first message;
+/// `cli` when that choice is for a terminal session.
+@MainActor
+func workPinnedToolStatus(provider: String, host: ProviderAccountsHost, picked: Bool = false, cli: Bool = false) async -> WorkPinnedToolStatus? {
+  guard host.providerAccountsConnected, host.supportsProviderAccountsAction("ai.pinnedToolStatus") else { return nil }
+  var args: [String: Any] = ["provider": provider]
+  if picked { args["picked"] = true }
+  if cli { args["cli"] = true }
+  guard let raw = try? await host.runProviderAccountsCommand("ai.pinnedToolStatus", args: args),
+        let data = try? JSONSerialization.data(withJSONObject: raw)
+  else { return nil }
+  return try? JSONDecoder().decode(WorkPinnedToolStatus.self, from: data)
 }
 
 /// The Free page's setup when the chat's machine has no free models yet:

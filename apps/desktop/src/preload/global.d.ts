@@ -629,6 +629,7 @@ import type {
   BudgetCapConfig,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -2148,10 +2149,11 @@ declare global {
         /**
          * ADE's pinned copy of a provider's tool on the machine `pin` names.
          * `open`: a model surface opened the provider's page, so that machine
-         * starts a missing copy it shows signs of using (an older host ignores it).
+         * starts a missing copy it shows signs of using. `picked`: the person chose
+         * one of its models, so it starts with no other sign. An older host ignores both.
          * Optional: an older preload predates it, so callers guard.
          */
-        pinnedToolStatus?: (args: { provider: string; open?: boolean }, pin?: OpenProjectBinding | null) => Promise<PinnedProviderToolStatus>;
+        pinnedToolStatus?: (args: PinnedToolStatusArgs, pin?: OpenProjectBinding | null) => Promise<PinnedProviderToolStatus>;
         /**
          * What a provider's agent receives when a lane chat starts on the
          * machine `pin` names. Optional: an older preload predates it.

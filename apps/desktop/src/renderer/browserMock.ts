@@ -21,6 +21,7 @@ import {
   type AttentionScopePatch,
 } from "../shared/types/attention";
 import { applyAttentionScopePatchLocally } from "../shared/attention/attentionScope";
+import { browserMockAgentSetupStatus, browserMockAwaitAgentSetup } from "./browserMockAgentSetup";
 import { playDemoReply, startManualDemoClock, type DemoChildChat } from "./browserMockDemoReplies";
 import { getAppearanceState } from "./state/appearanceStore";
 import { ADE_NAVIGATE_TARGET_EVENT } from "./lib/openExternal";
@@ -167,7 +168,7 @@ import {
 } from "../shared/types";
 import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
-import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep } from "../shared/types/config";
+import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep, PinnedToolStatusArgs } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
@@ -10716,6 +10717,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
     },
     ai: {
+      pinnedToolStatus: async (args: PinnedToolStatusArgs) => browserMockAgentSetupStatus(args),
       getProviderMachineSettings: async () => browserMockProviderMachineSettings,
       setProviderMachineSettings: async ({ patch }: ProviderMachineSettingsUpdate) => {
         browserMockProviderMachineSettings = {
@@ -12779,7 +12781,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         if (BROWSER_MOCK_DEMO) {
           titleBrowserMockDemoChat(args.sessionId, text);
           setBrowserMockDemoChatRunning(args.sessionId, true);
-          playDemoReply(args.sessionId, text, {
+          const reply = () => playDemoReply(args.sessionId, text, {
             emit: (sessionId, event) => {
               // A finished turn leaves the chat idle, as the host reports it.
               if (event.type === "done") setBrowserMockDemoChatRunning(sessionId, false);
@@ -12788,6 +12790,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             startChild: startBrowserMockDemoChild,
             finishChild: finishBrowserMockDemoChild,
           });
+          // `?mockAgentSetup=1`: the turn first waits for the machine to get the agent.
+          const provider = String(MOCK_SESSIONS.find((row) => row.id === args.sessionId)?.toolType ?? "codex").replace(/-chat$/, "");
+          if (!browserMockAwaitAgentSetup(provider, (event) => emitBrowserMockChatEvent(args.sessionId, event, true), reply)) reply();
         }
       },
       // No live CLI here, so the Work input box always reaches a free prompt.

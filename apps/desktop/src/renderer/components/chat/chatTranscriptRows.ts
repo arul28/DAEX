@@ -57,7 +57,7 @@ import {
   type HostSleepNoticeShape,
 } from "../../../shared/hostSleepNotice";
 import { isLegacyProviderRetryNotice } from "../../../shared/providerRetryPresentation";
-import { recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
+import { AGENT_DOWNLOAD_NOTICE_STATUS, recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import {
   dropRedundantSpawnWakeDividers,
   foldSpawnWakeDividers,
@@ -4362,6 +4362,8 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "system_notice") {
+    // "Initializing Codex…" is the live turn's working line, never a row.
+    if (event.status === AGENT_DOWNLOAD_NOTICE_STATUS) return;
     // Per-TURN, not per-previous-row: rows pushed between two copies of the same
     // notice (background job lines, work-log rows) used to break the adjacency
     // check and let the notice repeat. Replayed history self-heals — there is no

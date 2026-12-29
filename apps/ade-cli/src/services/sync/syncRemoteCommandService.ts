@@ -9503,11 +9503,17 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   const pinnedProviderTools = () => import("../../../../desktop/src/main/services/ai/pinnedProviderTools");
   // `open`: a model surface opened this provider's page, so a missing agent
   // this machine shows signs of using starts downloading (`askForModels`).
-  // A viewer may read the status, but only a controller's `open` downloads.
+  // `picked`: the person chose one of its models, so it starts with no other
+  // sign. A viewer may read the status, but only a controller's ask downloads.
   register("ai.pinnedToolStatus", { viewerAllowed: true }, async (payload, context) => {
     const provider = requireString(payload.provider, "ai.pinnedToolStatus requires provider.");
-    if (payload.open === true && context.controller === true) {
-      (await agentToolSignInFetch()).requestAgentToolForModels(provider, { kind: provider === "cursor" ? "cli" : "chat" });
+    if (context.controller === true) {
+      (await agentToolSignInFetch()).requestAgentToolForStatusRead({
+        provider,
+        open: payload.open === true,
+        picked: payload.picked === true,
+        cli: payload.cli === true,
+      });
     }
     return (await pinnedProviderTools()).getPinnedProviderToolStatus(provider);
   }, "runtime");
