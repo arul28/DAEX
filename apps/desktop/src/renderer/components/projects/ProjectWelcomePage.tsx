@@ -77,6 +77,7 @@ import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
   peekFirstRunPreferredProject,
+  peekHomePromptHandoff,
 } from "../../lib/homePromptHandoff";
 import { useHomeComposerSend } from "./useHomeComposerSend";
 import { arePathsEqual } from "../../lib/pathUtils";
@@ -881,7 +882,9 @@ export function ProjectWelcomePage() {
   // Scope the persisted Home composer draft to the active account.
   useEffect(() => {
     syncComposerDraftOwner(accountStatus.userId ?? null);
-  }, [accountStatus.userId, syncComposerDraftOwner]);
+    // A prompt a reload left on its way too long comes back to the box here (once the list names its account).
+    if (accountStatus.userId) peekHomePromptHandoff();
+  }, [accountListState, accountStatus.userId, syncComposerDraftOwner]);
 
   const handleOpenComposerTarget = useCallback(
     (target: HomePickerSelection) => {
@@ -903,7 +906,11 @@ export function ProjectWelcomePage() {
     [handleOpen, navigate, openWebChats, switchProjectToPath, webMode],
   );
 
+  // A draft that came back after a reload keeps its destination. Never the default in its place:
+  // the prompt and its pictures would go to another project.
+  const restoredTarget = useHomeComposerDraftStore((state) => state.restoredDestination?.target ?? null);
   const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
+    useHomeComposerDraftStore.getState().dropRestoredDestination();
     setManualSelection(next);
   }, []);
 
@@ -915,23 +922,27 @@ export function ProjectWelcomePage() {
   const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
-    if (manualSelection) {
-      if (manualSelection.kind === "personal") {
-        return showChatWithoutProject ? manualSelection : null;
+    if (!manualSelection && restoredTarget?.kind === "project") {
+      return pickerItems.find((item) => item.id === restoredTarget.id) ?? null;
+    }
+    const picked = manualSelection ?? (restoredTarget?.kind === "project" ? null : restoredTarget);
+    if (picked) {
+      if (picked.kind === "personal") {
+        return showChatWithoutProject ? picked : null;
       }
-      if (manualSelection.kind === "new") {
-        return manualSelection;
+      if (picked.kind === "new") {
+        return picked;
       }
-      if (manualSelection.kind === "local-folder") {
+      if (picked.kind === "local-folder") {
         // Once the folder is a saved project, its real row takes over.
         const saved = pickerItems.find(
-          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, manualSelection.rootPath),
+          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, picked.rootPath),
         );
-        return saved ?? manualSelection;
+        return saved ?? picked;
       }
       // The same project under a new row (the account list took it in) stays picked.
-      const updated = pickerItems.find((item) => item.id === manualSelection.id)
-        ?? pickerItems.find((item) => sameProjectRow(item, manualSelection));
+      const updated = pickerItems.find((item) => item.id === picked.id)
+        ?? pickerItems.find((item) => sameProjectRow(item, picked));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
       if (updated) return updated;
     }
@@ -952,8 +963,13 @@ export function ProjectWelcomePage() {
     manualSelection,
     pickerItems,
     preferredFirstRunRoot,
+    restoredTarget,
     showChatWithoutProject,
   ]);
+  // From here it is a normal pick, so it follows the project if its row changes.
+  useEffect(() => {
+    if (!manualSelection && restoredTarget?.kind === "project" && selectedComposerTarget) setManualSelection(selectedComposerTarget);
+  }, [manualSelection, restoredTarget, selectedComposerTarget]);
   const accountListError = accountListFailed && (webMode || accountStatus.signedIn)
     ? `${BRAND.NAME} couldn't load your projects. Your draft is safe.`
     : null;

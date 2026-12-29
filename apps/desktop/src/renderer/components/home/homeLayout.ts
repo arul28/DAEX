@@ -3,11 +3,14 @@ import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
 import { mergeAttachments, type AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
-import { homePromptOnItsWay, subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
+import { HOME_PROMPT_HANDOFF_EVENT, homePromptOnItsWay, subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
 import { showToast } from "../app/toast/toastStore";
 import { onAccountScope } from "../../state/accountScopedStorage";
 import { isWebClientMode } from "../../lib/webClientMode";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { captureError } from "../../../shared/sentry/capture";
+import type { HomeMachineChoice } from "./homeCloudTarget";
+import type { HomePickerProjectItem, HomePickerSelection } from "./homeProjectPickerModel";
 import { attachmentMachine, rememberAttachmentMachine } from "../chat/draftAttachmentSources";
 import { heldAttachmentsToCarry, restoreCarriedHeldAttachments, type CarriedHeldAttachment } from "../chat/heldChatAttachments";
 
@@ -693,6 +696,15 @@ export function reloadHomeLayoutsFromStorage(): void {
   });
 }
 
+/**
+ * Where a kept Home draft was going. A project by its id only: the list fills
+ * in the rest, and a project that left the list is picked again by the person.
+ */
+export type HomeDraftDestination = {
+  target: { kind: "project"; id: string } | Exclude<HomePickerSelection, HomePickerProjectItem>;
+  machine: HomeMachineChoice | null;
+};
+
 type HomeComposerDraftStore = {
   ownerUserId: string | null;
   draft: string;
@@ -702,6 +714,12 @@ type HomeComposerDraftStore = {
   requestedModelId: string | null;
   /** "local", a specific account machine key, or null for DAEX Cloud. */
   requestedMachine: string | null;
+  /** Where Home's box sends now, kept with the draft. */
+  destination: HomeDraftDestination | null;
+  /** The destination a kept draft came back with, until the person picks another. */
+  restoredDestination: HomeDraftDestination | null;
+  noteDestination: (next: HomeDraftDestination) => void;
+  dropRestoredDestination: () => void;
   setDraft: (next: string) => void;
   requestModel: (modelId: string | null, machine?: string | null) => void;
   setAttachments: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
@@ -727,7 +745,7 @@ const RELOAD_DRAFT_TTL_MS = 7 * 24 * 60 * 60_000;
  * `held`: the bytes of files kept on this device, for a browser with no stored
  * copy of them. `machines`: where the other files were saved, by path.
  */
-type RedirectDraft = { machines?: Record<string, OpenProjectBinding>; userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; requestedModelId?: string | null; requestedMachine?: string | null; at: number };
+type RedirectDraft = { machines?: Record<string, OpenProjectBinding>; userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; requestedModelId?: string | null; requestedMachine?: string | null; destination?: HomeDraftDestination | null; at: number };
 
 /**
  * Takes the draft a redirect kept for `userId` (once), or null. Another
@@ -773,6 +791,7 @@ function liveRedirectDraft(raw: string, ttlMs: number): RedirectDraft | null {
     machines: parsed.machines && typeof parsed.machines === "object" ? parsed.machines : {},
     requestedModelId: typeof parsed.requestedModelId === "string" && parsed.requestedModelId ? parsed.requestedModelId : null,
     requestedMachine: typeof parsed.requestedMachine === "string" && parsed.requestedMachine ? parsed.requestedMachine : null,
+    destination: parsed.destination?.target ? parsed.destination : null,
     at: parsed.at,
   };
 }
@@ -791,6 +810,10 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   attachments: [],
   requestedModelId: null,
   requestedMachine: null,
+  destination: null,
+  restoredDestination: null,
+  noteDestination: (destination) => set({ destination }),
+  dropRestoredDestination: () => set((state) => (state.restoredDestination ? { restoredDestination: null } : state)),
   setDraft: (draft) => set({ draft }),
   requestModel: (requestedModelId, requestedMachine = null) => set({ requestedModelId, requestedMachine }),
   setAttachments: (updater) => set((state) => ({
@@ -803,9 +826,17 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
       if (!kept) return { ownerUserId: userId };
       restoreCarriedHeldAttachments(kept.held);
       for (const [path, machine] of Object.entries(kept.machines ?? {})) rememberAttachmentMachine(path, machine);
-      return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments, requestedModelId: kept.requestedModelId ?? null, requestedMachine: kept.requestedMachine ?? null };
+      const destination = kept.destination ?? null;
+      return {
+        ownerUserId: userId,
+        draft: kept.draft,
+        attachments: kept.attachments,
+        requestedModelId: kept.requestedModelId ?? null,
+        requestedMachine: kept.requestedMachine ?? null,
+        ...(destination ? { destination, restoredDestination: destination } : {}),
+      };
     }
-    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null, requestedMachine: null };
+    return { ownerUserId: userId, draft: "", attachments: [], requestedModelId: null, requestedMachine: null, destination: null, restoredDestination: null };
   }),
 }));
 
@@ -854,9 +885,9 @@ function nothingToKeep(state: Pick<HomeComposerDraftStore, "draft" | "attachment
 
 /** The Home draft as it is kept, or null when there is nothing to keep or no account to keep it for. */
 function homeDraftToKeep(): RedirectDraft | null {
-  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine } = useHomeComposerDraftStore.getState();
+  const { ownerUserId, draft, attachments, requestedModelId, requestedMachine, destination } = useHomeComposerDraftStore.getState();
   if (!ownerUserId || nothingToKeep({ draft, attachments, requestedModelId })) return null;
-  return { userId: ownerUserId, draft, attachments, held: [], machines: machinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), at: Date.now() };
+  return { userId: ownerUserId, draft, attachments, held: [], machines: machinesOf(attachments), ...(requestedModelId ? { requestedModelId, requestedMachine } : {}), destination, at: Date.now() };
 }
 
 /** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
@@ -895,6 +926,9 @@ function dropHomeComposerDraftForReload(): void {
   }
 }
 
+/** A hidden page tries again at each change, and one report says it all. */
+let reloadCopyFailureReported = false;
+
 /** Held files keep their own stored copy, so only their paths go here. */
 function keepHomeComposerDraftForReload(): void {
   // A prompt on its way to its chat is kept by the handoff. A second copy here would come back after it was sent.
@@ -907,9 +941,12 @@ function keepHomeComposerDraftForReload(): void {
   if (!kept) return;
   try {
     window.sessionStorage.setItem(RELOAD_DRAFT_KEY, JSON.stringify(kept));
-  } catch {
+  } catch (error) {
     // No room for it: an older copy must not come back in its place.
     dropHomeComposerDraftForReload();
+    if (reloadCopyFailureReported) return;
+    reloadCopyFailureReported = true;
+    captureError(error, { level: "warning", handled: true, fingerprint: ["home-draft", "keep-for-reload"] });
   }
 }
 
@@ -918,8 +955,17 @@ if (isWebClientMode()) {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") keepHomeComposerDraftForReload();
   });
-  // A sent or cleared draft never comes back.
+  // A send that waited for its project while the page was hidden: the handoff keeps the prompt from here.
+  window.addEventListener(HOME_PROMPT_HANDOFF_EVENT, () => {
+    if (homePromptOnItsWay()) dropHomeComposerDraftForReload();
+  });
   useHomeComposerDraftStore.subscribe((state, previous) => {
-    if (nothingToKeep(state) && !nothingToKeep(previous)) dropHomeComposerDraftForReload();
+    // A sent or cleared draft never comes back.
+    if (nothingToKeep(state)) {
+      if (!nothingToKeep(previous)) dropHomeComposerDraftForReload();
+      return;
+    }
+    // An upload can end after the page hid, and a discarded page hides only once.
+    if (document.visibilityState === "hidden") keepHomeComposerDraftForReload();
   });
 }

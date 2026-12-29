@@ -3,7 +3,7 @@ import { HELD_ATTACHMENT_PATH_PREFIX, heldAttachmentGoneMessage } from "../../..
 import { captureError } from "../../../shared/sentry/capture";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
-import { accountScope, onAccountScope, whenAccountScopeKnown } from "../../state/accountScopedStorage";
+import { accountScope, accountScopeIsBrowsers, onAccountScope, whenAccountScopeKnown } from "../../state/accountScopedStorage";
 
 /**
  * Files attached to a chat while its ADE Cloud computer rests, kept on this
@@ -101,12 +101,14 @@ function storedCopyAvailable(): boolean {
  * Whose stored files this window may use. The desktop's are this computer's
  * own (`owner` undefined). A browser can be shared, and an account can change
  * while no tab is open to drop the copy, so DAEX Web uses only the files of
- * the account signed in. `known` false: no account to name, so no file is
- * stored or read.
+ * the account signed in. `known` false: no account to name, or another tab has
+ * changed the browser's account since this one loaded, so no file is stored,
+ * read or dropped.
  */
 async function storedCopyAccess(): Promise<{ known: boolean; signedOut: boolean; owner: string | undefined }> {
   if (!isWebClientMode()) return { known: true, signedOut: false, owner: undefined };
   const scope = await whenAccountScopeKnown();
+  if (!accountScopeIsBrowsers()) return { known: false, signedOut: false, owner: undefined };
   return { known: typeof scope === "string", signedOut: scope === null, owner: scope ?? undefined };
 }
 
@@ -234,6 +236,17 @@ function dropStoredCopies(paths: readonly string[]): void {
     .catch((error) => warnStoredCopy("delete", error));
 }
 
+/** Deletes one account's stored files: it signed out, or another account took its place. */
+function dropStoredCopiesOf(owner: string): void {
+  if (!storedCopyAvailable()) return;
+  void openStoredCopy().then(async (db) => {
+    if (!db) return;
+    const metas = await requestResult(db.transaction(META_STORE, "readonly").objectStore(META_STORE).getAll()) as StoredHeldMeta[];
+    const paths = metas.filter((meta) => meta.owner === owner).map((meta) => meta.path);
+    if (paths.length) await deleteStored(db, paths);
+  }).catch((error) => warnStoredCopy("clear on account change", error));
+}
+
 /**
  * A held file's bytes: from memory, else from the stored copy (a reload),
  * which then fills memory again. Null when neither has them.
@@ -298,7 +311,8 @@ registerAccountOwnedCache("heldChatAttachments", () => {
   held.clear();
   heldChars = 0;
   for (const path of hydrating.keys()) markReadsReleased(path);
-  if (!storedCopyAvailable()) return;
+  // DAEX Web: other tabs share the store, so only the last account's files go (`onAccountScope` below).
+  if (!storedCopyAvailable() || isWebClientMode()) return;
   void openStoredCopy().then(async (db) => {
     if (!db) return;
     const transaction = db.transaction([BYTES_STORE, META_STORE], "readwrite");
@@ -312,7 +326,11 @@ registerAccountOwnedCache("heldChatAttachments", () => {
 // browser whose last account signed out with no tab open still has its files:
 // opening the store drops them (`pruneStoredCopy`).
 onAccountScope((_next, previous) => {
-  if (previous !== undefined || !isWebClientMode()) return;
+  if (!isWebClientMode()) return;
+  if (previous) {
+    dropStoredCopiesOf(previous);
+    return;
+  }
   void openStoredCopy();
   for (const [path, entry] of held) storeHeldCopy(path, entry);
 });

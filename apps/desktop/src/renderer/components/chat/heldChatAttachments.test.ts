@@ -120,7 +120,22 @@ describe("files held on this device for a resting DAEX Cloud chat", () => {
         await expect(other.heldAttachmentImageDataUrl(path)).rejects.toThrow(/kept on this device/);
         await vi.waitFor(() => expect(fake.stores.bytes.has(path)).toBe(false));
       }
+
+      // Another tab signs in while this one still shows the last account.
+      userId = "user_a";
+      const staleTab = await freshHeldModule();
+      await staleTab.hydrateHeldAttachments([{ path, type: "image" }]);
+      userId = "user_b";
+      const otherTab = await freshHeldModule();
+      const theirs = otherTab.holdAttachmentBytes({ data: "VEhFSVJT", filename: "theirs.png", mimeType: "image/png" })!;
+      await vi.waitFor(() => expect(fake.stores.bytes.has(theirs)).toBe(true));
+      const late = staleTab.holdAttachmentBytes({ data: "TEFURQ==", filename: "late.png", mimeType: "image/png" })!;
+      await expect(staleTab.heldAttachmentImageDataUrl(theirs)).rejects.toThrow(/kept on this device/);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fake.stores.bytes.has(late)).toBe(false);
+      expect(fake.stores.bytes.has(theirs)).toBe(true);
     } finally {
+      window.localStorage.clear();
       web.ade = previousAde;
       delete web.__adeWebClient;
     }

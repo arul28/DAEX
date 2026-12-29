@@ -5109,6 +5109,8 @@ function AgentChatComposerImpl({
     const retryable: File[] = [];
     let chipPlacement: AttachmentChipPlacement = options.chipPlacement ?? { kind: "end" };
     const attachmentOwnerBinding = attachmentMachineBinding;
+    // A file kept on this device goes with the draft to any machine.
+    const uploadMachineMoved = () => !holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding);
     const attachmentApi = agentChatApiRef.current;
     // A personal pane's adapter knows its computer; it has no binding when no project is open.
     const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
@@ -5124,7 +5126,7 @@ function AgentChatComposerImpl({
         : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
-        if (attachmentMachineMoved(attachmentOwnerBinding)) {
+        if (uploadMachineMoved()) {
           noteAttachmentMachineChange();
           if (retryPending) dropPendingImageAttachment(retryPending.id);
           break;
@@ -5177,7 +5179,7 @@ function AgentChatComposerImpl({
             requiresHeicConversion: isHeicUpload,
             canRetry,
             cancelled: () => sessionSwitched()
-              || attachmentMachineMoved(attachmentOwnerBinding)
+              || uploadMachineMoved()
               || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
             holdOnDevice: holdWritesOnDevice,
           });
@@ -5191,7 +5193,8 @@ function AgentChatComposerImpl({
             notAttached();
             break;
           }
-          if (attachmentMachineMoved(attachmentOwnerBinding)) {
+          // No room to hold it: it went to the machine after all.
+          if (!isHeldAttachmentPath(staged.path) && attachmentMachineMoved(attachmentOwnerBinding)) {
             notAttached();
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
@@ -5232,7 +5235,7 @@ function AgentChatComposerImpl({
           addedInBatch += 1;
         } catch (error) {
           if (sessionSwitched()) break;
-          if (attachmentMachineMoved(attachmentOwnerBinding)) {
+          if (uploadMachineMoved()) {
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
             break;
@@ -5261,7 +5264,7 @@ function AgentChatComposerImpl({
     } catch (error) {
       // Only a retry has a tile to mark; a batch's probe failing reads as before.
       if (sessionSwitched()) return;
-      if (attachmentMachineMoved(attachmentOwnerBinding)) {
+      if (uploadMachineMoved()) {
         if (retryPending) dropPendingImageAttachment(retryPending.id);
         noteAttachmentMachineChange();
         return;
@@ -5317,7 +5320,7 @@ function AgentChatComposerImpl({
     try {
       const image = await window.ade.app.readClipboardImage();
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
-      if (attachmentMachineMoved(attachmentMachineBinding)) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -5340,7 +5343,7 @@ function AgentChatComposerImpl({
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
       dropPendingImageAttachment(pendingImage.id);
-      if (attachmentMachineMoved(attachmentMachineBinding)) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         noteAttachmentMachineChange();
         return;
       }
@@ -5410,7 +5413,7 @@ function AgentChatComposerImpl({
         if (heldPath) releaseHeldAttachments([heldPath]);
       };
       if (attachmentSessionEpochRef.current !== ownerEpoch) return notAttached();
-      if (attachmentMachineMoved(attachmentOwnerBinding)) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         notAttached();
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
@@ -5435,7 +5438,7 @@ function AgentChatComposerImpl({
         cancelledPendingImageAttachmentsRef.current.delete(pendingImage.id);
         return;
       }
-      if (attachmentMachineMoved(attachmentOwnerBinding)) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;

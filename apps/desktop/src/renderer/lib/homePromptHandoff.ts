@@ -103,6 +103,11 @@ function persistPendingHandoff(entry: HomePromptHandoff | null): void {
   }
 }
 
+function handoffExpired(handoff: HomePromptHandoff): boolean {
+  return Date.now() - handoff.createdAt > HANDOFF_TTL_MS;
+}
+
+/** The handoff a reload left, expired or not: only `pruneExpired` may end one, so its words go back on Home. */
 function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
   if (typeof window === "undefined") return null;
   try {
@@ -111,10 +116,6 @@ function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as HomePromptHandoff | null;
     if (!parsed || typeof parsed.id !== "string" || typeof parsed.createdAt !== "number" || !parsed.target) {
-      window.sessionStorage.removeItem(key);
-      return null;
-    }
-    if (Date.now() - parsed.createdAt > HANDOFF_TTL_MS) {
       window.sessionStorage.removeItem(key);
       return null;
     }
@@ -228,7 +229,7 @@ let pendingHandoff: HomePromptHandoff | null = null;
 if (isWebClientMode()) {
   askBeforeLeaving(() => {
     const waiting = pendingHandoff ?? restorePendingHandoffFromStorage();
-    return Boolean(waiting && (waiting.text.trim() || waiting.attachments.length));
+    return Boolean(waiting && !handoffExpired(waiting) && (waiting.text.trim() || waiting.attachments.length));
   });
 }
 let handoffSeq = 0;
@@ -261,9 +262,17 @@ function expirePending(): void {
 function pruneExpired(): void {
   if (!pendingHandoff) {
     const restored = restorePendingHandoffFromStorage();
-    if (restored) pendingHandoff = restored;
+    // Expired with nobody to hand it to yet: it stays stored until Home is here to take it back.
+    if (!restored || (handoffExpired(restored) && expiredListeners.size === 0)) return;
+    pendingHandoff = restored;
+    armExpiry(restored);
   }
-  if (pendingHandoff && Date.now() - pendingHandoff.createdAt > HANDOFF_TTL_MS) expirePending();
+  if (handoffExpired(pendingHandoff)) expirePending();
+}
+
+function armExpiry(handoff: HomePromptHandoff): void {
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = setTimeout(pruneExpired, Math.max(0, handoff.createdAt + HANDOFF_TTL_MS - Date.now()) + 50);
 }
 
 export function queueHomePromptHandoff(input: {
@@ -293,8 +302,7 @@ export function queueHomePromptHandoff(input: {
   };
   pendingHandoff = entry;
   persistPendingHandoff(entry);
-  if (expiryTimer) clearTimeout(expiryTimer);
-  expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
+  armExpiry(entry);
   if (!input.action) setHomeSendCover({ handoff: entry, phase: "waiting" });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));

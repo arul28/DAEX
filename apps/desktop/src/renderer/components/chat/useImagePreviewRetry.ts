@@ -5,9 +5,10 @@ const PREVIEW_RETRY_DELAYS_MS = [2_000, 8_000, 30_000] as const;
 
 /**
  * Moves on when a failed preview should be read again: a few times on its own,
- * then when the machine or the page comes back. A tab that returns from the
- * background draws its tiles before the link does, and one failed read left
- * the picture blank for good.
+ * then when the machine or the page comes back. Not for a read the machine
+ * refused (`isFinalImageReadError`). A tab that returns from the background
+ * draws its tiles before the link does, and one failed read left the picture
+ * blank for good.
  */
 export function useImagePreviewRetry(failed: boolean): number {
   const { online } = useChatRuntimeScope();

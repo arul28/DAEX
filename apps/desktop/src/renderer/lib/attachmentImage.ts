@@ -3,9 +3,10 @@ import type { OpenProjectBinding } from "../../shared/types/core";
 import { useAppStore } from "../state/appStore";
 import { effectiveRuntimeBinding } from "./chatMachineRouting";
 import { heldAttachmentImageDataUrl, heldAttachmentMayComeBack, isHeldAttachmentPath } from "../components/chat/heldChatAttachments";
-import { draftAttachmentSource } from "../components/chat/draftAttachmentSources";
+import { attachmentMachine, draftAttachmentSource } from "../components/chat/draftAttachmentSources";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../shared/types/chat";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { captureError } from "../../shared/sentry/capture";
 import { bytesToBase64 } from "./base64";
 
 /**
@@ -87,21 +88,29 @@ export async function readAttachmentImageDataUrl(
   if (isHeldAttachmentPath(path)) return heldAttachmentImageDataUrl(path);
   const reader = options?.reader;
   const key = imageDataUrlCacheKey(path, pin, options);
-  // A path with a version is rewritten in place, so bytes kept from before may be old.
-  const ownImage = async () => (options?.version ? null : await draftSourceImageDataUrl(path));
+  // A path with a version is rewritten in place, so bytes kept from before may
+  // be old. Bytes saved on one machine never stand in for the same path on another.
+  const ownImage = async (ownerKey: string | undefined) => {
+    const savedOn = attachmentMachine(path);
+    if (options?.version || (savedOn && savedOn.key !== ownerKey)) return null;
+    return await draftSourceImageDataUrl(path);
+  };
   // The pin names the machine a personal chat lives on: the same path on two
   // machines is two files.
-  if (reader) return cachedRead(key, async () => await ownImage() ?? await reader(path));
+  if (reader) return cachedRead(key, async () => await ownImage(pin?.key) ?? await reader(path));
   const owner = effectiveRuntimeBinding(pin, useAppStore.getState().projectBinding);
   // One read per owner and path serves every chip that shows the attachment.
   // A virtualized transcript remounts a thumbnail each time its row scrolls
   // back into view, and each uncached read is a multi-megabyte base64 reply on
   // the runtime socket that holds up the transcript pages queued behind it.
-  return cachedRead(key, async () => await ownImage() ?? await readUncached(path, pin, owner?.kind !== "remote"));
+  return cachedRead(key, async () => await ownImage(owner?.key) ?? await readUncached(path, pin, owner?.kind !== "remote"));
 }
 
 /** Formats every client's renderer draws. The rest (TIFF, HEIC) need the host's decoder. */
 const DRAWABLE_IMAGE_MIME = /^image\/(?:png|jpeg|gif|webp|bmp|svg\+xml)$/i;
+
+/** What a browser answers for a picked file that moved, changed or lost its permission. */
+const FILE_GONE_ERRORS: ReadonlySet<string> = new Set(["NotFoundError", "NotReadableError"]);
 
 /** The picture from the bytes this window attached, or null when it has none it can draw. */
 async function draftSourceImageDataUrl(path: string): Promise<{ dataUrl: string } | null> {
@@ -113,8 +122,11 @@ async function draftSourceImageDataUrl(path: string): Promise<{ dataUrl: string 
   if (source.kind === "bytes") return { dataUrl: `data:${mimeType};base64,${source.data}` };
   try {
     return { dataUrl: `data:${mimeType};base64,${bytesToBase64(new Uint8Array(await source.file.arrayBuffer()))}` };
-  } catch {
+  } catch (error) {
     // The file changed or went away on disk since it was picked: the machine has its copy.
+    if (!FILE_GONE_ERRORS.has(error instanceof DOMException ? error.name : "")) {
+      captureError(error, { level: "warning", handled: true, fingerprint: ["attachment-image", "own-file-read"] });
+    }
     return null;
   }
 }
@@ -192,10 +204,18 @@ async function readUncached(
 /** A runtime answer about the file itself, which this computer's reader would repeat. */
 const FINAL_FILE_ANSWER = /Path does not exist|not an image|not a file|or smaller\./i;
 
-/** Whether a failed image read would only fail again: the answer was about the file, not the way to it. */
+/** A refusal that stands however often it is asked: the path, or this client, may not read the file. */
+const FINAL_REFUSAL = /outside the folders|escapes|not (?:allowed|permitted|supported)|permission denied|is required|No image reader|Unable to read image/i;
+
+/**
+ * Whether a failed image read would only fail again. Named answers, not named
+ * link failures: a lost link has many texts, and one missed leaves the picture
+ * blank for good.
+ */
 export function isFinalImageReadError(path: string, error: unknown): boolean {
   if (isHeldAttachmentPath(path)) return !heldAttachmentMayComeBack();
-  return FINAL_FILE_ANSWER.test(errorText(error));
+  const text = errorText(error);
+  return FINAL_FILE_ANSWER.test(text) || FINAL_REFUSAL.test(text);
 }
 
 function errorText(error: unknown): string {

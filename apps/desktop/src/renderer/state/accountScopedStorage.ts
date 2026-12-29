@@ -108,10 +108,48 @@ function settle(copy: Copy): void {
   }
 }
 
+/**
+ * The last account any tab of this browser saw sign in ("" after a sign-out).
+ * Each DAEX Web tab learns the account when it loads, so a tab left open under
+ * the last account still names that one after another tab changed it.
+ */
+const BROWSER_ACCOUNT_KEY = "ade.web.browserAccount.v1";
+
+function readBrowserAccount(): string | null {
+  try {
+    return storage()?.getItem(BROWSER_ACCOUNT_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function noteBrowserAccount(next: string | null, previous: AccountScope): void {
+  if (!isWebClientMode()) return;
+  // A sign-out this tab learns late must not sign the next account out for the other tabs.
+  if (next === null && previous && readBrowserAccount() !== previous) return;
+  try {
+    storage()?.setItem(BROWSER_ACCOUNT_KEY, next ?? "");
+  } catch {
+    // Storage blocked: `accountScopeIsBrowsers` answers false, so nothing shared is touched.
+  }
+}
+
+/**
+ * Whether this tab's account is still the browser's. Asked before a tab reads,
+ * writes or deletes data that every tab shares (IndexedDB). Always true on the
+ * desktop, where one window's account is the computer's.
+ */
+export function accountScopeIsBrowsers(): boolean {
+  if (!isWebClientMode()) return true;
+  const current = accountScope();
+  return current !== undefined && readBrowserAccount() === (current ?? "");
+}
+
 function noteScope(next: AccountScope): void {
   if (next === undefined || next === scope) return;
   const previous = scope;
   scope = next;
+  noteBrowserAccount(next, previous);
   // A read still on its way started under the last account (or before any was known).
   generation += 1;
   if (previous === undefined) firstAnswerGeneration = generation;
