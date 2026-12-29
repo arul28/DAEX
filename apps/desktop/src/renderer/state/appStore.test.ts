@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionItem, AttentionSnapshot, LaneSummary, ProjectInfo } from "../../shared/types";
 import { activityStore } from "./activityStore";
 import {
@@ -22,7 +22,7 @@ const mockLocalStorage = {
 };
 
 // Must be set before the module is imported so readInitialTheme() works.
-(globalThis as any).window = {
+vi.stubGlobal("window", {
   localStorage: mockLocalStorage,
   setTimeout: (...args: Parameters<typeof globalThis.setTimeout>) => globalThis.setTimeout(...args),
   clearTimeout: (...args: Parameters<typeof globalThis.clearTimeout>) => globalThis.clearTimeout(...args),
@@ -54,7 +54,8 @@ const mockLocalStorage = {
       })),
     },
   },
-};
+});
+afterAll(() => { vi.unstubAllGlobals(); });
 
 // Import after window is set up
 import { createProjectAppStore, flushWorkViewStatePersistForTests, registerProjectSurfaceStore, releaseProjectAppStore, retainProjectAppStoreState, selectLanesLoadError, useAppStore, DEFAULT_TERMINAL_PREFERENCES, DEFAULT_CHAT_FONT_SIZE_PX } from "./appStore";
