@@ -52,14 +52,16 @@ test("keeps newest created main cache even when an older generation was accessed
   assert.deepEqual(plan.toDelete.map((x) => x.entry.id), [40]);
 });
 
-test("fails closed when last_accessed_at is missing or unparseable", () => {
+test("fails closed when created_at or last_accessed_at is missing or unparseable", () => {
   const caches = [
     { id: 30, ref: MAIN_REF, key: "spm-v1-good", created_at: HOURS_AGO(10), last_accessed_at: HOURS_AGO(1) },
-    { id: 31, ref: MAIN_REF, key: "spm-v1-missing", created_at: HOURS_AGO(50), last_accessed_at: "" },
-    { id: 32, ref: MAIN_REF, key: "spm-v1-invalid", created_at: HOURS_AGO(50), last_accessed_at: "not-a-date" },
+    { id: 31, ref: MAIN_REF, key: "spm-v1-missing-last", created_at: HOURS_AGO(50), last_accessed_at: "" },
+    { id: 32, ref: MAIN_REF, key: "spm-v1-invalid-last", created_at: HOURS_AGO(50), last_accessed_at: "not-a-date" },
+    { id: 33, ref: MAIN_REF, key: "spm-v1-missing-created", created_at: "", last_accessed_at: HOURS_AGO(50) },
+    { id: 34, ref: MAIN_REF, key: "spm-v1-invalid-created", created_at: "bad-date", last_accessed_at: HOURS_AGO(50) },
   ];
   const plan = planMainCachePrune(caches, { nowMs: NOW });
   assert.deepEqual(plan.kept.map((x) => x.entry.id), [30]);
-  assert.deepEqual(plan.skippedRecent.map((x) => x.entry.id).sort(), [31, 32]);
+  assert.deepEqual(plan.skippedRecent.map((x) => x.entry.id).sort(), [31, 32, 33, 34]);
   assert.deepEqual(plan.toDelete, []);
 });

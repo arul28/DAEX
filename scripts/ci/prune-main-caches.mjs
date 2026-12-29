@@ -94,9 +94,10 @@ export function planMainCachePrune(caches, {
     kept.push({ prefix, entry: sorted[0] });
     for (let index = 1; index < sorted.length; index += 1) {
       const candidate = sorted[index];
+      const createdMs = parseIsoMs(candidate.created_at);
       const lastMs = parseIsoMs(candidate.last_accessed_at);
-      // Fail closed: keep if timestamp is missing/invalid or within grace window.
-      if (lastMs === null || nowMs - lastMs < minAgeMs) {
+      // Fail closed: keep if either timestamp is missing/invalid or within grace window.
+      if (createdMs === null || lastMs === null || nowMs - lastMs < minAgeMs) {
         skippedRecent.push({ prefix, entry: candidate });
       } else {
         toDelete.push({ prefix, entry: candidate });
