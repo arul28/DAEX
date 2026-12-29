@@ -203,18 +203,27 @@ it("surfaces search failures, preserves empty results, coalesces/caches repeats,
     ts: "2026-12-29T00:00:00.000Z",
   });
 
-  // refreshIndex bypasses and evicts cached quickOpen; writeText evicts workspace search cache.
+  // refreshIndex bypasses and evicts cached quickOpen and prevents concurrent
+  // non-refresh reads from caching stale pre-refresh results; writeText evicts
+  // workspace search cache.
   requestFile.mockResolvedValueOnce([{ path: "src/reconnected.ts" }]);
   await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
     .resolves.toEqual([{ path: "src/reconnected.ts" }]);
-  requestFile.mockResolvedValueOnce([{ path: "src/refreshed.ts" }]);
-  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, refreshIndex: true }, pin))
-    .resolves.toEqual([{ path: "src/refreshed.ts" }]);
+  const inflightRefresh = deferred<Array<{ path: string }>>();
+  requestFile.mockReturnValueOnce(inflightRefresh.promise).mockResolvedValueOnce([{ path: "src/pre-refresh.ts" }]);
+  const refreshPromise = files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, refreshIndex: true }, pin);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin))
+    .resolves.toEqual([{ path: "src/pre-refresh.ts" }]);
+  inflightRefresh.resolve([{ path: "src/refreshed.ts" }]);
+  await expect(refreshPromise).resolves.toEqual([{ path: "src/refreshed.ts" }]);
+  requestFile.mockResolvedValueOnce([{ path: "src/post-refresh.ts" }]);
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin))
+    .resolves.toEqual([{ path: "src/post-refresh.ts" }]);
   requestFile.mockResolvedValueOnce({ content: "" }).mockResolvedValueOnce([{ path: "src/after-write.ts" }]);
   await files.writeText!({ workspaceId: "primary", path: "src/app.ts", text: "next" }, pin);
-  await expect(files.quickOpen!({ workspaceId: "primary", query: "app", limit: 30, includeIgnored: false }, pin))
+  await expect(files.quickOpen!({ workspaceId: "primary", query: "other", limit: 30, includeIgnored: false }, pin))
     .resolves.toEqual([{ path: "src/after-write.ts" }]);
-  expect(requestFile).toHaveBeenCalledTimes(11);
+  expect(requestFile).toHaveBeenCalledTimes(13);
 });
 
 it("rejects in-flight searches across a project switch and never leaks prior-project cached results", async () => {

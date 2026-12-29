@@ -18,11 +18,24 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
   const SEARCH_CACHE_MAX_ENTRIES = 64;
   const readCache = createCoalescingReadCache(HOT_FILE_READ_TTL_MS);
   const searchCache = createCoalescingReadCache(SEARCH_READ_TTL_MS, { maxEntries: SEARCH_CACHE_MAX_ENTRIES });
+  const inFlightQuickOpenRefreshes = new Map<string, number>();
   const KEY_SEPARATOR = "\u0000";
 
   function clearReadCache(): void {
     readCache.clear();
     searchCache.clear();
+  }
+
+  function evictQuickOpenCache(workspaceId: string): void {
+    searchCache.invalidate((key) => {
+      const parsed = parsedReadCacheKey(key);
+      return !parsed || (parsed.action === "quickOpen" && (!workspaceId || parsed.workspaceId === workspaceId));
+    });
+  }
+
+  function hasInFlightQuickOpenRefresh(workspaceId: string): boolean {
+    if ((inFlightQuickOpenRefreshes.get("") ?? 0) > 0) return true;
+    return workspaceId ? (inFlightQuickOpenRefreshes.get(workspaceId) ?? 0) > 0 : inFlightQuickOpenRefreshes.size > 0;
   }
 
   function projectScopeKey(): string {
@@ -373,13 +386,24 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
       rememberWorkspaceId(workspaceId);
       const refreshIndex = record.refreshIndex === true;
       if (refreshIndex) {
-        searchCache.invalidate((key) => {
-          const parsed = parsedReadCacheKey(key);
-          return !parsed || (parsed.action === "quickOpen" && (!workspaceId || parsed.workspaceId === workspaceId));
-        });
+        evictQuickOpenCache(workspaceId);
+        inFlightQuickOpenRefreshes.set(workspaceId, (inFlightQuickOpenRefreshes.get(workspaceId) ?? 0) + 1);
+        try {
+          return await requestResult("quickOpen", args, [], {
+            cache: false,
+            cacheStore: searchCache,
+            cacheArgs: normalizedQuickOpenCacheArgs(record),
+            surfaceErrors: true,
+          });
+        } finally {
+          const remaining = (inFlightQuickOpenRefreshes.get(workspaceId) ?? 1) - 1;
+          if (remaining > 0) inFlightQuickOpenRefreshes.set(workspaceId, remaining);
+          else inFlightQuickOpenRefreshes.delete(workspaceId);
+          evictQuickOpenCache(workspaceId);
+        }
       }
       return await requestResult("quickOpen", args, [], {
-        cache: !refreshIndex && !isClientTemporarilyUnavailable(),
+        cache: !hasInFlightQuickOpenRefresh(workspaceId) && !isClientTemporarilyUnavailable(),
         cacheStore: searchCache,
         cacheArgs: normalizedQuickOpenCacheArgs(record),
         surfaceErrors: true,

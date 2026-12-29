@@ -98,8 +98,8 @@ type FlatItem = { kind: "file"; path: string } | { kind: "line"; path: string; l
  * `error` is the sentence of a search that failed (a lane at rest says its
  * computer is needed): the panel shows it instead of "No matches".
  */
-type NameState = { key: string; scope: string; items: FilesQuickOpenItem[]; error: string | null; transient: boolean };
-type ContentState = { key: string; scope: string; groups: FileMatchGroup[]; error: string | null; transient: boolean };
+type NameState = { key: string; scope: string; items: FilesQuickOpenItem[]; error: string | null; transient: boolean; disconnected: boolean };
+type ContentState = { key: string; scope: string; groups: FileMatchGroup[]; error: string | null; transient: boolean; disconnected: boolean };
 
 const EMPTY_NAMES: FilesQuickOpenItem[] = [];
 const EMPTY_GROUPS: FileMatchGroup[] = [];
@@ -108,27 +108,31 @@ function searchFailureSentence(error: unknown): string {
   return ipcErrorMessage(error) || `${BRAND.NAME} couldn't search these files. Try again.`;
 }
 
-function isTransientSearchError(error: unknown, pin: OpenProjectBinding): boolean {
-  if (isAccountAnsweredPin(pin)) return false;
-  if (isWebRuntimePinUnroutableError(error)) return false;
+function classifyTransientSearchError(error: unknown, pin: OpenProjectBinding): { transient: boolean; disconnected: boolean } {
+  if (isAccountAnsweredPin(pin)) return { transient: false, disconnected: false };
+  if (isWebRuntimePinUnroutableError(error)) return { transient: false, disconnected: false };
   const code = error && typeof error === "object" && "code" in error
     ? String((error as { code?: unknown }).code ?? "")
     : "";
-  if (code === "project_changed") return false;
-  if (
-    isProjectHostTransportDrop(error)
+  if (code === "project_changed") return { transient: false, disconnected: false };
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const isTimeout = code === "timeout" || code === "ETIMEDOUT" || /\btimed out\b/i.test(message);
+  const disconnected =
+    code === "not_connected"
+    || code === "disconnected"
+    || code === "connection_lost_outcome_unknown"
+    || code === "restoration_missing"
+    || code === "ECONNRESET"
+    || code === "EPIPE"
     || isRemoteMachineAwayError(error)
     || isRelayHostOfflineError(error)
     || isHostUnavailableCode(code)
-    || code === "ECONNRESET"
-    || code === "ETIMEDOUT"
-    || code === "EPIPE"
-  ) {
-    return true;
+    || /(?:machine|computer|socket|runtime) (?:is )?(?:offline|disconnected)|connection (?:was )?lost|reconnecting|connection changed before the request completed/i.test(message);
+  if (disconnected) return { transient: true, disconnected: true };
+  if (isTimeout || isProjectHostTransportDrop(error) || isConnectionTroubleText(message)) {
+    return { transient: true, disconnected: false };
   }
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return isConnectionTroubleText(message)
-    || /(?:machine|computer|socket|runtime) (?:is )?(?:offline|disconnected)|connection was lost|connection changed before the request completed/i.test(message);
+  return { transient: false, disconnected: false };
 }
 
 function baseName(path: string): string {
@@ -192,8 +196,8 @@ export function FilesSearchPanel({
   // has to name the highlighted row for a screen reader to follow along.
   const resultsListId = useId();
   const fileIconColorFor = useFileIconColor();
-  const [names, setNames] = useState<NameState>({ key: "", scope: "", items: [], error: null, transient: false });
-  const [contents, setContents] = useState<ContentState>({ key: "", scope: "", groups: [], error: null, transient: false });
+  const [names, setNames] = useState<NameState>({ key: "", scope: "", items: [], error: null, transient: false, disconnected: false });
+  const [contents, setContents] = useState<ContentState>({ key: "", scope: "", groups: [], error: null, transient: false, disconnected: false });
   const [nameRetry, setNameRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   const [contentRetry, setContentRetry] = useState<{ key: string; count: number }>({ key: "", count: 0 });
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -231,7 +235,7 @@ export function FilesSearchPanel({
 
   useEffect(() => {
     if (!searchKey) {
-      setNames({ key: "", scope: scopeKey, items: [], error: null, transient: false });
+      setNames({ key: "", scope: scopeKey, items: [], error: null, transient: false, disconnected: false });
       return;
     }
     let cancelled = false;
@@ -240,16 +244,18 @@ export function FilesSearchPanel({
       window.ade.files
         .quickOpen({ workspaceId, query: trimmed, limit: NAME_LIMIT, includeIgnored }, currentPin)
         .then((items) => {
-          if (!cancelled) setNames({ key: nameAttemptKey, scope: scopeKey, items, error: null, transient: false });
+          if (!cancelled) setNames({ key: nameAttemptKey, scope: scopeKey, items, error: null, transient: false, disconnected: false });
         })
         .catch((error: unknown) => {
           if (!cancelled) {
+            const { transient, disconnected } = classifyTransientSearchError(error, currentPin);
             setNames({
               key: nameAttemptKey,
               scope: scopeKey,
               items: [],
               error: searchFailureSentence(error),
-              transient: isTransientSearchError(error, currentPin),
+              transient,
+              disconnected,
             });
           }
         });
@@ -264,7 +270,7 @@ export function FilesSearchPanel({
 
   useEffect(() => {
     if (!searchKey) {
-      setContents({ key: "", scope: scopeKey, groups: [], error: null, transient: false });
+      setContents({ key: "", scope: scopeKey, groups: [], error: null, transient: false, disconnected: false });
       return;
     }
     let cancelled = false;
@@ -273,16 +279,18 @@ export function FilesSearchPanel({
       window.ade.files
         .searchText({ workspaceId, query: trimmed, limit: CONTENT_LIMIT, includeIgnored }, currentPin)
         .then((matches) => {
-          if (!cancelled) setContents({ key: contentAttemptKey, scope: scopeKey, groups: groupMatches(matches), error: null, transient: false });
+          if (!cancelled) setContents({ key: contentAttemptKey, scope: scopeKey, groups: groupMatches(matches), error: null, transient: false, disconnected: false });
         })
         .catch((error: unknown) => {
           if (!cancelled) {
+            const { transient, disconnected } = classifyTransientSearchError(error, currentPin);
             setContents({
               key: contentAttemptKey,
               scope: scopeKey,
               groups: [],
               error: searchFailureSentence(error),
-              transient: isTransientSearchError(error, currentPin),
+              transient,
+              disconnected,
             });
           }
         });
@@ -317,8 +325,11 @@ export function FilesSearchPanel({
   const contentsError = contents.key === contentAttemptKey ? contents.error : null;
   const namesTransient = names.key === nameAttemptKey && names.transient;
   const contentsTransient = contents.key === contentAttemptKey && contents.transient;
+  const namesAlreadyRestoredEligible = names.key === nameAttemptKey && names.disconnected && !isNameRetry;
+  const contentsAlreadyRestoredEligible = contents.key === contentAttemptKey && contents.disconnected && !isContentRetry;
   const searchError = namesError ?? contentsError;
   const hasTransientError = hasQuery && !accountAnswered && (namesTransient || contentsTransient);
+  const canRecoverAlreadyReady = namesAlreadyRestoredEligible || contentsAlreadyRestoredEligible;
 
   const retryFailed = useCallback(() => {
     if (!searchKey) return;
@@ -340,16 +351,26 @@ export function FilesSearchPanel({
     }
   }, [searchKey, namesTransient, contentsTransient]);
 
+  const retryAlreadyRestored = useCallback(() => {
+    if (!searchKey) return;
+    if (namesAlreadyRestoredEligible) {
+      setNameRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+    if (contentsAlreadyRestoredEligible) {
+      setContentRetry((prev) => ({ key: searchKey, count: prev.key === searchKey ? prev.count + 1 : 1 }));
+    }
+  }, [searchKey, namesAlreadyRestoredEligible, contentsAlreadyRestoredEligible]);
+
   // Recover transient connection errors automatically when the connection comes
   // back, using existing push signals only (no polling, at most one retry per
   // failed leg per reconnect).
   useEffect(() => {
     if (!hasTransientError) return;
     let recovered = false;
-    const recoverOnce = () => {
+    const recoverOnce = (retry = retryTransient) => {
       if (recovered) return;
       recovered = true;
-      retryTransient();
+      retry();
     };
 
     const currentPin = pinRef.current;
@@ -383,14 +404,18 @@ export function FilesSearchPanel({
           return;
         }
         if (sawNotReady) recoverOnce();
+        else if (!snapshotKnown && canRecoverAlreadyReady) recoverOnce(retryAlreadyRestored);
         snapshotKnown = true;
       };
       unsubRemote = remoteRuntime?.onConnectionSnapshotChanged?.(handleSnapshot);
       void remoteRuntime?.getConnectionSnapshot?.()
         .then((snapshot) => {
-          if (!recovered && !snapshotKnown && !isTargetReady(snapshot)) {
+          if (recovered || snapshotKnown) return;
+          snapshotKnown = true;
+          if (isTargetReady(snapshot)) {
+            if (canRecoverAlreadyReady) recoverOnce(retryAlreadyRestored);
+          } else {
             sawNotReady = true;
-            snapshotKnown = true;
           }
         })
         .catch(() => undefined);
@@ -405,7 +430,7 @@ export function FilesSearchPanel({
       unsubRemote?.();
       if (typeof window !== "undefined") window.removeEventListener("online", onOnline);
     };
-  }, [hasTransientError, pinKey, retryTransient, workspaceId]);
+  }, [canRecoverAlreadyReady, hasTransientError, pinKey, retryAlreadyRestored, retryTransient, workspaceId]);
 
   const flat = useMemo<FlatItem[]>(() => {
     const items: FlatItem[] = nameItems.map((item) => ({ kind: "file", path: item.path }));
